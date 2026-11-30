@@ -21,3 +21,22 @@ install -Dm755 target/release/tokenfold /usr/bin/tokenfold
 quick-sharun $MAIN_BIN
 quick-sharun --make-appimage
 quick-sharun --simple-test ./dist/*.AppImage
+
+APPIMAGE=$(echo ./dist/*.AppImage)
+
+version_out=$("$APPIMAGE" --version)
+printf '%s\n' "$version_out" | grep -qxF "tokenfold $VERSION"
+
+# stdin/payload smoke test
+compressed=$(printf '{"messages":[{"role":"user","content":"hello"}]}' \
+  | "$APPIMAGE" compress --format json)
+printf '%s\n' "$compressed" | grep -q '"content":"hello"'
+
+# compression test: the documented 120-row uniform fixture must fold and save tokens
+receipt=$(mktemp)
+folded=$("$APPIMAGE" compress examples/toon_metrics.json --format json \
+  --receipt-file "$receipt")
+jq '{status, original_tokens, compressed_tokens, saved_tokens, estimator}' "$receipt"
+jq -e '.status == "compressed" and .saved_tokens > 0 and .estimator.is_exact == true' "$receipt" >/dev/null
+printf '%s\n' "$folded" | jq -e '.__tf_rows__ | length == 120' >/dev/null
+rm -f "$receipt"
