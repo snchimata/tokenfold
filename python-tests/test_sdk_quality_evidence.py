@@ -139,3 +139,54 @@ def test_frozen_sdk_payloads_recount_recover_and_preserve_group_boundaries():
             assert candidate["rendered_tokens"] <= candidate["target_tokens"]
             positions.append(task["supporting_group_position"])
     assert positions == [0, 1, 2, 3, 4, 0, 1, 2]
+
+
+def test_columns_only_followup_regrades_all_requests_and_preserves_the_original_losses():
+    _, _, corpus = evidence()
+    report = json.loads((ROOT / "eval/research/sdk_quality_columns_only_followup.json").read_bytes())
+    assert report["corpus_canonical_json_sha256"] == digest(corpus)
+    assert not report["qualification"] and not report["provider_fallback"] and report["retry_count"] == 0
+    assert correct(report["probe"], {"ok": True})
+    template = corpus["protocol"]["request_template"]
+    assert report["model"] == template["model"] and report["provider"] == "Nvidia"
+    arms = ("compact", "folded", "columns_only")
+    tasks = {t["id"]: t for t in corpus["tasks"] if t["family"] == "core"}
+    changed = set()
+    seen = set()
+    scores = dict.fromkeys(arms, 0)
+    prompt_tokens = dict.fromkeys(arms, 0)
+    for row in report["calls"]:
+        arm = row["arm"]
+        key = row["task"], row["repeat"], arm
+        assert key not in seen
+        seen.add(key)
+        task = tasks[row["task"]]
+        messages = task["arms"]["baseline" if arm == "compact" else "candidate"]["messages"]
+        if arm == "columns_only":
+            text = messages[0]["content"]
+            frame = json.loads(text)
+            if isinstance(frame, dict) and set(frame) == {"__tf_dict__", "__tf_data__"}:
+                def expand(obj):
+                    if set(obj) == {"__tf_ref__"}:
+                        return frame["__tf_dict__"][obj["__tf_ref__"]]
+                    return obj
+
+                data = json.loads(json.dumps(frame["__tf_data__"]), object_hook=expand)
+                text = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+                changed.add(row["task"])
+            assert '"__tf_cols__"' in text and '"__tf_ref__"' not in text
+            messages = [{**messages[0], "content": text}, *messages[1:]]
+        body = {**template, "messages": messages}
+        assert hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest() == row["body_sha256"]
+        assert row["oracle_pass"] == correct(row, task["oracle"])
+        if not row["oracle_pass"]:
+            assert (row["task"], arm) == ("core-api-lookup", "folded")
+        usage = row["usage"]
+        assert usage["prompt_tokens"] + usage["completion_tokens"] == usage["total_tokens"]
+        assert usage["is_byok"] is False and Decimal(usage["reported_cost"]) == 0
+        scores[arm] += row["oracle_pass"]
+        prompt_tokens[arm] += usage["prompt_tokens"]
+    assert seen == {(task, repeat, arm) for task in tasks for repeat in range(2) for arm in arms}
+    assert changed == set(report["columns_only_changed_tasks"]) == {"core-api-lookup"}
+    assert scores == dict(zip(arms, (8, 6, 8)))
+    assert prompt_tokens == dict(zip(arms, (24_496, 16_600, 17_784)))

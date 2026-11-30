@@ -168,9 +168,11 @@ is a 50-record CHANGELOG measurement without a versioned source fixture; it was
 not reproduced in the SDK rerun and is not used in the headline.
 
 The [saved downstream-answer diagnostic](#sdk-downstream-answer-diagnostic)
-recorded **8/8 correct baseline answers vs. 6/8 with folded JSON**; Select matched
-16/16 baseline answers on eight synthetic tasks with two trials each. These are
-small development diagnostics, not representative quality or Select qualification.
+recorded **8/8 correct with compact JSON vs. 6/8 with the original fold**.
+A follow-up that kept values inline while folding columns matched **8/8 with
+27.4% fewer provider prompt tokens** than compact JSON. Select matched 16/16
+baseline answers. These are small development diagnostics, not representative
+quality or Select qualification.
 
 ## Other integrations
 
@@ -464,6 +466,12 @@ unexecuted; it is retained, not scored as 0% accuracy or silently retried.
 See the [full method, failures and limits](docs/sdk-benchmarks-0.6.0.md),
 [frozen prompts and oracles](eval/research/sdk_quality_corpus.json), and
 [all-attempt results](eval/research/sdk_quality_results.json).
+
+A [follow-up on the same four JSON tasks](docs/sdk-benchmarks-0.6.0.md#column-only-folding-follow-up-2026-11-30)
+kept values inline while folding columns: **8/8 correct with 27.4% fewer
+provider-reported prompt tokens** than compact JSON. The original fold again
+scored 6/8. This was one model on exposed fixtures, not a new SDK default or a
+general accuracy claim.
 
 ### Lossless corpus counts
 
