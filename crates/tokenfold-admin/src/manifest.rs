@@ -2,9 +2,10 @@
 //! [`ReleaseManifest`] (see the crate root doc comment for why this is a local-file scheme
 //! rather than a live update server).
 
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, SignatureError, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::error::Error;
 
 /// A single release's verifiable metadata, as read from a local release-manifest file (JSON).
 ///
@@ -61,11 +62,19 @@ pub fn verify_manifest(
     let signature = Signature::from_bytes(&sig_bytes);
 
     let verifying_key = VerifyingKey::from_bytes(public_key_bytes)
-        .map_err(|e| format!("invalid ed25519 public key bytes: {e}"))?;
+        .map_err(|e| signature_error("invalid ed25519 public key bytes", e))?;
 
     verifying_key
         .verify(&message, &signature)
-        .map_err(|e| format!("signature verification failed: {e}"))
+        .map_err(|e| signature_error("signature verification failed", e))
+}
+
+fn signature_error(context: &str, error: SignatureError) -> String {
+    // signature 3 no longer includes the underlying cause in its Display output.
+    match error.source() {
+        Some(source) => format!("{context}: {error}: {source}"),
+        None => format!("{context}: {error}"),
+    }
 }
 
 /// Computes the SHA-256 of `binary_bytes` and compares it, case-insensitively, against
@@ -215,7 +224,10 @@ mod tests {
         chars[0] = if chars[0] == 'd' { 'e' } else { 'd' };
         manifest.sha256 = chars.into_iter().collect();
 
-        assert!(verify_manifest(&manifest, &verifying_key.to_bytes()).is_err());
+        assert_eq!(
+            verify_manifest(&manifest, &verifying_key.to_bytes()).unwrap_err(),
+            "signature verification failed: signature error: Verification equation was not satisfied"
+        );
     }
 
     #[test]
