@@ -39,7 +39,20 @@ jobs:
           cache-dependency-path: packages/tokenfold/package-lock.json
       - name: Python test and packaging tools
         run: python -m pip install -r python-tests/requirements-sdk.txt maturin build twine
-      - uses: PyO3/maturin-action@v1
+      - name: Build Linux wheel with bundled Maturin
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          WHEEL_TARGET: ${{ matrix.platform.target }}
+        run: |
+          # The image bundles Maturin, so the build doesn't fetch a release archive.
+          mkdir -p dist
+          docker run --rm --volume "$GITHUB_WORKSPACE:/io" --env CARGO_TARGET_DIR=/tmp/cargo-target \
+            ghcr.io/pyo3/maturin:v1.16.0@sha256:50bf2ff99eeff7b09332bad9baf4a5e925e2502304ae2f88f48ce8c06fd9957c \
+            build --release --locked --target "$WHEEL_TARGET" --compatibility manylinux2014 \
+            --interpreter /opt/python/cp312-cp312/bin/python --out dist -m crates/tokenfold-py/Cargo.toml
+      - if: runner.os != 'Linux'
+        uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.platform.target }}
           args: --release --locked --out dist -m crates/tokenfold-py/Cargo.toml
