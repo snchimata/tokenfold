@@ -154,9 +154,14 @@ jobs:
           name: sbom
           path: "**/*.cdx.json"
 
+  appimage:
+    name: appimage (anylinux-${{ matrix.arch }})
+    needs: [lint, test, security, golden-cross-platform, bench-regression, fidelity-smoke]
+    uses: ./.github/workflows/appimage-build.yml
+
   publish-github-release:
     name: publish-github-release
-    needs: [cross-compile, sbom, sdk-artifacts]
+    needs: [cross-compile, sbom, sdk-artifacts, appimage]
     runs-on: ubuntu-latest
     permissions:
       contents: write
