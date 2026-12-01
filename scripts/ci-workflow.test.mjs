@@ -90,6 +90,14 @@ test("required test, platform, binding, safety and fidelity lanes remain", () =>
   assert.match(job("eval-harness"), /python eval\/audit_quality_sample.py --check/);
 });
 
+test("Linux SDK wheels use pinned manylinux tooling without the release-archive installer", () => {
+  const sdk = readFileSync(new URL("../.github/workflows/sdk-artifacts.yml", import.meta.url), "utf8");
+  assert.match(sdk, /if: runner\.os == 'Linux'\s+shell: bash\s+env:[\s\S]*?ghcr\.io\/pyo3\/maturin:v[\d.]+@sha256:[a-f0-9]{64}/);
+  assert.match(sdk, /build --release --locked --target "\$WHEEL_TARGET" --compatibility manylinux2014/);
+  assert.match(sdk, /if: runner\.os != 'Linux'\s+uses: PyO3\/maturin-action@v1/);
+  assert.match(sdk, /python -m pip install --no-deps dist\/\*\.whl\s+python -m pytest python-tests -q/);
+});
+
 test("bounded hosted validation caps jobs and artifact retention without skipping checks", () => {
   for (const id of ["contextdoctor", "lint", "test", "windows-smoke", "linux-binaries", "node-api", "coverage", "golden-cross-platform", "security", "bench-smoke", "fidelity-smoke", "eval-harness"]) assert.match(job(id), /^    timeout-minutes: 10$/m);
   assert.equal((workflow.match(/^          retention-days: 1$/gm) ?? []).length, 2);
