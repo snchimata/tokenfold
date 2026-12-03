@@ -110,6 +110,14 @@ test("SDK jobs use their installed Rust toolchain instead of a runner alias", ()
   assert.ok(version.startsWith(`${channel}.`));
 });
 
+test("native npm publishing cannot silently fall back to a token", () => {
+  const publish = readFileSync(new URL("../.github/workflows/publish-packages.yml", import.meta.url), "utf8");
+  const npm = publish.slice(publish.indexOf("  publish-npm:"));
+  assert.match(npm, /id-token: write/);
+  assert.match(npm, /env -u NODE_AUTH_TOKEN NPM_CONFIG_USERCONFIG=\/dev\/null npm publish/);
+  assert.match(npm, /npm publish .*--provenance/);
+});
+
 test("bounded hosted validation caps jobs and artifact retention without skipping checks", () => {
   for (const id of ["contextdoctor", "lint", "test", "windows-smoke", "linux-binaries", "node-api", "coverage", "golden-cross-platform", "security", "bench-smoke", "fidelity-smoke", "eval-harness"]) assert.match(job(id), /^    timeout-minutes: 10$/m);
   assert.equal((workflow.match(/^          retention-days: 1$/gm) ?? []).length, 2);

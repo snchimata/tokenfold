@@ -312,6 +312,8 @@ jobs:
             local package="$2"
             if npm view "$name@$VERSION" version >/dev/null 2>&1; then
               echo "$name@$VERSION already exists; skipping"
+            elif [[ "$name" == @tokenfold/native-* ]]; then
+              env -u NODE_AUTH_TOKEN NPM_CONFIG_USERCONFIG=/dev/null npm publish "$package" --access public --provenance --loglevel=verbose
             else
               npm publish "$package" --access public --provenance
             fi
