@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Policy-learning proposals for tokenfold compression reports."
+readme = "README.md"
 keywords = ["llm", "tokens", "compression", "policy", "token-optimization"]
 categories = ["compression"]
 

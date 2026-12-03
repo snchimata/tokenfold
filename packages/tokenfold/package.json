@@ -1,7 +1,7 @@
 {
   "name": "tokenfold",
   "version": "0.6.1",
-  "description": "Native in-process token budget fitting for text and provider requests.",
+  "description": "LLM context compression and token-budget fitting for Node.js and TypeScript.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -18,6 +18,10 @@
     "tokenizer",
     "cli",
     "openai",
+    "anthropic",
+    "rag",
+    "retrieval",
+    "ai-agents",
     "json",
     "prompt-engineering",
     "mcp",

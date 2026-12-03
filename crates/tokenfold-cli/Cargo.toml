@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Portable CLI for token-aware compression of LLM payloads."
+readme = "README.md"
 keywords = ["cli", "llm", "compression", "tiktoken", "token-optimization"]
 categories = ["command-line-utilities", "compression"]
 

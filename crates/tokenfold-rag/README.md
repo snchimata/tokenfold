@@ -1,7 +1,26 @@
 # tokenfold-rag
 
-Deterministic pure-Rust BM25 retrieval over caller-published evidence. No embedding model,
+**Local BM25 retrieval for LLM context and caller-published evidence.**
+
+`tokenfold-rag` provides deterministic pure-Rust BM25 retrieval. No embedding model,
 vector database or network client is required.
+
+```sh
+cargo add tokenfold-rag
+```
+
+## Quick start
+
+```rust
+use tokenfold_rag::{Bm25Index, Chunk};
+
+let chunks = vec![Chunk { id: "payments".into(), text: "Payments listens on port 8443.".into() }];
+let index = Bm25Index::build(&chunks);
+let results = index.retrieve("payments port", 1);
+assert_eq!(results[0].id, "payments");
+```
+
+## Evidence and limits
 
 `Bm25Index` ranks caller-provided chunks. `EvidenceIndex::build` accepts an explicit list
 of hashes and a namespace from `tokenfold-core::RetrievalStore`; it does not enumerate the
@@ -16,3 +35,7 @@ No partial row is represented as a complete original.
 
 `vector::embed` is explicitly unavailable and returns an error. BM25 lexical matching is
 not a claim of semantic recall or live task-quality qualification.
+
+## Documentation
+
+[Rust API](https://docs.rs/tokenfold-rag) · [Tokenfold overview](https://github.com/snchimata/tokenfold) · [License](https://github.com/snchimata/tokenfold/blob/main/LICENSE)

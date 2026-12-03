@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 description = "Bounded BM25 search over authorized Tokenfold evidence."
 readme = "README.md"
+keywords = ["llm", "rag", "bm25", "retrieval", "search"]
 
 [dependencies]
 tokenfold-core = { version = "0.6.1", path = "../tokenfold-core" }

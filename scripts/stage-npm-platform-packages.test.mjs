@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 
 const root = resolve(import.meta.dirname, "..");
@@ -46,7 +46,13 @@ test("stages five exact-version platform packages with verified checksums", asyn
       const manifest = JSON.parse(await readFile(join(output, packageDirectory, "package.json")));
       assert.equal(manifest.version, version);
       assert.equal(manifest.publishConfig.provenance, true);
+      const readme = await readFile(join(output, packageDirectory, "README.md"), "utf8");
+      assert.match(readme, /npm install tokenfold/);
+      assert.match(readme, /platform-specific/i);
     }
+    const npm = process.env.npm_execpath ?? join(dirname(process.execPath), "node_modules/npm/bin/npm-cli.js");
+    const packed = JSON.parse(execFileSync(process.execPath, [npm, "pack", "--dry-run", "--json", "--ignore-scripts", join(output, "cli-linux-x64")], { cwd: root, encoding: "utf8" }));
+    assert.ok(packed[0].files.some(file => file.path === "README.md"));
     if (process.platform !== "win32") {
       const mode = (await stat(join(output, "cli-linux-x64", "bin", "tokenfold"))).mode;
       assert.notEqual(mode & 0o111, 0);

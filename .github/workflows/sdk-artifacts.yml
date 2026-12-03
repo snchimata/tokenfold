@@ -97,6 +97,7 @@ jobs:
           platform=$(node -p 'process.platform + "-" + process.arch')
           mkdir -p target/sdk-native target/sdk-native-stage
           cp "crates/tokenfold-node/npm/$platform/package.json" target/sdk-native-stage/
+          cp crates/tokenfold-node/npm/README.md target/sdk-native-stage/
           cp packages/tokenfold/native/tokenfold.node LICENSE target/sdk-native-stage/
           npm pack ./target/sdk-native-stage --pack-destination target/sdk-native
           python -c "import hashlib,pathlib; [(p.with_name(p.name+'.sha256').write_text(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+'\n')) for p in pathlib.Path('target/sdk-native').glob('*.tgz')]"

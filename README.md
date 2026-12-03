@@ -35,6 +35,9 @@
 > JSON, tool definitions, and grouped context into LLM requests. Coding-agent,
 > CLI, and proxy integrations use the same underlying Core engine.
 
+Tokenfold combines **LLM context compression**, token-budget fitting and optional
+query-aware selection, with receipts that keep accounting and safety decisions visible.
+
 ## Quick start
 
 ### Python SDK
@@ -187,7 +190,7 @@ CLI, MCP, proxy, and Rust are alternative entry points, not Python prerequisites
 | TypeScript / Node.js | `npm install tokenfold@0.6.1` | Native fitting; CLI utilities live under `tokenfold/cli` |
 | MCP | `tokenfold mcp serve` | Coding agents and editors; install the CLI first |
 | CLI | `cargo install tokenfold-cli` | Files, stdin, and shell workflows |
-| Proxy | `cargo install tokenfold-proxy` | Existing OpenAI-compatible clients |
+| Proxy | Build from the source checkout | Existing OpenAI-compatible clients |
 | Rust | `cargo add tokenfold-core` | Native embedding |
 
 ### TypeScript / Node.js
@@ -238,13 +241,12 @@ are available through `tokenfold filters list`.
 
 ### Drop-in proxy for OpenAI-compatible clients
 
-Start the local proxy once, then point an existing client at it. The proxy
+From a source checkout, start the local proxy, then point an existing client at it. The proxy
 forwards provider-shaped requests to your fixed upstream and applies Core's
 lossless transforms before forwarding.
 
 ```bash
-cargo install tokenfold-proxy
-tokenfold-proxy --upstream https://api.openai.com
+cargo run --release --locked -p tokenfold-proxy -- --upstream https://api.openai.com
 ```
 
 ```python
@@ -265,7 +267,7 @@ Works out-of-the-box with any client or framework that accepts a custom base URL
 <details>
 <summary><strong>Proxy routing, streaming, and stderr telemetry details</strong></summary>
 
-The proxy installs from source via Cargo and listens on `127.0.0.1:8787` by
+The proxy builds from the source checkout via Cargo and listens on `127.0.0.1:8787` by
 default (`--bind`; use `--allow-non-loopback-bind` to change that). Only
 chat-shaped JSON bodies (a non-empty `messages` array) are compressed on the
 passthrough path; anything else forwards untouched. Non-`GET /livez|/readyz|/health`

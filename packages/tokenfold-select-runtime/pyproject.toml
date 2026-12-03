@@ -6,10 +6,17 @@ build-backend = "setuptools.build_meta"
 name = "tokenfold-select-runtime"
 version = "0.6.1"
 requires-python = ">=3.12"
-description = "Explicit pinned offline resident Select v3 runtime"
+description = "Explicit local runtime for experimental Tokenfold LLM context selection"
+keywords = ["llm", "context", "token-optimization", "reranking", "retrieval", "ai-agents"]
 readme = "README.md"
 license-files = ["LICENSE", "NOTICE", "PROVENANCE.json"]
 license = "Apache-2.0"
+
+[project.urls]
+Homepage = "https://github.com/snchimata/tokenfold"
+Documentation = "https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration.md#explicit-select-provisioning-and-consent"
+Repository = "https://github.com/snchimata/tokenfold"
+Model = "https://huggingface.co/snchimata/tokenfold-select-v3"
 
 [tool.setuptools.packages.find]
 where = ["src"]

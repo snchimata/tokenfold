@@ -1,15 +1,41 @@
 # tokenfold for Node.js
 
-Fit text, structured data or a complete provider request to an input token ceiling.
+**Fit more LLM context into an input token budget, with an inspectable receipt.**
+
+Tokenfold is a TypeScript and Node.js SDK for token-aware LLM context fitting,
+JSON compression, grouped retrieval results and provider-shaped requests. Fit
+text, structured data or a complete provider request to an input token ceiling.
 The primary SDK runs Rust in-process through Node-API; it never spawns a CLI,
 downloads a model, sends a request or requires Python for Core fitting.
 
+[Quick start](#quick-start) · [Inputs and receipts](#inputs-and-receipts) · [Token accounting](#token-accounting-and-budgets) · [Select](#optional-tokenfold-select) · [CLI utilities](#cli-utilities) · [Documentation](#documentation)
+
+## Quick start
+
+Node.js 22 or newer is required. Install the package with its optional platform
+dependencies enabled:
+
 ```sh
-npm install tokenfold@0.6.1  # Node >=22; prebuilt native addon, no compiler needed
+npm install tokenfold
 ```
 
 ```ts
-import { fit, Tokenfold, ProviderCounter, type Context } from "tokenfold";
+import { fit } from "tokenfold";
+
+const result = await fit({ kind: "json_data", value: { answer: 42, source: "example" } }, { targetTokens: 32 });
+console.log(result.requireMet());
+console.log(result.receipt.toJSON());
+```
+
+`requireMet()` returns the payload only when the exact budget is met; otherwise
+it throws a budget error with the receipt. Fitting never sends a provider request.
+
+## Inputs and receipts
+
+Use caller-defined groups to organize retrieval, tool output or other context:
+
+```ts
+import { fit, type Context } from "tokenfold";
 
 const context: Context = {
   kind: "context",
@@ -31,7 +57,18 @@ or manual payload unwrapping are needed. `kind: "json_data"` renders compact JSO
 Text/Data/Context infer string results; provider inputs infer JSON-object results.
 Inputs are snapshotted at fit admission. Results have defensive payload snapshots,
 readonly camelCase receipt views, and canonical snake_case-only `receipt.toJSON()` /
-`Receipt.fromJSON(value)` wire objects.
+`Receipt.fromJSON(value)` wire objects. Structured folding uses a valid JSON
+representation with a Tokenfold-specific shape; decode it before passing it to
+a consumer that expects the original JSON value.
+
+### Example measurement
+
+On the [bundled 30-record API-response fixture](https://github.com/snchimata/tokenfold/blob/main/examples/api_response.json),
+balanced Core compression saved **63.9% of locally counted `o200k_base` tokens**
+while preserving the JSON value. This is one fixture, not a prediction of SDK fit
+savings, provider charges or model-answer quality. See the [benchmark details](https://github.com/snchimata/tokenfold#benchmark-highlights).
+
+## Token accounting and budgets
 
 The default bundled `o200k_base` encoding is exact for rendered text, not provider
 framing. `EncodingCounter("cl100k_base")` is also available. Custom counters have
@@ -46,10 +83,23 @@ and `requireFit()` to accept an in-budget estimate. Its status stays `indetermin
 `requireMet()` still rejects it. Unsupported provider shapes report unavailable.
 Reserve output tokens yourself before setting `targetTokens`; zero is valid.
 
+## Optional Tokenfold Select
+
 For optional experimental selection, create a reusable client with explicit local
 approval; annotation alone never permits dropping groups:
 
 ```ts
+import { Tokenfold, type Context } from "tokenfold";
+
+const context: Context = {
+  kind: "context",
+  query: "Which port does payments use?",
+  groups: [
+    { id: "instructions", content: "Use only the supplied evidence.", required: true },
+    { id: "payments", content: "The payments service listens on port 8443." },
+    { id: "notes", content: "Unrelated planning notes. ".repeat(40) },
+  ],
+};
 const client = new Tokenfold({
   select: { config: "/absolute/select-runtime.json", experimental: true },
   maxPendingScores: 32,
@@ -80,8 +130,10 @@ message contents. Unlisted/protected messages remain required; system/developer,
 latest-user and tool/multimodal safety constraints are checked natively. Initial
 selection is text-only and cannot establish semantic correctness.
 
+## Platforms and installation
+
 The Node >=22 prebuilt-addon target matrix is Linux GNU x64/arm64, macOS x64/arm64
-and Windows x64; all installed-artifact gates must pass before 0.6 publication. No browser/musl support is claimed. Install optional dependencies;
+and Windows x64. No browser/musl addon support is claimed. Install optional dependencies;
 a missing or mismatched native addon raises `InstallationError` with no global-binary
 fallback. The five `@tokenfold/native-*` packages are separate from CLI packages.
 For a source checkout: `npm ci`, `npm run build:native`, then `npm test` (set
@@ -100,6 +152,7 @@ npm install tokenfold
 ```ts
 import { compress, decode, inspect } from "tokenfold/cli";
 
+const input = new TextEncoder().encode('{"items":[1,2,3]}');
 const receipt = await inspect(input, { format: "json", preset: "balanced" });
 const { payload, report, text } = await compress(input, {
   format: "json",
@@ -119,24 +172,34 @@ validation. `compress` and `inspect` use the same versioned reader.
 Recoverable pruning is explicit and generic-JSON-only:
 
 ```ts
-import { compress, retrieve } from "tokenfold/cli";
+import { compress, decode, retrieve } from "tokenfold/cli";
 
+const feed = new TextEncoder().encode(JSON.stringify({
+  items: Array.from({ length: 50 }, (_, i) => ({ id: i, message: `Routine event ${i} `.repeat(80) })),
+}));
 const result = await compress(feed, {
   format: "json",
   targetTokens: 2_000,
   pruning: {
-    keepRatio: 0.35,
-    preservePaths: ["meta"],
+    keepRatio: 0.05,
     retrievalStore: ".tokenfold/retrieve",
   },
 });
-const marker = JSON.parse(result.text).items.find((item) => item.$tf_ref);
-const original = await retrieve(marker, { retrievalStore: ".tokenfold/retrieve" });
+const json = new TextDecoder().decode(await decode(result.payload));
+const items = (JSON.parse(json) as { items: Array<Record<string, unknown>> }).items;
+const marker = items.find((item) => item.$tf_ref);
+if (marker) {
+  const original = await retrieve(marker, { retrievalStore: ".tokenfold/retrieve" });
+  console.log(original);
+}
 ```
 
 Explicit TOON output is verified before emission and restored with `decode`:
 
 ```ts
+import { compress, decode } from "tokenfold/cli";
+
+const input = new TextEncoder().encode('{"items":[1,2,3]}');
 const encoded = await compress(input, { format: "json", encoding: "toon" });
 const jsonBytes = await decode(encoded.payload, { from: "toon" });
 ```
@@ -148,5 +211,11 @@ Default JSON preserves insertion order; explicit folded JSON may normalize per-o
 key order. Safe integral floats and signed zero normalize lexically; opaque text is
 byte-preserved. Some long valid inputs cause typed AccountingError from the pinned
 tokenizer, possibly with a native panic diagnostic; there is no heuristic/zero fallback.
-See the [migration guide](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration.md)
+## Documentation
+
+See the [full README and fixture-backed benchmarks](https://github.com/snchimata/tokenfold),
+[TypeScript examples](https://github.com/snchimata/tokenfold/tree/main/examples), and
+[migration guide](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration.md)
 for explicit provisioning, construction-time sidecar groups, and accounting limits.
+Tokenfold does not promise a particular token reduction, provider bill, or model
+answer quality. Licensed under [Apache-2.0](https://github.com/snchimata/tokenfold/blob/main/LICENSE).
