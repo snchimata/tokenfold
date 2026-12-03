@@ -68,6 +68,24 @@ balanced Core compression saved **63.9% of locally counted `o200k_base` tokens**
 while preserving the JSON value. This is one fixture, not a prediction of SDK fit
 savings, provider charges or model-answer quality. See the [benchmark details](https://github.com/snchimata/tokenfold#benchmark-highlights).
 
+### Downstream answer correctness
+
+In a follow-up on four exposed tasks with two attempts each using one hosted model,
+we compared the same questions and exact-answer checks across three JSON representations:
+
+| Representation | Correct answers | Provider-reported prompt tokens |
+| --- | ---: | ---: |
+| Compact JSON | 8/8 | 24,496 |
+| Original fold (dictionary where applicable) | 6/8 | 16,600 |
+| Column-only fold (values inline) | **8/8** | **17,784** |
+
+Column-only folding matched the compact baseline's 8/8 answers with **27.4%** fewer
+provider-reported prompt tokens. It used a custom CLI configuration, **not the SDK default**.
+These are eight attempts on four known tasks, not eight independent tasks or a
+general accuracy guarantee. Provider prompt tokens include the full messages and
+are not billing savings. The original fold's two incorrect answers are retained
+in the [method, results and reproduction details](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-benchmarks-0.6.0.md#column-only-folding-follow-up-2026-11-30).
+
 ## Token accounting and budgets
 
 The default bundled `o200k_base` encoding is exact for rendered text, not provider
