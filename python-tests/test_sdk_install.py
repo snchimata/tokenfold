@@ -56,12 +56,16 @@ def test_installed_precise_typing_fixtures(tmp_path):
     assert diagnostics["summary"]["warningCount"] == 0
 
 
-def test_lightweight_select_extra_is_exact_and_no_ml_dependencies():
+def test_lightweight_select_extra_allows_compatible_patches_and_no_ml_dependencies():
     distribution = importlib.metadata.distribution("tokenfold")
     requires = distribution.requires or []
     assert len(requires) == 1
     requirement, marker = requires[0].split(";")
-    assert requirement.strip() == "tokenfold-select-runtime==0.6.0"
+    from packaging.requirements import Requirement
+    parsed = Requirement(requirement.strip())
+    assert parsed.name == "tokenfold-select-runtime"
+    assert all(v in parsed.specifier for v in ("0.6.0", "0.6.1", "0.6.99"))
+    assert all(v not in parsed.specifier for v in ("0.5.9", "0.7.0"))
     assert marker.replace("'", '"').strip() == 'extra == "select"'
 
 

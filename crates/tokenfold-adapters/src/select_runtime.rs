@@ -176,7 +176,12 @@ impl SelectRuntimeConfig {
             ]
             .iter()
             .any(|s| !hash(s))
-            || a.runtime_version != "0.6.0"
+            || a.runtime_version.is_empty()
+            || a.runtime_version.len() > 128
+            || !a
+                .runtime_version
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'+' | b'_'))
             || a.approved_by.trim().is_empty()
             || a.approved_by.len() > 256
             || !matches!(
@@ -198,8 +203,8 @@ impl SelectRuntimeConfig {
             revision: self.0.revision.clone(),
             manifest_hash: self.0.manifest_sha256.clone(),
             runtime_id: format!(
-                "tokenfold-select-runtime/0.6.0:{}",
-                self.0.runtime_source_sha256
+                "tokenfold-select-runtime/{}:{}",
+                self.0.runtime_version, self.0.runtime_source_sha256
             ),
             device: self.0.device.clone(),
             precision: self.0.precision.clone(),

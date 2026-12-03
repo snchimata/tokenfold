@@ -43,8 +43,8 @@ dependencies themselves. `warmup()` only loads that configured runtime; import a
 already-fitting Core requests never start it. Provisioning the optional runtime and
 acquiring its pinned local model are separate explicit setup actions.
 
-Install with `pip install tokenfold==0.6.0`. The exact
-`tokenfold[select]` extra adds only `tokenfold-select-runtime==0.6.0`, not ML packages.
+Install with `pip install tokenfold==0.6.1`. The
+`tokenfold[select]` extra adds only a compatible `tokenfold-select-runtime` 0.6.x, not ML packages.
 Prebuilt targets: Linux GNU x64/arm64, macOS x64/arm64, Windows x64, gated by installed
 artifact CI before release. See the [migration guide](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration.md)
 for provisioning, grouping recipes and queue/cold-start limits. The pinned tokenizer

@@ -43,7 +43,7 @@ Python >=3.12. Install the current SDK release; the base workflow needs no
 repository checkout, model, GPU, or ML framework:
 
 ```bash
-python -m pip install "tokenfold==0.6.0"
+python -m pip install "tokenfold==0.6.1"
 ```
 
 <a id="native-sdk-fitting"></a>
@@ -78,7 +78,7 @@ An exact encoding count is not an exact provider-framing or billing count.
 Explicit best-effort can accept an estimate without calling it exact.
 
 See the [Python example](examples/sdk_fit.py), [migration guide](docs/sdk-migration.md),
-and [validation status](docs/sdk-validation-0.6.0.md). Advanced compression lives
+and [0.6.0 validation status](docs/sdk-validation-0.6.0.md). Advanced compression lives
 under `tokenfold.lowlevel`.
 
 For callers using the lower-level compression API, import it from
@@ -183,8 +183,8 @@ CLI, MCP, proxy, and Rust are alternative entry points, not Python prerequisites
 
 | Interface | Install / setup | Primary use case |
 | --- | --- | --- |
-| Python | `python -m pip install "tokenfold==0.6.0"` | Native fitting SDK; start above |
-| TypeScript / Node.js | `npm install tokenfold@0.6.0` | Native fitting; CLI utilities live under `tokenfold/cli` |
+| Python | `python -m pip install "tokenfold==0.6.1"` | Native fitting SDK; start above |
+| TypeScript / Node.js | `npm install tokenfold@0.6.1` | Native fitting; CLI utilities live under `tokenfold/cli` |
 | MCP | `tokenfold mcp serve` | Coding agents and editors; install the CLI first |
 | CLI | `cargo install tokenfold-cli` | Files, stdin, and shell workflows |
 | Proxy | `cargo install tokenfold-proxy` | Existing OpenAI-compatible clients |
@@ -196,7 +196,7 @@ Node >=22. Install the published SDK package. Core fitting runs in-process;
 the base install needs neither Python nor a source build:
 
 ```sh
-npm install tokenfold@0.6.0
+npm install tokenfold@0.6.1
 ```
 
 See the [Node example](examples/sdk_fit.mjs) and

@@ -11,6 +11,44 @@ struct Fixture {
     root: PathBuf,
     config: SelectRuntimeConfig,
 }
+
+#[test]
+fn compatible_runtime_versions_keep_approval_and_report_actual_version() {
+    let fixture = Fixture::new("normal", 3000);
+    let mut approval: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fixture.root.join("approval.json")).unwrap())
+            .unwrap();
+    for version in ["0.6.0", "0.6.1", "0.6.2", "1.0.0"] {
+        approval["runtime_version"] = json!(version);
+        let config =
+            SelectRuntimeConfig::from_json(&serde_json::to_vec(&approval).unwrap()).unwrap();
+        assert!(
+            config
+                .scorer_info()
+                .runtime_id
+                .starts_with(&format!("tokenfold-select-runtime/{version}:"))
+        );
+        if matches!(version, "0.6.0" | "0.6.1") {
+            let dispatcher = ScorerDispatcher::new(config, QueuePolicy::default()).unwrap();
+            let completion = submit(&dispatcher, "normal").wait();
+            assert_eq!(completion.outcome.unwrap()[0].score, 1.25);
+            assert!(
+                completion
+                    .scorer
+                    .runtime_id
+                    .starts_with(&format!("tokenfold-select-runtime/{version}:"))
+            );
+            dispatcher.close();
+        }
+    }
+    for version in ["", "0.6.1\nforged", &"a".repeat(129)] {
+        approval["runtime_version"] = json!(version);
+        assert!(SelectRuntimeConfig::from_json(&serde_json::to_vec(&approval).unwrap()).is_err());
+    }
+    approval["runtime_version"] = json!("0.6.0");
+    approval["runtime_source_sha256"] = json!("0".repeat(64));
+    assert!(SelectRuntimeConfig::from_json(&serde_json::to_vec(&approval).unwrap()).is_err());
+}
 impl Fixture {
     fn new(mode: &str, startup: u64) -> Self {
         Self::with_inference(mode, startup, 1000)
@@ -64,7 +102,7 @@ impl Fixture {
         let python = PathBuf::from(String::from_utf8(python.stdout).unwrap().trim())
             .canonicalize()
             .unwrap();
-        let value = json!({"python_executable":python,"python_sha256":hex_sha256(&std::fs::read(&python).unwrap()),"runtime_source":source,"runtime_source_sha256":hex_sha256(&data),"runtime_version":"0.6.0","bundle":root,"manifest_sha256":hex_sha256(&manifest),"revision":revision,"device":"cpu","precision":"fp32","approved_by":"test","scratch_root":root,"startup_timeout_ms":startup,"inference_timeout_ms":inference,"cleanup_timeout_ms":100});
+        let value = json!({"python_executable":python,"python_sha256":hex_sha256(&std::fs::read(&python).unwrap()),"runtime_source":source,"runtime_source_sha256":hex_sha256(&data),"runtime_version":"0.6.1","bundle":root,"manifest_sha256":hex_sha256(&manifest),"revision":revision,"device":"cpu","precision":"fp32","approved_by":"test","scratch_root":root,"startup_timeout_ms":startup,"inference_timeout_ms":inference,"cleanup_timeout_ms":100});
         std::fs::write(
             root.join("approval.json"),
             serde_json::to_vec(&value).unwrap(),

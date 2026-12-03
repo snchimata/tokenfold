@@ -186,7 +186,7 @@ def runtime(tmp_path):
     manifest = json.dumps({"revision": "a" * 64}).encode()
     (tmp_path / "ettin-manifest.json").write_bytes(manifest)
     python = Path(sys.executable).absolute()
-    approval = dict(python_executable=str(python), python_sha256=hashlib.sha256(python.read_bytes()).hexdigest(), runtime_source=str(source), runtime_source_sha256=hashlib.sha256(digest).hexdigest(), runtime_version="0.6.0", bundle=str(tmp_path), manifest_sha256=hashlib.sha256(manifest).hexdigest(), revision="a"*64, device="cpu", precision="fp32", approved_by="test", scratch_root=str(tmp_path), startup_timeout_ms=3000, inference_timeout_ms=5000, cleanup_timeout_ms=100)
+    approval = dict(python_executable=str(python), python_sha256=hashlib.sha256(python.read_bytes()).hexdigest(), runtime_source=str(source), runtime_source_sha256=hashlib.sha256(digest).hexdigest(), runtime_version="0.6.1", bundle=str(tmp_path), manifest_sha256=hashlib.sha256(manifest).hexdigest(), revision="a"*64, device="cpu", precision="fp32", approved_by="test", scratch_root=str(tmp_path), startup_timeout_ms=3000, inference_timeout_ms=5000, cleanup_timeout_ms=100)
     config = tmp_path / "approval.json"
     config.write_text(json.dumps(approval))
     yield tf.SelectRuntime(config, experimental=True), tmp_path

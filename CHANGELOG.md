@@ -3,6 +3,20 @@
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-03
+
+- Update security-sensitive dependencies for RustSec advisories while preserving
+  signature verification behavior.
+- Add x86-64 and ARM64 Linux AppImage builds and per-target CLI SBOMs to the
+  release workflow; checksums are provided, but artifacts are not signed.
+- Repair the npm native-package bootstrap and improve SDK build and installed
+  artifact checks; refresh SDK examples and benchmark documentation.
+- Align Cargo, Python, npm and their platform packages at 0.6.1. Existing approved
+  0.6.0 Select runtimes remain supported; the Python extra permits compatible 0.6.x
+  versions. The host checks protocol compatibility rather than pinning the runtime
+  version; changed runtime bytes require new approval. Select remains unqualified
+  and opt-in.
+
 ## [0.6.0] - 2026-11-10
 
 - Replace primary Python/Node APIs with native, offline `fit`, typed inputs/results,
