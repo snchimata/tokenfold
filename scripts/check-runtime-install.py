@@ -20,7 +20,7 @@ sys.addaudithook(offline)
 import tokenfold_select_runtime as runtime
 
 distribution = importlib.metadata.distribution("tokenfold-select-runtime")
-assert runtime.__version__ == distribution.version == "0.6.0"
+assert runtime.__version__ == distribution.version == "0.6.1"
 assert "site-packages" in runtime.__file__
 assert not distribution.requires
 assert distribution.metadata["Requires-Python"] == ">=3.12"

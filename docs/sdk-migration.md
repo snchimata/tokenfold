@@ -1,7 +1,7 @@
 # Migrating to the 0.6 SDK
 
-Install with `pip install tokenfold==0.6.0` (Python >=3.12) or
-`npm install tokenfold@0.6.0` (Node >=22). For source development,
+Install with `pip install tokenfold==0.6.1` (Python >=3.12) or
+`npm install tokenfold@0.6.1` (Node >=22). For source development,
 build a Python wheel with `maturin build --release --locked -m crates/tokenfold-py/Cargo.toml`;
 install that wheel into a fresh Python >=3.12 environment. Node requires >=22:
 developers run `npm ci`, `npm run build:native`, `npm test` in `packages/tokenfold`.
@@ -9,6 +9,11 @@ Registry installs use prebuilt addons, with no install-time compiler or Python
 requirement for Node Core. Targets are Linux GNU x64/arm64, macOS x64/arm64 and
 Windows x64; hosted installed-artifact checks must pass before release. No browser
 or Linux musl addon support is claimed (the separate CLI has static musl binaries).
+
+The Python `select` extra accepts runtime 0.6.x rather than requiring the SDK's
+exact patch version. An existing approved 0.6.0 runtime can be used unchanged;
+upgrading the runtime changes its pinned source and requires a new approval.
+The host validates the worker protocol and keeps the existing integrity checks.
 
 ## Fit, then check, then decide whether to send
 

@@ -47,6 +47,7 @@ def main():
     for platform in PLATFORMS:
         filename = f'tokenfold-native-{platform}-0.6.0.tgz'
         manifest = json.loads((root / f'crates/tokenfold-node/npm/{platform}/package.json').read_text())
+        manifest['version'] = '0.6.0'
         expected_repository = {'type': 'git', 'url': 'git+https://github.com/snchimata/tokenfold.git',
                                'directory': f'crates/tokenfold-node/npm/{platform}'}
         if manifest.get('repository') != expected_repository:

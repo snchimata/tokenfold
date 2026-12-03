@@ -19,7 +19,7 @@ export function runtimeFixture(t) {
   }
   const manifest = Buffer.from(JSON.stringify({revision:'a'.repeat(64)}));
   writeFileSync(join(root,'ettin-manifest.json'),manifest); writeFileSync(join(root,'mode'),'normal');
-  const approval = {python_executable:resolve(python),python_sha256:hash(readFileSync(python)),runtime_source:source,runtime_source_sha256:hash(Buffer.concat(chunks)),runtime_version:'0.6.0',bundle:root,manifest_sha256:hash(manifest),revision:'a'.repeat(64),device:'cpu',precision:'fp32',approved_by:'test',scratch_root:root,startup_timeout_ms:3000,inference_timeout_ms:5000,cleanup_timeout_ms:100};
+  const approval = {python_executable:resolve(python),python_sha256:hash(readFileSync(python)),runtime_source:source,runtime_source_sha256:hash(Buffer.concat(chunks)),runtime_version:'0.6.1',bundle:root,manifest_sha256:hash(manifest),revision:'a'.repeat(64),device:'cpu',precision:'fp32',approved_by:'test',scratch_root:root,startup_timeout_ms:3000,inference_timeout_ms:5000,cleanup_timeout_ms:100};
   const config = join(root,'approval.json');writeFileSync(config,JSON.stringify(approval));
   t.after(()=>{
     if(existsSync(join(root,'pids'))) for(const line of readFileSync(join(root,'pids'),'utf8').trim().split('\n')) {

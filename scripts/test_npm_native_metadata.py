@@ -13,6 +13,7 @@ class NativeMetadataTest(unittest.TestCase):
     def test_metadata_only_repack_is_deterministic_and_rejects_unexpected_inputs(self):
         manifest = json.loads((Path(__file__).resolve().parents[1] /
                                'crates/tokenfold-node/npm/win32-x64/package.json').read_text())
+        manifest['version'] = '0.6.0'
         self.assertIn('repository', manifest)
         original = copy.deepcopy(manifest)
         del original['repository']

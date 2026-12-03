@@ -42,7 +42,7 @@ class ReadmeLayout(unittest.TestCase):
         self.assertEqual(depth, 0)
 
     def test_fit_onboarding_and_migration_are_visible(self):
-        for text in ('tokenfold==0.6.0', 'Python >=3.12', 'from tokenfold import Data, fit', 'require_met()',
+        for text in ('tokenfold==0.6.1', 'Python >=3.12', 'from tokenfold import Data, fit', 'require_met()',
                      'docs/sdk-migration.md', 'tokenfold-select-runtime'):
             self.assertIn(text, self.text)
         visible = re.sub(r'\]\([^)]+\)', ']', self.text)
@@ -58,7 +58,7 @@ class ReadmeLayout(unittest.TestCase):
     def test_python_first_release_tracks_are_separate(self):
         published = self.text.split('### Python SDK\n', 1)[1]
         published, fitting = published.split('### Python fit workflow\n', 1)
-        self.assertIn('python -m pip install "tokenfold==0.6.0"', published)
+        self.assertIn('python -m pip install "tokenfold==0.6.1"', published)
         self.assertIn('from tokenfold import Data, fit', fitting)
         self.assertIn('from tokenfold.lowlevel import InputFormat, compress, decode', self.text)
         self.assertNotIn('Path(', published)
@@ -72,7 +72,7 @@ class ReadmeLayout(unittest.TestCase):
         self.assertNotIn('checkout preview', self.text.lower())
 
     def test_node_sdk_quickstart_uses_the_published_in_process_package(self):
-        self.assertIn('npm install tokenfold@0.6.0', self.text)
+        self.assertIn('npm install tokenfold@0.6.1', self.text)
         self.assertIn('Core fitting runs in-process', self.text)
         self.assertNotIn('native fitting uses the SDK build', self.text)
 

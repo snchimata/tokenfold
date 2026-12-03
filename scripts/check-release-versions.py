@@ -40,7 +40,9 @@ def check(root: Path) -> str:
                 and any(isinstance(t, ast.Name) and t.id == "__version__" for t in n.targets)) == version
     python = toml("crates/tokenfold-py/pyproject.toml")["project"]
     assert python["dynamic"] == ["version"]
-    assert python["optional-dependencies"]["select"] == [f"tokenfold-select-runtime=={version}"]
+    major, minor, _ = version.split(".")
+    assert python["optional-dependencies"]["select"] == [
+        f"tokenfold-select-runtime>={major}.{minor}.0,<{major}.{int(minor) + 1}.0"]
     return version
 
 
