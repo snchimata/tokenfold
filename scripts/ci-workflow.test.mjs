@@ -98,6 +98,18 @@ test("Linux SDK wheels use pinned manylinux tooling without the release-archive 
   assert.match(sdk, /python -m pip install --no-deps dist\/\*\.whl\s+python -m pytest python-tests -q/);
 });
 
+test("SDK jobs use their installed Rust toolchain instead of a runner alias", () => {
+  const sdk = readFileSync(new URL("../.github/workflows/sdk-artifacts.yml", import.meta.url), "utf8");
+  const version = sdk.match(/^  RUSTUP_TOOLCHAIN: ([\d.]+)$/m)?.[1];
+  assert.ok(version, "SDK workflow must select the installed toolchain");
+  const installed = [...sdk.matchAll(/uses: dtolnay\/rust-toolchain@([\d.]+)/g)];
+  assert.equal(installed.length, 2);
+  assert.ok(installed.every(match => match[1] === version));
+  const workspace = readFileSync(new URL("../rust-toolchain.toml", import.meta.url), "utf8");
+  const channel = workspace.match(/^channel = "([\d.]+)"$/m)?.[1];
+  assert.ok(version.startsWith(`${channel}.`));
+});
+
 test("bounded hosted validation caps jobs and artifact retention without skipping checks", () => {
   for (const id of ["contextdoctor", "lint", "test", "windows-smoke", "linux-binaries", "node-api", "coverage", "golden-cross-platform", "security", "bench-smoke", "fidelity-smoke", "eval-harness"]) assert.match(job(id), /^    timeout-minutes: 10$/m);
   assert.equal((workflow.match(/^          retention-days: 1$/gm) ?? []).length, 2);
