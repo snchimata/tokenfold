@@ -21,6 +21,9 @@ import tokenfold_select_runtime as runtime
 
 distribution = importlib.metadata.distribution("tokenfold-select-runtime")
 assert runtime.__version__ == distribution.version == "0.6.1"
+assert distribution.metadata.get_payload().startswith("# Tokenfold Select runtime")
+assert "retrieval" in distribution.metadata["Keywords"]
+assert "Repository, https://github.com/snchimata/tokenfold" in distribution.metadata.get_all("Project-URL")
 assert "site-packages" in runtime.__file__
 assert not distribution.requires
 assert distribution.metadata["Requires-Python"] == ">=3.12"

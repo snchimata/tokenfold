@@ -30,10 +30,12 @@ test('fresh packed install outside checkout: native Core, fake worker, missing a
     const platform=`${process.platform}-${process.arch}`;
     const stage=join(temp,'native');mkdirSync(stage);
     copyFileSync(join(root,'crates/tokenfold-node/npm',platform,'package.json'),join(stage,'package.json'));
+    copyFileSync(join(root,'crates/tokenfold-node/npm/README.md'),join(stage,'README.md'));
     copyFileSync(join(facade,'native/tokenfold.node'),join(stage,'tokenfold.node'));
     copyFileSync(join(root,'LICENSE'),join(stage,'LICENSE'));
     const nativePack=pack(stage),sdkPack=pack(facade);
     assert.ok(nativePack.files.some(f=>f.path==='LICENSE'));
+    assert.ok(nativePack.files.some(f=>f.path==='README.md'));
     assert.equal(sdkPack.files.some(f=>f.path.endsWith('.node')),false);
     assert.ok(sdkPack.files.some(f=>f.path==='dist/index.d.ts'));
     const install=join(temp,'installed');mkdirSync(install);

@@ -1,4 +1,4 @@
-# SDK 0.6.0 benchmark follow-up - 2026-11-10
+# SDK 0.6.0 benchmark follow-ups
 
 **Development-only; Select remains unqualified.** These are local/development
 observations, not representative accuracy, noninferiority, production readiness,
@@ -6,8 +6,8 @@ or a controlled before/after SDK speed comparison.
 
 ## Downstream answers, not answer retention
 
-We froze four exposed repository JSON tasks and eight hand-authored synthetic
-Select tasks before hosted answers. Two repetitions reversed baseline/candidate
+On November 10, we froze four exposed repository JSON tasks and eight hand-authored
+synthetic Select tasks before hosted answers. Two repetitions reversed baseline/candidate
 order, using temperature 0 and seed 271. This is **12 distinct tasks**, not 24
 independent tasks. No judge model or generated code was executed: one final JSON
 object had to match the predeclared oracle, including recursive value types.
@@ -113,6 +113,43 @@ Fresh local checks on Windows x64, Rust 1.98, Python 3.12 and Node 22 passed:
 not cross-platform or exact-head hosted CI receipts. Initial test runs lacked
 Pyright and explicit CLI/Python test paths; those failures were retained and
 resolved by supplying the existing test prerequisites, without product edits.
+
+## Column-only folding follow-up (2026-11-30)
+
+We reran the same four exposed JSON tasks twice per arm on the same NVIDIA
+model ID and provider, with the same questions, instructions and typed grading.
+The third arm kept the column layout but expanded dictionary references inline.
+Only the account fixture had a dictionary, so the other three revised inputs
+were byte-identical to the original folded inputs. All four column-only inputs
+decoded to the original JSON values before dispatch.
+
+| Representation | Correct replies | Provider prompt tokens | Reduction vs. compact |
+| --- | ---: | ---: | ---: |
+| Compact JSON | 8/8 | 24,496 | — |
+| Original fold (columns + dictionary when applicable) | 6/8 | 16,600 | 32.2% |
+| Column-only fold (values inline) | **8/8** | **17,784** | **27.4%** |
+
+The original fold again returned `team`, 25 seats for account `1017` on both
+attempts. Column-only folding returned `free`, 1 seat both times and used 2,392
+prompt tokens per attempt versus 2,990 for compact JSON (20.0% fewer). This
+supports keeping values inline for this fixture; it does not establish how the
+model misread the original, or generalize to new tasks or models.
+
+All 24 quality calls and one separate connectivity probe completed, with no
+retry, fallback, BYOK or nonzero reported charge. Compact and column-only each
+reported 4,336 cached prompt tokens; the original fold reported 8,672. Token
+reductions are not dollar savings. See the [follow-up request hashes, raw replies
+and usage](../eval/research/sdk_quality_columns_only_followup.json).
+
+The CLI reproduced all four tested payloads from their compact JSON inputs
+(excluding the final newline), using `tokenfold compress --format json --config columns.toml`:
+
+```toml
+[compression]
+disabled = ["json_value_dict"]
+```
+
+The SDK gained no new option or default from this experiment.
 
 ## Evidence and reproduction
 

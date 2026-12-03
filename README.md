@@ -35,6 +35,9 @@
 > JSON, tool definitions, and grouped context into LLM requests. Coding-agent,
 > CLI, and proxy integrations use the same underlying Core engine.
 
+Tokenfold combines **LLM context compression**, token-budget fitting and optional
+query-aware selection, with receipts that keep accounting and safety decisions visible.
+
 ## Quick start
 
 ### Python SDK
@@ -168,9 +171,11 @@ is a 50-record CHANGELOG measurement without a versioned source fixture; it was
 not reproduced in the SDK rerun and is not used in the headline.
 
 The [saved downstream-answer diagnostic](#sdk-downstream-answer-diagnostic)
-recorded **8/8 correct baseline answers vs. 6/8 with folded JSON**; Select matched
-16/16 baseline answers on eight synthetic tasks with two trials each. These are
-small development diagnostics, not representative quality or Select qualification.
+recorded **8/8 correct with compact JSON vs. 6/8 with the original fold**.
+A follow-up using column-only folding with values inline matched **8/8** with
+**27.4% fewer provider prompt tokens** than compact JSON. Select matched 16/16
+baseline answers on eight synthetic tasks with two trials each. These are small
+development diagnostics, not representative quality or Select qualification.
 
 ## Other integrations
 
@@ -187,7 +192,7 @@ CLI, MCP, proxy, and Rust are alternative entry points, not Python prerequisites
 | TypeScript / Node.js | `npm install tokenfold@0.6.1` | Native fitting; CLI utilities live under `tokenfold/cli` |
 | MCP | `tokenfold mcp serve` | Coding agents and editors; install the CLI first |
 | CLI | `cargo install tokenfold-cli` | Files, stdin, and shell workflows |
-| Proxy | `cargo install tokenfold-proxy` | Existing OpenAI-compatible clients |
+| Proxy | Build from the source checkout | Existing OpenAI-compatible clients |
 | Rust | `cargo add tokenfold-core` | Native embedding |
 
 ### TypeScript / Node.js
@@ -238,13 +243,12 @@ are available through `tokenfold filters list`.
 
 ### Drop-in proxy for OpenAI-compatible clients
 
-Start the local proxy once, then point an existing client at it. The proxy
+From a source checkout, start the local proxy, then point an existing client at it. The proxy
 forwards provider-shaped requests to your fixed upstream and applies Core's
 lossless transforms before forwarding.
 
 ```bash
-cargo install tokenfold-proxy
-tokenfold-proxy --upstream https://api.openai.com
+cargo run --release --locked -p tokenfold-proxy -- --upstream https://api.openai.com
 ```
 
 ```python
@@ -265,7 +269,7 @@ Works out-of-the-box with any client or framework that accepts a custom base URL
 <details>
 <summary><strong>Proxy routing, streaming, and stderr telemetry details</strong></summary>
 
-The proxy installs from source via Cargo and listens on `127.0.0.1:8787` by
+The proxy builds from the source checkout via Cargo and listens on `127.0.0.1:8787` by
 default (`--bind`; use `--allow-non-loopback-bind` to change that). Only
 chat-shaped JSON bodies (a non-empty `messages` array) are compressed on the
 passthrough path; anything else forwards untouched. Non-`GET /livez|/readyz|/health`
@@ -464,6 +468,13 @@ unexecuted; it is retained, not scored as 0% accuracy or silently retried.
 See the [full method, failures and limits](docs/sdk-benchmarks-0.6.0.md),
 [frozen prompts and oracles](eval/research/sdk_quality_corpus.json), and
 [all-attempt results](eval/research/sdk_quality_results.json).
+
+A [follow-up on the same four exposed JSON tasks](docs/sdk-benchmarks-0.6.0.md#column-only-folding-follow-up-2026-11-30)
+kept values inline while folding columns: **8/8 correct with 27.4% fewer
+provider-reported prompt tokens** than compact JSON. Compact JSON also scored
+8/8; the original fold again scored 6/8. This used two attempts per task and
+one hosted model, a custom CLI configuration and no new SDK default. It is not
+a general accuracy, billing or model-quality claim.
 
 ### Lossless corpus counts
 

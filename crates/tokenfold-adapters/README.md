@@ -1,6 +1,17 @@
 # tokenfold-adapters
 
-Explicit provider-wire adapters for Tokenfold. No provider SDK or model runtime is required.
+**Provider-wire adapters and context-selection primitives for Tokenfold.**
+
+`tokenfold-adapters` adds explicit OpenAI- and Anthropic-shaped request handling,
+tool-result compression, deduplication and experimental selection to the Rust
+compression engine. No provider SDK, bundled model or automatic network call is
+required. Callers control which policies are enabled.
+
+```sh
+cargo add tokenfold-adapters tokenfold-core
+```
+
+## Capabilities
 
 - `compress_for` and `verify_shape_parity`: OpenAI/Anthropic wire-shape checks.
 - `observation`: opt-in OpenAI tool-result JSON compression with envelope validation,
@@ -27,11 +38,18 @@ JSON value preservation does not promise preservation of original JSON whitespac
 use tokenfold_adapters::{compress_for, AdapterFormat};
 use tokenfold_core::CompressionPolicy;
 
+fn main() -> Result<(), tokenfold_core::TokenFoldError> {
 let policy = CompressionPolicy::builder().build()?;
 let result = compress_for(AdapterFormat::OpenAiChat,
     br#"{"messages":[{"role":"user","content":"Hello"}]}"#, &policy)?;
-# Ok::<(), tokenfold_core::TokenFoldError>(())
+println!("{} bytes", result.bytes.len());
+Ok(())
+}
 ```
 
 Experimental helpers have not established live task-quality or cache non-inferiority.
 Do not silently substitute them for default presets.
+
+## Documentation
+
+[Rust API](https://docs.rs/tokenfold-adapters) · [Tokenfold overview](https://github.com/snchimata/tokenfold) · [Select setup](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration.md#explicit-select-provisioning-and-consent) · [License](https://github.com/snchimata/tokenfold/blob/main/LICENSE)

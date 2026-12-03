@@ -4,12 +4,12 @@ build-backend = "maturin"
 
 [project]
 name = "tokenfold"
-description = "Token-compression toolkit for LLM payloads (Python binding over the tokenfold-core Rust crate)"
+description = "Offline LLM context compression and token-budget fitting for Python"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-keywords = ["llm", "tokens", "compression", "tokenizer", "openai", "json", "prompt-engineering", "cli", "token-optimization"]
+keywords = ["llm", "tokens", "compression", "tokenizer", "openai", "anthropic", "json", "rag", "retrieval", "context-window", "prompt-engineering", "cli", "token-optimization"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -23,6 +23,12 @@ classifiers = [
     "Topic :: Text Processing",
 ]
 dynamic = ["version"]
+
+[project.urls]
+Homepage = "https://github.com/snchimata/tokenfold"
+Documentation = "https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration.md"
+Repository = "https://github.com/snchimata/tokenfold"
+Changelog = "https://github.com/snchimata/tokenfold/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 select = ["tokenfold-select-runtime>=0.6.0,<0.7.0"]

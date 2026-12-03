@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 description = "Explicit, model-free provider observation adapters for Tokenfold."
 readme = "README.md"
+keywords = ["llm", "openai", "anthropic", "compression", "adapters"]
 
 [dependencies]
 tokenfold-core = { version = "0.6.1", path = "../tokenfold-core" }

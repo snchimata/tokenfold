@@ -96,6 +96,7 @@ test("Linux SDK wheels use pinned manylinux tooling without the release-archive 
   assert.match(sdk, /build --release --locked --target "\$WHEEL_TARGET" --compatibility manylinux2014/);
   assert.match(sdk, /if: runner\.os != 'Linux'\s+uses: PyO3\/maturin-action@v1/);
   assert.match(sdk, /python -m pip install --no-deps dist\/\*\.whl\s+python -m pytest python-tests -q/);
+  assert.match(sdk, /cp crates\/tokenfold-node\/npm\/README\.md target\/sdk-native-stage\//);
 });
 
 test("SDK jobs use their installed Rust toolchain instead of a runner alias", () => {

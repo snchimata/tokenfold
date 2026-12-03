@@ -1,52 +1,166 @@
-# Tokenfold Python SDK
+# Tokenfold for Python
 
-Offline native request fitting. Python 3.12 or newer is required by the replacement
-SDK. Experimental Select uses a separately approved, explicitly configured runtime;
-base import and Core fitting never load models or download assets.
+![Tokenfold: compress LLM context and fit more into a token budget](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/assets/banner.png)
 
-```python
-from tokenfold import fit
+**Fit more useful context into your LLM requests, with an explicit token budget and an inspectable receipt.**
 
-result = fit("Keep this text unchanged.", target_tokens=32)
-text = result.require_met()
+Tokenfold is a Python SDK for offline, token-aware context fitting and compression.
+Use it with text, JSON, grouped retrieval results, tool output and complete
+OpenAI- or Anthropic-shaped requests. Core runs in-process using Rust; the
+optional Select runtime ranks caller-defined groups when explicitly enabled.
+
+[Quick start](#quick-start) · [JSON and compression](#json-and-compression) · [Select](#optional-tokenfold-select) · [Token accounting](#token-accounting-and-budgets) · [Ecosystem](#ecosystem) · [Documentation](#documentation)
+
+## Why Tokenfold?
+
+| Capability | What it does |
+| --- | --- |
+| Token-budget fitting | Fits a supported input to a caller-supplied input ceiling and returns a receipt. |
+| Structured JSON | Renders compact JSON by default; offers an explicit reversible folded representation. |
+| Select | Experimental query-aware ranking of caller-declared context groups, with per-fit consent. |
+| Offline by default | Base fitting loads no model, downloads no assets and never sends a request. |
+| Safety and evidence | Checked budget access, accounting provenance and protected content; no silent zero-count fallback. |
+
+Tokenfold does not guarantee a smaller payload, a met budget, lower provider
+charges or unchanged model answers. You decide whether and where to send the result.
+
+## Quick start
+
+Python 3.12 or newer is required. The base package needs no model or ML framework.
+
+```sh
+python -m pip install tokenfold
 ```
 
-Advanced compression, decoding, retrieval and historical compression report readers
-are available under `tokenfold.lowlevel`. Fit receipts are a separate schema.
+```python
+from tokenfold import Data, fit
 
-`fit` never sends a request. Text is opaque and unchanged; `Data(value)` renders
-compact JSON. `Data(value, representation="folded")` explicitly opts into the
-reversible Tokenfold codec: the consumer must understand that syntax (or decode
-with `tokenfold.lowlevel.decode`). Typed JSON normalizes safe integral floats and
-signed zero in Rust; default JSON preserves insertion order, while explicit folded
-JSON may normalize per-object key order. Opaque text is byte-preserved.
+result = fit(Data({"answer": 42, "source": "example"}), target_tokens=32)
+payload = result.require_met()
+print(payload)                   # {"answer":42,"source":"example"}
+print(result.receipt.to_json())  # accounting, outcome and warnings
+```
 
-Provider `Request.openai(...)` / `Request.anthropic(...)` payloads are full request
-objects, not bare message lists. The default encoding counter cannot establish
-provider framing and returns unavailable. Supply a complete-request counter, or
-explicitly choose the historical `ProviderCounter.openai(model="gpt-4o-2024-08-06")`
-local **estimate**. Estimates never become `met`: strict `require_met()` rejects
-them; per-fit `budget_mode="best_effort"` permits `require_fit()` only when the
-finite estimate fits. This offline recipe is not proof of billing or model availability.
+`require_met()` returns the payload only when the budget is met with exact
+accounting; otherwise it raises `BudgetUnmetError` or `BudgetIndeterminateError`.
+Reserve your output-token allowance before setting the input budget. The SDK
+returns data to your application; it does not call a provider.
 
-A client owns independent fitting sessions and supports `with`, `async with` and
-`await client.afit(...)`. Custom counters are synchronous and must support concurrent,
-deterministic calls; async fitting runs them off-loop. Blocking application callbacks
-cannot be forcibly preempted, so no bounded whole-call/close deadline is promised
-across them. Cancellation waits for native inference cleanup before raising.
+## JSON and compression
 
-Selection is experimental and unqualified. It requires **both** an approved runtime
-(`SelectRuntime(config_path, experimental=True)`) configured on `Tokenfold` and
-`allow_selection=True` on that individual fit. Group annotations alone are not
-consent. Required groups and the query are retained; callers must bundle semantic
-dependencies themselves. `warmup()` only loads that configured runtime; import and
-already-fitting Core requests never start it. Provisioning the optional runtime and
-acquiring its pinned local model are separate explicit setup actions.
+`Data(value)` renders compact standard JSON. Opaque text stays unchanged. For
+repeated structures, explicitly opt into reversible folding:
 
-Install with `pip install tokenfold==0.6.1`. The
-`tokenfold[select]` extra adds only a compatible `tokenfold-select-runtime` 0.6.x, not ML packages.
-Prebuilt targets: Linux GNU x64/arm64, macOS x64/arm64, Windows x64, gated by installed
-artifact CI before release. See the [migration guide](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration.md)
-for provisioning, grouping recipes and queue/cold-start limits. The pinned tokenizer
-may refuse long valid inputs with AccountingError (and its own panic diagnostic);
-there is no heuristic/zero fallback.
+```python
+import json
+from tokenfold import Data, fit
+from tokenfold.lowlevel import decode
+
+records = [{"service": "checkout", "status": 200, "id": i} for i in range(10)]
+result = fit(Data(records, representation="folded"), target_tokens=500)
+folded = result.require_met()
+assert json.loads(decode(folded.encode("utf-8"))) == records
+```
+
+Folded output is valid JSON but uses a Tokenfold-specific shape: decode it or use
+a consumer verified to understand the representation. Typed JSON normalizes safe integral floats and
+signed zero; folded objects may also normalize key order. Default JSON preserves
+insertion order. Advanced compression, preview, decoding, retrieval and historical
+compression reports live under `tokenfold.lowlevel`; fit receipts are separate.
+
+### Example measurement
+
+On the [bundled 30-record API-response fixture](https://github.com/snchimata/tokenfold/blob/main/examples/api_response.json),
+balanced low-level structural compression saved **63.9% of locally counted `o200k_base`
+tokens** while preserving the JSON value. This is one fixture, not a universal
+savings or downstream-answer guarantee. See the [measurements and limitations](https://github.com/snchimata/tokenfold#benchmark-highlights)
+and [fixture manifest](https://github.com/snchimata/tokenfold/blob/main/tests/fixtures/readme_metrics.json).
+
+### Downstream answer correctness
+
+In a follow-up on four exposed tasks with two attempts each using one hosted model,
+we compared the same questions and exact-answer checks across three JSON representations:
+
+| Representation | Correct answers | Provider-reported prompt tokens |
+| --- | ---: | ---: |
+| Compact JSON | 8/8 | 24,496 |
+| Original fold (dictionary where applicable) | 6/8 | 16,600 |
+| Column-only fold (values inline) | **8/8** | **17,784** |
+
+Column-only folding matched the compact baseline's 8/8 answers with **27.4%** fewer
+provider-reported prompt tokens. It used a custom CLI configuration, **not the SDK default**.
+These are eight attempts on four known tasks, not eight independent tasks or a
+general accuracy guarantee. Provider prompt tokens include the full messages and
+are not billing savings. The original fold's two incorrect answers are retained
+in the [method, results and reproduction details](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-benchmarks-0.6.0.md#column-only-folding-follow-up-2026-11-30).
+
+## Optional Tokenfold Select
+
+Select is an **experimental, unqualified** query-aware scorer for whole groups.
+It requires a separately acquired model, an explicitly approved local runtime,
+and `allow_selection=True` on each fit. It is never enabled by annotations alone.
+Required groups and the query are retained; group related content together when
+it must remain together. A scorer failure or unmet budget is not a quality claim.
+
+```sh
+python -m pip install 'tokenfold[select]'
+```
+
+The extra installs a compatible lightweight `tokenfold-select-runtime` 0.6.x;
+it does **not** install the model or ML dependencies. Follow the
+[provisioning guide](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration.md#explicit-select-provisioning-and-consent)
+to create an approved configuration, then opt in:
+
+```python
+from tokenfold import Context, Group, SelectRuntime, Tokenfold
+
+context = Context("Which port does payments use?", [
+    Group("instructions", "Use only the supplied evidence.", required=True),
+    Group("payments", "The payments service listens on port 8443."),
+    Group("notes", "Unrelated planning notes. " * 40),
+])
+with Tokenfold(select=SelectRuntime("/absolute/select-runtime.json", experimental=True)) as client:
+    result = client.fit(context, target_tokens=80, allow_selection=True)
+    print(result.receipt.to_json())
+    payload = result.require_met()
+```
+
+This example requires the separately provisioned runtime. Selection results and
+answer quality are not guaranteed; already-fitting inputs do not start the scorer.
+Changing approved runtime bytes requires reapproval.
+
+## Token accounting and budgets
+
+The default `o200k_base` count is exact for rendered text, **not** provider framing
+or billing. Complete `Request.openai(...)` and `Request.anthropic(...)` inputs need
+a caller-supplied whole-request counter for exact accounting. The optional
+`ProviderCounter.openai(model="gpt-4o-2024-08-06")` is a historical local estimate,
+not a model-availability or billing claim. An in-budget estimate is accepted only
+with explicit `budget_mode="best_effort"` and `require_fit()`; its status remains
+indeterminate. Unsupported shapes return unavailable, not zero.
+
+Reusable clients support `with`, `async with` and `afit()`. Custom counters must
+be deterministic and concurrency-safe; blocking callbacks cannot be forcibly
+preempted, so whole-call and close deadlines are not guaranteed. Some long valid
+inputs may raise `AccountingError` from the pinned tokenizer; there is no
+heuristic fallback.
+
+## Ecosystem
+
+| Surface | Start here |
+| --- | --- |
+| Python SDK | `python -m pip install tokenfold` |
+| TypeScript / Node.js | `npm install tokenfold` |
+| CLI, MCP and files | `cargo install tokenfold-cli` or the npm package |
+| Rust libraries | `cargo add tokenfold-core` |
+| Optional Select runtime | `python -m pip install tokenfold-select-runtime` |
+
+Prebuilt Python wheels cover Linux GNU x64/arm64, macOS x64/arm64 and Windows x64.
+The CLI and proxy are separate interfaces; the Python SDK does not require them.
+
+## Documentation
+
+- [Full README, benchmarks and examples](https://github.com/snchimata/tokenfold)
+- [SDK migration, provider counters and Select setup](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration.md)
+- [Python examples](https://github.com/snchimata/tokenfold/tree/main/examples)
+- [Changelog](https://github.com/snchimata/tokenfold/blob/main/CHANGELOG.md) · [Apache-2.0 license](https://github.com/snchimata/tokenfold/blob/main/LICENSE)

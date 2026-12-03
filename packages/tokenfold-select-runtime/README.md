@@ -1,4 +1,25 @@
-﻿# tokenfold-select-runtime 0.6.1
+# Tokenfold Select runtime
+
+**An explicitly provisioned local worker for experimental query-aware LLM context selection.**
+
+`tokenfold-select-runtime` is the Python worker used by Tokenfold Select to rank
+caller-declared context groups for a token budget. It is a companion to the
+[Tokenfold Python and Node.js SDKs](https://github.com/snchimata/tokenfold), not
+an automatic compression service. Selection is experimental and unqualified:
+it does not guarantee answer quality or token savings.
+
+[Install](#install) ? [Explicit setup](#explicit-setup) ? [Native lifecycle](#native-lifecycle) ? [Checks](#checks) ? [Documentation](#documentation)
+
+## Install
+
+Python 3.12 or newer is required:
+
+```sh
+python -m pip install tokenfold-select-runtime
+```
+
+Alternatively, `python -m pip install 'tokenfold[select]'` installs a compatible
+runtime with the Python SDK. Installation is not model provisioning.
 
 Lightweight maintained Select v3 runtime. Importing this package does not import
 Torch, load weights, download assets or start a process. It contains no weights.
@@ -82,3 +103,10 @@ python packages/tokenfold-select-runtime/tests/functional_runtime.py --python /a
 
 The last probe never installs anything. Invoke CUDA separately with `--device cuda:0`;
 unavailable CUDA is explicitly skipped, never passed or replaced with CPU.
+
+## Documentation
+
+- [Tokenfold overview and SDK examples](https://github.com/snchimata/tokenfold)
+- [Provisioning, approval and SDK integration](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration.md#explicit-select-provisioning-and-consent)
+- [Model card and evidence](https://huggingface.co/snchimata/tokenfold-select-v3)
+- [License](https://github.com/snchimata/tokenfold/blob/main/LICENSE) and [runtime provenance](https://github.com/snchimata/tokenfold/blob/main/packages/tokenfold-select-runtime/PROVENANCE.json)

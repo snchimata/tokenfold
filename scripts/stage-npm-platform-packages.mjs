@@ -36,6 +36,7 @@ for (const [name, os, cpu, sourceName, binaryName] of packages) {
   if (os !== "win32") await chmod(binary, 0o755);
   await writeFile(join(directory, "bin", `${binaryName}.sha256`), `${actual}  ${binaryName}\n`);
   await cp(license, join(directory, "LICENSE"));
+  await cp("crates/tokenfold-cli/README.md", join(directory, "README.md"));
   await writeFile(join(directory, "package.json"), `${JSON.stringify({
     name,
     version,
