@@ -49,7 +49,8 @@ def test_quality_pins_and_visible_readme_claims():
     assert "Exact recovery did not guarantee correct model answers" in text
     assert "45.6-63.9% on two fixtures, lossless" in text
     assert "without a versioned source" in text
-    assert "| Explicit folded JSON vs. compact JSON | 4 x 2 | 8/8 | **6/8** | 24,496 -> 16,600 (**32.2% fewer**) |" in text
+    assert "| Original folded JSON vs. compact JSON | 4 x 2 | 8/8 | **6/8** | 24,496 -> 16,600 (**32.2% fewer**) |" in text
+    assert "| Column-only folded JSON (values inline) vs. compact JSON | 4 x 2 | 8/8 | **8/8** | 24,496 -> 17,784 (**27.4% fewer**) |" in text
     assert "| Select at a 50% rendered-text budget vs. full context | 8 x 2 | 16/16 | 16/16 | 5,706 -> 3,416 (**40.1% fewer**) |" in text
 
 
