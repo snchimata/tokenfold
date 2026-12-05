@@ -1,6 +1,6 @@
 {
   "name": "@tokenfold/native-linux-x64",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/snchimata/tokenfold.git",

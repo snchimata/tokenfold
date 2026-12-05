@@ -43,7 +43,7 @@ Python >=3.12. Install the current SDK release; the base workflow needs no
 repository checkout, model, GPU, or ML framework:
 
 ```bash
-python -m pip install "tokenfold==0.6.1"
+python -m pip install "tokenfold==0.6.2"
 ```
 
 <a id="native-sdk-fitting"></a>
@@ -183,8 +183,8 @@ CLI, MCP, proxy, and Rust are alternative entry points, not Python prerequisites
 
 | Interface | Install / setup | Primary use case |
 | --- | --- | --- |
-| Python | `python -m pip install "tokenfold==0.6.1"` | Native fitting SDK; start above |
-| TypeScript / Node.js | `npm install tokenfold@0.6.1` | Native fitting; CLI utilities live under `tokenfold/cli` |
+| Python | `python -m pip install "tokenfold==0.6.2"` | Native fitting SDK; start above |
+| TypeScript / Node.js | `npm install tokenfold@0.6.2` | Native fitting; CLI utilities live under `tokenfold/cli` |
 | MCP | `tokenfold mcp serve` | Coding agents and editors; install the CLI first |
 | CLI | `cargo install tokenfold-cli` | Files, stdin, and shell workflows |
 | Proxy | `cargo install tokenfold-proxy` | Existing OpenAI-compatible clients |
@@ -196,7 +196,7 @@ Node >=22. Install the published SDK package. Core fitting runs in-process;
 the base install needs neither Python nor a source build:
 
 ```sh
-npm install tokenfold@0.6.1
+npm install tokenfold@0.6.2
 ```
 
 See the [Node example](examples/sdk_fit.mjs) and

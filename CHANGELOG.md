@@ -3,6 +3,14 @@
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-05
+
+- Fix Linux ARM64 SDK validation by selecting the Rust toolchain installed by CI.
+- Require npm trusted publishing for native packages so CI does not fall back to
+  a token that requires interactive two-factor authentication.
+- Publish the exact checksummed native npm addons from GitHub Releases instead
+  of separately built copies.
+
 ## [0.6.1] - 2026-12-03
 
 - Update security-sensitive dependencies for RustSec advisories while preserving

@@ -1,4 +1,4 @@
-﻿"""Advanced lowlevel compression: Python >=3.12; pip install tokenfold==0.6.1.
+﻿"""Advanced lowlevel compression: Python >=3.12; pip install tokenfold==0.6.2.
 
 For native SDK fitting and fit receipts, start with sdk_fit.py instead.
 """
