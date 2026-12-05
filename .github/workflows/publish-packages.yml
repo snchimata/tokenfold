@@ -6,7 +6,7 @@ on:
       version:
         description: Existing GitHub release version to publish
         required: true
-        default: 0.6.1
+        default: 0.6.2
 
 permissions:
   contents: read
@@ -220,19 +220,19 @@ jobs:
       - run: node scripts/stage-npm-platform-packages.mjs "$VERSION" target/npm-assets target/npm-platforms
       - run: npm ci
         working-directory: packages/tokenfold
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: sdk-native-*
-          merge-multiple: true
-          path: target/native-tarballs
       - name: Pack npm packages
         shell: bash
         run: |
           mkdir -p target/npm-tarballs
-          cd target/native-tarballs
-          sha256sum -c *.sha256
-          cd ../..
-          cp target/native-tarballs/*.tgz target/npm-tarballs/
+          (
+            cd target/npm-assets
+            for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-x64; do
+              package="tokenfold-native-$platform-$VERSION.tgz"
+              read -r digest _ < "$package.sha256"
+              printf '%s  %s\n' "$digest" "$package" | sha256sum --check --strict
+              cp "$package" ../npm-tarballs/
+            done
+          )
           for package in target/npm-platforms/*; do
             npm pack "$package" --pack-destination target/npm-tarballs
           done
@@ -312,6 +312,8 @@ jobs:
             local package="$2"
             if npm view "$name@$VERSION" version >/dev/null 2>&1; then
               echo "$name@$VERSION already exists; skipping"
+            elif [[ "$name" == @tokenfold/native-* ]]; then
+              env -u NODE_AUTH_TOKEN NPM_CONFIG_USERCONFIG=/dev/null npm publish "$package" --access public --provenance
             else
               npm publish "$package" --access public --provenance
             fi

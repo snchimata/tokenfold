@@ -1,4 +1,4 @@
-"""Offline fitting: Python >=3.12; pip install tokenfold==0.6.1."""
+"""Offline fitting: Python >=3.12; pip install tokenfold==0.6.2."""
 from tokenfold import Data, fit
 
 result = fit(Data({"answer": 42, "source": "example"}), target_tokens=32)

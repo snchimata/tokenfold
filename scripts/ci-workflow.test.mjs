@@ -131,3 +131,19 @@ test("the release SBOM step runs on PRs and covers every released target", () =>
   assert.match(smoke, /^    timeout-minutes: 10$/m);
   assert.match(smoke, /run: bash scripts\/sbom-per-target\.sh/);
 });
+
+test("npm native publication uses OIDC without falling back to the release token", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/publish-packages.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const publish = workflow.slice(workflow.indexOf("\n  publish-npm:"));
+  assert.match(publish, /id-token: write/);
+  assert.match(publish, /elif \[\[ "\$name" == @tokenfold\/native-\* \]\]; then\n +env -u NODE_AUTH_TOKEN NPM_CONFIG_USERCONFIG=\/dev\/null npm publish "\$package" --access public --provenance\n +else\n +npm publish "\$package" --access public --provenance/);
+});
+
+test("npm packs the checksummed GitHub release addons without rebuilding them", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/publish-packages.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const pack = workflow.slice(workflow.indexOf("\n  npm-pack:"), workflow.indexOf("\n  npm-smoke:"));
+  assert.doesNotMatch(pack, /sdk-native-/);
+  assert.match(pack, /gh release download "v\$VERSION" .* --dir target\/npm-assets/);
+  assert.match(pack, /cd target\/npm-assets\n +for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-x64; do/);
+  assert.match(pack, /package="tokenfold-native-\$platform-\$VERSION\.tgz"[\s\S]*?sha256sum --check --strict\n +cp "\$package" \.\.\/npm-tarballs\//);
+});

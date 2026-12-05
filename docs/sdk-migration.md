@@ -1,7 +1,7 @@
 # Migrating to the 0.6 SDK
 
-Install with `pip install tokenfold==0.6.1` (Python >=3.12) or
-`npm install tokenfold@0.6.1` (Node >=22). For source development,
+Install with `pip install tokenfold==0.6.2` (Python >=3.12) or
+`npm install tokenfold@0.6.2` (Node >=22). For source development,
 build a Python wheel with `maturin build --release --locked -m crates/tokenfold-py/Cargo.toml`;
 install that wheel into a fresh Python >=3.12 environment. Node requires >=22:
 developers run `npm ci`, `npm run build:native`, `npm test` in `packages/tokenfold`.

@@ -9,7 +9,7 @@ from tokenfold_select_runtime.protocol import decode, validate_request
 
 class RuntimeTests(unittest.TestCase):
     def test_version_and_exact_profiles(self):
-        self.assertEqual(__version__, '0.6.1')
+        self.assertEqual(__version__, '0.6.2')
         cpu = dependency_commands('python', 'cpu')
         cuda = dependency_commands('python', 'cuda:0')
         self.assertIn('torch==2.11.0+cpu', cpu[0])
@@ -72,7 +72,7 @@ class ApprovalTests(unittest.TestCase):
         import sys,hashlib
         from tokenfold_select_runtime.integrity import sha
         with tempfile.TemporaryDirectory() as directory:
-            config=dict(python_executable=sys.executable,python_sha256=sha(sys.executable,64*1024*1024),runtime_source=str(Path(worker.__file__).parent),runtime_source_sha256=source_digest(),runtime_version='0.6.1',bundle=directory,manifest_sha256='a'*64,revision='b'*64,device='cpu',precision='fp32',approved_by='human',scratch_root=directory,startup_timeout_ms=120000,inference_timeout_ms=5000,cleanup_timeout_ms=1000)
+            config=dict(python_executable=sys.executable,python_sha256=sha(sys.executable,64*1024*1024),runtime_source=str(Path(worker.__file__).parent),runtime_source_sha256=source_digest(),runtime_version='0.6.2',bundle=directory,manifest_sha256='a'*64,revision='b'*64,device='cpu',precision='fp32',approved_by='human',scratch_root=directory,startup_timeout_ms=120000,inference_timeout_ms=5000,cleanup_timeout_ms=1000)
             self.assertEqual(validate_approval(config,inspect_model=False),config)
             for key in ('python_sha256','runtime_source_sha256'):
                 changed=dict(config);changed[key]='0'*64

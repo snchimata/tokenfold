@@ -118,6 +118,13 @@ rerunning; never overwrite it. Once all five native versions are public, rerun o
 the failed npm publication job in the original run, then verify all public versions,
 artifact digests and a fresh install. Existing tested artifacts remain the source.
 
+Normal releases use the trusted publisher for each native npm package without
+falling back to the release token. npm smoke tests and publication use the
+exact checksum-verified native tarballs attached to the GitHub Release.
+If native publication fails, verify that the package's trusted publisher
+authorizes this repository and workflow before rerunning the failed job.
+Don't disable 2FA or change the tag.
+
 ## Repository rulesets
 
 The protection above is stored as code in [.github/rulesets/](.github/rulesets/)

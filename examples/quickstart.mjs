@@ -1,4 +1,4 @@
-﻿/** Advanced CLI compression: Node >=22; npm install tokenfold@0.6.1.
+﻿/** Advanced CLI compression: Node >=22; npm install tokenfold@0.6.2.
  * For native SDK fitting and fit receipts, start with sdk_fit.mjs instead. */
 import { readFile } from "node:fs/promises";
 
