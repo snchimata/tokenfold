@@ -167,10 +167,11 @@ live in [the metric manifest](tests/fixtures/readme_metrics.json); see
 is a 50-record CHANGELOG measurement without a versioned source fixture; it was
 not reproduced in the SDK rerun and is not used in the headline.
 
-The [saved downstream-answer diagnostic](#sdk-downstream-answer-diagnostic)
-recorded **8/8 correct baseline answers vs. 6/8 with folded JSON**; Select matched
-16/16 baseline answers on eight synthetic tasks with two trials each. These are
-small development diagnostics, not representative quality or Select qualification.
+In the [saved downstream-answer diagnostic](#sdk-downstream-answer-diagnostic),
+column-only JSON folding matched compact JSON at **8/8 correct with 27.4% fewer
+provider prompt tokens**. The original fold scored 6/8. Select matched all 16/16
+baseline answers on eight synthetic tasks. These are small development
+diagnostics, not representative quality or Select qualification.
 
 ## Other integrations
 
@@ -446,11 +447,13 @@ without folding the provider envelope; see [observation compression](docs/config
 On 2026-11-10, one free hosted model (`nvidia/nemotron-3.5-super-vl:free`,
 Nvidia provider) answered 12 predeclared tasks twice per arm, with counterbalanced
 order and exact typed-JSON grading. The 48 completed quality calls measured
-answers, not just whether answer text survived compression:
+answers, not just whether answer text survived compression. The table also
+includes the November 30 follow-up on the same four JSON tasks:
 
 | Path | Distinct tasks x trials | Baseline correct | Candidate correct | Provider prompt tokens |
 | --- | ---: | ---: | ---: | ---: |
-| Explicit folded JSON vs. compact JSON | 4 x 2 | 8/8 | **6/8** | 24,496 -> 16,600 (**32.2% fewer**) |
+| Column-only folded JSON (values inline) vs. compact JSON | 4 x 2 | 8/8 | **8/8** | 24,496 -> 17,784 (**27.4% fewer**) |
+| Original folded JSON vs. compact JSON | 4 x 2 | 8/8 | **6/8** | 24,496 -> 16,600 (**32.2% fewer**) |
 | Select at a 50% rendered-text budget vs. full context | 8 x 2 | 16/16 | 16/16 | 5,706 -> 3,416 (**40.1% fewer**) |
 
 **Exact recovery did not guarantee correct model answers:** both folded-JSON
@@ -458,6 +461,12 @@ failures misread the same nested API record's plan tier and seat count. Default
 SDK `Data` uses compact JSON; folding requires explicit opt-in. Select matched
 its baseline on these eight synthetic tasks, not a representative accuracy test.
 Repeated trials are not additional independent tasks; Select remains unqualified.
+
+The [column-only follow-up](https://github.com/snchimata/tokenfold/blob/b36522c7f09b558313072fa112af353c7aabe437/docs/sdk-benchmarks-0.6.0.md#column-only-folding-follow-up-2026-11-30)
+reran the same four exposed JSON tasks twice on the same hosted model. Keeping
+values inline avoided both lookup errors; the original fold again scored 6/8.
+See the [saved replies and token counts](https://github.com/snchimata/tokenfold/blob/b36522c7f09b558313072fa112af353c7aabe437/eval/research/sdk_quality_columns_only_followup.json).
+This was not a new SDK default or a general accuracy result.
 
 The first model scope stopped on a rate-limited probe, with all 48 quality cells
 unexecuted; it is retained, not scored as 0% accuracy or silently retried.
