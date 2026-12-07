@@ -394,8 +394,10 @@ CLI analytics use a local JSONL ledger. `compress` and `wrap` check its
 MCP and proxy stats accept the same `[analytics]` settings through `--config`,
 `TOKENFOLD_CONFIG`, or user-global config. They do not discover worktree-local
 config. A relative ledger path in a host config is resolved beside that config.
-Services check retention periodically, away from request handling. A successful
-MCP compression adds one row; inspection adds none.
+Services check retention periodically, away from request handling. When analytics
+is enabled, MCP writes one best-effort row per compression call. Rejected calls
+have status `error`, zero placeholders for unmeasured token counts, and no
+arguments or error text. Inspection adds no row.
 The proxy records one row per upstream attempt. Rows use known provider route
 labels, known or pseudonymous model identifiers, and explicitly marked token
 estimates where no exact count exists. Rows are written after the response is

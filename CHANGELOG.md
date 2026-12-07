@@ -10,7 +10,7 @@
 - Serialize local ledger writers across processes and compact the JSONL file atomically.
   CLI retention maintenance runs at most daily, outside appends.
 - Share analytics settings across CLI, proxy, and MCP. Expose `mcp serve` in
-  CLI help and record successful MCP compression calls in the ledger.
+  CLI help and count every MCP compression attempt without storing payloads or raw errors.
 - Record proxy attempts in the shared ledger and show reported cache counters in stats.
 - Require allowed Host values and same-origin browser control requests over direct HTTP, and authenticate
   remote proxy clients independently of provider authorization.

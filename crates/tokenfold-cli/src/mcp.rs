@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use tokenfold_core::config::AnalyticsSettings;
+use tokenfold_core::report::CompressionReport;
 use tokenfold_core::retrieval_store::{
     RetrievalOutcome, RetrievalStore, parse_retrieval_reference,
 };
@@ -231,23 +232,39 @@ fn handle_tools_call(
 /// JSON-RPC result with `isError: true`, per MCP convention — only request-shape problems
 /// (missing/unknown tool name, in `handle_tools_call`) are JSON-RPC protocol errors.
 fn call_compress(arguments: &Value, is_inspect: bool, analytics: &AnalyticsSettings) -> Value {
-    match run_compress(arguments, is_inspect, analytics) {
-        Ok(value) => tool_success(value),
+    let attempt = run_compress(arguments, is_inspect);
+    if !is_inspect && let Some(store) = analytics.store() {
+        let request_id = stats::generate_request_id();
+        let timestamp = stats::format_unix_timestamp(stats::now_unix());
+        let mut record = match &attempt {
+            Ok((_, report)) => stats::record_from_report(report, request_id, timestamp, None),
+            // No report exists on failure. Count the attempt without recording the error or
+            // implying any input or output tokens were measured.
+            Err(_) => stats::LedgerRecord {
+                request_id,
+                timestamp,
+                format: "unknown".into(),
+                preset: "unknown".into(),
+                status: "error".into(),
+                ..stats::LedgerRecord::default()
+            },
+        };
+        record.surface = "mcp".into();
+        let _ = store.append(&record);
+    }
+    match attempt {
+        Ok((value, _)) => tool_success(value),
         Err(message) => tool_error(message),
     }
 }
 
-fn run_compress(
-    arguments: &Value,
-    is_inspect: bool,
-    analytics: &AnalyticsSettings,
-) -> Result<Value, String> {
+fn run_compress(arguments: &Value, is_inspect: bool) -> Result<(Value, CompressionReport), String> {
     let (input, from_messages) = build_input(arguments)?;
     let policy = build_policy(arguments, is_inspect)?;
     let output = tokenfold_core::compress(input, &policy).map_err(|e| e.to_string())?;
 
     if is_inspect {
-        return Ok(json!({"report": output.report}));
+        return Ok((json!({"report": output.report}), output.report));
     }
     let result = if from_messages {
         let value: Value = serde_json::from_slice(&output.bytes).map_err(|e| e.to_string())?;
@@ -257,17 +274,7 @@ fn run_compress(
         let content = String::from_utf8_lossy(&output.bytes).into_owned();
         json!({"content": content, "report": output.report})
     };
-    if let Some(store) = analytics.store() {
-        let mut record = stats::record_from_report(
-            &output.report,
-            stats::generate_request_id(),
-            stats::format_unix_timestamp(stats::now_unix()),
-            None,
-        );
-        record.surface = "mcp".into();
-        let _ = store.append(&record);
-    }
-    Ok(result)
+    Ok((result, output.report))
 }
 
 /// Returns the compression input plus whether it came from `messages` (vs `content`), so the

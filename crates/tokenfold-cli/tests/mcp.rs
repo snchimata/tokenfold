@@ -679,7 +679,7 @@ fn tools_call_stats_rejects_unknown_scope() {
 }
 
 #[test]
-fn mcp_uses_host_analytics_config_and_counts_compress_not_inspect() {
+fn mcp_uses_host_analytics_config_and_counts_each_compress_call_not_inspect() {
     let config = unique_temp_path("analytics_config").with_extension("toml");
     let ledger = config.with_extension("db");
     let project = unique_temp_path("analytics_project");
@@ -695,7 +695,9 @@ fn mcp_uses_host_analytics_config_and_counts_compress_not_inspect() {
     let requests = concat!(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"tokenfold_compress\",\"arguments\":{\"content\":\"sample text\"}}}\n",
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"tokenfold_inspect\",\"arguments\":{\"content\":\"preview only\"}}}\n",
-        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"tokenfold_stats\",\"arguments\":{}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"tokenfold_compress\",\"arguments\":{\"content\":\"private rejected input\",\"encoding\":\"private-unknown-encoding\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"tokenfold_inspect\",\"arguments\":{}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"tokenfold_stats\",\"arguments\":{}}}\n",
     );
     let response = run_mcp_in_dir(
         requests,
@@ -705,13 +707,30 @@ fn mcp_uses_host_analytics_config_and_counts_compress_not_inspect() {
         ],
         Some(&project),
     );
-    let stats = &response[2]["result"]["structuredContent"];
-    assert_eq!(stats["requests"], 1);
-    assert_eq!(stats["recent_requests"][0]["surface"], "mcp");
-    assert!(!stats.to_string().contains("sample text"));
+    assert_eq!(response[2]["result"]["isError"], true);
+    assert_eq!(response[3]["result"]["isError"], true);
+    let stats = &response[4]["result"]["structuredContent"];
+    assert_eq!(stats["requests"], 2);
+    let rows = stats["recent_requests"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row["surface"] == "mcp"));
+    let error = rows.iter().find(|row| row["status"] == "error").unwrap();
+    assert_eq!(error["original_tokens"], 0);
+    assert_eq!(error["compressed_tokens"], 0);
+    assert_eq!(error["saved_tokens"], 0);
+    assert!(error.get("estimator_is_exact").is_none());
     let disabled = run_mcp_with_env(requests, &[("TOKENFOLD_CONFIG", config.to_str().unwrap())]);
-    assert_eq!(disabled[2]["result"]["structuredContent"]["requests"], 0);
-    assert_eq!(std::fs::read_to_string(&ledger).unwrap().lines().count(), 1);
+    assert_eq!(disabled[4]["result"]["structuredContent"]["requests"], 0);
+    let persisted = std::fs::read_to_string(&ledger).unwrap();
+    assert_eq!(persisted.lines().count(), 2);
+    for private in [
+        "sample text",
+        "preview only",
+        "private rejected input",
+        "private-unknown-encoding",
+    ] {
+        assert!(!persisted.contains(private));
+    }
     assert!(!project.join(ledger.file_name().unwrap()).exists());
 
     for path in [config, ledger.with_extension("db.lock"), ledger] {
