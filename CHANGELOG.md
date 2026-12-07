@@ -4,6 +4,8 @@
 ## [Unreleased]
 
 - Validate proxy request targets before routing and reject invalid upstream base URLs at startup.
+- Return upstream error and redirect responses without following redirects, and record
+  the original HTTP status in measurement events (schema 1.1; readers accept 1.x).
 
 ## [0.6.2] - 2026-12-05
 

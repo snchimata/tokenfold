@@ -36,9 +36,9 @@ use serde_json::Value;
 use crate::errors::TokenFoldError;
 use crate::report::EstimatorInfo;
 
-/// Version of the [`MeasurementEvent`] contract. Bump it for any incompatible field change;
-/// readers must reject a version they do not know rather than guess at it.
-pub const MEASUREMENT_SCHEMA_VERSION: &str = "1.0";
+/// Version written for the [`MeasurementEvent`] contract. Minor versions may add fields;
+/// readers reject unsupported major versions.
+pub const MEASUREMENT_SCHEMA_VERSION: &str = "1.1";
 
 /// Prefix a writer puts in front of the serialized event, and [`parse_event_line`] looks for.
 pub const EVENT_LOG_PREFIX: &str = "tokenfold.measurement";
@@ -90,7 +90,7 @@ pub enum UsageDisposition {
 
 /// Which tokenizer family, if any, this codebase can count a model's text with exactly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[serde(rename_all = "snake_case")]
 pub enum ModelResolution {
     /// The model maps onto a tokenizer this crate implements, so local counts can claim
     /// exactness for it.
@@ -136,7 +136,6 @@ pub fn resolve_model(model: &str) -> ModelResolution {
 /// `input_tokens`/`output_tokens` accepted as the prompt/completion equivalent. Nothing is
 /// derived: a provider that reports only a total gets `total_tokens` and two `None`s.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProviderUsage {
     pub prompt_tokens: Option<usize>,
     pub completion_tokens: Option<usize>,
@@ -183,6 +182,7 @@ pub struct MeasurementSpec {
     pub local_before_tokens: Option<usize>,
     pub local_after_tokens: Option<usize>,
     pub local_transform_micros: Option<u64>,
+    pub upstream_status: Option<u16>,
 }
 
 impl MeasurementSpec {
@@ -197,6 +197,7 @@ impl MeasurementSpec {
             local_before_tokens: None,
             local_after_tokens: None,
             local_transform_micros: None,
+            upstream_status: None,
         }
     }
 
@@ -227,6 +228,7 @@ impl MeasurementSpec {
             usage_disposition,
             provider_delta_tokens,
             completion,
+            upstream_status: self.upstream_status,
         }
     }
 }
@@ -234,7 +236,6 @@ impl MeasurementSpec {
 /// One terminal measurement event, serialized as a single JSON object. See the module docs for
 /// the `null`-over-`0` and last-wins rules.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MeasurementEvent {
     pub schema_version: String,
     pub request_id: String,
@@ -255,6 +256,9 @@ pub struct MeasurementEvent {
     /// local after-count exists.
     pub provider_delta_tokens: Option<i64>,
     pub completion: CompletionState,
+    /// Original HTTP response status. Omitted if the attempt never received a response.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_status: Option<u16>,
 }
 
 /// Derives an opaque, stable session key from a caller-supplied identifier: 16 hex characters of
@@ -270,7 +274,7 @@ pub fn opaque_id(raw: &str) -> String {
 ///
 /// Returns `None` for any line that is not an event (so a reader can scan a mixed log), and an
 /// error for a line that claims to be an event but cannot be read — including an unknown
-/// `schema_version`, which is never guessed at.
+/// major `schema_version`, which is never guessed at.
 pub fn parse_event_line(line: &str) -> Option<Result<MeasurementEvent, TokenFoldError>> {
     let payload = line.trim().strip_prefix(EVENT_LOG_PREFIX)?;
     Some(parse_event(payload.trim()))
@@ -280,10 +284,14 @@ pub fn parse_event_line(line: &str) -> Option<Result<MeasurementEvent, TokenFold
 pub fn parse_event(json: &str) -> Result<MeasurementEvent, TokenFoldError> {
     let event: MeasurementEvent = serde_json::from_str(json)
         .map_err(|e| TokenFoldError::InvalidInput(format!("unreadable measurement event: {e}")))?;
-    if event.schema_version != MEASUREMENT_SCHEMA_VERSION {
+    if !event
+        .schema_version
+        .strip_prefix("1.")
+        .is_some_and(|minor| !minor.is_empty() && minor.bytes().all(|byte| byte.is_ascii_digit()))
+    {
         return Err(TokenFoldError::InvalidInput(format!(
-            "unsupported measurement event schema_version {} (this build reads {})",
-            event.schema_version, MEASUREMENT_SCHEMA_VERSION
+            "unsupported measurement event schema_version {} (this build reads 1.x)",
+            event.schema_version
         )));
     }
     Ok(event)
@@ -640,6 +648,46 @@ mod tests {
     }
 
     #[test]
+    fn measurement_readers_accept_additive_fields_in_any_1_x_version() {
+        let legacy = r#"{"schema_version":"1.0","request_id":"old","attempt":1,"usage_disposition":"absent","completion":"failed"}"#;
+        let event = parse_event(legacy).unwrap();
+        assert_eq!(event.request_id, "old");
+        assert!(serde_json::to_value(event).unwrap()["upstream_status"].is_null());
+
+        let future = r#"{"schema_version":"1.9","request_id":"new","attempt":1,"model":{"known":{"model":"gpt-4o","tokenizer":"o200k_base","future_detail":true}},"provider_usage":{"prompt_tokens":9,"future_count":2},"usage_disposition":"reported","completion":"completed","upstream_status":429,"future_optional":true}"#;
+        let event = parse_event(future).unwrap();
+        assert_eq!(event.provider_usage.unwrap().prompt_tokens, Some(9));
+        assert_eq!(serde_json::to_value(event).unwrap()["upstream_status"], 429);
+
+        for version in ["1.", "1.9.0", "2.0"] {
+            assert!(parse_event(&legacy.replace("1.0", version)).is_err());
+        }
+    }
+
+    #[test]
+    fn writes_only_documented_measurement_fields() {
+        let mut spec = spec();
+        spec.upstream_status = Some(429);
+        let line = format_event_line(&spec.finish(
+            CompletionState::Completed,
+            None,
+            UsageDisposition::Absent,
+        ))
+        .unwrap();
+        let json = line.strip_prefix("tokenfold.measurement ").unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(json).unwrap(),
+            serde_json::json!({
+                "schema_version": "1.1", "request_id": "tc-test", "session_id": null,
+                "attempt": 1, "model": null, "policy_revision": null, "estimator": null,
+                "local_before_tokens": null, "local_after_tokens": null, "local_transform_micros": null,
+                "provider_usage": null, "usage_disposition": "absent", "provider_delta_tokens": null,
+                "completion": "completed", "upstream_status": 429
+            })
+        );
+    }
+
+    #[test]
     fn a_pretty_printed_json_body_is_read_as_one_document() {
         let body = b"{\n  \"choices\": [{\"message\": {\"content\": \"hi\"}}],\n  \"usage\": {\n    \"prompt_tokens\": 12,\n    \"completion_tokens\": 3,\n    \"total_tokens\": 15\n  }\n}\n";
         let (forwarded, events) = forward(body, spec());
@@ -946,7 +994,9 @@ mod tests {
         assert_eq!(parse_event_line(&line).unwrap().unwrap(), events[0]);
         assert!(parse_event_line("GET /v1/chat/completions -> 200 (3ms)").is_none());
 
-        let future = line.replace("\"1.0\"", "\"2.0\"");
+        let mut future = serde_json::to_value(&events[0]).unwrap();
+        future["schema_version"] = "2.0".into();
+        let future = format!("{EVENT_LOG_PREFIX} {future}");
         assert!(parse_event_line(&future).unwrap().is_err());
     }
 

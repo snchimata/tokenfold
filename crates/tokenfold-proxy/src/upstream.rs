@@ -1,4 +1,6 @@
 use std::fmt;
+use std::io::{self, Read};
+use std::time::Duration;
 
 use ureq::http::{
     Uri,
@@ -6,6 +8,33 @@ use ureq::http::{
 };
 
 use crate::guard::{MAX_URI_BYTES, request_target};
+
+pub fn agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .build()
+        .into()
+}
+
+pub fn body_reader(body: ureq::Body) -> impl Read {
+    UpstreamBody(body.into_reader())
+}
+
+struct UpstreamBody<R>(R);
+
+impl<R: Read> Read for UpstreamBody<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0
+            .read(buf)
+            .map_err(|error| match ureq::Error::from(error) {
+                // ureq wraps body timeouts in ErrorKind::Other at its Read boundary.
+                error @ ureq::Error::Timeout(_) => io::Error::new(io::ErrorKind::TimedOut, error),
+                error => error.into_io(),
+            })
+    }
+}
 
 pub struct Upstream {
     scheme: Scheme,

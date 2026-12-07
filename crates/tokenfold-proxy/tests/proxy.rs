@@ -1122,6 +1122,244 @@ fn body_text(mut response: ureq::http::Response<ureq::Body>) -> String {
     text
 }
 
+#[test]
+fn upstream_http_errors_preserve_status_body_and_retry_after() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(&format!("http://{}", upstream.server_addr()), &[]);
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .build()
+        .into();
+    let statuses = [302, 400, 401, 429, 500, 529];
+    let bodies: [(&str, &[u8], bool); 2] = [
+        (
+            "application/json",
+            b"{\"error\": \"provider error\"}\n",
+            true,
+        ),
+        (
+            "text/event-stream",
+            b"event: error\r\ndata: provider error\r\n\r\n",
+            false,
+        ),
+    ];
+    let handled = thread::spawn(move || {
+        for status in statuses {
+            for (content_type, body, buffered) in bodies {
+                let request = upstream
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                let mut headers = vec![
+                    Header::from_bytes("Content-Type", content_type).unwrap(),
+                    Header::from_bytes("Retry-After", "Wed, 09 Dec 2026 00:00:00 GMT").unwrap(),
+                ];
+                if status == 302 {
+                    headers.push(Header::from_bytes("Location", "/landing").unwrap());
+                }
+                request
+                    .respond(Response::new(
+                        StatusCode(status),
+                        headers,
+                        body,
+                        buffered.then_some(body.len()),
+                        None,
+                    ))
+                    .unwrap();
+            }
+        }
+    });
+    for status in statuses {
+        for (content_type, expected, _) in bodies {
+            let mut response = client.get(proxy.url("/v1/models")).call().unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(
+                response.headers()["retry-after"],
+                "Wed, 09 Dec 2026 00:00:00 GMT"
+            );
+            assert_eq!(response.headers()["content-type"], content_type);
+            let mut bytes = Vec::new();
+            response
+                .body_mut()
+                .as_reader()
+                .read_to_end(&mut bytes)
+                .unwrap();
+            assert_eq!(bytes, expected);
+        }
+    }
+    handled.join().unwrap();
+    let events = wait_for_events(&proxy, statuses.len() * bodies.len());
+    assert_eq!(events.len(), statuses.len() * bodies.len());
+    for status in statuses {
+        let matching = events.iter().filter(|event| {
+            event.upstream_status == Some(status) && event.completion == CompletionState::Completed
+        });
+        assert_eq!(
+            matching.count(),
+            bodies.len(),
+            "measurement status {status}"
+        );
+    }
+}
+
+#[test]
+fn large_upstream_response_streams_before_the_body_is_complete() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(&format!("http://{}", listener.local_addr().unwrap()), &[]);
+    let (release, wait) = std::sync::mpsc::channel();
+    let (close, wait_for_tail) = std::sync::mpsc::channel();
+    let handled = thread::spawn(move || {
+        let mut stream = receive_fixture_request(&listener);
+        stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 1048577\r\nRetry-After: 7\r\nConnection: close\r\n\r\n").unwrap();
+        stream.write_all(&[b'a'; 16 * 1024]).unwrap();
+        if wait.recv_timeout(Duration::from_secs(5)).is_ok() {
+            stream.write_all(&[b'b'; 8 * 1024]).unwrap();
+            let _ = wait_for_tail.recv_timeout(Duration::from_secs(5));
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+    });
+    let mut client = TcpStream::connect(&proxy.addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    client
+        .write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut reader = BufReader::new(client);
+    let mut headers = String::new();
+    loop {
+        let mut line = String::new();
+        assert!(
+            reader
+                .read_line(&mut line)
+                .expect("response headers before the rest of the body is sent")
+                > 0
+        );
+        if line == "\r\n" {
+            break;
+        }
+        headers.push_str(&line);
+    }
+    assert!(headers.starts_with("HTTP/1.1 429"), "{headers}");
+    assert!(headers.to_ascii_lowercase().contains("retry-after: 7\r\n"));
+    let mut prefix = [0; 16 * 1024];
+    reader.read_exact(&mut prefix).unwrap();
+    assert_eq!(prefix, [b'a'; 16 * 1024]);
+    release.send(()).unwrap();
+    let mut tail = [0; 8 * 1024];
+    reader.read_exact(&mut tail).unwrap();
+    assert_eq!(tail, [b'b'; 8 * 1024]);
+    close.send(()).unwrap();
+    handled.join().unwrap();
+    let events = wait_for_events(&proxy, 1);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].upstream_status, Some(429));
+    assert_ne!(events[0].completion, CompletionState::Completed);
+}
+
+#[test]
+fn incomplete_buffered_response_keeps_provider_status_only_in_telemetry() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(&format!("http://{}", listener.local_addr().unwrap()), &[]);
+    let handled = thread::spawn(move || {
+        let mut stream = receive_fixture_request(&listener);
+        stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 9\r\nConnection: close\r\n\r\npartial").unwrap();
+    });
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let response = client.get(proxy.url("/v1/models")).call().unwrap();
+    assert_eq!(response.status(), 502);
+    let body: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+    assert_eq!(body["error"], "upstream response body incomplete");
+    let events = wait_for_events(&proxy, 1);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].upstream_status, Some(429));
+    assert_ne!(events[0].completion, CompletionState::Completed);
+    handled.join().unwrap();
+}
+
+#[test]
+fn a_buffered_body_timeout_returns_504_and_records_the_upstream_status() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        &["--upstream-timeout-secs", "1"],
+    );
+    let (release, wait) = std::sync::mpsc::channel();
+    let handled = thread::spawn(move || {
+        let mut stream = receive_fixture_request(&listener);
+        stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 9\r\nConnection: close\r\n\r\npartial").unwrap();
+        let _ = wait.recv_timeout(Duration::from_secs(4));
+    });
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    let response = client.get(proxy.url("/v1/models")).call().unwrap();
+    assert_eq!(response.status(), 504);
+    let events = wait_for_events(&proxy, 1);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].upstream_status, Some(429));
+    assert_eq!(events[0].completion, CompletionState::TimedOut);
+    release.send(()).unwrap();
+    handled.join().unwrap();
+}
+
+fn receive_fixture_request(listener: &TcpListener) -> TcpStream {
+    let (mut stream, _) = listener.accept().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = BufReader::new(&mut stream);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        if line == "\r\n" {
+            break;
+        }
+    }
+    stream
+}
+
+#[test]
+fn upstream_redirect_is_returned_without_following_it() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(&format!("http://{}", upstream.server_addr()), &[]);
+    let handled = thread::spawn(move || {
+        let request = upstream
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        request
+            .respond(
+                Response::from_string("redirect body")
+                    .with_status_code(302)
+                    .with_header(Header::from_bytes("Location", "/landing").unwrap()),
+            )
+            .unwrap();
+        if let Some(next) = upstream.recv_timeout(Duration::from_secs(1)).unwrap() {
+            next.respond(Response::from_string("redirect followed"))
+                .unwrap();
+            return true;
+        }
+        false
+    });
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .build()
+        .into();
+    let response = client.get(proxy.url("/v1/models")).call().unwrap();
+    assert_eq!(response.status(), 302);
+    assert_eq!(response.headers()["location"], "/landing");
+    assert_eq!(body_text(response), "redirect body");
+    assert!(!handled.join().unwrap());
+}
+
 /// Serves one request with a complete JSON body (explicit Content-Length, so the proxy buffers it
 /// instead of streaming it).
 fn spawn_json_upstream(body: &'static str, content_type: &'static str) -> String {
@@ -1274,6 +1512,7 @@ fn an_upstream_connect_failure_still_emits_one_terminal_event() {
     let events = wait_for_events(&proxy, 1);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].completion, CompletionState::Failed);
+    assert_eq!(events[0].upstream_status, None);
     assert_eq!(events[0].usage_disposition, UsageDisposition::Absent);
     assert_eq!(events[0].provider_usage, None);
     // The local stage still ran, so a failed round trip is still accounted for.

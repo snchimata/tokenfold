@@ -146,10 +146,7 @@ fn main() {
     let config = server::ProxyConfig {
         workers,
         queue_capacity: cli.queue_capacity.map(usize::from).unwrap_or(workers * 2),
-        upstream_agent: ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(cli.upstream_timeout_secs)))
-            .build()
-            .into(),
+        upstream_agent: upstream::agent(Duration::from_secs(cli.upstream_timeout_secs)),
         upstream,
         max_body_bytes: cli.max_body_bytes,
         compress: !cli.no_compress,

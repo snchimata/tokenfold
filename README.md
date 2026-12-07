@@ -277,17 +277,22 @@ Requests must use a slash-prefixed path and an optional query; ambiguous paths
 return HTTP 400. Prebuilt, checksummed release
 binaries are published for the CLI only; the proxy has no prebuilt binary.
 SSE responses stream through unbuffered with a whole-exchange
-`--upstream-timeout-secs` deadline.
+`--upstream-timeout-secs` deadline. The proxy returns the upstream status, body,
+and `Retry-After` header without following redirects. It buffers ordinary responses
+with a known length up to 1 MiB and streams larger responses. A transport failure
+before sending response headers returns an `error` JSON message with status 502 or 504.
 
 Every forwarded request also emits exactly one measurement event on stderr, as
-a single JSON line (`tokenfold.measurement {...}`, schema 1.0 from
+a single JSON line (`tokenfold.measurement {...}`, schema 1.1 from
 `tokenfold_core::measurement`): the request id, a hashed
 `X-TokenFold-Session-Id` when the client sends one, the requested model's
 tokenizer resolution, the local before/after counts with their estimator, the
 provider's own `usage` when it reports any (streamed SSE or buffered JSON,
 merged snapshot by snapshot), a signed local-versus-provider delta, and how the
-attempt ended. A provider that reports no usage, or a body whose usage cannot
-be read cleanly, records `usage_disposition: absent|malformed|oversized` with a
+attempt ended. `completion: completed` describes the transfer, not whether the provider returned
+a success status. `upstream_status` is omitted if the proxy never received a response.
+A provider that reports no usage, or a body
+whose usage cannot be read cleanly, records `usage_disposition: absent|malformed|oversized` with a
 `null` count rather than a zero -- and never changes what is forwarded.
 
 </details>

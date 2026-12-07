@@ -40,6 +40,7 @@ use ureq::http::{Uri, uri::PathAndQuery};
 use crate::{guard, upstream::Upstream};
 
 type BodyReader = Box<dyn Read>;
+const MAX_BUFFERED_RESPONSE_BYTES: usize = 1024 * 1024;
 
 pub struct ProxyConfig {
     pub workers: usize,
@@ -716,9 +717,10 @@ fn build_upstream_response(
     response: ureq::http::Response<ureq::Body>,
     report: Option<&CompressionReport>,
     request_id: &str,
-    spec: MeasurementSpec,
+    mut spec: MeasurementSpec,
 ) -> (u16, Response<BodyReader>) {
     let status = response.status().as_u16();
+    spec.upstream_status = Some(status);
     let is_success = (200..300).contains(&status);
     let content_type = response
         .headers()
@@ -726,8 +728,12 @@ fn build_upstream_response(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
+    let content_length = response
+        .body()
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok());
     let is_streaming = content_type.contains("text/event-stream")
-        || response.headers().get("content-length").is_none();
+        || content_length.is_none_or(|len| len > MAX_BUFFERED_RESPONSE_BYTES);
 
     let mut out_headers: Vec<Header> = response
         .headers()
@@ -749,14 +755,21 @@ fn build_upstream_response(
     // Every byte below is forwarded exactly as received: the measuring reader observes the stream
     // in passing and emits one terminal event when it ends, errors, or is abandoned.
     let mut measured: BodyReader = Box::new(MeasurementReader::new(
-        body.into_reader(),
+        crate::upstream::body_reader(body),
         spec,
         measurement_sink(),
     ));
     if is_streaming {
         (
             status,
-            Response::new(StatusCode(status), out_headers, measured, None, None),
+            Response::new(
+                StatusCode(status),
+                out_headers,
+                measured,
+                content_length,
+                None,
+            )
+            .with_chunked_threshold(usize::MAX),
         )
     } else {
         let mut buf = Vec::new();
@@ -768,7 +781,6 @@ fn build_upstream_response(
             };
             return error_response(status, "upstream response body incomplete");
         }
-        out_headers.push(Header::from_bytes("Content-Length", buf.len().to_string()).unwrap());
         let len = buf.len();
         (
             status,
@@ -1129,5 +1141,30 @@ fn status_label(status: &Status) -> &'static str {
     match status {
         Status::Compressed => "compressed",
         Status::Passthrough => "passthrough",
+    }
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+
+    #[test]
+    fn large_response_reader_preserves_every_byte() {
+        let bytes = vec![b'a'; MAX_BUFFERED_RESPONSE_BYTES + 1];
+        let upstream = ureq::http::Response::builder()
+            .status(429)
+            .body(ureq::Body::builder().data(bytes.clone()))
+            .unwrap();
+        let (status, response) = build_upstream_response(
+            upstream,
+            None,
+            "tc-large-test",
+            MeasurementSpec::new("tc-large-test"),
+        );
+        assert_eq!(status, 429);
+        assert_eq!(response.data_length(), Some(bytes.len()));
+        let mut forwarded = Vec::new();
+        response.into_reader().read_to_end(&mut forwarded).unwrap();
+        assert_eq!(forwarded, bytes);
     }
 }
