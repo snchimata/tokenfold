@@ -495,7 +495,7 @@ fn run_compress(
         if !from_messages && tokenfold_core::router::json_is_invalid(input.format, &input.bytes) {
             tokenfold_core::pipeline::compress_invalid_json(input, &policy, "proxy_compress")
         } else {
-            tokenfold_core::compress(input, &policy)
+            tokenfold_adapters::observation::compress_local(input, &policy, "/v1/compress")
         }
     });
     let output = match attempt {

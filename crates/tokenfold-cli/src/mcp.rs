@@ -43,6 +43,7 @@ const PROTOCOL_VERSION: &str = "2025-11-25";
 struct CompressionSettings {
     deadline_ms: Option<u64>,
     thresholds: tokenfold_core::budget::SizeThresholds,
+    role_policy: tokenfold_core::budget::RolePolicy,
     disabled: Vec<String>,
 }
 
@@ -56,6 +57,7 @@ pub fn serve(
     let compression = CompressionSettings {
         deadline_ms: host_policy.deadline_ms()?,
         thresholds: host_policy.thresholds,
+        role_policy: host_policy.role_policy,
         disabled: CompressorControls::load_host(config)?.resolve(allow, disable)?,
     };
     let _maintenance = analytics.start_maintenance();
@@ -316,7 +318,8 @@ fn run_compress(
 ) -> Result<(Value, CompressionReport), String> {
     let (input, from_messages) = build_input(arguments)?;
     let policy = build_policy(arguments, is_inspect, compression)?;
-    let output = tokenfold_core::compress(input, &policy).map_err(|e| e.to_string())?;
+    let output = tokenfold_adapters::observation::compress_local(input, &policy, "mcp")
+        .map_err(|e| e.to_string())?;
 
     if is_inspect {
         return Ok((json!({"report": output.report}), output.report));
@@ -380,6 +383,7 @@ fn build_policy(
     };
     let mut builder = CompressionPolicy::builder()
         .thresholds(compression.thresholds)
+        .role_policy(compression.role_policy)
         .preset(preset)
         .preview(is_inspect)
         .retrieval_max_store_bytes(env_u64("TOKENFOLD_RETRIEVAL_MAX_STORE_BYTES")?);

@@ -31,6 +31,10 @@ pub struct CompressionReport {
     pub bypass: Option<BypassReport>,
     pub command: Option<CommandReport>,
     pub ledger: Option<LedgerReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub units: Vec<UnitReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverted_units: Option<usize>,
     pub transforms: Vec<TransformReport>,
     pub warnings: Vec<Warning>,
 }
@@ -109,17 +113,43 @@ impl CompressionReport {
             bypass: None,
             command: None,
             ledger: None,
+            units: Vec::new(),
+            reverted_units: None,
             transforms,
             warnings,
         }
     }
 }
 
-/// The schema version this build writes.
+/// A selected provider JSON span. Counts and hashes describe its encoded wire value.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnitReport {
+    pub path: String,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    pub kind: String,
+    pub route: String,
+    pub tokens_before: usize,
+    pub tokens_after: usize,
+    pub sha256_before: String,
+    pub sha256_after: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lossless_proof: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_reason: Option<String>,
+    pub elapsed_micros: u64,
+}
+
+/// The schema version this build writes without provider-unit diagnostics.
 pub const CURRENT_SCHEMA_VERSION: &str = "2.0";
 
+/// The additive writer version for receipts with provider-unit diagnostics.
+pub const UNIT_SCHEMA_VERSION: &str = "2.1";
+
 /// Published receipt schema baselines. The reader also accepts additive 2.x versions.
-pub const SUPPORTED_SCHEMA_VERSIONS: &[&str] = &["1.0", "2.0"];
+pub const SUPPORTED_SCHEMA_VERSIONS: &[&str] =
+    &["1.0", CURRENT_SCHEMA_VERSION, UNIT_SCHEMA_VERSION];
 
 /// Why a receipt could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -561,6 +591,47 @@ mod tests {
             schema["required"].as_array().unwrap().len(),
             expected_keys.len()
         );
+    }
+
+    #[test]
+    fn canonical_v2_1_writer_fixture_round_trips_with_strict_unit_fields() {
+        let bytes = include_bytes!("../../../tests/fixtures/compression_report_v2_1_writer.json");
+        let expected: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        let report = CompressionReport::parse_versioned(bytes).unwrap();
+        assert_eq!(report.reverted_units, Some(1));
+        assert_eq!(
+            report.units[0].lossless_proof.as_deref(),
+            Some("json_roundtrip")
+        );
+        assert_eq!(report.units[1].sha256_before, report.units[1].sha256_after);
+        assert_eq!(serde_json::to_value(report).unwrap(), expected);
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/compression_report_v2_1.schema.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            schema["properties"]["schema_version"]["const"],
+            UNIT_SCHEMA_VERSION
+        );
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(
+            schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            expected.as_object().unwrap().keys().collect::<Vec<_>>(),
+        );
+        let unit_schema = &schema["$defs"]["unit"];
+        assert_eq!(unit_schema["additionalProperties"], false);
+        for unit in expected["units"].as_array().unwrap() {
+            for name in unit.as_object().unwrap().keys() {
+                assert!(unit_schema["properties"].get(name).is_some(), "{name}");
+            }
+            for name in unit_schema["required"].as_array().unwrap() {
+                assert!(unit.get(name.as_str().unwrap()).is_some(), "{name}");
+            }
+        }
     }
 
     // --- EP-02: the versioned reader, old receipts, and unavailable values --------

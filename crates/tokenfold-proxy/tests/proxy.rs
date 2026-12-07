@@ -1177,6 +1177,51 @@ fn role_opt_ins_use_host_settings_on_the_existing_observation_route() {
 }
 
 #[test]
+fn local_provider_units_return_role_receipts_from_proxy_compression_endpoint() {
+    let config = unique_temp_path("proxy_local_role_units").with_extension("toml");
+    std::fs::write(&config, "[policy]\ncompress_system = true\n").unwrap();
+    let proxy = ProxyProcess::start(
+        "http://127.0.0.1:1",
+        &["--config", config.to_str().unwrap(), "--workers", "1"],
+    );
+    std::fs::remove_file(config).unwrap();
+    let fixture = chat_with_one_tool_result();
+    let unit = fixture["messages"][2]["content"].as_str().unwrap();
+    let payload = serde_json::to_string_pretty(&serde_json::json!({"messages":[
+        {"role":"system","content":unit},{"role":"user","content":"leave/escaped"}
+    ]}))
+    .unwrap()
+    .replace("leave/escaped", r"leave\/escaped");
+    let mut response = ureq::post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .send(
+            serde_json::json!({"content":payload})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    let rsp: serde_json::Value =
+        serde_json::from_str(&response.body_mut().read_to_string().unwrap()).unwrap();
+    let returned = rsp["content"].as_str().unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(returned).unwrap();
+    let replacement = parsed["messages"][0]["content"].as_str().unwrap();
+    assert!(replacement.len() < unit.len());
+    assert_eq!(
+        returned,
+        payload.replacen(
+            &serde_json::to_string(unit).unwrap(),
+            &serde_json::to_string(replacement).unwrap(),
+            1,
+        )
+    );
+    assert_eq!(rsp["report"]["units"][0]["path"], "/messages/0/content");
+    assert_eq!(
+        rsp["report"]["compressed_tokens"].as_u64().unwrap() as usize,
+        tokenfold_core::pipeline::configured_estimator().count_bytes(returned.as_bytes())
+    );
+}
+
+#[test]
 fn compressor_controls_restrict_local_and_provider_paths_without_disabling_redaction() {
     for observations in [false, true] {
         let (upstream, received) = spawn_echo_upstream();

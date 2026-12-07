@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::budget::{CompressionPolicy, Preset, TaskScope, protected_segments_for_format};
+use crate::budget::{CompressionPolicy, Preset, TaskScope, protected_segments_for_provider};
 use crate::errors::TokenFoldError;
 use crate::input::{CompressionInput, CompressionOutput, InputFormat};
 use crate::modes::{self, ModeEntry, TransformId};
@@ -125,10 +125,35 @@ pub fn compress_resolved(
     compress_configured(input, policy, CompressionPath::Declared)
 }
 
+/// Establish the strict redacted baseline for a caller that proves its own optional splices.
+pub fn provider_baseline(
+    input: CompressionInput,
+    policy: &CompressionPolicy,
+    start: Instant,
+) -> Result<CompressionOutput, TokenFoldError> {
+    compress_configured(input, policy, CompressionPath::ProviderBaseline(start))
+}
+
+/// Replace a provider baseline with independently verified, smaller wire bytes.
+pub fn commit_provider_candidate(output: &mut CompressionOutput, bytes: Vec<u8>, tokens: usize) {
+    let report = &mut output.report;
+    report.compressed_tokens = tokens;
+    report.saved_tokens = report.original_tokens.saturating_sub(tokens);
+    report.savings_ratio = ratio(report.original_tokens, tokens);
+    report.savings_pct = 100.0 * report.savings_ratio;
+    report.status = Status::Compressed;
+    if let Some(budget) = &mut report.budget {
+        budget.achieved_tokens = tokens;
+        budget.status = budget_status(budget.target_tokens, budget.protected_floor, tokens);
+    }
+    output.bytes = bytes;
+}
+
 #[derive(Clone, Copy)]
 enum CompressionPath {
     Detect(InputFormat, Option<Instant>),
     Declared,
+    ProviderBaseline(Instant),
     RedactOnly { check_json: bool },
 }
 
@@ -248,6 +273,7 @@ fn compress_inner(
     policy.validate()?;
     let start = match path {
         CompressionPath::Detect(_, start) => start,
+        CompressionPath::ProviderBaseline(start) => Some(start),
         _ => None,
     };
     let deadline = Deadline::new(policy.deadline_ms, start);
@@ -493,7 +519,9 @@ fn apply_transforms(
     // Step 1: secret_redaction — mandatory, always first, cannot be disabled via `disabled`
     // (CompressionPolicyBuilder::build rejects that).
     let outcome = match path {
-        CompressionPath::RedactOnly { check_json: true } => redact_safe_baseline(&input.bytes)?,
+        CompressionPath::RedactOnly { check_json: true } | CompressionPath::ProviderBaseline(_) => {
+            redact_safe_baseline(&input.bytes)?
+        }
         CompressionPath::RedactOnly { check_json: false } => {
             transforms::redaction::redact_preserving_bytes(&input.bytes)
         }
@@ -531,10 +559,11 @@ fn apply_transforms(
     // Protected content is computed against the POST-redaction view: redaction may
     // legitimately alter protected content that itself contained a secret, so later
     // transforms are held to "survives redaction", not "survives the original bytes".
+    let provider_baseline = matches!(path, CompressionPath::ProviderBaseline(_));
     let protected = if preserve_output {
         Vec::new()
     } else {
-        protected_segments_for_format(&bytes, input.format, policy)
+        protected_segments_for_provider(&bytes, input.format, policy, provider_baseline)
     };
     let floor = if preserve_output {
         tokens_after
@@ -554,6 +583,7 @@ fn apply_transforms(
         });
     }
     if preserve_output
+        || provider_baseline
         || original_tokens < policy.thresholds.min_unit_tokens
         || target.is_some_and(|t| t < floor)
         || deadline.expired()

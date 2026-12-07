@@ -78,7 +78,7 @@ pub(super) fn responses_units<'a>(
     let complete = |counts: &HashMap<usize, usize>, sizes: &[usize]| {
         counts.iter().all(|(&batch, &count)| sizes[batch] == count)
     };
-    for (item, raw) in items.iter().zip(input) {
+    for (index, (item, raw)) in items.iter().zip(input).enumerate() {
         if expired() {
             return Vec::new();
         }
@@ -96,7 +96,9 @@ pub(super) fn responses_units<'a>(
                 }
                 let batch = batch_sizes.len() - 1;
                 if !item["call_id"].as_str().is_some_and(|id| {
-                    !id.is_empty() && !answered.contains(id) && calls.insert(id, batch).is_none()
+                    !id.is_empty()
+                        && !answered.contains(id)
+                        && calls.insert(id, (batch, item["name"].as_str())).is_none()
                 }) {
                     return Vec::new();
                 }
@@ -113,13 +115,16 @@ pub(super) fn responses_units<'a>(
         if !answered.insert(id) {
             return Vec::new();
         }
-        if let Some(&batch) = calls.get(id) {
+        let tool = if let Some(&(batch, name)) = calls.get(id) {
             *group_counts.entry(batch).or_default() += 1;
-        } else if !server_context {
+            name
+        } else if server_context {
+            item["name"].as_str()
+        } else {
             return Vec::new();
-        }
+        };
         if eligible_group {
-            let units = response_item_units(item, &raw, policy, skip, expired);
+            let units = response_item_units(item, &raw, (index, tool), policy, skip, expired);
             if let Some(mut units) = units {
                 group.append(&mut units);
             } else {
@@ -136,6 +141,7 @@ pub(super) fn responses_units<'a>(
 fn response_item_units<'a>(
     item: &'a Value,
     raw: &RawResponseItem<'a>,
+    (index, tool): (usize, Option<&'a str>),
     policy: &ObservationPolicy,
     skip: &dyn Fn(&str) -> bool,
     expired: &dyn Fn() -> bool,
@@ -165,6 +171,12 @@ fn response_item_units<'a>(
                 content,
                 object: false,
                 role_format: None,
+                path: match part {
+                    Some(part) => format!("/input/{index}/output/{part}/text"),
+                    None => format!("/input/{index}/output"),
+                },
+                role: "tool",
+                tool,
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -198,11 +210,16 @@ pub(super) fn responses_role_units<'a>(
     };
     let roles = selection.compression.role_policy;
     if roles.compress_system {
-        units.extend(selection.text(&baseline["instructions"], raw.instructions));
+        units.extend(selection.text(
+            &baseline["instructions"],
+            raw.instructions,
+            "system",
+            || "/instructions".into(),
+        ));
     }
     let Some(items) = baseline["input"].as_array() else {
         if selection.user_allowed(0, Some(0)) {
-            units.extend(selection.text(&baseline["input"], raw.input));
+            units.extend(selection.text(&baseline["input"], raw.input, "user", || "/input".into()));
         }
         return;
     };
@@ -224,14 +241,19 @@ pub(super) fn responses_role_units<'a>(
         if !responses_message(item) {
             continue;
         }
-        let allowed = match item["role"].as_str() {
-            Some("user") => selection.user_allowed(index, latest),
-            Some("system" | "developer") => roles.compress_system,
-            _ => false,
+        let role = match item["role"].as_str() {
+            Some("user") if selection.user_allowed(index, latest) => "user",
+            Some(role @ ("system" | "developer")) if roles.compress_system => role,
+            _ => continue,
         };
-        if allowed {
-            selection.content(&item["content"], wire.content, "input_text", units);
-        }
+        selection.content(
+            &item["content"],
+            wire.content,
+            "input_text",
+            role,
+            &format!("/input/{index}/content"),
+            units,
+        );
     }
 }
 
@@ -319,7 +341,8 @@ fn gemini_latest_exchange<'a>(
     expired: &dyn Fn() -> bool,
 ) -> Option<Vec<Eligible<'a>>> {
     // Only the newest matched exchange may change. Earlier turns may be cached.
-    let [.., model, user] = baseline["contents"].as_array()?.as_slice() else {
+    let contents = baseline["contents"].as_array()?;
+    let [.., model, user] = contents.as_slice() else {
         return None;
     };
     if model["role"] != "model" || user["role"] != "user" {
@@ -340,10 +363,11 @@ fn gemini_latest_exchange<'a>(
         }
     }
     let mut units = Vec::new();
-    for (part, raw) in user["parts"]
+    for (index, (part, raw)) in user["parts"]
         .as_array()?
         .iter()
         .zip(&raw.contents.last()?.parts)
+        .enumerate()
     {
         if let Some(function) = part.get("functionResponse") {
             if expired()
@@ -367,6 +391,12 @@ fn gemini_latest_exchange<'a>(
                 content: wire,
                 object: true,
                 role_format: None,
+                path: format!(
+                    "/contents/{}/parts/{index}/functionResponse/response",
+                    contents.len() - 1
+                ),
+                role: "tool",
+                tool: function["name"].as_str(),
             });
         }
     }
@@ -411,7 +441,11 @@ pub(super) fn gemini_role_units<'a>(
     let Ok(raw) = serde_json::from_slice::<RawGemini<'a>>(payload) else {
         return;
     };
-    let role_texts = |turn: &'a Value, raw: RawGeminiTurn<'a>, units: &mut Vec<Eligible<'a>>| {
+    let role_texts = |turn: &'a Value,
+                      raw: RawGeminiTurn<'a>,
+                      role,
+                      path: &str,
+                      units: &mut Vec<Eligible<'a>>| {
         let Some(parts) = turn["parts"].as_array() else {
             return;
         };
@@ -421,19 +455,27 @@ pub(super) fn gemini_role_units<'a>(
         }) {
             return;
         }
-        for (part, wire) in parts.iter().zip(raw.parts) {
+        for (index, (part, wire)) in parts.iter().zip(raw.parts).enumerate() {
             if (selection.expired)() {
                 return;
             }
             if gemini_role_text(part) {
-                units.extend(selection.text(&part["text"], wire.text));
+                units.extend(selection.text(&part["text"], wire.text, role, || {
+                    format!("{path}/parts/{index}/text")
+                }));
             }
         }
     };
     if selection.compression.role_policy.compress_system
         && let Some(system) = raw.system_instruction
     {
-        role_texts(&baseline["systemInstruction"], system, units);
+        role_texts(
+            &baseline["systemInstruction"],
+            system,
+            "system",
+            "/systemInstruction",
+            units,
+        );
     }
     let is_user = |turn: &Value| turn["role"] == "user" || turn.get("role").is_none();
     let latest = turns.iter().rposition(|turn| {
@@ -449,7 +491,7 @@ pub(super) fn gemini_role_units<'a>(
             return;
         }
         if is_user(turn) && selection.user_allowed(index, latest) {
-            role_texts(turn, wire, units);
+            role_texts(turn, wire, "user", &format!("/contents/{index}"), units);
         }
     }
 }

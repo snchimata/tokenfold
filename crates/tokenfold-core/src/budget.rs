@@ -469,9 +469,21 @@ pub(crate) fn protected_segments_for_format(
     format: InputFormat,
     policy: &CompressionPolicy,
 ) -> Vec<Vec<u8>> {
+    protected_segments_for_provider(bytes, format, policy, false)
+}
+
+pub(crate) fn protected_segments_for_provider(
+    bytes: &[u8],
+    format: InputFormat,
+    policy: &CompressionPolicy,
+    unit_splicing: bool,
+) -> Vec<Vec<u8>> {
+    let protect_system = !unit_splicing || !policy.role_policy.compress_system;
     match format {
-        InputFormat::OpenAiJson => extract_openai_protected(bytes, policy),
-        InputFormat::AnthropicJson => extract_anthropic_protected(bytes, policy),
+        InputFormat::OpenAiJson => extract_openai_protected(bytes, policy, protect_system),
+        InputFormat::AnthropicJson => {
+            extract_anthropic_protected(bytes, policy, protect_system, unit_splicing)
+        }
         InputFormat::GitDiff => extract_diff_protected(bytes),
         // Git status bypasses the transform loop, so it needs no per-segment check.
         // Generic Json has no "protected" sub-segment either — json_field_fold's own
@@ -483,7 +495,11 @@ pub(crate) fn protected_segments_for_format(
     }
 }
 
-fn extract_openai_protected(bytes: &[u8], policy: &CompressionPolicy) -> Vec<Vec<u8>> {
+fn extract_openai_protected(
+    bytes: &[u8],
+    policy: &CompressionPolicy,
+    protect_system: bool,
+) -> Vec<Vec<u8>> {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
         return Vec::new();
     };
@@ -493,7 +509,8 @@ fn extract_openai_protected(bytes: &[u8], policy: &CompressionPolicy) -> Vec<Vec
 
     let mut segments = Vec::new();
     for message in messages {
-        if message.get("role").and_then(|r| r.as_str()) == Some("system")
+        if protect_system
+            && message.get("role").and_then(|r| r.as_str()) == Some("system")
             && let Some(bytes) = message_content_bytes(message)
         {
             segments.push(bytes);
@@ -511,7 +528,12 @@ fn extract_openai_protected(bytes: &[u8], policy: &CompressionPolicy) -> Vec<Vec
     segments
 }
 
-fn extract_anthropic_protected(bytes: &[u8], policy: &CompressionPolicy) -> Vec<Vec<u8>> {
+fn extract_anthropic_protected(
+    bytes: &[u8],
+    policy: &CompressionPolicy,
+    protect_system: bool,
+    unit_splicing: bool,
+) -> Vec<Vec<u8>> {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
         return Vec::new();
     };
@@ -521,7 +543,7 @@ fn extract_anthropic_protected(bytes: &[u8], policy: &CompressionPolicy) -> Vec<
     // blocks (`[{"type":"text","text":"..."}, ...]`) -- the structured shape used to fall
     // through `.as_str()` as `None` and get zero protection. Mirrors `message_content_bytes`'s
     // existing string-or-structured handling for message `content`.
-    match value.get("system") {
+    match value.get("system").filter(|_| protect_system) {
         Some(serde_json::Value::String(text)) => segments.push(text.as_bytes().to_vec()),
         Some(structured @ serde_json::Value::Array(_)) => {
             if let Ok(bytes) = serde_json::to_vec(structured) {
@@ -531,19 +553,37 @@ fn extract_anthropic_protected(bytes: &[u8], policy: &CompressionPolicy) -> Vec<
         _ => {}
     }
     if policy.preserve_latest_user_message
-        && let Some(last_user) =
-            value
-                .get("messages")
-                .and_then(|m| m.as_array())
-                .and_then(|messages| {
-                    messages
-                        .iter()
-                        .rev()
-                        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
-                })
-        && let Some(bytes) = message_content_bytes(last_user)
+        && let Some(messages) = value["messages"].as_array()
     {
-        segments.push(bytes);
+        for message in messages
+            .iter()
+            .rev()
+            .filter(|message| message["role"] == "user")
+        {
+            if !unit_splicing {
+                segments.extend(message_content_bytes(message));
+                break;
+            }
+            // A tool-result-only turn is not a user instruction. A mixed turn protects
+            // its ordinary text, not the independently authorized tool-result spans.
+            if let Some(text) = message["content"].as_str() {
+                segments.push(text.as_bytes().to_vec());
+                break;
+            }
+            if let Some(parts) = message["content"].as_array() {
+                let before = segments.len();
+                segments.extend(
+                    parts
+                        .iter()
+                        .filter(|part| part["type"] == "text")
+                        .filter_map(|part| part["text"].as_str())
+                        .map(|text| text.as_bytes().to_vec()),
+                );
+                if segments.len() != before {
+                    break;
+                }
+            }
+        }
     }
     segments
 }

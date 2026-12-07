@@ -114,9 +114,21 @@ instructions. Assistant text, reasoning, media, and tool metadata are not
 eligible as role text. The newest user text remains protected unless the caller
 explicitly clears the adapter's latest-user protection.
 
-The flags apply to explicitly selected Rust provider adapters and the existing
-proxy Chat Completions route with `--observations` enabled. They do not enable
-new proxy routes or change how the legacy CLI/MCP whole-payload path works.
+The flags apply to explicitly selected Rust provider adapters, the existing
+proxy Chat Completions route with `--observations` enabled, and local Chat
+Completions and Anthropic Messages compression through CLI `compress` and
+`inspect`, MCP, and proxy `/v1/compress`. They do not enable new forwarding
+routes. Set them in trusted configuration; an implicitly discovered worktree
+file cannot opt the CLI in. Use `--config` or `TOKENFOLD_CONFIG` to explicitly
+select a file.
+
+Local provider-unit receipts use additive schema **2.1** when they have unit
+diagnostics. These list JSON Pointer locations, roles, eligible tool names,
+token counts and SHA-256 hashes of the encoded values after mandatory redaction,
+elapsed time and either a lossless proof or a skip reason. A reverted unit
+reports identical before/after values and counts toward `reverted_units`.
+Whole-payload counts are measured on the complete input and returned output,
+not added up from units. Receipts without unit diagnostics retain schema 2.0.
 
 ## Compressor controls
 

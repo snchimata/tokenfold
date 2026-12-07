@@ -401,6 +401,36 @@ fn size_thresholds_apply_to_mcp_host_configuration() {
 }
 
 #[test]
+fn local_provider_units_apply_host_role_policy_and_recount_mcp_output() {
+    let config = unique_temp_path("mcp_role_units").with_extension("toml");
+    std::fs::write(&config, "[policy]\ncompress_system = true\n").unwrap();
+    let unit = serde_json::json!({"rows":(0..16).map(|id|
+        serde_json::json!({"id":id,"status":"repetitive fixture keeps the provider envelope exact"})
+    ).collect::<Vec<_>>()})
+    .to_string();
+    let request = serde_json::json!({
+       "jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tokenfold_compress","arguments":{
+          "messages":[{"role":"system","content":unit},{"role":"user","content":"keep unchanged"}]
+       }}
+    });
+    let result = run_mcp_with_env(
+        &format!("{request}\n"),
+        &[("TOKENFOLD_CONFIG", config.to_str().unwrap())],
+    );
+    std::fs::remove_file(config).unwrap();
+    let result = &result[0]["result"]["structuredContent"];
+    assert!(result["messages"][0]["content"].as_str().unwrap().len() < unit.len());
+    assert_eq!(result["messages"][1]["content"], "keep unchanged");
+    assert_eq!(result["report"]["units"][0]["role"], "system");
+    let returned = serde_json::json!({"messages":result["messages"]});
+    assert_eq!(
+        result["report"]["compressed_tokens"].as_u64().unwrap() as usize,
+        tokenfold_core::pipeline::configured_estimator()
+            .count_bytes(returned.to_string().as_bytes())
+    );
+}
+
+#[test]
 fn mcp_compressor_controls_cannot_widen_host_policy() {
     let config = unique_temp_path("mcp_compressor_policy").with_extension("toml");
     std::fs::write(

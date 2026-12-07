@@ -545,6 +545,7 @@ fn build_policy(
         .task_scope(effective.task_scope)
         .preserve_latest_user_message(effective.preserve_latest_user_message)
         .thresholds(effective.thresholds)
+        .role_policy(effective.role_policy)
         .experimental(effective.experimental)
         .store_originals(effective.retrieval_store_originals)
         .retrieval_namespace(effective.retrieval_namespace.clone())
@@ -758,12 +759,13 @@ fn cmd_inspect(
         retrieval_store,
     )?;
     let bytes = read_input(&input, "input")?;
-    let output = tokenfold_core::compress(
+    let output = tokenfold_adapters::observation::compress_local(
         CompressionInput {
             format: resolved.effective.format.unwrap_or(InputFormat::Auto),
             bytes,
         },
         &policy,
+        "cli",
     )?;
     emit_receipt(
         &output.report,
@@ -817,12 +819,13 @@ fn cmd_compress(
     )?;
     maintain_ledger(&resolved.effective);
     let bytes = read_input(&input, "input")?;
-    let output = tokenfold_core::compress(
+    let output = tokenfold_adapters::observation::compress_local(
         CompressionInput {
             format: resolved.effective.format.unwrap_or(InputFormat::Auto),
             bytes,
         },
         &policy,
+        "cli",
     )?;
 
     if require_target && hard_target_unmet(&output.report) {

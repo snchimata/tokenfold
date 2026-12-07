@@ -328,6 +328,115 @@ fn size_thresholds_keep_small_units_and_do_not_store_ineligible_pruning_inputs()
 }
 
 #[test]
+fn local_provider_units_return_byte_exact_cli_splices_and_receipts() {
+    use tokenfold_core::pipeline::configured_estimator;
+    let unit = serde_json::json!({"rows":(0..16)
+        .map(|id|serde_json::json!({"id":id,"status":"repetitive fixture keeps the provider envelope exact"}))
+        .collect::<Vec<_>>()})
+        .to_string();
+    let user = "keep/user";
+    let raw = serde_json::to_string_pretty(&serde_json::json!({"messages":[
+        {"role":"system","content":unit},{"role":"user","content":user}
+    ]}))
+    .unwrap()
+    .replace("keep/user", r"keep\/user");
+    let config = analytics_config("[policy]\ncompress_system = true\n");
+    let out = run_stdin(
+        &[
+            "--json",
+            "compress",
+            "--config",
+            config.to_str().unwrap(),
+            "-",
+        ],
+        raw.as_bytes(),
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let changed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let replacement = changed["messages"][0]["content"].as_str().unwrap();
+    assert!(replacement.len() < unit.len());
+    let expected = raw.replacen(
+        &serde_json::to_string(&unit).unwrap(),
+        &serde_json::to_string(replacement).unwrap(),
+        1,
+    );
+    assert_eq!(out.stdout, expected.as_bytes());
+    let report: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(report["schema_version"], "2.1");
+    let row = &report["units"][0];
+    assert_eq!(row["path"], "/messages/0/content");
+    assert_eq!(row["role"], "system");
+    assert_eq!(row["lossless_proof"], "json_roundtrip");
+    assert_eq!(
+        report["compressed_tokens"].as_u64().unwrap() as usize,
+        configured_estimator().count_bytes(&out.stdout)
+    );
+    let unmet = run_stdin(
+        &[
+            "--json",
+            "compress",
+            "--config",
+            config.to_str().unwrap(),
+            "--target-tokens",
+            "1",
+            "--require-target",
+            "-",
+        ],
+        raw.as_bytes(),
+    );
+    std::fs::remove_file(config).unwrap();
+    assert_eq!(unmet.status.code(), Some(7));
+    assert!(unmet.stdout.is_empty());
+}
+
+#[test]
+fn local_provider_units_require_trusted_config_for_cli_inspect_opt_in() {
+    let root = unique_temp_dir("role-policy-config");
+    std::fs::create_dir(&root).unwrap();
+    let config = root.join("tokenfold.toml");
+    std::fs::write(&config, "[policy]\ncompress_system = true\n").unwrap();
+    let unit = serde_json::json!({"rows":(0..16).map(|id|
+        serde_json::json!({"id":id,"status":"repetitive instruction data for a local fixture"})
+    ).collect::<Vec<_>>()} )
+    .to_string();
+    let input = root.join("messages.json");
+    std::fs::write(
+        &input,
+        serde_json::json!({"messages":[{"role":"system","content":unit}]}).to_string(),
+    )
+    .unwrap();
+    for explicit in [false, true] {
+        let mut cmd = Command::new(bin());
+        cmd.current_dir(&root)
+            .env_remove("TOKENFOLD_CONFIG")
+            .args(["--json", "inspect"])
+            .arg(&input);
+        if explicit {
+            cmd.arg("--config").arg(&config);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            report["schema_version"],
+            if explicit { "2.1" } else { "2.0" }
+        );
+        assert_eq!(report["units"].is_array(), explicit);
+    }
+    std::fs::remove_file(config).unwrap();
+    std::fs::remove_file(input).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
 fn init_with_no_supported_host_is_a_clear_non_success() {
     let out = Command::new(bin())
         .args(["init", "--agent", "made-up-host"])

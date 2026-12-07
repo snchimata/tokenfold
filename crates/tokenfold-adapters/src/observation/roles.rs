@@ -23,6 +23,8 @@ impl Selection<'_> {
         &self,
         value: &'a Value,
         wire: Option<&'a RawValue>,
+        role: &'a str,
+        path: impl FnOnce() -> String,
     ) -> Option<Eligible<'a>> {
         let content = value.as_str()?;
         if content.is_empty()
@@ -44,6 +46,9 @@ impl Selection<'_> {
             content,
             object: false,
             role_format: Some(format),
+            path: path(),
+            role,
+            tool: None,
         })
     }
 
@@ -52,10 +57,12 @@ impl Selection<'_> {
         value: &'a Value,
         raw: Option<&'a RawValue>,
         block_type: &str,
+        role: &'a str,
+        path: &str,
         units: &mut Vec<Eligible<'a>>,
     ) {
         if value.is_string() {
-            units.extend(self.text(value, raw));
+            units.extend(self.text(value, raw, role, || path.into()));
         } else if let Some(parts) = value.as_array()
             && let Some(raw) = raw
             && let Ok(blocks) = serde_json::from_str::<Vec<RawBlock<'a>>>(raw.get())
@@ -66,12 +73,14 @@ impl Selection<'_> {
             {
                 return;
             }
-            for (part, block) in parts.iter().zip(blocks) {
+            for (index, (part, block)) in parts.iter().zip(blocks).enumerate() {
                 if (self.expired)() {
                     break;
                 }
                 if part["type"] == block_type {
-                    units.extend(self.text(&part["text"], block.text));
+                    units.extend(self.text(&part["text"], block.text, role, || {
+                        format!("{path}/{index}/text")
+                    }));
                 }
             }
         }
@@ -93,7 +102,14 @@ pub(super) fn chat_roles<'a>(
     };
     let roles = selection.compression.role_policy;
     if format == AdapterFormat::AnthropicMessages && roles.compress_system {
-        selection.content(&baseline["system"], raw.system, "text", units);
+        selection.content(
+            &baseline["system"],
+            raw.system,
+            "text",
+            "system",
+            "/system",
+            units,
+        );
     }
     let latest = messages.iter().rposition(|message| {
         message["role"] == "user"
@@ -103,15 +119,22 @@ pub(super) fn chat_roles<'a>(
         if (selection.expired)() {
             return;
         }
-        let allowed = match message["role"].as_str() {
-            Some("user") => selection.user_allowed(index, latest),
-            Some("system" | "developer") if format == AdapterFormat::OpenAiChat => {
-                roles.compress_system
+        let role = match message["role"].as_str() {
+            Some("user") if selection.user_allowed(index, latest) => "user",
+            Some(role @ ("system" | "developer"))
+                if format == AdapterFormat::OpenAiChat && roles.compress_system =>
+            {
+                role
             }
-            _ => false,
+            _ => continue,
         };
-        if allowed {
-            selection.content(&message["content"], wire.content, "text", units);
-        }
+        selection.content(
+            &message["content"],
+            wire.content,
+            "text",
+            role,
+            &format!("/messages/{index}/content"),
+            units,
+        );
     }
 }

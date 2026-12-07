@@ -103,6 +103,7 @@ pub struct Effective {
     pub target_tokens: Option<usize>,
     pub deadline_ms: Option<u64>,
     pub thresholds: tokenfold_core::budget::SizeThresholds,
+    pub role_policy: tokenfold_core::budget::RolePolicy,
     /// `None` means the user did not pin a format: detect it per input in core.
     pub format: Option<InputFormat>,
     pub task_scope: TaskScope,
@@ -387,6 +388,12 @@ pub fn resolve(
             target_tokens,
             deadline_ms: cfg.policy.deadline_ms()?,
             thresholds: cfg.policy.thresholds,
+            // A discovered worktree must not opt the caller into rewriting instructions.
+            role_policy: if from_project {
+                Default::default()
+            } else {
+                cfg.policy.role_policy
+            },
             format,
             task_scope,
             disabled,
