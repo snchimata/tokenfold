@@ -4,7 +4,73 @@
 //! pipeline checks these after every transform; a violation rolls that transform back
 //! (pre-transform bytes restored) rather than shipping a corrupted or unsafe output.
 
-use serde_json::Value;
+use serde::{
+    Deserialize,
+    de::{self, MapAccess, SeqAccess, Visitor},
+};
+use serde_json::{Map, Value};
+use std::fmt;
+
+/// Parses JSON without discarding duplicate object keys, including escaped spellings.
+/// Use for fidelity checks where the last-key-wins behavior of Value alone is not safe.
+pub fn parse_unambiguous_json(bytes: &[u8]) -> serde_json::Result<Value> {
+    serde_json::from_slice::<UniqueValue>(bytes).map(|parsed| parsed.0)
+}
+// serde_json::Value silently keeps the last duplicate key; which is not an unambiguous observation.
+struct UniqueValue(Value);
+impl<'de> Deserialize<'de> for UniqueValue {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct UniqueVisitor;
+        impl<'de> Visitor<'de> for UniqueVisitor {
+            type Value = UniqueValue;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("JSON without duplicate keys")
+            }
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(UniqueValue(Value::Bool(v)))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(UniqueValue(Value::Null))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(UniqueValue(v.into()))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(UniqueValue(v.into()))
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                serde_json::Number::from_f64(v)
+                    .map(|v| UniqueValue(Value::Number(v)))
+                    .ok_or_else(|| E::custom("nonfinite number"))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(UniqueValue(v.into()))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(UniqueValue(v.into()))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(v) = a.next_element::<UniqueValue>()? {
+                    items.push(v.0);
+                }
+                Ok(UniqueValue(Value::Array(items)))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
+                let mut map = Map::new();
+                while let Some(k) = a.next_key::<String>()? {
+                    if map.contains_key(&k) {
+                        return Err(de::Error::custom("duplicate JSON key"));
+                    }
+                    let v = a.next_value::<UniqueValue>()?;
+                    map.insert(k, v.0);
+                }
+                Ok(UniqueValue(Value::Object(map)))
+            }
+        }
+        d.deserialize_any(UniqueVisitor)
+    }
+}
 
 /// Invariant 1: after any JSON transform, the output must still parse as JSON.
 pub fn json_still_valid(bytes: &[u8]) -> bool {

@@ -1,18 +1,17 @@
 //! Lossless tool-result observation compression for an explicitly enabled route.
 //!
 //! [`compress_observations`] shrinks *only* the eligible tool-result strings inside an
-//! OpenAI Chat Completions request. The provider envelope is never routed through generic-JSON
-//! folding, because folding the envelope would reshape the very fields a provider SDK validates.
+//! OpenAI Chat Completions or Anthropic Messages request. The provider envelope is never routed
+//! through generic-JSON folding, because folding it would reshape fields the provider validates.
 //!
 //! # What makes a result eligible
 //!
 //! All of these, or the string is left byte-identical:
 //!
-//! - the request went to the route the caller named (see [`format_for_route`]) — never a
-//!   `messages`/`system` shape guess;
-//! - the message is `role: "tool"` with a single JSON **string** `content` (a structured content
-//!   array, or `null`, is out of scope for this increment);
-//! - the string parses as a JSON object or array (a bare number is not an observation);
+//! - the caller selected an explicit wire format, not a `messages`/`system` shape guess;
+//! - the selected content is a Chat `role: "tool"` string or text in a matched Anthropic
+//!   `tool_result` block. Other content stays untouched;
+//! - the string parses as a JSON object or array without duplicate keys;
 //! - it clears the caller's [`ObservationPolicy::min_content_tokens`] threshold, so a two-field
 //!   result is not churned for nothing.
 //!
@@ -27,9 +26,8 @@
 //!
 //! 1. **Byte-range splicing.** A selected string must match the original value at its
 //!    unambiguous wire location. Every byte outside the selected ranges is copied unchanged.
-//! 2. **Inner round-trip.** Each replacement must still parse, and its decoded value must equal the
-//!    original inner value. A transform that emitted a well-formed envelope holding a truncated
-//!    observation passes check 3 and fails here.
+//! 2. **Inner round-trip.** Each replacement must still parse, and its decoded bytes must match
+//!    the original inner JSON apart from insignificant whitespace.
 //! 3. **Envelope parity and recount.** [`verify_shape_parity`] still
 //!    holds, and the complete serialized candidate is *smaller*. Segment counts are not additive,
 //!    so the assembled body is what is measured — never the sum of per-result savings.
@@ -42,10 +40,13 @@
 
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use tokenfold_core::codec::DecodeFormat;
+use tokenfold_core::safety::parse_unambiguous_json;
 use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TokenEstimator};
+use tokenfold_core::transforms::json::minify_json;
 use tokenfold_core::{CompressionInput, CompressionPolicy, InputFormat, TokenFoldError};
 
 use crate::session::SessionLedger;
@@ -126,10 +127,10 @@ pub struct ObservationOutcome {
     pub compressed_bytes: usize,
 }
 
-/// One eligible location: the message index and the original content string.
-struct Eligible {
-    message_index: usize,
-    content: String,
+/// A selected provider string, in its wire spelling and decoded form.
+struct Eligible<'a> {
+    wire: &'a str,
+    content: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -156,6 +157,22 @@ struct RawMessage<'a> {
 struct RawCall<'a> {
     #[serde(rename = "id", borrow)]
     _id: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct RawBlock<'a> {
+    #[serde(rename = "type", borrow)]
+    _kind: Option<&'a RawValue>,
+    #[serde(rename = "id", borrow)]
+    _id: Option<&'a RawValue>,
+    #[serde(rename = "tool_use_id", borrow)]
+    _tool_use_id: Option<&'a RawValue>,
+    #[serde(rename = "is_error", borrow)]
+    _is_error: Option<&'a RawValue>,
+    #[serde(borrow)]
+    content: Option<&'a RawValue>,
+    #[serde(borrow)]
+    text: Option<&'a RawValue>,
 }
 
 /// Compresses the eligible tool results in `payload` when `format` is one this increment owns.
@@ -213,7 +230,10 @@ pub fn compress_observations_in_session(
     if !policy.enabled {
         return Ok(keep(Disposition::Disabled));
     }
-    if format != AdapterFormat::OpenAiChat {
+    if !matches!(
+        format,
+        AdapterFormat::OpenAiChat | AdapterFormat::AnthropicMessages
+    ) {
         return Ok(keep(Disposition::UnsupportedRoute));
     }
     if expired() {
@@ -225,22 +245,37 @@ pub fn compress_observations_in_session(
     };
     // A JSON array parses fine but is not a chat request, so shape is checked before eligibility:
     // otherwise "not a chat request" and "nothing to compress" would be indistinguishable.
-    if !baseline.get("messages").is_some_and(Value::is_array) {
+    let Some(messages) = baseline.get("messages").and_then(Value::as_array) else {
         return Ok(keep(Disposition::NotAChatRequest));
-    }
+    };
+    let Ok(raw) = serde_json::from_slice::<RawChat<'_>>(payload) else {
+        return Ok(keep(Disposition::KeptBaseline {
+            reason: "cannot identify unambiguous observation locations".into(),
+        }));
+    };
     let skip = |content: &str| match session {
         Some((ledger, Some(id))) => ledger.is_committed(Some(id), content, Instant::now()),
         _ => false,
     };
-    let eligible = eligible_results(&baseline, policy, &skip, &expired);
+    let eligible = if format == AdapterFormat::AnthropicMessages {
+        anthropic_eligible_results(messages, &raw, policy, &skip, &expired)
+    } else {
+        eligible_results(messages, &raw, policy, &skip, &expired)
+    };
     if expired() {
         return Ok(keep(Disposition::Deadline));
     }
-    let Some(eligible) = eligible else {
+    if eligible.is_empty() {
         return Ok(keep(Disposition::NoEligibleResult));
-    };
+    }
 
-    match build_candidate(payload, &eligible, compression, start, expired) {
+    // A speculative pass must never write originals, even if the supplied
+    // core policy requests retention or pruning for ordinary compression.
+    let mut lossless = compression.clone();
+    lossless.store_originals = false;
+    lossless.pruning = None;
+    lossless.lossy = None;
+    match build_candidate(format, payload, &eligible, &lossless, start, expired) {
         _ if expired() => Ok(keep(Disposition::Deadline)),
         Ok(candidate_bytes) => {
             let compressed_bytes = candidate_bytes.len();
@@ -254,7 +289,7 @@ pub fn compress_observations_in_session(
             // Commit only what was actually emitted and verified, read back out of the
             // candidate the caller is about to forward -- never the input we were given.
             if let Some((ledger, Some(id))) = session {
-                let contents = tool_result_contents(&candidate_bytes);
+                let contents = tool_result_contents(format, &candidate_bytes);
                 if expired() {
                     return Ok(keep(Disposition::Deadline));
                 }
@@ -273,24 +308,27 @@ pub fn compress_observations_in_session(
     }
 }
 
-/// The content strings of every `role: "tool"` message in a serialized chat body.
-///
 /// Read back from the bytes that were actually emitted, so the ledger records what a
 /// provider received rather than what the adapter intended to send.
-fn tool_result_contents(body: &[u8]) -> Vec<String> {
+fn tool_result_contents(format: AdapterFormat, body: &[u8]) -> Vec<String> {
     let Ok(value) = serde_json::from_slice::<Value>(body) else {
         return Vec::new();
     };
-    value["messages"]
-        .as_array()
-        .map(|messages| {
-            messages
-                .iter()
-                .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
-                .filter_map(|m| m["content"].as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
+    let messages = value["messages"].as_array().into_iter().flatten();
+    if format == AdapterFormat::AnthropicMessages {
+        messages
+            .filter(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+            .flat_map(|message| message["content"].as_array().into_iter().flatten())
+            .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
+            .flat_map(|block| anthropic_text_parts(&block["content"]))
+            .filter_map(|(_, text)| text.map(str::to_owned))
+            .collect()
+    } else {
+        messages
+            .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+            .filter_map(|m| m["content"].as_str().map(str::to_owned))
+            .collect()
+    }
 }
 
 /// Applies Core's lossless JSON transforms to one result string.
@@ -327,24 +365,24 @@ fn compress_result(
     Ok((compressed.len() < content.len()).then_some(compressed))
 }
 
-/// Collects the eligible results, or `None` when there are none.
+/// Collects the eligible OpenAI Chat results.
 ///
 /// A parallel group is all-or-nothing: consecutive tool results answering the same assistant
 /// message's `tool_calls` are dropped together if any one of them is ineligible. Half a group
 /// would leave one call's results compressed and its sibling's verbatim.
-fn eligible_results(
-    baseline: &Value,
+fn eligible_results<'a>(
+    messages: &'a [Value],
+    raw: &RawChat<'a>,
     policy: &ObservationPolicy,
     skip: &dyn Fn(&str) -> bool,
     expired: &dyn Fn() -> bool,
-) -> Option<Vec<Eligible>> {
-    let messages = baseline.get("messages")?.as_array()?;
-    let mut eligible: Vec<Eligible> = Vec::new();
+) -> Vec<Eligible<'a>> {
+    let mut eligible = Vec::new();
     let mut index = 0usize;
 
     while index < messages.len() {
         if expired() {
-            return None;
+            return Vec::new();
         }
         if messages[index].get("role").and_then(Value::as_str) != Some("tool") {
             index += 1;
@@ -363,24 +401,137 @@ fn eligible_results(
             index = next;
             continue;
         }
-        if group.iter().all(|m| !expired() && is_eligible(m, policy)) {
-            // A group the session already committed is skipped whole, never in part:
-            // re-folding one member of a parallel group would mix a committed frame with
-            // a fresh one and break the prefix this session is supposed to keep stable.
-            let any_committed = group
-                .iter()
-                .any(|m| expired() || m["content"].as_str().is_some_and(skip));
-            if !any_committed {
-                eligible.extend(group.into_iter().enumerate().map(|(offset, m)| Eligible {
-                    message_index: index + offset,
-                    content: m["content"].as_str().unwrap_or_default().to_string(),
-                }));
-            }
+        let units: Option<Vec<_>> = group
+            .into_iter()
+            .enumerate()
+            .map(|(offset, message)| {
+                let content = message["content"].as_str()?;
+                let wire = raw.messages.get(index + offset)?.content?.get();
+                (!expired() && !skip(content) && is_eligible(content, policy))
+                    .then_some(Eligible { wire, content })
+            })
+            .collect();
+        if let Some(units) = units {
+            eligible.extend(units);
         }
         index = next;
     }
 
-    (!eligible.is_empty()).then_some(eligible)
+    eligible
+}
+
+fn anthropic_eligible_results<'a>(
+    messages: &'a [Value],
+    raw: &RawChat<'a>,
+    policy: &ObservationPolicy,
+    skip: &dyn Fn(&str) -> bool,
+    expired: &dyn Fn() -> bool,
+) -> Vec<Eligible<'a>> {
+    let mut eligible = Vec::new();
+    for (pair, wire) in messages.windows(2).zip(raw.messages.windows(2)) {
+        if expired() {
+            return Vec::new();
+        }
+        if let Some(group) = anthropic_group(pair, wire, policy, skip, expired) {
+            eligible.extend(group);
+        }
+    }
+    eligible
+}
+
+fn anthropic_group<'a>(
+    pair: &'a [Value],
+    wire: &[RawMessage<'a>],
+    policy: &ObservationPolicy,
+    skip: &dyn Fn(&str) -> bool,
+    expired: &dyn Fn() -> bool,
+) -> Option<Vec<Eligible<'a>>> {
+    let [assistant, user] = pair else { return None };
+    if assistant.get("role").and_then(Value::as_str) != Some("assistant")
+        || user.get("role").and_then(Value::as_str) != Some("user")
+    {
+        return None;
+    }
+    let calls = assistant["content"].as_array()?;
+    let results = user["content"].as_array()?;
+    let mut ids = HashSet::new();
+    for call in calls.iter().filter(|block| block["type"] == "tool_use") {
+        let id = call["id"].as_str().filter(|id| !id.is_empty())?;
+        if expired() || !ids.insert(id) {
+            return None;
+        }
+    }
+    if ids.is_empty() {
+        return None;
+    }
+    // Client results must open the immediately following user turn and answer
+    // each call exactly once. Any following user text is protected.
+    let count = results
+        .iter()
+        .take_while(|block| block["type"] == "tool_result")
+        .count();
+    if count != ids.len()
+        || results[count..]
+            .iter()
+            .any(|block| block["type"] == "tool_result")
+    {
+        return None;
+    }
+
+    // The typed raw views reject ambiguous selection fields on either side of the
+    // tool exchange; the actual string ranges point into the baseline bytes.
+    let _: Vec<RawBlock<'_>> = serde_json::from_str(wire[0].content?.get()).ok()?;
+    let wire_results: Vec<RawBlock<'_>> = serde_json::from_str(wire[1].content?.get()).ok()?;
+    let mut units = Vec::new();
+    for (index, result) in results[..count].iter().enumerate() {
+        if expired()
+            || !ids.remove(result["tool_use_id"].as_str()?)
+            || result
+                .get("is_error")
+                .is_some_and(|value| value.as_bool() != Some(false))
+        {
+            return None;
+        }
+        let content = &result["content"];
+        let raw = wire_results.get(index)?.content?.get();
+        let parts = if content.is_array() {
+            serde_json::from_str::<Vec<RawBlock<'_>>>(raw).ok()?
+        } else {
+            Vec::new()
+        };
+        let start = units.len();
+        for (part, content) in anthropic_text_parts(content) {
+            let content = content?;
+            if expired() || skip(content) || !is_eligible(content, policy) {
+                return None;
+            }
+            let wire = match part {
+                Some(index) => parts.get(index)?.text?.get(),
+                None => raw,
+            };
+            units.push(Eligible { wire, content });
+        }
+        if start == units.len() {
+            return None;
+        }
+    }
+    Some(units)
+}
+
+fn anthropic_text_parts(value: &Value) -> impl Iterator<Item = (Option<usize>, Option<&str>)> {
+    value
+        .as_str()
+        .map(|text| (None, Some(text)))
+        .into_iter()
+        .chain(
+            value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter(|(_, block)| block["type"] == "text")
+                .map(|(index, block)| (Some(index), block["text"].as_str())),
+        )
 }
 
 /// The `id`s of the tool calls in the assistant turn immediately before `result_start`.
@@ -415,19 +566,14 @@ fn result_group(messages: &[Value], start: usize) -> (Vec<&Value>, usize) {
 }
 
 /// Every eligibility rule for one result message.
-fn is_eligible(message: &Value, policy: &ObservationPolicy) -> bool {
-    // A structured content array is real and common; this increment does not model it, and
-    // guessing at its shape is exactly the failure mode the route gate exists to prevent.
-    let Some(content) = message.get("content").and_then(Value::as_str) else {
-        return false;
-    };
+fn is_eligible(content: &str, policy: &ObservationPolicy) -> bool {
     if content.is_empty() || content.len() < policy.min_content_tokens {
         return false;
     }
     // Must be a JSON *value worth compressing*: an object or array. A bare number carries no
     // redundancy for the data transforms to remove.
     matches!(
-        serde_json::from_str::<Value>(content),
+        parse_unambiguous_json(content.as_bytes()),
         Ok(Value::Object(_)) | Ok(Value::Array(_))
     )
 }
@@ -435,14 +581,13 @@ fn is_eligible(message: &Value, policy: &ObservationPolicy) -> bool {
 /// Builds and fully verifies the candidate, returning its serialized bytes or the reason it was
 /// rejected.
 fn build_candidate(
+    format: AdapterFormat,
     payload: &[u8],
-    eligible: &[Eligible],
+    eligible: &[Eligible<'_>],
     compression: &CompressionPolicy,
     start: Instant,
     expired: impl Fn() -> bool,
 ) -> Result<Vec<u8>, String> {
-    let raw: RawChat<'_> = serde_json::from_slice(payload)
-        .map_err(|_| "cannot identify unambiguous observation locations")?;
     let mut candidate = Vec::with_capacity(payload.len());
     let mut cursor = 0;
     for item in eligible {
@@ -451,18 +596,10 @@ fn build_candidate(
         if expired() {
             return Err("deadline".into());
         }
-        let Some(replacement) = compress_result(&item.content, compression, start)? else {
-            return Err(format!(
-                "tool result at message index {} did not compress",
-                item.message_index
-            ));
+        let Some(replacement) = compress_result(item.content, compression, start)? else {
+            return Err("selected tool result did not compress".into());
         };
-        let content = raw
-            .messages
-            .get(item.message_index)
-            .and_then(|message| message.content)
-            .map(RawValue::get)
-            .ok_or("selected observation is missing its wire value")?;
+        let content = item.wire;
         let offset = (content.as_ptr() as usize)
             .checked_sub(payload.as_ptr() as usize)
             .filter(|&offset| {
@@ -472,21 +609,21 @@ fn build_candidate(
                         .is_some_and(|tail| tail.starts_with(content.as_bytes()))
             })
             .ok_or("selected observation is outside the unused payload")?;
-        if serde_json::from_str::<String>(content).ok().as_deref() != Some(item.content.as_str()) {
+        if serde_json::from_str::<String>(content).ok().as_deref() != Some(item.content) {
             return Err("selected observation does not match its wire value".into());
         }
         if expired() {
             return Err("deadline".into());
         }
-        // Validate the representation and decode it before replacing the string.
-        let before = serde_json::from_str::<Value>(&item.content)
+        // Compare lexical JSON after decoding. A parsed-value comparison can hide
+        // rounding or lost original number spellings in a folded result.
+        let before = minify_json(item.content.as_bytes())
             .map_err(|_| "original observation is not valid JSON")?;
-        serde_json::from_str::<Value>(&replacement).map_err(|_| "replacement is not valid JSON")?;
+        parse_unambiguous_json(replacement.as_bytes())
+            .map_err(|_| "replacement is not unambiguous JSON")?;
         let decoded = tokenfold_core::decode(replacement.as_bytes(), DecodeFormat::Json)
             .map_err(|_| "replacement does not decode")?;
-        let after = serde_json::from_slice::<Value>(&decoded)
-            .map_err(|_| "decoded replacement is not valid JSON")?;
-        if after != before {
+        if decoded != before {
             return Err("replacement does not decode to the original observation".into());
         }
         candidate.extend_from_slice(&payload[cursor..offset]);
@@ -496,7 +633,7 @@ fn build_candidate(
     }
 
     candidate.extend_from_slice(&payload[cursor..]);
-    verify_shape_parity(AdapterFormat::OpenAiChat, payload, &candidate)
+    verify_shape_parity(format, payload, &candidate)
         .map_err(|e| format!("envelope parity failed: {e}"))?;
     let estimator = ByteHeuristicEstimator;
     if estimator.count_bytes(&candidate) >= estimator.count_bytes(payload) {
@@ -626,6 +763,181 @@ mod tests {
         .unwrap();
         assert!(!outcome.disposition.is_compressed());
         assert_eq!(outcome.bytes, payload.as_bytes());
+    }
+
+    #[test]
+    fn observation_keeps_parallel_group_with_duplicate_inner_keys() {
+        let ordinary = shrinkable_result();
+        let ambiguous =
+            format!(r#"{{"metadata":[{{"count": 1,"co\u0075nt": 2}}],"observation":{ordinary}}}"#,);
+        let request = chat_with_results(vec![ordinary, ambiguous]);
+        let payload = serde_json::to_vec(&request).unwrap();
+        let outcome = run(&request);
+        assert!(!outcome.disposition.is_compressed());
+        assert_eq!(outcome.bytes, payload);
+    }
+
+    fn anthropic_with_results(first: &str, second: &str) -> Value {
+        json!({
+            "model": "claude-fixture",
+            "system": [{"type": "text", "text": "fixture instructions"}],
+            "messages": [
+                {"role":"user", "content":"summarize the queue"},
+                {"role":"assistant", "content":[
+                    {"type":"thinking","thinking":"notes","signature":"test/signature"},
+                    {"type":"tool_use","id":"toolu_first","name":"queue","input":{}},
+                    {"type":"tool_use","id":"toolu_second","name":"queue","input":{}}
+                ]},
+                {"role":"user", "content":[
+                    {"type":"tool_result","tool_use_id":"toolu_first","content":first,
+                     "cache_control":{"type":"ephemeral"}},
+                    {"type":"tool_result","tool_use_id":"toolu_second","content":[
+                        {"type":"text","text":second},
+                        {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}
+                    ]},
+                    {"type":"text","text":"ordinary user text stays untouched"}
+                ]}
+            ]
+        })
+    }
+
+    #[test]
+    fn anthropic_observation_splices_string_and_text_blocks_only() {
+        let first = shrinkable_result();
+        let second = first.replace("queue.status", "queue.details");
+        let payload = serde_json::to_string_pretty(&anthropic_with_results(&first, &second))
+            .unwrap()
+            .replace("test/signature", r"test\/signature");
+        let ledger = SessionLedger::new(Duration::from_secs(60), 2);
+        let run = |payload: &[u8]| {
+            compress_observations_in_session(
+                AdapterFormat::AnthropicMessages,
+                payload,
+                &enabled(),
+                &compression_policy(),
+                Some((&ledger, Some("test"))),
+            )
+            .unwrap()
+        };
+        let output = run(payload.as_bytes());
+        assert_eq!(output.disposition, Disposition::Compressed);
+        assert_eq!(output.compressed_results, 2);
+        let parsed: Value = serde_json::from_slice(&output.bytes).unwrap();
+        let blocks = &parsed["messages"][2]["content"];
+        let new_first = blocks[0]["content"].as_str().unwrap();
+        let new_second = blocks[1]["content"][0]["text"].as_str().unwrap();
+        let expected = payload
+            .replacen(
+                &serde_json::to_string(&first).unwrap(),
+                &serde_json::to_string(new_first).unwrap(),
+                1,
+            )
+            .replacen(
+                &serde_json::to_string(&second).unwrap(),
+                &serde_json::to_string(new_second).unwrap(),
+                1,
+            );
+        assert_eq!(output.bytes, expected.as_bytes());
+        assert!(output.compressed_bytes < output.original_bytes);
+        let replay = run(&output.bytes);
+        assert_eq!(replay.disposition, Disposition::NoEligibleResult);
+        assert_eq!(replay.bytes, output.bytes);
+    }
+
+    #[test]
+    fn anthropic_observation_leaves_incomplete_or_ambiguous_groups_untouched() {
+        let first = shrinkable_result();
+        let second = first.replace("queue.status", "queue.details");
+        let valid = anthropic_with_results(&first, &second).to_string();
+        for field in [
+            r#""tool_use_id":"wrong_id""#,
+            r#""tool_use_id":"toolu_first""#,
+            r#""tool_use_id":"wrong_id","tool_use_id":"toolu_second""#,
+        ] {
+            let payload = valid.replace(r#""tool_use_id":"toolu_second""#, field);
+            let output = compress_observations(
+                AdapterFormat::AnthropicMessages,
+                payload.as_bytes(),
+                &enabled(),
+                &compression_policy(),
+            )
+            .unwrap();
+            assert_eq!(output.disposition, Disposition::NoEligibleResult);
+            assert_eq!(output.bytes, payload.as_bytes());
+        }
+    }
+
+    #[test]
+    fn anthropic_observation_refuses_malformed_text_and_error_fields() {
+        let content = shrinkable_result();
+        for malformed_text in [true, false] {
+            let mut request = anthropic_with_results(&content, &content);
+            if malformed_text {
+                request["messages"][2]["content"][1]["content"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"type":"text", "text":42}));
+            } else {
+                request["messages"][2]["content"][0]["is_error"] = json!("false");
+            }
+            let payload = serde_json::to_vec(&request).unwrap();
+            let output = compress_observations(
+                AdapterFormat::AnthropicMessages,
+                &payload,
+                &enabled(),
+                &compression_policy(),
+            )
+            .unwrap();
+            assert_eq!(output.bytes, payload);
+            assert!(!output.disposition.is_compressed());
+        }
+    }
+
+    #[test]
+    fn anthropic_observation_does_not_store_originals_on_rejected_candidate() {
+        let store = std::env::temp_dir().join(format!(
+            "tokenfold-observation-reject-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let compression = CompressionPolicy::builder()
+            .retrieval_store_path(Some(store.clone()))
+            .store_originals(true)
+            .build()
+            .unwrap();
+        let wire = anthropic_with_results(r#"{"x":1}"#, r#"{"x":2}"#).to_string();
+        let output = compress_observations(
+            AdapterFormat::AnthropicMessages,
+            wire.as_bytes(),
+            &enabled(),
+            &compression,
+        )
+        .unwrap();
+        let wrote_store = store.exists();
+        if wrote_store {
+            std::fs::remove_dir_all(&store).unwrap();
+        }
+        assert_eq!(output.bytes, wire.as_bytes());
+        assert!(!wrote_store);
+    }
+
+    #[test]
+    fn anthropic_observation_retains_unprovable_number_precision() {
+        let repetitive = shrinkable_result();
+        let exact = format!(r#"{{"number":1.0000000000000000001,"payload":{repetitive}}}"#);
+        let payload = anthropic_with_results(&exact, &repetitive).to_string();
+        let output = compress_observations(
+            AdapterFormat::AnthropicMessages,
+            payload.as_bytes(),
+            &enabled(),
+            &compression_policy(),
+        )
+        .unwrap();
+        assert!(!output.disposition.is_compressed());
+        assert_eq!(output.bytes, payload.as_bytes());
     }
 
     /// Runs a pass with a session ledger attached, returning the outcome.
@@ -800,7 +1112,7 @@ mod tests {
     fn an_unactivated_format_keeps_the_baseline() {
         let payload = serde_json::to_vec(&chat_with_results(vec![shrinkable_result()])).unwrap();
         let outcome = compress_observations(
-            AdapterFormat::AnthropicMessages,
+            AdapterFormat::LiteLlmProxy,
             &payload,
             &enabled(),
             &compression_policy(),

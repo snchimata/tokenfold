@@ -1,7 +1,5 @@
 use super::*;
-use serde::de::{MapAccess, SeqAccess, Visitor};
-use serde_json::{Map, Value};
-use std::fmt;
+use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataRepresentation {
@@ -474,61 +472,6 @@ pub fn scan_rendered(request: &RenderedRequest) -> Result<(), FitError> {
     Ok(())
 }
 
-// serde_json::Value silently keeps the last duplicate key; fit must refuse it.
-struct UniqueValue(Value);
-impl<'de> Deserialize<'de> for UniqueValue {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct UniqueVisitor;
-        impl<'de> Visitor<'de> for UniqueVisitor {
-            type Value = UniqueValue;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("JSON without duplicate keys")
-            }
-            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
-                Ok(UniqueValue(Value::Bool(v)))
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(UniqueValue(Value::Null))
-            }
-            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                Ok(UniqueValue(v.into()))
-            }
-            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                Ok(UniqueValue(v.into()))
-            }
-            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                serde_json::Number::from_f64(v)
-                    .map(|v| UniqueValue(Value::Number(v)))
-                    .ok_or_else(|| E::custom("nonfinite number"))
-            }
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(UniqueValue(v.into()))
-            }
-            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
-                Ok(UniqueValue(v.into()))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
-                let mut items = Vec::new();
-                while let Some(v) = a.next_element::<UniqueValue>()? {
-                    items.push(v.0);
-                }
-                Ok(UniqueValue(Value::Array(items)))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
-                let mut map = Map::new();
-                while let Some(k) = a.next_key::<String>()? {
-                    if map.contains_key(&k) {
-                        return Err(serde::de::Error::custom("duplicate JSON key"));
-                    }
-                    let v = a.next_value::<UniqueValue>()?;
-                    map.insert(k, v.0);
-                }
-                Ok(UniqueValue(Value::Object(map)))
-            }
-        }
-        d.deserialize_any(UniqueVisitor)
-    }
-}
 pub fn parse_json_snapshot(source: &str) -> Result<Value, FitError> {
     let value = parse_json_unique(source)?;
     validate_json(&value)?;
@@ -538,8 +481,6 @@ pub(crate) fn parse_json_unique(source: &str) -> Result<Value, FitError> {
     if source.len() > MAX_SOURCE_BYTES {
         return Err(FitError::InvalidInput("source exceeds 2 MiB".into()));
     }
-    let value = serde_json::from_str::<UniqueValue>(source)
-        .map_err(|_| FitError::InvalidInput("invalid or duplicate-key JSON".into()))?
-        .0;
-    Ok(value)
+    crate::safety::parse_unambiguous_json(source.as_bytes())
+        .map_err(|_| FitError::InvalidInput("invalid or duplicate-key JSON".into()))
 }
