@@ -19,6 +19,7 @@
 - Read additive 2.x compression receipts and 1.x measurement events across Rust, Python, and Node without changing the writer schemas.
 - Keep protected chat roles and escaped content intact during JSON minification, accept explicit `json` at `/v1/compress`, and resolve GPT-4.5 telemetry to `o200k_base`.
 - Keep both ends of capped wrap logs and truncate only when the original can be retrieved. Preserve Git status output apart from mandatory redaction.
+- Label local Claude and Gemini token counts as estimates without changing provider-reported usage.
 - Extend best-effort secret redaction and retrieval-store refusal to hyphenated
   API keys, GitHub personal access tokens, and PEM private keys.
 

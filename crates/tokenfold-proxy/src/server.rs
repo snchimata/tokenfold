@@ -921,32 +921,52 @@ fn build_upstream_response(
     response: ureq::http::Response<ureq::Body>,
     report: Option<&CompressionReport>,
     request_id: &str,
+    spec: MeasurementSpec,
+    sink: EventSink,
+) -> (u16, Response<BodyReader>) {
+    let (parts, body) = response.into_parts();
+    let content_length = body
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok());
+    build_response_from_reader(
+        parts,
+        crate::upstream::body_reader(body),
+        content_length,
+        report,
+        request_id,
+        spec,
+        sink,
+    )
+}
+
+fn build_response_from_reader(
+    parts: ureq::http::response::Parts,
+    body: impl Read + 'static,
+    content_length: Option<usize>,
+    report: Option<&CompressionReport>,
+    request_id: &str,
     mut spec: MeasurementSpec,
     sink: EventSink,
 ) -> (u16, Response<BodyReader>) {
-    let status = response.status().as_u16();
+    let status = parts.status.as_u16();
     spec.upstream_status = Some(status);
     let is_success = (200..300).contains(&status);
-    let content_type = response
-        .headers()
+    let content_type = parts
+        .headers
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let content_length = response
-        .body()
-        .content_length()
-        .and_then(|len| usize::try_from(len).ok());
     let is_streaming = content_type.contains("text/event-stream")
         || content_length.is_none_or(|len| len > MAX_BUFFERED_RESPONSE_BYTES);
-    let encoded = response
-        .headers()
+    let encoded = parts
+        .headers
         .get_all("content-encoding")
         .iter()
         .any(|value| value.to_str().map_or(true, has_content_coding));
 
-    let mut out_headers: Vec<Header> = response
-        .headers()
+    let mut out_headers: Vec<Header> = parts
+        .headers
         .iter()
         .filter_map(|(name, value)| {
             let name = name.as_str();
@@ -961,10 +981,9 @@ fn build_upstream_response(
         out_headers.extend(report_headers(report, request_id));
     }
 
-    let body = response.into_body();
     // Every byte below is forwarded exactly as received: the measuring reader observes the stream
     // in passing and emits one terminal event when it ends, errors, or is abandoned.
-    let measured = MeasurementReader::new(crate::upstream::body_reader(body), spec, sink);
+    let measured = MeasurementReader::new(body, spec, sink);
     let mut measured: BodyReader = Box::new(if encoded {
         measured.without_usage_scan()
     } else {
@@ -1357,6 +1376,38 @@ fn status_label(status: &Status) -> &'static str {
 #[cfg(test)]
 mod response_tests {
     use super::*;
+
+    #[test]
+    fn incomplete_buffered_response_keeps_provider_status_only_in_telemetry() {
+        struct EarlyEof;
+        impl Read for EarlyEof {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::UnexpectedEof.into())
+            }
+        }
+        let (parts, ()) = ureq::http::Response::builder()
+            .status(429)
+            .body(())
+            .unwrap()
+            .into_parts();
+        let (send, events) = mpsc::channel();
+        let (status, response) = build_response_from_reader(
+            parts,
+            Cursor::new(b"partial").chain(EarlyEof),
+            Some(9),
+            None,
+            "tc-short-test",
+            MeasurementSpec::new("tc-short-test"),
+            Box::new(move |event| send.send(event).unwrap()),
+        );
+        assert_eq!(status, 502);
+        let error: Value = serde_json::from_reader(response.into_reader()).unwrap();
+        assert_eq!(error["error"], "upstream response body incomplete");
+        let event = events.try_recv().unwrap();
+        assert_eq!(event.upstream_status, Some(429));
+        assert_eq!(event.completion, CompletionState::Cancelled);
+        assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
 
     #[test]
     fn large_response_reader_preserves_every_byte() {

@@ -1553,39 +1553,6 @@ fn large_upstream_response_streams_before_the_body_is_complete() {
 }
 
 #[test]
-fn incomplete_buffered_response_keeps_provider_status_only_in_telemetry() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let proxy = ProxyProcess::start(&format!("http://{}", listener.local_addr().unwrap()), &[]);
-    let (release, wait) = std::sync::mpsc::channel();
-    let handled = thread::spawn(move || {
-        let mut stream = receive_fixture_request(&listener);
-        stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 9\r\nConnection: close\r\n\r\npartial").unwrap();
-        // Deliver a short body followed by EOF, not an early socket reset on Windows.
-        stream.shutdown(std::net::Shutdown::Write).unwrap();
-        let _ = wait.recv_timeout(Duration::from_secs(4));
-    });
-    let client: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .build()
-        .into();
-    let response = client.get(proxy.url("/v1/models")).call().unwrap();
-    assert_eq!(response.status(), 502);
-    let body: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
-    assert_eq!(
-        body["error"],
-        "upstream response body incomplete",
-        "{}",
-        proxy.stderr_snapshot()
-    );
-    let events = wait_for_events(&proxy, 1);
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].upstream_status, Some(429));
-    assert_ne!(events[0].completion, CompletionState::Completed);
-    release.send(()).unwrap();
-    handled.join().unwrap();
-}
-
-#[test]
 fn a_buffered_body_timeout_returns_504_and_records_the_upstream_status() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy = ProxyProcess::start(
@@ -1931,9 +1898,58 @@ fn non_streaming_json_usage_is_measured_with_local_counts_and_a_signed_delta() {
     let event = &events[0];
     assert_eq!(event.usage_disposition, UsageDisposition::Reported);
     assert_eq!(event.provider_usage.unwrap().prompt_tokens, Some(12));
+    assert!(event.estimator.as_ref().unwrap().is_exact);
     let local_after = event.local_after_tokens.unwrap();
     assert_eq!(event.provider_delta_tokens, Some(12 - local_after as i64));
     assert!(event.local_transform_micros.is_some());
+}
+
+#[test]
+fn claude_and_gemini_local_usage_is_estimated_but_provider_usage_is_untouched() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(&format!("http://{}", upstream.server_addr()), &[]);
+    let provider = thread::spawn(move || {
+        for _ in 0..2 {
+            let mut request = upstream
+                .recv_timeout(Duration::from_secs(6))
+                .unwrap()
+                .unwrap();
+            std::io::copy(request.as_reader(), &mut std::io::sink()).unwrap();
+            request
+                .respond(
+                    Response::from_string(
+                        r#"{"usage":{"prompt_tokens":12,"completion_tokens":3}}"#,
+                    )
+                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap()),
+                )
+                .unwrap();
+        }
+    });
+    let cases = [
+        ("/v1/messages", "claude-sonnet-test"),
+        ("/v1/chat/completions", "gemini-test"),
+    ];
+    for (path, model) in cases {
+        let response = ureq::post(proxy.url(path))
+            .header("Content-Type", "application/json")
+            .send(&chat_request(model, false))
+            .unwrap();
+        assert!(body_text(response).contains("prompt_tokens"));
+    }
+    provider.join().unwrap();
+    let events = wait_for_events(&proxy, cases.len());
+    assert_eq!(events.len(), cases.len());
+    for (event, (_, model)) in events.into_iter().zip(cases) {
+        assert_eq!(
+            event.model,
+            Some(ModelResolution::Unknown {
+                requested: model.into()
+            })
+        );
+        assert!(!event.estimator.unwrap().is_exact, "{model}");
+        assert!(event.local_before_tokens.is_some());
+        assert_eq!(event.provider_usage.unwrap().prompt_tokens, Some(12));
+    }
 }
 
 #[test]
