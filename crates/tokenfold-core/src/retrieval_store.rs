@@ -1398,18 +1398,32 @@ mod tests {
     }
 
     #[test]
-    fn filesystem_store_refuses_pem_private_keys_before_writing() {
-        let root = temp_root("pem_gate");
+    fn filesystem_store_refuses_alpha1_secret_families_before_writing() {
+        let root = temp_root("secret_families");
         let store = RetrievalStore::filesystem(&root);
-        let err = store
-            .store(
-                b"-----BEGIN EC PRIVATE KEY-----\nU1lOVEhFVElD\n-----END EC PRIVATE KEY-----",
-                "default",
-                None,
-            )
-            .unwrap_err();
-        assert!(matches!(err, TokenFoldError::SafetyViolation(_)));
-        assert!(!root.join("default").exists());
+        for (family, sample) in [
+            ("legacy", "sk-TESTONLY0123456789abcdefghijkl"),
+            ("Anthropic", "sk-ant-api03-synthetic_store_never_a_key"),
+            ("project", "sk-proj-synthetic_store_never_a_key"),
+            ("GitHub classic", "ghp_synthetic_store_never_a_key"),
+            (
+                "GitHub fine-grained",
+                "github_pat_synthetic_store_never_a_key",
+            ),
+            (
+                "PEM",
+                "-----BEGIN EC PRIVATE KEY-----\nU1lOVEhFVElD\n-----END EC PRIVATE KEY-----",
+            ),
+        ] {
+            let error = store
+                .store(sample.as_bytes(), "default", None)
+                .expect_err(family);
+            assert!(
+                matches!(error, TokenFoldError::SafetyViolation(_)),
+                "{family}"
+            );
+            assert!(!root.exists(), "{family} caused a filesystem write");
+        }
     }
 
     #[test]

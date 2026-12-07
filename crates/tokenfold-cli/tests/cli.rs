@@ -882,11 +882,22 @@ limit = 12
     );
     assert!(!store.exists());
 
-    let pem = "-----BEGIN PRIVATE KEY-----\nVEVTVC1PTkxZLU5PVC1BLVJFQUwtS0VZ\n-----END PRIVATE KEY-----\n";
+    let keys = [
+        "sk-TESTONLY0123456789abcdefghijkl",
+        "sk-ant-api03-synthetic_wrap_never_a_key",
+        "sk-proj-synthetic_wrap_never_a_key",
+        "ghp_synthetic_wrap_never_a_key",
+        "github_pat_synthetic_wrap_never_a_key",
+    ];
+    let pem_body = "VEVTVC1PTkxZLU5PVC1BLVJFQUwtS0VZ";
+    let secrets = format!(
+        "{}\n-----BEGIN PRIVATE KEY-----\n{pem_body}\n-----END PRIVATE KEY-----\n",
+        keys.join("\n")
+    );
     let secret = format!(
         "{}{}{}{}",
         &head[..head.len() / 2],
-        pem,
+        secrets,
         &head[head.len() / 2..],
         tail
     );
@@ -894,7 +905,14 @@ limit = 12
     assert!(secret_output.starts_with("test case_000"));
     assert!(secret_output.ends_with(tail));
     assert!(secret_output.contains("test case_100"));
-    assert!(!secret_output.contains("VEVTVC1PTkxZ"));
+    for raw in keys.into_iter().chain([pem_body]) {
+        assert!(!secret_output.contains(raw));
+    }
+    assert_eq!(
+        secret_output.matches("[REDACTED:api_key]").count(),
+        keys.len()
+    );
+    assert!(secret_output.contains("[REDACTED:private_key]"));
     assert!(!secret_output.contains("tokenfold:retrieve"));
     assert!(!store.exists());
 
