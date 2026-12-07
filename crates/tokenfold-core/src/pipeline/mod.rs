@@ -351,7 +351,24 @@ fn apply_transforms(
         &policy.disabled,
     );
     let mut deferred: Vec<&ModeEntry> = Vec::new();
+    let mut code = None;
     for entry in entries {
+        if matches!(
+            entry.transform_id,
+            TransformId::LogCompaction | TransformId::DiffCompaction
+        ) && *code.get_or_insert_with(|| {
+            matches!(
+                crate::router::detect(&input.bytes),
+                crate::router::ContentKind::Code(_)
+            )
+        }) {
+            transform_reports.push(skipped(
+                entry,
+                current_tokens,
+                SkippedReason::NotApplicableToFormat,
+            ));
+            continue;
+        }
         if defer_for_lossy(entry) {
             deferred.push(entry);
             continue;

@@ -53,7 +53,10 @@ pub fn detect_format(bytes: &[u8]) -> InputFormat {
 pub(crate) fn is_git_status_input(input: &CompressionInput) -> bool {
     if !matches!(
         input.format,
-        InputFormat::Auto | InputFormat::PlainText | InputFormat::CommandOutput
+        InputFormat::Auto
+            | InputFormat::PlainText
+            | InputFormat::CommandOutput
+            | InputFormat::GitDiff
     ) {
         return false;
     }
@@ -89,24 +92,38 @@ fn classify(bytes: &[u8]) -> (ContentKind, InputFormat) {
         };
     }
 
-    if is_diff(bytes) {
-        return (ContentKind::Diff, InputFormat::GitDiff);
-    }
-
     let lines = sample_lines(text);
     let first = lines.clone().next().unwrap_or("");
     let trimmed = first.trim_start();
-    let kind = if git_status(first, lines.clone().skip(1)) {
+    // An explicit source opener outranks diagnostic-looking text inside the source.
+    let fence = fenced_language(trimmed);
+    if let Some(language) = fence
+        .filter(|language| *language != "unknown")
+        .or_else(|| code_line(trimmed))
+    {
+        return (ContentKind::Code(language), InputFormat::PlainText);
+    }
+    if is_diff(bytes) {
+        return (ContentKind::Diff, InputFormat::GitDiff);
+    }
+    let kind = if let Some(language) = fence {
+        ContentKind::Code(language)
+    } else if legacy_diff_start(first, lines.clone().skip(1)) {
+        ContentKind::Diff
+    } else if git_status(first, lines.clone().skip(1)) {
         ContentKind::GitStatus
+    } else if html_start(text[..text.floor_char_boundary(16 * 1024)].trim_start()) {
+        ContentKind::Html
+    } else if build_log(trimmed, lines.clone().map(str::trim)) {
+        ContentKind::BuildLog
+    } else if lines.clone().any(search_line)
+        || line_hit(first) && lines.clone().skip(1).any(line_hit)
+        || looks_like_path(first) && lines.clone().nth(1).is_some_and(line_hit)
+    {
+        ContentKind::Search
     } else if let Some(language) = code_language(trimmed, lines.clone().skip(1)) {
         ContentKind::Code(language)
-    } else if html_start(trimmed) {
-        ContentKind::Html
-    } else if lines.clone().map(str::trim).any(build_log_line) {
-        ContentKind::BuildLog
-    } else if lines.clone().any(search_line) {
-        ContentKind::Search
-    } else if table_start(first, lines.clone().nth(1)) {
+    } else if table_start(first, lines.clone().skip(1)) {
         ContentKind::Table
     } else if config_start(first, lines.skip(1)) {
         ContentKind::Config
@@ -234,7 +251,39 @@ fn is_diff(bytes: &[u8]) -> bool {
     false
 }
 
-fn git_status<'a>(first: &str, mut rest: impl Iterator<Item = &'a str>) -> bool {
+fn legacy_diff_start<'a>(first: &str, mut rest: impl Iterator<Item = &'a str>) -> bool {
+    if first.starts_with("*** ") {
+        return rest.next().is_some_and(|line| line.starts_with("--- "))
+            && rest.next() == Some("***************");
+    }
+    let ranges = |line: &str| {
+        !line.is_empty()
+            && line.split(',').count() <= 2
+            && line
+                .split(',')
+                .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    first
+        .split_once(['a', 'c', 'd'])
+        .is_some_and(|(before, after)| ranges(before) && ranges(after))
+        && rest
+            .next()
+            .is_some_and(|line| line.starts_with("< ") || line.starts_with("> "))
+}
+
+fn git_status<'a>(first: &str, mut rest: impl Iterator<Item = &'a str> + Clone) -> bool {
+    if let Some(oid) = first.strip_prefix("# branch.oid ") {
+        return (oid == "(initial)" || is_git_oid(oid))
+            && rest.next().is_some_and(|line| {
+                line.strip_prefix("# branch.head ")
+                    .is_some_and(|head| !head.is_empty())
+            })
+            && rest.all(|line| {
+                line.starts_with("# branch.upstream ")
+                    || line.starts_with("# branch.ab ")
+                    || status_v2_entry(line)
+            });
+    }
     if first.starts_with("On branch ") || first.starts_with("HEAD detached ") {
         return rest.any(|line| {
             let line = line.trim_start();
@@ -254,7 +303,38 @@ fn git_status<'a>(first: &str, mut rest: impl Iterator<Item = &'a str>) -> bool 
                 || branch.starts_with("No commits yet on ")
         };
     }
-    status_entry(first) && rest.all(status_entry)
+    status_entry(first) && rest.clone().all(status_entry)
+        || status_v2_entry(first) && rest.all(status_v2_entry)
+}
+
+fn is_git_oid(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn status_v2_entry(line: &str) -> bool {
+    let mut fields = line.split_ascii_whitespace();
+    let kind = fields.next();
+    if matches!(kind, Some("?" | "!")) {
+        return fields.next().is_some();
+    }
+    let (modes, hashes) = match kind {
+        Some("1" | "2") => (3, 2),
+        Some("u") => (4, 3),
+        _ => return false,
+    };
+    fields
+        .next()
+        .is_some_and(|xy| xy.len() == 2 && xy.bytes().all(|byte| b".MADRCUT".contains(&byte)))
+        && fields.next().is_some_and(|submodule| {
+            submodule == "N..." || submodule.len() == 4 && submodule.starts_with('S')
+        })
+        && (0..modes).all(|_| {
+            fields.next().is_some_and(|mode| {
+                mode.len() == 6 && mode.bytes().all(|byte| matches!(byte, b'0'..=b'7'))
+            })
+        })
+        && (0..hashes).all(|_| fields.next().is_some_and(is_git_oid))
+        && fields.next().is_some()
 }
 
 fn status_entry(line: &str) -> bool {
@@ -267,40 +347,27 @@ fn status_entry(line: &str) -> bool {
             || matches!((x, y), (b'?', b'?') | (b'!', b'!')))
 }
 
-fn code_language<'a>(line: &str, mut rest: impl Iterator<Item = &'a str>) -> Option<&'static str> {
-    if let Some(info) = line
+fn fenced_language(line: &str) -> Option<&'static str> {
+    let info = line
         .strip_prefix("```")
-        .or_else(|| line.strip_prefix("~~~"))
-    {
-        return Some(match info.split_whitespace().next().unwrap_or("") {
-            "rs" | "rust" => "rust",
-            "py" | "python" => "python",
-            "js" | "javascript" => "javascript",
-            "ts" | "typescript" => "typescript",
-            "sh" | "bash" | "shell" => "shell",
-            "go" => "go",
-            "c" => "c",
-            "cpp" | "c++" => "cpp",
-            "java" => "java",
-            "cs" | "csharp" => "csharp",
-            _ => "unknown",
-        });
-    }
-    if (line.starts_with("fn ") || line.starts_with("pub fn ")) && line.contains('(') {
-        Some("rust")
-    } else if (line.starts_with("def ") || line.starts_with("async def "))
-        && line.contains('(')
-        && line.ends_with(':')
-    {
-        Some("python")
-    } else if line.starts_with("function ") && line.contains('(') {
-        Some("javascript")
-    } else if line.starts_with("package ")
-        && line.split_whitespace().count() == 2
-        && rest.any(|line| line.starts_with("func ") || line.starts_with("import "))
-    {
-        Some("go")
-    } else if line.starts_with("#!") && line.contains("python") {
+        .or_else(|| line.strip_prefix("~~~"))?;
+    Some(match info.split_whitespace().next().unwrap_or("") {
+        "rs" | "rust" => "rust",
+        "py" | "python" => "python",
+        "js" | "javascript" => "javascript",
+        "ts" | "typescript" => "typescript",
+        "sh" | "bash" | "shell" => "shell",
+        "go" => "go",
+        "c" => "c",
+        "cpp" | "c++" => "cpp",
+        "java" => "java",
+        "cs" | "csharp" => "csharp",
+        _ => "unknown",
+    })
+}
+
+fn code_language<'a>(line: &str, mut rest: impl Iterator<Item = &'a str>) -> Option<&'static str> {
+    if line.starts_with("#!") && line.contains("python") {
         Some("python")
     } else if line.starts_with("#!")
         && ["bash", "/sh", " sh", "zsh"]
@@ -308,30 +375,187 @@ fn code_language<'a>(line: &str, mut rest: impl Iterator<Item = &'a str>) -> Opt
             .any(|shell| line.ends_with(shell))
     {
         Some("shell")
+    } else if line.starts_with("package ") && line.split_whitespace().count() == 2 {
+        if line.ends_with(';') {
+            rest.any(|line| line.contains("class ") && line.contains('{'))
+                .then_some("java")
+        } else {
+            rest.any(|line| line.starts_with("func ") || line.starts_with("import "))
+                .then_some("go")
+        }
     } else {
-        None
+        // A diagnostic or a paragraph may quote an indented source line.
+        rest.filter(|line| !line.starts_with([' ', '\t']))
+            .find_map(code_line)
     }
 }
 
-fn html_start(line: &str) -> bool {
-    let tag = line.split([' ', '\t', '>', '/']).next().unwrap_or("");
+fn code_line(line: &str) -> Option<&'static str> {
+    let line = line.trim_start();
+    if ((line.starts_with("fn ") || line.starts_with("pub fn ")) && line.contains('('))
+        || line.starts_with("use std::")
+        || (line.starts_with("#[derive(") && line.ends_with(")]"))
+    {
+        Some("rust")
+    } else if ((line.starts_with("def ") || line.starts_with("async def "))
+        && line.contains('(')
+        && line.ends_with(':'))
+        || (line.starts_with("from ") && line.contains(" import "))
+        || (line.starts_with("class ") && line.ends_with(':'))
+    {
+        Some("python")
+    } else if let Some(header) = line.strip_prefix("#include ") {
+        header
+            .strip_prefix('<')
+            .and_then(|name| name.split_once('>'))
+            .map(|(name, _)| if name.ends_with(".h") { "c" } else { "cpp" })
+    } else if line.starts_with("using System") && line.ends_with(';') {
+        Some("csharp")
+    } else {
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        if (line.starts_with("interface ") && line.contains('{'))
+            || (line.starts_with("type ") && line.contains(" = "))
+        {
+            Some("typescript")
+        } else if (line.starts_with("function ") && line.contains('('))
+            || (line.starts_with("const ") && line.contains(" = ") && line.contains("=>"))
+        {
+            Some("javascript")
+        } else {
+            None
+        }
+    }
+}
+
+fn html_start(mut text: &str) -> bool {
+    while let Some(comment) = text.strip_prefix("<!--") {
+        let Some((_, tail)) = comment.split_once("-->") else {
+            return false;
+        };
+        text = tail.trim_start();
+    }
+    let first = text.lines().next().unwrap_or("");
+    let tag = first
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '/'))
+        .next()
+        .unwrap_or("");
     if tag.eq_ignore_ascii_case("<!doctype") {
-        return line
+        return first
             .split_ascii_whitespace()
             .nth(1)
             .is_some_and(|name| name.trim_end_matches('>').eq_ignore_ascii_case("html"));
     }
-    ["<html", "<head", "<body", "<main", "<div", "<table", "<p"]
+    first.contains('>')
+        && [
+            "<a",
+            "<article",
+            "<aside",
+            "<blockquote",
+            "<body",
+            "<br",
+            "<button",
+            "<code",
+            "<details",
+            "<div",
+            "<em",
+            "<footer",
+            "<form",
+            "<h1",
+            "<h2",
+            "<h3",
+            "<h4",
+            "<h5",
+            "<h6",
+            "<head",
+            "<header",
+            "<html",
+            "<iframe",
+            "<img",
+            "<input",
+            "<li",
+            "<link",
+            "<main",
+            "<meta",
+            "<nav",
+            "<ol",
+            "<p",
+            "<picture",
+            "<pre",
+            "<script",
+            "<section",
+            "<span",
+            "<strong",
+            "<style",
+            "<table",
+            "<template",
+            "<title",
+            "<ul",
+        ]
         .iter()
         .any(|candidate| tag.eq_ignore_ascii_case(candidate))
 }
 
+fn build_log<'a>(first: &str, lines: impl Iterator<Item = &'a str> + Clone) -> bool {
+    lines.clone().any(build_log_line)
+        || (first == "Build succeeded." && lines.clone().any(|line| line.ends_with(" Error(s)")))
+        || (first.starts_with("warning:") && lines.clone().any(|line| line.starts_with("--> ")))
+        || (first.starts_with("> ")
+            && first
+                .split_whitespace()
+                .nth(1)
+                .is_some_and(|name| name.contains('@'))
+            && lines.skip(1).any(|line| line.starts_with("> ")))
+}
+
 fn build_log_line(line: &str) -> bool {
-    (line.starts_with("Compiling ") && line.contains(" v"))
+    ((line.starts_with("Compiling ") || line.starts_with("Checking ")) && line.contains(" v"))
         || line.starts_with("test result: ")
-        || line.starts_with("npm ERR! ")
-        || line.starts_with("npm error ")
         || (line.starts_with("Finished ") && line.contains("profile"))
+        || [
+            "npm ERR! ",
+            "npm error ",
+            "-- Configuring done",
+            "make: *** ",
+            "make[",
+            "[INFO] BUILD ",
+            "[ERROR] Failed to execute goal ",
+            "> Task :",
+            "--- FAIL: ",
+            "FAILURE: Build failed with an exception.",
+            "Building for debugging...",
+            "Traceback (most recent call last):",
+            "INFO: Build completed successfully, ",
+        ]
+        .iter()
+        .any(|prefix| line.starts_with(prefix))
+        || line.starts_with('[')
+            && line.split_once(']').is_some_and(|(progress, action)| {
+                progress[1..].contains(['/', '%'])
+                    && progress[1..]
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || matches!(byte, b' ' | b'/' | b'%'))
+                    && [" Building ", " Linking ", " Built "]
+                        .iter()
+                        .any(|p| action.starts_with(p))
+            })
+        || (line.starts_with('=')
+            && line.ends_with('=')
+            && (line.contains(" test session starts ") || line.contains(" FAILURES ")))
+        || (line.starts_with("ok ") && line.contains('\t') && line.ends_with('s'))
+        || [": error ", ": error:", ": warning:"]
+            .iter()
+            .any(|separator| {
+                line.split_once(separator).is_some_and(|(location, _)| {
+                    location.rsplit_once(':').is_some_and(|(_, n)| {
+                        !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())
+                    }) || location
+                        .strip_suffix(')')
+                        .and_then(|location| location.rsplit_once('('))
+                        .is_some_and(|(path, n)| {
+                            path.contains('.') && n.starts_with(|c: char| c.is_ascii_digit())
+                        })
+                })
+            })
 }
 
 fn search_line(line: &str) -> bool {
@@ -342,15 +566,28 @@ fn search_line(line: &str) -> bool {
     let Some((path, rest)) = line.split_once(':') else {
         return false;
     };
-    !path.chars().any(char::is_whitespace)
-        && path.contains(['/', '\\', '.'])
-        && rest.split_once(':').is_some_and(|(number, _)| {
-            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
-        })
+    looks_like_path(path) && line_hit(rest)
 }
 
-fn table_start(first: &str, next: Option<&str>) -> bool {
-    let Some(next) = next else { return false };
+fn looks_like_path(path: &str) -> bool {
+    path.trim() == path
+        && (path.contains(['/', '\\'])
+            || path
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| config_key(ext))
+            || matches!(path, "Makefile" | "Dockerfile"))
+}
+
+fn line_hit(line: &str) -> bool {
+    line.split_once(':').is_some_and(|(number, _)| {
+        !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+fn table_start<'a>(first: &str, mut rest: impl Iterator<Item = &'a str>) -> bool {
+    let Some(next) = rest.next() else {
+        return false;
+    };
     if first.contains('|')
         && next.contains('|')
         && next.contains("---")
@@ -360,16 +597,53 @@ fn table_start(first: &str, next: Option<&str>) -> bool {
     {
         return true;
     }
-    for separator in ['\t', ','] {
-        let columns = first.split(separator).count();
-        if columns > 1
-            && next.split(separator).count() == columns
-            && (separator == '\t' || first.split(separator).all(|field| config_key(field.trim())))
-        {
-            return true;
+    if (first.starts_with('+')
+        && first.ends_with('+')
+        && first.contains('-')
+        && first.bytes().all(|b| matches!(b, b'+' | b'-'))
+        && next.starts_with('|')
+        && next.ends_with('|'))
+        || (first.starts_with('┌')
+            && first.ends_with('┐')
+            && first.contains('┬')
+            && next.starts_with('│')
+            && next.ends_with('│'))
+        || (first.split_ascii_whitespace().count() >= 2
+            && next.split_ascii_whitespace().count() >= 2
+            && next.bytes().all(|b| matches!(b, b' ' | b'\t' | b'-')))
+    {
+        return true;
+    }
+    let tabs = first.split('\t').count();
+    if tabs > 1 && next.split('\t').count() == tabs {
+        return true;
+    }
+    // Require a plausible header when using a comma heuristic, rather than reading
+    // any two prose sentences that happen to contain the same number of commas as a table.
+    let columns = csv_columns(first);
+    columns > 1
+        && first.split(',').all(|cell| {
+            let cell = cell.trim();
+            let label = cell.trim_matches('"');
+            !label.is_empty()
+                && (cell.starts_with('"') || !label.ends_with('.'))
+                && label.split_whitespace().all(config_key)
+        })
+        && (csv_columns(next) == columns
+            || next.matches('"').count() % 2 == 1 && rest.any(|line| csv_columns(line) == columns))
+}
+
+fn csv_columns(line: &str) -> usize {
+    let mut columns = 1;
+    let mut quoted = false;
+    for byte in line.bytes() {
+        match byte {
+            b'"' => quoted = !quoted,
+            b',' if !quoted => columns += 1,
+            _ => {}
         }
     }
-    false
+    if quoted { 0 } else { columns }
 }
 
 fn config_key(key: &str) -> bool {
@@ -381,20 +655,46 @@ fn config_key(key: &str) -> bool {
 
 fn config_start<'a>(first: &str, mut rest: impl Iterator<Item = &'a str>) -> bool {
     let assignment = |line: &str| {
+        let line = line.trim();
+        let line = line.strip_prefix("export ").unwrap_or(line);
         line.split_once('=')
             .is_some_and(|(key, _)| config_key(key.trim()))
             || line.split_once(':').is_some_and(|(key, value)| {
-                config_key(key.trim()) && value.starts_with([' ', '\t'])
+                config_key(key) && (value.is_empty() || value.starts_with([' ', '\t']))
             })
     };
-    let first = first.trim();
+    let mut first = first.trim();
+    while first.starts_with(['#', ';']) {
+        let Some(line) = rest.next() else {
+            return false;
+        };
+        first = line.trim();
+    }
     if first == "---"
         || first
             .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .is_some_and(config_key)
+            .and_then(|line| line.strip_suffix(']'))
+            .is_some_and(|section| {
+                !section.is_empty()
+                    && section
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "_-.% []\"'".contains(c))
+            })
     {
         return rest.any(assignment);
+    }
+    if first.starts_with("Host ") {
+        return rest
+            .any(|line| line.starts_with([' ', '\t']) && line.trim().starts_with("HostName "));
+    }
+    if first == "server {" {
+        return rest.any(|line| line.trim().starts_with("listen ") && line.ends_with(';'));
+    }
+    if first.split_once('=').is_some_and(|(key, _)| {
+        !key.is_empty() && key.bytes().all(|c| c.is_ascii_uppercase() || c == b'_')
+    }) || (assignment(first) && first.ends_with(['|', '>']))
+    {
+        return true;
     }
     assignment(first) && rest.any(assignment)
 }

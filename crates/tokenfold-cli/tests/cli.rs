@@ -1079,6 +1079,18 @@ fn v2_inspect_writes_only_receipt_and_can_redirect_it() {
 }
 
 #[test]
+fn fenced_patch_keeps_git_diff_format_on_auto_compression() {
+    let input = b"```diff\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n```\n";
+    let detected = run_stdin(&["detect"], input);
+    assert!(detected.status.success());
+    assert_eq!(String::from_utf8_lossy(&detected.stdout).trim(), "diff");
+    let inspected = run_stdin(&["inspect", "--format", "auto"], input);
+    assert!(inspected.status.success(), "{:?}", inspected.stderr);
+    let receipt: serde_json::Value = serde_json::from_slice(&inspected.stdout).unwrap();
+    assert_eq!(receipt["format"], "git_diff");
+}
+
+#[test]
 fn v2_hard_target_suppresses_payload_and_output_file() {
     let path = std::env::temp_dir().join(format!("tokenfold_hard_{}.json", std::process::id()));
     std::fs::remove_file(&path).ok();

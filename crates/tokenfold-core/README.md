@@ -15,7 +15,12 @@ let output = compress(input, &policy)?;
 
 Run the complete example with `cargo run -p tokenfold-core --example quickstart`.
 
-## Detector latency
+## Detector checks
+
+Run `cargo test -p tokenfold-core --test detector --locked -j 1 -- --nocapture` for
+the hand-labelled regression corpus. It counts at least 30 samples per top-level
+class, reports mismatches, and exercises the no-lossy rule for the code and
+git-status fixtures as both command output and explicitly formatted diffs.
 
 Run `cargo bench -p tokenfold-core --bench detector_bench --locked -j 1` to check the
 5 ms p95 detector limit on exact 1 MB inputs. It measures release-mode
