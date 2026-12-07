@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import test from "node:test";
 
 const workflow = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
@@ -177,6 +179,38 @@ test("manual release staging uses the same build artifacts without GitHub write 
   assert.match(publish, /if: github\.event_name == 'push' && github\.ref_type == 'tag'/);
   assert.match(publish, /needs: \[cross-compile, sbom, sdk-artifacts, appimage, bench-regression\]/);
   assert.doesNotMatch(release, /needs: \[lint, test, security, golden-cross-platform, bench-regression/);
+});
+
+test("GitHub prereleases stay off the stable AppImage update channel", () => {
+  const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const publish = release.slice(release.indexOf("\n  publish-github-release:"));
+  assert.match(publish, /prerelease: \$\{\{ steps\.release-channel\.outputs\.prerelease \}\}/);
+  const channel = publish.match(/id: release-channel\n +shell: bash\n +run: \|\n((?: {10}[^\n]*\n)+)/)?.[1];
+  assert.ok(channel, "missing GitHub release channel step");
+  const appimage = readFileSync(new URL("./make-appimage.sh", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const metadataEnd = appimage.indexOf("\nexport OUTPATH=");
+  assert.ok(metadataEnd > 0, "missing AppImage metadata boundary");
+  const metadata = appimage.slice(0, metadataEnd);
+  const bash = process.platform === "win32"
+    ? resolve(execFileSync("git", ["--exec-path"], { encoding: "utf8" }).trim(), "../../../bin/bash.exe")
+    : "bash";
+  const run = (script, ...args) => execFileSync(bash, ["-c", script, "test", ...args], { encoding: "utf8" }).trim();
+  for (const [version, pre] of [
+    ["0.7.0", false],
+    ["0.7.0+build-with-hyphen", false],
+    ["0.7.0-alpha.1", true],
+    ["0.7.0-beta.1+build", true],
+    ["0.7.0-rc.1", true],
+  ]) {
+    assert.equal(run(
+      'set -e; GITHUB_REF_NAME="$1"; GITHUB_OUTPUT=$(mktemp); trap \'rm -f "$GITHUB_OUTPUT"\' EXIT\n' +
+      channel + 'cat "$GITHUB_OUTPUT"', `v${version}`), `prerelease=${pre}`);
+    const info = run(
+      'VERSION="$1"; GITHUB_REPOSITORY=snchimata/tokenfold\n' +
+      metadata.replace(/^set -eux$/m, "set -eu").replace(/^ARCH=.*$/m, "ARCH=x86_64") +
+      '\nprintf "%s\\n" "$UPINFO"', version);
+    assert.equal(info, `gh-releases-zsync|snchimata|tokenfold|${pre ? `v${version}` : "latest"}|*x86_64.AppImage.zsync`);
+  }
 });
 
 test("npm native publication uses OIDC without falling back to the release token", () => {

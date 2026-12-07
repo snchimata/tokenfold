@@ -220,9 +220,18 @@ jobs:
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" > release-artifacts.json
           receipt=$(python3 scripts/native-addon-handoff.py pin "$GITHUB_RUN_ID" release-artifacts.json)
           printf 'npm addon handoff for `%s`: `%s`\n' "$GITHUB_REF_NAME" "$receipt" >> "$GITHUB_STEP_SUMMARY"
+      - name: Detect a prerelease tag
+        id: release-channel
+        shell: bash
+        run: |
+          case "${GITHUB_REF_NAME%%+*}" in
+            *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
+            *)   echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
+          esac
       - uses: softprops/action-gh-release@v3
         with:
           files: release/*
           body: SHA-256 checksummed; not signed.
+          prerelease: ${{ steps.release-channel.outputs.prerelease }}
           generate_release_notes: true
           fail_on_unmatched_files: true

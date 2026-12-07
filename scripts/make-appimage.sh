@@ -4,8 +4,14 @@ set -eux
 ARCH="$(uname -m)"
 VERSION="${VERSION:-$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)}"
 
+# Prerelease AppImages use their own tag; download newer candidates explicitly.
+update_tag=latest
+case "${VERSION%%+*}" in
+    *-*) update_tag="v$VERSION" ;;
+esac
+
 export ARCH VERSION
-export UPINFO="gh-releases-zsync|${GITHUB_REPOSITORY%/*}|${GITHUB_REPOSITORY#*/}|latest|*$ARCH.AppImage.zsync"
+export UPINFO="gh-releases-zsync|${GITHUB_REPOSITORY%/*}|${GITHUB_REPOSITORY#*/}|$update_tag|*$ARCH.AppImage.zsync"
 export OUTPATH="$PWD/dist"
 export OUTNAME=tokenfold-"$VERSION"-anylinux-"$ARCH".AppImage
 export ICON="DUMMY"
