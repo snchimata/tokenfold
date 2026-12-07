@@ -41,8 +41,10 @@ args = ["mcp", "serve"]
 enabled = true
 ```
 
-The server exposes `tokenfold_compress`, `tokenfold_inspect`, `tokenfold_retrieve`, and
-`tokenfold_stats`. `tokenfold_retrieve` and `tokenfold_stats` intentionally read only their listed
+The server exposes `tokenfold_compress`, `tokenfold_inspect`, `tokenfold_detect`,
+`tokenfold_retrieve`, and `tokenfold_stats`. `tokenfold_detect` takes a `content` string
+and returns only its detected kind without storing the input. `tokenfold_retrieve` and
+`tokenfold_stats` intentionally read only their listed
 environment overrides; MCP compression arguments do not load a project config file.
 
 For recoverable MCP pruning, configure `TOKENFOLD_RETRIEVAL_STORE_PATH` in the host's
