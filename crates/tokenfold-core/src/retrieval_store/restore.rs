@@ -1,0 +1,393 @@
+use serde_json::Value;
+
+use super::{
+    RetrievalOutcome, RetrievalReference, RetrievalStore, hex_sha256, restore_size_refusal,
+    validate_reference,
+};
+use crate::errors::TokenFoldError;
+use crate::safety::parse_unambiguous_json;
+use crate::transforms::json::minify_json;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkerKind {
+    Hash,
+    Json,
+    LegacyText,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedMarkers {
+    pub bytes: Vec<u8>,
+    pub marker_count: usize,
+    pub kind: Option<MarkerKind>,
+}
+
+/// Restore a standalone reference, all JSON row markers, or a legacy wrap capture.
+///
+/// Plain input is returned unchanged. A marker in an original is data: this function resolves
+/// only markers present in the supplied input. A failed lookup returns no bytes. The optional
+/// limit bounds both the cumulative bytes read from the store and the complete returned payload.
+/// Representation codecs (such as column folding) are handled separately by `decode`.
+pub fn resolve_markers(
+    input: &[u8],
+    store: Option<&RetrievalStore>,
+    default_namespace: &str,
+    authorized_namespaces: &[String],
+    max_restore_bytes: Option<usize>,
+) -> Result<RetrievalOutcome<ResolvedMarkers>, TokenFoldError> {
+    let mut resolver = Resolver {
+        store,
+        default_namespace,
+        authorized_namespaces,
+        limit: max_restore_bytes,
+        read_bytes: 0,
+    };
+    let trimmed = input.trim_ascii();
+    if trimmed.len() == 64 && trimmed.iter().all(u8::is_ascii_hexdigit) {
+        let hash = std::str::from_utf8(trimmed).expect("ASCII hash");
+        let reference = checked_reference(hash, "sha256", None)?;
+        return resolver.single(reference, MarkerKind::Hash, None);
+    }
+
+    let last_line = trimmed
+        .rsplit(|&byte| byte == b'\n')
+        .next()
+        .unwrap_or_default();
+    if last_line.starts_with(b"[tokenfold:retrieve ") {
+        let (reference, expected_bytes) =
+            legacy_reference(last_line, last_line.len() != trimmed.len())?;
+        return resolver.single(reference, MarkerKind::LegacyText, expected_bytes);
+    }
+
+    if matches!(trimmed.first(), Some(b'[' | b'{')) {
+        match parse_unambiguous_json(trimmed) {
+            Ok(value) => {
+                if let Some(reference) = wrapped_json_reference(&value)? {
+                    return resolver.single(reference, MarkerKind::Json, None);
+                }
+                if is_inner_reference(&value) {
+                    return resolver.single(json_reference(&value)?, MarkerKind::Json, None);
+                }
+                if contains_json_marker(&value) {
+                    return resolver.json(trimmed, value);
+                }
+            }
+            // Reject ambiguous markers, not ordinary text or plain JSON.
+            Err(_)
+                if contains_marker_key(trimmed)
+                    || serde_json::from_slice::<Value>(trimmed)
+                        .is_ok_and(|value| is_inner_reference(&value)) =>
+            {
+                return Err(TokenFoldError::InvalidInput(
+                    "invalid or ambiguous JSON for restore".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(
+        restore_size_refusal(input.len(), max_restore_bytes).unwrap_or_else(|| {
+            RetrievalOutcome::Found(ResolvedMarkers {
+                bytes: input.to_vec(),
+                marker_count: 0,
+                kind: None,
+            })
+        }),
+    )
+}
+
+pub(crate) fn contains_json_marker(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => {
+            fields.contains_key("$tf_ref") || fields.values().any(contains_json_marker)
+        }
+        Value::Array(items) => items.iter().any(contains_json_marker),
+        _ => false,
+    }
+}
+
+// Don't use last-key-wins parsing to decide whether a duplicate object hid a marker.
+fn contains_marker_key(input: &[u8]) -> bool {
+    let mut iter = input.iter().copied().enumerate();
+    while let Some((start, _)) = iter.find(|&(_, byte)| byte == b'"') {
+        let mut escaped = false;
+        for (end, byte) in iter.by_ref() {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                if input[end + 1..].trim_ascii_start().starts_with(b":")
+                    && serde_json::from_slice::<String>(&input[start..=end])
+                        .is_ok_and(|key| key == "$tf_ref")
+                {
+                    return true;
+                }
+                break;
+            }
+        }
+    }
+    false
+}
+
+struct Resolver<'a> {
+    store: Option<&'a RetrievalStore>,
+    default_namespace: &'a str,
+    authorized_namespaces: &'a [String],
+    limit: Option<usize>,
+    read_bytes: usize,
+}
+
+impl Resolver<'_> {
+    fn read(&mut self, reference: &RetrievalReference) -> Result<RetrievalOutcome, TokenFoldError> {
+        let namespace = reference
+            .namespace
+            .as_deref()
+            .unwrap_or(self.default_namespace);
+        let Some(store) = self.store else {
+            return Ok(
+                if self.authorized_namespaces.is_empty()
+                    || self
+                        .authorized_namespaces
+                        .iter()
+                        .any(|allowed| allowed == namespace)
+                {
+                    RetrievalOutcome::Missing
+                } else {
+                    RetrievalOutcome::Unauthorized
+                },
+            );
+        };
+        let remaining = self
+            .limit
+            .map(|limit| limit.saturating_sub(self.read_bytes));
+        let outcome = store.retrieve_authorized(
+            &reference.hash,
+            namespace,
+            self.authorized_namespaces,
+            remaining,
+        );
+        Ok(match outcome {
+            RetrievalOutcome::Found(bytes) => {
+                if hex_sha256(&bytes) != reference.hash {
+                    return Err(TokenFoldError::SafetyViolation(
+                        "stored original did not match its hash".into(),
+                    ));
+                }
+                self.read_bytes = self.read_bytes.saturating_add(bytes.len());
+                RetrievalOutcome::Found(bytes)
+            }
+            RetrievalOutcome::OverBudget { bytes, limit_bytes } => RetrievalOutcome::OverBudget {
+                bytes: self.read_bytes.saturating_add(bytes),
+                limit_bytes: self.limit.unwrap_or(limit_bytes),
+            },
+            status => status,
+        })
+    }
+
+    fn single(
+        &mut self,
+        reference: RetrievalReference,
+        kind: MarkerKind,
+        expected_bytes: Option<usize>,
+    ) -> Result<RetrievalOutcome<ResolvedMarkers>, TokenFoldError> {
+        let outcome = self.read(&reference)?;
+        if let RetrievalOutcome::Found(bytes) = &outcome
+            && expected_bytes.is_some_and(|len| len != bytes.len())
+        {
+            return Err(invalid_marker());
+        }
+        Ok(outcome.map(|bytes| ResolvedMarkers {
+            bytes,
+            marker_count: 1,
+            kind: Some(kind),
+        }))
+    }
+
+    fn json(
+        &mut self,
+        input: &[u8],
+        mut value: Value,
+    ) -> Result<RetrievalOutcome<ResolvedMarkers>, TokenFoldError> {
+        require_exact_literals(input, &value)?;
+        let mut pending = Vec::new();
+        collect_markers(&mut value, &mut pending)?;
+        let count = pending.len();
+        for (node, reference) in pending {
+            let result = self.read(&reference)?;
+            let RetrievalOutcome::Found(bytes) = result else {
+                return Ok(result.map(|_| unreachable!("found handled above")));
+            };
+            let original = parse_unambiguous_json(&bytes).map_err(|_| {
+                TokenFoldError::InvalidInput("stored JSON original is not unambiguous JSON".into())
+            })?;
+            require_exact_literals(&bytes, &original)?;
+            *node = original;
+        }
+        let bytes = encode_json(&value)?;
+        Ok(
+            restore_size_refusal(bytes.len(), self.limit).unwrap_or(RetrievalOutcome::Found(
+                ResolvedMarkers {
+                    bytes,
+                    marker_count: count,
+                    kind: Some(MarkerKind::Json),
+                },
+            )),
+        )
+    }
+}
+
+fn collect_markers<'a>(
+    value: &'a mut Value,
+    refs: &mut Vec<(&'a mut Value, RetrievalReference)>,
+) -> Result<(), TokenFoldError> {
+    if let Some(reference) = wrapped_json_reference(value)? {
+        refs.push((value, reference));
+    } else {
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    collect_markers(item, refs)?;
+                }
+            }
+            Value::Object(fields) => {
+                for item in fields.values_mut() {
+                    collect_markers(item, refs)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn wrapped_json_reference(value: &Value) -> Result<Option<RetrievalReference>, TokenFoldError> {
+    let Some(marker) = value.get("$tf_ref") else {
+        return Ok(None);
+    };
+    if value.as_object().is_none_or(|object| object.len() != 1) {
+        return Err(invalid_marker());
+    }
+    json_reference(marker).map(Some)
+}
+
+fn is_inner_reference(value: &Value) -> bool {
+    value.as_object().is_some_and(|object| {
+        object.len() == 3
+            && object.contains_key("hash")
+            && object.contains_key("namespace")
+            && object.get("alg").and_then(Value::as_str) == Some("sha256")
+    })
+}
+
+fn json_reference(marker: &Value) -> Result<RetrievalReference, TokenFoldError> {
+    let fields = marker.as_object().ok_or_else(invalid_marker)?;
+    if !fields
+        .keys()
+        .all(|name| matches!(name.as_str(), "hash" | "alg" | "namespace"))
+    {
+        return Err(invalid_marker());
+    }
+    let string_field = |key| {
+        fields
+            .get(key)
+            .map(|field| field.as_str().ok_or_else(invalid_marker))
+            .transpose()
+    };
+    checked_reference(
+        string_field("hash")?.ok_or_else(invalid_marker)?,
+        string_field("alg")?.unwrap_or("sha256"),
+        string_field("namespace")?,
+    )
+}
+
+fn legacy_reference(
+    line: &[u8],
+    capture: bool,
+) -> Result<(RetrievalReference, Option<usize>), TokenFoldError> {
+    let fields = std::str::from_utf8(line)
+        .ok()
+        .and_then(|line| line.strip_prefix("[tokenfold:retrieve "))
+        .and_then(|line| line.strip_suffix(']'))
+        .ok_or_else(invalid_marker)?;
+    // Captures have the producer's full trailer; parse its tail from the right so
+    // an existing namespace with spaces or a field-like substring is not truncated.
+    if let Some((hash, rest)) = fields
+        .strip_prefix("hash=")
+        .and_then(|tail| tail.split_once(" alg=sha256 namespace="))
+        && let Some((rest, ttl)) = rest.rsplit_once(" ttl=")
+        && let Some((namespace, bytes)) = rest.rsplit_once(" bytes=")
+    {
+        let size = bytes.parse::<usize>().map_err(|_| invalid_marker())?;
+        let ttl_seconds = ttl.parse::<u64>().map_err(|_| invalid_marker())?;
+        if size.to_string() != bytes || ttl_seconds.to_string() != ttl {
+            return Err(invalid_marker());
+        }
+        return Ok((
+            checked_reference(hash, "sha256", Some(namespace))?,
+            Some(size),
+        ));
+    }
+    if capture {
+        return Err(invalid_marker());
+    }
+    let [mut hash, mut alg, mut namespace, mut bytes, mut ttl] = [None; 5];
+    for field in fields.split_ascii_whitespace() {
+        let (key, value) = field.split_once('=').ok_or_else(invalid_marker)?;
+        let slot = match key {
+            "hash" => &mut hash,
+            "alg" => &mut alg,
+            "namespace" => &mut namespace,
+            "bytes" => &mut bytes,
+            "ttl" => &mut ttl,
+            _ => return Err(invalid_marker()),
+        };
+        if value.is_empty() || slot.replace(value).is_some() {
+            return Err(invalid_marker());
+        }
+    }
+    if ttl.is_some_and(|value| value.parse::<u64>().is_err()) {
+        return Err(invalid_marker());
+    }
+    let size = bytes
+        .map(str::parse::<usize>)
+        .transpose()
+        .map_err(|_| invalid_marker())?;
+    Ok((
+        checked_reference(
+            hash.ok_or_else(invalid_marker)?,
+            alg.unwrap_or("sha256"),
+            namespace,
+        )?,
+        size,
+    ))
+}
+
+fn checked_reference(
+    hash: &str,
+    alg: &str,
+    namespace: Option<&str>,
+) -> Result<RetrievalReference, TokenFoldError> {
+    validate_reference(hash, alg, namespace.map(str::to_owned)).map_err(|_| invalid_marker())
+}
+
+fn invalid_marker() -> TokenFoldError {
+    TokenFoldError::InvalidInput("invalid retrieval marker".into())
+}
+
+fn encode_json(value: &Value) -> Result<Vec<u8>, TokenFoldError> {
+    serde_json::to_vec(value)
+        .map_err(|_| TokenFoldError::InternalError("could not serialize restored JSON".into()))
+}
+
+fn require_exact_literals(input: &[u8], value: &Value) -> Result<(), TokenFoldError> {
+    let encoded = encode_json(value)?;
+    if input == encoded || minify_json(input).is_ok_and(|minified| minified == encoded) {
+        Ok(())
+    } else {
+        Err(TokenFoldError::InvalidInput(
+            "restore would change JSON literals".into(),
+        ))
+    }
+}

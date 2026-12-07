@@ -1551,6 +1551,20 @@ limit = 12
         .unwrap();
     let reference = tokenfold_core::retrieval_store::parse_retrieval_reference(marker).unwrap();
     assert_eq!(reference.namespace.as_deref(), Some("wrap-test"));
+    let raw_store = tokenfold_core::retrieval_store::RetrievalStore::filesystem(&store);
+    let resolved = tokenfold_core::retrieval_store::resolve_markers(
+        output.as_bytes(),
+        Some(&raw_store),
+        "wrap-test",
+        &["wrap-test".into()],
+        None,
+    )
+    .unwrap();
+    let tokenfold_core::retrieval_store::RetrievalOutcome::Found(resolved) = resolved else {
+        panic!("the actual wrap output must round-trip: {resolved:?}");
+    };
+    assert_eq!(resolved.bytes, clean.as_bytes());
+    assert_eq!(resolved.marker_count, 1);
     let restored = Command::new(bin())
         .current_dir(&root)
         .args(["retrieve", "--config"])

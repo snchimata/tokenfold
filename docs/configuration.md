@@ -317,6 +317,22 @@ one known producer. A refusal, expired entry or missing entry does not expose
 strategy metadata. Upgrade all writers sharing a store before relying on
 provenance; older writers may drop the new field when updating metadata.
 
+### Restoring a payload in Rust
+
+`tokenfold_core::retrieval_store::resolve_markers` accepts a standalone hash or
+marker, JSON containing `$tf_ref` row markers, or a wrap capture ending in the
+complete legacy marker line. A standalone JSON reference can be the outer
+`$tf_ref` object or the inner `hash`/`alg`/`namespace` object. A wrap capture
+restores the entire original rather than inserting a duplicate of the head
+and tail. The result includes the marker kind and count. Plain input is
+returned unchanged; use `decode` separately for a folded representation.
+
+The resolver checks the namespace, expiry, and content hash of every stored
+original. If any lookup fails or the cumulative restore budget would be
+exceeded, it returns no payload. Markers inside retrieved originals are not
+followed. JSON whose literals cannot be preserved is refused rather than
+silently normalized.
+
 ### Leases and store upgrades
 
 `RetrievalStore` metadata is versioned. An entry written before versioning existed carries no

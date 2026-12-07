@@ -990,16 +990,6 @@ fn pruning_report(policy: &CompressionPolicy, value: &Value, applied: bool) -> P
     }
 }
 
-fn already_has_retrieval_markers(value: &Value) -> bool {
-    match value {
-        Value::Object(fields) => {
-            fields.contains_key("$tf_ref") || fields.values().any(already_has_retrieval_markers)
-        }
-        Value::Array(items) => items.iter().any(already_has_retrieval_markers),
-        _ => false,
-    }
-}
-
 /// Explicit generic JSON cannot grant permission to prune provider turns or existing frames.
 fn safe_to_prune_typed_json(bytes: &[u8], value: &Value) -> bool {
     if value["messages"].is_array()
@@ -1026,7 +1016,7 @@ fn safe_to_prune_typed_json(bytes: &[u8], value: &Value) -> bool {
             })
         })
         || crate::codec::contains_folded_frame(value)
-        || already_has_retrieval_markers(value)
+        || retrieval_store::contains_json_marker(value)
     {
         return false;
     }

@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,6 +25,10 @@ use sha2::{Digest, Sha256};
 
 use crate::errors::TokenFoldError;
 use crate::transforms::redaction;
+
+mod restore;
+pub(crate) use restore::contains_json_marker;
+pub use restore::{MarkerKind, ResolvedMarkers, resolve_markers};
 
 /// `tokenfold.toml`'s documented `[retrieval].ttl_seconds` default (7 days).
 pub const DEFAULT_TTL_SECONDS: u64 = 604_800;
@@ -185,6 +189,11 @@ impl<T> RetrievalOutcome<T> {
             }
         }
     }
+}
+
+fn restore_size_refusal<T>(bytes: usize, limit: Option<usize>) -> Option<RetrievalOutcome<T>> {
+    let limit_bytes = limit?;
+    (bytes > limit_bytes).then_some(RetrievalOutcome::OverBudget { bytes, limit_bytes })
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -496,7 +505,7 @@ impl RetrievalStore {
 
     /// Looks up `hash` in `namespace`, returning a whole entry or an explicit absence.
     pub fn retrieve(&self, hash: &str, namespace: &str) -> RetrievalOutcome {
-        self.retrieve_original(hash, namespace)
+        self.retrieve_original(hash, namespace, None)
             .map(|entry| entry.bytes)
     }
 
@@ -504,6 +513,7 @@ impl RetrievalStore {
         &self,
         hash: &str,
         namespace: &str,
+        limit: Option<usize>,
     ) -> RetrievalOutcome<RetrievedOriginal> {
         if !is_safe_path_component(namespace) || !is_safe_path_component(hash) {
             return RetrievalOutcome::Missing;
@@ -521,10 +531,14 @@ impl RetrievalStore {
                     Some(entry) if is_expired(&entry.meta) && !entry.meta.is_leased(now_unix()) => {
                         RetrievalOutcome::Expired
                     }
-                    Some(entry) => RetrievalOutcome::Found(RetrievedOriginal {
-                        bytes: entry.bytes.clone(),
-                        strategies: entry.meta.strategies.clone(),
-                    }),
+                    Some(entry) => {
+                        restore_size_refusal(entry.bytes.len(), limit).unwrap_or_else(|| {
+                            RetrievalOutcome::Found(RetrievedOriginal {
+                                bytes: entry.bytes.clone(),
+                                strategies: entry.meta.strategies.clone(),
+                            })
+                        })
+                    }
                 }
             }
             RetrievalStore::Filesystem { root } => {
@@ -546,13 +560,33 @@ impl RetrievalStore {
                 if is_expired(&meta) && !meta.is_leased(now_unix()) {
                     return RetrievalOutcome::Expired;
                 }
-                match std::fs::read(&data_path) {
-                    Ok(bytes) => RetrievalOutcome::Found(RetrievedOriginal {
+                let Ok(mut file) = File::open(data_path) else {
+                    return RetrievalOutcome::Missing;
+                };
+                let mut bytes = Vec::new();
+                let read = if let Some(cap) = limit {
+                    let Ok(metadata) = file.metadata() else {
+                        return RetrievalOutcome::Missing;
+                    };
+                    let len = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
+                    if let Some(refusal) = restore_size_refusal(len, limit) {
+                        return refusal;
+                    }
+                    // Bound the read even if an external writer grows the file after stat.
+                    file.take((cap as u64).saturating_add(1))
+                        .read_to_end(&mut bytes)
+                } else {
+                    file.read_to_end(&mut bytes)
+                };
+                if read.is_err() {
+                    return RetrievalOutcome::Missing;
+                }
+                restore_size_refusal(bytes.len(), limit).unwrap_or(RetrievalOutcome::Found(
+                    RetrievedOriginal {
                         bytes,
                         strategies: meta.strategies,
-                    }),
-                    Err(_) => RetrievalOutcome::Missing,
-                }
+                    },
+                ))
             }
         }
     }
@@ -716,17 +750,7 @@ impl RetrievalStore {
             // cannot distinguish "exists" from "does not exist" from the returned variant.
             return RetrievalOutcome::Unauthorized;
         }
-        match self.retrieve_original(hash, namespace) {
-            RetrievalOutcome::Found(entry)
-                if max_restore_bytes.is_some_and(|limit| entry.bytes.len() > limit) =>
-            {
-                RetrievalOutcome::OverBudget {
-                    bytes: entry.bytes.len(),
-                    limit_bytes: max_restore_bytes.unwrap(),
-                }
-            }
-            other => other,
-        }
+        self.retrieve_original(hash, namespace, max_restore_bytes)
     }
 
     /// Deletes entries whose `ttl_seconds` has elapsed *and* that no unexpired lease still promises
@@ -1191,6 +1215,280 @@ pub fn default_store_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn json_marker(hash: &str, namespace: &str) -> serde_json::Value {
+        serde_json::json!({"$tf_ref":{"hash":hash,"alg":"sha256","namespace":namespace}})
+    }
+
+    #[test]
+    fn resolver_restores_every_row_in_a_real_reversible_payload() {
+        let root = temp_root("resolve_reversible_payload");
+        let original = serde_json::to_vec(&serde_json::json!({"rows":(0..24).map(|i|
+            serde_json::json!({"id":u64::MAX-i,"detail":"recover this row exactly ".repeat(22)})
+        ).collect::<Vec<_>>()}))
+        .unwrap();
+        let policy = crate::CompressionPolicy::builder()
+            .fidelity(crate::Fidelity::Reversible)
+            .representation(crate::Representation::Json)
+            .pruning(crate::PruningPolicy {
+                keep_ratio: Some(0.4),
+                preserve_paths: Vec::new(),
+                retrieval_store: Some(root.clone()),
+                retrieval_namespace: None,
+            })
+            .build()
+            .unwrap();
+        let compressed = crate::compress(
+            crate::CompressionInput {
+                format: crate::InputFormat::Json,
+                bytes: original.clone(),
+            },
+            &policy,
+        )
+        .unwrap();
+        let expected_count = compressed.report.pruning.unwrap().evidence_refs;
+        assert!(expected_count > 1);
+        let store = RetrievalStore::filesystem(&root);
+        let result =
+            resolve_markers(&compressed.bytes, Some(&store), "default", &[], None).unwrap();
+        let RetrievalOutcome::Found(result) = result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(result.bytes, original);
+        assert_eq!(result.kind, Some(MarkerKind::Json));
+        assert_eq!(result.marker_count, expected_count);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resolver_restores_exact_alpha1_wrap_capture_and_standalone_reference() {
+        let store = RetrievalStore::memory();
+        let original = b"head\n\xFFomitted content\ntail\n";
+        let entry = store.store(original, "legacy", Some(3600)).unwrap();
+        let marker = format!(
+            "[tokenfold:retrieve hash={} alg=sha256 namespace=legacy bytes={} ttl=3600]",
+            entry.hash,
+            original.len(),
+        );
+        let capture = format!("head\n[16 lines omitted]\ntail\n{marker}\n");
+        for input in [capture.as_bytes(), marker.as_bytes()] {
+            let result =
+                resolve_markers(input, Some(&store), "legacy", &["legacy".into()], None).unwrap();
+            assert_eq!(
+                result,
+                RetrievalOutcome::Found(ResolvedMarkers {
+                    bytes: original.to_vec(),
+                    marker_count: 1,
+                    kind: Some(MarkerKind::LegacyText),
+                })
+            );
+        }
+        let wrong_size = marker.replace(&format!("bytes={}", original.len()), "bytes=1");
+        assert!(resolve_markers(wrong_size.as_bytes(), Some(&store), "legacy", &[], None).is_err());
+        let partial_capture = format!(
+            "not a wrap capture\n[tokenfold:retrieve hash={} bytes={}]",
+            entry.hash,
+            original.len(),
+        );
+        assert!(
+            resolve_markers(
+                partial_capture.as_bytes(),
+                Some(&store),
+                "legacy",
+                &[],
+                None
+            )
+            .is_err()
+        );
+        let spaced = store
+            .store(original, "team alpha bytes=draft", Some(3600))
+            .unwrap();
+        let spaced_marker = format!(
+            "head\ntail\n[tokenfold:retrieve hash={} alg=sha256 namespace=team alpha bytes=draft bytes={} ttl=3600]\n",
+            spaced.hash,
+            original.len(),
+        );
+        let resolved = resolve_markers(
+            spaced_marker.as_bytes(),
+            Some(&store),
+            "legacy",
+            &["team alpha bytes=draft".into()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            resolved,
+            RetrievalOutcome::Found(ResolvedMarkers {
+                bytes: original.to_vec(),
+                marker_count: 1,
+                kind: Some(MarkerKind::LegacyText),
+            })
+        );
+        for plain in [
+            format!("look at {marker}"),
+            format!("{marker}\nfollowed by prose"),
+        ] {
+            let result =
+                resolve_markers(plain.as_bytes(), Some(&store), "legacy", &[], None).unwrap();
+            assert_eq!(
+                result,
+                RetrievalOutcome::Found(ResolvedMarkers {
+                    bytes: plain.into_bytes(),
+                    marker_count: 0,
+                    kind: None,
+                })
+            );
+        }
+        let result =
+            resolve_markers(entry.hash.as_bytes(), Some(&store), "legacy", &[], None).unwrap();
+        assert_eq!(
+            result,
+            RetrievalOutcome::Found(ResolvedMarkers {
+                bytes: original.to_vec(),
+                marker_count: 1,
+                kind: Some(MarkerKind::Hash),
+            })
+        );
+    }
+
+    #[test]
+    fn resolver_returns_no_partial_output_on_any_failed_marker() {
+        let store = RetrievalStore::memory();
+        let first = store.store(br#"{"id":1}"#, "mine", None).unwrap();
+        let expired = store.store(b"0", "mine", Some(0)).unwrap();
+        let other = store.store(b"1", "other", None).unwrap();
+        let missing = "a".repeat(64);
+        for (hash, namespace, expected) in [
+            (expired.hash.as_str(), "mine", RetrievalOutcome::Expired),
+            (&missing, "mine", RetrievalOutcome::Missing),
+            (other.hash.as_str(), "other", RetrievalOutcome::Unauthorized),
+            (&missing, "other", RetrievalOutcome::Unauthorized),
+        ] {
+            let bytes = serde_json::to_vec(&[
+                json_marker(&first.hash, "mine"),
+                json_marker(hash, namespace),
+            ])
+            .unwrap();
+            assert_eq!(
+                resolve_markers(&bytes, Some(&store), "mine", &["mine".into()], None).unwrap(),
+                expected
+            );
+        }
+        let marker = json_marker(&first.hash, "mine");
+        let repeated = serde_json::to_vec(&[&marker, &marker]).unwrap();
+        assert_eq!(
+            resolve_markers(&repeated, Some(&store), "mine", &["mine".into()], Some(12)).unwrap(),
+            RetrievalOutcome::OverBudget {
+                bytes: 16,
+                limit_bytes: 12
+            },
+        );
+        assert_eq!(
+            resolve_markers(&repeated, Some(&store), "mine", &["mine".into()], Some(16)).unwrap(),
+            RetrievalOutcome::OverBudget {
+                bytes: 19,
+                limit_bytes: 16
+            },
+        );
+        assert_eq!(
+            resolve_markers(&repeated, None, "mine", &[], None).unwrap(),
+            RetrievalOutcome::Missing
+        );
+    }
+
+    #[test]
+    fn resolver_refuses_ambiguous_json_and_does_not_follow_nested_originals() {
+        let store = RetrievalStore::memory();
+        let nested = json_marker(&"f".repeat(64), "other");
+        let stored = store
+            .store(nested.to_string().as_bytes(), "mine", None)
+            .unwrap();
+        let marker = json_marker(&stored.hash, "mine");
+        let input = format!("[{marker}]");
+        let result = resolve_markers(
+            input.as_bytes(),
+            Some(&store),
+            "mine",
+            &["mine".into()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            result,
+            RetrievalOutcome::Found(ResolvedMarkers {
+                bytes: format!("[{nested}]").into_bytes(),
+                marker_count: 1,
+                kind: Some(MarkerKind::Json),
+            })
+        );
+        for malformed in [
+            format!(r#"{{"rows":[{marker}],"rows":[]}}"#),
+            format!(
+                r#"{{"rows":[{}],"rows":[]}}"#,
+                marker.to_string().replace("$tf_ref", "\\u0024tf_ref")
+            ),
+            format!(r#"[18446744073709551617,{marker}]"#),
+            format!(
+                r#"[{{"$tf_ref":{{"hash":"{}","alg":false,"namespace":"mine"}}}}]"#,
+                stored.hash
+            ),
+            format!(r#"[{{"$tf_ref":{},"keep":true}}]"#, marker["$tf_ref"]),
+        ] {
+            assert!(
+                resolve_markers(malformed.as_bytes(), Some(&store), "mine", &[], None).is_err(),
+                "{malformed}"
+            );
+        }
+        for inline in [
+            br#"{"number": 18446744073709551617, "literal":"$tf_ref"}"#.as_slice(),
+            br#"{"a":1,"a":2}"#,
+            br#"[log] prints "$tf_ref" but no key"#,
+        ] {
+            assert_eq!(
+                resolve_markers(inline, None, "mine", &[], None).unwrap(),
+                RetrievalOutcome::Found(ResolvedMarkers {
+                    bytes: inline.to_vec(),
+                    marker_count: 0,
+                    kind: None,
+                })
+            );
+        }
+        let binary = store.store(b"\xFEtext", "mine", None).unwrap();
+        let wrapper = json_marker(&binary.hash, "mine");
+        for reference in [&wrapper, &wrapper["$tf_ref"]] {
+            let result = resolve_markers(
+                reference.to_string().as_bytes(),
+                Some(&store),
+                "mine",
+                &[],
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                result,
+                RetrievalOutcome::Found(ResolvedMarkers {
+                    bytes: b"\xFEtext".to_vec(),
+                    marker_count: 1,
+                    kind: Some(MarkerKind::Json),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn resolver_rejects_corrupt_store_bytes_even_when_they_are_valid_json() {
+        let root = temp_root("resolve_corrupt_original");
+        let store = RetrievalStore::filesystem(&root);
+        let marker = store.store(b"[1]", "mine", None).unwrap();
+        let path = root.join("mine").join(format!("{}.bin", marker.hash));
+        std::fs::write(path, b"[2]").unwrap();
+        let reference = json_marker(&marker.hash, "mine").to_string();
+        assert!(matches!(
+            resolve_markers(reference.as_bytes(), Some(&store), "mine", &[], None),
+            Err(TokenFoldError::SafetyViolation(_))
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn known_strategies_survive_reopen_dedup_and_untyped_writes() {

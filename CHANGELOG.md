@@ -12,6 +12,8 @@
   add the authorized fidelity in schema 2.2.
 - Report the producing strategy and version on successful retrieval of reversible pruning
   and wrap originals, without changing marker syntax or the CLI's restored bytes.
+- Restore complete JSON payloads and legacy wrap captures with the Rust marker resolver.
+  It checks every original before returning a payload and reports the marker kind and count.
 - Validate proxy request targets before routing and reject invalid upstream base URLs at startup.
 - Return upstream error and redirect responses without following redirects, and record
   the original HTTP status in measurement events (schema 1.1; readers accept 1.x).
