@@ -197,6 +197,16 @@ fn handle_tools_list() -> Value {
                 "inputSchema": tool_input_schema(),
             },
             {
+                "name": "tokenfold_detect",
+                "description": "Classify text without compressing, storing, or returning its contents.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"content": {"type": "string"}},
+                    "required": ["content"],
+                },
+                "annotations": {"readOnlyHint": true},
+            },
+            {
                 "name": "tokenfold_retrieve",
                 "description": "Restore an original payload previously persisted to the local retrieval store, by hash or marker. Missing/expired retrieval is explicit, never partial; report references are reserved but not yet resolvable.",
                 "inputSchema": retrieve_input_schema(),
@@ -222,6 +232,12 @@ fn handle_tools_call(
     match name {
         "tokenfold_compress" => Ok(call_compress(&arguments, false, analytics)),
         "tokenfold_inspect" => Ok(call_compress(&arguments, true, analytics)),
+        "tokenfold_detect" => Ok(match arguments.get("content").and_then(Value::as_str) {
+            Some(content) => tool_success(json!({
+                "kind": tokenfold_core::router::detect(content.as_bytes()).to_string(),
+            })),
+            None => tool_error("content must be a string".to_string()),
+        }),
         "tokenfold_retrieve" => Ok(call_retrieve(&arguments)),
         "tokenfold_stats" => Ok(call_stats(&arguments, analytics)),
         other => Err((-32602, format!("unknown tool: {other}"))),

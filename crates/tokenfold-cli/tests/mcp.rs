@@ -259,6 +259,62 @@ fn initialize_and_tools_list_contract() {
 }
 
 #[test]
+fn detect_tool_is_listed_and_requires_string_content() {
+    let responses = run_mcp("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n");
+    let tool = responses[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "tokenfold_detect")
+        .expect("tokenfold_detect must be discoverable");
+    assert_eq!(
+        tool["inputSchema"]["required"],
+        serde_json::json!(["content"])
+    );
+    assert_eq!(
+        tool["inputSchema"]["properties"]["content"]["type"],
+        "string"
+    );
+}
+
+#[test]
+fn detect_tool_returns_only_the_kind_without_writing_a_ledger() {
+    let ledger = unique_temp_path("detect-ledger.db");
+    let content = "fn main() { println!(\"PRIVATE_FIXTURE\"); }";
+    let mut requests = String::new();
+    for (id, arguments) in [
+        (1, serde_json::json!({ "content": content })),
+        (2, serde_json::json!({})),
+        (3, serde_json::json!({ "content": 42 })),
+    ] {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {"name": "tokenfold_detect", "arguments": arguments},
+        });
+        requests.push_str(&format!("{request}\n"));
+    }
+    let responses = run_mcp_with_env(
+        &requests,
+        &[
+            ("TOKENFOLD_ANALYTICS_ENABLED", "true"),
+            ("TOKENFOLD_ANALYTICS_LEDGER_DB", ledger.to_str().unwrap()),
+        ],
+    );
+    let result = &responses[0]["result"];
+    assert_eq!(result["isError"], false, "{responses:?}");
+    assert_eq!(
+        result["structuredContent"],
+        serde_json::json!({"kind": "code:rust"})
+    );
+    assert!(!result.to_string().contains("PRIVATE_FIXTURE"));
+    assert_eq!(responses[1]["result"]["isError"], true);
+    assert_eq!(responses[2]["result"]["isError"], true);
+    assert!(!ledger.exists());
+}
+
+#[test]
 fn tools_call_compress_returns_messages_array_and_report() {
     let request = serde_json::json!({
         "jsonrpc": "2.0",

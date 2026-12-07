@@ -213,7 +213,7 @@ const payload = result.requireMet();
 
 Coding agents can exhaust context limits on large shell outputs. Tokenfold runs as a
 stdio MCP server exposing `tokenfold_compress`, `tokenfold_inspect`,
-`tokenfold_retrieve`, and `tokenfold_stats`, with pre-configured filters for Git
+`tokenfold_detect`, `tokenfold_retrieve`, and `tokenfold_stats`, with pre-configured filters for Git
 status, diffs, build output, and test logs before they consume agent context.
 `tokenfold init` currently supports Claude Code; Codex uses manual MCP
 registration:
@@ -228,7 +228,9 @@ codex mcp add tokenfold -- tokenfold mcp serve
 
 `tokenfold init --agent claude-code` merges a project-scoped `.mcp.json` entry without replacing
 other servers; `tokenfold doctor --agent claude-code` verifies it. `tokenfold_inspect`
-is side-effect-free (never returns a modified payload); `tokenfold_retrieve`
+is side-effect-free (never returns a modified payload). `tokenfold_detect` takes a
+`content` string and returns only its `kind` (for example, `code:rust`), without
+compressing or persisting the input. `tokenfold_retrieve`
 retrieves by hash or marker (report references are reserved but not yet
 resolvable). See
 [`docs/configuration.md`](docs/configuration.md) for tested MCP JSON/TOML and every environment
