@@ -197,7 +197,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo install cargo-cyclonedx --locked
+      - run: python3 scripts/test_stage_release_assets.py
+      - run: python3 scripts/test_bundle_release_sboms.py
+      - run: cargo install cargo-cyclonedx --version 0.5.9 --locked
       - run: bash scripts/sbom-per-target.sh
 
   # CI gate policy: blocking on pull requests and on push to main.

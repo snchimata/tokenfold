@@ -63,6 +63,12 @@ Node 22/24), wheel/sdist and packed addon execution, shared fixtures and lifecyc
 checks. GNU native addons and musl CLI binaries are distinct assets. A local Windows
 pass is not evidence for other targets. See [SDK migration](docs/sdk-migration.md).
 
+Release publication validates the names and SHA-256 sidecars of the raw CLI
+downloads, paired CLI/proxy archives, AppImages and npm addon tarballs before
+staging the public assets. The two AppImage `.zsync` files are required. One
+`tokenfold-sboms.tar.gz` contains indexed CLI and proxy CycloneDX inventories
+for all five release targets; it does not describe the AppImages or SDKs.
+
 ```sh
 VERSION=0.7.0  # example; substitute the version being released
 git switch main && git pull

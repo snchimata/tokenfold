@@ -155,13 +155,14 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo install cargo-cyclonedx --locked
-      - name: one SBOM per released binary target
+      - run: cargo install cargo-cyclonedx --version 0.5.9 --locked
+      - name: Bundle CLI and proxy SBOMs by target
         run: bash scripts/sbom-per-target.sh
       - uses: actions/upload-artifact@v7
         with:
           name: sbom
-          path: "**/*.cdx.json"
+          path: target/release-sboms/tokenfold-sboms.tar.gz
+          if-no-files-found: error
 
   appimage:
     name: appimage (anylinux-${{ matrix.arch }})
@@ -175,14 +176,12 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v6
       - uses: actions/download-artifact@v8
         with:
           path: dist
-      - name: flatten artifacts
-        run: |
-          mkdir -p release
-          find dist -type f -exec cp {} release/ \;
-          ls -la release
+      - name: Verify and stage allowed release assets
+        run: python3 scripts/stage-release-assets.py "${GITHUB_REF_NAME#v}" dist release
       - uses: softprops/action-gh-release@v3
         with:
           files: release/*

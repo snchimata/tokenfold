@@ -127,9 +127,29 @@ test("the release SBOM step runs on PRs and covers every released target", () =>
   assert.ok(releaseTargets.length > 0);
   assert.deepEqual(scriptTargets, releaseTargets);
   assert.match(release, /run: bash scripts\/sbom-per-target\.sh/);
+  assert.match(release, /path: target\/release-sboms\/tokenfold-sboms\.tar\.gz/);
+  assert.doesNotMatch(release, /path: [^\n]*\*\.cdx\.json/);
   const smoke = job("sbom-smoke");
   assert.match(smoke, /^    timeout-minutes: 10$/m);
   assert.match(smoke, /run: bash scripts\/sbom-per-target\.sh/);
+  for (const testScript of ["test_stage_release_assets.py", "test_bundle_release_sboms.py"]) {
+    assert.ok(smoke.includes(`run: python3 scripts/${testScript}`));
+  }
+});
+
+test("release publication only sees assets checked by the allowlist", () => {
+  const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
+  const sdk = readFileSync(new URL("../.github/workflows/sdk-artifacts.yml", import.meta.url), "utf8");
+  const catalog = readFileSync(new URL("./stage-release-assets.py", import.meta.url), "utf8");
+  const targets = [...catalog.matchAll(/^    "([^"]+)": "[^"]+",$/gm)].map(match => match[1]).sort();
+  assert.deepEqual(targets, [...release.matchAll(/^\s+- target: (\S+)$/gm)].map(match => match[1]).sort());
+  assert.deepEqual(targets.map(target => target.replace(/-musl$/, "-gnu")).sort(),
+    [...sdk.matchAll(/, target: ([\w-]+)\}/g)].map(match => match[1]).sort());
+  const publish = release.slice(release.indexOf("\n  publish-github-release:"));
+  assert.match(publish, /run: python3 scripts\/stage-release-assets\.py "\$\{GITHUB_REF_NAME#v\}" dist release/);
+  assert.doesNotMatch(publish, /find dist|merge-multiple: true/);
+  assert.ok(publish.indexOf("stage-release-assets.py") < publish.indexOf("uses: softprops/action-gh-release"));
+  assert.match(publish, /files: release\/\*/);
 });
 
 test("npm native publication uses OIDC without falling back to the release token", () => {
