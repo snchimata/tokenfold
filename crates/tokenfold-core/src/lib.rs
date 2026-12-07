@@ -13,6 +13,7 @@ pub mod pipeline;
 pub mod profiles;
 pub mod report;
 pub mod retrieval_store;
+pub mod router;
 pub mod safety;
 pub mod stats;
 pub mod status;

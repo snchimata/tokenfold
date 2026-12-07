@@ -555,7 +555,22 @@ fn resolve_format(
     bytes: &[u8],
     from_wrap: bool,
 ) -> InputFormat {
-    effective_format.unwrap_or_else(|| format::detect_format(bytes, from_wrap))
+    effective_format.unwrap_or_else(|| match tokenfold_core::router::detect_format(bytes) {
+        InputFormat::PlainText if from_wrap => InputFormat::CommandOutput,
+        detected => detected,
+    })
+}
+
+#[test]
+fn wrap_auto_uses_command_output_only_for_unstructured_text() {
+    assert_eq!(
+        resolve_format(None, b"\x1b[31mcommand failed\x1b[0m", true),
+        InputFormat::CommandOutput
+    );
+    assert_eq!(
+        resolve_format(None, br#"{"exit":1}"#, true),
+        InputFormat::Json
+    );
 }
 
 fn write_payload(output: Option<&std::path::Path>, bytes: &[u8]) -> Result<(), TokenFoldError> {
@@ -1583,7 +1598,7 @@ fn cmd_benchmark(
         let bytes = std::fs::read(path)?;
         let resolved_format = format
             .map(FormatArg::to_input_format)
-            .unwrap_or_else(|| format::detect_format(&bytes, false));
+            .unwrap_or_else(|| tokenfold_core::router::detect_format(&bytes));
         let start = std::time::Instant::now();
         let output = tokenfold_core::compress(
             CompressionInput {

@@ -307,9 +307,10 @@ The request-body limit defaults to 100 MiB and is configurable with
 is per request, not a process memory budget: each busy worker can buffer a body
 and compression can allocate more. Set a lower `--max-body-bytes` and
 `--workers` for memory-constrained deployments.
-Use `POST /v1/compress` with `{"format":"json","content":"{\"items\":[1,2]}"}` to select
-generic JSON explicitly rather than relying on format detection. Chat `messages`
-cannot use the generic format because generic folds may change the array shape.
+The local `POST /v1/compress` endpoint shares format detection with the CLI and
+MCP. Pass `{"format":"json","content":"{\"items\":[1,2]}"}` to select generic JSON
+explicitly. Chat `messages` cannot use the generic format because generic folds
+may change the array shape.
 Set `X-TokenFold-Preset` (`conservative`, `balanced`, or `aggressive`) or
 `X-TokenFold-Target-Tokens` (a nonnegative integer) for a single request. These
 headers override the proxy defaults but never reach the provider. Explicit

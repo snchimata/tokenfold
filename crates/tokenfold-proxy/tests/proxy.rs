@@ -532,6 +532,44 @@ fn compress_route_accepts_explicit_generic_json() {
 }
 
 #[test]
+fn compress_route_auto_format_matches_shared_rules() {
+    let proxy = ProxyProcess::start("https://example.invalid", &[]);
+    for (content, expected) in [
+        ("{ \"a\": [1, 2] }", "json"),
+        (
+            r#"{"system":"Be brief","messages":[{"role":"user","content":"hello"}]}"#,
+            "anthropic_json",
+        ),
+        ("diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new\n", "git_diff"),
+        ("42", "plain_text"),
+    ] {
+        let body = serde_json::json!({"content": content, "format": "auto"});
+        let response = ureq::post(proxy.url("/v1/compress"))
+            .header("Content-Type", "application/json")
+            .send(body.to_string().as_bytes())
+            .unwrap();
+        assert_eq!(response.headers()["x-tokenfold-format"], expected);
+    }
+}
+
+#[test]
+fn compress_route_auto_keeps_empty_messages_and_honors_explicit_format() {
+    let proxy = ProxyProcess::start("https://example.invalid", &[]);
+    let response = ureq::post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .send(br#"{"messages":[]}"#)
+        .unwrap();
+    assert_eq!(response.headers()["x-tokenfold-format"], "plain_text");
+    let result: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+    assert_eq!(result["messages"], serde_json::json!([]));
+    let response = ureq::post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .send(br#"{"content":"{\"records\":[1,2]}","format":"text"}"#)
+        .unwrap();
+    assert_eq!(response.headers()["x-tokenfold-format"], "plain_text");
+}
+
+#[test]
 fn request_policy_headers_supply_compress_defaults_without_overriding_json() {
     let proxy = ProxyProcess::start(
         "https://example.invalid",

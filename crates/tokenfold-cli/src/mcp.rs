@@ -300,7 +300,7 @@ fn build_input(arguments: &Value) -> Result<(CompressionInput, bool), String> {
             let bytes = text.as_bytes().to_vec();
             let format = explicit_format
                 .filter(|f| *f != InputFormat::Auto)
-                .unwrap_or_else(|| crate::format::detect_format(&bytes, false));
+                .unwrap_or_else(|| tokenfold_core::router::detect_format(&bytes));
             Ok((CompressionInput { format, bytes }, false))
         }
         (false, true) => {
@@ -311,7 +311,7 @@ fn build_input(arguments: &Value) -> Result<(CompressionInput, bool), String> {
                 serde_json::to_vec(&json!({"messages": messages})).map_err(|e| e.to_string())?;
             let format = explicit_format
                 .filter(|f| *f != InputFormat::Auto)
-                .unwrap_or_else(|| crate::format::detect_format(&bytes, false));
+                .unwrap_or_else(|| tokenfold_core::router::detect_format(&bytes));
             Ok((CompressionInput { format, bytes }, true))
         }
     }

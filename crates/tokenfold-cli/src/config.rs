@@ -97,7 +97,7 @@ pub struct CliOverrides {
 pub struct Effective {
     pub preset: Preset,
     pub target_tokens: Option<usize>,
-    /// `None` means the user did not pin a format: sniff it per-input (see `format::detect_format`).
+    /// `None` means the user did not pin a format: detect it per input in core.
     pub format: Option<InputFormat>,
     pub task_scope: TaskScope,
     pub disabled: Vec<String>,

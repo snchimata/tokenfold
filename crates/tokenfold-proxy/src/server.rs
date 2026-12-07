@@ -464,7 +464,8 @@ fn build_input(value: &Value) -> Result<(CompressionInput, bool), String> {
                 .as_str()
                 .ok_or("`content` must be a string")?;
             let bytes = text.as_bytes().to_vec();
-            let format = explicit_format.unwrap_or_else(|| detect_format(&bytes));
+            let format =
+                explicit_format.unwrap_or_else(|| tokenfold_core::router::detect_format(&bytes));
             Ok((CompressionInput { format, bytes }, false))
         }
         (false, true) => {
@@ -477,7 +478,14 @@ fn build_input(value: &Value) -> Result<(CompressionInput, bool), String> {
                 .ok_or("`messages` must be an array")?;
             let bytes =
                 serde_json::to_vec(&json!({"messages": messages})).map_err(|e| e.to_string())?;
-            let format = explicit_format.unwrap_or_else(|| detect_format(&bytes));
+            // An empty messages envelope is not a generic JSON compression request.
+            let format = explicit_format.unwrap_or_else(|| {
+                if messages.is_empty() {
+                    InputFormat::PlainText
+                } else {
+                    tokenfold_core::router::detect_format(&bytes)
+                }
+            });
             Ok((CompressionInput { format, bytes }, true))
         }
     }
@@ -538,26 +546,6 @@ fn apply_retrieval_overrides(
         builder = builder.retrieval_namespace(namespace);
     }
     builder
-}
-
-/// Conservative auto-detection for chat-shaped JSON only (`messages` array present). Unlike the
-/// CLI's `detect_format`, this never falls back to `PlainText`/`GitDiff` for the passthrough
-/// path — non-chat JSON bodies (embeddings, moderation, …) are forwarded untouched rather than
-/// risking a transform built for chat payloads mangling an unrelated shape.
-fn detect_format(bytes: &[u8]) -> InputFormat {
-    let has_messages = serde_json::from_slice::<Value>(bytes)
-        .ok()
-        .and_then(|v| {
-            v.get("messages")
-                .and_then(|m| m.as_array())
-                .map(|m| !m.is_empty())
-        })
-        .unwrap_or(false);
-    if has_messages {
-        InputFormat::OpenAiJson
-    } else {
-        InputFormat::PlainText
-    }
 }
 
 /// What a forwarded request body tells us before it is sent: the format the local transforms may
