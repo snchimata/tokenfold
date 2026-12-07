@@ -35,6 +35,8 @@
   ranking or the `tokenfold-rag` exports.
 - Honor per-request bypass on `/v1/compress` without skipping mandatory redaction, and
   accept `X-TokenFold-Mode: passthrough` as the explicit proxy bypass mode.
+- Cap proxy forwarding inspection at 256 KiB by default with `--max-compress-bytes`.
+  Admitted bodies above the cap are forwarded unchanged, separately from HTTP 413 refusals.
 - Validate proxy request targets before routing and reject invalid upstream base URLs at startup.
 - Return upstream error and redirect responses without following redirects, and record
   the original HTTP status in measurement events (schema 1.1; readers accept 1.x).

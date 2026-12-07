@@ -159,6 +159,7 @@ fn main() {
         upstream,
         admission,
         max_body_bytes: cli.max_body_bytes,
+        max_compress_bytes: cli.max_compress_bytes,
         compress: !cli.no_compress,
         preset,
         target_tokens: cli.target_tokens,

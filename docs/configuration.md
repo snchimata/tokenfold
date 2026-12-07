@@ -467,6 +467,26 @@ another early skip reason applies, such as an encoded forwarding body.
 The control headers are never sent upstream; invalid or repeated mode
 headers on these routes return HTTP 400.
 
+### Forwarding size limits
+
+`--max-body-bytes` is the admission limit (100 MiB by default). The proxy
+rejects requests above it with HTTP 413. `--max-compress-bytes` instead limits
+inspection and compression of bodies admitted for forwarding. It defaults to
+256 KiB (262,144 bytes). Over that cap, the proxy sends the body byte-for-byte
+unchanged, without JSON parsing, redaction, or local storage. It returns the
+upstream response with `X-TokenFold-Skip-Reason: oversized`, unless another
+passthrough reason applies. A body exactly at the cap is still eligible for
+compression. Set the cap to `0` to skip inspection of all nonempty forwarding
+bodies. The cap does not change local `/v1/compress` or retrieval.
+
+Configure it with the flag, `TOKENFOLD_PROXY_MAX_COMPRESS_BYTES`, or
+`[proxy].max_compress_bytes`. The local Windows release-build pilot used one
+worker and synthetic tool schemas over loopback. At 256 KiB, its observed p95
+was 145–170 ms in two short runs, versus 229–243 ms at 512 KiB. This informed
+the default, not a hosted latency or allocation guarantee. Reproduce the
+uncapped pilot with `python eval/research/measure_proxy_compression_cap.py
+<proxy-binary> --cap 104857600`.
+
 Run `tokenfold config show` (optionally with `--config PATH`) for a JSON
 snapshot of local CLI settings and trusted proxy startup settings, including
 their policy and analytics settings. Values are labeled by source: flag,

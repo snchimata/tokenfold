@@ -10,6 +10,9 @@ use serde_json::{Value, json};
 use crate::TokenFoldError;
 use crate::{Preset, Representation};
 
+/// Conservative forwarding limit from the Windows loopback tool-schema pilot.
+pub const DEFAULT_MAX_COMPRESS_BYTES: usize = 256 * 1024;
+
 /// HTTP proxy that compresses provider-shaped JSON requests before forwarding them upstream.
 /// Deliberately a separate binary rather than a `tokenfold` subcommand, so the HTTP server and
 /// its network surface stay out of the CLI.
@@ -47,6 +50,9 @@ pub struct ProxyArgs {
     /// Reject request bodies larger than this many bytes.
     #[arg(long, default_value_t = 100 * 1024 * 1024)]
     pub max_body_bytes: usize,
+    /// Forward larger admitted bodies unchanged without inspecting or compressing them.
+    #[arg(long, default_value_t = DEFAULT_MAX_COMPRESS_BYTES)]
+    pub max_compress_bytes: usize,
     /// Worker count (default: CPU count clamped to 2-16).
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=256))]
     pub workers: Option<u16>,
@@ -167,6 +173,7 @@ impl ResolvedProxyArgs {
                 json!(a.allow_unauthenticated_bind),
             ),
             ("max_body_bytes", json!(a.max_body_bytes)),
+            ("max_compress_bytes", json!(a.max_compress_bytes)),
             ("workers", json!(a.worker_count())),
             ("queue_capacity", json!(a.effective_queue_capacity())),
             ("upstream_timeout_secs", json!(a.upstream_timeout_secs)),
@@ -449,6 +456,7 @@ fn numeric_setting(id: &str) -> bool {
     matches!(
         id,
         "max_body_bytes"
+            | "max_compress_bytes"
             | "workers"
             | "queue_capacity"
             | "upstream_timeout_secs"
@@ -526,5 +534,6 @@ mod tests {
             ProxyArgs::try_parse_from(["tokenfold-proxy", "--upstream", "https://example.invalid"])
                 .unwrap();
         assert_eq!(cli.max_body_bytes, 100 * 1024 * 1024);
+        assert_eq!(cli.max_compress_bytes, DEFAULT_MAX_COMPRESS_BYTES);
     }
 }

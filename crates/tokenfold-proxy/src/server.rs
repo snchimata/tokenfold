@@ -108,6 +108,7 @@ pub struct ProxyConfig {
     pub admission: guard::Admission,
     pub analytics: AnalyticsSettings,
     pub max_body_bytes: usize,
+    pub max_compress_bytes: usize,
     pub compress: bool,
     pub preset: Preset,
     pub target_tokens: Option<usize>,
@@ -797,8 +798,14 @@ fn forwarding_feature_digest(
         .expect("the proxy validates its host compressor controls at startup");
     let digest = tokenfold_core::features::snapshot(&policy).feature_digest;
     // This describes the route's admitted policy, not runtime switches based on body or outcome.
-    let snapshot = serde_json::to_vec(&("proxy-feature-policy:1", digest, mode, observation))
-        .expect("the proxy feature snapshot is JSON-compatible");
+    let snapshot = serde_json::to_vec(&(
+        "proxy-feature-policy:2",
+        digest,
+        mode,
+        observation,
+        config.max_compress_bytes,
+    ))
+    .expect("the proxy feature snapshot is JSON-compatible");
     hex_sha256(&snapshot)
 }
 
@@ -881,11 +888,12 @@ fn handle_passthrough(
     let route = target.path();
     // A messages array alone doesn't authorize rewriting a generic upstream route.
     let chat_route = is_chat_route(route);
-    // Encoded bodies are opaque. A missing body on a probe or other bodyless request
-    // is not a truncated JSON document.
-    let original_shape = (!encoded).then(|| request_shape(&body));
+    // Both opaque and large bodies skip even the metadata parse. The compression cap does not
+    // reject an already admitted body, and the forwarded bytes must stay untouched.
+    let oversized = body.len() > config.max_compress_bytes;
+    let original_shape = (!encoded && !oversized).then(|| request_shape(&body));
     let can_compress_json =
-        config.compress && !encoded && !bypassed && content_type.contains("json");
+        config.compress && !encoded && !bypassed && !oversized && content_type.contains("json");
     let media_type = content_type.split(';').next().unwrap_or("").trim();
     let single_json = media_type == "application/json"
         || media_type
@@ -899,6 +907,8 @@ fn handle_passthrough(
         Some("content_encoding")
     } else if bypassed {
         Some("client_bypass")
+    } else if oversized {
+        Some("oversized")
     } else {
         invalid_json.then_some("invalid_json")
     };
@@ -1857,6 +1867,7 @@ mod response_tests {
                     hash_project_paths: true,
                 },
                 max_body_bytes: 4096,
+                max_compress_bytes: 4096,
                 compress: true,
                 preset: Preset::Balanced,
                 target_tokens: None,

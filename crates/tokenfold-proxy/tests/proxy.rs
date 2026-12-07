@@ -639,6 +639,10 @@ fn proxy_feature_digest_tracks_host_policy_not_upstream() {
         default,
         digest("https://example.invalid", &["--observations"])
     );
+    assert_ne!(
+        default,
+        digest("https://example.invalid", &["--max-compress-bytes", "10"])
+    );
 }
 
 #[test]
@@ -2590,6 +2594,118 @@ fn a_refused_request_with_a_body_returns_the_refusal_instead_of_resetting() {
 }
 
 // ---- request body size limit ----
+
+#[test]
+fn compression_size_cap_forwards_admitted_chunked_bytes_without_inspection() {
+    let at_cap = br#"{ "model": "gpt-4o-mini", "messages": [ { "role": "user", "content": "keep this" } ] }"#;
+    let mut over = at_cap.to_vec();
+    over.push(b' ');
+    let mut over_admission = over.clone();
+    over_admission.push(b' ');
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let ledger = unique_temp_path("compression_size_cap").with_extension("db");
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{}", upstream.server_addr()),
+        &[
+            "--max-compress-bytes",
+            &at_cap.len().to_string(),
+            "--max-body-bytes",
+            &over.len().to_string(),
+            "--workers",
+            "1",
+            "--retrieval-backend",
+            "memory",
+        ],
+        &[
+            ("TOKENFOLD_ANALYTICS_ENABLED", "true"),
+            ("TOKENFOLD_ANALYTICS_LEDGER_DB", ledger.to_str().unwrap()),
+        ],
+    );
+    let server = thread::spawn(move || {
+        let mut forwarded = Vec::new();
+        for _ in 0..2 {
+            let mut request = upstream
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            let mut bytes = Vec::new();
+            request.as_reader().read_to_end(&mut bytes).unwrap();
+            assert!(
+                request
+                    .headers()
+                    .iter()
+                    .all(|h| !h.field.equiv("X-TokenFold-Store-Originals"))
+            );
+            forwarded.push(bytes);
+            request.respond(Response::from_string("{}")).unwrap();
+        }
+        forwarded
+    });
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    let post = || {
+        client
+            .post(proxy.url("/v1/chat/completions"))
+            .header("Content-Type", "application/json")
+            .header("X-TokenFold-Store-Originals", "true")
+    };
+    let normal = post().send(at_cap.as_slice()).unwrap();
+    assert_eq!(normal.status(), 200);
+    assert_eq!(normal.headers()["x-tokenfold-status"], "compressed");
+    let digest = normal.headers()["x-tokenfold-feature-digest"].clone();
+    drop(normal);
+    let skipped = post()
+        .send(ureq::SendBody::from_reader(&mut over.as_slice()))
+        .unwrap();
+    assert_eq!(skipped.status(), 200);
+    assert_eq!(skipped.headers()["x-tokenfold-skip-reason"], "oversized");
+    assert_eq!(skipped.headers()["x-tokenfold-feature-digest"], digest);
+    assert!(!skipped.headers().contains_key("x-tokenfold-status"));
+    assert_eq!(body_text(skipped), "{}");
+    let refused = post().send(over_admission.as_slice()).unwrap();
+    assert_eq!(refused.status(), 413);
+    assert_eq!(refused.headers()["x-tokenfold-skip-reason"], "oversized");
+    let forwarded = server.join().unwrap();
+    assert!(forwarded[0].len() < at_cap.len());
+    assert_eq!(forwarded[1], over);
+
+    let events = wait_for_events(&proxy, 2);
+    assert!(events[0].model.is_some() && events[0].local_after_tokens.is_some());
+    assert_eq!(events[1].model, None);
+    assert_eq!(events[1].local_after_tokens, None);
+    assert_eq!(events[1].feature_digest.as_deref(), digest.to_str().ok());
+    let records = std::fs::read_to_string(&ledger).unwrap();
+    assert_eq!(records.lines().count(), 2);
+    let last: serde_json::Value = serde_json::from_str(records.lines().last().unwrap()).unwrap();
+    assert_eq!(last["bypass_reason"], "oversized");
+    let hash = tokenfold_core::retrieval_store::hex_sha256(&over);
+    assert_eq!(
+        client
+            .get(proxy.url(&format!("/v1/retrieve/{hash}")))
+            .call()
+            .unwrap()
+            .status(),
+        404
+    );
+    drop(proxy);
+    std::fs::remove_file(&ledger).unwrap();
+    std::fs::remove_file(ledger.with_extension("db.lock")).unwrap();
+}
+
+#[test]
+fn compression_size_cap_does_not_change_local_compress() {
+    let proxy = ProxyProcess::start("https://example.invalid", &["--max-compress-bytes", "1"]);
+    let response = ureq::post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .send(br#"{"format":"json","content":"{ \"items\" : [ 1, 2 ] }"}"#.as_slice())
+        .unwrap();
+    assert!(!response.headers().contains_key("x-tokenfold-skip-reason"));
+    let value: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+    assert_eq!(value["content"], r#"{"items":[1,2]}"#);
+}
 
 #[test]
 fn oversized_request_bodies_are_rejected_with_a_reason_before_forwarding() {
