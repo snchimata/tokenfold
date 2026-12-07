@@ -532,6 +532,123 @@ fn compress_route_accepts_explicit_generic_json() {
 }
 
 #[test]
+fn request_policy_headers_supply_compress_defaults_without_overriding_json() {
+    let proxy = ProxyProcess::start(
+        "https://example.invalid",
+        &["--preset", "balanced", "--target-tokens", "120"],
+    );
+    for (body, headers, expected_preset, expected_target) in [
+        (
+            serde_json::json!({"content": "a protected user message"}),
+            ("conservative", "7"),
+            "conservative",
+            7,
+        ),
+        (
+            serde_json::json!({
+                "content": "a protected user message",
+                "preset": "aggressive",
+                "target_tokens": 31,
+            }),
+            ("invalid-ignored-preset", "invalid-ignored-target"),
+            "aggressive",
+            31,
+        ),
+    ] {
+        let response = ureq::post(proxy.url("/v1/compress"))
+            .header("Content-Type", "application/json")
+            .header("X-TokenFold-Preset", headers.0)
+            .header("X-TokenFold-Target-Tokens", headers.1)
+            .send(body.to_string().as_bytes())
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+        assert_eq!(value["report"]["preset"], expected_preset);
+        assert_eq!(value["report"]["budget"]["target_tokens"], expected_target);
+    }
+}
+
+#[test]
+fn request_policy_headers_change_provider_receipt_but_do_not_leave_proxy() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(&format!("http://{}", upstream.server_addr()), &[]);
+    let handled = thread::spawn(move || {
+        let mut received = Vec::new();
+        for _ in 0..2 {
+            let mut request = upstream
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            let mut body = Vec::new();
+            request.as_reader().read_to_end(&mut body).unwrap();
+            let leaked = request.headers().iter().any(|header| {
+                header.field.equiv("X-TokenFold-Preset")
+                    || header.field.equiv("X-TokenFold-Target-Tokens")
+            });
+            request.respond(Response::from_string("ok")).unwrap();
+            assert!(!leaked);
+            received.push(body);
+        }
+        received
+    });
+    let raw = br#"{ "messages" : [ { "role" : "user", "content" : "do not change the user message" } ] }"#;
+    for (target, status) in [("1", "passthrough"), ("14", "compressed")] {
+        let response = ureq::post(proxy.url("/v1/chat/completions"))
+            .header("Content-Type", "application/json")
+            .header("X-TokenFold-Preset", "aggressive")
+            .header("X-TokenFold-Target-Tokens", target)
+            .send(raw)
+            .unwrap();
+        assert_eq!(response.headers()["x-tokenfold-preset"], "aggressive");
+        assert_eq!(response.headers()["x-tokenfold-status"], status);
+    }
+    let received = handled.join().unwrap();
+    assert_eq!(received[0], raw);
+    assert!(received[1].len() < raw.len());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&received[1]).unwrap(),
+        serde_json::from_slice::<serde_json::Value>(raw).unwrap()
+    );
+}
+
+#[test]
+fn request_policy_headers_reject_malformed_target_without_forwarding() {
+    let (upstream_addr, received) = spawn_echo_upstream();
+    let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), &[]);
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let response = client
+        .post(proxy.url("/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .header("X-TokenFold-Target-Tokens", "not-a-budget-private-canary")
+        .send(br#"{"messages":[{"role":"user","content":"hello"}]}"#)
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    let body = body_text(response);
+    assert!(body.contains("X-TokenFold-Target-Tokens"));
+    assert!(!body.contains("private-canary"));
+    assert!(received.lock().unwrap().is_empty());
+}
+
+#[test]
+fn request_policy_headers_reject_duplicate_presets() {
+    let (upstream_addr, received) = spawn_echo_upstream();
+    let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), &[]);
+    let body = r#"{"messages":[{"role":"user","content":"hello"}]}"#;
+    let response = raw_request(
+        &proxy.addr,
+        &format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nX-TokenFold-Preset: balanced\r\nx-tokenfold-preset: conservative\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    assert!(response.contains("duplicate X-TokenFold-Preset"));
+    assert!(received.lock().unwrap().is_empty());
+}
+
+#[test]
 fn compression_response_only_echoes_safe_request_ids() {
     let proxy = ProxyProcess::start("https://example.invalid", &[]);
     let secret = "ghp_synthetic_response_id_not_a_key";

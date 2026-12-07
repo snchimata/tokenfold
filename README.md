@@ -310,6 +310,11 @@ and compression can allocate more. Set a lower `--max-body-bytes` and
 Use `POST /v1/compress` with `{"format":"json","content":"{\"items\":[1,2]}"}` to select
 generic JSON explicitly rather than relying on format detection. Chat `messages`
 cannot use the generic format because generic folds may change the array shape.
+Set `X-TokenFold-Preset` (`conservative`, `balanced`, or `aggressive`) or
+`X-TokenFold-Target-Tokens` (a nonnegative integer) for a single request. These
+headers override the proxy defaults but never reach the provider. Explicit
+`preset` and `target_tokens` fields on `/v1/compress` take precedence over them.
+An effective control header must contain a single valid value.
 Requests must use a slash-prefixed path and an optional query; ambiguous paths
 return HTTP 400.
 SSE responses stream through unbuffered with a whole-exchange

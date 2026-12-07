@@ -346,6 +346,55 @@ fn header_value<'a>(headers: &'a [Header], name: &str) -> Option<&'a str> {
         .map(|h| h.value.as_str())
 }
 
+fn parse_preset(value: &str) -> Option<Preset> {
+    match value {
+        "conservative" => Some(Preset::Conservative),
+        "balanced" => Some(Preset::Balanced),
+        "aggressive" => Some(Preset::Aggressive),
+        _ => None,
+    }
+}
+
+fn single_policy_header<'a>(headers: &'a [Header], name: &str) -> Result<Option<&'a str>, String> {
+    let mut values = headers
+        .iter()
+        .filter(|header| header.field.as_str().as_str().eq_ignore_ascii_case(name));
+    let value = values.next().map(|header| header.value.as_str());
+    if values.next().is_some() {
+        return Err(format!("duplicate {name} header"));
+    }
+    Ok(value)
+}
+
+fn effective_request_policy(
+    config: &ProxyConfig,
+    headers: &[Header],
+    explicit_preset: Option<Preset>,
+    explicit_target: Option<usize>,
+) -> Result<(Preset, Option<usize>), String> {
+    let preset = if let Some(preset) = explicit_preset {
+        preset
+    } else {
+        match single_policy_header(headers, "X-TokenFold-Preset")? {
+            Some(value) => parse_preset(value).ok_or("invalid X-TokenFold-Preset header")?,
+            None => config.preset,
+        }
+    };
+    let target = if explicit_target.is_some() {
+        explicit_target
+    } else {
+        match single_policy_header(headers, "X-TokenFold-Target-Tokens")? {
+            Some(value) => Some(
+                value
+                    .parse::<usize>()
+                    .map_err(|_| "invalid X-TokenFold-Target-Tokens header")?,
+            ),
+            None => config.target_tokens,
+        }
+    };
+    Ok((preset, target))
+}
+
 fn has_content_coding(value: &str) -> bool {
     value
         .split(',')
@@ -452,19 +501,17 @@ fn build_policy(
     headers: &[Header],
     value: &Value,
 ) -> Result<CompressionPolicy, String> {
-    let preset = match value.get("preset").and_then(Value::as_str) {
-        Some("conservative") => Preset::Conservative,
-        Some("balanced") => Preset::Balanced,
-        Some("aggressive") => Preset::Aggressive,
-        Some(other) => return Err(format!("unknown preset: {other}")),
-        None => config.preset,
-    };
-    let mut builder = CompressionPolicy::builder().preset(preset);
+    let preset = value
+        .get("preset")
+        .and_then(Value::as_str)
+        .map(|value| parse_preset(value).ok_or_else(|| format!("unknown preset: {value}")))
+        .transpose()?;
     let target = value
         .get("target_tokens")
         .and_then(Value::as_u64)
-        .map(|t| t as usize)
-        .or(config.target_tokens);
+        .map(|t| t as usize);
+    let (preset, target) = effective_request_policy(config, headers, preset, target)?;
+    let mut builder = CompressionPolicy::builder().preset(preset);
     if let Some(target) = target {
         builder = builder.target_tokens(target);
     }
@@ -557,6 +604,10 @@ fn handle_passthrough(
     let Some(uri) = config.upstream.request_uri(target) else {
         return error_response(400, "invalid HTTP request target");
     };
+    let (preset, target_tokens) = match effective_request_policy(config, headers, None, None) {
+        Ok(defaults) => defaults,
+        Err(message) => return error_response(400, &message),
+    };
     let content_type = header_value(headers, "content-type").unwrap_or("");
     let encoded = headers.iter().any(|header| {
         header.field.equiv("Content-Encoding") && has_content_coding(header.value.as_str())
@@ -593,8 +644,8 @@ fn handle_passthrough(
         if let Some(format) = observation_format {
             // Core's transforms are applied to the eligible tool-result strings only, so the
             // provider envelope is never folded.
-            let mut builder = CompressionPolicy::builder().preset(config.preset);
-            if let Some(target) = config.target_tokens {
+            let mut builder = CompressionPolicy::builder().preset(preset);
+            if let Some(target) = target_tokens {
                 builder = builder.target_tokens(target);
             }
             if let Ok(policy) = builder.build() {
@@ -635,8 +686,8 @@ fn handle_passthrough(
         } else if (chat_route || contains_secret(&forward_body))
             && let Some(format) = request_shape(&forward_body).format
         {
-            let mut builder = CompressionPolicy::builder().preset(config.preset);
-            if let Some(target) = config.target_tokens {
+            let mut builder = CompressionPolicy::builder().preset(preset);
+            if let Some(target) = target_tokens {
                 builder = builder.target_tokens(target);
             }
             if chat_route {
@@ -701,7 +752,7 @@ fn handle_passthrough(
                     _ => "passthrough",
                 }
                 .into(),
-                preset: match config.preset {
+                preset: match preset {
                     Preset::Conservative => "conservative",
                     Preset::Balanced => "balanced",
                     Preset::Aggressive => "aggressive",
