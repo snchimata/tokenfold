@@ -13,10 +13,12 @@
 //! and accurate — a Prometheus exporter, a static dashboard, and an admin-auth surface are
 //! each materially more scope than compressing, forwarding, and reporting honestly requires.
 
+use std::cell::Cell;
 use std::io::{Cursor, Read};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, Once, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -50,6 +52,47 @@ const MAX_BUFFERED_RESPONSE_BYTES: usize = 1024 * 1024;
 // Raising the accepted body limit must not raise the application's explicit post-refusal drain.
 const MAX_REFUSAL_DRAIN_BYTES: usize = 10_000_000;
 
+thread_local! {
+    static PRIVATE_WORK: Cell<bool> = const { Cell::new(false) };
+}
+
+fn recover_private<T>(work: impl FnOnce() -> T) -> Option<T> {
+    static INSTALL_HOOK: Once = Once::new();
+    INSTALL_HOOK.call_once(|| {
+        // The default hook prints the panic even when it will be caught. A
+        // dependency's panic message may contain request data; log only fixed warnings.
+        let previous = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            if !PRIVATE_WORK.try_with(Cell::get).unwrap_or(false) {
+                previous(info);
+            }
+        }));
+    });
+    PRIVATE_WORK.with(|active| {
+        let previous = active.replace(true);
+        let outcome = match panic::catch_unwind(AssertUnwindSafe(work)) {
+            Ok(value) => Some(value),
+            Err(payload) => {
+                // An arbitrary panic payload may itself have a panicking Drop.
+                if let Err(secondary) = panic::catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                    std::mem::forget(secondary);
+                }
+                None
+            }
+        };
+        active.set(previous);
+        outcome
+    })
+}
+
+fn recover_compression<T>(_config: &ProxyConfig, work: impl FnOnce() -> T) -> Option<T> {
+    recover_private(|| {
+        #[cfg(test)]
+        panic_if_injected(_config);
+        work()
+    })
+}
+
 pub struct ProxyConfig {
     pub workers: usize,
     pub queue_capacity: usize,
@@ -72,6 +115,8 @@ pub struct ProxyConfig {
     /// folded a second time and cross-turn stability is evidenced rather than assumed.
     /// Requests with no `X-TokenFold-Session-Id` never touch it.
     pub sessions: SessionLedger,
+    #[cfg(test)]
+    pub(crate) panic_next_compression: AtomicBool,
 }
 
 pub fn run(config: &ProxyConfig, server: &tiny_http::Server, stopping: &AtomicBool) {
@@ -100,7 +145,11 @@ pub fn run(config: &ProxyConfig, server: &tiny_http::Server, stopping: &AtomicBo
                     let status = if stopping.load(Ordering::SeqCst) {
                         reject_busy(request, "proxy is shutting down")
                     } else {
-                        handle(config, request)
+                        recover_private(|| handle(config, request)).unwrap_or_else(|| {
+                            // I/O may already have begun. Do not replay the request.
+                            eprintln!("warning: proxy request stopped after an internal panic");
+                            500
+                        })
                     };
                     log_access(&method, route, status, start.elapsed());
                 }
@@ -426,7 +475,7 @@ fn handle_compress(
             }
             (status, resp)
         }
-        Err(message) => error_response(422, &message),
+        Err((status, message)) => error_response(status, &message),
     }
 }
 
@@ -434,19 +483,41 @@ fn run_compress(
     config: &ProxyConfig,
     headers: &[Header],
     value: &Value,
-) -> Result<(Value, CompressionReport), String> {
-    let (input, from_messages) = build_input(value)?;
-    let policy = build_policy(config, headers, value)?;
-    let output =
+) -> Result<(Value, CompressionReport), (u16, String)> {
+    let invalid_request = |message| (422, message);
+    let (input, from_messages) = build_input(value).map_err(invalid_request)?;
+    let policy = build_policy(config, headers, value).map_err(invalid_request)?;
+    let attempt = recover_compression(config, || {
         if !from_messages && tokenfold_core::router::json_is_invalid(input.format, &input.bytes) {
             tokenfold_core::pipeline::compress_invalid_json(input, &policy, "proxy_compress")
         } else {
             tokenfold_core::compress(input, &policy)
         }
-        .map_err(|e| e.to_string())?;
+    });
+    let output = match attempt {
+        Some(result) => result.map_err(|e| invalid_request(e.to_string()))?,
+        None => {
+            let (baseline, _) = build_input(value).map_err(invalid_request)?;
+            let fallback = recover_private(|| {
+                tokenfold_core::pipeline::compress_panic_fallback(
+                    baseline,
+                    &policy,
+                    "proxy_compress",
+                )
+            })
+            .and_then(Result::ok)
+            .ok_or_else(|| {
+                eprintln!("warning: local compression safety fallback failed");
+                (500, "compression safety fallback failed".into())
+            })?;
+            eprintln!("warning: local compression panicked; keeping the redacted baseline");
+            fallback
+        }
+    };
     let report = output.report.clone();
     if from_messages {
-        let parsed: Value = serde_json::from_slice(&output.bytes).map_err(|e| e.to_string())?;
+        let parsed: Value =
+            serde_json::from_slice(&output.bytes).map_err(|e| invalid_request(e.to_string()))?;
         let messages = parsed.get("messages").cloned().unwrap_or_else(|| json!([]));
         Ok((
             json!({"messages": messages, "report": output.report}),
@@ -626,7 +697,7 @@ fn handle_passthrough(
         && single_json
         && !body.is_empty()
         && original_shape.as_ref().is_some_and(Result::is_err);
-    let skip_reason = if encoded {
+    let mut skip_reason = if encoded {
         Some("content_encoding")
     } else {
         invalid_json.then_some("invalid_json")
@@ -640,6 +711,7 @@ fn handle_passthrough(
     let mut report: Option<CompressionReport> = None;
     let mut transform_micros: Option<u64> = None;
     let mut observation: Option<ObservationRun> = None;
+    let mut compression_panicked = false;
     if invalid_json {
         // Do not repair, compress, or retain a malformed provider envelope. The
         // mandatory secret mask is the only exception to byte-exact passthrough.
@@ -673,14 +745,16 @@ fn handle_passthrough(
                 // caller that does not opt in keeps byte-identical stateless behaviour.
                 let session_id = header_value(headers, "x-tokenfold-session-id");
                 let session = session_id.map(|id| (&config.sessions, Some(id)));
-                match compress_observations_in_session(
-                    format,
-                    &forward_body,
-                    &config.observations,
-                    &policy,
-                    session,
-                ) {
-                    Ok(outcome) if outcome.disposition.is_compressed() => {
+                match recover_compression(config, || {
+                    compress_observations_in_session(
+                        format,
+                        &forward_body,
+                        &config.observations,
+                        &policy,
+                        session,
+                    )
+                }) {
+                    Some(Ok(outcome)) if outcome.disposition.is_compressed() => {
                         transform_micros = Some(started.elapsed().as_micros() as u64);
                         observation = Some(ObservationRun {
                             min_content_tokens: config.observations.min_content_tokens,
@@ -692,13 +766,14 @@ fn handle_passthrough(
                     // Every other disposition is a normal, forwarded request. The observation module
                     // already returned the baseline bytes; the reason is logged so a kept baseline is
                     // explainable without re-running it.
-                    Ok(outcome) => match outcome.disposition {
+                    Some(Ok(outcome)) => match outcome.disposition {
                         Disposition::KeptBaseline { .. } => {
                             eprintln!("observation kept baseline: candidate rejected");
                         }
                         disposition => eprintln!("observation kept baseline: {disposition:?}"),
                     },
-                    Err(_) => eprintln!("observation error, forwarding baseline"),
+                    Some(Err(_)) => eprintln!("observation error, forwarding baseline"),
+                    None => compression_panicked = true,
                 }
             }
         } else if (chat_route || contains_secret(&forward_body))
@@ -725,17 +800,31 @@ fn handle_passthrough(
                     format,
                     bytes: forward_body.clone(),
                 };
-                if let Ok(output) = tokenfold_core::compress(input, &policy) {
-                    // Measured around the local stage only; the upstream call is timed by whichever
-                    // deadline produced the completion state.
-                    transform_micros = Some(started.elapsed().as_micros() as u64);
-                    forward_body = output.bytes;
-                    report = Some(output.report);
+                match recover_compression(config, || tokenfold_core::compress(input, &policy)) {
+                    Some(Ok(output)) => {
+                        transform_micros = Some(started.elapsed().as_micros() as u64);
+                        forward_body = output.bytes;
+                        report = Some(output.report);
+                    }
+                    Some(Err(_)) => {}
+                    None => compression_panicked = true,
                 }
             }
         }
     }
-    let shape = if report.is_some() || observation.is_some() {
+    if compression_panicked {
+        let Some(redaction) =
+            recover_private(|| tokenfold_core::pipeline::redact_panic_baseline(&forward_body))
+                .and_then(Result::ok)
+        else {
+            eprintln!("warning: provider compression safety fallback failed");
+            return error_response(500, "compression safety fallback failed");
+        };
+        forward_body = redaction.bytes;
+        skip_reason = Some("compression_panic");
+        eprintln!("warning: provider compression panicked; forwarding the redacted baseline");
+    }
+    let shape = if report.is_some() || observation.is_some() || compression_panicked {
         request_shape(&forward_body).ok()
     } else {
         original_shape.and_then(Result::ok)
@@ -831,6 +920,13 @@ fn handle_passthrough(
         response.add_header(Header::from_bytes("X-TokenFold-Skip-Reason", reason).unwrap());
     }
     (status, response)
+}
+
+#[cfg(test)]
+fn panic_if_injected(config: &ProxyConfig) {
+    if config.panic_next_compression.swap(false, Ordering::Relaxed) {
+        panic!("private panic payload used by the worker test");
+    }
 }
 
 /// Builds the per-attempt measurement for a forwarded request. `local_transform_micros` times the
@@ -1498,6 +1594,139 @@ fn status_label(status: &Status) -> &'static str {
 #[cfg(test)]
 mod response_tests {
     use super::*;
+
+    #[test]
+    fn a_panic_payload_with_a_panicking_destructor_stays_contained() {
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("private destructor panic used by the worker test");
+            }
+        }
+        assert!(recover_private(|| panic::panic_any(PanicOnDrop)).is_none());
+        assert_eq!(recover_private(|| 8), Some(8));
+    }
+
+    #[test]
+    fn compression_panic_keeps_the_original_and_the_only_worker_alive() {
+        let original =
+            br#"{ "model": "fixture", "messages": [{ "role": "user", "content": "hi" }] }"#;
+        let secret =
+            br#"{"messages":[{"role":"user","content":"sk-TESTONLY0123456789abcdefghijkl"}]}"#;
+        let redacted = br#"{"messages":[{"role":"user","content":"[REDACTED:api_key]"}]}"#;
+        let mask_crosses_fields = br#"{"messages":[{"role":"user","content":"https://viewer:sample"},{"role":"user","content":"other@example.test"}]}"#;
+        for observations in [false, true] {
+            let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let timeout = Duration::from_secs(5);
+            let config = ProxyConfig {
+                workers: 1,
+                queue_capacity: 1,
+                upstream_agent: crate::upstream::agent(timeout),
+                upstream: Upstream::parse(&format!("http://{}", upstream.server_addr()), true)
+                    .unwrap(),
+                admission: guard::Admission::load(&[], None, false).unwrap(),
+                analytics: AnalyticsSettings {
+                    enabled: false,
+                    ledger_path: PathBuf::new(),
+                    retention_days: 0,
+                    hash_project_paths: true,
+                },
+                max_body_bytes: 4096,
+                compress: true,
+                preset: Preset::Balanced,
+                target_tokens: None,
+                retrieval_backend: "memory".into(),
+                retrieval_store_path: None,
+                observations: ObservationPolicy {
+                    enabled: observations,
+                    min_content_tokens: 0,
+                },
+                sessions: SessionLedger::new(timeout, 1),
+                panic_next_compression: AtomicBool::new(true),
+            };
+            let stopping = AtomicBool::new(false);
+            let client = crate::upstream::agent(timeout);
+            let url = format!("http://{}", server.server_addr());
+            let (first, second, with_secret, local, blocked_provider, blocked_local, seen) =
+                std::thread::scope(|scope| {
+                    let capture = scope.spawn(|| {
+                        let mut seen = Vec::new();
+                        loop {
+                            let wait = if seen.len() < 3 {
+                                timeout
+                            } else {
+                                Duration::from_millis(150)
+                            };
+                            let Some(mut request) = upstream.recv_timeout(wait).unwrap() else {
+                                break;
+                            };
+                            let mut bytes = Vec::new();
+                            request.as_reader().read_to_end(&mut bytes).unwrap();
+                            seen.push(bytes);
+                            request.respond(Response::from_string("upstream")).unwrap();
+                        }
+                        seen
+                    });
+                    scope.spawn(|| run(&config, &server, &stopping));
+                    let post = |path: &str, body: &[u8]| {
+                        client
+                            .post(format!("{url}{path}"))
+                            .header("Content-Type", "application/json")
+                            .send(body)
+                            .map(|mut response| {
+                                let status = response.status().as_u16();
+                                let headers = response.headers().clone();
+                                let body = response.body_mut().read_to_string().unwrap_or_default();
+                                (status, headers, body)
+                            })
+                    };
+                    let first = post("/v1/chat/completions", original);
+                    let second = post("/v1/chat/completions", original);
+                    config.panic_next_compression.store(true, Ordering::Relaxed);
+                    let with_secret = post("/v1/chat/completions", secret);
+                    config.panic_next_compression.store(true, Ordering::Relaxed);
+                    let local = post("/v1/compress", secret);
+                    config.panic_next_compression.store(true, Ordering::Relaxed);
+                    let blocked_provider = post("/v1/chat/completions", mask_crosses_fields);
+                    config.panic_next_compression.store(true, Ordering::Relaxed);
+                    let blocked_local = post("/v1/compress", mask_crosses_fields);
+                    stopping.store(true, Ordering::SeqCst);
+                    (
+                        first,
+                        second,
+                        with_secret,
+                        local,
+                        blocked_provider,
+                        blocked_local,
+                        capture.join().unwrap(),
+                    )
+                });
+            let first = first.unwrap();
+            assert_eq!(first.0, 200);
+            assert_eq!(first.1["x-tokenfold-skip-reason"], "compression_panic");
+            assert_eq!(first.2, "upstream");
+            let second = second.unwrap();
+            assert_eq!(second.0, 200);
+            assert!(!second.1.contains_key("x-tokenfold-skip-reason"));
+            let with_secret = with_secret.unwrap();
+            assert_eq!(with_secret.0, 200);
+            assert_eq!(
+                with_secret.1["x-tokenfold-skip-reason"],
+                "compression_panic"
+            );
+            assert_eq!(seen.len(), 3, "one upstream send for each provider request");
+            assert_eq!(seen[0], original);
+            assert_eq!(seen[2], redacted);
+            let local = local.unwrap();
+            assert_eq!(local.0, 200);
+            assert_eq!(local.1["x-tokenfold-skip-reason"], "compression_panic");
+            let value: Value = serde_json::from_str(&local.2).unwrap();
+            assert_eq!(value["messages"][0]["content"], "[REDACTED:api_key]");
+            assert_eq!(blocked_provider.unwrap().0, 500);
+            assert_eq!(blocked_local.unwrap().0, 500);
+        }
+    }
 
     #[test]
     fn incomplete_buffered_response_keeps_provider_status_only_in_telemetry() {

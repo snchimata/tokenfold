@@ -52,16 +52,50 @@ pub fn compress_invalid_json(
     policy: &CompressionPolicy,
     source: &str,
 ) -> Result<CompressionOutput, TokenFoldError> {
-    let mut output = compress_configured(input, policy, CompressionPath::InvalidJson)?;
+    redact_only(
+        input,
+        policy,
+        source,
+        "invalid_json",
+        "invalid JSON kept without compression",
+        CompressionPath::RedactOnly { check_json: false },
+    )
+}
+
+/// Do not rerun optional transforms or persist originals after a compression panic.
+pub fn compress_panic_fallback(
+    input: CompressionInput,
+    policy: &CompressionPolicy,
+    source: &str,
+) -> Result<CompressionOutput, TokenFoldError> {
+    redact_only(
+        input,
+        policy,
+        source,
+        "compression_panic",
+        "compression stopped; baseline kept after redaction",
+        CompressionPath::RedactOnly { check_json: true },
+    )
+}
+
+fn redact_only(
+    input: CompressionInput,
+    policy: &CompressionPolicy,
+    source: &str,
+    reason: &str,
+    warning: &str,
+    path: CompressionPath,
+) -> Result<CompressionOutput, TokenFoldError> {
+    let mut output = compress_configured(input, policy, path)?;
     output.report.bypass = Some(BypassReport {
-        reason: "invalid_json".into(),
+        reason: reason.into(),
         source: source.into(),
     });
     output.report.warnings.push(Warning {
         code: WarningCode::SafetyDowngrade,
         severity: Severity::Warn,
         transform: None,
-        message: "invalid JSON kept without compression".into(),
+        message: warning.into(),
     });
     Ok(output)
 }
@@ -75,10 +109,49 @@ pub fn compress_resolved(
     compress_configured(input, policy, CompressionPath::Declared)
 }
 
+#[derive(Clone, Copy)]
 enum CompressionPath {
     Detect(InputFormat),
     Declared,
-    InvalidJson,
+    RedactOnly { check_json: bool },
+}
+
+/// Keep the original bytes outside mandatory masks. Do not forward a JSON
+/// document if raw masking would cross its string/field boundaries.
+pub fn redact_panic_baseline(
+    bytes: &[u8],
+) -> Result<transforms::redaction::RedactionOutcome, TokenFoldError> {
+    let redacted = transforms::redaction::redact_preserving_bytes(bytes);
+    if redacted.redacted_count != 0
+        && !crate::router::json_is_invalid(InputFormat::Json, bytes)
+        && (crate::router::json_is_invalid(InputFormat::Json, &redacted.bytes)
+            || !json_envelope(bytes).eq(json_envelope(&redacted.bytes)))
+    {
+        return Err(TokenFoldError::SafetyViolation(
+            "redaction would change the JSON envelope".into(),
+        ));
+    }
+    Ok(redacted)
+}
+
+fn json_envelope(bytes: &[u8]) -> impl Iterator<Item = u8> + '_ {
+    let mut in_string = false;
+    let mut escaped = false;
+    bytes.iter().copied().filter(move |&byte| {
+        if !in_string {
+            in_string = byte == b'"';
+            return true;
+        }
+        if escaped {
+            escaped = false;
+        } else if byte == b'"' {
+            in_string = false;
+            return true;
+        } else {
+            escaped = byte == b'\\';
+        }
+        false
+    })
 }
 
 fn compress_configured(
@@ -123,12 +196,12 @@ fn compress_inner(
     // policy can't silently bypass the same invariants (e.g. lossy-without-durable-retrieval)
     // the builder enforces for free.
     policy.validate()?;
-    let invalid_json = matches!(path, CompressionPath::InvalidJson);
+    let redact_only = matches!(path, CompressionPath::RedactOnly { .. });
     input.format = match path {
         CompressionPath::Detect(fallback) => {
             crate::router::resolve_format(input.format, &input.bytes, fallback)
         }
-        CompressionPath::InvalidJson if input.format != InputFormat::CommandOutput => {
+        CompressionPath::RedactOnly { .. } if input.format != InputFormat::CommandOutput => {
             InputFormat::PlainText
         }
         _ => input.format,
@@ -146,7 +219,7 @@ fn compress_inner(
     let original_tokens = estimator.count_bytes(&input.bytes);
     // Whole-payload reversible evidence store, best-effort. Runs against the full pre-transform
     // input regardless of which status path below is taken, so it must be computed up front.
-    let retrieval = if invalid_json {
+    let retrieval = if redact_only {
         None
     } else {
         maybe_store_originals(&input.bytes, input.format, policy)
@@ -160,9 +233,9 @@ fn compress_inner(
         estimator_info,
         original_tokens,
         retrieval,
-        invalid_json,
+        path,
     )?;
-    if !invalid_json {
+    if !redact_only {
         apply_output_encoding(&mut output, format, policy, estimator)?;
     }
     Ok(output)
@@ -314,7 +387,7 @@ fn apply_transforms(
     estimator_info: EstimatorInfo,
     original_tokens: usize,
     retrieval: Option<RetrievalReport>,
-    invalid_json: bool,
+    path: CompressionPath,
 ) -> Result<CompressionOutput, TokenFoldError> {
     let target = policy.target_tokens;
     let mut warnings = Vec::new();
@@ -325,10 +398,12 @@ fn apply_transforms(
 
     // Step 1: secret_redaction — mandatory, always first, cannot be disabled via `disabled`
     // (CompressionPolicyBuilder::build rejects that).
-    let outcome = if invalid_json {
-        transforms::redaction::redact_preserving_bytes(&input.bytes)
-    } else {
-        transforms::redaction::redact(&input.bytes)
+    let outcome = match path {
+        CompressionPath::RedactOnly { check_json: true } => redact_panic_baseline(&input.bytes)?,
+        CompressionPath::RedactOnly { check_json: false } => {
+            transforms::redaction::redact_preserving_bytes(&input.bytes)
+        }
+        _ => transforms::redaction::redact(&input.bytes),
     };
     let tokens_after = estimator.count_bytes(&outcome.bytes);
     warnings.push(Warning {
@@ -356,7 +431,8 @@ fn apply_transforms(
     });
     let mut bytes = outcome.bytes;
     // Once detected, status listings bypass compressors, not mandatory redaction.
-    let preserve_output = invalid_json || crate::router::is_git_status_input(&input);
+    let preserve_output = matches!(path, CompressionPath::RedactOnly { .. })
+        || crate::router::is_git_status_input(&input);
     // Protected content is computed against the POST-redaction view: redaction may
     // legitimately alter protected content that itself contained a secret, so later
     // transforms are held to "survives redaction", not "survives the original bytes".

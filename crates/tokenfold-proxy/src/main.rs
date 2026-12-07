@@ -194,6 +194,8 @@ fn main() {
         },
         sessions,
         analytics,
+        #[cfg(test)]
+        panic_next_compression: AtomicBool::new(false),
     };
 
     let http_server = match tiny_http::Server::http(&cli.bind) {

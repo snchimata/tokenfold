@@ -307,6 +307,10 @@ When provider compression is enabled and not bypassed, malformed
 `application/json` and `+json` requests skip compression and retrieval. The proxy
 forwards the bytes apart from mandatory secret redaction and sets
 `X-TokenFold-Skip-Reason: invalid_json`. This does not apply to JSON streams such as NDJSON.
+If optional compression panics and unwinds, the worker keeps serving and forwards the
+baseline after mandatory redaction, with `X-TokenFold-Skip-Reason: compression_panic`.
+If mandatory redaction cannot finish or would change the JSON structure, the
+proxy returns an error rather than forwarding unchecked bytes.
 The request-body limit defaults to 100 MiB and is configurable with
 `--max-body-bytes`. After admission, bodies over the limit are refused with HTTP
 413 and `X-TokenFold-Skip-Reason: oversized` without forwarding them. The limit
