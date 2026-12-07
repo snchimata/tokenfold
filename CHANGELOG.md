@@ -24,6 +24,8 @@
   platform packages and checksummed GitHub CLI/proxy archives, without changing
   the standalone CLI download names. Install the matching npm platform package
   directly to run `npx --no-install tokenfold-proxy`.
+- Include the proxy in both Linux AppImages. Pass `tokenfold-proxy` as the
+  first argument to launch it; the CLI remains the default.
 - Extend best-effort secret redaction and retrieval-store refusal to hyphenated
   API keys, GitHub personal access tokens, and PEM private keys.
 

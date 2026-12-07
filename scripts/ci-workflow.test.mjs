@@ -167,3 +167,18 @@ test("registry publishing validates the proxy after its dependencies and smokes 
   assert.match(publish, /publish tokenfold-core\s+publish tokenfold-adapters[\s\S]*?publish tokenfold-proxy/);
   assert.match(publish, /npx --no-install tokenfold-proxy --version/);
 });
+
+test("each AppImage keeps the CLI default and smokes the bundled proxy", () => {
+  const appimage = readFileSync(new URL("../.github/workflows/appimage-build.yml", import.meta.url), "utf8");
+  const script = readFileSync(new URL("./make-appimage.sh", import.meta.url), "utf8");
+  assert.match(appimage, /- arch: x86_64/);
+  assert.match(appimage, /- arch: aarch64/);
+  assert.match(appimage, /run: \/bin\/sh \.\/scripts\/make-appimage\.sh/);
+  assert.match(script, /export MAIN_BIN="\/usr\/bin\/tokenfold"/);
+  assert.match(script, /cargo build --release --locked -p tokenfold-cli -p tokenfold-proxy/);
+  assert.match(script, /install -Dm755 target\/release\/tokenfold-proxy \/usr\/bin\/tokenfold-proxy/);
+  assert.match(script, /quick-sharun "\$MAIN_BIN" \/usr\/bin\/tokenfold-proxy/);
+  assert.match(script, /version_out=\$\("\$APPIMAGE" --version\)/);
+  assert.match(script, /proxy_version=\$\("\$APPIMAGE" tokenfold-proxy --version\)/);
+  assert.match(script, /grep -qxF "tokenfold-proxy \$VERSION"/);
+});

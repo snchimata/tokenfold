@@ -15,10 +15,11 @@ export MAIN_BIN="/usr/bin/tokenfold"
 pacman -Syu --noconfirm --needed rustup git
 rustup toolchain install 1.98 --profile minimal
 
-cargo build --release --locked -p tokenfold-cli
+cargo build --release --locked -p tokenfold-cli -p tokenfold-proxy
 install -Dm755 target/release/tokenfold /usr/bin/tokenfold
+install -Dm755 target/release/tokenfold-proxy /usr/bin/tokenfold-proxy
 
-quick-sharun $MAIN_BIN
+quick-sharun "$MAIN_BIN" /usr/bin/tokenfold-proxy
 quick-sharun --make-appimage
 quick-sharun --simple-test ./dist/*.AppImage
 
@@ -26,6 +27,8 @@ APPIMAGE=$(echo ./dist/*.AppImage)
 
 version_out=$("$APPIMAGE" --version)
 printf '%s\n' "$version_out" | grep -qxF "tokenfold $VERSION"
+proxy_version=$("$APPIMAGE" tokenfold-proxy --version)
+printf '%s\n' "$proxy_version" | grep -qxF "tokenfold-proxy $VERSION"
 
 # stdin/payload smoke test
 compressed=$(printf '{"messages":[{"role":"user","content":"hello"}]}' \

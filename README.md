@@ -271,6 +271,8 @@ with both executables. To install the proxy through npm, install the matching
 `@tokenfold/cli-*` platform package directly, then run `npx --no-install tokenfold-proxy --version`.
 For example, on Linux x64 use `npm install @tokenfold/cli-linux-x64`.
 The standalone CLI downloads are unchanged.
+The Linux AppImage also includes the proxy; pass `tokenfold-proxy` as the first
+argument, for example `./tokenfold-<version>-anylinux-<arch>.AppImage tokenfold-proxy --version`.
 
 The proxy listens on `127.0.0.1:8787` by default. Non-loopback binds require
 `--allow-non-loopback-bind` and a distinct
