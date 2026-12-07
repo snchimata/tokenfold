@@ -1,7 +1,7 @@
-use std::fmt;
 use std::io::{self, Read};
 use std::time::Duration;
 
+use tokenfold_core::transforms::redaction::contains_secret;
 use ureq::http::{
     Uri,
     uri::{Authority, PathAndQuery, Scheme},
@@ -44,8 +44,13 @@ pub struct Upstream {
 }
 
 impl Upstream {
-    pub fn host(&self) -> &str {
-        self.authority.host()
+    pub fn display_host(&self) -> &str {
+        let host = self.authority.host();
+        if contains_secret(host.as_bytes()) {
+            "upstream"
+        } else {
+            host
+        }
     }
 
     pub fn parse(raw: &str, allow_http: bool) -> Result<Self, &'static str> {
@@ -101,16 +106,6 @@ impl Upstream {
     }
 }
 
-impl fmt::Display for Upstream {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}://{}{}",
-            self.scheme, self.authority, self.path_prefix
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,7 +119,7 @@ mod tests {
             uri.to_string(),
             "https://example.invalid:8443/base/v1/models?output=json"
         );
-        assert_eq!(upstream.to_string(), "https://example.invalid:8443/base");
+        assert_eq!(upstream.display_host(), "example.invalid");
     }
 
     #[test]
@@ -151,7 +146,10 @@ mod tests {
     #[test]
     fn accepts_root_ipv6_upstream_with_opt_in_http() {
         let upstream = Upstream::parse("http://[::1]:8080", true).unwrap();
-        assert_eq!(upstream.to_string(), "http://[::1]:8080");
+        let request = upstream
+            .request_uri(&request_target("/v1/models").unwrap())
+            .unwrap();
+        assert_eq!(request.to_string(), "http://[::1]:8080/v1/models");
         assert!(Upstream::parse("http://[::1]:8080", false).is_err());
     }
 }

@@ -414,6 +414,19 @@ fn livez_and_health_respond_ok() {
     assert_eq!(details["version"], env!("CARGO_PKG_VERSION"));
 }
 
+#[test]
+fn health_and_startup_hide_a_secret_shaped_upstream_host() {
+    let key = "sk-proj-synthetic-health-host-not-a-key";
+    let proxy = ProxyProcess::start(&format!("https://{key}.example.invalid/base"), &[]);
+    for path in ["/health", "/readyz"] {
+        let response = ureq::get(proxy.url(path)).call().unwrap();
+        let details: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+        assert_eq!(details["upstream"], "upstream");
+        assert_eq!(details["version"], env!("CARGO_PKG_VERSION"));
+    }
+    assert!(!proxy.stderr_snapshot().contains(key));
+}
+
 // ---- /v1/compress ----
 
 #[test]
@@ -452,6 +465,31 @@ fn compress_route_accepts_explicit_generic_json() {
     let content: serde_json::Value =
         serde_json::from_str(value["content"].as_str().unwrap()).unwrap();
     assert_eq!(content, serde_json::json!({"a": [1, 2]}));
+}
+
+#[test]
+fn compression_response_only_echoes_safe_request_ids() {
+    let proxy = ProxyProcess::start("https://example.invalid", &[]);
+    let secret = "ghp_synthetic_response_id_not_a_key";
+    let long = "a".repeat(129);
+    for (id, expected) in [
+        ("call-123", "call-123".to_owned()),
+        (secret, format!("tc-{}", opaque_id(secret))),
+        (long.as_str(), format!("tc-{}", opaque_id(&long))),
+    ] {
+        let response = ureq::post(proxy.url("/v1/compress"))
+            .header("Content-Type", "application/json")
+            .header("X-TokenFold-Request-Id", id)
+            .send(br#"{"content":"{\"result\":true}","format":"json"}"#)
+            .unwrap();
+        assert_eq!(
+            response.headers()["x-tokenfold-request-id"]
+                .to_str()
+                .unwrap(),
+            expected
+        );
+        let _ = body_text(response);
+    }
 }
 
 #[test]
@@ -1877,6 +1915,55 @@ fn streamed_sse_usage_emits_exactly_one_measurement_event() {
         Some(opaque_id("sess-abc").as_str())
     );
     assert!(!proxy.stderr_snapshot().contains("sess-abc"));
+}
+
+#[test]
+fn proxy_does_not_log_secret_shaped_request_metadata_or_upstream_paths() {
+    let (upstream_addr, received) = spawn_echo_upstream();
+    let base = "sk-proj-synthetic_log_base_not_a_key";
+    let path = "ghp_synthetic_log_path_not_a_key";
+    let query = "ghp_synthetic_log_query_not_a_key";
+    let model = "github_pat_synthetic_log_model_not_a_key";
+    let id = "sk-ant-api03-synthetic_log_id_not_a_key";
+    let payload = chat_request(model, false);
+    let proxy = ProxyProcess::start(
+        &format!("http://{upstream_addr}/{base}"),
+        &["--no-compress"],
+    );
+
+    let response = ureq::post(proxy.url(&format!("/private/{path}?query={query}")))
+        .header("Content-Type", "application/json")
+        .header("X-TokenFold-Request-Id", id)
+        .send(&payload)
+        .unwrap();
+    assert_eq!(body_text(response), r#"{"echo":true}"#);
+    assert_eq!(*received.lock().unwrap(), payload);
+
+    let events = wait_for_events(&proxy, 1);
+    assert_eq!(events.len(), 1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let stderr = loop {
+        let stderr = proxy.stderr_snapshot();
+        if stderr
+            .lines()
+            .any(|line| line.starts_with("POST ") && line.contains(" -> 200 ("))
+        {
+            break stderr;
+        }
+        assert!(std::time::Instant::now() < deadline, "missing access log");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let leaks: Vec<_> = [base, path, query, model, id]
+        .into_iter()
+        .map(|sample| stderr.contains(sample))
+        .collect();
+    assert_eq!(
+        leaks, [false; 5],
+        "leaks: base, path, query, model, request ID"
+    );
+    assert!(stderr.contains("POST passthrough -> 200 ("));
+    assert_eq!(events[0].model, None);
+    assert_eq!(events[0].request_id, format!("tc-{}", opaque_id(id)));
 }
 
 #[test]

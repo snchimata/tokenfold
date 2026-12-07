@@ -22,7 +22,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 use tokenfold_adapters::ObservationPolicy;
-use tokenfold_adapters::observation::{compress_observations_in_session, format_for_route};
+use tokenfold_adapters::observation::{
+    Disposition, compress_observations_in_session, format_for_route,
+};
 use tokenfold_adapters::session::SessionLedger;
 use tokenfold_core::budget::CompressionPolicyBuilder;
 use tokenfold_core::config::AnalyticsSettings;
@@ -37,6 +39,7 @@ use tokenfold_core::retrieval_store::{
 use tokenfold_core::stats::{self, LedgerRecord, LedgerStore};
 use tokenfold_core::status::Status;
 use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TokenEstimator};
+use tokenfold_core::transforms::redaction::contains_secret;
 use tokenfold_core::{CompressionInput, CompressionPolicy, InputFormat, Preset};
 use ureq::http::{Uri, uri::PathAndQuery};
 
@@ -85,14 +88,19 @@ pub fn run(config: &ProxyConfig, server: &tiny_http::Server, stopping: &AtomicBo
                     };
                     let Ok(request) = request else { break };
                     let start = Instant::now();
-                    let method = request.method().as_str().to_string();
-                    let path = request.url().split('?').next().unwrap_or("").to_string();
+                    let method = match request.method() {
+                        Method::NonStandard(_) => "OTHER",
+                        method => method.as_str(),
+                    }
+                    .to_owned();
+                    let path = request.url().split('?').next().unwrap_or("");
+                    let route = guard::control_route(path).unwrap_or_else(|| provider_route(path));
                     let status = if stopping.load(Ordering::SeqCst) {
                         reject_busy(request, "proxy is shutting down")
                     } else {
                         handle(config, request)
                     };
-                    log_access(&method, &path, status, start.elapsed());
+                    log_access(&method, route, status, start.elapsed());
                 }
             });
         }
@@ -183,11 +191,11 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
         (Method::Get, "/livez") => text_response(200, "ok"),
         (Method::Get, "/readyz") => json_response(
             200,
-            &json!({"ready": true, "upstream": config.upstream.host(), "version": env!("CARGO_PKG_VERSION")}),
+            &json!({"ready": true, "upstream": config.upstream.display_host(), "version": env!("CARGO_PKG_VERSION")}),
         ),
         (Method::Get, "/health") => json_response(
             200,
-            &json!({"status": "ok", "upstream": config.upstream.host(), "version": env!("CARGO_PKG_VERSION")}),
+            &json!({"status": "ok", "upstream": config.upstream.display_host(), "version": env!("CARGO_PKG_VERSION")}),
         ),
         (Method::Post, "/v1/compress") => {
             match read_body_or_refuse(&mut request, config.max_body_bytes) {
@@ -206,7 +214,9 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
             handle_retrieve_get(config, &headers, p)
         }
         (Method::Get, "/stats") => handle_stats(config, &url),
-        (_, path) if guard::control_path(path) => error_response(404, "unknown control route"),
+        (_, path) if guard::control_route(path).is_some() => {
+            error_response(404, "unknown control route")
+        }
         _ => match read_body_or_refuse(&mut request, config.max_body_bytes) {
             Ok(body) => handle_passthrough(config, method, &target, &headers, body, &mut ledger),
             Err(refusal) => refusal,
@@ -219,10 +229,21 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
     status
 }
 
-fn log_access(method: &str, path: &str, status: u16, elapsed: Duration) {
-    // ponytail: fixed-field access log only, never interpolates header values or query strings —
-    // credential values structurally cannot appear here regardless of what a client sends.
-    eprintln!("{method} {path} -> {status} ({}ms)", elapsed.as_millis());
+fn provider_route(path: &str) -> &'static str {
+    [
+        "/v1/chat/completions",
+        "/v1/messages",
+        "/v1/responses",
+        "/v1/models",
+        "/v1/embeddings",
+    ]
+    .into_iter()
+    .find(|route| *route == path)
+    .unwrap_or("passthrough")
+}
+
+fn log_access(method: &str, route: &str, status: u16, elapsed: Duration) {
+    eprintln!("{method} {route} -> {status} ({}ms)", elapsed.as_millis());
 }
 
 /// Rejects requests with conflicting framing (multiple differing `Content-Length` values, or
@@ -582,10 +603,13 @@ fn handle_passthrough(
                     // Every other disposition is a normal, forwarded request. The observation module
                     // already returned the baseline bytes; the reason is logged so a kept baseline is
                     // explainable without re-running it.
-                    Ok(outcome) => {
-                        eprintln!("observation kept baseline: {:?}", outcome.disposition);
-                    }
-                    Err(e) => eprintln!("observation error, forwarding baseline: {e}"),
+                    Ok(outcome) => match outcome.disposition {
+                        Disposition::KeptBaseline { .. } => {
+                            eprintln!("observation kept baseline: candidate rejected");
+                        }
+                        disposition => eprintln!("observation kept baseline: {disposition:?}"),
+                    },
+                    Err(_) => eprintln!("observation error, forwarding baseline"),
                 }
             }
         } else if let Some(format) = request_shape(&forward_body).format {
@@ -678,17 +702,7 @@ fn handle_passthrough(
             }
         };
         record.surface = "proxy".into();
-        record.route = Some(
-            match route {
-                "/v1/chat/completions"
-                | "/v1/messages"
-                | "/v1/responses"
-                | "/v1/models"
-                | "/v1/embeddings" => route,
-                _ => "passthrough",
-            }
-            .to_owned(),
-        );
+        record.route = Some(provider_route(route).into());
         record.model = shape.model.as_deref().and_then(ledger_model);
         ProxyLedgerAttempt {
             store,
@@ -703,7 +717,6 @@ fn handle_passthrough(
                 build_upstream_response(response, report.as_ref(), &request_id, spec, sink)
             }
             Err(e) => {
-                eprintln!("upstream request error: {e}");
                 // An attempt that never reached the provider still gets its terminal event, so the
                 // request is visible in accounting instead of silently missing.
                 if matches!(e, ureq::Error::Timeout(_)) {
@@ -743,7 +756,9 @@ fn measurement_spec(
     // reaches a log line, and `x-tokenfold-*` headers are never forwarded upstream.
     spec.session_id = header_value(headers, "x-tokenfold-session-id").map(opaque_id);
     spec.auth_kind = Some(provider_auth_kind(headers));
-    spec.model = model.map(resolve_model);
+    spec.model = model
+        .filter(|model| metadata_is_safe(model))
+        .map(resolve_model);
     spec.estimator = report.map(|report| report.estimator.clone());
     if let Some(run) = observation {
         // Byte counts, not token counts: the observation path runs Core per inner result string, so
@@ -815,13 +830,16 @@ fn log_event(event: &MeasurementEvent) {
     }
 }
 
+fn metadata_is_safe(value: &str) -> bool {
+    value.len() <= 128 && !contains_secret(value.as_bytes())
+}
+
 fn ledger_model(model: &str) -> Option<String> {
-    if model.len() > 128
+    if !metadata_is_safe(model)
         || !model
             .as_bytes()
             .first()
             .is_some_and(u8::is_ascii_alphanumeric)
-        || tokenfold_core::transforms::redaction::contains_secret(model.as_bytes())
     {
         return None;
     }
@@ -1308,7 +1326,13 @@ fn generate_request_id() -> String {
 
 fn request_id_for(client_supplied: Option<&str>) -> String {
     client_supplied
-        .map(str::to_string)
+        .map(|id| {
+            if metadata_is_safe(id) {
+                id.to_owned()
+            } else {
+                format!("tc-{}", opaque_id(id))
+            }
+        })
         .unwrap_or_else(generate_request_id)
 }
 

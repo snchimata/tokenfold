@@ -301,8 +301,7 @@ Use `POST /v1/compress` with `{"format":"json","content":"{\"items\":[1,2]}"}` t
 generic JSON explicitly rather than relying on format detection. Chat `messages`
 cannot use the generic format because generic folds may change the array shape.
 Requests must use a slash-prefixed path and an optional query; ambiguous paths
-return HTTP 400. Prebuilt, checksummed release
-binaries are published for the CLI only; the proxy has no prebuilt binary.
+return HTTP 400.
 SSE responses stream through unbuffered with a whole-exchange
 `--upstream-timeout-secs` deadline. The proxy returns the upstream status, body,
 and `Retry-After` header without following redirects. It buffers ordinary responses
@@ -320,6 +319,10 @@ provider's own `usage` when it reports any (streamed SSE or buffered JSON,
 merged snapshot by snapshot), a signed local-versus-provider delta, and how the
 attempt ended. `completion: completed` describes the transfer, not whether the provider returned
 a success status. `upstream_status` is omitted if the proxy never received a response.
+Access logs use fixed route labels rather than raw paths or queries. The proxy
+hashes secret-shaped or oversized client request IDs and omits model names
+that match the same secret screen or exceed 128 bytes. Startup and health expose
+only the upstream hostname, or a fixed label if it matches the secret screen.
 Local counts for Claude and Gemini requests are labeled as estimates
 (`estimator.is_exact: false`). Provider-reported `usage` is kept separate.
 `auth_kind` records only the kind of provider credential header seen: `none`,

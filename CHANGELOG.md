@@ -20,6 +20,7 @@
 - Keep protected chat roles and escaped content intact during JSON minification, accept explicit `json` at `/v1/compress`, and resolve GPT-4.5 telemetry to `o200k_base`.
 - Keep both ends of capped wrap logs and truncate only when the original can be retrieved. Preserve Git status output apart from mandatory redaction.
 - Label local Claude and Gemini token counts as estimates without changing provider-reported usage.
+- Keep upstream paths, raw request routes, and secret-shaped identifiers out of proxy diagnostics.
 - Package `tokenfold-proxy` for crates.io. Add the proxy to the five npm CLI
   platform packages and checksummed GitHub CLI/proxy archives, without changing
   the standalone CLI download names. Install the matching npm platform package

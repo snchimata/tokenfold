@@ -209,7 +209,7 @@ fn main() {
     eprintln!(
         "tokenfold-proxy listening on {} -> {}",
         http_server.server_addr(),
-        config.upstream
+        config.upstream.display_host()
     );
     let stopping = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&stopping);

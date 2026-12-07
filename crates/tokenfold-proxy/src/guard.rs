@@ -78,7 +78,7 @@ impl Admission {
                 return Err((401, "proxy token required"));
             }
         }
-        if control_path(path) && !same_origin(headers, &host) {
+        if control_route(path).is_some() && !same_origin(headers, &host) {
             return Err((403, "control routes require a same-origin request"));
         }
         Ok(())
@@ -199,7 +199,7 @@ fn same_origin(headers: &[Header], host: &Authority) -> bool {
     }
 }
 
-pub fn control_path(path: &str) -> bool {
+pub fn control_route(path: &str) -> Option<&'static str> {
     [
         "/livez",
         "/readyz",
@@ -218,8 +218,8 @@ pub fn control_path(path: &str) -> bool {
         "/v1/usage",
         "/mcp",
     ]
-    .iter()
-    .any(|prefix| {
+    .into_iter()
+    .find(|prefix| {
         path == *prefix
             || path
                 .strip_prefix(prefix)
