@@ -12,6 +12,8 @@
 - Share analytics settings across CLI, proxy, and MCP. Expose `mcp serve` in
   CLI help and record successful MCP compression calls in the ledger.
 - Record proxy attempts in the shared ledger and show reported cache counters in stats.
+- Require allowed Host values and same-origin browser control requests over direct HTTP, and authenticate
+  remote proxy clients independently of provider authorization.
 - Extend best-effort secret redaction and retrieval-store refusal to hyphenated
   API keys, GitHub personal access tokens, and PEM private keys.
 

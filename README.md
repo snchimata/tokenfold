@@ -267,10 +267,23 @@ Works out-of-the-box with any client or framework that accepts a custom base URL
 <summary><strong>Proxy routing, streaming, and stderr telemetry details</strong></summary>
 
 The proxy installs from source via Cargo and listens on `127.0.0.1:8787` by
-default (`--bind`; use `--allow-non-loopback-bind` to change that). Only
+default. Non-loopback binds require `--allow-non-loopback-bind` and a distinct
+proxy token loaded from `--token-file` or `TOKENFOLD_PROXY_TOKEN`. Remote clients
+send it in `X-TokenFold-Proxy-Token`; it is never forwarded. Use authenticated TLS
+ingress or a protected network for remote access; the proxy listens over HTTP.
+`--allow-unauthenticated-bind` is an explicit escape hatch for trusted gateways.
+An ingress that connects over loopback must authenticate clients itself: the
+proxy trusts the actual socket peer, not the original client claimed by ingress
+headers. Set request size limits and read timeouts at the ingress; the current
+HTTP transport can drain unread request data after a refusal.
+Only loopback Host values are admitted by default. Add each intended hostname
+or address with repeatable `--allowed-host`. Browser calls to control routes
+must be same-origin over direct HTTP; use non-browser clients for control routes
+behind HTTPS ingress. Forwarded-address headers are ignored and stripped on the
+way upstream; provider `Authorization` is passed through separately. Only
 chat-shaped JSON bodies (a non-empty `messages` array) are compressed on the
-passthrough path; anything else forwards untouched. Non-`GET /livez|/readyz|/health`
-requests forward upstream with the incoming path appended to `--upstream`, so
+passthrough path; anything else forwards untouched. Requests outside the local
+control routes forward upstream with the incoming path appended to `--upstream`, so
 point OpenAI-shaped clients at `<bind>/v1`. `--upstream` accepts an HTTP(S) base
 URL with an optional path prefix, not credentials, a query, or a fragment.
 Requests must use a slash-prefixed path and an optional query; ambiguous paths

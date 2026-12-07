@@ -98,6 +98,7 @@ impl ProxyProcess {
             "--insecure-upstream",
         ]);
         cmd.args(extra_args)
+            .env_remove("TOKENFOLD_PROXY_TOKEN")
             .env_remove("TOKENFOLD_CONFIG")
             .env_remove("TOKENFOLD_ANALYTICS_LEDGER_DB")
             .env("XDG_DATA_HOME", unique_temp_path("isolated_data"))
@@ -135,6 +136,57 @@ impl ProxyProcess {
     fn stderr_snapshot(&self) -> String {
         self.stderr.lock().unwrap().clone()
     }
+}
+
+#[test]
+fn proxy_enforces_host_and_browser_origin_on_control_routes() {
+    let proxy = ProxyProcess::start("https://example.invalid", &[]);
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    for path in [
+        "/livez",
+        "/stats",
+        "/v1/compress",
+        "/v1/retrieve/item",
+        "/v1/models",
+    ] {
+        let response = client
+            .get(proxy.url(path))
+            .header("Host", "unlisted.invalid")
+            .call()
+            .unwrap();
+        assert_eq!(response.status(), 421, "{path}");
+    }
+    for path in ["/stats", "/dashboard", "/admin/unknown"] {
+        let response = client
+            .get(proxy.url(path))
+            .header("Origin", "http://unlisted.invalid")
+            .call()
+            .unwrap();
+        assert_eq!(response.status(), 403, "{path}");
+    }
+    let response = client
+        .get(proxy.url("/stats"))
+        .header("Sec-Fetch-Site", "cross-site")
+        .call()
+        .unwrap();
+    assert_eq!(response.status(), 403);
+    let response = client
+        .get(proxy.url("/stats"))
+        .header("Origin", format!("http://{}", proxy.addr))
+        .call()
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let response = client.get(proxy.url("/admin/unknown")).call().unwrap();
+    assert_eq!(response.status(), 404);
+
+    let refusal = raw_request(
+        &proxy.addr,
+        "POST /v1/compress HTTP/1.1\r\nHost: unlisted.invalid\r\nExpect: 100-continue\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    assert!(refusal.starts_with("HTTP/1.1 421"), "{refusal}");
 }
 
 impl Drop for ProxyProcess {
@@ -269,6 +321,69 @@ fn refuses_non_loopback_bind_without_flag() {
 }
 
 #[test]
+fn non_loopback_bind_requires_a_token_by_default() {
+    let output = Command::new(bin())
+        .env_remove("TOKENFOLD_PROXY_TOKEN")
+        .args([
+            "--upstream",
+            "https://example.invalid",
+            "--bind",
+            "0.0.0.0:0",
+            "--allow-non-loopback-bind",
+            "--preset",
+            "invalid",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(5));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("non-loopback bind requires")
+    );
+}
+
+#[test]
+fn proxy_strips_its_token_and_forwarded_claims_but_keeps_provider_authorization() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{}", upstream.server_addr()),
+        &[],
+        &[("TOKENFOLD_PROXY_TOKEN", "unit-test-token")],
+    );
+    let handled = thread::spawn(move || {
+        let request = upstream
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let headers = request.headers().to_vec();
+        request.respond(Response::from_string("ok")).unwrap();
+        headers
+    });
+    let response = ureq::get(proxy.url("/v1/models"))
+        .header("Authorization", "Bearer fixture")
+        .header("X-TokenFold-Proxy-Token", "unit-test-token")
+        .header("Forwarded", "for=127.0.0.1")
+        .header("X-Forwarded-For", "127.0.0.1")
+        .call()
+        .unwrap();
+    assert_eq!(body_text(response), "ok");
+    let headers = handled.join().unwrap();
+    let authorization = headers
+        .iter()
+        .find(|header| header.field.equiv("Authorization"))
+        .unwrap();
+    assert_eq!(authorization.value.as_str(), "Bearer fixture");
+    for header in ["Forwarded", "X-Forwarded-For", "X-TokenFold-Proxy-Token"] {
+        assert!(
+            !headers
+                .iter()
+                .any(|item| item.field.as_str().as_str().eq_ignore_ascii_case(header))
+        );
+    }
+}
+
+#[test]
 fn refuses_unsafe_disable_redaction() {
     let addr = free_addr();
     let status = Command::new(bin())
@@ -289,11 +404,14 @@ fn refuses_unsafe_disable_redaction() {
 
 #[test]
 fn livez_and_health_respond_ok() {
-    let proxy = ProxyProcess::start("https://example.invalid", &[]);
+    let proxy = ProxyProcess::start("https://example.invalid/internal-prefix", &[]);
     let livez = ureq::get(proxy.url("/livez")).call().unwrap();
     assert_eq!(livez.status(), 200);
     let health = ureq::get(proxy.url("/health")).call().unwrap();
     assert_eq!(health.status(), 200);
+    let details: serde_json::Value = serde_json::from_str(&body_text(health)).unwrap();
+    assert_eq!(details["upstream"], "example.invalid");
+    assert_eq!(details["version"], env!("CARGO_PKG_VERSION"));
 }
 
 // ---- /v1/compress ----
@@ -743,7 +861,7 @@ fn held_open_sse_does_not_block_health_checks() {
 fn conflicting_content_length_and_transfer_encoding_is_rejected() {
     let proxy = ProxyProcess::start("https://example.invalid", &[]);
     let raw = "POST /v1/chat/completions HTTP/1.1\r\n\
-               Host: x\r\n\
+               Host: localhost\r\n\
                Content-Type: application/json\r\n\
                Content-Length: 4\r\n\
                Transfer-Encoding: chunked\r\n\
@@ -761,7 +879,7 @@ fn conflicting_content_length_and_transfer_encoding_is_rejected() {
 fn duplicate_conflicting_content_length_headers_are_rejected() {
     let proxy = ProxyProcess::start("https://example.invalid", &[]);
     let raw = "POST /v1/compress HTTP/1.1\r\n\
-               Host: x\r\n\
+               Host: localhost\r\n\
                Content-Type: application/json\r\n\
                Content-Length: 2\r\n\
                Content-Length: 999\r\n\
@@ -784,7 +902,7 @@ fn a_refused_request_with_a_body_returns_the_refusal_instead_of_resetting() {
     // instead of a refusal, intermittently, and could not tell them apart.
     let proxy = ProxyProcess::start("https://example.invalid", &[]);
     let raw = "POST /v1/chat/completions HTTP/1.1\r\n\
-               Host: x\r\n\
+               Host: localhost\r\n\
                Content-Type: application/json\r\n\
                Content-Length: 4\r\n\
                Transfer-Encoding: chunked\r\n\
@@ -915,8 +1033,9 @@ fn retrieve_missing_hash_returns_a_clear_structured_404() {
     );
 
     let missing_hash = "0".repeat(64);
-    let raw =
-        format!("GET /v1/retrieve/{missing_hash} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    let raw = format!(
+        "GET /v1/retrieve/{missing_hash} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    );
     let response = raw_request(&proxy.addr, &raw);
     assert!(
         response.starts_with("HTTP/1.1 404"),
@@ -949,7 +1068,7 @@ fn retrieve_refuses_a_namespace_outside_the_authorized_set_with_403() {
     );
 
     let raw = format!(
-        "GET /v1/retrieve/{} HTTP/1.1\r\nHost: x\r\nX-TokenFold-Retrieve-Store: other\r\nConnection: close\r\n\r\n",
+        "GET /v1/retrieve/{} HTTP/1.1\r\nHost: localhost\r\nX-TokenFold-Retrieve-Store: other\r\nConnection: close\r\n\r\n",
         stored.hash
     );
     let response = raw_request(&proxy.addr, &raw);
@@ -984,7 +1103,7 @@ fn retrieve_refuses_an_oversized_restore_with_413_and_no_partial_content() {
     );
 
     let raw = format!(
-        "GET /v1/retrieve/{} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        "GET /v1/retrieve/{} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         stored.hash
     );
     let response = raw_request(&proxy.addr, &raw);

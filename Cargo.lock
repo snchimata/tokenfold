@@ -1436,6 +1436,8 @@ dependencies = [
  "ctrlc",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "subtle",
  "tiny_http",
  "tokenfold-adapters",
  "tokenfold-core",

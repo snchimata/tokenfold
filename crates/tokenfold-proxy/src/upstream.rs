@@ -44,6 +44,10 @@ pub struct Upstream {
 }
 
 impl Upstream {
+    pub fn host(&self) -> &str {
+        self.authority.host()
+    }
+
     pub fn parse(raw: &str, allow_http: bool) -> Result<Self, &'static str> {
         const INVALID: &str =
             "--upstream must be an HTTP(S) base URL without credentials, a query, or a fragment";

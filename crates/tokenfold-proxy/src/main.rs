@@ -39,6 +39,15 @@ struct Cli {
     /// Allow binding a non-loopback address.
     #[arg(long)]
     allow_non_loopback_bind: bool,
+    /// Read the remote-client proxy token from a file instead of TOKENFOLD_PROXY_TOKEN.
+    #[arg(long)]
+    token_file: Option<PathBuf>,
+    /// Additional allowed HTTP Host value (repeatable; optional port).
+    #[arg(long = "allowed-host")]
+    allowed_hosts: Vec<String>,
+    /// Permit remote clients without a token (only behind a trusted gateway).
+    #[arg(long, requires = "allow_non_loopback_bind")]
+    allow_unauthenticated_bind: bool,
     /// Reject non-streaming request bodies larger than this many bytes.
     #[arg(long, default_value_t = 10_000_000)]
     max_body_bytes: usize,
@@ -109,9 +118,25 @@ fn main() {
             std::process::exit(2);
         }
     };
-    if !bind_addr.ip().is_loopback() && !cli.allow_non_loopback_bind {
+    let remote_bind = !bind_addr.ip().to_canonical().is_loopback();
+    if remote_bind && !cli.allow_non_loopback_bind {
         eprintln!(
             "error: refusing to bind non-loopback address {bind_addr} without --allow-non-loopback-bind"
+        );
+        std::process::exit(5);
+    }
+    let admission = guard::Admission::load(
+        &cli.allowed_hosts,
+        cli.token_file.as_deref(),
+        cli.allow_unauthenticated_bind,
+    )
+    .unwrap_or_else(|message| {
+        eprintln!("error: {message}");
+        std::process::exit(5);
+    });
+    if remote_bind && !admission.permits_remote_bind() {
+        eprintln!(
+            "error: non-loopback bind requires --token-file or TOKENFOLD_PROXY_TOKEN (or explicit --allow-unauthenticated-bind)"
         );
         std::process::exit(5);
     }
@@ -125,7 +150,7 @@ fn main() {
         }
     };
 
-    if !bind_addr.ip().is_loopback() {
+    if remote_bind && !admission.authenticate_remote() {
         eprintln!(
             "warning: non-loopback routes have no client authentication; require an authenticated gateway and network isolation (including retrieval routes)"
         );
@@ -156,6 +181,7 @@ fn main() {
         queue_capacity: cli.queue_capacity.map(usize::from).unwrap_or(workers * 2),
         upstream_agent: upstream::agent(Duration::from_secs(cli.upstream_timeout_secs)),
         upstream,
+        admission,
         max_body_bytes: cli.max_body_bytes,
         compress: !cli.no_compress,
         preset,

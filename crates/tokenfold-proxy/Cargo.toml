@@ -16,6 +16,8 @@ tokenfold-adapters = { path = "../tokenfold-adapters" }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+subtle = "2.6"
 tiny_http = "0.12"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 

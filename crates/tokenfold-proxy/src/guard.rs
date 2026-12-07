@@ -1,4 +1,231 @@
-use ureq::http::uri::PathAndQuery;
+use std::io::Read;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::path::Path;
+
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tiny_http::Header;
+use ureq::http::uri::{Authority, PathAndQuery};
+
+const TOKEN_HEADER: &str = "X-TokenFold-Proxy-Token";
+const MAX_TOKEN_BYTES: usize = 1024;
+
+pub struct Admission {
+    allowed_hosts: Vec<Authority>,
+    token: Option<ProxyToken>,
+    allow_unauthenticated: bool,
+}
+
+impl Admission {
+    pub fn load(
+        allowed_hosts: &[String],
+        token_file: Option<&Path>,
+        allow_unauthenticated: bool,
+    ) -> Result<Self, &'static str> {
+        let allowed_hosts = allowed_hosts
+            .iter()
+            .map(|value| {
+                authority(value).ok_or(
+                    "invalid --allowed-host; expected a hostname or address with an optional port",
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            allowed_hosts,
+            token: load_token(token_file)?,
+            allow_unauthenticated,
+        })
+    }
+
+    pub fn permits_remote_bind(&self) -> bool {
+        self.token.is_some() || self.allow_unauthenticated
+    }
+
+    pub fn authenticate_remote(&self) -> bool {
+        self.token.is_some()
+    }
+
+    pub fn check(
+        &self,
+        headers: &[Header],
+        peer: Option<SocketAddr>,
+        path: &str,
+    ) -> Result<(), (u16, &'static str)> {
+        let host = single_header(headers, "Host")
+            .ok()
+            .flatten()
+            .and_then(authority)
+            .filter(|host| {
+                loopback_host(host.host())
+                    || self.allowed_hosts.iter().any(|allowed| {
+                        allowed.host().eq_ignore_ascii_case(host.host())
+                            && allowed
+                                .port_u16()
+                                .is_none_or(|port| host.port_u16() == Some(port))
+                    })
+            })
+            .ok_or((421, "request Host is not allowed"))?;
+
+        // A TCP request is local only if the actual socket peer is loopback, never by headers.
+        let peer = peer.ok_or((401, "TCP peer could not be authenticated"))?;
+        if !peer.ip().to_canonical().is_loopback() {
+            let authenticated = match &self.token {
+                Some(token) => single_header(headers, TOKEN_HEADER)
+                    .is_ok_and(|value| value.is_some_and(|value| token.matches(value.as_bytes()))),
+                None => self.allow_unauthenticated,
+            };
+            if !authenticated {
+                return Err((401, "proxy token required"));
+            }
+        }
+        if control_path(path) && !same_origin(headers, &host) {
+            return Err((403, "control routes require a same-origin request"));
+        }
+        Ok(())
+    }
+}
+
+struct ProxyToken([u8; 32]);
+
+impl ProxyToken {
+    fn new(bytes: &[u8]) -> Result<Self, &'static str> {
+        if bytes.is_empty()
+            || bytes.len() > MAX_TOKEN_BYTES
+            || !bytes.iter().all(u8::is_ascii_graphic)
+        {
+            return Err("proxy token must contain 1–1024 visible ASCII characters without spaces");
+        }
+        Ok(Self(Sha256::digest(bytes).into()))
+    }
+
+    fn matches(&self, candidate: &[u8]) -> bool {
+        // Equal-size digests keep comparison work independent of the configured token's length.
+        let candidate: [u8; 32] = Sha256::digest(candidate).into();
+        bool::from(self.0.ct_eq(&candidate))
+    }
+}
+
+fn load_token(path: Option<&Path>) -> Result<Option<ProxyToken>, &'static str> {
+    if let Some(path) = path {
+        let file = std::fs::File::open(path).map_err(|_| "could not read --token-file")?;
+        let mut bytes = Vec::new();
+        file.take((MAX_TOKEN_BYTES + 3) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "could not read --token-file")?;
+        if bytes.len() > MAX_TOKEN_BYTES + 2 {
+            return Err("--token-file is too long");
+        }
+        let bytes = bytes
+            .strip_suffix(b"\r\n")
+            .or_else(|| bytes.strip_suffix(b"\n"))
+            .unwrap_or(&bytes);
+        return ProxyToken::new(bytes).map(Some);
+    }
+    match std::env::var("TOKENFOLD_PROXY_TOKEN") {
+        Ok(value) => ProxyToken::new(value.as_bytes()).map(Some),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err("invalid TOKENFOLD_PROXY_TOKEN"),
+    }
+}
+
+fn single_header<'a>(headers: &'a [Header], name: &str) -> Result<Option<&'a str>, ()> {
+    let mut fields = headers
+        .iter()
+        .filter(|header| header.field.as_str().as_str().eq_ignore_ascii_case(name));
+    let value = fields.next().map(|header| header.value.as_str());
+    if fields.next().is_some() {
+        Err(())
+    } else {
+        Ok(value)
+    }
+}
+
+fn authority(raw: &str) -> Option<Authority> {
+    let authority: Authority = raw.parse().ok()?;
+    let host = authority.host();
+    let suffix = raw.strip_prefix(host)?;
+    if !suffix.is_empty()
+        && !suffix.strip_prefix(':').is_some_and(|port| {
+            !port.is_empty()
+                && port.bytes().all(|byte| byte.is_ascii_digit())
+                && authority.port_u16().is_some()
+        })
+    {
+        return None;
+    }
+    let valid = if let Some(ip) = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+    {
+        ip.parse::<Ipv6Addr>().is_ok()
+    } else {
+        host.len() <= 253
+            && host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            })
+    };
+    valid.then_some(authority)
+}
+
+fn loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.to_canonical().is_loopback())
+}
+
+fn same_origin(headers: &[Header], host: &Authority) -> bool {
+    let site = single_header(headers, "Sec-Fetch-Site");
+    if !matches!(site, Ok(None | Some("same-origin" | "none"))) {
+        return false;
+    }
+    match single_header(headers, "Origin") {
+        Ok(None) => true,
+        Ok(Some(origin)) => origin
+            .strip_prefix("http://")
+            .and_then(authority)
+            .is_some_and(|origin| {
+                origin.host().eq_ignore_ascii_case(host.host())
+                    && origin.port_u16().unwrap_or(80) == host.port_u16().unwrap_or(80)
+            }),
+        Err(()) => false,
+    }
+}
+
+pub fn control_path(path: &str) -> bool {
+    [
+        "/livez",
+        "/readyz",
+        "/health",
+        "/v1/compress",
+        "/v1/retrieve",
+        "/stats",
+        "/stats-history",
+        "/metrics",
+        "/dashboard",
+        "/admin",
+        "/debug",
+        "/cache",
+        "/config",
+        "/quota",
+        "/v1/usage",
+        "/mcp",
+    ]
+    .iter()
+    .any(|prefix| {
+        path == *prefix
+            || path
+                .strip_prefix(prefix)
+                .is_some_and(|suffix| suffix.starts_with('/'))
+    })
+}
 
 // PathAndQuery stores its query offset in a u16 and reserves the maximum as a sentinel.
 pub const MAX_URI_BYTES: usize = (u16::MAX - 1) as usize;
@@ -35,6 +262,69 @@ pub fn request_target(raw: &str) -> Option<PathAndQuery> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_authentication_uses_the_socket_and_dedicated_token_only() {
+        let guard = Admission {
+            allowed_hosts: vec![authority("proxy.invalid").unwrap()],
+            token: Some(ProxyToken::new(b"unit-test-token").unwrap()),
+            allow_unauthenticated: true,
+        };
+        let remote = Some("192.0.2.1:3100".parse().unwrap());
+        let mut headers = vec![
+            Header::from_bytes("Host", "proxy.invalid:8787").unwrap(),
+            Header::from_bytes("Authorization", "unit-test-token").unwrap(),
+            Header::from_bytes("X-Forwarded-For", "127.0.0.1").unwrap(),
+        ];
+        assert_eq!(
+            guard.check(&headers, remote, "/v1/models").unwrap_err().0,
+            401
+        );
+        headers.push(Header::from_bytes(TOKEN_HEADER, "short").unwrap());
+        assert_eq!(
+            guard.check(&headers, remote, "/v1/models").unwrap_err().0,
+            401
+        );
+        headers.pop();
+        headers.push(Header::from_bytes(TOKEN_HEADER, "unit-test-token").unwrap());
+        assert!(guard.check(&headers, remote, "/v1/models").is_ok());
+        assert_eq!(guard.check(&headers, None, "/livez").unwrap_err().0, 401);
+        headers.push(Header::from_bytes(TOKEN_HEADER, "unit-test-token").unwrap());
+        assert_eq!(
+            guard.check(&headers, remote, "/v1/models").unwrap_err().0,
+            401
+        );
+    }
+
+    #[test]
+    fn host_authorities_and_fetch_site_are_checked_strictly() {
+        let guard = Admission {
+            allowed_hosts: vec![authority("proxy.invalid:8787").unwrap()],
+            token: None,
+            allow_unauthenticated: false,
+        };
+        let local = Some("[::ffff:127.0.0.1]:3100".parse().unwrap());
+        for (host, status) in [
+            ("proxy.invalid:8787", None),
+            ("[::1]:8787", None),
+            ("proxy.invalid:8788", Some(421)),
+            ("localhost:8787/path", Some(421)),
+        ] {
+            let header = Header::from_bytes("Host", host).unwrap();
+            assert_eq!(
+                guard
+                    .check(&[header], local, "/stats")
+                    .err()
+                    .map(|(code, _)| code),
+                status
+            );
+        }
+        let headers = [
+            Header::from_bytes("Host", "localhost:8787").unwrap(),
+            Header::from_bytes("Sec-Fetch-Site", "same-site").unwrap(),
+        ];
+        assert_eq!(guard.check(&headers, local, "/stats").unwrap_err().0, 403);
+    }
 
     #[test]
     fn accepts_origin_paths_and_preserves_queries() {

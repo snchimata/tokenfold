@@ -50,6 +50,7 @@ pub struct ProxyConfig {
     pub queue_capacity: usize,
     pub upstream_agent: ureq::Agent,
     pub upstream: Upstream,
+    pub admission: guard::Admission,
     pub analytics: AnalyticsSettings,
     pub max_body_bytes: usize,
     pub compress: bool,
@@ -112,6 +113,9 @@ pub fn run(config: &ProxyConfig, server: &tiny_http::Server, stopping: &AtomicBo
                     Some("/livez" | "/readyz" | "/health")
                 )
                 && guard::request_target(request.url()).is_some()
+                && header_value(request.headers(), "content-length").is_none_or(|len| len == "0")
+                && header_value(request.headers(), "transfer-encoding").is_none()
+                && check_framing(request.headers()).is_ok()
             {
                 handle(config, request);
                 continue;
@@ -163,16 +167,27 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
         }
     };
 
+    if let Err((status, message)) =
+        config
+            .admission
+            .check(&headers, request.remote_addr().copied(), target.path())
+    {
+        // Don't solicit a body for a request rejected by admission policy.
+        // The transport may still drain unread data after sending the response.
+        let (_, response) = error_response(status, message);
+        let _ = request.respond(response);
+        return status;
+    }
     let mut ledger = None;
     let (status, resp) = match (method.clone(), target.path()) {
         (Method::Get, "/livez") => text_response(200, "ok"),
         (Method::Get, "/readyz") => json_response(
             200,
-            &json!({"ready": true, "upstream": config.upstream.to_string()}),
+            &json!({"ready": true, "upstream": config.upstream.host(), "version": env!("CARGO_PKG_VERSION")}),
         ),
         (Method::Get, "/health") => json_response(
             200,
-            &json!({"status": "ok", "upstream": config.upstream.to_string()}),
+            &json!({"status": "ok", "upstream": config.upstream.host(), "version": env!("CARGO_PKG_VERSION")}),
         ),
         (Method::Post, "/v1/compress") => {
             match read_body_or_refuse(&mut request, config.max_body_bytes) {
@@ -191,6 +206,7 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
             handle_retrieve_get(config, &headers, p)
         }
         (Method::Get, "/stats") => handle_stats(config, &url),
+        (_, path) if guard::control_path(path) => error_response(404, "unknown control route"),
         _ => match read_body_or_refuse(&mut request, config.max_body_bytes) {
             Ok(body) => handle_passthrough(config, method, &target, &headers, body, &mut ledger),
             Err(refusal) => refusal,
@@ -253,8 +269,8 @@ fn discard_body(request: &mut Request, max_bytes: usize) {
 ///
 /// An oversized body is only partly read before the 413, so the socket still holds unread bytes
 /// when the connection closes; that turns the 413 into a reset on the client, which cannot tell a
-/// refusal from a network fault. Draining what is left lets the refusal actually arrive. Bounded
-/// by the same limit, so an over-large body cannot cost unbounded work.
+/// refusal from a network fault. Draining here can help deliver the refusal. This explicit drain
+/// is bounded by the same limit; tiny_http may separately drain unread data on request drop.
 fn read_body_or_refuse(
     request: &mut Request,
     max_bytes: usize,
@@ -832,7 +848,11 @@ fn with_headers<B>(
 ) -> ureq::RequestBuilder<B> {
     for header in headers {
         let name = header.field.as_str().as_str();
-        if should_forward_header(name) && !name.eq_ignore_ascii_case("accept-encoding") {
+        let lower = name.to_ascii_lowercase();
+        if should_forward_header(name)
+            && !matches!(lower.as_str(), "accept-encoding" | "forwarded")
+            && !lower.starts_with("x-forwarded-")
+        {
             builder = builder.header(name, header.value.as_str());
         }
     }
