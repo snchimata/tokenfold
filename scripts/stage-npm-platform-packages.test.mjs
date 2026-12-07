@@ -27,7 +27,7 @@ async function fixture() {
     const archive = `${name.slice(0, name.length - ext.length)}.tar.gz`;
     const members = [`tokenfold${ext}`, `tokenfold-proxy${ext}`];
     for (const member of members) await writeFile(join(directory, member), `fixture:${name}:${member}`);
-    execFileSync("tar", ["-czf", join(assets, archive), ...members], { cwd: directory });
+    execFileSync("tar", ["-czf", `assets/${archive}`, ...members], { cwd: directory });
     const checksum = createHash("sha256").update(await readFile(join(assets, archive))).digest("hex");
     await writeFile(join(assets, `${archive}.sha256`), `${checksum}  ${archive}\n`);
   }
@@ -87,7 +87,7 @@ test("rejects a checksummed archive missing its proxy", async () => {
   try {
     const name = "tokenfold-aarch64-apple-darwin.tar.gz";
     const archive = join(assets, name);
-    execFileSync("tar", ["-czf", archive, "tokenfold"], { cwd: directory });
+    execFileSync("tar", ["-czf", `assets/${name}`, "tokenfold"], { cwd: directory });
     const checksum = createHash("sha256").update(await readFile(archive)).digest("hex");
     await writeFile(`${archive}.sha256`, `${checksum}  ${name}\n`);
     assert.throws(() => execFileSync(process.execPath, [script, version, assets, output], {

@@ -40,7 +40,8 @@ for (const [os, cpu, target] of packages) {
 
   const ext = os === "win32" ? ".exe" : "";
   const binaries = [`tokenfold${ext}`, `tokenfold-proxy${ext}`];
-  const members = execFileSync("tar", ["-tf", archive], { encoding: "utf8" }).trimEnd().split(/\r?\n/);
+  // GNU tar on Windows treats a drive-letter colon in -f as a remote archive.
+  const members = execFileSync("tar", ["-tf", archiveName], { cwd: assets, encoding: "utf8" }).trimEnd().split(/\r?\n/);
   if (members.sort().join("\n") !== [...binaries].sort().join("\n")) {
     throw new Error(`${archiveName}: archive must contain ${binaries.join(" and ")}`);
   }
@@ -51,7 +52,7 @@ for (const [os, cpu, target] of packages) {
     // Stream bytes to a fixed destination; do not let tar create paths or links.
     const file = await open(binary, "wx", 0o755);
     try {
-      execFileSync("tar", ["-xOf", archive, name], { stdio: ["ignore", file.fd, "inherit"] });
+      execFileSync("tar", ["-xOf", archiveName, name], { cwd: assets, stdio: ["ignore", file.fd, "inherit"] });
     } finally {
       await file.close();
     }
