@@ -433,6 +433,15 @@ rewriting or storing the input. Omit the filename to read from stdin.
 `tokenfold benchmark` includes format detection in its elapsed time when the
 format is automatic; pass an explicit `--format` to time compression without detection.
 
+Install an executable named `tokenfold-<name>` on your `PATH` to add a CLI
+command. For example, `tokenfold report-export --format csv` runs
+`tokenfold-report-export` with the same arguments and returns its exit code.
+Built-in commands and aliases always take priority. Use an executable file on
+Unix or a native `.exe` on Windows; batch files are not launched. Extensions
+inherit stdin, stdout, stderr, the environment, and the working directory.
+Install only extensions you trust. A missing extension is a usage error
+(exit 2); one that cannot start exits 126.
+
 `tokenfold wrap --store-originals -- cargo test` can shorten long logs while
 keeping the head and tail. When a Tokenfold filter truncates, the output includes a
 `tokenfold:retrieve` marker; pass its hash to `tokenfold retrieve <hash>` under

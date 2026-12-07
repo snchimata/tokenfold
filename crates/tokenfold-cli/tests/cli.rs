@@ -36,6 +36,166 @@ fn payload_path() -> String {
 }
 
 #[test]
+fn external_subcommands_dispatch_only_from_path_and_preserve_native_arguments_and_exit() {
+    let root = unique_temp_dir("cli_external");
+    let first = root.join("first entry");
+    let second = root.join("second");
+    let cwd = root.join("project");
+    for dir in [&first, &second, &cwd] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let executable = |name: &str| format!("tokenfold-{name}{}", std::env::consts::EXE_SUFFIX);
+    let fixture = root.join("extension.rs");
+    std::fs::write(
+        &fixture,
+        r#"
+use std::io::{Read, Write};
+fn main() {
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+
+    // Include the executable's directory so the parent can prove PATH ordering.
+    let argv0 = std::env::args_os().next().unwrap();
+    let dir = std::path::Path::new(&argv0).parent().unwrap().file_name().unwrap();
+    println!("{}", dir.to_str().unwrap());
+    let mut out = std::io::stdout().lock();
+    for arg in std::env::args_os().skip(1) {
+        #[cfg(unix)]
+        out.write_all(arg.as_os_str().as_bytes()).unwrap();
+        #[cfg(windows)]
+        out.write_all(arg.to_str().unwrap().as_bytes()).unwrap();
+        out.write_all(b"\n").unwrap();
+    }
+    let mut input = Vec::new();
+    std::io::stdin().read_to_end(&mut input).unwrap();
+    out.write_all(&input).unwrap();
+    out.flush().unwrap();
+    eprintln!("extension stderr");
+    std::process::exit(37);
+}"#,
+    )
+    .unwrap();
+    let binary = first.join(executable("demo-args"));
+    let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let compiled = Command::new(compiler)
+        .arg(&fixture)
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    for path in [
+        second.join(executable("demo-args")),
+        second.join(executable("broken")),
+        first.join(executable("detect")),
+        first.join(executable("config-typo")),
+        cwd.join(executable("not-on-path")),
+    ] {
+        std::fs::copy(&binary, path).unwrap();
+    }
+    let broken = first.join(executable("broken"));
+    std::fs::write(&broken, b"#!/no-such-tokenfold-fixture-interpreter\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = std::env::join_paths([&first, &second]).unwrap();
+    let command = || {
+        let mut command = Command::new(bin());
+        command.env("PATH", &path).current_dir(&cwd);
+        command
+    };
+    let mut run = command();
+    run.args([
+        "demo-args",
+        "--help",
+        "--disable",
+        "value with spaces",
+        "",
+        "雪",
+        "x&y",
+        "--",
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut expected = b"first entry\n--help\n--disable\nvalue with spaces\n\n".to_vec();
+    expected.extend("雪\nx&y\n--\n".as_bytes());
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        run.arg(std::ffi::OsString::from_vec(vec![0xff, b'!']));
+        expected.extend([0xff, b'!', b'\n']);
+    }
+    let mut child = run.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"stdin bytes\n")
+        .unwrap();
+    expected.extend(b"stdin bytes\n");
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(37),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, expected);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        "extension stderr"
+    );
+
+    let builtin = command().args(["detect", "--help"]).output().unwrap();
+    assert!(builtin.status.success());
+    assert!(String::from_utf8_lossy(&builtin.stdout).contains("Print the detected content kind"));
+    for args in [
+        &["not-on-path"][..],
+        &["path/demo-args"][..],
+        &["config", "typo"][..],
+    ] {
+        let output = command().args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("extension stderr"));
+    }
+    let broken = command().arg("broken").output().unwrap();
+    assert_eq!(broken.status.code(), Some(126));
+    assert!(broken.stdout.is_empty(), "did not try the next PATH entry");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let output = command()
+            .arg("demo-args")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(37));
+        assert_eq!(output.stdout, b"second\n");
+    }
+    #[cfg(windows)]
+    {
+        std::fs::write(
+            first.join("tokenfold-batch-only.cmd"),
+            "@echo must-not-run\r\n",
+        )
+        .unwrap();
+        let output = command().arg("batch-only").output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn detect_reports_router_classes_without_rewriting_input() {
     let cases: &[(&[u8], &str)] = &[
         (br#"{"records":[1,2]}"#, "json"),

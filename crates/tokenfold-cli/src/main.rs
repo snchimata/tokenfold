@@ -8,9 +8,10 @@ mod rtk;
 mod select_cmd;
 mod stats_cmd;
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
 use tokenfold_core::report::{
     CommandReport, PipelineReport, PipelineStageReport, RetrievalReport, TransformStatus,
 };
@@ -310,6 +311,8 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+    #[command(external_subcommand)]
+    External(Vec<OsString>),
 }
 
 #[derive(Subcommand)]
@@ -559,6 +562,7 @@ fn main() {
             ratio,
         } => cmd_output_savings(&global, baseline, shaped, ratio),
         Command::Learn { apply } => cmd_learn(&global, apply),
+        Command::External(argv) => Ok(run_extension(&argv)),
     };
     match result {
         Ok(code) => std::process::exit(code),
@@ -567,6 +571,78 @@ fn main() {
             std::process::exit(err.exit_code());
         }
     }
+}
+
+fn run_extension(argv: &[OsString]) -> i32 {
+    let (name, args) = argv
+        .split_first()
+        .expect("Clap supplies the subcommand name");
+    let Some(name) = name.to_str().filter(|name| {
+        name.as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    }) else {
+        Cli::command()
+            .error(
+                ErrorKind::InvalidSubcommand,
+                "invalid extension command name",
+            )
+            .exit();
+    };
+    let Some(path) = find_extension(name) else {
+        Cli::command()
+            .error(
+                ErrorKind::InvalidSubcommand,
+                format!("unrecognized subcommand '{name}'"),
+            )
+            .exit();
+    };
+    let mut child = std::process::Command::new(path);
+    child.args(args);
+    // Replacing this process on Unix also preserves termination by signal.
+    #[cfg(unix)]
+    let error = {
+        use std::os::unix::process::CommandExt;
+        child.exec()
+    };
+    #[cfg(not(unix))]
+    let error = match child.status() {
+        Ok(status) => return status.code().unwrap_or(1),
+        Err(error) => error,
+    };
+    eprintln!("error: could not start extension '{name}': {error}");
+    126
+}
+
+fn find_extension(name: &str) -> Option<PathBuf> {
+    let search = std::env::var_os("PATH")?;
+    // An explicit .exe on Windows avoids Command's implicit batch-file shell quoting.
+    let filename = format!("tokenfold-{name}{}", std::env::consts::EXE_SUFFIX);
+    std::env::split_paths(&search)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .find_map(|dir| {
+            let dir = if dir.is_absolute() {
+                dir
+            } else {
+                std::env::current_dir().ok()?.join(dir)
+            };
+            let candidate = dir.join(&filename);
+            if !candidate.is_absolute() {
+                return None;
+            }
+            let meta = candidate.metadata().ok()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o111 == 0 {
+                    return None;
+                }
+            }
+            meta.is_file().then_some(candidate)
+        })
 }
 
 fn overrides_for(
