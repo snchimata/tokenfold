@@ -2070,6 +2070,132 @@ fn fidelity_pruning_leaves_provider_turns_and_unsafe_numbers_inline() {
 }
 
 #[test]
+fn retrieval_ttl_flag_overrides_the_environment_and_trusted_config() {
+    let root = unique_temp_dir("retrieval_ttl_precedence");
+    std::fs::create_dir(&root).unwrap();
+    let config = root.join("config.toml");
+    let store = root.join("store");
+    std::fs::write(
+        &config,
+        "[retrieval]\nttl_seconds = 30\nstore_originals = true\n",
+    )
+    .unwrap();
+    let mut cmd = Command::new(bin());
+    let raw = br#"{"content":"this original is stored with explicit consent"}"#;
+    let mut child = cmd
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "compress",
+            "--retrieval-ttl-secs",
+            "90",
+            "--retrieval-store",
+        ])
+        .arg(&store)
+        .env("TOKENFOLD_RETRIEVAL_TTL_SECONDS", "60")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(raw).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let hash = tokenfold_core::retrieval_store::hex_sha256(raw);
+    let meta: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(store.join("default").join(format!("{hash}.meta.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(meta["ttl_seconds"], 90);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn retrieval_gc_erases_expired_bytes_but_still_reports_expiry() {
+    use tokenfold_core::retrieval_store::{RetrievalOutcome, RetrievalStore};
+    let root = unique_temp_dir("retrieval_cli_gc");
+    let store = RetrievalStore::filesystem(&root);
+    let expired = store.store(b"expired", "default", Some(0)).unwrap();
+    let retained = store.store(b"leased", "default", Some(0)).unwrap();
+    let live = store.store(b"still live", "default", Some(3600)).unwrap();
+    store
+        .acquire_lease(&retained.hash, "default", "test-holder", 3600)
+        .unwrap();
+    let gc = Command::new(bin())
+        .args(["--json", "retrieve", "gc", "--retrieval-store"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(
+        gc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gc.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&gc.stdout).unwrap();
+    assert_eq!(receipt["expired_removed"], 1);
+    assert_eq!(receipt["retained_protected"], 1);
+    assert!(
+        !root
+            .join("default")
+            .join(format!("{}.bin", expired.hash))
+            .exists()
+    );
+    let lookup = Command::new(bin())
+        .args(["retrieve", &expired.hash, "--retrieval-store"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_eq!(lookup.status.code(), Some(8));
+    assert!(lookup.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&lookup.stderr).contains("has expired"));
+    for (entry, content) in [
+        (retained, b"leased".as_slice()),
+        (live, b"still live".as_slice()),
+    ] {
+        assert_eq!(
+            store.retrieve(&entry.hash, "default"),
+            RetrievalOutcome::Found(content.to_vec())
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn retrieval_gc_does_not_follow_auto_discovered_project_settings() {
+    let project = unique_temp_dir("untrusted_retrieval_gc_config");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(
+        project.join("tokenfold.toml"),
+        "[retrieval]\nmax_store_bytes = 0\n",
+    )
+    .unwrap();
+    let root = project.join("store");
+    let store = tokenfold_core::retrieval_store::RetrievalStore::filesystem(&root);
+    let marker = store
+        .store(b"other application data", "default", None)
+        .unwrap();
+    let gc = Command::new(bin())
+        .current_dir(&project)
+        .env_remove("TOKENFOLD_CONFIG")
+        .args(["retrieve", "gc", "--retrieval-store"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_eq!(gc.status.code(), Some(5));
+    assert!(gc.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&gc.stderr).contains("auto-discovered project"));
+    assert!(matches!(
+        store.retrieve(&marker.hash, "default"),
+        tokenfold_core::retrieval_store::RetrievalOutcome::Found(_)
+    ));
+    std::fs::remove_dir_all(project).unwrap();
+}
+
+#[test]
 fn v2_missing_retrieval_reference_exits_eight() {
     let out = Command::new(bin())
         .args(["retrieve", &"a".repeat(64)])

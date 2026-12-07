@@ -64,6 +64,9 @@ struct Cli {
     representation: Representation,
     #[arg(long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
+    /// How long a newly stored original is retrievable, in seconds.
+    #[arg(long, global = true)]
+    retrieval_ttl_secs: Option<u64>,
     #[arg(long = "no-truncate", global = true, hide = true)]
     no_truncate: bool,
     #[command(subcommand)]
@@ -229,7 +232,7 @@ enum Command {
     /// Restore an original payload stored by `--store-originals` or recoverable lossy pruning.
     Retrieve {
         /// A raw SHA-256 hash, legacy `[tokenfold:retrieve ...]` marker, serialized JSON
-        /// `$tf_ref` marker, or `CompressionReport` path (reports without a hash are rejected).
+        /// `$tf_ref` marker, a `CompressionReport` path, or `gc` to collect the local store.
         reference: String,
         /// Namespace to look the hash up under; defaults to the resolved `[retrieval]`
         /// namespace, or the marker's embedded namespace when present.
@@ -330,6 +333,7 @@ struct GlobalFlags {
     disable: Vec<String>,
     representation: Representation,
     config: Option<PathBuf>,
+    retrieval_ttl_secs: Option<u64>,
     no_truncate: bool,
 }
 
@@ -346,6 +350,7 @@ impl GlobalFlags {
             disable: cli.disable.clone(),
             representation: cli.representation,
             config: cli.config.clone(),
+            retrieval_ttl_secs: cli.retrieval_ttl_secs,
             no_truncate: cli.no_truncate,
         }
     }
@@ -528,6 +533,7 @@ fn overrides_for(
         enable: global.enable.clone(),
         store_originals,
         retrieve_namespace,
+        retrieval_ttl_seconds: global.retrieval_ttl_secs,
     }
 }
 
@@ -2038,6 +2044,41 @@ fn cmd_retrieve(
 ) -> Result<i32, TokenFoldError> {
     let overrides = overrides_for(global, None, None, None, false, None);
     let resolved = config::resolve(&overrides, global.config.as_deref())?;
+    let open_store = || {
+        RetrievalStore::open(
+            &resolved.effective.retrieval_backend,
+            "sha256",
+            retrieval_store
+                .clone()
+                .or_else(|| resolved.effective.retrieval_store_path.clone()),
+        )
+    };
+    if reference == "gc" {
+        if namespace_flag.is_some() {
+            return Err(TokenFoldError::InvalidInput(
+                "retrieve gc operates on the whole store, not one namespace".into(),
+            ));
+        }
+        if resolved.project_retrieval_settings {
+            return Err(TokenFoldError::ConfigError(
+                "retrieve gc refuses auto-discovered project retrieval settings; pass a trusted --config".into(),
+            ));
+        }
+        let result = open_store()?.gc(resolved.effective.retrieval_max_store_bytes)?;
+        let text = if global.json {
+            format!("{}\n", json_pretty(&result)?)
+        } else {
+            format!(
+                "Expired originals removed: {}\nEvicted originals: {}\nExpired originals protected by leases: {}\nEviction candidates skipped (protected): {}\n",
+                result.expired_removed,
+                result.evicted_removed,
+                result.retained_protected,
+                result.eviction_skipped_protected,
+            )
+        };
+        write_payload(output.as_deref(), text.as_bytes())?;
+        return Ok(0);
+    }
 
     // A path to an existing `CompressionReport` JSON file: this pass's `RetrievalReport`
     // shape has no per-entry content hash, so there is nothing to recover from a report alone
@@ -2066,14 +2107,10 @@ fn cmd_retrieve(
     let parsed = tokenfold_core::retrieval_store::parse_retrieval_reference(&reference)?;
     let namespace = namespace_flag
         .or(parsed.namespace)
-        .unwrap_or(resolved.effective.retrieval_namespace);
+        .unwrap_or_else(|| resolved.effective.retrieval_namespace.clone());
     let hash = parsed.hash;
 
-    let store = tokenfold_core::retrieval_store::RetrievalStore::open(
-        &resolved.effective.retrieval_backend,
-        "sha256",
-        retrieval_store.or(resolved.effective.retrieval_store_path.clone()),
-    )?;
+    let store = open_store()?;
 
     match store.retrieve_with_metadata_authorized(
         &hash,

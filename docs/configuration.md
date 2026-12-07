@@ -341,6 +341,25 @@ size-evicted before its own TTL has actually elapsed, and it is removed normally
 passes. Upgrading therefore needs no migration step and no downtime — existing entries keep
 working.
 
+`--retrieval-ttl-secs` overrides `TOKENFOLD_RETRIEVAL_TTL_SECONDS` and
+`[retrieval].ttl_seconds` for new CLI originals; it does not grant consent to
+store anything. Marker-backed pruning and wrap truncation still enforce
+their minimum recoverable lifetime. Re-storing an existing original does not
+shorten an active lease or its existing expiry.
+
+`tokenfold retrieve gc` collects the entire configured store. Add
+`--retrieval-store PATH` to select its root or `--json` for the counts. This
+operation refuses retrieval settings found in an auto-discovered project
+file; pass `--config PATH` if you trust that file. GC respects live leases
+and the configured store-size cap. It removes expired original bytes and
+retains a metadata-only expiry record for seven days after collection, so
+authorized lookups still return `expired`, not `missing`, during that
+window. The record carries no content or strategy metadata and consumes no
+payload quota. Size eviction does not leave an expiry record.
+On a case-insensitive filesystem, use the directory's exact namespace
+spelling for allowlisted reads and new recoverable markers. A case alias
+does not grant access to another namespace.
+
 A **lease** is a durable promise that an entry stays retrievable until a given time, recorded
 in the entry's own metadata. This is what lets a reference outlive the process that created
 it: a second process running GC will not delete a leased entry, even one whose TTL has passed,

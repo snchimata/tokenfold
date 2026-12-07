@@ -95,6 +95,7 @@ pub struct CliOverrides {
     pub enable: Vec<String>,
     pub store_originals: bool,
     pub retrieve_namespace: Option<String>,
+    pub retrieval_ttl_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -272,7 +273,9 @@ pub fn resolve(
         "default".to_string()
     };
 
-    let retrieval_ttl_seconds = if let Some(raw) = env_string("TOKENFOLD_RETRIEVAL_TTL_SECONDS") {
+    let retrieval_ttl_seconds = if let Some(ttl) = overrides.retrieval_ttl_seconds {
+        Some(ttl)
+    } else if let Some(raw) = env_string("TOKENFOLD_RETRIEVAL_TTL_SECONDS") {
         Some(raw.trim().parse::<u64>().map_err(|_| {
             TokenFoldError::ConfigError(format!(
                 "invalid integer for TOKENFOLD_RETRIEVAL_TTL_SECONDS: {raw:?}"

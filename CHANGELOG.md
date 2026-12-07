@@ -14,6 +14,8 @@
   and wrap originals, without changing marker syntax or the CLI's restored bytes.
 - Restore complete JSON payloads and legacy wrap captures with the Rust marker resolver.
   It checks every original before returning a payload and reports the marker kind and count.
+- Add the CLI `--retrieval-ttl-secs` override and `tokenfold retrieve gc`.
+  GC removes expired bytes while retaining a bounded, metadata-only expiry record.
 - Validate proxy request targets before routing and reject invalid upstream base URLs at startup.
 - Return upstream error and redirect responses without following redirects, and record
   the original HTTP status in measurement events (schema 1.1; readers accept 1.x).
