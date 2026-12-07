@@ -16,6 +16,7 @@
     "attempt": { "type": "integer", "minimum": 1 },
     "model": { "$ref": "#/$defs/nullableModelResolution" },
     "policy_revision": { "type": ["string", "null"] },
+    "feature_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
     "estimator": { "$ref": "#/$defs/nullableEstimator" },
     "local_before_tokens": { "$ref": "#/$defs/nullableCount" },
     "local_after_tokens": { "$ref": "#/$defs/nullableCount" },

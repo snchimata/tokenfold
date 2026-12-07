@@ -39,7 +39,7 @@ use tokenfold_core::measurement::{
 };
 use tokenfold_core::report::{CompressionReport, TransformStatus};
 use tokenfold_core::retrieval_store::{
-    RetrievalOutcome, RetrievalStore, RetrievedOriginal, parse_retrieval_reference,
+    RetrievalOutcome, RetrievalStore, RetrievedOriginal, hex_sha256, parse_retrieval_reference,
 };
 use tokenfold_core::stats::{self, LedgerRecord, LedgerStore};
 use tokenfold_core::status::Status;
@@ -297,7 +297,7 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
         ),
         (Method::Get, "/health") => json_response(
             200,
-            &json!({"status": "ok", "upstream": config.upstream.display_host(), "version": env!("CARGO_PKG_VERSION")}),
+            &json!({"status": "ok", "upstream": config.upstream.display_host(), "version": env!("CARGO_PKG_VERSION"), "feature_digest": host_feature_digest(config)}),
         ),
         (Method::Post, "/v1/compress") => handle_compress(config, &headers, &body),
         (Method::Post, "/v1/retrieve") => handle_retrieve_post(config, &headers, &body),
@@ -507,6 +507,9 @@ fn handle_compress(
             let request_id = request_id_for(header_value(headers, "x-tokenfold-request-id"));
             for header in report_headers(&report, &request_id) {
                 resp.add_header(header);
+            }
+            if let Some(digest) = &report.feature_digest {
+                resp.add_header(feature_digest_header(digest));
             }
             if let Some(bypass) = report.bypass
                 && let Ok(header) = Header::from_bytes("X-TokenFold-Skip-Reason", bypass.reason)
@@ -725,6 +728,68 @@ fn original_storage_requested(headers: &[Header]) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("true"))
 }
 
+fn is_chat_route(route: &str) -> bool {
+    matches!(route, CHAT_COMPLETIONS_ROUTE | "/v1/messages")
+}
+
+fn observation_format(
+    config: &ProxyConfig,
+    route: &str,
+) -> Option<tokenfold_adapters::AdapterFormat> {
+    if is_chat_route(route) && config.observations.enabled {
+        format_for_route(route)
+    } else {
+        None
+    }
+}
+
+fn host_feature_digest(config: &ProxyConfig) -> String {
+    forwarding_feature_digest(
+        config,
+        config.preset,
+        config.target_tokens,
+        CHAT_COMPLETIONS_ROUTE,
+        false,
+        false,
+    )
+}
+
+fn forwarding_feature_digest(
+    config: &ProxyConfig,
+    preset: Preset,
+    target: Option<usize>,
+    route: &str,
+    bypassed: bool,
+    storage_requested: bool,
+) -> String {
+    let (mode, observation) = if !config.compress {
+        ("disabled", None)
+    } else if bypassed {
+        ("client_bypass", None)
+    } else if observation_format(config, route).is_some() {
+        (
+            "observation",
+            Some((
+                OBSERVATION_POLICY_REVISION,
+                config.observations.min_content_tokens,
+            )),
+        )
+    } else if is_chat_route(route) {
+        ("compression", None)
+    } else {
+        ("redaction_only", None)
+    };
+    let policy = compression_builder(config, preset, target)
+        .store_originals(mode == "compression" && storage_requested)
+        .build()
+        .expect("the proxy validates its host compressor controls at startup");
+    let digest = tokenfold_core::features::snapshot(&policy).feature_digest;
+    // This describes the route's admitted policy, not runtime switches based on body or outcome.
+    let snapshot = serde_json::to_vec(&("proxy-feature-policy:1", digest, mode, observation))
+        .expect("the proxy feature snapshot is JSON-compatible");
+    hex_sha256(&snapshot)
+}
+
 /// Wires the `X-TokenFold-Store-Originals` (enable storage) and `X-TokenFold-Retrieve-Store`
 /// (namespace/scope) request headers into a policy builder, so a per-request opt-in to the
 /// retrieval store works on both `/v1/compress` (via `build_policy`) and provider passthrough
@@ -801,7 +866,7 @@ fn handle_passthrough(
         header_value(headers, "x-tokenfold-bypass").is_some_and(|v| v.eq_ignore_ascii_case("true"));
     let route = target.path();
     // A messages array alone doesn't authorize rewriting a generic upstream route.
-    let chat_route = matches!(route, CHAT_COMPLETIONS_ROUTE | "/v1/messages");
+    let chat_route = is_chat_route(route);
     // Encoded bodies are opaque. A missing body on a probe or other bodyless request
     // is not a truncated JSON document.
     let original_shape = (!encoded).then(|| request_shape(&body));
@@ -846,12 +911,7 @@ fn handle_passthrough(
         // when switched on. Both conditions matter: dropping the second would silently remove the
         // pre-existing chat/completions compression, and dropping the first would let a body-sniffing
         // rewrite of an unvalidated route.
-        let observation_format = if chat_route && config.observations.enabled {
-            format_for_route(route)
-        } else {
-            None
-        };
-        if let Some(format) = observation_format {
+        if let Some(format) = observation_format(config, route) {
             // Core's transforms apply to eligible tool results and explicitly approved role
             // text; the provider envelope is never folded. The adapter requires an already-redacted
             // baseline, including when host policy forbids all optional transforms.
@@ -985,7 +1045,18 @@ fn handle_passthrough(
 
     let client_request_id = header_value(headers, "x-tokenfold-request-id");
     let request_id = request_id_for(client_request_id);
-    let spec = measurement_spec(
+    let feature_digest = forwarding_feature_digest(
+        config,
+        preset,
+        target_tokens,
+        route,
+        bypassed,
+        original_storage_requested(headers),
+    );
+    if let Some(report) = &mut report {
+        report.feature_digest = Some(feature_digest.clone());
+    }
+    let mut spec = measurement_spec(
         &request_id,
         headers,
         shape.model.as_deref(),
@@ -993,6 +1064,7 @@ fn handle_passthrough(
         transform_micros,
         observation.as_ref(),
     );
+    spec.feature_digest = Some(feature_digest.clone());
     *accounting = ledger.zip(estimated_before).map(|(store, before)| {
         // Client-supplied values never become raw IDs in persistent telemetry.
         let id = client_request_id
@@ -1068,6 +1140,7 @@ fn handle_passthrough(
                 }
             }
         };
+    response.add_header(feature_digest_header(&feature_digest));
     if let Some(reason) = skip_reason {
         response.add_header(Header::from_bytes("X-TokenFold-Skip-Reason", reason).unwrap());
     }
@@ -1597,11 +1670,17 @@ fn handle_stats(config: &ProxyConfig, url: &str) -> (u16, Response<BodyReader>) 
     if let Some(window) = window {
         summary.window = window;
     }
-    let value = serde_json::to_value(&summary).unwrap_or_default();
+    let mut value = serde_json::to_value(&summary).unwrap_or_default();
+    value["feature_digest"] = host_feature_digest(config).into();
     json_response(200, &value)
 }
 
 // ---- shared response/report helpers ----
+
+fn feature_digest_header(digest: &str) -> Header {
+    Header::from_bytes("X-TokenFold-Feature-Digest", digest)
+        .expect("a feature digest is safe ASCII")
+}
 
 fn json_response(status: u16, value: &Value) -> (u16, Response<BodyReader>) {
     let bytes = serde_json::to_vec(value).unwrap_or_default();

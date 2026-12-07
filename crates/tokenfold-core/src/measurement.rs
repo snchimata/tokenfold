@@ -208,6 +208,9 @@ pub struct MeasurementSpec {
     /// Identity of the local policy applied to this attempt (e.g. the applied transform
     /// versions); `null` when no local transform ran.
     pub policy_revision: Option<String>,
+    /// Requested feature policy, even when no transform ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feature_digest: Option<String>,
     pub estimator: Option<EstimatorInfo>,
     pub local_before_tokens: Option<usize>,
     pub local_after_tokens: Option<usize>,
@@ -225,6 +228,7 @@ impl MeasurementSpec {
             attempt: 1,
             model: None,
             policy_revision: None,
+            feature_digest: None,
             estimator: None,
             local_before_tokens: None,
             local_after_tokens: None,
@@ -253,6 +257,7 @@ impl MeasurementSpec {
             attempt: self.attempt,
             model: self.model.clone(),
             policy_revision: self.policy_revision.clone(),
+            feature_digest: self.feature_digest.clone(),
             estimator: self.estimator.clone(),
             local_before_tokens: self.local_before_tokens,
             local_after_tokens: self.local_after_tokens,
@@ -277,6 +282,8 @@ pub struct MeasurementEvent {
     pub attempt: u32,
     pub model: Option<ModelResolution>,
     pub policy_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feature_digest: Option<String>,
     pub estimator: Option<EstimatorInfo>,
     pub local_before_tokens: Option<usize>,
     pub local_after_tokens: Option<usize>,
@@ -768,13 +775,17 @@ mod tests {
         let mut spec = spec();
         spec.upstream_status = Some(200);
         spec.auth_kind = Some(AuthKind::Bearer);
+        let digest = "01".repeat(32);
+        spec.feature_digest = Some(digest.clone());
         let body = br#"{"usage":{"input_tokens":11,"output_tokens":7,"cache_read_input_tokens":5,"cache_creation_input_tokens":10,"cache_creation":{"ephemeral_1h_input_tokens":7}}}"#;
         let (_, events) = forward(body, spec);
         let line = format_event_line(&events[0]).unwrap();
         let json = line.strip_prefix("tokenfold.measurement ").unwrap();
         let fixture = include_str!("../../../tests/fixtures/measurement_event_v1_1.json");
-        assert_eq!(parse_event(fixture).unwrap(), events[0]);
-        let expected: Value = serde_json::from_str(fixture).unwrap();
+        assert_eq!(parse_event(fixture).unwrap().feature_digest, None);
+        assert_eq!(parse_event(json).unwrap(), events[0]);
+        let mut expected: Value = serde_json::from_str(fixture).unwrap();
+        expected["feature_digest"] = digest.into();
         assert_eq!(serde_json::from_str::<Value>(json).unwrap(), expected);
         let schema: Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/measurement_event_v1_1.schema.json"

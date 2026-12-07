@@ -607,6 +607,40 @@ fn livez_and_health_respond_ok() {
     assert_eq!(details["version"], env!("CARGO_PKG_VERSION"));
 }
 
+fn host_feature_digest(proxy: &ProxyProcess) -> String {
+    let get = |path| {
+        let response = ureq::get(proxy.url(path)).call().unwrap();
+        let details: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+        details["feature_digest"].clone()
+    };
+    let health = get("/health");
+    assert_eq!(get("/stats?window=1d"), health);
+    let digest = health.as_str().expect("proxy feature digest");
+    assert_eq!(digest.len(), 64);
+    assert!(
+        digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    digest.to_owned()
+}
+
+#[test]
+fn proxy_feature_digest_tracks_host_policy_not_upstream() {
+    let digest =
+        |upstream, flags: &[&str]| host_feature_digest(&ProxyProcess::start(upstream, flags));
+    let default = digest("https://example.invalid/base", &[]);
+    assert_eq!(default, digest("https://different.invalid/elsewhere", &[]));
+    assert_ne!(
+        default,
+        digest("https://example.invalid", &["--no-compress"])
+    );
+    assert_ne!(
+        default,
+        digest("https://example.invalid", &["--observations"])
+    );
+}
+
 #[test]
 fn health_and_startup_hide_a_secret_shaped_upstream_host() {
     let key = "sk-proj-synthetic-health-host-not-a-key";
@@ -633,6 +667,7 @@ fn compress_route_shrinks_repetitive_content_and_reports_savings() {
         .unwrap();
     assert_eq!(response.status(), 200);
     assert!(response.headers().get("x-tokenfold-status").is_some());
+    let digest = response.headers()["x-tokenfold-feature-digest"].clone();
     let mut response = response;
     let mut text = String::new();
     response
@@ -642,6 +677,10 @@ fn compress_route_shrinks_repetitive_content_and_reports_savings() {
         .unwrap();
     let value: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert!(value.get("report").is_some());
+    assert_eq!(
+        value["report"]["feature_digest"].as_str(),
+        digest.to_str().ok()
+    );
 }
 
 #[test]
@@ -783,6 +822,7 @@ fn request_policy_headers_change_provider_receipt_but_do_not_leave_proxy() {
         received
     });
     let raw = br#"{ "messages" : [ { "role" : "user", "content" : "do not change the user message" } ] }"#;
+    let mut digests = Vec::new();
     for (target, status) in [("1", "passthrough"), ("14", "compressed")] {
         let response = ureq::post(proxy.url("/v1/chat/completions"))
             .header("Content-Type", "application/json")
@@ -792,7 +832,20 @@ fn request_policy_headers_change_provider_receipt_but_do_not_leave_proxy() {
             .unwrap();
         assert_eq!(response.headers()["x-tokenfold-preset"], "aggressive");
         assert_eq!(response.headers()["x-tokenfold-status"], status);
+        digests.push(
+            response.headers()["x-tokenfold-feature-digest"]
+                .to_str()
+                .unwrap()
+                .to_owned(),
+        );
     }
+    assert_ne!(
+        digests[0], digests[1],
+        "target overrides are part of policy"
+    );
+    let events = wait_for_events(&proxy, 2);
+    assert_eq!(events[0].feature_digest.as_ref(), Some(&digests[0]));
+    assert_eq!(events[1].feature_digest.as_ref(), Some(&digests[1]));
     let received = handled.join().unwrap();
     assert_eq!(received[0], raw);
     assert!(received[1].len() < raw.len());
@@ -995,10 +1048,21 @@ fn enabling_observations_shrinks_only_the_tool_result() {
     let baseline = chat_with_one_tool_result();
     let raw_body = serde_json::to_vec(&baseline).unwrap();
 
-    let _ = ureq::post(proxy.url("/v1/chat/completions"))
+    let response = ureq::post(proxy.url("/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .send(&raw_body[..])
         .unwrap();
+    let expected = host_feature_digest(&proxy);
+    assert_eq!(
+        response.headers()["x-tokenfold-feature-digest"]
+            .to_str()
+            .unwrap(),
+        expected
+    );
+    assert_eq!(
+        wait_for_events(&proxy, 1)[0].feature_digest.as_deref(),
+        Some(expected.as_str())
+    );
 
     let forwarded = received.lock().unwrap().clone();
     assert!(
@@ -2034,6 +2098,7 @@ fn content_encoded_requests_are_forwarded_without_inspection() {
     let event = wait_for_events(&proxy, 1).remove(0);
     assert!(event.model.is_none());
     assert!(event.local_before_tokens.is_none());
+    assert_eq!(event.feature_digest, Some(host_feature_digest(&proxy)));
     let row: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
     assert_eq!(row["bypass_reason"], "content_encoding");
@@ -2123,6 +2188,14 @@ fn passthrough_bypass_header_skips_compression() {
         .unwrap();
     assert_eq!(response.status(), 200);
     assert!(response.headers().get("x-tokenfold-status").is_none());
+    let digest = response.headers()["x-tokenfold-feature-digest"]
+        .to_str()
+        .unwrap();
+    assert_ne!(digest, host_feature_digest(&proxy));
+    assert_eq!(
+        wait_for_events(&proxy, 1)[0].feature_digest.as_deref(),
+        Some(digest)
+    );
 
     thread::sleep(Duration::from_millis(100));
     assert_eq!(*received.lock().unwrap(), raw);
@@ -3172,11 +3245,18 @@ fn streamed_sse_usage_emits_exactly_one_measurement_event() {
         "data: [DONE]\n\n",
     ]);
     let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), &[]);
+    let expected = host_feature_digest(&proxy);
     let response = ureq::post(proxy.url("/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .header("X-TokenFold-Session-Id", "sess-abc")
         .send(&chat_request("gpt-4o-mini", true))
         .unwrap();
+    assert_eq!(
+        response.headers()["x-tokenfold-feature-digest"]
+            .to_str()
+            .unwrap(),
+        expected
+    );
     let text = body_text(response);
     assert!(
         text.contains("data: [DONE]"),
@@ -3190,6 +3270,7 @@ fn streamed_sse_usage_emits_exactly_one_measurement_event() {
         "one terminal event per attempt, got {events:?}"
     );
     let event = &events[0];
+    assert_eq!(event.feature_digest.as_deref(), Some(expected.as_str()));
     assert_eq!(event.completion, CompletionState::Completed);
     assert_eq!(event.usage_disposition, UsageDisposition::Reported);
     // The repeated cumulative snapshot is merged, never summed.
@@ -3383,6 +3464,7 @@ fn an_upstream_connect_failure_still_emits_one_terminal_event() {
 
     let events = wait_for_events(&proxy, 1);
     assert_eq!(events.len(), 1);
+    assert_eq!(events[0].feature_digest, Some(host_feature_digest(&proxy)));
     assert_eq!(events[0].completion, CompletionState::Failed);
     assert_eq!(events[0].upstream_status, None);
     assert_eq!(events[0].usage_disposition, UsageDisposition::Absent);

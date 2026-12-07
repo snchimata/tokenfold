@@ -329,6 +329,14 @@ Set `X-TokenFold-Preset` (`conservative`, `balanced`, or `aggressive`) or
 headers override the proxy defaults but never reach the provider. Explicit
 `preset` and `target_tokens` fields on `/v1/compress` take precedence over them.
 An effective control header must contain a single valid value.
+
+`/health` and `/stats` expose the same `feature_digest` for the host's default
+Chat Completions forwarding policy. Forwarded responses carry
+`X-TokenFold-Feature-Digest`; compare it with `feature_digest` in the terminal
+measurement event. Request overrides and the client bypass can change that
+digest. Payloads and upstream outcomes do not. The local `/v1/compress` route
+uses the digest from its own compression receipt in the same response header.
+
 Requests must use a slash-prefixed path and an optional query; ambiguous paths
 return HTTP 400.
 SSE responses stream through unbuffered with a whole-exchange

@@ -172,6 +172,14 @@ def test_measurement_retains_an_exact_large_python_integer():
     assert tokenfold.parse_measurement_event(json.dumps(event).encode())["local_before_tokens"] == 9007199254740993
 
 
+def test_measurement_feature_digest_is_additive():
+    fixture = (FIXTURES / "measurement_event_v1_1.json").read_bytes()
+    assert "feature_digest" not in tokenfold.parse_measurement_event(fixture)
+    event = json.loads(fixture)
+    event["feature_digest"] = "01" * 32
+    assert tokenfold.parse_measurement_event(json.dumps(event).encode())["feature_digest"] == event["feature_digest"]
+
+
 def test_compression_admission_quota_keeps_rows_inline(tmp_path):
     source = (Path(__file__).parents[1] / "examples" / "incident_feed.json").read_bytes()
     pruning = tokenfold.PruningPolicy(keep_ratio=0.05, retrieval_store=tmp_path, retrieval_namespace="quota")

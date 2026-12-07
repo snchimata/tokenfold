@@ -26,3 +26,10 @@ test("measurements never silently round a native token count", () => {
   assert.equal(tokenfold.parseMeasurementEvent(event("9007199254740991")).local_before_tokens, Number.MAX_SAFE_INTEGER);
   assert.throws(() => tokenfold.parseMeasurementEvent(event("9007199254740993")), tokenfold.InvalidInputError);
 });
+
+test("measurement feature digests are additive in 1.1", async () => {
+  const fixture = await readFile(new URL("../../../tests/fixtures/measurement_event_v1_1.json", import.meta.url));
+  assert.equal(Object.hasOwn(tokenfold.parseMeasurementEvent(fixture), "feature_digest"), false);
+  const digest = "01".repeat(32);
+  assert.equal(tokenfold.parseMeasurementEvent(JSON.stringify({ ...JSON.parse(fixture), feature_digest: digest })).feature_digest, digest);
+});

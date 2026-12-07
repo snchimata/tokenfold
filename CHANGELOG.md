@@ -23,6 +23,8 @@
   `tokenfold config show`.
 - Show selected and blocked compression features with `tokenfold features status --json`.
   Compression receipts carry a portable digest of the requested feature policy.
+- Report the proxy's default forwarding feature digest through `/health` and `/stats`.
+  Forwarding attempts carry their own digest in the response header and terminal measurement.
 - Validate proxy request targets before routing and reject invalid upstream base URLs at startup.
 - Return upstream error and redirect responses without following redirects, and record
   the original HTTP status in measurement events (schema 1.1; readers accept 1.x).
