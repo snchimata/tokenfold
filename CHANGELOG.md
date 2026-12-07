@@ -10,6 +10,8 @@
   pruning. Unrecoverable pruning needs separate CLI consent and is refused by MCP and the proxy.
   Hard targets suppress output and evidence unless met with an exact count. Native receipts
   add the authorized fidelity in schema 2.2.
+- Report the producing strategy and version on successful retrieval of reversible pruning
+  and wrap originals, without changing marker syntax or the CLI's restored bytes.
 - Validate proxy request targets before routing and reject invalid upstream base URLs at startup.
 - Return upstream error and redirect responses without following redirects, and record
   the original HTTP status in measurement events (schema 1.1; readers accept 1.x).

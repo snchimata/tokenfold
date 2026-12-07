@@ -36,7 +36,7 @@ use tokenfold_core::measurement::{
 };
 use tokenfold_core::report::{CompressionReport, TransformStatus};
 use tokenfold_core::retrieval_store::{
-    RetrievalOutcome, RetrievalStore, parse_retrieval_reference,
+    RetrievalOutcome, RetrievalStore, RetrievedOriginal, parse_retrieval_reference,
 };
 use tokenfold_core::stats::{self, LedgerRecord, LedgerStore};
 use tokenfold_core::status::Status;
@@ -1415,14 +1415,15 @@ fn resolve_retrieve_reference(
 /// `source` is honestly `"proxy_store"`: this is the proxy's own retrieval store, not the MCP
 /// server's. `found` is `200`; `missing`/`expired` are non-200 (`404`/`410`) so a caller never
 /// has to inspect the body to tell success from absence.
-fn retrieve_response(outcome: RetrievalOutcome) -> (u16, Response<BodyReader>) {
+fn retrieve_response(outcome: RetrievalOutcome<RetrievedOriginal>) -> (u16, Response<BodyReader>) {
     match outcome {
-        RetrievalOutcome::Found(bytes) => json_response(
+        RetrievalOutcome::Found(entry) => json_response(
             200,
             &json!({
                 "status": "found",
                 "source": "proxy_store",
-                "content": String::from_utf8_lossy(&bytes).into_owned(),
+                "content": String::from_utf8_lossy(&entry.bytes).into_owned(),
+                "strategies": entry.strategies,
             }),
         ),
         RetrievalOutcome::Missing => {
@@ -1470,7 +1471,7 @@ fn handle_retrieve_post(
         Ok(store) => store,
         Err(message) => return error_response(500, &message),
     };
-    retrieve_response(store.retrieve_authorized(
+    retrieve_response(store.retrieve_with_metadata_authorized(
         &hash,
         &namespace,
         &authorized_namespaces_from_env(),
@@ -1493,7 +1494,7 @@ fn handle_retrieve_get(
         Ok(store) => store,
         Err(message) => return error_response(500, &message),
     };
-    retrieve_response(store.retrieve_authorized(
+    retrieve_response(store.retrieve_with_metadata_authorized(
         &hash,
         &namespace,
         &authorized_namespaces_from_env(),

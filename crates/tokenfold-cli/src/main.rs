@@ -14,7 +14,7 @@ use clap::{Parser, Subcommand};
 use tokenfold_core::report::{
     CommandReport, PipelineReport, PipelineStageReport, RetrievalReport, TransformStatus,
 };
-use tokenfold_core::retrieval_store::{RetrievalMarker, RetrievalStore};
+use tokenfold_core::retrieval_store::{RetrievalMarker, RetrievalStore, RetrievalStrategy};
 use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TiktokenEstimator, TokenEstimator};
 use tokenfold_core::{
     CompressionInput, CompressionPolicy, Fidelity, InputFormat, Representation, TokenFoldError,
@@ -1231,9 +1231,10 @@ fn stored_wrap_truncation(
     );
     // The store screens the entire raw original before creating any files, including the omitted bytes.
     let marker = store
-        .store_batch_within_until(
+        .store_batch_with_strategy_until(
             &[(raw, namespace.as_str(), Some(ttl))],
             config.retrieval_max_store_bytes,
+            Some(&RetrievalStrategy::new("wrap_truncation", "1.0.0")),
             expired,
         )
         .ok()??
@@ -2074,14 +2075,23 @@ fn cmd_retrieve(
         retrieval_store.or(resolved.effective.retrieval_store_path.clone()),
     )?;
 
-    match store.retrieve_authorized(
+    match store.retrieve_with_metadata_authorized(
         &hash,
         &namespace,
         &resolved.effective.retrieval_authorized_namespaces,
         resolved.effective.retrieval_max_restore_bytes,
     ) {
-        tokenfold_core::retrieval_store::RetrievalOutcome::Found(bytes) => {
-            write_payload(output.as_deref(), &bytes)?;
+        tokenfold_core::retrieval_store::RetrievalOutcome::Found(entry) => {
+            write_payload(output.as_deref(), &entry.bytes)?;
+            if global.json {
+                eprintln!(
+                    "{}",
+                    json_pretty(&serde_json::json!({
+                        "status": "found",
+                        "strategies": entry.strategies,
+                    }))?
+                );
+            }
             Ok(0)
         }
         tokenfold_core::retrieval_store::RetrievalOutcome::Missing => {

@@ -1560,6 +1560,21 @@ limit = 12
         .unwrap();
     assert!(restored.status.success());
     assert_eq!(restored.stdout, clean.as_bytes());
+    let strategy = Command::new(bin())
+        .current_dir(&root)
+        .args(["--json", "retrieve", "--config"])
+        .arg(&config)
+        .arg(marker)
+        .output()
+        .unwrap();
+    assert!(strategy.status.success());
+    assert_eq!(strategy.stdout, clean.as_bytes());
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&strategy.stderr).expect("wrap marker must report its producer");
+    assert_eq!(
+        receipt["strategies"],
+        serde_json::json!([{"id":"wrap_truncation","version":"1.0.0"}])
+    );
     assert_eq!(
         std::fs::read_dir(store.join("wrap-test")).unwrap().count(),
         2

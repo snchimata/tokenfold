@@ -751,6 +751,10 @@ fn tools_call_retrieve_explicit_namespace_overrides_json_marker_namespace() {
         responses[0]["result"]["structuredContent"]["content"],
         String::from_utf8_lossy(payload).into_owned()
     );
+    assert_eq!(
+        responses[0]["result"]["structuredContent"]["strategies"],
+        serde_json::json!([])
+    );
     std::fs::remove_dir_all(&store_path).ok();
 }
 
@@ -838,7 +842,18 @@ fn tools_call_retrieve_still_serves_an_authorized_namespace() {
     let store_path = unique_temp_path("retrieve_authorized_ok");
     let payload = b"my own recoverable original";
     let store = tokenfold_core::retrieval_store::RetrievalStore::filesystem(&store_path);
-    let stored = store.store(payload, "mine", None).unwrap();
+    let strategy = tokenfold_core::retrieval_store::RetrievalStrategy::new("json_prune", "1.0.0");
+    let stored = store
+        .store_batch_with_strategy_until(
+            &[(payload.as_slice(), "mine", None)],
+            None,
+            Some(&strategy),
+            || false,
+        )
+        .unwrap()
+        .unwrap()
+        .pop()
+        .unwrap();
 
     let request = serde_json::json!({
         "jsonrpc": "2.0",
@@ -859,10 +874,12 @@ fn tools_call_retrieve_still_serves_an_authorized_namespace() {
             ("TOKENFOLD_RETRIEVAL_AUTHORIZED_NAMESPACES", "mine,spare"),
         ],
     );
+    let response = &responses[0]["result"]["structuredContent"];
     assert_eq!(
-        responses[0]["result"]["structuredContent"]["content"],
+        response["content"],
         String::from_utf8_lossy(payload).into_owned()
     );
+    assert_eq!(response["strategies"], serde_json::json!([strategy]));
     std::fs::remove_dir_all(&store_path).ok();
 }
 

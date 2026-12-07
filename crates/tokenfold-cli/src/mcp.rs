@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use tokenfold_core::config::{AnalyticsSettings, CompressorControls, PolicySection};
 use tokenfold_core::report::CompressionReport;
 use tokenfold_core::retrieval_store::{
-    RetrievalOutcome, RetrievalStore, parse_retrieval_reference,
+    RetrievalOutcome, RetrievalStore, RetrievedOriginal, parse_retrieval_reference,
 };
 use tokenfold_core::stats;
 use tokenfold_core::{
@@ -584,12 +584,14 @@ fn run_retrieve(arguments: &Value) -> Result<Value, String> {
         .unwrap_or_else(|| "default".to_string());
 
     let store = retrieval_store_from_env()?;
-    Ok(retrieve_outcome_to_value(store.retrieve_authorized(
-        &reference.hash,
-        &namespace,
-        &authorized_namespaces_from_env(),
-        max_restore_bytes_from_env()?,
-    )))
+    Ok(retrieve_outcome_to_value(
+        store.retrieve_with_metadata_authorized(
+            &reference.hash,
+            &namespace,
+            &authorized_namespaces_from_env(),
+            max_restore_bytes_from_env()?,
+        ),
+    ))
 }
 
 // Publication is a host decision. A model cannot enumerate arbitrary store contents or
@@ -712,12 +714,13 @@ fn max_restore_bytes_from_env() -> Result<Option<usize>, String> {
 
 /// `source` is honestly always `"local_mcp"`: this tool only ever reads the local retrieval
 /// store, never a proxy-side one.
-fn retrieve_outcome_to_value(outcome: RetrievalOutcome) -> Value {
+fn retrieve_outcome_to_value(outcome: RetrievalOutcome<RetrievedOriginal>) -> Value {
     match outcome {
-        RetrievalOutcome::Found(bytes) => json!({
+        RetrievalOutcome::Found(entry) => json!({
             "status": "found",
             "source": "local_mcp",
-            "content": String::from_utf8_lossy(&bytes).into_owned(),
+            "content": String::from_utf8_lossy(&entry.bytes).into_owned(),
+            "strategies": entry.strategies,
         }),
         RetrievalOutcome::Missing => json!({"status": "missing", "source": "local_mcp"}),
         RetrievalOutcome::Expired => json!({"status": "expired", "source": "local_mcp"}),

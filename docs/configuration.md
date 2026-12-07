@@ -304,6 +304,19 @@ recovered context, so the budget refuses rather than cuts.
 Authorization is evaluated before the budget, so an unauthorized caller never learns an
 entry's size.
 
+### Retrieval strategy metadata
+
+Successful HTTP and MCP retrievals include a `strategies` array of
+`{"id":"json_prune","version":"1.0.0"}`-style records. For the CLI, use
+`tokenfold --json retrieve <hash-or-marker>` to write the same metadata to
+stderr. Restored bytes still go to stdout or `--output` unchanged.
+
+Older originals with no recorded strategy return an empty array. Identical
+bytes in the same namespace share a hash, so one original may list more than
+one known producer. A refusal, expired entry or missing entry does not expose
+strategy metadata. Upgrade all writers sharing a store before relying on
+provenance; older writers may drop the new field when updating metadata.
+
 ### Leases and store upgrades
 
 `RetrievalStore` metadata is versioned. An entry written before versioning existed carries no

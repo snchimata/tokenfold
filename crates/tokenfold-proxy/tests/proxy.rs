@@ -1363,6 +1363,10 @@ fn reversible_proxy_fidelity_only_publishes_retrievable_markers_with_consent() {
         .unwrap();
     let body: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
     assert_eq!(body["content"], original["rows"][index].to_string());
+    assert_eq!(
+        body["strategies"],
+        serde_json::json!([{"id":"json_prune","version":"1.0.0"}])
+    );
 }
 
 #[test]

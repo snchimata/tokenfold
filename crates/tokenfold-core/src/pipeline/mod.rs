@@ -15,7 +15,7 @@ use crate::report::{
     PruningReport, QualityReport, RetrievalReport, Severity, SkippedReason, TransformReport,
     TransformStatus, Warning, WarningCode,
 };
-use crate::retrieval_store::{self, RetrievalStore};
+use crate::retrieval_store::{self, RetrievalStore, RetrievalStrategy};
 use crate::safety;
 use crate::status::Status;
 use crate::token_estimator::TokenEstimator;
@@ -1482,9 +1482,15 @@ fn apply_lossy_reduction(
             return Ok(deadline_hit());
         }
         let stored = store.as_ref().map(|store| {
-            store.store_batch_within_until(&entries, policy.retrieval_max_store_bytes, || {
-                deadline.expired()
-            })
+            store.store_batch_with_strategy_until(
+                &entries,
+                policy.retrieval_max_store_bytes,
+                Some(&RetrievalStrategy::new(
+                    transforms::json_prune::TRANSFORM_ID,
+                    transforms::json_prune::TRANSFORM_VERSION,
+                )),
+                || deadline.expired(),
+            )
         });
         if matches!(stored, Some(Ok(None))) {
             return Ok(deadline_hit());

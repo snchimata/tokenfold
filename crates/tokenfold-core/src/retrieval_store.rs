@@ -124,11 +124,34 @@ fn extract_marker_field(marker: &str, field: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
+/// The producer recorded by a trusted writer, never inferred from reference text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetrievalStrategy {
+    pub id: String,
+    pub version: String,
+}
+
+impl RetrievalStrategy {
+    pub fn new(id: &str, version: &str) -> Self {
+        Self {
+            id: id.into(),
+            version: version.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetrievedOriginal {
+    pub bytes: Vec<u8>,
+    /// Known producers of these bytes; empty for legacy or untyped writes.
+    pub strategies: Vec<RetrievalStrategy>,
+}
+
 /// Result of a retrieval lookup. Deliberately has no "partial" variant: a caller either gets
 /// the exact original bytes back, or an explicit reason it did not.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RetrievalOutcome {
-    Found(Vec<u8>),
+pub enum RetrievalOutcome<T = Vec<u8>> {
+    Found(T),
     Missing,
     Expired,
     /// The caller asked for a namespace it is not authorized to read.
@@ -148,6 +171,20 @@ pub enum RetrievalOutcome {
         /// The budget that was exceeded.
         limit_bytes: usize,
     },
+}
+
+impl<T> RetrievalOutcome<T> {
+    fn map<U>(self, transform: impl FnOnce(T) -> U) -> RetrievalOutcome<U> {
+        match self {
+            Self::Found(value) => RetrievalOutcome::Found(transform(value)),
+            Self::Missing => RetrievalOutcome::Missing,
+            Self::Expired => RetrievalOutcome::Expired,
+            Self::Unauthorized => RetrievalOutcome::Unauthorized,
+            Self::OverBudget { bytes, limit_bytes } => {
+                RetrievalOutcome::OverBudget { bytes, limit_bytes }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -199,6 +236,8 @@ struct EntryMeta {
     /// Absent in pre-versioned entries, which is exactly why those are treated conservatively.
     #[serde(default)]
     leases: Vec<Lease>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    strategies: Vec<RetrievalStrategy>,
 }
 
 impl EntryMeta {
@@ -324,6 +363,17 @@ impl RetrievalStore {
         &self,
         entries: &[(&[u8], &str, Option<u64>)],
         max_store_bytes: Option<u64>,
+        expired: impl FnMut() -> bool,
+    ) -> Result<Option<Vec<RetrievalMarker>>, TokenFoldError> {
+        self.store_batch_with_strategy_until(entries, max_store_bytes, None, expired)
+    }
+
+    /// Publish provenance under the same lock and admission checks as the original bytes.
+    pub fn store_batch_with_strategy_until(
+        &self,
+        entries: &[(&[u8], &str, Option<u64>)],
+        max_store_bytes: Option<u64>,
+        strategy: Option<&RetrievalStrategy>,
         mut expired: impl FnMut() -> bool,
     ) -> Result<Option<Vec<RetrievalMarker>>, TokenFoldError> {
         if expired() {
@@ -340,6 +390,7 @@ impl RetrievalStore {
                     ttl_seconds: *ttl_seconds,
                     bytes: bytes.len(),
                     leases: Vec::new(),
+                    strategies: strategy.cloned().into_iter().collect(),
                 };
                 let marker = RetrievalMarker {
                     hash,
@@ -372,7 +423,7 @@ impl RetrievalStore {
                     if let Some(existing) =
                         guard.get(&(marker.namespace.clone(), marker.hash.clone()))
                     {
-                        preserve_retention(&mut meta, &existing.meta);
+                        merge_metadata(&mut meta, &existing.meta);
                     }
                     guard.insert(
                         (marker.namespace.clone(), marker.hash.clone()),
@@ -401,16 +452,24 @@ impl RetrievalStore {
                 if expired() {
                     return Ok(None);
                 }
-                let mut created = Vec::new();
+                let mut published = Vec::new();
                 for (bytes, meta, marker) in &prepared {
                     match store_filesystem_entry(root, bytes, meta, marker) {
-                        Ok(true) => created.push((marker.namespace.clone(), marker.hash.clone())),
-                        Ok(false) => {}
+                        Ok(previous) => published.push((marker, previous)),
                         Err(error) => {
-                            for (namespace, hash) in created {
-                                let dir = root.join(namespace);
-                                std::fs::remove_file(dir.join(format!("{hash}.meta.json"))).ok();
-                                std::fs::remove_file(dir.join(format!("{hash}.bin"))).ok();
+                            // Unwind in reverse: the same content key can occur twice in a batch.
+                            for (marker, previous) in published.into_iter().rev() {
+                                let dir = root.join(&marker.namespace);
+                                let path = dir.join(format!("{}.meta.json", marker.hash));
+                                if let Some(previous) = previous {
+                                    if let Ok(temp) = stage_file(&path, &previous) {
+                                        publish_file(&temp, &path).ok();
+                                    }
+                                } else {
+                                    std::fs::remove_file(path).ok();
+                                    std::fs::remove_file(dir.join(format!("{}.bin", marker.hash)))
+                                        .ok();
+                                }
                             }
                             return Err(error);
                         }
@@ -437,6 +496,15 @@ impl RetrievalStore {
 
     /// Looks up `hash` in `namespace`, returning a whole entry or an explicit absence.
     pub fn retrieve(&self, hash: &str, namespace: &str) -> RetrievalOutcome {
+        self.retrieve_original(hash, namespace)
+            .map(|entry| entry.bytes)
+    }
+
+    fn retrieve_original(
+        &self,
+        hash: &str,
+        namespace: &str,
+    ) -> RetrievalOutcome<RetrievedOriginal> {
         if !is_safe_path_component(namespace) || !is_safe_path_component(hash) {
             return RetrievalOutcome::Missing;
         }
@@ -453,7 +521,10 @@ impl RetrievalStore {
                     Some(entry) if is_expired(&entry.meta) && !entry.meta.is_leased(now_unix()) => {
                         RetrievalOutcome::Expired
                     }
-                    Some(entry) => RetrievalOutcome::Found(entry.bytes.clone()),
+                    Some(entry) => RetrievalOutcome::Found(RetrievedOriginal {
+                        bytes: entry.bytes.clone(),
+                        strategies: entry.meta.strategies.clone(),
+                    }),
                 }
             }
             RetrievalStore::Filesystem { root } => {
@@ -476,7 +547,10 @@ impl RetrievalStore {
                     return RetrievalOutcome::Expired;
                 }
                 match std::fs::read(&data_path) {
-                    Ok(bytes) => RetrievalOutcome::Found(bytes),
+                    Ok(bytes) => RetrievalOutcome::Found(RetrievedOriginal {
+                        bytes,
+                        strategies: meta.strategies,
+                    }),
                     Err(_) => RetrievalOutcome::Missing,
                 }
             }
@@ -616,6 +690,23 @@ impl RetrievalStore {
         authorized_namespaces: &[String],
         max_restore_bytes: Option<usize>,
     ) -> RetrievalOutcome {
+        self.retrieve_with_metadata_authorized(
+            hash,
+            namespace,
+            authorized_namespaces,
+            max_restore_bytes,
+        )
+        .map(|entry| entry.bytes)
+    }
+
+    /// Like `retrieve_authorized`, including known producer metadata on success only.
+    pub fn retrieve_with_metadata_authorized(
+        &self,
+        hash: &str,
+        namespace: &str,
+        authorized_namespaces: &[String],
+        max_restore_bytes: Option<usize>,
+    ) -> RetrievalOutcome<RetrievedOriginal> {
         if !authorized_namespaces.is_empty()
             && !authorized_namespaces
                 .iter()
@@ -625,14 +716,15 @@ impl RetrievalStore {
             // cannot distinguish "exists" from "does not exist" from the returned variant.
             return RetrievalOutcome::Unauthorized;
         }
-        match self.retrieve(hash, namespace) {
-            RetrievalOutcome::Found(bytes) => match max_restore_bytes {
-                Some(limit) if bytes.len() > limit => RetrievalOutcome::OverBudget {
-                    bytes: bytes.len(),
-                    limit_bytes: limit,
-                },
-                _ => RetrievalOutcome::Found(bytes),
-            },
+        match self.retrieve_original(hash, namespace) {
+            RetrievalOutcome::Found(entry)
+                if max_restore_bytes.is_some_and(|limit| entry.bytes.len() > limit) =>
+            {
+                RetrievalOutcome::OverBudget {
+                    bytes: entry.bytes.len(),
+                    limit_bytes: max_restore_bytes.unwrap(),
+                }
+            }
             other => other,
         }
     }
@@ -904,8 +996,8 @@ fn check_admission(
     Ok(())
 }
 
-// A repeated publication cannot erase another session's promise or shorten its TTL.
-fn preserve_retention(meta: &mut EntryMeta, existing: &EntryMeta) {
+// A repeated publication cannot erase another session's promise or provenance.
+fn merge_metadata(meta: &mut EntryMeta, existing: &EntryMeta) {
     meta.version = meta.version.min(existing.version);
     meta.leases = existing.leases.clone();
     meta.ttl_seconds = match (meta.ttl_seconds, existing.ttl_seconds) {
@@ -919,6 +1011,13 @@ fn preserve_retention(meta: &mut EntryMeta, existing: &EntryMeta) {
         ),
         _ => None,
     };
+    let mut strategies = existing.strategies.clone();
+    for strategy in std::mem::take(&mut meta.strategies) {
+        if !strategies.contains(&strategy) {
+            strategies.push(strategy);
+        }
+    }
+    meta.strategies = strategies;
 }
 
 fn store_filesystem_entry(
@@ -926,7 +1025,7 @@ fn store_filesystem_entry(
     bytes: &[u8],
     meta: &EntryMeta,
     marker: &RetrievalMarker,
-) -> Result<bool, TokenFoldError> {
+) -> Result<Option<Vec<u8>>, TokenFoldError> {
     let dir = root.join(&marker.namespace);
     std::fs::create_dir_all(&dir)?;
     let data_path = dir.join(format!("{}.bin", marker.hash));
@@ -937,13 +1036,16 @@ fn store_filesystem_entry(
         std::fs::remove_file(&meta_path).ok();
     }
     let mut meta = meta.clone();
-    if existed {
-        let existing: EntryMeta =
-            serde_json::from_slice(&std::fs::read(&meta_path)?).map_err(|e| {
-                TokenFoldError::InternalError(format!("invalid retrieval metadata: {e}"))
-            })?;
-        preserve_retention(&mut meta, &existing);
-    }
+    let previous = if existed {
+        let previous = std::fs::read(&meta_path)?;
+        let existing: EntryMeta = serde_json::from_slice(&previous).map_err(|e| {
+            TokenFoldError::InternalError(format!("invalid retrieval metadata: {e}"))
+        })?;
+        merge_metadata(&mut meta, &existing);
+        Some(previous)
+    } else {
+        None
+    };
     let meta_json = serde_json::to_vec_pretty(&meta).map_err(|e| {
         TokenFoldError::InternalError(format!("failed to encode retrieval metadata: {e}"))
     })?;
@@ -965,7 +1067,7 @@ fn store_filesystem_entry(
         }
         return Err(error);
     }
-    Ok(!existed)
+    Ok(previous)
 }
 
 /// True when this entry's own TTL has elapsed.
@@ -1089,6 +1191,110 @@ pub fn default_store_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_strategies_survive_reopen_dedup_and_untyped_writes() {
+        let root = temp_root("retrieval_strategies");
+        for store in [RetrievalStore::memory(), RetrievalStore::filesystem(&root)] {
+            let original = b"same bytes, different strategies";
+            let entries = [(original.as_slice(), "work", None)];
+            let legacy = store.store(original, "work", None).unwrap();
+            let read = |store: &RetrievalStore, allowed: &[String], max_bytes| {
+                store.retrieve_with_metadata_authorized(&legacy.hash, "work", allowed, max_bytes)
+            };
+            let RetrievalOutcome::Found(entry) = read(&store, &[], None) else {
+                panic!("untyped original should remain readable");
+            };
+            assert!(entry.strategies.is_empty());
+            let strategies = [
+                RetrievalStrategy::new("strategy_a", "1.0.0"),
+                RetrievalStrategy::new("strategy_b", "2.0.0"),
+            ];
+            for strategy in [&strategies[0], &strategies[0], &strategies[1]] {
+                store
+                    .store_batch_with_strategy_until(&entries, None, Some(strategy), || false)
+                    .unwrap();
+            }
+            store.store(original, "work", None).unwrap();
+            let reopened;
+            let store = if matches!(store, RetrievalStore::Filesystem { .. }) {
+                reopened = RetrievalStore::filesystem(&root);
+                &reopened
+            } else {
+                &store
+            };
+            assert_eq!(
+                read(store, &["work".into()], None),
+                RetrievalOutcome::Found(RetrievedOriginal {
+                    bytes: original.to_vec(),
+                    strategies: strategies.to_vec(),
+                })
+            );
+            assert_eq!(
+                read(store, &["other".into()], None),
+                RetrievalOutcome::Unauthorized
+            );
+            assert_eq!(
+                read(store, &[], Some(1)),
+                RetrievalOutcome::OverBudget {
+                    bytes: original.len(),
+                    limit_bytes: 1
+                }
+            );
+            let expired = store
+                .store_batch_with_strategy_until(
+                    &[(b"expired", "work", Some(0))],
+                    None,
+                    Some(&strategies[0]),
+                    || false,
+                )
+                .unwrap()
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(
+                store.retrieve_with_metadata_authorized(&expired.hash, "work", &[], None),
+                RetrievalOutcome::Expired
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_batch_does_not_attach_unpublished_strategy_to_existing_original() {
+        let root = temp_root("retrieval_strategy_batch_rollback");
+        let store = RetrievalStore::filesystem(&root);
+        let first = store.store(b"before batch", "work", None).unwrap();
+        let second = store.store(b"corrupt metadata", "work", None).unwrap();
+        let first_path = root.join("work").join(format!("{}.meta.json", first.hash));
+        let before = std::fs::read(&first_path).unwrap();
+        std::fs::write(
+            root.join("work").join(format!("{}.meta.json", second.hash)),
+            b"not metadata",
+        )
+        .unwrap();
+        let entries = [
+            (b"before batch".as_slice(), "work", None),
+            (b"new in batch".as_slice(), "work", None),
+            (b"corrupt metadata".as_slice(), "work", None),
+        ];
+        assert!(
+            store
+                .store_batch_with_strategy_until(
+                    &entries,
+                    None,
+                    Some(&RetrievalStrategy::new("json_prune", "1.0.0")),
+                    || false
+                )
+                .is_err()
+        );
+        assert_eq!(std::fs::read(first_path).unwrap(), before);
+        assert_eq!(
+            store.retrieve(&hex_sha256(b"new in batch"), "work"),
+            RetrievalOutcome::Missing
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn admission_process_worker() {
