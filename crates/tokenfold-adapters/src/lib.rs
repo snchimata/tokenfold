@@ -1,6 +1,6 @@
-//! Adapts provider-shaped JSON payloads (OpenAI chat completions, Anthropic messages) through
-//! [`tokenfold_core::compress`], and proves the compressed output still has the correct
-//! provider wire-shape via [`verify_shape_parity`].
+//! Adapts provider-shaped JSON payloads. [`compress_for`] retains the legacy Chat
+//! Completions and Anthropic Messages path. [`observation`] works on explicit provider
+//! tool-result units rather than sending the envelope through generic JSON compression.
 //!
 //! # Why four variants collapse onto two wire shapes
 //!
@@ -48,6 +48,10 @@ pub enum AdapterFormat {
     OpenAiChat,
     /// Anthropic `/v1/messages` request/response wire shape.
     AnthropicMessages,
+    /// OpenAI Responses input items, supported by the observation adapter.
+    OpenAiResponses,
+    /// Gemini GenerateContent turns, supported by the observation adapter.
+    GeminiGenerateContent,
     /// LiteLLM's proxy: transmits the OpenAI chat-completions wire shape.
     LiteLlmProxy,
     /// Vercel AI SDK's OpenAI-compatible provider: transmits the OpenAI chat-completions wire
@@ -58,6 +62,8 @@ pub enum AdapterFormat {
 /// Routes `payload` through [`tokenfold_core::compress`] using the [`InputFormat`] that matches
 /// `format`'s wire shape: `OpenAiChat`/`LiteLlmProxy`/`VercelAiSdk` all use
 /// [`InputFormat::OpenAiJson`], and `AnthropicMessages` uses [`InputFormat::AnthropicJson`].
+///
+/// Responses and Gemini GenerateContent require the observation adapter, not this legacy path.
 ///
 /// [`InputFormat`]: tokenfold_core::InputFormat
 /// [`InputFormat::OpenAiJson`]: tokenfold_core::InputFormat::OpenAiJson
@@ -72,6 +78,11 @@ pub fn compress_for(
             CompressionInput::openai_json(payload.to_vec())
         }
         AdapterFormat::AnthropicMessages => CompressionInput::anthropic_json(payload.to_vec()),
+        AdapterFormat::OpenAiResponses | AdapterFormat::GeminiGenerateContent => {
+            return Err(TokenFoldError::InvalidInput(
+                "use the observation adapter for this wire format".into(),
+            ));
+        }
     };
     tokenfold_core::compress(input, policy)
 }
@@ -94,15 +105,18 @@ pub fn compress_for(
 /// - if `original` has a top-level `model` field, `compressed` must have the identical value for
 ///   it.
 ///
+/// Responses allows only string and input-text changes to typed function outputs.
+/// Gemini GenerateContent permits only lexical changes with identical JSON values.
+///
 /// Returns `Err(String)` describing exactly what mismatched on failure, `Ok(())` on success.
 pub fn verify_shape_parity(
     format: AdapterFormat,
     original: &[u8],
     compressed: &[u8],
 ) -> Result<(), String> {
-    let original: serde_json::Value = serde_json::from_slice(original)
+    let mut original: serde_json::Value = serde_json::from_slice(original)
         .map_err(|e| format!("original payload is not valid JSON: {e}"))?;
-    let compressed: serde_json::Value = serde_json::from_slice(compressed)
+    let mut compressed: serde_json::Value = serde_json::from_slice(compressed)
         .map_err(|e| format!("compressed payload is not valid JSON: {e}"))?;
 
     match format {
@@ -110,7 +124,49 @@ pub fn verify_shape_parity(
             verify_openai_shape(&original, &compressed)
         }
         AdapterFormat::AnthropicMessages => verify_anthropic_shape(&original, &compressed),
+        AdapterFormat::OpenAiResponses => {
+            mask_responses_output_text(&mut original)?;
+            mask_responses_output_text(&mut compressed)?;
+            if original != compressed {
+                return Err("Responses envelope changed outside function output text".into());
+            }
+            Ok(())
+        }
+        AdapterFormat::GeminiGenerateContent => {
+            if !original
+                .get("contents")
+                .is_some_and(serde_json::Value::is_array)
+                || original != compressed
+            {
+                return Err("Gemini GenerateContent structure changed".into());
+            }
+            Ok(())
+        }
     }
+}
+
+fn mask_responses_output_text(value: &mut serde_json::Value) -> Result<(), String> {
+    let items = value
+        .get_mut("input")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or("Responses payload is missing an input array")?;
+    for item in items
+        .iter_mut()
+        .filter(|item| item["type"] == "function_call_output")
+    {
+        match item.get_mut("output") {
+            Some(serde_json::Value::String(text)) => text.clear(),
+            Some(serde_json::Value::Array(parts)) => {
+                for part in parts.iter_mut().filter(|part| part["type"] == "input_text") {
+                    if let Some(serde_json::Value::String(text)) = part.get_mut("text") {
+                        text.clear();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn messages_array<'a>(

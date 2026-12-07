@@ -1,7 +1,8 @@
 //! Lossless tool-result observation compression for an explicitly enabled route.
 //!
 //! [`compress_observations`] shrinks *only* the eligible tool-result strings inside an
-//! OpenAI Chat Completions or Anthropic Messages request. The provider envelope is never routed
+//! OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, or Gemini GenerateContent
+//! request. The provider envelope is never routed
 //! through generic-JSON folding, because folding it would reshape fields the provider validates.
 //!
 //! # What makes a result eligible
@@ -9,8 +10,8 @@
 //! All of these, or the string is left byte-identical:
 //!
 //! - the caller selected an explicit wire format, not a `messages`/`system` shape guess;
-//! - the selected content is a Chat `role: "tool"` string or text in a matched Anthropic
-//!   `tool_result` block. Other content stays untouched;
+//! - the selected content is a tool-result text span, or a Gemini function response object.
+//!   The latter is only minified, never folded or converted to a string;
 //! - the string parses as a JSON object or array without duplicate keys;
 //! - it clears the caller's [`ObservationPolicy::min_content_tokens`] threshold, so a two-field
 //!   result is not churned for nothing.
@@ -43,7 +44,7 @@ use serde_json::{Value, value::RawValue};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use tokenfold_core::codec::DecodeFormat;
+use tokenfold_core::codec::{DecodeFormat, OutputEncoding};
 use tokenfold_core::safety::parse_unambiguous_json;
 use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TokenEstimator};
 use tokenfold_core::transforms::json::minify_json;
@@ -51,6 +52,8 @@ use tokenfold_core::{CompressionInput, CompressionPolicy, InputFormat, TokenFold
 
 use crate::session::SessionLedger;
 use crate::{AdapterFormat, verify_shape_parity};
+
+mod provider;
 
 /// The only route this increment activates. Anything else is forwarded untouched rather than
 /// guessed at: a wrong guess here means rewriting a request shape nobody validated.
@@ -75,7 +78,7 @@ pub enum Disposition {
     Disabled,
     /// The route is not one this increment activates.
     UnsupportedRoute,
-    /// The body is not a JSON object with a `messages` array.
+    /// The body is not a JSON object with the selected wire format's turn array.
     NotAChatRequest,
     /// No tool result cleared every eligibility rule.
     NoEligibleResult,
@@ -127,10 +130,11 @@ pub struct ObservationOutcome {
     pub compressed_bytes: usize,
 }
 
-/// A selected provider string, in its wire spelling and decoded form.
+/// A selected provider value. Objects keep their wire type and data, without folding.
 struct Eligible<'a> {
     wire: &'a str,
     content: &'a str,
+    object: bool,
 }
 
 #[derive(Deserialize)]
@@ -232,7 +236,10 @@ pub fn compress_observations_in_session(
     }
     if !matches!(
         format,
-        AdapterFormat::OpenAiChat | AdapterFormat::AnthropicMessages
+        AdapterFormat::OpenAiChat
+            | AdapterFormat::AnthropicMessages
+            | AdapterFormat::OpenAiResponses
+            | AdapterFormat::GeminiGenerateContent
     ) {
         return Ok(keep(Disposition::UnsupportedRoute));
     }
@@ -243,24 +250,38 @@ pub fn compress_observations_in_session(
     let Ok(baseline) = serde_json::from_slice::<Value>(payload) else {
         return Ok(keep(Disposition::NotAChatRequest));
     };
-    // A JSON array parses fine but is not a chat request, so shape is checked before eligibility:
-    // otherwise "not a chat request" and "nothing to compress" would be indistinguishable.
-    let Some(messages) = baseline.get("messages").and_then(Value::as_array) else {
-        return Ok(keep(Disposition::NotAChatRequest));
-    };
-    let Ok(raw) = serde_json::from_slice::<RawChat<'_>>(payload) else {
-        return Ok(keep(Disposition::KeptBaseline {
-            reason: "cannot identify unambiguous observation locations".into(),
-        }));
-    };
     let skip = |content: &str| match session {
         Some((ledger, Some(id))) => ledger.is_committed(Some(id), content, Instant::now()),
         _ => false,
     };
-    let eligible = if format == AdapterFormat::AnthropicMessages {
-        anthropic_eligible_results(messages, &raw, policy, &skip, &expired)
-    } else {
-        eligible_results(messages, &raw, policy, &skip, &expired)
+    let eligible = match format {
+        AdapterFormat::OpenAiResponses => {
+            if !baseline["input"].is_array() {
+                return Ok(keep(Disposition::NotAChatRequest));
+            }
+            provider::responses_units(&baseline, payload, policy, &skip, &expired)
+        }
+        AdapterFormat::GeminiGenerateContent => {
+            if !baseline["contents"].is_array() {
+                return Ok(keep(Disposition::NotAChatRequest));
+            }
+            provider::gemini_units(&baseline, payload, policy, &skip, &expired)
+        }
+        _ => {
+            let Some(messages) = baseline.get("messages").and_then(Value::as_array) else {
+                return Ok(keep(Disposition::NotAChatRequest));
+            };
+            let Ok(raw) = serde_json::from_slice::<RawChat<'_>>(payload) else {
+                return Ok(keep(Disposition::KeptBaseline {
+                    reason: "cannot identify unambiguous observation locations".into(),
+                }));
+            };
+            if format == AdapterFormat::AnthropicMessages {
+                anthropic_eligible_results(messages, &raw, policy, &skip, &expired)
+            } else {
+                eligible_results(messages, &raw, policy, &skip, &expired)
+            }
+        }
     };
     if expired() {
         return Ok(keep(Disposition::Deadline));
@@ -275,6 +296,21 @@ pub fn compress_observations_in_session(
     lossless.store_originals = false;
     lossless.pruning = None;
     lossless.lossy = None;
+    if format == AdapterFormat::GeminiGenerateContent {
+        if lossless.encoding != OutputEncoding::Json {
+            return Ok(keep(Disposition::KeptBaseline {
+                reason: "Gemini function responses require JSON objects".into(),
+            }));
+        }
+        // Keep the normal per-unit budget/deadline gates, but forbid folding.
+        lossless.disabled.extend(
+            tokenfold_core::modes::ALL_ENTRIES
+                .iter()
+                .map(|entry| entry.transform_id.as_str())
+                .filter(|id| *id != "json_minify")
+                .map(str::to_owned),
+        );
+    }
     match build_candidate(format, payload, &eligible, &lossless, start, expired) {
         _ if expired() => Ok(keep(Disposition::Deadline)),
         Ok(candidate_bytes) => {
@@ -289,7 +325,7 @@ pub fn compress_observations_in_session(
             // Commit only what was actually emitted and verified, read back out of the
             // candidate the caller is about to forward -- never the input we were given.
             if let Some((ledger, Some(id))) = session {
-                let contents = tool_result_contents(format, &candidate_bytes);
+                let contents = tool_result_contents(format, &candidate_bytes, &expired);
                 if expired() {
                     return Ok(keep(Disposition::Deadline));
                 }
@@ -310,17 +346,26 @@ pub fn compress_observations_in_session(
 
 /// Read back from the bytes that were actually emitted, so the ledger records what a
 /// provider received rather than what the adapter intended to send.
-fn tool_result_contents(format: AdapterFormat, body: &[u8]) -> Vec<String> {
+fn tool_result_contents(
+    format: AdapterFormat,
+    body: &[u8],
+    expired: &dyn Fn() -> bool,
+) -> Vec<String> {
+    if format == AdapterFormat::GeminiGenerateContent {
+        return provider::gemini_result_contents(body, expired);
+    }
     let Ok(value) = serde_json::from_slice::<Value>(body) else {
         return Vec::new();
     };
     let messages = value["messages"].as_array().into_iter().flatten();
-    if format == AdapterFormat::AnthropicMessages {
+    if format == AdapterFormat::OpenAiResponses {
+        provider::responses_result_contents(&value)
+    } else if format == AdapterFormat::AnthropicMessages {
         messages
             .filter(|message| message.get("role").and_then(Value::as_str) == Some("user"))
             .flat_map(|message| message["content"].as_array().into_iter().flatten())
             .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
-            .flat_map(|block| anthropic_text_parts(&block["content"]))
+            .flat_map(|block| result_text_parts(&block["content"], "text"))
             .filter_map(|(_, text)| text.map(str::to_owned))
             .collect()
     } else {
@@ -407,8 +452,11 @@ fn eligible_results<'a>(
             .map(|(offset, message)| {
                 let content = message["content"].as_str()?;
                 let wire = raw.messages.get(index + offset)?.content?.get();
-                (!expired() && !skip(content) && is_eligible(content, policy))
-                    .then_some(Eligible { wire, content })
+                (!expired() && !skip(content) && is_eligible(content, policy)).then_some(Eligible {
+                    wire,
+                    content,
+                    object: false,
+                })
             })
             .collect();
         if let Some(units) = units {
@@ -500,7 +548,7 @@ fn anthropic_group<'a>(
             Vec::new()
         };
         let start = units.len();
-        for (part, content) in anthropic_text_parts(content) {
+        for (part, content) in result_text_parts(content, "text") {
             let content = content?;
             if expired() || skip(content) || !is_eligible(content, policy) {
                 return None;
@@ -509,7 +557,11 @@ fn anthropic_group<'a>(
                 Some(index) => parts.get(index)?.text?.get(),
                 None => raw,
             };
-            units.push(Eligible { wire, content });
+            units.push(Eligible {
+                wire,
+                content,
+                object: false,
+            });
         }
         if start == units.len() {
             return None;
@@ -518,7 +570,10 @@ fn anthropic_group<'a>(
     Some(units)
 }
 
-fn anthropic_text_parts(value: &Value) -> impl Iterator<Item = (Option<usize>, Option<&str>)> {
+fn result_text_parts<'a>(
+    value: &'a Value,
+    block_type: &'a str,
+) -> impl Iterator<Item = (Option<usize>, Option<&'a str>)> {
     value
         .as_str()
         .map(|text| (None, Some(text)))
@@ -529,7 +584,7 @@ fn anthropic_text_parts(value: &Value) -> impl Iterator<Item = (Option<usize>, O
                 .into_iter()
                 .flatten()
                 .enumerate()
-                .filter(|(_, block)| block["type"] == "text")
+                .filter(move |(_, block)| block["type"] == block_type)
                 .map(|(index, block)| (Some(index), block["text"].as_str())),
         )
 }
@@ -589,6 +644,9 @@ fn build_candidate(
     expired: impl Fn() -> bool,
 ) -> Result<Vec<u8>, String> {
     let mut candidate = Vec::with_capacity(payload.len());
+    compression
+        .validate()
+        .map_err(|_| "invalid observation compression policy")?;
     let mut cursor = 0;
     for item in eligible {
         // One ineligible result invalidates the whole candidate: emitting the rest would make the
@@ -596,9 +654,6 @@ fn build_candidate(
         if expired() {
             return Err("deadline".into());
         }
-        let Some(replacement) = compress_result(item.content, compression, start)? else {
-            return Err("selected tool result did not compress".into());
-        };
         let content = item.wire;
         let offset = (content.as_ptr() as usize)
             .checked_sub(payload.as_ptr() as usize)
@@ -609,12 +664,29 @@ fn build_candidate(
                         .is_some_and(|tail| tail.starts_with(content.as_bytes()))
             })
             .ok_or("selected observation is outside the unused payload")?;
+        candidate.extend_from_slice(&payload[cursor..offset]);
+        cursor = offset + content.len();
+        if item.object {
+            let Some(replacement) = compress_result(content, compression, start)? else {
+                return Err("selected observation object did not compress".into());
+            };
+            let expected = minify_json(content.as_bytes())
+                .map_err(|_| "observation object is invalid JSON")?;
+            if expected != replacement.as_bytes() {
+                return Err("observation object changed beyond whitespace".into());
+            }
+            candidate.extend_from_slice(replacement.as_bytes());
+            continue;
+        }
         if serde_json::from_str::<String>(content).ok().as_deref() != Some(item.content) {
             return Err("selected observation does not match its wire value".into());
         }
         if expired() {
             return Err("deadline".into());
         }
+        let Some(replacement) = compress_result(item.content, compression, start)? else {
+            return Err("selected tool result did not compress".into());
+        };
         // Compare lexical JSON after decoding. A parsed-value comparison can hide
         // rounding or lost original number spellings in a folded result.
         let before = minify_json(item.content.as_bytes())
@@ -626,10 +698,8 @@ fn build_candidate(
         if decoded != before {
             return Err("replacement does not decode to the original observation".into());
         }
-        candidate.extend_from_slice(&payload[cursor..offset]);
         serde_json::to_writer(&mut candidate, &replacement)
             .map_err(|_| "replacement cannot be serialized as a JSON string")?;
-        cursor = offset + content.len();
     }
 
     candidate.extend_from_slice(&payload[cursor..]);
@@ -658,6 +728,292 @@ mod tests {
         ObservationPolicy {
             enabled: true,
             min_content_tokens: 0,
+        }
+    }
+
+    #[test]
+    fn responses_observation_splices_only_function_output_text() {
+        let first = shrinkable_result();
+        let second = first.replace("queue.status", "queue.details");
+        let value = json!({
+            "model":"fixture",
+            "previous_response_id":"resp_fixture",
+            "input":[
+                {"type":"reasoning","encrypted_content":"keep/opaque"},
+                {"type":"function_call_output","call_id":"call_one","output":first},
+                {"type":"function_call_output","call_id":"call_two","output":[
+                    {"type":"input_text","text":second,
+                     "prompt_cache_breakpoint":{"mode":"explicit"}},
+                    {"type":"input_file","file_id":"file_keep"}
+                ]},
+                {"type":"message","role":"user","content":"leave unchanged"}
+            ]
+        });
+        let payload = serde_json::to_string_pretty(&value)
+            .unwrap()
+            .replace("keep/opaque", r"keep\/opaque");
+        let session = SessionLedger::new(Duration::from_secs(60), 4);
+        let run = |bytes| {
+            compress_observations_in_session(
+                AdapterFormat::OpenAiResponses,
+                bytes,
+                &enabled(),
+                &compression_policy(),
+                Some((&session, Some("s"))),
+            )
+            .unwrap()
+        };
+        let output = run(payload.as_bytes());
+        assert_eq!(output.disposition, Disposition::Compressed);
+        assert_eq!(output.compressed_results, 2);
+        let parsed: Value = serde_json::from_slice(&output.bytes).unwrap();
+        let first_wire = &parsed["input"][1]["output"];
+        let second_wire = &parsed["input"][2]["output"][0]["text"];
+        let expected = payload
+            .replacen(
+                &serde_json::to_string(&first).unwrap(),
+                &first_wire.to_string(),
+                1,
+            )
+            .replacen(
+                &serde_json::to_string(&second).unwrap(),
+                &second_wire.to_string(),
+                1,
+            );
+        assert_eq!(output.bytes, expected.as_bytes());
+        let replay = run(&output.bytes);
+        assert_eq!(replay.disposition, Disposition::NoEligibleResult);
+        assert_eq!(replay.bytes, output.bytes);
+    }
+
+    #[test]
+    fn responses_observation_rejects_unlinked_or_duplicate_output_ids() {
+        let content = shrinkable_result();
+        let mut request = json!({"input":[
+            {"type":"function_call","call_id":"call_one","name":"queue","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call_one","output":content},
+            {"type":"function_call_output","call_id":"call_two","output":content},
+        ]});
+        for id in ["call_two", "call_one"] {
+            request["input"][2]["call_id"] = json!(id);
+            let payload = request.to_string();
+            let output = compress_observations(
+                AdapterFormat::OpenAiResponses,
+                payload.as_bytes(),
+                &enabled(),
+                &compression_policy(),
+            )
+            .unwrap();
+            assert_eq!(output.bytes, payload.as_bytes());
+            assert!(!output.disposition.is_compressed());
+        }
+    }
+
+    #[test]
+    fn responses_observation_keeps_incomplete_local_parallel_groups() {
+        let content = shrinkable_result();
+        let mut input = vec![
+            json!({"type":"function_call","call_id":"call_one","name":"queue","arguments":"{}"}),
+            json!({"type":"function_call","call_id":"call_two","name":"queue","arguments":"{}"}),
+            json!({"type":"function_call_output","call_id":"call_one","output":content}),
+        ];
+        for split in [false, true] {
+            if split {
+                input.extend([
+                    json!({"type":"reasoning","encrypted_content":"opaque"}),
+                    json!({"type":"function_call_output","call_id":"call_two","output":content}),
+                ]);
+            }
+            let payload = json!({"input":input}).to_string();
+            let result = compress_observations(
+                AdapterFormat::OpenAiResponses,
+                payload.as_bytes(),
+                &enabled(),
+                &compression_policy(),
+            )
+            .unwrap();
+            assert!(!result.disposition.is_compressed());
+            assert_eq!(result.bytes, payload.as_bytes());
+        }
+        input.remove(3);
+        let complete = json!({"input":input}).to_string();
+        let result = compress_observations(
+            AdapterFormat::OpenAiResponses,
+            complete.as_bytes(),
+            &enabled(),
+            &compression_policy(),
+        )
+        .unwrap();
+        assert_eq!(result.compressed_results, 2);
+    }
+
+    #[test]
+    fn gemini_observation_minifies_only_the_matched_response_object() {
+        let unit = r#"{ "output": { "numeric": 1.000000000000000001, "escaped": "\u0061\/b" } }"#;
+        let payload = r#"{
+          "contents": [
+            { "role": "model", "parts": [
+              {"functionCall": {"name": "queue","id":"call_one","args":{}}, "thoughtSignature": "keep\/signed"}
+            ] },
+            { "role": "user", "parts": [
+              {"functionResponse":{"name":"queue","id":"call_one","response":UNIT,
+               "parts":[{"fileData":{"mimeType":"image/png","fileUri":"fixture"}}]}},
+              {"text":"leave  this unchanged"}
+            ] }
+          ],
+          "systemInstruction": {"parts":[{"text":"protect"}]}
+        }"#.replace("UNIT", unit);
+        let run = |input: &str, policy: &CompressionPolicy| {
+            compress_observations(
+                AdapterFormat::GeminiGenerateContent,
+                input.as_bytes(),
+                &enabled(),
+                policy,
+            )
+            .unwrap()
+        };
+        let result = run(&payload, &compression_policy());
+        assert_eq!(result.disposition, Disposition::Compressed);
+        assert_eq!(result.compressed_results, 1);
+        assert_eq!(
+            result.bytes,
+            payload
+                .replace(
+                    unit,
+                    r#"{"output":{"numeric":1.000000000000000001,"escaped":"\u0061\/b"}}"#
+                )
+                .as_bytes()
+        );
+        let invalid = payload.replacen(
+            r#""id":"call_one","response""#,
+            r#""id":"other","response""#,
+            1,
+        );
+        assert_eq!(
+            run(&invalid, &compression_policy()).bytes,
+            invalid.as_bytes()
+        );
+        let disabled = CompressionPolicy::builder()
+            .disable("json_minify")
+            .build()
+            .unwrap();
+        assert_eq!(run(&payload, &disabled).bytes, payload.as_bytes());
+    }
+
+    #[test]
+    fn gemini_observation_rejects_mixed_parts_and_honors_token_target() {
+        let body = r#"{"contents":[
+            {"role":"model","parts":[{"functionCall":{"name":"queue"}}]},
+            {"role":"user","parts":[{"functionResponse":{"name":"queue","response":{ "output": [1, 2] }}}]}
+        ]}"#;
+        let run = |bytes: &str, policy: &CompressionPolicy| {
+            compress_observations(
+                AdapterFormat::GeminiGenerateContent,
+                bytes.as_bytes(),
+                &enabled(),
+                policy,
+            )
+            .unwrap()
+        };
+        for (position, ambiguous) in [
+            (r#""functionCall":{"#, r#""text":"opaque","functionCall":{"#),
+            (
+                r#""functionResponse":{"#,
+                r#""functionCall":{"name":"other"},"functionResponse":{"#,
+            ),
+        ] {
+            let input = body.replace(position, ambiguous);
+            assert!(
+                !run(&input, &compression_policy())
+                    .disposition
+                    .is_compressed()
+            );
+        }
+        let target = CompressionPolicy::builder()
+            .target_tokens(1000)
+            .build()
+            .unwrap();
+        assert_eq!(run(body, &target).bytes, body.as_bytes());
+    }
+
+    #[test]
+    fn gemini_observation_does_not_commit_model_side_lookalikes() {
+        let payload = br#"{"contents":[
+            {"role":"model","parts":[{"functionResponse":{"name":"opaque","response":{ "other": 99 }}}]},
+            {"role":"user","parts":[{"text":"queue status"}]},
+            {"role":"model","parts":[{"functionCall":{"name":"queue"}}]},
+            {"role":"user","parts":[{"functionResponse":{"name":"queue","response":{ "output": [1, 2] }}}]}
+        ]}"#;
+        let ledger = SessionLedger::new(Duration::from_secs(60), 2);
+        let result = compress_observations_in_session(
+            AdapterFormat::GeminiGenerateContent,
+            payload,
+            &enabled(),
+            &compression_policy(),
+            Some((&ledger, Some("s"))),
+        )
+        .unwrap();
+        assert_eq!(result.disposition, Disposition::Compressed);
+        assert!(ledger.is_committed(Some("s"), r#"{"output":[1,2]}"#, Instant::now()));
+        assert!(!ledger.is_committed(Some("s"), r#"{ "other": 99 }"#, Instant::now()));
+    }
+    #[test]
+    fn provider_observation_mutations_preserve_valid_json_and_protected_bytes() {
+        let record = shrinkable_result();
+        let fixtures = [
+            (
+                AdapterFormat::OpenAiChat,
+                chat_with_results(vec![record.clone()]),
+            ),
+            (
+                AdapterFormat::AnthropicMessages,
+                anthropic_with_results(&record, &record),
+            ),
+            (
+                AdapterFormat::OpenAiResponses,
+                json!({"previous_response_id":"fixture","input":[
+                    {"type":"function_call_output","call_id":"call_fixture","output":record}
+                ]}),
+            ),
+            (
+                AdapterFormat::GeminiGenerateContent,
+                json!({"contents":[
+                    {"role":"model","parts":[{"functionCall":{"name":"queue","args":{}}}]},
+                    {"role":"user","parts":[{"functionResponse":{"name":"queue","response":{"output":[1,2,3]}}}]}
+                ]}),
+            ),
+        ];
+        for (format, value) in fixtures {
+            let fixture = serde_json::to_string_pretty(&value).unwrap();
+            let run = |bytes: &[u8]| {
+                compress_observations(format, bytes, &enabled(), &compression_policy()).unwrap()
+            };
+            let mut seed = 19_u64;
+            for _ in 0..8 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                // Keep this field non-canonical and include a compression look-alike
+                // outside every provider's allowed tool-result location.
+                let opaque = format!(
+                    r#""opaque": {{ "tool_result": {seed}, "signature": "wire\/\u0061\t" }},"#,
+                );
+                let payload = format!("{{\r\n{opaque}{}", &fixture[1..]);
+                let output = run(payload.as_bytes());
+                assert_eq!(output.disposition, Disposition::Compressed, "{format:?}");
+                assert!(output.bytes.len() <= payload.len());
+                assert!(
+                    ByteHeuristicEstimator.count_bytes(&output.bytes)
+                        <= ByteHeuristicEstimator.count_bytes(payload.as_bytes())
+                );
+                assert!(
+                    std::str::from_utf8(&output.bytes)
+                        .unwrap()
+                        .contains(&opaque)
+                );
+                verify_shape_parity(format, payload.as_bytes(), &output.bytes).unwrap();
+
+                let truncated = &payload.as_bytes()[..(seed as usize % payload.len())];
+                assert_eq!(run(truncated).bytes, truncated);
+            }
         }
     }
 
