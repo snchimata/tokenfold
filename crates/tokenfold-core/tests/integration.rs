@@ -175,6 +175,57 @@ fn redaction_runs_before_any_report_field_is_populated() {
 }
 
 #[test]
+fn git_status_bypasses_compressors_even_below_the_protected_floor() {
+    use std::fmt::Write;
+    use tokenfold_core::report::BudgetStatus;
+    use tokenfold_core::token_estimator::ByteHeuristicEstimator;
+
+    let mut status = "## main...origin/main\r\n".to_string();
+    for index in 0..300 {
+        write!(status, " M src/file_{index}.rs\r\n").unwrap();
+    }
+    let policy = CompressionPolicy::builder()
+        .preset(Preset::Aggressive)
+        .target_tokens(1)
+        .build()
+        .unwrap();
+    let input = CompressionInput::command_output(status.as_bytes());
+    let preflight_floor =
+        tokenfold_core::budget::protected_floor(&input, &policy, &ByteHeuristicEstimator);
+    let output =
+        tokenfold_core::compress_with_estimator(input, &policy, &ByteHeuristicEstimator).unwrap();
+
+    assert!(
+        output.bytes == status.as_bytes(),
+        "changed a git status listing"
+    );
+    assert_eq!(output.report.status, Status::Passthrough);
+    assert_eq!(output.report.transforms.len(), 1);
+    assert_eq!(output.report.transforms[0].id, "secret_redaction");
+    let budget = output.report.budget.unwrap();
+    assert_eq!(budget.status, BudgetStatus::Unreachable);
+    assert_eq!(budget.protected_floor, budget.achieved_tokens);
+    assert_eq!(budget.protected_floor, preflight_floor);
+}
+
+#[test]
+fn git_status_still_runs_mandatory_redaction() {
+    let original = b"## main...origin/main\n?? sk-abcdEFGH1234567890123456.txt\n";
+    let expected = tokenfold_core::transforms::redaction::redact(original).bytes;
+    assert_ne!(expected, original);
+    let output = tokenfold_core::compress(
+        CompressionInput::plain_text(original),
+        &CompressionPolicy::builder().build().unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(output.bytes, expected);
+    assert_eq!(output.report.status, Status::Compressed);
+    assert_eq!(output.report.transforms.len(), 1);
+    assert_eq!(output.report.transforms[0].id, "secret_redaction");
+}
+
+#[test]
 fn mode_matrix_fixture_mirrors_the_rust_source_of_truth() {
     use tokenfold_core::InputFormat;
     use tokenfold_core::modes::ALL_ENTRIES;

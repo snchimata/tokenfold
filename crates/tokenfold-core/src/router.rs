@@ -1,4 +1,4 @@
-use crate::InputFormat;
+use crate::{CompressionInput, InputFormat};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContentKind {
@@ -46,6 +46,23 @@ pub fn detect_format(bytes: &[u8]) -> InputFormat {
     classify(bytes).1
 }
 
+/// Check only the git-status signature when enforcing text passthrough.
+pub(crate) fn is_git_status_input(input: &CompressionInput) -> bool {
+    if !matches!(
+        input.format,
+        InputFormat::Auto | InputFormat::PlainText | InputFormat::CommandOutput
+    ) {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(&input.bytes) else {
+        return false;
+    };
+    let mut lines = sample_lines(text);
+    lines.next().is_some_and(|first| git_status(first, lines))
+        && !input.bytes.contains(&0)
+        && !is_diff(&input.bytes)
+}
+
 fn classify(bytes: &[u8]) -> (ContentKind, InputFormat) {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return diff_or_binary(bytes);
@@ -74,12 +91,7 @@ fn classify(bytes: &[u8]) -> (ContentKind, InputFormat) {
         return (ContentKind::Diff, InputFormat::GitDiff);
     }
 
-    // Other text formats have prefix signatures. Limit their line inspection.
-    let sample = &text[..text.floor_char_boundary(16 * 1024)];
-    let lines = sample
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .take(32);
+    let lines = sample_lines(text);
     let first = lines.clone().next().unwrap_or("");
     let trimmed = first.trim_start();
     let kind = if git_status(first, lines.clone().skip(1)) {
@@ -100,6 +112,14 @@ fn classify(bytes: &[u8]) -> (ContentKind, InputFormat) {
         ContentKind::Prose
     };
     (kind, InputFormat::PlainText)
+}
+
+fn sample_lines(text: &str) -> impl Iterator<Item = &str> + Clone {
+    // Other text formats have prefix signatures. Limit their line inspection.
+    text[..text.floor_char_boundary(16 * 1024)]
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .take(32)
 }
 
 fn diff_or_binary(bytes: &[u8]) -> (ContentKind, InputFormat) {

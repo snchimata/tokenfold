@@ -258,16 +258,28 @@ fn apply_transforms(
         warnings: Vec::new(),
     });
     let mut bytes = outcome.bytes;
+    // Once detected, status listings bypass compressors, not mandatory redaction.
+    let preserve_git_status = crate::router::is_git_status_input(&input);
     // Protected content is computed against the POST-redaction view: redaction may
     // legitimately alter protected content that itself contained a secret, so later
     // transforms are held to "survives redaction", not "survives the original bytes".
-    let working_input = CompressionInput {
-        format: input.format,
-        bytes: bytes.clone(),
+    let protected = if preserve_git_status {
+        Vec::new()
+    } else {
+        protected_segments(
+            &CompressionInput {
+                format: input.format,
+                bytes: bytes.clone(),
+            },
+            policy,
+        )
     };
-    let protected = protected_segments(&working_input, policy);
-    let floor = estimator.count_bytes(&protected.concat());
-    let mut current_tokens = estimator.count_bytes(&bytes);
+    let floor = if preserve_git_status {
+        tokens_after
+    } else {
+        estimator.count_bytes(&protected.concat())
+    };
+    let mut current_tokens = tokens_after;
 
     if let Some(t) = target
         && t < floor
@@ -278,6 +290,8 @@ fn apply_transforms(
             transform: None,
             message: format!("target {t} tokens is below the protected floor of {floor} tokens"),
         });
+    }
+    if preserve_git_status || target.is_some_and(|t| t < floor) {
         let mut report = CompressionReport::new(
             original_tokens,
             current_tokens,
@@ -294,7 +308,7 @@ fn apply_transforms(
             warnings,
         );
         report.budget = Some(BudgetReport {
-            status: BudgetStatus::Unreachable,
+            status: budget_status(target, floor, current_tokens),
             target_tokens: target,
             protected_floor: floor,
             achieved_tokens: current_tokens,

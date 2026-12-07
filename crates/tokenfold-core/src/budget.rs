@@ -359,12 +359,15 @@ impl CompressionPolicyBuilder {
     }
 }
 
-/// tokens(protected + structurally-required content). Used to detect `Status::UnreachableTarget`.
+/// Estimate the protected token floor on the given input, before any mandatory redaction.
 pub fn protected_floor(
     input: &CompressionInput,
     policy: &CompressionPolicy,
     estimator: &dyn TokenEstimator,
 ) -> usize {
+    if crate::router::is_git_status_input(input) {
+        return estimator.count_bytes(&input.bytes);
+    }
     estimator.count_bytes(&protected_segments(input, policy).concat())
 }
 
@@ -378,8 +381,7 @@ pub fn protected_segments(input: &CompressionInput, policy: &CompressionPolicy) 
         InputFormat::OpenAiJson => extract_openai_protected(&input.bytes, policy),
         InputFormat::AnthropicJson => extract_anthropic_protected(&input.bytes, policy),
         InputFormat::GitDiff => extract_diff_protected(&input.bytes),
-        // ponytail: no transform touches plain text/command output structure yet beyond
-        // log/diff compaction (task-scope gated), so nothing is unconditionally protected.
+        // Git status bypasses the transform loop, so it needs no per-segment check.
         // Generic Json has no "protected" sub-segment either — json_field_fold's own
         // round-trip safety gate is what guarantees its data is preserved.
         InputFormat::PlainText
