@@ -1,3 +1,6 @@
+use serde::Deserialize;
+use serde::de::{MapAccess, SeqAccess, Visitor};
+
 use crate::{CompressionInput, InputFormat};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,20 +74,19 @@ fn classify(bytes: &[u8]) -> (ContentKind, InputFormat) {
         return diff_or_binary(bytes);
     }
     if text.trim_ascii_start().starts_with(['{', '['])
-        && let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes)
+        && let Ok(shape) = serde_json::from_slice::<JsonShape>(bytes)
     {
-        if let Some(object) = value.as_object()
-            && let Some(messages) = object.get("messages").and_then(serde_json::Value::as_array)
-            && !messages.is_empty()
-        {
-            let format = if object.contains_key("system") {
-                InputFormat::AnthropicJson
-            } else {
-                InputFormat::OpenAiJson
-            };
-            return (ContentKind::JsonMessages, format);
-        }
-        return (ContentKind::Json, InputFormat::Json);
+        return match shape {
+            JsonShape::Chat { system } => (
+                ContentKind::JsonMessages,
+                if system {
+                    InputFormat::AnthropicJson
+                } else {
+                    InputFormat::OpenAiJson
+                },
+            ),
+            _ => (ContentKind::Json, InputFormat::Json),
+        };
     }
 
     if is_diff(bytes) {
@@ -112,6 +114,81 @@ fn classify(bytes: &[u8]) -> (ContentKind, InputFormat) {
         ContentKind::Prose
     };
     (kind, InputFormat::PlainText)
+}
+
+enum JsonShape {
+    Other,
+    NonemptyArray,
+    Chat { system: bool },
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum ChatField {
+    Messages,
+    System,
+    #[serde(other)]
+    Other,
+}
+
+impl<'de> Deserialize<'de> for JsonShape {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(JsonShapeVisitor)
+    }
+}
+
+// Validate each JSON token using serde_json, but retain only dispatch metadata.
+// IgnoredAny would also discard validation of e.g. surrogate pairs and number ranges.
+struct JsonShapeVisitor;
+
+impl<'de> Visitor<'de> for JsonShapeVisitor {
+    type Value = JsonShape;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+    fn visit_unit<E>(self) -> Result<JsonShape, E> {
+        Ok(JsonShape::Other)
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<JsonShape, E> {
+        Ok(JsonShape::Other)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<JsonShape, E> {
+        Ok(JsonShape::Other)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<JsonShape, E> {
+        Ok(JsonShape::Other)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<JsonShape, E> {
+        Ok(JsonShape::Other)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<JsonShape, E> {
+        Ok(JsonShape::Other)
+    }
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<JsonShape, S::Error> {
+        if seq.next_element::<JsonShape>()?.is_none() {
+            return Ok(JsonShape::Other);
+        }
+        while seq.next_element::<JsonShape>()?.is_some() {}
+        Ok(JsonShape::NonemptyArray)
+    }
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<JsonShape, M::Error> {
+        let mut messages = false;
+        let mut system = false;
+        while let Some(key) = map.next_key::<ChatField>()? {
+            let value = map.next_value::<JsonShape>()?;
+            match key {
+                ChatField::Messages => messages = matches!(value, JsonShape::NonemptyArray),
+                ChatField::System => system = true,
+                ChatField::Other => {}
+            }
+        }
+        Ok(if messages {
+            JsonShape::Chat { system }
+        } else {
+            JsonShape::Other
+        })
+    }
 }
 
 fn sample_lines(text: &str) -> impl Iterator<Item = &str> + Clone {
@@ -352,6 +429,39 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(detect_format(input), *expected, "{input:?}");
         }
+    }
+
+    #[test]
+    fn json_routing_validates_the_whole_document_and_only_uses_top_level_keys() {
+        use InputFormat::*;
+        let cases: &[(&[u8], InputFormat)] = &[
+            (
+                br#"{"m\u0065ssages":[null],"syst\u0065m":null}"#,
+                AnthropicJson,
+            ),
+            (
+                br#"{"messages":[{"system":[]}],"nested":{"system":true}}"#,
+                OpenAiJson,
+            ),
+            (br#"{"nested":{"messages":[null],"system":true}}"#, Json),
+            (br#"{"messages":[1],"messages":null}"#, Json),
+            (br#"{"messages":null,"messages":[false]}"#, OpenAiJson),
+            (br#"[{"messages":[null],"system":true}]"#, Json),
+            (br#"{"messages":[null],"amount":1e308}"#, OpenAiJson),
+            (br#"{"messages":[null],"amount":1e309}"#, PlainText),
+            (br#"{"messages":[null],"content":"\uD800"}"#, PlainText),
+            (
+                br#"{"messages":[null],"content":"\uD83D\uDE03"}"#,
+                OpenAiJson,
+            ),
+            (br#"{"messages":[null],"list":[1,]}"#, PlainText),
+            (br#"{"messages":[null]} trailing"#, PlainText),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(detect_format(input), *expected, "{input:?}");
+        }
+        let excessive_depth = format!("[{}0{}]", "[".repeat(130), "]".repeat(130));
+        assert_eq!(detect_format(excessive_depth.as_bytes()), PlainText);
     }
 
     #[test]

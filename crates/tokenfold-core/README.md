@@ -15,6 +15,13 @@ let output = compress(input, &policy)?;
 
 Run the complete example with `cargo run -p tokenfold-core --example quickstart`.
 
+## Detector latency
+
+Run `cargo bench -p tokenfold-core --bench detector_bench --locked -j 1` to check the
+5 ms p95 detector limit on exact 1 MB inputs. It measures release-mode
+classification only (no file I/O or compression), with 40 single-threaded samples
+after warmup for each fixture.
+
 ## Safety contract
 
 - Secret redaction runs first and cannot be disabled through the normal transform list.
