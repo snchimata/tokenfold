@@ -2255,6 +2255,160 @@ fn passthrough_bypass_header_skips_compression() {
     assert_eq!(*received.lock().unwrap(), raw);
 }
 
+#[test]
+fn passthrough_controls_on_local_compress_skip_transforms_and_storage_not_redaction() {
+    let store = unique_temp_path("local_passthrough_store");
+    let proxy = ProxyProcess::start(
+        "https://example.invalid",
+        &["--retrieval-store-path", store.to_str().unwrap()],
+    );
+    let original = r#"{ "events": [true, false] }"#;
+    let run = |header, value, content| {
+        let response = ureq::post(proxy.url("/v1/compress"))
+            .header("Content-Type", "application/json")
+            .header(header, value)
+            .header("X-TokenFold-Store-Originals", "true")
+            .send(
+                serde_json::json!({"content":content,"format":"json"})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        assert_eq!(
+            response.headers()["x-tokenfold-skip-reason"],
+            "client_bypass"
+        );
+        serde_json::from_str::<serde_json::Value>(&body_text(response)).unwrap()
+    };
+    let legacy = run("X-TokenFold-Bypass", "true", original);
+    let mode = run("X-TokenFold-Mode", "passthrough", original);
+    assert_eq!(legacy["content"], original);
+    assert_eq!(legacy["report"]["status"], "passthrough");
+    assert_eq!(legacy["report"]["transforms"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        legacy["report"]["feature_digest"],
+        mode["report"]["feature_digest"]
+    );
+    assert!(mode["report"]["retrieval"].is_null());
+    assert!(!store.exists(), "a bypass must not publish the original");
+
+    let normal = ureq::post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .header("X-TokenFold-Store-Originals", "true")
+        .send(
+            serde_json::json!({"content":original,"format":"json"})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    let normal: serde_json::Value = serde_json::from_str(&body_text(normal)).unwrap();
+    assert_ne!(
+        normal["report"]["feature_digest"],
+        mode["report"]["feature_digest"]
+    );
+
+    let redacted = run(
+        "X-TokenFold-Mode",
+        "passthrough",
+        r#"{ "content": "sk-proj-synthetic-passthrough-not-a-key" }"#,
+    );
+    assert_eq!(
+        redacted["content"],
+        r#"{ "content": "[REDACTED:api_key]" }"#
+    );
+    assert_eq!(
+        redacted["report"]["feature_digest"],
+        mode["report"]["feature_digest"]
+    );
+
+    let messages = ureq::post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .header("X-TokenFold-Mode", "passthrough")
+        .send(br#"{"messages":[{"role":"user","content":"keep  this\nexactly"}]}"#.as_slice())
+        .unwrap();
+    let messages: serde_json::Value = serde_json::from_str(&body_text(messages)).unwrap();
+    assert_eq!(messages["messages"][0]["content"], "keep  this\nexactly");
+    assert_eq!(messages["report"]["bypass"]["reason"], "client_bypass");
+    drop(proxy);
+    std::fs::remove_dir_all(store).unwrap();
+}
+
+#[test]
+fn passthrough_controls_mode_is_stripped_and_invalid_values_are_not_forwarded() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(
+        &format!("http://{}", upstream.server_addr()),
+        &["--upstream-timeout-secs", "2"],
+    );
+    let raw = b"{ \"messages\": [{\"role\":\"user\",\"content\":\"unchanged\"}] }";
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    for (route, mode) in [
+        ("/v1/chat/completions", "private-invalid-mode"),
+        ("/v1/compress", "private-invalid-mode"),
+    ] {
+        let body = if route == "/v1/compress" {
+            br#"{"content":"local"}"#.as_slice()
+        } else {
+            raw.as_slice()
+        };
+        let response = client
+            .post(proxy.url(route))
+            .header("Content-Type", "application/json")
+            .header("X-TokenFold-Mode", mode)
+            .send(body)
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        assert!(!body_text(response).contains(mode));
+    }
+    let duplicate = raw_request(
+        &proxy.addr,
+        &format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nX-TokenFold-Mode: passthrough\r\nx-tokenfold-mode: passthrough\r\nContent-Length: {}\r\n\r\n{}",
+            raw.len(),
+            std::str::from_utf8(raw).unwrap(),
+        ),
+    );
+    assert!(duplicate.starts_with("HTTP/1.1 400"), "{duplicate}");
+    assert!(duplicate.contains("duplicate X-TokenFold-Mode"));
+    assert!(
+        upstream
+            .recv_timeout(Duration::from_millis(30))
+            .unwrap()
+            .is_none()
+    );
+    let handled = thread::spawn(move || {
+        let mut request = upstream
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert!(
+            request
+                .headers()
+                .iter()
+                .all(|header| !header.field.equiv("X-TokenFold-Mode"))
+        );
+        let mut body = Vec::new();
+        request.as_reader().read_to_end(&mut body).unwrap();
+        assert_eq!(body, raw);
+        request.respond(Response::from_string("ok")).unwrap();
+    });
+    let response = client
+        .post(proxy.url("/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .header("X-TokenFold-Mode", "passthrough")
+        .send(raw.as_slice())
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.headers()["x-tokenfold-skip-reason"],
+        "client_bypass"
+    );
+    handled.join().unwrap();
+}
+
 fn spawn_sse_upstream(chunks: Vec<&'static str>) -> String {
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let addr = server.server_addr().to_string();

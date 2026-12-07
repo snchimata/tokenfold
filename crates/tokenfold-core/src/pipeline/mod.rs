@@ -74,7 +74,7 @@ pub fn compress_invalid_json(
         policy,
         source,
         "invalid_json",
-        "invalid JSON kept without compression",
+        Some("invalid JSON kept without compression"),
         CompressionPath::RedactOnly { check_json: false },
     )
 }
@@ -90,7 +90,23 @@ pub fn compress_panic_fallback(
         policy,
         source,
         "compression_panic",
-        "compression stopped; baseline kept after redaction",
+        Some("compression stopped; baseline kept after redaction"),
+        CompressionPath::RedactOnly { check_json: true },
+    )
+}
+
+/// Honor an explicit local bypass while retaining mandatory redaction and publish no originals.
+pub fn compress_client_bypass(
+    input: CompressionInput,
+    policy: &CompressionPolicy,
+    source: &str,
+) -> Result<CompressionOutput, TokenFoldError> {
+    redact_only(
+        input,
+        policy,
+        source,
+        "client_bypass",
+        None,
         CompressionPath::RedactOnly { check_json: true },
     )
 }
@@ -100,7 +116,7 @@ fn redact_only(
     policy: &CompressionPolicy,
     source: &str,
     reason: &str,
-    warning: &str,
+    warning: Option<&str>,
     path: CompressionPath,
 ) -> Result<CompressionOutput, TokenFoldError> {
     let mut output = compress_configured(input, policy, path)?;
@@ -108,12 +124,14 @@ fn redact_only(
         reason: reason.into(),
         source: source.into(),
     });
-    output.report.warnings.push(Warning {
-        code: WarningCode::SafetyDowngrade,
-        severity: Severity::Warn,
-        transform: None,
-        message: warning.into(),
-    });
+    if let Some(warning) = warning {
+        output.report.warnings.push(Warning {
+            code: WarningCode::SafetyDowngrade,
+            severity: Severity::Warn,
+            transform: None,
+            message: warning.into(),
+        });
+    }
     Ok(output)
 }
 

@@ -458,6 +458,15 @@ The upstream can come from any trusted startup source, never from a request.
 Request-specific preset and target headers still apply only to that request
 and are stripped before forwarding.
 
+Use `X-TokenFold-Mode: passthrough` or the existing `X-TokenFold-Bypass: true`
+to skip compression for a single request. On a forwarding route the body is
+sent unchanged, including skipping redaction. On local `/v1/compress`, bypass
+skips optional transforms and storage but still masks detected secrets. A
+bypassed response reports `X-TokenFold-Skip-Reason: client_bypass` unless
+another early skip reason applies, such as an encoded forwarding body.
+The control headers are never sent upstream; invalid or repeated mode
+headers on these routes return HTTP 400.
+
 Run `tokenfold config show` (optionally with `--config PATH`) for a JSON
 snapshot of local CLI settings and trusted proxy startup settings, including
 their policy and analytics settings. Values are labeled by source: flag,

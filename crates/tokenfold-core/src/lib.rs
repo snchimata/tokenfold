@@ -14,6 +14,7 @@ pub mod modes;
 pub mod paths;
 pub mod pipeline;
 pub mod profiles;
+pub mod relevance;
 pub mod report;
 pub mod retrieval_store;
 pub mod router;

@@ -447,6 +447,15 @@ fn single_policy_header<'a>(headers: &'a [Header], name: &str) -> Result<Option<
     Ok(value)
 }
 
+fn client_bypass(headers: &[Header]) -> Result<bool, String> {
+    match single_policy_header(headers, "X-TokenFold-Mode")? {
+        Some(mode) if mode.eq_ignore_ascii_case("passthrough") => Ok(true),
+        Some(_) => Err("invalid X-TokenFold-Mode header".into()),
+        None => Ok(header_value(headers, "X-TokenFold-Bypass")
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"))),
+    }
+}
+
 fn effective_request_policy(
     config: &ProxyConfig,
     headers: &[Header],
@@ -517,16 +526,21 @@ fn run_compress(
     value: &Value,
 ) -> Result<(Value, CompressionReport), (u16, String)> {
     let invalid_request = |message| (422, message);
+    let bypassed = client_bypass(headers).map_err(|message| (400, message))?;
     let (input, from_messages) = build_input(value).map_err(invalid_request)?;
     let policy = build_policy(config, headers, value).map_err(invalid_request)?;
     let attempt = recover_compression(config, || {
-        if !from_messages && tokenfold_core::router::json_is_invalid(input.format, &input.bytes) {
+        if bypassed {
+            tokenfold_core::pipeline::compress_client_bypass(input, &policy, "proxy_compress")
+        } else if !from_messages
+            && tokenfold_core::router::json_is_invalid(input.format, &input.bytes)
+        {
             tokenfold_core::pipeline::compress_invalid_json(input, &policy, "proxy_compress")
         } else {
             tokenfold_adapters::observation::compress_local(input, &policy, "/v1/compress")
         }
     });
-    let output = match attempt {
+    let mut output = match attempt {
         Some(result) => result.map_err(|error| match error {
             TokenFoldError::ConfigError(_) => (500, "compression configuration unavailable".into()),
             error => invalid_request(error.to_string()),
@@ -549,6 +563,12 @@ fn run_compress(
             fallback
         }
     };
+    if bypassed {
+        let fingerprint =
+            serde_json::to_vec(&("proxy-local-client-bypass:1", &output.report.feature_digest))
+                .expect("the feature digest is JSON-compatible");
+        output.report.feature_digest = Some(hex_sha256(&fingerprint));
+    }
     let report = output.report.clone();
     if from_messages {
         let parsed: Value =
@@ -854,8 +874,10 @@ fn handle_passthrough(
     let encoded = headers.iter().any(|header| {
         header.field.equiv("Content-Encoding") && has_content_coding(header.value.as_str())
     });
-    let bypassed =
-        header_value(headers, "x-tokenfold-bypass").is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let bypassed = match client_bypass(headers) {
+        Ok(bypassed) => bypassed,
+        Err(message) => return error_response(400, &message),
+    };
     let route = target.path();
     // A messages array alone doesn't authorize rewriting a generic upstream route.
     let chat_route = is_chat_route(route);
@@ -875,6 +897,8 @@ fn handle_passthrough(
         && original_shape.as_ref().is_some_and(Result::is_err);
     let mut skip_reason = if encoded {
         Some("content_encoding")
+    } else if bypassed {
+        Some("client_bypass")
     } else {
         invalid_json.then_some("invalid_json")
     };
@@ -1098,9 +1122,7 @@ fn handle_passthrough(
                 } else {
                     saved as f64 / before as f64 * 100.0
                 },
-                bypass_reason: skip_reason
-                    .or(bypassed.then_some("client_bypass"))
-                    .map(str::to_owned),
+                bypass_reason: skip_reason.map(str::to_owned),
                 estimator_is_exact: Some(false),
                 ..LedgerRecord::default()
             }
