@@ -280,6 +280,7 @@ pub fn compress_local(
     // A target on the complete envelope is not a target on an individual unit.
     let mut unit_policy = compression.clone();
     unit_policy.target_tokens = None;
+    unit_policy.require_target = false;
     unit_policy.reserve_output_tokens = 0;
     let observation = observe_since(
         format,
@@ -313,7 +314,9 @@ pub fn compress_local(
         }
     }
     if !receipts.units.is_empty() {
-        output.report.schema_version = tokenfold_core::report::UNIT_SCHEMA_VERSION.into();
+        if output.report.fidelity.is_none() {
+            output.report.schema_version = tokenfold_core::report::UNIT_SCHEMA_VERSION.into();
+        }
         output.report.reverted_units = Some(receipts.reverted_count());
         output.report.units = receipts.units;
     }
@@ -622,6 +625,7 @@ fn observe_since(
     lossless.lossy = None;
     if reserved_target.is_some() {
         lossless.target_tokens = None;
+        lossless.require_target = false;
         lossless.reserve_output_tokens = 0;
     }
     let role_policy = (eligible.len() > tool_count).then(|| {

@@ -468,7 +468,7 @@ fn local_provider_units_return_byte_exact_cli_splices_and_receipts() {
     );
     assert_eq!(out.stdout, expected.as_bytes());
     let report: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
-    assert_eq!(report["schema_version"], "2.1");
+    assert_eq!(report["schema_version"], "2.2");
     let row = &report["units"][0];
     assert_eq!(row["path"], "/messages/0/content");
     assert_eq!(row["role"], "system");
@@ -527,10 +527,7 @@ fn local_provider_units_require_trusted_config_for_cli_inspect_opt_in() {
             String::from_utf8_lossy(&out.stderr)
         );
         let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(
-            report["schema_version"],
-            if explicit { "2.1" } else { "2.0" }
-        );
+        assert_eq!(report["schema_version"], "2.2");
         assert_eq!(report["units"].is_array(), explicit);
     }
     std::fs::remove_file(config).unwrap();
@@ -1604,7 +1601,7 @@ fn v2_default_compress_has_pure_payload_and_json_receipt() {
     );
     assert!(serde_json::from_slice::<serde_json::Value>(&out.stdout).is_ok());
     let receipt: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
-    assert_eq!(receipt["schema_version"], "2.0");
+    assert_eq!(receipt["schema_version"], "2.2");
     assert_eq!(receipt["preset"], "balanced");
     assert_eq!(receipt["budget"]["status"], "not_requested");
 }
@@ -1617,7 +1614,7 @@ fn v2_inspect_writes_only_receipt_and_can_redirect_it() {
     assert!(out.stderr.is_empty());
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["schema_version"],
-        "2.0"
+        "2.2"
     );
 
     let path = std::env::temp_dir().join(format!("tokenfold_receipt_{}.json", std::process::id()));
@@ -1771,6 +1768,275 @@ fn v2_pruning_dependencies_and_removed_flags_fail_early() {
     ] {
         let out = run_stdin(&["compress", removed], b"x");
         assert_eq!(out.status.code(), Some(2), "{removed}");
+    }
+}
+
+#[test]
+fn fidelity_permissions_distinguish_inline_recoverable_and_unrecoverable_output() {
+    use tokenfold_core::retrieval_store::{RetrievalOutcome, RetrievalStore};
+    let raw = serde_json::json!({"keep":[8,9,10,11],"rows":(0..64).collect::<Vec<_>>()});
+    let compact = raw.to_string();
+    let forbidden = unique_temp_dir("unauthorized_fidelity");
+    let path = forbidden.to_str().unwrap();
+    let refused = run_stdin(
+        &[
+            "compress",
+            "--fidelity",
+            "lossy",
+            "--keep-ratio",
+            "0.4",
+            "--retrieval-store",
+            path,
+        ],
+        compact.as_bytes(),
+    );
+    assert_eq!(refused.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--allow-unrecoverable"));
+    assert!(refused.stdout.is_empty());
+    assert!(!forbidden.exists());
+
+    let lossless = run_stdin(&["compress", "--target-tokens", "1"], compact.as_bytes());
+    assert!(lossless.status.success());
+    assert_eq!(lossless.stdout, compact.as_bytes());
+    let report: serde_json::Value = serde_json::from_slice(&lossless.stderr).unwrap();
+    assert_eq!(report["fidelity"], "lossless");
+
+    let lossy = run_stdin(
+        &[
+            "compress",
+            "--fidelity",
+            "lossy",
+            "--allow-unrecoverable",
+            "--keep-ratio",
+            "0.4",
+            "--preserve",
+            "keep",
+            "--retrieval-store",
+            path,
+        ],
+        compact.as_bytes(),
+    );
+    assert!(
+        lossy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lossy.stderr)
+    );
+    let reduced: serde_json::Value = serde_json::from_slice(&lossy.stdout).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&lossy.stderr).unwrap();
+    let rows = reduced["rows"].as_array().unwrap();
+    assert!(!rows.is_empty() && rows.len() < 64);
+    assert!(
+        rows.windows(2)
+            .all(|pair| pair[0].as_u64() < pair[1].as_u64())
+    );
+    assert!(rows.iter().all(serde_json::Value::is_u64));
+    assert_eq!(reduced["keep"], raw["keep"]);
+    assert_eq!(report["fidelity"], "lossy");
+    assert_eq!(report["pruning"]["evidence_refs"], 0);
+    assert_eq!(report["pruning"]["pruned_items"], 64 - rows.len());
+    assert!(!forbidden.exists());
+
+    let store = unique_temp_dir("reversible_fidelity");
+    let original = serde_json::json!({"rows":(0..20).map(|id|
+        serde_json::json!({"id":id,"detail":"reversible evidence is kept outside this payload ".repeat(12)})
+    ).collect::<Vec<_>>()});
+    let reversible = run_stdin(
+        &[
+            "compress",
+            "--fidelity",
+            "reversible",
+            "--keep-ratio",
+            "0.4",
+            "--target-tokens",
+            "1500",
+            "--require-target",
+            "--retrieval-store",
+            store.to_str().unwrap(),
+        ],
+        original.to_string().as_bytes(),
+    );
+    assert!(
+        reversible.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reversible.stderr)
+    );
+    let output: serde_json::Value = serde_json::from_slice(&reversible.stdout).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&reversible.stderr).unwrap();
+    let lookup = RetrievalStore::filesystem(&store);
+    let mut evidence = 0;
+    for (actual, expected) in output["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(original["rows"].as_array().unwrap())
+    {
+        if let Some(marker) = actual.get("$tf_ref") {
+            let RetrievalOutcome::Found(bytes) = lookup.retrieve(
+                marker["hash"].as_str().unwrap(),
+                marker["namespace"].as_str().unwrap(),
+            ) else {
+                panic!("every emitted marker must resolve");
+            };
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                *expected
+            );
+            evidence += 1;
+        } else {
+            assert_eq!(actual, expected);
+        }
+    }
+    assert!(evidence > 0);
+    assert_eq!(output["rows"].as_array().unwrap().len(), 20);
+    assert_eq!(report["fidelity"], "reversible");
+    assert_eq!(report["budget"]["status"], "met");
+    assert_eq!(report["pruning"]["evidence_refs"], evidence);
+    let parsed =
+        tokenfold_core::report::CompressionReport::parse_versioned(&reversible.stderr).unwrap();
+    assert_eq!(parsed.fidelity, Some(tokenfold_core::Fidelity::Reversible));
+}
+
+#[test]
+fn fidelity_hard_target_does_not_publish_evidence_for_suppressed_output() {
+    let original = serde_json::json!({"rows":(0..20).map(|id|
+        serde_json::json!({"id":id,"detail":"reversible evidence must not outlive a refused payload ".repeat(12)})
+    ).collect::<Vec<_>>()});
+    for (fidelity, backup) in [
+        ("lossless", true),
+        ("reversible", false),
+        ("reversible", true),
+    ] {
+        let store = unique_temp_dir("hard_target_fidelity");
+        let config = unique_temp_dir("hard_target_fidelity_config").with_extension("toml");
+        std::fs::write(
+            &config,
+            format!("[retrieval]\nstore_originals = {backup}\n"),
+        )
+        .unwrap();
+        let args = [
+            "--config",
+            config.to_str().unwrap(),
+            "compress",
+            "--fidelity",
+            fidelity,
+            "--target-tokens",
+            "1",
+            "--require-target",
+            "--retrieval-store",
+            store.to_str().unwrap(),
+        ];
+        let out = run_stdin(&args, original.to_string().as_bytes());
+        std::fs::remove_file(config).unwrap();
+        assert_eq!(out.status.code(), Some(7), "{:?}", out.stderr);
+        assert!(out.stdout.is_empty());
+        assert!(
+            !store.exists(),
+            "refused {fidelity} must not open its store"
+        );
+    }
+}
+
+#[test]
+fn fidelity_hard_target_cannot_be_verified_by_an_approximate_counter() {
+    let out = run_stdin(
+        &["compress", "--target-tokens", "1000", "--require-target"],
+        br#"{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]}"#,
+    );
+    assert_eq!(out.status.code(), Some(7));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let (receipt, _) = stderr
+        .rsplit_once("tokenfold: budget cannot be verified")
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_str(receipt).unwrap();
+    assert_eq!(report["estimator"]["is_exact"], false);
+    assert!(report["compressed_tokens"].as_u64().unwrap() < 1000);
+}
+
+#[test]
+fn reversible_fidelity_refuses_an_unauthorized_retrieval_namespace() {
+    let store = unique_temp_dir("namespace_fidelity");
+    let config = unique_temp_dir("namespace_fidelity_config").with_extension("toml");
+    std::fs::write(
+        &config,
+        "[retrieval]\nauthorized_namespaces = [\"allowed\"]\n",
+    )
+    .unwrap();
+    let out = run_stdin(
+        &[
+            "--config",
+            config.to_str().unwrap(),
+            "compress",
+            "--fidelity",
+            "reversible",
+            "--keep-ratio",
+            "0.5",
+            "--retrieval-namespace",
+            "other",
+            "--retrieval-store",
+            store.to_str().unwrap(),
+        ],
+        br#"{"rows":[0,1,2,3,4,5,6,7,8,9]}"#,
+    );
+    std::fs::remove_file(config).unwrap();
+    assert_eq!(out.status.code(), Some(5));
+    assert!(out.stdout.is_empty());
+    assert!(!store.exists());
+}
+
+#[test]
+fn fidelity_toon_refuses_a_lossy_numeric_roundtrip() {
+    let store = unique_temp_dir("toon_fidelity");
+    let config = unique_temp_dir("toon_fidelity_config").with_extension("toml");
+    std::fs::write(&config, "[retrieval]\nstore_originals = true\n").unwrap();
+    let out = run_stdin(
+        &[
+            "--config",
+            config.to_str().unwrap(),
+            "compress",
+            "--format",
+            "json",
+            "--encoding",
+            "toon",
+            "--retrieval-store",
+            store.to_str().unwrap(),
+        ],
+        br#"{"value":1.234567890123456789}"#,
+    );
+    std::fs::remove_file(config).unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(!store.exists());
+}
+
+#[test]
+fn fidelity_pruning_leaves_provider_turns_and_unsafe_numbers_inline() {
+    let turns = r#"{"messages":[{"role":"system","content":"preserve this instruction"},{"role":"user","content":"preserve this question"}],"rows":[1,2,3,4,5,6,7,8]}"#;
+    let responses_text =
+        r#"{"model":"gpt-4o","input":"preserve this question","tools":[1,2,3,4,5,6,7,8]}"#;
+    let responses_reference =
+        r#"{"input":[{"type":"item_reference","id":"msg_123"}],"rows":[1,2,3,4,5,6,7,8]}"#;
+    let numbers = r#"{"rows":[18446744073709551617,1,2,3,4,5,6,7,8]}"#;
+    for raw in [turns, responses_text, responses_reference, numbers] {
+        let reduced = run_stdin(
+            &[
+                "compress",
+                "--format",
+                "json",
+                "--fidelity",
+                "lossy",
+                "--allow-unrecoverable",
+                "--keep-ratio",
+                "0.3",
+            ],
+            raw.as_bytes(),
+        );
+        assert!(
+            reduced.status.success(),
+            "{}",
+            String::from_utf8_lossy(&reduced.stderr)
+        );
+        assert_eq!(reduced.stdout, raw.as_bytes());
     }
 }
 

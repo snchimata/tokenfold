@@ -1278,6 +1278,94 @@ fn local_compress_defaults_to_json_and_accepts_explicit_column_folding() {
 }
 
 #[test]
+fn untrusted_fidelity_is_refused_by_the_proxy() {
+    let proxy = ProxyProcess::start("http://127.0.0.1:1", &[]);
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let body = serde_json::json!({
+        "content":"{\"rows\":[0,1,2,3,4,5,6,7,8,9]}",
+        "fidelity":"lossy","allow_unrecoverable":true,"target_tokens":2
+    })
+    .to_string();
+    let response = client
+        .post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .send(body.as_bytes())
+        .unwrap();
+    assert_eq!(response.status(), 422);
+    let reply: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+    assert!(reply.get("content").is_none());
+    assert!(reply["error"].as_str().unwrap().contains("unrecoverable"));
+}
+
+#[test]
+fn reversible_proxy_fidelity_only_publishes_retrievable_markers_with_consent() {
+    let store = unique_temp_path("proxy_reversible_fidelity");
+    let proxy = ProxyProcess::start_with_env(
+        "http://127.0.0.1:1",
+        &["--retrieval-store-path", store.to_str().unwrap()],
+        &[("TOKENFOLD_RETRIEVAL_AUTHORIZED_NAMESPACES", "default")],
+    );
+    let original = serde_json::json!({"rows":(0..12).map(|id|
+        serde_json::json!({"id":id,"detail":"preserve this item in the trusted evidence store ".repeat(12)})
+    ).collect::<Vec<_>>()});
+    let body = serde_json::json!({
+        "content":original.to_string(),"fidelity":"reversible","keep_ratio":0.3
+    });
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    for setting in [None, Some("false")] {
+        let request = client
+            .post(proxy.url("/v1/compress"))
+            .header("Content-Type", "application/json");
+        let request = match setting {
+            Some(value) => request.header("X-TokenFold-Store-Originals", value),
+            None => request,
+        };
+        let refused = request.send(body.to_string().as_bytes()).unwrap();
+        assert_eq!(refused.status(), 422);
+        assert!(!store.exists(), "no storage without a positive opt-in");
+    }
+    let unauthorized = client
+        .post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .header("X-TokenFold-Store-Originals", "true")
+        .header("X-TokenFold-Retrieve-Store", "other")
+        .send(body.to_string().as_bytes())
+        .unwrap();
+    assert_eq!(unauthorized.status(), 422);
+    assert!(
+        !store.exists(),
+        "do not emit markers the caller cannot retrieve"
+    );
+    let response = ureq::post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .header("X-TokenFold-Store-Originals", "true")
+        .send(body.to_string().as_bytes())
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+    assert_eq!(report["report"]["fidelity"], "reversible");
+    let output: serde_json::Value =
+        serde_json::from_str(report["content"].as_str().unwrap()).unwrap();
+    let (index, hash) = output["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .find_map(|(index, row)| row["$tf_ref"]["hash"].as_str().map(|hash| (index, hash)))
+        .unwrap();
+    let response = ureq::get(proxy.url(&format!("/v1/retrieve/{hash}")))
+        .call()
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+    assert_eq!(body["content"], original["rows"][index].to_string());
+}
+
+#[test]
 fn invalid_model_override_never_forwards_the_unredacted_provider_request() {
     let root = unique_temp_path("invalid_model_override");
     std::fs::create_dir(&root).unwrap();

@@ -17,7 +17,7 @@ use tokenfold_core::report::{
 use tokenfold_core::retrieval_store::{RetrievalMarker, RetrievalStore};
 use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TiktokenEstimator, TokenEstimator};
 use tokenfold_core::{
-    CompressionInput, CompressionPolicy, InputFormat, Representation, TokenFoldError,
+    CompressionInput, CompressionPolicy, Fidelity, InputFormat, Representation, TokenFoldError,
 };
 
 use args::{DecodeFormatArg, EncodingArg, Input, PresetArg, ReceiptFormatArg, TaskScopeArg};
@@ -70,6 +70,16 @@ struct Cli {
     cmd: Command,
 }
 
+#[derive(clap::Args, Default)]
+struct FidelityArgs {
+    /// Authorized compression fidelity (default: lossless).
+    #[arg(long)]
+    fidelity: Option<Fidelity>,
+    /// Explicitly authorize dropping data without a restore marker.
+    #[arg(long)]
+    allow_unrecoverable: bool,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Experimental whole-group context selection with an optional approved local scorer.
@@ -81,6 +91,8 @@ enum Command {
     },
     /// Dry-run preview of achievable savings (previews per-transform even with no target).
     Inspect {
+        #[command(flatten)]
+        fidelity: FidelityArgs,
         #[arg(default_value = "-")]
         input: Input,
         #[arg(long)]
@@ -95,9 +107,9 @@ enum Command {
         encoding: Option<EncodingArg>,
         #[arg(long)]
         prune: bool,
-        #[arg(long, requires = "prune")]
+        #[arg(long)]
         keep_ratio: Option<f64>,
-        #[arg(long, requires = "prune")]
+        #[arg(long)]
         preserve: Vec<String>,
         #[arg(long)]
         retrieval_store: Option<PathBuf>,
@@ -112,6 +124,8 @@ enum Command {
     },
     /// Compress; payload -> stdout, receipt -> stderr.
     Compress {
+        #[command(flatten)]
+        fidelity: FidelityArgs,
         #[arg(default_value = "-")]
         input: Input,
         #[arg(short, long)]
@@ -130,14 +144,14 @@ enum Command {
         #[arg(long)]
         prune: bool,
         /// Token-weighted lower retention boundary across eligible candidates (0.0 < R <= 1.0).
-        #[arg(long = "keep-ratio", requires = "prune")]
+        #[arg(long = "keep-ratio")]
         keep_ratio: Option<f64>,
         /// Dot-separated path (e.g. `items` or `data.results`) whose array must never be
-        /// pruned; repeatable. Requires `--prune`. Pruning never looks inside an array it's
+        /// pruned; repeatable. Requires a pruning fidelity. Pruning never looks inside an array it's
         /// already decided to consider, so a path naming something INSIDE another prunable
         /// array (e.g. `groups.users` when `groups` itself has 2+ items) protects the nearest
         /// enclosing array (`groups`) rather than matching nothing.
-        #[arg(long = "preserve", requires = "prune")]
+        #[arg(long = "preserve")]
         preserve: Vec<String>,
         #[arg(long)]
         retrieval_store: Option<PathBuf>,
@@ -352,6 +366,7 @@ fn main() {
             0
         }),
         Command::Inspect {
+            fidelity,
             input,
             format,
             target_tokens,
@@ -368,6 +383,7 @@ fn main() {
             list_transforms,
         } => cmd_inspect(
             &global,
+            fidelity,
             input,
             format,
             target_tokens,
@@ -384,6 +400,7 @@ fn main() {
             list_transforms,
         ),
         Command::Compress {
+            fidelity,
             input,
             output,
             format,
@@ -400,6 +417,7 @@ fn main() {
             receipt_format,
         } => cmd_compress(
             &global,
+            fidelity,
             input,
             output,
             format,
@@ -546,9 +564,12 @@ fn build_policy(
     encoding: Option<EncodingArg>,
     retrieval_store: Option<PathBuf>,
     representation: Representation,
+    args: FidelityArgs,
+    require_target: bool,
 ) -> Result<CompressionPolicy, TokenFoldError> {
     let mut builder = CompressionPolicy::builder()
         .representation(representation)
+        .require_target(require_target)
         .preview(preview)
         .preset(effective.preset)
         .task_scope(effective.task_scope)
@@ -581,7 +602,38 @@ fn build_policy(
     for id in &effective.enable {
         builder = builder.enable(id.clone());
     }
+    let fidelity = args.fidelity.unwrap_or(if prune {
+        Fidelity::Reversible
+    } else {
+        Fidelity::Lossless
+    });
+    if prune && fidelity != Fidelity::Reversible {
+        return Err(TokenFoldError::ConfigError(
+            "--prune is an alias for reversible fidelity".into(),
+        ));
+    }
+    if fidelity == Fidelity::Lossless && (keep_ratio.is_some() || !preserve.is_empty()) {
+        return Err(TokenFoldError::ConfigError(
+            "keep-ratio and preserve require a pruning fidelity".into(),
+        ));
+    }
+    let prune = prune
+        || (fidelity != Fidelity::Lossless
+            && (keep_ratio.is_some() || effective.target_tokens.is_some() || !preserve.is_empty()));
+    builder = builder
+        .fidelity(fidelity)
+        .allow_unrecoverable(args.allow_unrecoverable);
     if prune {
+        if fidelity == Fidelity::Reversible
+            && !effective.retrieval_authorized_namespaces.is_empty()
+            && !effective
+                .retrieval_authorized_namespaces
+                .contains(&effective.retrieval_namespace)
+        {
+            return Err(TokenFoldError::ConfigError(
+                "pruning namespace is unauthorized".into(),
+            ));
+        }
         builder = builder.pruning(tokenfold_core::PruningPolicy {
             keep_ratio,
             preserve_paths: preserve.to_vec(),
@@ -690,6 +742,11 @@ fn receipt_bytes(
             report.output_encoding,
         ).into_bytes(),
     };
+    if matches!(format, ReceiptFormatArg::Text)
+        && let Some(fidelity) = report.fidelity
+    {
+        bytes.extend_from_slice(format!("\nfidelity: {fidelity}").as_bytes());
+    }
     bytes.push(b'\n');
     Ok(bytes)
 }
@@ -712,19 +769,10 @@ fn emit_receipt(
     Ok(())
 }
 
-fn hard_target_unmet(report: &tokenfold_core::report::CompressionReport) -> bool {
-    use tokenfold_core::report::BudgetStatus;
-    report.budget.as_ref().is_some_and(|budget| {
-        matches!(
-            budget.status,
-            BudgetStatus::BestEffort | BudgetStatus::Unreachable
-        )
-    })
-}
-
 #[allow(clippy::too_many_arguments)]
 fn cmd_inspect(
     global: &GlobalFlags,
+    fidelity: FidelityArgs,
     input: Input,
     format: Option<FormatArg>,
     target_tokens: Option<usize>,
@@ -768,6 +816,8 @@ fn cmd_inspect(
         encoding,
         retrieval_store,
         global.representation,
+        fidelity,
+        require_target,
     )?;
     let bytes = read_input(&input, "input")?;
     let output = tokenfold_adapters::observation::compress_local(
@@ -784,7 +834,7 @@ fn cmd_inspect(
         receipt_file.as_deref(),
         true,
     )?;
-    Ok(if require_target && hard_target_unmet(&output.report) {
+    Ok(if require_target && !output.report.meets_exact_target() {
         7
     } else {
         0
@@ -794,6 +844,7 @@ fn cmd_inspect(
 #[allow(clippy::too_many_arguments)]
 fn cmd_compress(
     global: &GlobalFlags,
+    fidelity: FidelityArgs,
     input: Input,
     output_path: Option<PathBuf>,
     format: Option<FormatArg>,
@@ -828,6 +879,8 @@ fn cmd_compress(
         encoding,
         retrieval_store,
         global.representation,
+        fidelity,
+        require_target,
     )?;
     maintain_ledger(&resolved.effective);
     let bytes = read_input(&input, "input")?;
@@ -840,15 +893,20 @@ fn cmd_compress(
         "cli",
     )?;
 
-    if require_target && hard_target_unmet(&output.report) {
+    if require_target && !output.report.meets_exact_target() {
         emit_receipt(
             &output.report,
             receipt_format,
             receipt_file.as_deref(),
             false,
         )?;
+        let reason = if output.report.estimator.is_exact {
+            "budget unmet"
+        } else {
+            "budget cannot be verified with an estimated token count"
+        };
         eprintln!(
-            "tokenfold: budget unmet: achieved {} tokens; target {}. Output suppressed (--require-target).",
+            "tokenfold: {reason}: counted {} tokens; target {}. Output suppressed (--require-target).",
             output.report.compressed_tokens,
             output
                 .report
@@ -1347,6 +1405,8 @@ fn cmd_wrap(
         None,
         None,
         global.representation,
+        FidelityArgs::default(),
+        false,
     )?;
     let wrap_limit = std::time::Duration::from_millis(policy.deadline_ms.unwrap_or(250));
     policy.store_originals &= !resolved.project_retrieval_settings;
@@ -1712,6 +1772,7 @@ fn cmd_benchmark(
     }
     let policy = CompressionPolicy::builder()
         .representation(global.representation)
+        .fidelity(Fidelity::Lossless)
         .build()?;
 
     let mut rows = Vec::new();

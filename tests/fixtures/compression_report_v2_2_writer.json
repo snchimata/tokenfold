@@ -1,0 +1,86 @@
+{
+  "schema_version": "2.2",
+  "original_tokens": 80,
+  "compressed_tokens": 64,
+  "saved_tokens": 16,
+  "savings_ratio": 0.2,
+  "savings_pct": 20.0,
+  "estimator": {
+    "backend": "tiktoken",
+    "model": "o200k_base",
+    "is_exact": true
+  },
+  "status": "compressed",
+  "preset": "balanced",
+  "format": "openai_json",
+  "output_encoding": "native",
+  "task_scope": "all",
+  "request_id": null,
+  "pipeline": null,
+  "quality": null,
+  "budget": {
+    "status": "not_requested",
+    "target_tokens": null,
+    "protected_floor": 8,
+    "achieved_tokens": 64
+  },
+  "encoding": null,
+  "pruning": null,
+  "cache": null,
+  "retrieval": null,
+  "output_savings": null,
+  "bypass": null,
+  "command": null,
+  "ledger": null,
+  "fidelity": "lossless",
+  "units": [
+    {
+      "path": "/messages/0/content",
+      "role": "system",
+      "kind": "json_text",
+      "route": "cli",
+      "tokens_before": 32,
+      "tokens_after": 16,
+      "sha256_before": "54e1eaac2cc6d06d36e6ab59e5b960ba98c63a59139948e4c6caf0e4dc0db1c4",
+      "sha256_after": "3d3ac0587061401b461fbab546b7becd9dca106ac27f574ab68ee3ffc2e69b4c",
+      "lossless_proof": "json_roundtrip",
+      "elapsed_micros": 45
+    },
+    {
+      "path": "/messages/2/content",
+      "role": "tool",
+      "tool": "fetch_rows",
+      "kind": "json_text",
+      "route": "cli",
+      "tokens_before": 16,
+      "tokens_after": 16,
+      "sha256_before": "3c4c0a65d2227af745171d6ca7c8cac73eb0d630909d16193c3cf69a02d6d3b5",
+      "sha256_after": "3c4c0a65d2227af745171d6ca7c8cac73eb0d630909d16193c3cf69a02d6d3b5",
+      "skip_reason": "candidate_reverted",
+      "elapsed_micros": 29
+    }
+  ],
+  "reverted_units": 1,
+  "transforms": [
+    {
+      "id": "secret_redaction",
+      "version": "1.0.0",
+      "tokens_before": 80,
+      "tokens_after": 80,
+      "saved_tokens": 0,
+      "savings_ratio": 0.0,
+      "elapsed_micros": null,
+      "status": "no_op",
+      "skipped_reason": null,
+      "warnings": []
+    }
+  ],
+  "warnings": [
+    {
+      "code": "unredacted_content_possible",
+      "severity": "info",
+      "transform": "secret_redaction",
+      "message": "redaction is best-effort; it is not a guarantee that no secret survives"
+    }
+  ]
+}

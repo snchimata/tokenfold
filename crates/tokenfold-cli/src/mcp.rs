@@ -31,8 +31,8 @@ use tokenfold_core::retrieval_store::{
 };
 use tokenfold_core::stats;
 use tokenfold_core::{
-    CompressionInput, CompressionPolicy, InputFormat, OutputEncoding, Preset, PruningPolicy,
-    Representation, TokenFoldError,
+    CompressionInput, CompressionPolicy, Fidelity, InputFormat, OutputEncoding, Preset,
+    PruningPolicy, Representation, TokenFoldError,
 };
 
 use crate::args::PresetArg;
@@ -160,6 +160,7 @@ fn tool_input_schema() -> Value {
             "target_tokens": {"type": "integer", "minimum": 1},
             "encoding": {"type": "string", "enum": ["json", "toon"]},
             "representation": {"type": "string", "enum": ["json", "folded"]},
+            "fidelity": {"type": "string", "enum": ["lossless", "reversible"]},
             "compressors": {
                 "type": "array", "items": {"type": "string"},
                 "description": "Optional compressor IDs to allow. Can only narrow host settings.",
@@ -369,6 +370,9 @@ fn build_input(arguments: &Value) -> Result<(CompressionInput, bool), String> {
             Ok((CompressionInput { format, bytes }, false))
         }
         (false, true) => {
+            if format == InputFormat::Json {
+                return Err("format `json` requires `content`, not `messages`".into());
+            }
             let messages = arguments["messages"]
                 .as_array()
                 .ok_or("`messages` must be an array")?;
@@ -391,6 +395,24 @@ fn build_policy(
         Some(s) => PresetArg::parse(s)?.to_core(),
         None => Preset::Balanced,
     };
+    let fidelity = arguments
+        .get("fidelity")
+        .map(|value| {
+            serde_json::from_value::<Fidelity>(value.clone()).map_err(|_| "invalid fidelity")
+        })
+        .transpose()?
+        .unwrap_or(if arguments.get("pruning").is_some() {
+            Fidelity::Reversible
+        } else {
+            Fidelity::Lossless
+        });
+    if fidelity == Fidelity::Lossy
+        || arguments
+            .get("allow_unrecoverable")
+            .is_some_and(|value| value.as_bool() != Some(false))
+    {
+        return Err("MCP cannot authorize unrecoverable compression".into());
+    }
     let representation = arguments
         .get("representation")
         .map(|value| {
@@ -400,6 +422,7 @@ fn build_policy(
         .transpose()?
         .unwrap_or(compression.representation);
     let mut builder = CompressionPolicy::builder()
+        .fidelity(fidelity)
         .representation(representation)
         .thresholds(compression.thresholds)
         .reserve_output_tokens(compression.reserve_output_tokens)
@@ -432,7 +455,8 @@ fn build_policy(
     {
         builder = builder.disable(id);
     }
-    if let Some(t) = arguments.get("target_tokens").and_then(Value::as_u64) {
+    let target = arguments.get("target_tokens").and_then(Value::as_u64);
+    if let Some(t) = target {
         builder = builder.target_tokens(t as usize);
     }
     if let Some(encoding) = arguments.get("encoding").and_then(Value::as_str) {
@@ -442,22 +466,32 @@ fn build_policy(
             value => return Err(format!("unknown encoding: {value}")),
         });
     }
-    if let Some(pruning) = arguments.get("pruning") {
+    let default_pruning = json!({});
+    let pruning = arguments.get("pruning").or_else(|| {
+        (fidelity == Fidelity::Reversible && target.is_some()).then_some(&default_pruning)
+    });
+    if let Some(pruning) = pruning {
+        if !pruning.is_object() {
+            return Err("pruning must be an object".into());
+        }
         // Store location and authorization belong to the host, not model-supplied arguments.
         let trusted_store = std::env::var_os("TOKENFOLD_RETRIEVAL_STORE_PATH")
             .map(PathBuf::from)
             .unwrap_or_else(tokenfold_core::retrieval_store::default_store_path);
-        if pruning
-            .get("retrieval_store")
-            .and_then(Value::as_str)
-            .is_some_and(|path| *path != trusted_store)
-        {
+        let string_field = |field: &str| {
+            pruning
+                .get(field)
+                .map(|value| {
+                    value
+                        .as_str()
+                        .ok_or_else(|| format!("{field} must be a string"))
+                })
+                .transpose()
+        };
+        if string_field("retrieval_store")?.is_some_and(|path| *path != trusted_store) {
             return Err("pruning retrieval_store must match the host-configured store".into());
         }
-        let namespace = pruning
-            .get("retrieval_namespace")
-            .and_then(Value::as_str)
-            .unwrap_or("default");
+        let namespace = string_field("retrieval_namespace")?.unwrap_or("default");
         let authorized = authorized_namespaces_from_env();
         if !authorized.is_empty() && !authorized.iter().any(|allowed| allowed == namespace) {
             return Err("pruning namespace is unauthorized".into());
@@ -466,22 +500,18 @@ fn build_policy(
             std::env::var("TOKENFOLD_RETRIEVAL_BACKEND").unwrap_or_else(|_| "filesystem".into());
         let preserve_paths = pruning
             .get("preserve_paths")
-            .and_then(Value::as_array)
-            .map(|values| {
-                values
-                    .iter()
-                    .map(|value| {
-                        value
-                            .as_str()
-                            .map(str::to_owned)
-                            .ok_or("preserve_paths must contain only strings".to_string())
-                    })
-                    .collect::<Result<Vec<_>, _>>()
+            .map(|value| {
+                serde_json::from_value::<Vec<String>>(value.clone())
+                    .map_err(|_| "preserve_paths must be an array of strings")
             })
             .transpose()?
             .unwrap_or_default();
+        let keep_ratio = pruning
+            .get("keep_ratio")
+            .map(|value| value.as_f64().ok_or("keep_ratio must be a number"))
+            .transpose()?;
         builder = builder.retrieval_backend(backend).pruning(PruningPolicy {
-            keep_ratio: pruning.get("keep_ratio").and_then(Value::as_f64),
+            keep_ratio,
             preserve_paths,
             retrieval_store: Some(trusted_store),
             retrieval_namespace: Some(namespace.to_owned()),

@@ -131,6 +131,25 @@ pub(crate) fn prune_with_min_items(
     estimator: &dyn TokenEstimator,
     min_items: usize,
 ) -> Result<Option<PruneOutcome>, JsonPruneError> {
+    prune_with_layout(input, options, estimator, min_items, false)
+}
+
+pub(crate) fn prune_irreversible(
+    input: &[u8],
+    options: &LossyOptions,
+    estimator: &dyn TokenEstimator,
+    min_items: usize,
+) -> Result<Option<PruneOutcome>, JsonPruneError> {
+    prune_with_layout(input, options, estimator, min_items, true)
+}
+
+fn prune_with_layout(
+    input: &[u8],
+    options: &LossyOptions,
+    estimator: &dyn TokenEstimator,
+    min_items: usize,
+    remove: bool,
+) -> Result<Option<PruneOutcome>, JsonPruneError> {
     if input.is_empty() || options.ratio >= 1.0 {
         return Ok(None);
     }
@@ -151,14 +170,16 @@ pub(crate) fn prune_with_min_items(
         .iter()
         .map(|a| numeric_field_stats(&a.items))
         .collect();
-    let markers: Vec<Vec<Value>> = arrays
+    let markers: Vec<Vec<Option<Value>>> = arrays
         .iter()
         .map(|a| {
             a.items
                 .iter()
                 .map(|item| {
-                    let bytes = serde_json::to_vec(item).unwrap_or_default();
-                    marker_json(&hex_sha256(&bytes), &options.namespace)
+                    (!remove).then(|| {
+                        let bytes = serde_json::to_vec(item).unwrap_or_default();
+                        marker_json(&hex_sha256(&bytes), &options.namespace)
+                    })
                 })
                 .collect()
         })
@@ -168,7 +189,11 @@ pub(crate) fn prune_with_min_items(
         .map(|per_array| {
             per_array
                 .iter()
-                .map(|m| serde_json::to_vec(m).unwrap_or_default())
+                .map(|m| {
+                    m.as_ref().map_or_else(Vec::new, |marker| {
+                        serde_json::to_vec(marker).unwrap_or_default()
+                    })
+                })
                 .collect()
         })
         .collect();
@@ -219,7 +244,13 @@ pub(crate) fn prune_with_min_items(
         .map(|per_array| {
             per_array
                 .iter()
-                .map(|m| estimator.count_bytes(m) as i64)
+                .map(|m| {
+                    if m.is_empty() {
+                        0
+                    } else {
+                        estimator.count_bytes(m) as i64
+                    }
+                })
                 .collect()
         })
         .collect();
@@ -353,6 +384,7 @@ pub(crate) fn prune_with_min_items(
     );
 
     let mut dropped = Vec::new();
+    let mut dropped_candidates = 0;
     for (array_idx, mask) in kept_mask.iter().enumerate() {
         // Preserved arrays are never candidates in the first place (see the loop that builds
         // `candidates` above), so their `kept_mask` row is left all-`false` by construction —
@@ -364,23 +396,24 @@ pub(crate) fn prune_with_min_items(
         }
         for (item_idx, &kept) in mask.iter().enumerate() {
             if !kept {
-                dropped.push(DroppedItem {
-                    hash: hex_sha256(
-                        &serde_json::to_vec(&arrays[array_idx].items[item_idx]).unwrap_or_default(),
-                    ),
-                    bytes: serde_json::to_vec(&arrays[array_idx].items[item_idx])
-                        .unwrap_or_default(),
-                    pointer: format!("{}/{}", arrays[array_idx].pointer, item_idx),
-                });
+                dropped_candidates += 1;
+                if !remove {
+                    let bytes =
+                        serde_json::to_vec(&arrays[array_idx].items[item_idx]).unwrap_or_default();
+                    dropped.push(DroppedItem {
+                        hash: hex_sha256(&bytes),
+                        bytes,
+                        pointer: format!("{}/{}", arrays[array_idx].pointer, item_idx),
+                    });
+                }
             }
         }
     }
 
-    if dropped.is_empty() {
+    if dropped_candidates == 0 {
         return Ok(None);
     }
 
-    let dropped_candidates = dropped.len();
     Ok(Some(PruneOutcome {
         json: pruned,
         dropped,
@@ -472,13 +505,19 @@ fn diversity_walk_order(candidates: &[Candidate], eligible: &[usize]) -> Vec<usi
     order
 }
 
-fn assemble(array: &EligibleArray, kept_mask: &[bool], markers: &[Value]) -> Vec<u8> {
+fn assemble(array: &EligibleArray, kept_mask: &[bool], markers: &[Option<Value>]) -> Vec<u8> {
     let items: Vec<Value> = array
         .items
         .iter()
         .zip(kept_mask)
         .zip(markers)
-        .map(|((item, &kept), marker)| if kept { item.clone() } else { marker.clone() })
+        .filter_map(|((item, &kept), marker)| {
+            if kept {
+                Some(item.clone())
+            } else {
+                marker.clone()
+            }
+        })
         .collect();
     serde_json::to_vec(&Value::Array(items)).unwrap_or_default()
 }
@@ -586,7 +625,7 @@ fn rewrite_tree(
     cursor: &mut usize,
     preserved_array: &[bool],
     kept_mask: &[Vec<bool>],
-    markers: &[Vec<Value>],
+    markers: &[Vec<Option<Value>>],
     min_items: usize,
 ) -> Value {
     match value {
@@ -599,9 +638,9 @@ fn rewrite_tree(
             let rebuilt: Vec<Value> = items
                 .iter()
                 .enumerate()
-                .map(|(i, item)| {
+                .filter_map(|(i, item)| {
                     if kept_mask[idx][i] {
-                        item.clone()
+                        Some(item.clone())
                     } else {
                         markers[idx][i].clone()
                     }

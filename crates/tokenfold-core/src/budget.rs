@@ -55,6 +55,11 @@ pub struct CompressionPolicy {
     /// Explicit representation for 0.7 entrypoints. Archived low-level callers can still
     /// select their legacy compressor matrix by leaving this unset.
     pub representation: Option<Representation>,
+    /// A 0.7 permission boundary. Unset only for legacy low-level callers.
+    pub fidelity: Option<Fidelity>,
+    allow_unrecoverable: bool,
+    /// Do not publish evidence until the exact target is met; callers must gate the payload too.
+    pub require_target: bool,
     pub pruning: Option<PruningPolicy>,
     pub preserve_latest_user_message: bool,
     pub disabled: Vec<String>,
@@ -135,6 +140,38 @@ pub enum Representation {
     Folded,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fidelity {
+    #[default]
+    Lossless,
+    Reversible,
+    Lossy,
+}
+
+impl std::fmt::Display for Fidelity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Lossless => "lossless",
+            Self::Reversible => "reversible",
+            Self::Lossy => "lossy",
+        })
+    }
+}
+
+impl std::str::FromStr for Fidelity {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "lossless" => Ok(Self::Lossless),
+            "reversible" => Ok(Self::Reversible),
+            "lossy" => Ok(Self::Lossy),
+            _ => Err("fidelity must be lossless, reversible, or lossy"),
+        }
+    }
+}
+
 impl std::str::FromStr for Representation {
     type Err = &'static str;
 
@@ -201,11 +238,44 @@ impl CompressionPolicy {
     /// policy it receives so a hand-built policy can't silently skip the same fail-closed
     /// guarantees a builder-built one gets for free.
     pub fn validate(&self) -> Result<(), TokenFoldError> {
+        if self.require_target && self.target_tokens.is_none() {
+            return Err(TokenFoldError::ConfigError(
+                "a required target must specify target_tokens".into(),
+            ));
+        }
+        match (self.fidelity, self.allow_unrecoverable) {
+            (Some(Fidelity::Lossy), false) => {
+                return Err(TokenFoldError::ConfigError(
+                    "lossy fidelity requires explicit --allow-unrecoverable".into(),
+                ));
+            }
+            (Some(Fidelity::Lossy), true) | (_, false) => {}
+            (_, true) => {
+                return Err(TokenFoldError::ConfigError(
+                    "--allow-unrecoverable requires lossy fidelity".into(),
+                ));
+            }
+        }
+        if self.fidelity == Some(Fidelity::Lossless)
+            && (self.pruning.is_some() || self.lossy.is_some())
+        {
+            return Err(TokenFoldError::ConfigError(
+                "lossless fidelity cannot prune data".into(),
+            ));
+        }
         if self.representation == Some(Representation::Folded)
             && self.encoding == OutputEncoding::Toon
         {
             return Err(TokenFoldError::ConfigError(
                 "folded representation cannot be combined with TOON encoding".into(),
+            ));
+        }
+        if (self.fidelity.is_some() || self.require_target)
+            && self.pruning_enabled()
+            && self.encoding == OutputEncoding::Toon
+        {
+            return Err(TokenFoldError::ConfigError(
+                "fidelity pruning cannot be combined with TOON encoding".into(),
             ));
         }
         if let Some(pruning) = &self.pruning {
@@ -232,7 +302,7 @@ impl CompressionPolicy {
                 self.lossy_ratio
             )));
         }
-        if self.pruning_enabled() {
+        if self.pruning_enabled() && self.fidelity != Some(Fidelity::Lossy) {
             // Design doc §4/§8: "must refuse to run when retrieval_backend == Memory or the TTL
             // is below a floor" -- a lossy run with no durable receipt is real data loss, not
             // "lossy but recoverable".
@@ -268,6 +338,9 @@ pub struct CompressionPolicyBuilder {
     task_scope: Option<TaskScope>,
     encoding: Option<OutputEncoding>,
     representation: Option<Representation>,
+    fidelity: Option<Fidelity>,
+    allow_unrecoverable: bool,
+    require_target: bool,
     pruning: Option<PruningPolicy>,
     preserve_latest_user_message: Option<bool>,
     disabled: Vec<String>,
@@ -288,6 +361,11 @@ pub struct CompressionPolicyBuilder {
 impl CompressionPolicyBuilder {
     pub fn target_tokens(mut self, target_tokens: usize) -> Self {
         self.target_tokens = Some(target_tokens);
+        self
+    }
+
+    pub fn require_target(mut self, required: bool) -> Self {
+        self.require_target = required;
         self
     }
 
@@ -328,6 +406,17 @@ impl CompressionPolicyBuilder {
 
     pub fn representation(mut self, representation: Representation) -> Self {
         self.representation = Some(representation);
+        self
+    }
+
+    pub fn fidelity(mut self, fidelity: Fidelity) -> Self {
+        self.fidelity = Some(fidelity);
+        self
+    }
+
+    /// This must be set only from trusted operator intent, not from client data or a preset.
+    pub fn allow_unrecoverable(mut self, allow: bool) -> Self {
+        self.allow_unrecoverable = allow;
         self
     }
 
@@ -451,6 +540,9 @@ impl CompressionPolicyBuilder {
             task_scope: self.task_scope.unwrap_or(TaskScope::All),
             encoding: self.encoding.unwrap_or_default(),
             representation: self.representation,
+            fidelity: self.fidelity,
+            allow_unrecoverable: self.allow_unrecoverable,
+            require_target: self.require_target,
             pruning: self.pruning,
             preserve_latest_user_message: self.preserve_latest_user_message.unwrap_or(true),
             disabled: self.disabled,

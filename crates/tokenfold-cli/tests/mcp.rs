@@ -153,7 +153,7 @@ fn pruning_and_retrieval_share_the_host_configured_store_after_restart() {
     let content = include_str!("../../../examples/incident_feed.json");
     let request = json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{
         "name":"tokenfold_compress", "arguments":{
-            "content":content, "format":"json", "target_tokens":50,
+            "content":content, "format":"json", "target_tokens":50, "fidelity":"reversible",
             "pruning":{"keep_ratio":0.05, "retrieval_namespace":"host"}
         }
     }});
@@ -166,6 +166,7 @@ fn pruning_and_retrieval_share_the_host_configured_store_after_restart() {
     ];
     let responses = run_mcp_with_env(&format!("{request}\n"), &envs);
     let result = &responses[0]["result"]["structuredContent"];
+    assert_eq!(result["report"]["fidelity"], "reversible");
     let compressed: serde_json::Value =
         serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
     fn find_ref(value: &serde_json::Value) -> Option<serde_json::Value> {
@@ -334,7 +335,7 @@ fn tools_call_compress_returns_messages_array_and_report() {
     assert_eq!(responses.len(), 1);
     let structured = &responses[0]["result"]["structuredContent"];
     assert!(structured["messages"].is_array());
-    assert_eq!(structured["report"]["schema_version"], "2.0");
+    assert_eq!(structured["report"]["schema_version"], "2.2");
     assert_eq!(responses[0]["result"]["isError"], false);
 }
 
@@ -463,6 +464,51 @@ fn mcp_data_stays_readable_unless_folded_is_requested() {
         content.as_bytes()
     );
     assert_eq!(result[2]["result"]["isError"], true);
+}
+
+#[test]
+fn untrusted_fidelity_is_refused_by_mcp() {
+    let body = serde_json::json!({
+        "jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"tokenfold_compress","arguments":{
+            "content":"{\"rows\":[0,1,2,3,4,5,6,7,8,9]}",
+            "fidelity":"lossy","allow_unrecoverable":true,"target_tokens":2
+        }}
+    });
+    let result = run_mcp(&format!("{body}\n"));
+    let reply = &result[0]["result"];
+    assert_eq!(reply["isError"], true);
+    assert!(reply["structuredContent"].is_null());
+}
+
+#[test]
+fn reversible_fidelity_rejects_malformed_mcp_pruning_constraints() {
+    let requests = [
+        serde_json::json!({"preserve_paths": "rows"}),
+        serde_json::json!({"keep_ratio": "0.9"}),
+        serde_json::json!({"retrieval_namespace": false}),
+        serde_json::json!({"retrieval_store": ["other"]}),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(id, pruning)| {
+        serde_json::json!({
+            "jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":"tokenfold_inspect","arguments":{
+                "content":"{\"rows\":[0,1,2,3,4,5,6,7,8,9]}",
+                "fidelity":"reversible","target_tokens":40,"pruning":pruning
+            }}
+        })
+        .to_string()
+    })
+    .collect::<Vec<_>>()
+    .join("\n");
+    let replies = run_mcp(&format!("{requests}\n"));
+    assert_eq!(replies.len(), 4);
+    for reply in replies {
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert!(reply["result"]["structuredContent"].is_null());
+    }
 }
 
 #[test]

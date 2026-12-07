@@ -43,7 +43,8 @@ use tokenfold_core::status::Status;
 use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TokenEstimator};
 use tokenfold_core::transforms::redaction::{contains_secret, redact_preserving_bytes};
 use tokenfold_core::{
-    CompressionInput, CompressionPolicy, InputFormat, Preset, Representation, TokenFoldError,
+    CompressionInput, CompressionPolicy, Fidelity, InputFormat, Preset, PruningPolicy,
+    Representation, TokenFoldError,
 };
 use ureq::http::{Uri, uri::PathAndQuery};
 
@@ -608,13 +609,59 @@ fn build_policy(
         .and_then(Value::as_u64)
         .map(|t| t as usize);
     let (preset, target) = effective_request_policy(config, headers, preset, target)?;
-    let mut builder = compression_builder(config, preset, target);
+    let fidelity = value
+        .get("fidelity")
+        .map(|value| {
+            serde_json::from_value::<Fidelity>(value.clone()).map_err(|_| "invalid fidelity")
+        })
+        .transpose()?
+        .unwrap_or_default();
+    if fidelity == Fidelity::Lossy
+        || value
+            .get("allow_unrecoverable")
+            .is_some_and(|value| value.as_bool() != Some(false))
+    {
+        return Err("proxy clients cannot authorize unrecoverable compression".into());
+    }
+    let keep_ratio = value
+        .get("keep_ratio")
+        .map(|value| value.as_f64().ok_or("keep_ratio must be a number"))
+        .transpose()?;
+    let preserve_paths = value
+        .get("preserve_paths")
+        .map(|value| {
+            serde_json::from_value::<Vec<String>>(value.clone())
+                .map_err(|_| "preserve_paths must be an array of strings")
+        })
+        .transpose()?
+        .unwrap_or_default();
+    if fidelity == Fidelity::Lossless && (keep_ratio.is_some() || !preserve_paths.is_empty()) {
+        return Err("keep_ratio and preserve_paths require reversible fidelity".into());
+    }
+    let mut builder = compression_builder(config, preset, target).fidelity(fidelity);
     if let Some(value) = value.get("representation") {
         let representation = serde_json::from_value::<Representation>(value.clone())
             .map_err(|_| "representation must be json or folded")?;
         builder = builder.representation(representation);
     }
     builder = apply_retrieval_overrides(builder, config, headers);
+    if fidelity == Fidelity::Reversible
+        && (keep_ratio.is_some() || target.is_some() || !preserve_paths.is_empty())
+    {
+        if !original_storage_requested(headers) {
+            return Err("reversible pruning requires X-TokenFold-Store-Originals: true".into());
+        }
+        let authorized = authorized_namespaces_from_env();
+        if !authorized.is_empty() && !authorized.contains(&retrieval_namespace_header(headers)) {
+            return Err("pruning namespace is unauthorized".into());
+        }
+        builder = builder.pruning(PruningPolicy {
+            keep_ratio,
+            preserve_paths,
+            retrieval_store: None,
+            retrieval_namespace: None,
+        });
+    }
     builder.build().map_err(|e| e.to_string())
 }
 
@@ -625,6 +672,7 @@ fn compression_builder(
 ) -> CompressionPolicyBuilder {
     let mut builder = CompressionPolicy::builder()
         .preset(preset)
+        .fidelity(Fidelity::Lossless)
         .representation(config.representation)
         .thresholds(config.thresholds)
         .reserve_output_tokens(config.reserve_output_tokens)
@@ -641,6 +689,11 @@ fn compression_builder(
     builder
 }
 
+fn original_storage_requested(headers: &[Header]) -> bool {
+    header_value(headers, "x-tokenfold-store-originals")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+}
+
 /// Wires the `X-TokenFold-Store-Originals` (enable storage) and `X-TokenFold-Retrieve-Store`
 /// (namespace/scope) request headers into a policy builder, so a per-request opt-in to the
 /// retrieval store works on both `/v1/compress` (via `build_policy`) and provider passthrough
@@ -650,10 +703,8 @@ fn apply_retrieval_overrides(
     config: &ProxyConfig,
     headers: &[Header],
 ) -> CompressionPolicyBuilder {
-    let store_originals = header_value(headers, "x-tokenfold-store-originals")
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
     builder = builder
-        .store_originals(store_originals)
+        .store_originals(original_storage_requested(headers))
         .retrieval_backend(config.retrieval_backend.clone())
         .retrieval_store_path(config.retrieval_store_path.clone());
     if let Some(namespace) = header_value(headers, "x-tokenfold-retrieve-store") {

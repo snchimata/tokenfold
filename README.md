@@ -837,15 +837,20 @@ strict context budgets apply:
 | **Recovery** | All data remains in the payload | Every emitted marker resolves through the local retrieval store |
 
 
-Lossless folding has a ceiling on heterogeneous arrays. `--prune` ranks rows,
+Lossless folding has a ceiling on heterogeneous arrays. `--fidelity reversible`
+(also spelled `--prune`) ranks rows,
 keeps the strongest signals, and replaces selected rows with compact
 `{"$tf_ref": {...}}` handles. A row leaves the payload only after the local
 store accepts it.
 
 ```bash
 tokenfold compress examples/incident_feed.json --format json \
-  --prune --keep-ratio 0.35 --output feed.compact.json
+  --fidelity reversible --keep-ratio 0.35 --output feed.compact.json
 ```
+
+To remove rows without keeping recoverable evidence, the local CLI requires
+both `--fidelity lossy` and `--allow-unrecoverable`. See
+[compression fidelity](docs/configuration.md#compression-fidelity).
 
 On the bundled 40-event feed:
 
@@ -949,7 +954,8 @@ tokenfold compress examples/toon_metrics.json --format json \
 tokenfold decode payload.toon --from toon --output payload.json
 ```
 
-TOON is available only for generic JSON and never activates implicitly. The
+TOON is available only for generic JSON without pruning and never activates
+implicitly. Tokenfold refuses encodings that would change JSON literals. The
 receipt reports the exact encoding delta and warns when TOON is larger than the
 already-compressed JSON representation.
 

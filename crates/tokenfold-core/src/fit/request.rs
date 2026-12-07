@@ -67,6 +67,7 @@ impl DataRequest {
 #[cfg(feature = "tiktoken")]
 fn core_policy() -> Result<crate::CompressionPolicy, FitError> {
     crate::CompressionPolicy::builder()
+        .fidelity(crate::Fidelity::Lossless)
         .representation(DataRepresentation::Folded)
         .build()
         .map_err(|_| FitError::Internal)

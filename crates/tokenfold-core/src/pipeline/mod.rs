@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::budget::{
-    CompressionPolicy, Preset, Representation, TaskScope, protected_segments_for_provider,
+    CompressionPolicy, Fidelity, Preset, Representation, TaskScope, protected_segments_for_provider,
 };
 use crate::errors::TokenFoldError;
 use crate::input::{CompressionInput, CompressionOutput, InputFormat};
@@ -338,7 +338,8 @@ fn compress_inner(
         });
     let policy = adjusted.as_ref().unwrap_or(policy);
     let original_tokens = estimator.count_bytes(&input.bytes);
-    let implicit_store = policy.pruning_enabled()
+    let implicit_store = policy.fidelity.is_none()
+        && policy.pruning_enabled()
         && input.format == InputFormat::Json
         && original_tokens >= policy.thresholds.min_unit_tokens
         && original_tokens >= policy.thresholds.min_lossy_tokens
@@ -352,9 +353,15 @@ fn compress_inner(
                 )
             }));
     drop(json);
-    // Whole-payload reversible evidence store, best-effort. Runs against the full pre-transform
-    // input regardless of which status path below is taken, so it must be computed up front.
-    let retrieval = if redact_only {
+    // A hard miss or a failed typed codec must not leave an original for an unreleased payload.
+    let defer_storage = policy.require_target
+        || (policy.fidelity.is_some() && policy.encoding == crate::codec::OutputEncoding::Toon);
+    let deferred_original = (defer_storage
+        && !redact_only
+        && !policy.preview
+        && (policy.store_originals || implicit_store))
+        .then(|| input.bytes.clone());
+    let retrieval = if redact_only || defer_storage {
         None
     } else {
         maybe_store_originals(&input.bytes, implicit_store, policy, &deadline)
@@ -374,6 +381,24 @@ fn compress_inner(
     )?;
     if !redact_only {
         apply_output_encoding(&mut output, format, policy, estimator)?;
+    }
+    if let Some(original) = deferred_original
+        && (!policy.require_target || output.report.meets_exact_target())
+        && let Some(whole) = maybe_store_originals(&original, implicit_store, policy, &deadline)
+    {
+        match &mut output.report.retrieval {
+            Some(current) => {
+                current.marker_count += whole.marker_count;
+                current.persisted_original_bytes += whole.persisted_original_bytes;
+                current.skipped_original_bytes += whole.skipped_original_bytes;
+                current.ttl_seconds = current.ttl_seconds.or(whole.ttl_seconds);
+            }
+            slot @ None => *slot = Some(whole),
+        }
+    }
+    if let Some(fidelity) = policy.fidelity {
+        output.report.fidelity = Some(fidelity);
+        output.report.schema_version = crate::report::FIDELITY_SCHEMA_VERSION.into();
     }
     if deadline.reached.get() {
         note_deadline(&mut output.report);
@@ -413,6 +438,14 @@ fn apply_output_encoding(
         // Explicit encoding is part of the output contract, not an optional transform.
         let tokens_before = output.report.compressed_tokens;
         let encoded = crate::codec::encode_toon(&output.bytes)?;
+        if policy.fidelity.is_some() {
+            let decoded = crate::decode(&encoded, crate::DecodeFormat::Toon)?;
+            if !transforms::json::minify_json(&output.bytes).is_ok_and(|json| json == decoded) {
+                return Err(TokenFoldError::InvalidInput(
+                    "TOON cannot round-trip this JSON without changing its literals".into(),
+                ));
+            }
+        }
         let tokens_after = estimator.count_bytes(&encoded);
         let token_delta = tokens_after as i64 - tokens_before as i64;
         let mut encoding_warnings = Vec::new();
@@ -711,6 +744,18 @@ fn apply_transforms(
             entry.transform_id,
             TransformId::LogCompaction | TransformId::DiffCompaction
         );
+        if matches!(
+            policy.fidelity,
+            Some(Fidelity::Lossless | Fidelity::Reversible)
+        ) && (lossy_text || entry.transform_id == TransformId::SchemaCompaction)
+        {
+            transform_reports.push(skipped(
+                entry,
+                current_tokens,
+                SkippedReason::DisabledByUser,
+            ));
+            continue;
+        }
         if lossy_text
             && (!lossy_size_allowed
                 || (shell
@@ -945,6 +990,52 @@ fn pruning_report(policy: &CompressionPolicy, value: &Value, applied: bool) -> P
     }
 }
 
+fn already_has_retrieval_markers(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => {
+            fields.contains_key("$tf_ref") || fields.values().any(already_has_retrieval_markers)
+        }
+        Value::Array(items) => items.iter().any(already_has_retrieval_markers),
+        _ => false,
+    }
+}
+
+/// Explicit generic JSON cannot grant permission to prune provider turns or existing frames.
+fn safe_to_prune_typed_json(bytes: &[u8], value: &Value) -> bool {
+    if value["messages"].is_array()
+        || ((value["input"].is_string() || value["input"].is_array())
+            && (value["model"].is_string()
+                || value.get("previous_response_id").is_some()
+                || value.get("conversation").is_some()))
+        || value["contents"]
+            .as_array()
+            .is_some_and(|turns| turns.iter().any(|turn| turn["parts"].is_array()))
+        || value["input"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["role"].is_string()
+                    || matches!(
+                        item["type"].as_str(),
+                        Some(
+                            "message"
+                                | "item_reference"
+                                | "reasoning"
+                                | "function_call"
+                                | "function_call_output"
+                        )
+                    )
+            })
+        })
+        || crate::codec::contains_folded_frame(value)
+        || already_has_retrieval_markers(value)
+    {
+        return false;
+    }
+    matches!(
+        (serde_json::to_vec(value), transforms::json::minify_json(bytes)),
+        (Ok(parsed), Ok(literal)) if parsed == literal
+    )
+}
+
 /// One iteration of the preset-matrix transform loop: budget early-exit, run, regression check,
 /// preset ratio cap, safety validation, and the matching `TransformReport`. Extracted so the
 /// deferred lossy-safe entries (see `apply_transforms`) replay through the exact same gates
@@ -1170,15 +1261,31 @@ fn apply_lossy_reduction(
             ),
         ));
     }
+    if policy.fidelity.is_some()
+        && !safety::parse_unambiguous_json(bytes)
+            .is_ok_and(|value| safe_to_prune_typed_json(bytes, &value))
+    {
+        // Do not prune a document if parsing alone changes number spellings or drops keys.
+        return Ok((
+            bytes.to_vec(),
+            tokens_before,
+            noop(TransformStatus::RolledBack, None),
+        ));
+    }
 
+    let irreversible = policy.fidelity == Some(Fidelity::Lossy);
+    let select = if irreversible {
+        transforms::json_prune::prune_irreversible
+    } else {
+        transforms::json_prune::prune_with_min_items
+    };
     let mut options = transforms::json_prune::LossyOptions {
         preserve_paths: policy.lossy_preserve.clone(),
         ratio: policy.lossy_ratio,
         namespace: policy.retrieval_namespace.clone(),
     };
     let min_items = policy.thresholds.min_items;
-    let mut selected =
-        transforms::json_prune::prune_with_min_items(bytes, &options, estimator, min_items);
+    let mut selected = select(bytes, &options, estimator, min_items);
     if deadline.expired() {
         return Ok(deadline_hit());
     }
@@ -1194,8 +1301,7 @@ fn apply_lossy_reduction(
             }
             let ratio = (low + high) / 2.0;
             options.ratio = ratio;
-            let candidate =
-                transforms::json_prune::prune_with_min_items(bytes, &options, estimator, min_items);
+            let candidate = select(bytes, &options, estimator, min_items);
             let meets = candidate
                 .as_ref()
                 .ok()
@@ -1256,7 +1362,13 @@ fn apply_lossy_reduction(
     if deadline.expired() {
         return Ok(deadline_hit());
     }
-    if best_case_tokens >= must_beat_tokens || !best_case_safe {
+    if best_case_tokens >= must_beat_tokens
+        || (policy.require_target
+            && (!estimator.info().is_exact
+                || target.is_none_or(|target| best_case_tokens > target)))
+        || (policy.fidelity.is_some() && best_case_bytes.len() >= bytes.len())
+        || !best_case_safe
+    {
         let mut report = noop(TransformStatus::RolledBack, None);
         if !best_case_safe {
             report.warnings.push(safety_downgrade_warning(
@@ -1270,6 +1382,29 @@ fn apply_lossy_reduction(
             bytes.to_vec(),
             tokens_before,
             noop(TransformStatus::NoOp, None),
+        ));
+    }
+    if irreversible {
+        let counts = outcome.report;
+        *committed_pruning = Some(PruningReport {
+            requested: true,
+            applied: true,
+            preview: policy.preview,
+            candidate_items: counts.total_candidates,
+            retained_items: counts.total_candidates - counts.dropped_candidates,
+            pruned_items: counts.dropped_candidates,
+            evidence_refs: 0,
+            preserve_paths: policy.lossy_preserve.clone(),
+        });
+        return Ok((
+            best_case_bytes,
+            best_case_tokens,
+            TransformReport {
+                tokens_after: best_case_tokens,
+                saved_tokens: tokens_before.saturating_sub(best_case_tokens),
+                savings_ratio: ratio(tokens_before, best_case_tokens),
+                ..noop(TransformStatus::Applied, None)
+            },
         ));
     }
 

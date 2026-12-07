@@ -6,6 +6,10 @@
 - Change the CLI, local proxy and MCP defaults for JSON data to whitespace-only minification.
   Use `--representation folded` (or `"representation":"folded"` in a local request) to opt in
   to column folding with inline values. Previously compressed dictionary frames still decode.
+- Separate lossless compression, marker-backed reversible pruning, and unrecoverable JSON
+  pruning. Unrecoverable pruning needs separate CLI consent and is refused by MCP and the proxy.
+  Hard targets suppress output and evidence unless met with an exact count. Native receipts
+  add the authorized fidelity in schema 2.2.
 - Validate proxy request targets before routing and reject invalid upstream base URLs at startup.
 - Return upstream error and redirect responses without following redirects, and record
   the original HTTP status in measurement events (schema 1.1; readers accept 1.x).

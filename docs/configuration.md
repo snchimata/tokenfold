@@ -128,7 +128,8 @@ token counts and SHA-256 hashes of the encoded values after mandatory redaction,
 elapsed time and either a lossless proof or a skip reason. A reverted unit
 reports identical before/after values and counts toward `reverted_units`.
 Whole-payload counts are measured on the complete input and returned output,
-not added up from units. Receipts without unit diagnostics retain schema 2.0.
+not added up from units. Native receipts with fidelity use schema 2.2 whether
+or not they include unit diagnostics; legacy core receipts retain 2.0/2.1.
 Rust callers that already hold an authorized, redacted provider body can use
 `observation::compress_observations_with_receipts` for the same diagnostics
 across Chat Completions, Anthropic Messages, Responses and Gemini. The regular
@@ -150,6 +151,36 @@ The local proxy's `/v1/compress` endpoint and MCP accept
 `"representation":"folded"` in their arguments. On the forwarding path,
 the proxy operator must opt in with `--observations --representation folded`;
 this only changes eligible text, not the provider envelope.
+
+## Compression fidelity
+
+Fidelity controls what may be removed, independently of how JSON is represented.
+Mandatory secret redaction runs in every mode.
+
+| CLI mode | What can leave the payload |
+| --- | --- |
+| `--fidelity lossless` (default) | No data is pruned. The default JSON representation remains readable; explicit folding needs decoding. |
+| `--fidelity reversible` (`--prune` is an alias) | Selected JSON array items are replaced by retrieval markers only after all marked items have been accepted by the durable evidence store. Failed storage keeps the items inline. |
+| `--fidelity lossy --allow-unrecoverable` | Selected JSON array items are removed without a marker. Do not use this when you need to recover the original. |
+
+Use `--keep-ratio` (the approximate share to retain) or `--target-tokens`
+with a pruning mode. Repeat `--preserve PATH` for arrays that must stay intact.
+Provider request envelopes are not pruned. `--require-target` exits 7 if the
+target cannot be verified with an exact count; it writes the receipt but
+publishes neither the payload nor pruning evidence or a whole-input backup.
+TOON cannot be combined with typed pruning. Explicit TOON output is refused if
+its round trip changes JSON literals, including a decimal it would round.
+
+MCP accepts `lossless` and `reversible` only and uses the host-configured
+retrieval store. The local proxy also refuses irreversible requests, and
+reversible pruning requires `X-TokenFold-Store-Originals: true`.
+Reversible pruning refuses a namespace outside the configured retrieval
+allowlist.
+
+Native compression receipts use schema 2.2. The `fidelity` field records
+the permission requested, not proof that pruning ran; check `pruning.applied`
+and `pruning.evidence_refs` for the result. In `wrap`, the field describes
+Tokenfold's core compression stage, not an external filter or command capture.
 
 ## Model output reserve
 

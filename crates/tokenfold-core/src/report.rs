@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::status::Status;
+use crate::{Fidelity, status::Status};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CompressionReport {
@@ -31,6 +31,9 @@ pub struct CompressionReport {
     pub bypass: Option<BypassReport>,
     pub command: Option<CommandReport>,
     pub ledger: Option<LedgerReport>,
+    /// Authorized fidelity, independent of whether a reduction was actually applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fidelity: Option<Fidelity>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub units: Vec<UnitReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -40,6 +43,15 @@ pub struct CompressionReport {
 }
 
 impl CompressionReport {
+    /// Whether this report can establish that a required input budget was met.
+    pub fn meets_exact_target(&self) -> bool {
+        self.estimator.is_exact
+            && self
+                .budget
+                .as_ref()
+                .is_some_and(|budget| budget.status == BudgetStatus::Met)
+    }
+
     /// Reads archived 1.0 receipts and the additive 2.x family.
     ///
     /// This is the versioned reader. Plain `serde_json::from_slice` is still available and still
@@ -113,6 +125,7 @@ impl CompressionReport {
             bypass: None,
             command: None,
             ledger: None,
+            fidelity: None,
             units: Vec::new(),
             reverted_units: None,
             transforms,
@@ -147,9 +160,16 @@ pub const CURRENT_SCHEMA_VERSION: &str = "2.0";
 /// The additive writer version for receipts with provider-unit diagnostics.
 pub const UNIT_SCHEMA_VERSION: &str = "2.1";
 
+/// The additive writer version for receipts with an explicit fidelity policy.
+pub const FIDELITY_SCHEMA_VERSION: &str = "2.2";
+
 /// Published receipt schema baselines. The reader also accepts additive 2.x versions.
-pub const SUPPORTED_SCHEMA_VERSIONS: &[&str] =
-    &["1.0", CURRENT_SCHEMA_VERSION, UNIT_SCHEMA_VERSION];
+pub const SUPPORTED_SCHEMA_VERSIONS: &[&str] = &[
+    "1.0",
+    CURRENT_SCHEMA_VERSION,
+    UNIT_SCHEMA_VERSION,
+    FIDELITY_SCHEMA_VERSION,
+];
 
 /// Why a receipt could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -632,6 +652,46 @@ mod tests {
                 assert!(unit.get(name.as_str().unwrap()).is_some(), "{name}");
             }
         }
+    }
+
+    #[test]
+    fn canonical_v2_2_writer_round_trips_with_fidelity_and_optional_units() {
+        let bytes = include_bytes!("../../../tests/fixtures/compression_report_v2_2_writer.json");
+        let mut expected: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        let report = CompressionReport::parse_versioned(bytes).unwrap();
+        assert_eq!(report.schema_version, FIDELITY_SCHEMA_VERSION);
+        assert_eq!(report.fidelity, Some(Fidelity::Lossless));
+        assert_eq!(serde_json::to_value(report).unwrap(), expected);
+
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/compression_report_v2_2.schema.json"
+        ))
+        .unwrap();
+        assert_eq!(schema["additionalProperties"], false);
+        let props = schema["properties"].as_object().unwrap();
+        assert_eq!(props["schema_version"]["const"], FIDELITY_SCHEMA_VERSION);
+        assert_eq!(
+            props.keys().collect::<Vec<_>>(),
+            expected.as_object().unwrap().keys().collect::<Vec<_>>(),
+        );
+        for field in ["units", "reverted_units"] {
+            expected.as_object_mut().unwrap().shift_remove(field);
+        }
+        let ordinary =
+            CompressionReport::parse_versioned(&serde_json::to_vec(&expected).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(ordinary).unwrap(), expected);
+        for required in schema["required"].as_array().unwrap() {
+            assert!(expected.get(required.as_str().unwrap()).is_some());
+        }
+        assert!(
+            schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("fidelity"))
+        );
+        let serialized = [Fidelity::Lossless, Fidelity::Reversible, Fidelity::Lossy]
+            .map(|mode| serde_json::to_value(mode).unwrap());
+        assert_eq!(props["fidelity"]["enum"].as_array().unwrap(), &serialized);
     }
 
     // --- EP-02: the versioned reader, old receipts, and unavailable values --------
