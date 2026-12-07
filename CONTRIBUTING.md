@@ -81,8 +81,13 @@ gh pr create --fill && gh pr merge --squash --delete-branch
 
 git switch main && git pull
 git tag -a "v$VERSION" -m "v$VERSION" && git push origin "v$VERSION"   # fires release.yml
-# wait for the GitHub Release to exist, then:
-gh workflow run publish-packages.yml --ref "v$VERSION" -f version="$VERSION"
+# Wait for the GitHub Release and the successful Release run. Copy the npm
+# addon handoff receipt (RUN_ID:ID,ID,ID,ID,ID) from that run's summary.
+read -r NATIVE_ARTIFACTS
+gh workflow run publish-packages.yml --ref "v$VERSION" -f version="$VERSION" \
+  -f native_artifacts="$NATIVE_ARTIFACTS"  # qualification only by default
+# After qualification passes and publication is approved, dispatch the same
+# command with the original receipt and add -f qualification_only=false.
 
 # After the workflow succeeds, verify the Cargo registry chain.
 for crate in tokenfold-core tokenfold-adapters tokenfold-rag tokenfold-output tokenfold-learn tokenfold-cli tokenfold-proxy; do
@@ -103,6 +108,13 @@ body to a bare `curl`, which can look like a missing release.
 Release tags are protected against deletion and force-moves: a published tag is
 immutable, because `publish-packages.yml` builds registry artifacts from the
 release it produced.
+
+The npm addon tarballs are copied unchanged from the pinned Release run; keep
+its receipt for retries. The Release workflow retains these Actions artifacts
+for 30 days. An expired or missing artifact is an error, not a reason to rebuild
+or switch to a different set of addons under the same version. Retry the
+package workflow with the original receipt; don't rerun the completed Release
+producer to retry a registry job.
 
 ### One-time npm native 0.6.0 bootstrap
 

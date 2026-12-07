@@ -199,6 +199,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: python3 scripts/test_stage_release_assets.py
       - run: python3 scripts/test_bundle_release_sboms.py
+      - run: python3 scripts/test_native_addon_handoff.py
       - run: cargo install cargo-cyclonedx --version 0.5.9 --locked
       - run: bash scripts/sbom-per-target.sh
 

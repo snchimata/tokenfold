@@ -6,6 +6,9 @@ on:
         type: string
         required: false
         default: ''
+      native_artifact_retention_days:
+        type: number
+        default: 1
 permissions:
   contents: read
 env:
@@ -106,6 +109,7 @@ jobs:
           name: sdk-native-${{ matrix.platform.target }}
           path: target/sdk-native/*
           if-no-files-found: error
+          retention-days: ${{ inputs.native_artifact_retention_days }}
 
   sdist:
     name: installed sdist (Python 3.12)

@@ -132,7 +132,7 @@ test("the release SBOM step runs on PRs and covers every released target", () =>
   const smoke = job("sbom-smoke");
   assert.match(smoke, /^    timeout-minutes: 10$/m);
   assert.match(smoke, /run: bash scripts\/sbom-per-target\.sh/);
-  for (const testScript of ["test_stage_release_assets.py", "test_bundle_release_sboms.py"]) {
+  for (const testScript of ["test_stage_release_assets.py", "test_bundle_release_sboms.py", "test_native_addon_handoff.py"]) {
     assert.ok(smoke.includes(`run: python3 scripts/${testScript}`));
   }
 });
@@ -159,13 +159,50 @@ test("npm native publication uses OIDC without falling back to the release token
   assert.match(publish, /elif \[\[ "\$name" == @tokenfold\/native-\* \]\]; then\n +env -u NODE_AUTH_TOKEN NPM_CONFIG_USERCONFIG=\/dev\/null npm publish "\$package" --access public --provenance\n +else\n +npm publish "\$package" --access public --provenance/);
 });
 
-test("npm packs the checksummed GitHub release addons without rebuilding them", () => {
+test("npm packaging uses the pinned release-run addons, never the public copies or a rebuild", () => {
   const workflow = readFileSync(new URL("../.github/workflows/publish-packages.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
+  const sdk = readFileSync(new URL("../.github/workflows/sdk-artifacts.yml", import.meta.url), "utf8");
+  const receipt = readFileSync(new URL("./native-addon-handoff.py", import.meta.url), "utf8");
   const pack = workflow.slice(workflow.indexOf("\n  npm-pack:"), workflow.indexOf("\n  npm-smoke:"));
-  assert.doesNotMatch(pack, /sdk-native-/);
-  assert.match(pack, /gh release download "v\$VERSION" .* --dir target\/npm-assets/);
-  assert.match(pack, /cd target\/npm-assets\n +for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-x64; do/);
-  assert.match(pack, /package="tokenfold-native-\$platform-\$VERSION\.tgz"[\s\S]*?sha256sum --check --strict\n +cp "\$package" \.\.\/npm-tarballs\//);
+  assert.doesNotMatch(workflow, /uses: .*sdk-artifacts\.yml|build:native/);
+  assert.match(pack, /ref: \$\{\{ needs\.validate\.outputs\.commit \}\}/);
+  assert.match(pack, /native-addon-handoff\.py select .*\$GITHUB_REPOSITORY.*\$VERSION/);
+  assert.match(pack, /"\$\(git rev-parse HEAD\)"/);
+  assert.match(pack, /artifact-ids: \$\{\{ steps\.release-addons\.outputs\.artifact-ids \}\}/);
+  assert.match(pack, /run-id: \$\{\{ steps\.release-addons\.outputs\.run-id \}\}/);
+  assert.match(pack, /merge-multiple: false\s+path: target\/release-addons/);
+  assert.match(pack, /native-addon-handoff\.py stage "\$VERSION" target\/release-addons target\/npm-tarballs/);
+  assert.match(pack, /gh release download "v\$VERSION" .* --pattern "tokenfold-\*-\*\.tar\.gz\*" --dir target\/npm-assets/);
+  assert.match(release, /native-addon-handoff\.py pin "\$GITHUB_RUN_ID" release-artifacts\.json/);
+  assert.match(release, /native_artifact_retention_days: 30/);
+  assert.match(sdk, /retention-days: \$\{\{ inputs\.native_artifact_retention_days \}\}/);
+  assert.deepEqual([...receipt.matchAll(/^    "sdk-native-([^"]+)": "[^"]+",$/gm)].map(m => m[1]).sort(),
+    [...sdk.matchAll(/, target: ([\w-]+)\}/g)].map(m => m[1]).sort());
+});
+
+test("registry publishing is opt-in, and qualification still runs the full release-ready gate", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/publish-packages.yml", import.meta.url), "utf8");
+  assert.match(workflow, /qualification_only:\s+description: [^\r\n]+\s+type: boolean\s+default: true/);
+  for (const job of ["publish-crates", "publish-python", "publish-npm"]) {
+    const body = workflow.slice(workflow.indexOf(`\n  ${job}:`)).split(/\n  [a-z][\w-]*:/)[1];
+    assert.match(body, /if: \$\{\{ !inputs\.qualification_only \}\}/);
+  }
+  assert.match(workflow, /release-ready:\s+needs: \[validate, python-wheels, python-sdist, runtime-python, npm-smoke\]/);
+});
+
+test("all registry artifacts use one validated release tag commit", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/publish-packages.yml", import.meta.url), "utf8");
+  assert.equal([...workflow.matchAll(/ref: refs\/tags\/v\$\{\{ inputs\.version \}\}/g)].length, 1);
+  assert.match(workflow, /commit: \$\{\{ steps\.source\.outputs\.commit \}\}/);
+  assert.match(workflow, /"\$GITHUB_REF" != "refs\/tags\/v\$VERSION"/);
+  assert.match(workflow, /git rev-parse "refs\/tags\/v\$VERSION\^\{commit\}"/);
+  assert.match(workflow, /git rev-parse "\$GITHUB_SHA\^\{commit\}"/);
+  for (const job of ["publish-crates", "python-wheels", "python-sdist", "runtime-python", "npm-pack"]) {
+    const body = workflow.slice(workflow.indexOf(`\n  ${job}:`)).split(/\n  [a-z][\w-]*:/)[1];
+    assert.match(body, /needs: .*validate/);
+    assert.match(body, /ref: \$\{\{ needs\.validate\.outputs\.commit \}\}/);
+  }
 });
 
 test("the five release targets build and archive the CLI and proxy together", () => {

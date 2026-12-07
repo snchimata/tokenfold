@@ -23,6 +23,8 @@ env:
 jobs:
   sdk-artifacts:
     uses: ./.github/workflows/sdk-artifacts.yml
+    with:
+      native_artifact_retention_days: 30
 
   lint:
     name: lint
@@ -174,6 +176,7 @@ jobs:
     needs: [cross-compile, sbom, sdk-artifacts, appimage]
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: write
     steps:
       - uses: actions/checkout@v6
@@ -182,6 +185,14 @@ jobs:
           path: dist
       - name: Verify and stage allowed release assets
         run: python3 scripts/stage-release-assets.py "${GITHUB_REF_NAME#v}" dist release
+      - name: Record the npm addon handoff receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" > release-artifacts.json
+          receipt=$(python3 scripts/native-addon-handoff.py pin "$GITHUB_RUN_ID" release-artifacts.json)
+          printf 'npm addon handoff for `%s`: `%s`\n' "$GITHUB_REF_NAME" "$receipt" >> "$GITHUB_STEP_SUMMARY"
       - uses: softprops/action-gh-release@v3
         with:
           files: release/*
