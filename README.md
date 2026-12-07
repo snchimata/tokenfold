@@ -289,11 +289,15 @@ or address with repeatable `--allowed-host`. Browser calls to control routes
 must be same-origin over direct HTTP; use non-browser clients for control routes
 behind HTTPS ingress. Forwarded-address headers are ignored and stripped on the
 way upstream; provider `Authorization` is passed through separately. Only
-chat-shaped JSON bodies (a non-empty `messages` array) are compressed on the
-passthrough path; anything else forwards untouched. Requests outside the local
+chat-shaped JSON bodies (a non-empty `messages` array) on `/v1/chat/completions`
+and `/v1/messages` are eligible for compression. Other provider paths preserve
+the input bytes except for standard redaction of secret-shaped content in
+chat-shaped JSON when compression is enabled and not bypassed. Requests outside the local
 control routes forward upstream with the incoming path appended to `--upstream`, so
-point OpenAI-shaped clients at `<bind>/v1`. `--upstream` accepts an HTTP(S) base
-URL with an optional path prefix, not credentials, a query, or a fragment.
+point OpenAI-shaped clients at `<bind>/v1`. For a provider with a path prefix,
+put that prefix in `--upstream` rather than the client's local URL. `--upstream`
+accepts an HTTP(S) base URL with an optional path prefix, not credentials, a
+query, or a fragment.
 Provider requests with a non-identity `Content-Encoding` are forwarded unchanged
 without body inspection, with `X-TokenFold-Skip-Reason: content_encoding` on the
 response.

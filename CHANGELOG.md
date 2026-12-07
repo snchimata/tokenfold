@@ -22,6 +22,7 @@
 - Label local Claude and Gemini token counts as estimates without changing provider-reported usage.
 - Keep upstream paths, raw request routes, and secret-shaped identifiers out of proxy diagnostics.
 - Default the proxy request-body limit to 100 MiB and label oversize refusals with `X-TokenFold-Skip-Reason: oversized`.
+- Keep generic proxy request bodies byte-identical except for existing secret redaction in chat-shaped JSON.
 - Package `tokenfold-proxy` for crates.io. Add the proxy to the five npm CLI
   platform packages and checksummed GitHub CLI/proxy archives, without changing
   the standalone CLI download names. Install the matching npm platform package

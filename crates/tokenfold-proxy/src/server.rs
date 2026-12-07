@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 use tokenfold_adapters::ObservationPolicy;
 use tokenfold_adapters::observation::{
-    Disposition, compress_observations_in_session, format_for_route,
+    CHAT_COMPLETIONS_ROUTE, Disposition, compress_observations_in_session, format_for_route,
 };
 use tokenfold_adapters::session::SessionLedger;
 use tokenfold_core::budget::CompressionPolicyBuilder;
@@ -563,10 +563,9 @@ fn handle_passthrough(
     });
     let bypassed =
         header_value(headers, "x-tokenfold-bypass").is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    // The route the client actually asked for, with any query string removed. Adapter selection is
-    // made from this and nothing else: sniffing the body to guess a provider shape means rewriting
-    // a request layout nobody validated.
     let route = target.path();
+    // A messages array alone doesn't authorize rewriting a generic upstream route.
+    let chat_route = matches!(route, CHAT_COMPLETIONS_ROUTE | "/v1/messages");
 
     let ledger = config.analytics.store();
     let estimated_before = ledger
@@ -586,7 +585,7 @@ fn handle_passthrough(
         // when switched on. Both conditions matter: dropping the second would silently remove the
         // pre-existing chat/completions compression, and dropping the first would let a body-sniffing
         // rewrite of an unvalidated route.
-        let observation_format = if config.observations.enabled {
+        let observation_format = if chat_route && config.observations.enabled {
             format_for_route(route)
         } else {
             None
@@ -633,13 +632,22 @@ fn handle_passthrough(
                     Err(_) => eprintln!("observation error, forwarding baseline"),
                 }
             }
-        } else if let Some(format) = request_shape(&forward_body).format {
-            // Unchanged pre-existing whole-body behavior, still selected by the body heuristic.
+        } else if (chat_route || contains_secret(&forward_body))
+            && let Some(format) = request_shape(&forward_body).format
+        {
             let mut builder = CompressionPolicy::builder().preset(config.preset);
             if let Some(target) = config.target_tokens {
                 builder = builder.target_tokens(target);
             }
-            builder = apply_retrieval_overrides(builder, config, headers);
+            if chat_route {
+                builder = apply_retrieval_overrides(builder, config, headers);
+            } else {
+                // Preserve mandatory redaction for previously eligible bodies, but no other
+                // transform or original storage is justified on a generic route.
+                for entry in tokenfold_core::modes::ALL_ENTRIES {
+                    builder = builder.disable(entry.transform_id.as_str());
+                }
+            }
             if let Ok(policy) = builder.build() {
                 let input = CompressionInput {
                     format,

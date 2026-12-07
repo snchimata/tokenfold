@@ -696,6 +696,53 @@ fn an_unactivated_route_never_consults_the_observation_adapter() {
 }
 
 #[test]
+fn unrelated_routes_keep_chat_shaped_json_byte_identical() {
+    let raw = serde_json::to_vec_pretty(&serde_json::json!({
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "hello"}],
+        "unrelated": [1, 2, 3]
+    }))
+    .unwrap();
+    let (upstream_addr, received) = spawn_echo_upstream();
+    let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), &[]);
+
+    let response = ureq::post(proxy.url("/v1/custom-operation"))
+        .header("Content-Type", "application/json")
+        .send(&raw)
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(*received.lock().unwrap(), raw);
+    assert!(!response.headers().contains_key("x-tokenfold-status"));
+}
+
+#[test]
+fn unrelated_routes_can_redact_chat_shaped_json_without_minifying_it() {
+    let key = "sk-proj-synthetic_passthrough_never_a_key";
+    let raw = serde_json::to_string_pretty(&serde_json::json!({
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": key}],
+        "unrelated": [1, 2, 3]
+    }))
+    .unwrap();
+    let (upstream_addr, received) = spawn_echo_upstream();
+    let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), &[]);
+
+    let response = ureq::post(proxy.url("/v1/custom-operation"))
+        .header("Content-Type", "application/json")
+        .send(raw.as_bytes())
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(
+        received.lock().unwrap().as_slice() == raw.replace(key, "[REDACTED:api_key]").as_bytes(),
+        "expected the exact input except for the redaction"
+    );
+    assert_eq!(
+        response.headers()["x-tokenfold-applied"],
+        "secret_redaction"
+    );
+}
+
+#[test]
 fn a_kept_baseline_is_forwarded_and_explained() {
     let (upstream_addr, received) = spawn_echo_upstream();
     let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), &["--observations"]);
