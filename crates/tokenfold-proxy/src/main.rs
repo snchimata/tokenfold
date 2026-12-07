@@ -1,4 +1,6 @@
+mod guard;
 mod server;
+mod upstream;
 
 use tokenfold_adapters::observation::ObservationPolicy;
 use tokenfold_adapters::session::SessionLedger;
@@ -91,10 +93,11 @@ fn main() {
         eprintln!("error: --unsafe-disable-redaction is forbidden in proxy preset");
         std::process::exit(5);
     }
-    if let Err(message) = validate_upstream(&cli.upstream, cli.insecure_upstream) {
-        eprintln!("error: {message}");
-        std::process::exit(5);
-    }
+    let upstream =
+        upstream::Upstream::parse(&cli.upstream, cli.insecure_upstream).unwrap_or_else(|message| {
+            eprintln!("error: {message}");
+            std::process::exit(5);
+        });
     let bind_addr: SocketAddr = match cli.bind.parse() {
         Ok(addr) => addr,
         Err(e) => {
@@ -147,7 +150,7 @@ fn main() {
             .timeout_global(Some(Duration::from_secs(cli.upstream_timeout_secs)))
             .build()
             .into(),
-        upstream: cli.upstream.trim_end_matches('/').to_string(),
+        upstream,
         max_body_bytes: cli.max_body_bytes,
         compress: !cli.no_compress,
         preset,
@@ -192,22 +195,4 @@ fn main() {
         std::process::exit(6);
     }
     server::run(&config, &http_server, &stopping);
-}
-
-fn validate_upstream(upstream: &str, insecure: bool) -> Result<(), String> {
-    if upstream.starts_with("https://") {
-        Ok(())
-    } else if upstream.starts_with("http://") {
-        if insecure {
-            Ok(())
-        } else {
-            Err(format!(
-                "upstream {upstream} uses http:// without TLS; pass --insecure-upstream to allow this (not recommended)"
-            ))
-        }
-    } else {
-        Err(format!(
-            "upstream must start with https:// (or http:// with --insecure-upstream): {upstream}"
-        ))
-    }
 }

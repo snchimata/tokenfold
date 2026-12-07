@@ -271,7 +271,10 @@ default (`--bind`; use `--allow-non-loopback-bind` to change that). Only
 chat-shaped JSON bodies (a non-empty `messages` array) are compressed on the
 passthrough path; anything else forwards untouched. Non-`GET /livez|/readyz|/health`
 requests forward upstream with the incoming path appended to `--upstream`, so
-point OpenAI-shaped clients at `<bind>/v1`. Prebuilt, checksummed release
+point OpenAI-shaped clients at `<bind>/v1`. `--upstream` accepts an HTTP(S) base
+URL with an optional path prefix, not credentials, a query, or a fragment.
+Requests must use a slash-prefixed path and an optional query; ambiguous paths
+return HTTP 400. Prebuilt, checksummed release
 binaries are published for the CLI only; the proxy has no prebuilt binary.
 SSE responses stream through unbuffered with a whole-exchange
 `--upstream-timeout-secs` deadline.

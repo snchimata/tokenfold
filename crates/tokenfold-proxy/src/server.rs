@@ -35,6 +35,9 @@ use tokenfold_core::retrieval_store::{
 };
 use tokenfold_core::status::Status;
 use tokenfold_core::{CompressionInput, CompressionPolicy, InputFormat, Preset};
+use ureq::http::{Uri, uri::PathAndQuery};
+
+use crate::{guard, upstream::Upstream};
 
 type BodyReader = Box<dyn Read>;
 
@@ -42,7 +45,7 @@ pub struct ProxyConfig {
     pub workers: usize,
     pub queue_capacity: usize,
     pub upstream_agent: ureq::Agent,
-    pub upstream: String,
+    pub upstream: Upstream,
     pub max_body_bytes: usize,
     pub compress: bool,
     pub preset: Preset,
@@ -103,6 +106,7 @@ pub fn run(config: &ProxyConfig, server: &tiny_http::Server, stopping: &AtomicBo
                     request.url().split('?').next(),
                     Some("/livez" | "/readyz" | "/health")
                 )
+                && guard::request_target(request.url()).is_some()
             {
                 handle(config, request);
                 continue;
@@ -133,28 +137,37 @@ fn reject_busy(request: Request, message: &str) -> u16 {
 fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
     let method = request.method().clone();
     let url = request.url().to_string();
-    let path = url.split('?').next().unwrap_or("").to_string();
     let headers = request.headers().to_vec();
 
-    if let Err(message) = check_framing(&headers) {
-        // Drain before responding. A request we reject unread leaves data in the socket's
-        // receive buffer, and closing on top of that makes the peer reset the connection
-        // instead of reading the 400 we just wrote — the rejection silently becomes a reset.
-        // Bounded, and never allowed to delay the refusal by more than the body limit.
-        discard_body(&mut request, config.max_body_bytes);
-        let (status, resp) = error_response(400, &message);
-        let _ = request.respond(resp);
-        return status;
-    }
+    let target = check_framing(&headers).and_then(|()| {
+        guard::request_target(&url).ok_or_else(|| "invalid HTTP request target".to_string())
+    });
+    let target = match target {
+        Ok(target) => target,
+        Err(message) => {
+            // Drain already-sent bodies to avoid a connection reset, but never send 100 Continue
+            // for a rejected request merely to obtain a body we don't need.
+            if !header_value(&headers, "expect")
+                .is_some_and(|value| value.eq_ignore_ascii_case("100-continue"))
+            {
+                discard_body(&mut request, config.max_body_bytes);
+            }
+            let (status, resp) = error_response(400, &message);
+            let _ = request.respond(resp);
+            return status;
+        }
+    };
 
-    let (status, resp) = match (method.clone(), path.as_str()) {
+    let (status, resp) = match (method.clone(), target.path()) {
         (Method::Get, "/livez") => text_response(200, "ok"),
-        (Method::Get, "/readyz") => {
-            json_response(200, &json!({"ready": true, "upstream": config.upstream}))
-        }
-        (Method::Get, "/health") => {
-            json_response(200, &json!({"status": "ok", "upstream": config.upstream}))
-        }
+        (Method::Get, "/readyz") => json_response(
+            200,
+            &json!({"ready": true, "upstream": config.upstream.to_string()}),
+        ),
+        (Method::Get, "/health") => json_response(
+            200,
+            &json!({"status": "ok", "upstream": config.upstream.to_string()}),
+        ),
         (Method::Post, "/v1/compress") => {
             match read_body_or_refuse(&mut request, config.max_body_bytes) {
                 Ok(body) => handle_compress(config, &headers, &body),
@@ -173,7 +186,7 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
         }
         (Method::Get, "/stats") => handle_stats(&url),
         _ => match read_body_or_refuse(&mut request, config.max_body_bytes) {
-            Ok(body) => handle_passthrough(config, method, &url, &headers, body),
+            Ok(body) => handle_passthrough(config, method, &target, &headers, body),
             Err(refusal) => refusal,
         },
     };
@@ -460,18 +473,20 @@ fn request_shape(bytes: &[u8]) -> RequestShape {
 fn handle_passthrough(
     config: &ProxyConfig,
     method: Method,
-    url: &str,
+    target: &PathAndQuery,
     headers: &[Header],
     body: Vec<u8>,
 ) -> (u16, Response<BodyReader>) {
-    let target = format!("{}{}", config.upstream, url);
+    let Some(uri) = config.upstream.request_uri(target) else {
+        return error_response(400, "invalid HTTP request target");
+    };
     let content_type = header_value(headers, "content-type").unwrap_or("");
     let bypassed =
         header_value(headers, "x-tokenfold-bypass").is_some_and(|v| v.eq_ignore_ascii_case("true"));
     // The route the client actually asked for, with any query string removed. Adapter selection is
     // made from this and nothing else: sniffing the body to guess a provider shape means rewriting
     // a request layout nobody validated.
-    let route = url.split('?').next().unwrap_or("");
+    let route = target.path();
 
     let mut forward_body = body;
     let mut report: Option<CompressionReport> = None;
@@ -560,13 +575,7 @@ fn handle_passthrough(
         transform_micros,
         observation.as_ref(),
     );
-    match send_upstream(
-        &config.upstream_agent,
-        &target,
-        method,
-        headers,
-        &forward_body,
-    ) {
+    match send_upstream(&config.upstream_agent, uri, method, headers, &forward_body) {
         Ok(response) => build_upstream_response(response, report.as_ref(), &request_id, spec),
         Err(e) => {
             eprintln!("upstream request error: {e}");
@@ -674,7 +683,7 @@ fn should_forward_header(name: &str) -> bool {
 
 fn send_upstream(
     agent: &ureq::Agent,
-    url: &str,
+    url: Uri,
     method: Method,
     headers: &[Header],
     body: &[u8],

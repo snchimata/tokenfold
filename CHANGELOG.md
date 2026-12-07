@@ -3,6 +3,8 @@
 
 ## [Unreleased]
 
+- Validate proxy request targets before routing and reject invalid upstream base URLs at startup.
+
 ## [0.6.2] - 2026-12-05
 
 - Fix Linux ARM64 SDK validation by selecting the Rust toolchain installed by CI.

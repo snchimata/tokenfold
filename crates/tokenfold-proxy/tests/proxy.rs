@@ -183,6 +183,72 @@ fn refuses_http_upstream_without_insecure_flag() {
 }
 
 #[test]
+fn refuses_upstream_with_a_query_without_echoing_it() {
+    let output = Command::new(bin())
+        .args([
+            "--upstream",
+            "https://example.invalid/api?region=example",
+            "--bind",
+            "not-a-socket",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(5));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("--upstream"));
+    assert!(!stderr.contains("region=example"));
+}
+
+#[test]
+fn proxy_preserves_the_base_path_and_query_for_valid_requests() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/provider/", upstream.server_addr());
+    let proxy = ProxyProcess::start(&base, &[]);
+    let handled = thread::spawn(move || {
+        let request = upstream
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let target = request.url().to_owned();
+        request.respond(Response::from_string("ok")).unwrap();
+        target
+    });
+    let response = ureq::get(format!(
+        "http://{}/v1/models?format=text%2Fplain",
+        proxy.addr
+    ))
+    .call()
+    .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        handled.join().unwrap(),
+        "/provider/v1/models?format=text%2Fplain"
+    );
+}
+
+#[test]
+fn proxy_rejects_a_fragment_before_forwarding() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(&format!("http://{}", upstream.server_addr()), &[]);
+    let response = raw_request(
+        &proxy.addr,
+        "GET /docs#section HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    assert!(upstream.try_recv().unwrap().is_none());
+}
+
+#[test]
+fn proxy_refuses_an_invalid_target_without_requesting_a_body() {
+    let proxy = ProxyProcess::start("http://127.0.0.1:1", &[]);
+    let response = raw_request(
+        &proxy.addr,
+        "GET /docs#section HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+}
+
+#[test]
 fn refuses_non_loopback_bind_without_flag() {
     let status = Command::new(bin())
         .args([

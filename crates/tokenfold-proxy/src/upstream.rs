@@ -1,0 +1,123 @@
+use std::fmt;
+
+use ureq::http::{
+    Uri,
+    uri::{Authority, PathAndQuery, Scheme},
+};
+
+use crate::guard::{MAX_URI_BYTES, request_target};
+
+pub struct Upstream {
+    scheme: Scheme,
+    authority: Authority,
+    path_prefix: String,
+}
+
+impl Upstream {
+    pub fn parse(raw: &str, allow_http: bool) -> Result<Self, &'static str> {
+        const INVALID: &str =
+            "--upstream must be an HTTP(S) base URL without credentials, a query, or a fragment";
+        if raw.contains(['?', '#', '\\']) {
+            return Err(INVALID);
+        }
+        let uri: Uri = raw.parse().map_err(|_| INVALID)?;
+        let scheme = match uri.scheme_str() {
+            Some("https") => Scheme::HTTPS,
+            Some("http") if allow_http => Scheme::HTTP,
+            Some("http") => {
+                return Err(
+                    "--upstream uses HTTP without TLS; pass --insecure-upstream to allow this (not recommended)",
+                );
+            }
+            _ => return Err(INVALID),
+        };
+        let authority = uri.authority().ok_or(INVALID)?;
+        let host = authority.host();
+        let port = authority.as_str().strip_prefix(host).ok_or(INVALID)?;
+        if host.is_empty()
+            || authority.as_str().contains('@')
+            || (!port.is_empty() && (!port.starts_with(':') || authority.port_u16().is_none()))
+            || request_target(uri.path()).is_none()
+        {
+            return Err(INVALID);
+        }
+        Ok(Self {
+            scheme,
+            authority: authority.clone(),
+            path_prefix: uri.path().trim_end_matches('/').to_owned(),
+        })
+    }
+
+    pub fn request_uri(&self, target: &PathAndQuery) -> Option<Uri> {
+        let len = self.scheme.as_str().len()
+            + 3
+            + self.authority.as_str().len()
+            + self.path_prefix.len()
+            + target.as_str().len();
+        if len > MAX_URI_BYTES {
+            return None;
+        }
+        // The request can populate only path/query, never the scheme or authority.
+        Uri::builder()
+            .scheme(self.scheme.clone())
+            .authority(self.authority.clone())
+            .path_and_query(format!("{}{target}", self.path_prefix))
+            .build()
+            .ok()
+    }
+}
+
+impl fmt::Display for Upstream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}://{}{}",
+            self.scheme, self.authority, self.path_prefix
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_base_prefix_port_and_query() {
+        let upstream = Upstream::parse("https://example.invalid:8443/base/", false).unwrap();
+        let target = request_target("/v1/models?output=json").unwrap();
+        let uri = upstream.request_uri(&target).unwrap();
+        assert_eq!(
+            uri.to_string(),
+            "https://example.invalid:8443/base/v1/models?output=json"
+        );
+        assert_eq!(upstream.to_string(), "https://example.invalid:8443/base");
+    }
+
+    #[test]
+    fn refuses_a_request_whose_url_exceeds_the_uri_limit() {
+        let upstream = Upstream::parse("https://example.invalid/base", false).unwrap();
+        let target = request_target(&format!("/{}", "a".repeat(65_520))).unwrap();
+        assert!(upstream.request_uri(&target).is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_upstream_configuration() {
+        for raw in [
+            "example.invalid",
+            "https://",
+            "https://example.invalid:99999",
+            "https://local-user@example.invalid",
+            "https://example.invalid?format=json",
+            "https://example.invalid/#section",
+        ] {
+            assert!(Upstream::parse(raw, false).is_err(), "accepted {raw:?}");
+        }
+    }
+
+    #[test]
+    fn accepts_root_ipv6_upstream_with_opt_in_http() {
+        let upstream = Upstream::parse("http://[::1]:8080", true).unwrap();
+        assert_eq!(upstream.to_string(), "http://[::1]:8080");
+        assert!(Upstream::parse("http://[::1]:8080", false).is_err());
+    }
+}
