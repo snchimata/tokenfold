@@ -42,7 +42,14 @@ class StageAssets(unittest.TestCase):
         for arch in ("x86_64", "aarch64"):
             name = f"tokenfold-{VERSION}-anylinux-{arch}.AppImage"
             self.asset(f"tokenfold-anylinux-{arch}", name, checksum=True)
-            self.asset(f"tokenfold-anylinux-{arch}", name + ".zsync")
+            image = self.dist / f"tokenfold-anylinux-{arch}" / name
+            data = image.read_bytes()
+            image.with_suffix(".AppImage.zsync").write_bytes(
+                (f"zsync: 0.6.2\nFilename: {name}\nBlocksize: 2048\n"
+                 f"Length: {len(data)}\nHash-Lengths: 1,2,3\nURL: {name}\n"
+                 f"SHA-1: {hashlib.sha1(data).hexdigest()}\n\n").encode() + b"\x00" * 5
+            )
+            self.expected.add(name + ".zsync")
         self.asset("sbom", "tokenfold-sboms.tar.gz")
         self.write_bundle()
 
@@ -110,6 +117,31 @@ class StageAssets(unittest.TestCase):
     def test_rejects_a_missing_appimage_updater(self):
         next(self.dist.glob("*/*.zsync")).unlink()
         self.assert_refused("missing")
+
+    def test_rejects_update_metadata_for_a_different_appimage(self):
+        path = next(self.dist.glob("*/*.zsync"))
+        original = path.read_bytes()
+        name = path.name.removesuffix(".zsync").encode()
+        image = path.with_suffix("")
+        variants = (
+            (b"Filename: " + name, b"Filename: other.AppImage"),
+            (b"URL: " + name, b"URL: ../" + name),
+            (b"URL: " + name, b"URL: " + name + b"\nURL:other.AppImage"),
+            (b"Length: " + str(image.stat().st_size).encode(), b"Length: 99999"),
+            (b"SHA-1: " + hashlib.sha1(image.read_bytes()).hexdigest().encode(), b"SHA-1: " + b"0" * 40),
+            (b"\n\n" + b"\x00" * 5, b"\n\n"),
+            (b"\n\n" + b"\x00" * 5, b"\n\n\x00"),
+            (b"Blocksize: 2048", b"Blocksize: 0"),
+            (b"Blocksize: 2048", b"Blocksize: 1000"),
+            (b"Hash-Lengths: 1,2,3", b"Hash-Lengths: 1,2,4"),
+        )
+        for case, (field, replacement) in enumerate(variants):
+            with self.subTest(field=field):
+                self.out = self.out.with_name(f"release-{case}")
+                changed = original.replace(field, replacement)
+                self.assertNotEqual(changed, original)
+                path.write_bytes(changed)
+                self.assert_refused("zsync")
 
     def test_rejects_unexpected_files_duplicates_and_directories(self):
         path = self.dist / "sbom" / "nested"

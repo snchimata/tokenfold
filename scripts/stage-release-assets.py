@@ -75,12 +75,53 @@ def verify_sboms(path: Path, version: str) -> None:
         raise ValueError(f"invalid SBOM bundle: {error}") from error
 
 
+def verify_zsync(image: Path, sidecar: Path) -> None:
+    with sidecar.open("rb") as source:
+        header, separator, _ = source.read(8192).partition(b"\n\n")
+    if not separator or not header.startswith(b"zsync: "):
+        raise ValueError(f"invalid zsync header for {image.name}")
+
+    fields = {}
+    for line in header.split(b"\n")[1:]:
+        key, colon, value = line.partition(b":")
+        key = key.strip()
+        if not colon or not key or key in fields:
+            raise ValueError(f"invalid or duplicate zsync field for {image.name}")
+        fields[key] = value.strip()
+
+    length = image.stat().st_size
+    block_size = fields.get(b"Blocksize", b"")
+    widths = re.fullmatch(rb"[12],([1-4]),([1-9]|1[0-6])", fields.get(b"Hash-Lengths", b""))
+    if not re.fullmatch(rb"[1-9][0-9]{0,9}", block_size) or not widths:
+        raise ValueError(f"invalid zsync block parameters for {image.name}")
+    size = int(block_size)
+    if size & (size - 1):
+        raise ValueError(f"invalid zsync block size for {image.name}")
+    blocks = (length + size - 1) // size
+    table_size = blocks * (int(widths[1]) + int(widths[2]))
+    if sidecar.stat().st_size != len(header) + len(separator) + table_size:
+        raise ValueError(f"zsync block table length does not match {image.name}")
+
+    # SHA-1 is the zsync format's consistency check; release integrity uses SHA-256.
+    with image.open("rb") as source:
+        sha1 = hashlib.file_digest(source, lambda: hashlib.sha1(usedforsecurity=False)).hexdigest()
+    for key, expected in (
+        ("Filename", image.name),
+        ("URL", image.name),
+        ("Length", str(length)),
+        ("SHA-1", sha1),
+    ):
+        if fields.get(key.encode()) != expected.encode():
+            raise ValueError(f"zsync {key} does not match {image.name}")
+
+
 def stage(version: str, dist: Path, output: Path) -> None:
     if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?", version):
         raise ValueError(f"invalid release version: {version}")
     assets = {}
     checksummed = set()
     cli_archives = []
+    appimages = []
 
     def add(folder: str, name: str, *, checksum: bool = False) -> None:
         if name in assets:
@@ -104,6 +145,7 @@ def stage(version: str, dist: Path, output: Path) -> None:
         image = f"tokenfold-{version}-anylinux-{arch}.AppImage"
         add(f"tokenfold-anylinux-{arch}", image, checksum=True)
         add(f"tokenfold-anylinux-{arch}", image + ".zsync")
+        appimages.append(image)
     add("sbom", "tokenfold-sboms.tar.gz")
 
     folders = {path.parent for path in assets.values()}
@@ -139,6 +181,8 @@ def stage(version: str, dist: Path, output: Path) -> None:
         digests[name] = digest
     for cli, archive, extension in cli_archives:
         verify_cli_archive(assets[archive], extension, digests[cli])
+    for image in appimages:
+        verify_zsync(assets[image], assets[image + ".zsync"])
     verify_sboms(assets["tokenfold-sboms.tar.gz"], version)
 
     output.mkdir()  # A retry must not reuse a partially staged directory.

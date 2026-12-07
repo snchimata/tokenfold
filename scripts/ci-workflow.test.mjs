@@ -287,7 +287,7 @@ test("registry publishing validates the proxy after its dependencies and smokes 
   assert.match(publish, /npx --no-install tokenfold-proxy --version/);
 });
 
-test("each AppImage keeps the CLI default and smokes the bundled proxy", () => {
+test("each AppImage keeps the CLI default, smokes the proxy and checks its embedded update selector", () => {
   const appimage = readFileSync(new URL("../.github/workflows/appimage-build.yml", import.meta.url), "utf8");
   const script = readFileSync(new URL("./make-appimage.sh", import.meta.url), "utf8");
   assert.match(appimage, /- arch: x86_64/);
@@ -300,4 +300,7 @@ test("each AppImage keeps the CLI default and smokes the bundled proxy", () => {
   assert.match(script, /version_out=\$\("\$APPIMAGE" --version\)/);
   assert.match(script, /proxy_version=\$\("\$APPIMAGE" tokenfold-proxy --version\)/);
   assert.match(script, /grep -qxF "tokenfold-proxy \$VERSION"/);
+  assert.match(script, /pacman -Syu --noconfirm --needed .*\bbinutils\b/);
+  assert.match(script, /update_section=\$\(LC_ALL=C readelf --string-dump=\.upd_info "\$APPIMAGE"\)/);
+  assert.match(script, /test "\$\(printf .*"\$update_section".*sed .*\)" = "\$UPINFO"/);
 });

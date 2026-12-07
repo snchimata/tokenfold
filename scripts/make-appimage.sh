@@ -18,7 +18,7 @@ export ICON="DUMMY"
 export DESKTOP="DUMMY"
 export MAIN_BIN="/usr/bin/tokenfold"
 
-pacman -Syu --noconfirm --needed rustup git
+pacman -Syu --noconfirm --needed rustup git binutils
 rustup toolchain install 1.98 --profile minimal
 
 cargo build --release --locked -p tokenfold-cli -p tokenfold-proxy
@@ -30,6 +30,9 @@ quick-sharun --make-appimage
 quick-sharun --simple-test ./dist/*.AppImage
 
 APPIMAGE=$(echo ./dist/*.AppImage)
+
+update_section=$(LC_ALL=C readelf --string-dump=.upd_info "$APPIMAGE")
+test "$(printf '%s\n' "$update_section" | sed -n 's/^ *\[ *0\]  //p')" = "$UPINFO"
 
 version_out=$("$APPIMAGE" --version)
 printf '%s\n' "$version_out" | grep -qxF "tokenfold $VERSION"

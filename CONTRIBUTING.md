@@ -72,6 +72,10 @@ staging the public assets. The two AppImage `.zsync` files are required. One
 for all five release targets; it does not describe the AppImages or SDKs.
 Each paired archive must contain the CLI and proxy executables, and the archived
 CLI must match the standalone download byte for byte.
+Each AppImage build checks its embedded updater selector. Staging checks that
+the corresponding `.zsync` file points to the same release asset and has the
+right size, digest, and block-table length. Verify the actual download URLs on
+the tagged release separately.
 Use a manual **Release** workflow run to build and verify that inventory without
 creating a release or publishing packages. It skips the advisory release
 benchmark and keeps the npm addon artifacts for one day. This rehearsal does not
