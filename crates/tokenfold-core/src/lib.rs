@@ -1,6 +1,7 @@
 pub mod allocation;
 pub mod budget;
 pub mod codec;
+pub mod config;
 pub mod errors;
 pub mod filters;
 pub mod fit;

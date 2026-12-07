@@ -189,7 +189,6 @@ enum Command {
         agent: Option<String>,
     },
     /// Model Context Protocol server surface.
-    #[command(hide = true)]
     Mcp {
         #[command(subcommand)]
         action: McpAction,
@@ -422,7 +421,7 @@ fn main() {
         ),
         Command::Mcp {
             action: McpAction::Serve,
-        } => mcp::serve(),
+        } => mcp::serve(global.config.as_deref()),
         Command::Stats {
             report_globs,
             csv,

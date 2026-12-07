@@ -25,6 +25,7 @@ use tokenfold_adapters::ObservationPolicy;
 use tokenfold_adapters::observation::{compress_observations_in_session, format_for_route};
 use tokenfold_adapters::session::SessionLedger;
 use tokenfold_core::budget::CompressionPolicyBuilder;
+use tokenfold_core::config::AnalyticsSettings;
 use tokenfold_core::measurement::{
     CompletionState, EventSink, MeasurementEvent, MeasurementReader, MeasurementSpec,
     UsageDisposition, format_event_line, opaque_id, resolve_model,
@@ -33,7 +34,9 @@ use tokenfold_core::report::{CompressionReport, TransformStatus};
 use tokenfold_core::retrieval_store::{
     RetrievalOutcome, RetrievalStore, parse_retrieval_reference,
 };
+use tokenfold_core::stats::{self, LedgerRecord, LedgerStore};
 use tokenfold_core::status::Status;
+use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TokenEstimator};
 use tokenfold_core::{CompressionInput, CompressionPolicy, InputFormat, Preset};
 use ureq::http::{Uri, uri::PathAndQuery};
 
@@ -47,6 +50,7 @@ pub struct ProxyConfig {
     pub queue_capacity: usize,
     pub upstream_agent: ureq::Agent,
     pub upstream: Upstream,
+    pub analytics: AnalyticsSettings,
     pub max_body_bytes: usize,
     pub compress: bool,
     pub preset: Preset,
@@ -159,6 +163,7 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
         }
     };
 
+    let mut ledger = None;
     let (status, resp) = match (method.clone(), target.path()) {
         (Method::Get, "/livez") => text_response(200, "ok"),
         (Method::Get, "/readyz") => json_response(
@@ -181,17 +186,20 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
                 Err(refusal) => refusal,
             }
         }
-        (Method::Get, "/v1/retrieve/stats") => handle_retrieve_stats(),
+        (Method::Get, "/v1/retrieve/stats") => handle_retrieve_stats(config),
         (Method::Get, p) if p.starts_with("/v1/retrieve/") => {
             handle_retrieve_get(config, &headers, p)
         }
-        (Method::Get, "/stats") => handle_stats(&url),
+        (Method::Get, "/stats") => handle_stats(config, &url),
         _ => match read_body_or_refuse(&mut request, config.max_body_bytes) {
-            Ok(body) => handle_passthrough(config, method, &target, &headers, body),
+            Ok(body) => handle_passthrough(config, method, &target, &headers, body, &mut ledger),
             Err(refusal) => refusal,
         },
     };
     let _ = request.respond(resp);
+    if let Some(ledger) = ledger {
+        ledger.publish();
+    }
     status
 }
 
@@ -477,6 +485,7 @@ fn handle_passthrough(
     target: &PathAndQuery,
     headers: &[Header],
     body: Vec<u8>,
+    accounting: &mut Option<ProxyLedgerAttempt>,
 ) -> (u16, Response<BodyReader>) {
     let Some(uri) = config.upstream.request_uri(target) else {
         return error_response(400, "invalid HTTP request target");
@@ -489,6 +498,10 @@ fn handle_passthrough(
     // a request layout nobody validated.
     let route = target.path();
 
+    let ledger = config.analytics.store();
+    let estimated_before = ledger
+        .as_ref()
+        .map(|_| ByteHeuristicEstimator.count_bytes(&body));
     let mut forward_body = body;
     let mut report: Option<CompressionReport> = None;
     let mut transform_micros: Option<u64> = None;
@@ -567,7 +580,8 @@ fn handle_passthrough(
     }
     let shape = request_shape(&forward_body);
 
-    let request_id = request_id_for(header_value(headers, "x-tokenfold-request-id"));
+    let client_request_id = header_value(headers, "x-tokenfold-request-id");
+    let request_id = request_id_for(client_request_id);
     let spec = measurement_spec(
         &request_id,
         headers,
@@ -576,17 +590,83 @@ fn handle_passthrough(
         transform_micros,
         observation.as_ref(),
     );
+    *accounting = ledger.zip(estimated_before).map(|(store, before)| {
+        // Client-supplied values never become raw IDs in persistent telemetry.
+        let id = client_request_id
+            .map_or_else(|| request_id.clone(), |id| format!("tc-{}", opaque_id(id)));
+        let timestamp = stats::format_unix_timestamp(stats::now_unix());
+        let mut record = if let Some(report) = &report {
+            let mut record = stats::record_from_report(report, id, timestamp, None);
+            record.estimator_is_exact = Some(report.estimator.is_exact);
+            record
+        } else {
+            let after = ByteHeuristicEstimator.count_bytes(&forward_body);
+            let saved = before.saturating_sub(after);
+            LedgerRecord {
+                request_id: id,
+                timestamp,
+                format: match shape.format {
+                    Some(InputFormat::OpenAiJson) => "openai_json",
+                    Some(InputFormat::AnthropicJson) => "anthropic_json",
+                    _ => "passthrough",
+                }
+                .into(),
+                preset: match config.preset {
+                    Preset::Conservative => "conservative",
+                    Preset::Balanced => "balanced",
+                    Preset::Aggressive => "aggressive",
+                }
+                .into(),
+                status: if observation.is_some() {
+                    "compressed"
+                } else {
+                    "passthrough"
+                }
+                .into(),
+                original_tokens: before,
+                compressed_tokens: after,
+                saved_tokens: saved,
+                savings_pct: if before == 0 {
+                    0.0
+                } else {
+                    saved as f64 / before as f64 * 100.0
+                },
+                bypass_reason: bypassed.then(|| "client_bypass".into()),
+                estimator_is_exact: Some(false),
+                ..LedgerRecord::default()
+            }
+        };
+        record.surface = "proxy".into();
+        record.route = Some(
+            match route {
+                "/v1/chat/completions"
+                | "/v1/messages"
+                | "/v1/responses"
+                | "/v1/models"
+                | "/v1/embeddings" => route,
+                _ => "passthrough",
+            }
+            .to_owned(),
+        );
+        record.model = shape.model.as_deref().and_then(ledger_model);
+        ProxyLedgerAttempt {
+            store,
+            record,
+            event: Arc::default(),
+        }
+    });
+    let sink = terminal_sink(accounting.as_ref());
     match send_upstream(&config.upstream_agent, uri, method, headers, &forward_body) {
-        Ok(response) => build_upstream_response(response, report.as_ref(), &request_id, spec),
+        Ok(response) => build_upstream_response(response, report.as_ref(), &request_id, spec, sink),
         Err(e) => {
             eprintln!("upstream request error: {e}");
             // An attempt that never reached the provider still gets its terminal event, so the
             // request is visible in accounting instead of silently missing.
             if matches!(e, ureq::Error::Timeout(_)) {
-                log_event(&spec.finish(CompletionState::TimedOut, None, UsageDisposition::Absent));
+                sink(spec.finish(CompletionState::TimedOut, None, UsageDisposition::Absent));
                 error_response(504, "upstream deadline exceeded")
             } else {
-                log_event(&spec.finish(CompletionState::Failed, None, UsageDisposition::Absent));
+                sink(spec.finish(CompletionState::Failed, None, UsageDisposition::Absent));
                 error_response(502, "upstream request failed")
             }
         }
@@ -661,8 +741,54 @@ fn log_event(event: &MeasurementEvent) {
     }
 }
 
-fn measurement_sink() -> EventSink {
-    Box::new(|event| log_event(&event))
+fn ledger_model(model: &str) -> Option<String> {
+    if model.len() > 128
+        || !model
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        || tokenfold_core::transforms::redaction::contains_secret(model.as_bytes())
+    {
+        return None;
+    }
+    Some(match model {
+        "gpt-4o" | "gpt-4o-mini" | "gpt-4.1" | "gpt-4.1-mini" | "gpt-4.1-nano" => model.into(),
+        _ if model.starts_with("claude-") => "claude".into(),
+        _ if model.starts_with("gemini-") => "gemini".into(),
+        _ => format!("model-{}", opaque_id(model)),
+    })
+}
+
+struct ProxyLedgerAttempt {
+    store: LedgerStore,
+    record: LedgerRecord,
+    event: Arc<Mutex<Option<MeasurementEvent>>>,
+}
+
+impl ProxyLedgerAttempt {
+    // Persist after tiny_http has sent the response, so compaction cannot delay this client.
+    fn publish(mut self) {
+        let event = self.event.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(event) = event {
+            if event.completion == CompletionState::Completed {
+                self.record.provider_usage = event.provider_usage;
+            }
+            if self.store.append(&self.record).is_err() {
+                eprintln!("analytics: could not append proxy ledger row");
+            }
+            log_event(&event);
+        }
+    }
+}
+
+fn terminal_sink(ledger: Option<&ProxyLedgerAttempt>) -> EventSink {
+    match ledger {
+        Some(ledger) => {
+            let pending = Arc::clone(&ledger.event);
+            Box::new(move |event| *pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(event))
+        }
+        None => Box::new(|event| log_event(&event)),
+    }
 }
 
 fn should_forward_header(name: &str) -> bool {
@@ -718,6 +844,7 @@ fn build_upstream_response(
     report: Option<&CompressionReport>,
     request_id: &str,
     mut spec: MeasurementSpec,
+    sink: EventSink,
 ) -> (u16, Response<BodyReader>) {
     let status = response.status().as_u16();
     spec.upstream_status = Some(status);
@@ -765,8 +892,7 @@ fn build_upstream_response(
     let body = response.into_body();
     // Every byte below is forwarded exactly as received: the measuring reader observes the stream
     // in passing and emits one terminal event when it ends, errors, or is abandoned.
-    let measured =
-        MeasurementReader::new(crate::upstream::body_reader(body), spec, measurement_sink());
+    let measured = MeasurementReader::new(crate::upstream::body_reader(body), spec, sink);
     let mut measured: BodyReader = Box::new(if encoded {
         measured.without_usage_scan()
     } else {
@@ -981,8 +1107,8 @@ fn max_restore_bytes_from_env() -> Option<usize> {
 /// `StatsSummary.retrieval` counters (`markers`/`hits`/`misses`/`expired`) `tokenfold_core::stats`
 /// already tracks, not literal on-disk store totals — consistent with `stats.rs`'s own
 /// zero-when-no-honest-source pattern (`hits`/`misses`/`expired` stay `0` there today).
-fn handle_retrieve_stats() -> (u16, Response<BodyReader>) {
-    let summary = tokenfold_core::stats::aggregate(&ledger_records());
+fn handle_retrieve_stats(config: &ProxyConfig) -> (u16, Response<BodyReader>) {
+    let summary = tokenfold_core::stats::aggregate(&ledger_records(config));
     json_response(
         200,
         &json!({
@@ -994,12 +1120,11 @@ fn handle_retrieve_stats() -> (u16, Response<BodyReader>) {
 
 // ---- /stats ----
 
-fn ledger_records() -> Vec<tokenfold_core::stats::LedgerRecord> {
-    let path = std::env::var_os("TOKENFOLD_ANALYTICS_LEDGER_DB")
-        .map(PathBuf::from)
-        .unwrap_or_else(tokenfold_core::stats::LedgerStore::default_path);
-    tokenfold_core::stats::LedgerStore::new(path)
-        .read_all()
+fn ledger_records(config: &ProxyConfig) -> Vec<tokenfold_core::stats::LedgerRecord> {
+    config
+        .analytics
+        .store()
+        .and_then(|store| store.read_all().ok())
         .unwrap_or_default()
 }
 
@@ -1010,12 +1135,12 @@ fn query_param(query: &str, name: &str) -> Option<String> {
     })
 }
 
-fn handle_stats(url: &str) -> (u16, Response<BodyReader>) {
+fn handle_stats(config: &ProxyConfig, url: &str) -> (u16, Response<BodyReader>) {
     let query = url.split_once('?').map(|(_, q)| q).unwrap_or("");
     let scope = query_param(query, "scope");
     let window = query_param(query, "window");
 
-    let all = ledger_records();
+    let all = ledger_records(config);
     let records = match &window {
         Some(w) => match tokenfold_core::stats::parse_duration_secs(w) {
             Ok(secs) => {
@@ -1173,6 +1298,7 @@ mod response_tests {
             None,
             "tc-large-test",
             MeasurementSpec::new("tc-large-test"),
+            terminal_sink(None),
         );
         assert_eq!(status, 429);
         assert_eq!(response.data_length(), Some(bytes.len()));

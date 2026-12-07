@@ -28,6 +28,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::errors::TokenFoldError;
+use crate::measurement::ProviderUsage;
 use crate::report::CompressionReport;
 use crate::status::Status;
 
@@ -46,6 +47,12 @@ pub struct RetrievalStats {
 pub struct CacheStats {
     pub hits: usize,
     pub misses: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h_tokens: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
@@ -83,7 +90,7 @@ pub struct StatsSummary {
 /// also the exact shape persisted (one per line, as JSON) by [`LedgerStore`] — there is no
 /// separate "storage" representation, so no raw prompt/response/command-arg/path/header bytes
 /// can ever end up on disk through this type.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct LedgerRecord {
     pub request_id: String,
     pub timestamp: String,
@@ -97,6 +104,14 @@ pub struct LedgerRecord {
     pub savings_pct: f64,
     pub bypass_reason: Option<String>,
     pub project_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimator_is_exact: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_usage: Option<ProviderUsage>,
 }
 
 /// Whether a savings/tokens figure came from an exact estimator (`"measured"`), the byte
@@ -173,6 +188,7 @@ pub fn record_from_report(
         savings_pct: report.savings_pct,
         bypass_reason,
         project_hash,
+        ..LedgerRecord::default()
     }
 }
 
@@ -249,6 +265,21 @@ pub fn aggregate(records: &[LedgerRecord]) -> StatsSummary {
     let mut recent_requests = records.to_vec();
     recent_requests.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
 
+    let mut cache = CacheStats::default();
+    let add = |sum: &mut Option<usize>, next: Option<usize>| {
+        if let Some(next) = next {
+            *sum = Some(sum.unwrap_or_default().saturating_add(next));
+        }
+    };
+    for usage in records.iter().filter_map(|record| record.provider_usage) {
+        add(&mut cache.cache_read_tokens, usage.cache_read_tokens);
+        add(&mut cache.cache_write_tokens, usage.cache_write_tokens);
+        add(
+            &mut cache.cache_write_1h_tokens,
+            usage.cache_write_1h_tokens,
+        );
+    }
+
     StatsSummary {
         schema_version: SCHEMA_VERSION.to_string(),
         scope: "aggregate".to_string(),
@@ -274,9 +305,7 @@ pub fn aggregate(records: &[LedgerRecord]) -> StatsSummary {
         // aggregation (see `crates/tokenfold-cli/src/main.rs::cmd_stats`), which has direct
         // access to each `CompressionReport.retrieval.marker_count`.
         retrieval: RetrievalStats::default(),
-        // ponytail: no cache subsystem exists anywhere in this codebase yet; zero is honest,
-        // not a placeholder for a feature this pass should build.
-        cache: CacheStats::default(),
+        cache,
         // ponytail: no per-request latency is threaded through `CompressionReport`/
         // `LedgerRecord` yet (every `TransformReport.elapsed_micros` in this codebase is
         // already always `None`); zero is honest, not measured.
@@ -1282,6 +1311,7 @@ mod tests {
             savings_pct: 40.0,
             bypass_reason: None,
             project_hash: None,
+            ..LedgerRecord::default()
         }
     }
 

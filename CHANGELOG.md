@@ -9,6 +9,9 @@
 - Capture nested provider usage and reported cache and reasoning tokens without changing response bytes.
 - Serialize local ledger writers across processes and compact the JSONL file atomically.
   CLI retention maintenance runs at most daily, outside appends.
+- Share analytics settings across CLI, proxy, and MCP. Expose `mcp serve` in
+  CLI help and record successful MCP compression calls in the ledger.
+- Record proxy attempts in the shared ledger and show reported cache counters in stats.
 - Extend best-effort secret redaction and retrieval-store refusal to hyphenated
   API keys, GitHub personal access tokens, and PEM private keys.
 

@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use tokenfold_core::Preset;
+use tokenfold_core::config::AnalyticsSettings;
 
 /// HTTP proxy that compresses provider-shaped JSON requests before forwarding them upstream.
 /// Deliberately a separate binary rather than a `tokenfold` subcommand, so the HTTP server and
@@ -22,6 +23,9 @@ use tokenfold_core::Preset;
 #[derive(Parser)]
 #[command(name = "tokenfold-proxy", version, about)]
 struct Cli {
+    /// Read analytics settings from this host-managed config file.
+    #[arg(long)]
+    config: Option<PathBuf>,
     /// Upstream base URL (e.g. <https://api.openai.com>). Fixed at process start; no request
     /// header or body field can redirect it (SSRF invariant).
     #[arg(long)]
@@ -143,6 +147,10 @@ fn main() {
         }
         None => SessionLedger::new(session_ttl, cli.observation_max_sessions),
     };
+    let analytics = AnalyticsSettings::load_host(cli.config.as_deref()).unwrap_or_else(|error| {
+        eprintln!("error: {error}");
+        std::process::exit(error.exit_code());
+    });
     let config = server::ProxyConfig {
         workers,
         queue_capacity: cli.queue_capacity.map(usize::from).unwrap_or(workers * 2),
@@ -159,6 +167,7 @@ fn main() {
             min_content_tokens: cli.observation_min_content_bytes,
         },
         sessions,
+        analytics,
     };
 
     let http_server = match tiny_http::Server::http(&cli.bind) {
@@ -191,5 +200,6 @@ fn main() {
         eprintln!("error: cannot install shutdown handler: {error}");
         std::process::exit(6);
     }
+    let _maintenance = config.analytics.start_maintenance();
     server::run(&config, &http_server, &stopping);
 }

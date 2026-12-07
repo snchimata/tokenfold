@@ -333,6 +333,16 @@ tokenfold compress payload.json --format json --output payload.compact.json
 
 CLI analytics use a local JSONL ledger. `compress` and `wrap` check its
 `[analytics].retention_days` at startup and compact at most once a day.
+MCP and proxy stats accept the same `[analytics]` settings through `--config`,
+`TOKENFOLD_CONFIG`, or user-global config. They do not discover worktree-local
+config. A relative ledger path in a host config is resolved beside that config.
+Services check retention periodically, away from request handling. A successful
+MCP compression adds one row; inspection adds none.
+The proxy records one row per upstream attempt. Rows use known provider route
+labels, known or pseudonymous model identifiers, and explicitly marked token
+estimates where no exact count exists. Rows are written after the response is
+sent. Completed responses contribute reported cache counters to
+`/stats`; unreported counters are omitted rather than counted as zero.
 The ledger reserves adjacent `.lock` and `.gc.tmp` paths for coordination and
 staging. Don't reuse them for other files. On Unix, new and compacted ledgers
 use owner-only mode bits; run the processes that share a ledger under the same account.

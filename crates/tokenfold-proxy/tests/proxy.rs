@@ -97,7 +97,12 @@ impl ProxyProcess {
             "127.0.0.1:0",
             "--insecure-upstream",
         ]);
-        cmd.args(extra_args);
+        cmd.args(extra_args)
+            .env_remove("TOKENFOLD_CONFIG")
+            .env_remove("TOKENFOLD_ANALYTICS_LEDGER_DB")
+            .env("XDG_DATA_HOME", unique_temp_path("isolated_data"))
+            .env("TOKENFOLD_ANALYTICS_RETENTION_DAYS", "36500")
+            .env("TOKENFOLD_ANALYTICS_ENABLED", "false");
         for (key, value) in envs {
             cmd.env(key, value);
         }
@@ -1025,6 +1030,7 @@ fn sample_ledger_record() -> tokenfold_core::stats::LedgerRecord {
         savings_pct: 40.0,
         bypass_reason: None,
         project_hash: None,
+        ..Default::default()
     }
 }
 
@@ -1034,12 +1040,20 @@ fn stats_route_returns_a_valid_stats_summary_from_the_ledger() {
     tokenfold_core::stats::LedgerStore::new(&ledger_path)
         .append(&sample_ledger_record())
         .unwrap();
-    let ledger_path_str = ledger_path.to_string_lossy().to_string();
+    let config_path = ledger_path.with_extension("toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "[analytics]\nenabled = true\nledger_db = '{}'\n",
+            ledger_path.display()
+        ),
+    )
+    .unwrap();
 
     let proxy = ProxyProcess::start_with_env(
         "https://example.invalid",
-        &[],
-        &[("TOKENFOLD_ANALYTICS_LEDGER_DB", &ledger_path_str)],
+        &["--config", config_path.to_str().unwrap()],
+        &[("TOKENFOLD_ANALYTICS_ENABLED", "")],
     );
 
     let mut response = ureq::get(proxy.url("/stats?scope=project")).call().unwrap();
@@ -1060,6 +1074,8 @@ fn stats_route_returns_a_valid_stats_summary_from_the_ledger() {
     assert!(!text.contains("hello world"));
 
     std::fs::remove_file(&ledger_path).ok();
+    std::fs::remove_file(ledger_path.with_extension("db.lock")).ok();
+    std::fs::remove_file(config_path).ok();
 }
 
 #[test]
@@ -1073,7 +1089,10 @@ fn retrieve_stats_route_returns_retrieval_counters_without_raw_originals() {
     let proxy = ProxyProcess::start_with_env(
         "https://example.invalid",
         &[],
-        &[("TOKENFOLD_ANALYTICS_LEDGER_DB", &ledger_path_str)],
+        &[
+            ("TOKENFOLD_ANALYTICS_LEDGER_DB", &ledger_path_str),
+            ("TOKENFOLD_ANALYTICS_ENABLED", "true"),
+        ],
     );
 
     let mut response = ureq::get(proxy.url("/v1/retrieve/stats")).call().unwrap();
@@ -1090,6 +1109,7 @@ fn retrieve_stats_route_returns_retrieval_counters_without_raw_originals() {
     assert!(value["retrieval"].get("markers").is_some());
 
     std::fs::remove_file(&ledger_path).ok();
+    std::fs::remove_file(ledger_path.with_extension("db.lock")).ok();
 }
 
 // ---- measurement events: exactly one terminal event per provider attempt ----
@@ -1423,6 +1443,98 @@ fn proxy_omits_accept_encoding_and_measures_nested_stream_usage() {
     let usage = serde_json::to_value(events[0].provider_usage.unwrap()).unwrap();
     assert_eq!(usage["cache_read_tokens"], 9);
     assert_eq!(usage["cache_write_tokens"], 3);
+}
+
+#[test]
+fn proxy_writes_one_private_ledger_row_per_forward_and_sums_cache_usage() {
+    let ledger = unique_temp_path("proxy_writes").with_extension("db");
+    let lock = std::fs::OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(ledger.with_extension("db.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let mut held_lock = Some(lock);
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{}", upstream.server_addr()),
+        &[],
+        &[
+            ("TOKENFOLD_ANALYTICS_ENABLED", "true"),
+            ("TOKENFOLD_ANALYTICS_LEDGER_DB", ledger.to_str().unwrap()),
+        ],
+    );
+    let handled = thread::spawn(move || {
+        for status in [200, 429, 200, 200] {
+            let request = upstream
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            request.respond(Response::from_string(r#"{"usage":{"input_tokens":11,"output_tokens":3,"cache_read_input_tokens":7,"cache_creation_input_tokens":2,"cache_creation":{"ephemeral_1h_input_tokens":1}}}"#)
+                .with_status_code(status).with_header(Header::from_bytes("Content-Type", "application/json").unwrap())).unwrap();
+        }
+    });
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(3)))
+        .build()
+        .into();
+    for (path, model, status) in [
+        ("/v1/messages?tag=excluded-query", "claude-test", 200),
+        ("/v1/messages", "ghp_synthetic_test_only_credential", 429),
+        ("/excluded-request-path", "claude-test", 200),
+        ("/v1/messages", "excluded-private-tenant-model", 200),
+    ] {
+        let request = serde_json::json!({"model":model,"messages":[{"role":"user","content":"excluded prompt"}]});
+        let response = client
+            .post(proxy.url(path))
+            .header("Content-Type", "application/json")
+            .header("X-TokenFold-Request-Id", "excluded-request-id")
+            .send(request.to_string().as_bytes())
+            .unwrap();
+        assert_eq!(response.status(), status);
+        let _ = body_text(response);
+        drop(held_lock.take());
+    }
+    handled.join().unwrap();
+    assert_eq!(wait_for_events(&proxy, 4).len(), 4);
+    let summary = body_text(client.get(proxy.url("/stats")).call().unwrap());
+    let stats: serde_json::Value = serde_json::from_str(&summary).unwrap();
+    assert_eq!(stats["requests"], 4);
+    assert_eq!(stats["cache"]["cache_read_tokens"], 28);
+    assert_eq!(stats["cache"]["cache_write_tokens"], 8);
+    assert_eq!(stats["cache"]["cache_write_1h_tokens"], 4);
+    let rows = stats["recent_requests"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .all(|row| row["surface"] == "proxy" && row["original_tokens"].as_u64().unwrap() > 0)
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["route"] == "/v1/messages")
+            .count(),
+        3
+    );
+    assert_eq!(
+        rows.iter().filter(|row| row["model"] == "claude").count(),
+        2
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["model"]
+                .as_str()
+                .is_some_and(|model| model.starts_with("model-")))
+            .count(),
+        1
+    );
+    let persisted = std::fs::read_to_string(&ledger).unwrap();
+    assert_eq!(persisted.lines().count(), 4);
+    for private in ["excluded", "ghp_synthetic_test_only_credential"] {
+        assert!(!persisted.contains(private));
+    }
+    std::fs::remove_file(ledger.with_extension("db.lock")).unwrap();
+    std::fs::remove_file(ledger).unwrap();
 }
 
 #[test]

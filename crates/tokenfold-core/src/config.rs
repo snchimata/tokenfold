@@ -1,0 +1,172 @@
+//! Config discovery and analytics settings shared by the CLI and host services.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, de::DeserializeOwned};
+
+use crate::{TokenFoldError, stats::LedgerStore};
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AnalyticsSection {
+    enabled: Option<bool>,
+    ledger_db: Option<PathBuf>,
+    retention_days: Option<u64>,
+    hash_project_paths: Option<bool>,
+}
+
+pub struct AnalyticsSettings {
+    pub enabled: bool,
+    pub ledger_path: PathBuf,
+    pub retention_days: u64,
+    pub hash_project_paths: bool,
+}
+
+impl AnalyticsSection {
+    pub fn resolve(self) -> Result<AnalyticsSettings, TokenFoldError> {
+        const ENABLED: &str = "TOKENFOLD_ANALYTICS_ENABLED";
+        const RETENTION: &str = "TOKENFOLD_ANALYTICS_RETENTION_DAYS";
+        const HASH_PATHS: &str = "TOKENFOLD_ANALYTICS_HASH_PROJECT_PATHS";
+        let retention_days = match env_string(RETENTION) {
+            Some(value) => value.trim().parse().map_err(|_| {
+                TokenFoldError::ConfigError(format!("invalid integer for {RETENTION}: {value:?}"))
+            })?,
+            None => self.retention_days.unwrap_or(90),
+        };
+        Ok(AnalyticsSettings {
+            enabled: env_bool(ENABLED)
+                .transpose()?
+                .or(self.enabled)
+                .unwrap_or(true),
+            ledger_path: std::env::var_os("TOKENFOLD_ANALYTICS_LEDGER_DB")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .or(self.ledger_db)
+                .unwrap_or_else(LedgerStore::default_path),
+            retention_days,
+            hash_project_paths: env_bool(HASH_PATHS)
+                .transpose()?
+                .or(self.hash_project_paths)
+                .unwrap_or(true),
+        })
+    }
+}
+
+impl AnalyticsSettings {
+    /// Services only trust an explicit config, TOKENFOLD_CONFIG, or user-global config.
+    /// Worktree-local config is not allowed to choose where a service writes its ledger.
+    pub fn load_host(explicit: Option<&Path>) -> Result<Self, TokenFoldError> {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Config {
+            analytics: AnalyticsSection,
+        }
+
+        let (mut config, path) = load::<Config>(explicit, false)?;
+        if let Some(dir) = path.as_deref().and_then(Path::parent)
+            && let Some(ledger) = &mut config.analytics.ledger_db
+            && ledger.is_relative()
+        {
+            *ledger = dir.join(&*ledger);
+        }
+        config.analytics.resolve()
+    }
+
+    pub fn store(&self) -> Option<LedgerStore> {
+        self.enabled.then(|| LedgerStore::new(&self.ledger_path))
+    }
+
+    /// Runs service retention off the response path. Drop the token to stop maintenance.
+    pub fn start_maintenance(&self) -> Option<std::sync::mpsc::Sender<()>> {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let store = self.store()?;
+        let days = self.retention_days;
+        let (keep_running, stop) = mpsc::channel();
+        std::thread::spawn(move || {
+            loop {
+                let _ = store.gc_if_due(days);
+                if !matches!(
+                    stop.recv_timeout(Duration::from_secs(3600)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    break;
+                }
+            }
+        });
+        Some(keep_running)
+    }
+}
+
+/// Local CLI invocations retain their worktree-local config discovery.
+pub fn load_local_config<T: Default + DeserializeOwned>(
+    explicit: Option<&Path>,
+) -> Result<(T, Option<PathBuf>), TokenFoldError> {
+    load(explicit, true)
+}
+
+fn load<T: Default + DeserializeOwned>(
+    explicit: Option<&Path>,
+    project: bool,
+) -> Result<(T, Option<PathBuf>), TokenFoldError> {
+    let Some(path) = explicit
+        .map(Path::to_path_buf)
+        .or_else(|| discover_config(project))
+    else {
+        return Ok((T::default(), None));
+    };
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        TokenFoldError::ConfigError(format!("failed to read {}: {e}", path.display()))
+    })?;
+    let config = toml::from_str(&text).map_err(|e| {
+        TokenFoldError::ConfigError(format!("invalid config at {}: {e}", path.display()))
+    })?;
+    Ok((config, Some(path)))
+}
+
+fn discover_config(project: bool) -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("TOKENFOLD_CONFIG") {
+        return Some(path.into());
+    }
+    if project
+        && let Some(path) = ["tokenfold.toml", ".tokenfoldrc"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|path| path.exists())
+    {
+        return Some(path);
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|path| path.join(".config")));
+    if let Some(path) = xdg
+        .map(|dir| dir.join("tokenfold/config.toml"))
+        .filter(|path| path.exists())
+    {
+        return Some(path);
+    }
+    home.map(|path| path.join(".tokenfoldrc"))
+        .filter(|path| path.exists())
+}
+
+pub fn env_string(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|s| !s.is_empty())
+}
+
+pub fn env_bool(name: &str) -> Option<Result<bool, TokenFoldError>> {
+    env_string(name).map(|raw| parse_bool(name, &raw))
+}
+
+pub fn parse_bool(name: &str, raw: &str) -> Result<bool, TokenFoldError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(TokenFoldError::ConfigError(format!(
+            "invalid boolean for {name}: {raw:?}"
+        ))),
+    }
+}
