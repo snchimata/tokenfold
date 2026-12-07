@@ -39,6 +39,8 @@
   Admitted bodies above the cap are forwarded unchanged, separately from HTTP 413 refusals.
 - Route proxy requests to trusted startup destinations with repeatable `--route`.
   Longest whole path prefixes win; `--upstream` remains the default.
+- Use system and bundled Mozilla roots for upstream HTTPS, with an additive
+  `--ca-bundle` option for private CAs. Certificate and hostname checks stay enabled.
 - Validate proxy request targets before routing and reject invalid upstream base URLs at startup.
 - Return upstream error and redirect responses without following redirects, and record
   the original HTTP status in measurement events (schema 1.1; readers accept 1.x).

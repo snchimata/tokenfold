@@ -310,6 +310,9 @@ local URL. Use `--upstream` for the default and repeat
 `--route PREFIX=URL[,name=N]` to select other trusted destinations by path.
 The longest matching whole path prefix wins; clients cannot supply a
 destination. See [trusted upstream routing](docs/configuration.md#trusted-upstream-routing).
+HTTPS checks certificates and hostnames against bundled Mozilla and system
+roots. Use a host-managed `--ca-bundle` to add a private CA without turning off
+verification. See [upstream TLS trust](docs/configuration.md#upstream-tls-trust).
 Provider requests with a non-identity `Content-Encoding` are forwarded unchanged
 without body inspection, with `X-TokenFold-Skip-Reason: content_encoding` on the
 response.

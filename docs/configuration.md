@@ -495,6 +495,23 @@ reserved for future named selection. Only route count and source appear in
 `TOKENFOLD_PROXY_ROUTE` and the `routes` array under the `[proxy]` TOML table.
 Each higher-priority source replaces the entire route list.
 
+### Upstream TLS trust
+
+HTTPS uses the bundled Mozilla roots plus the operating system's trusted roots:
+the Windows certificate store, the macOS keychain, or the system CA bundle on
+Linux. The system loader honors `SSL_CERT_FILE` and `SSL_CERT_DIR` as overrides
+for the **system** source; the bundled roots still apply.
+
+For a private CA, set `--ca-bundle PATH`, `TOKENFOLD_PROXY_CA_BUNDLE`, or
+`ca_bundle` in the trusted `[proxy]` table. The file must contain one or more
+valid PEM CA certificates, not private keys. That bundle adds trust for
+**all** configured upstreams; it does not replace the other roots or disable
+hostname verification. An unreadable or invalid explicit bundle stops startup.
+The proxy reads trust roots at startup; restart after changing them.
+`tokenfold config show` reports only whether the bundle is configured and its
+source. `--insecure-upstream` permits explicitly configured HTTP destinations
+but does not weaken HTTPS checks.
+
 ### Forwarding size limits
 
 `--max-body-bytes` is the admission limit (100 MiB by default). The proxy

@@ -112,6 +112,7 @@ impl ProxyProcess {
         cmd.args(extra_args)
             .env_remove("TOKENFOLD_PROXY_TOKEN")
             .env_remove("TOKENFOLD_PROXY_ROUTE")
+            .env_remove("TOKENFOLD_PROXY_CA_BUNDLE")
             .env_remove("TOKENFOLD_CONFIG")
             .env_remove("TOKENFOLD_ANALYTICS_LEDGER_DB")
             .env_remove("TOKENFOLD_RETRIEVAL_TTL_SECONDS")
@@ -158,6 +159,163 @@ impl ProxyProcess {
     fn stderr_snapshot(&self) -> String {
         self.stderr.lock().unwrap().clone()
     }
+}
+
+#[test]
+fn upstream_tls_combines_bundle_and_platform_roots_and_still_checks_hostname() {
+    let test_ca = || {
+        let mut params = rcgen::CertificateParams::default();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        rcgen::CertifiedIssuer::self_signed(params, rcgen::KeyPair::generate().unwrap()).unwrap()
+    };
+    let ca = test_ca();
+    let ca_file = unique_temp_path("tls_ca");
+    let bundle_file = unique_temp_path("tls_bundle");
+    let unrelated_file = unique_temp_path("tls_unrelated_ca");
+    let unrelated = test_ca().pem();
+    std::fs::write(&ca_file, ca.pem()).unwrap();
+    std::fs::write(&unrelated_file, &unrelated).unwrap();
+    std::fs::write(&bundle_file, format!("{unrelated}{}", ca.pem())).unwrap();
+    let ca_path = ca_file.to_str().unwrap();
+    let bundle_path = bundle_file.to_str().unwrap();
+    let unrelated_path = unrelated_file.to_str().unwrap();
+
+    for (hostname, custom, system, routed, accepted) in [
+        ("127.0.0.1", None, unrelated_path, false, false),
+        ("127.0.0.1", Some(bundle_path), unrelated_path, false, true),
+        ("127.0.0.1", Some(unrelated_path), ca_path, true, true),
+        ("wrong.invalid", Some(ca_path), unrelated_path, false, false),
+    ] {
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf = rcgen::CertificateParams::new(vec![hostname.into()])
+            .unwrap()
+            .signed_by(&leaf_key, &ca)
+            .unwrap();
+        let tls_config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
+            )
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("https://{}", listener.local_addr().unwrap());
+        let route = format!("/v1={base}");
+        let mut args = vec!["--workers", "1", "--upstream-timeout-secs", "2"];
+        if let Some(bundle) = custom {
+            args.extend(["--ca-bundle", bundle]);
+        }
+        let default = if routed {
+            args.extend(["--route", &route]);
+            "https://127.0.0.1:1"
+        } else {
+            &base
+        };
+        let proxy = ProxyProcess::start_with_env(
+            default,
+            &args,
+            &[
+                ("SSL_CERT_FILE", system),
+                ("SSL_CERT_DIR", ""),
+                ("NO_PROXY", "127.0.0.1"),
+            ],
+        );
+        let provider = thread::spawn(move || -> std::io::Result<bool> {
+            listener.set_nonblocking(true)?;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            socket.set_nonblocking(false)?;
+            socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+            socket.set_write_timeout(Some(Duration::from_secs(3)))?;
+            let connection = rustls::ServerConnection::new(Arc::new(tls_config)).unwrap();
+            let mut stream = rustls::StreamOwned::new(connection, socket);
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            if !matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
+                return Ok(false);
+            }
+            assert_eq!(line, "GET /v1/models HTTP/1.1\r\n");
+            loop {
+                line.clear();
+                if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            )?;
+            Ok(true)
+        });
+        let client: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let response = client.get(proxy.url("/v1/models")).call().unwrap();
+        assert_eq!(
+            response.status(),
+            if accepted { 200 } else { 502 },
+            "hostname={hostname}, configured bundle={}",
+            custom.is_some()
+        );
+        if accepted {
+            assert_eq!(body_text(response), "ok");
+        }
+        assert_eq!(provider.join().unwrap().unwrap(), accepted);
+    }
+    std::fs::remove_file(ca_file).unwrap();
+    std::fs::remove_file(bundle_file).unwrap();
+    std::fs::remove_file(unrelated_file).unwrap();
+}
+
+#[test]
+fn upstream_tls_rejects_bad_ca_bundle_without_echoing_path_or_data() {
+    let bundle = unique_temp_path("private_ca_bundle");
+    for content in [
+        None,
+        Some(""),
+        Some("-----BEGIN CERTIFICATE-----\nprivate-ca-data\n-----END CERTIFICATE-----\n"),
+        Some("-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----\n"),
+    ] {
+        if let Some(content) = content {
+            std::fs::write(&bundle, content).unwrap();
+        }
+        let output = Command::new(bin())
+            .args([
+                "--upstream",
+                "https://example.invalid",
+                "--bind",
+                "127.0.0.1:0",
+                "--ca-bundle",
+            ])
+            .arg(&bundle)
+            .env_remove("TOKENFOLD_CONFIG")
+            .env_remove("TOKENFOLD_PROXY_CONFIG")
+            .output()
+            .unwrap();
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(5), "{error}");
+        assert!(error.contains("--ca-bundle"), "{error}");
+        for private in [
+            "private_ca_bundle",
+            "private-ca-data",
+            "MAMCAQE",
+            "listening",
+        ] {
+            assert!(!error.contains(private), "{error}");
+        }
+    }
+    std::fs::remove_file(bundle).unwrap();
 }
 
 #[test]

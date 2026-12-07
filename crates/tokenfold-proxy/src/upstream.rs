@@ -1,22 +1,67 @@
 use std::io::{self, Read};
+use std::path::Path;
 use std::time::Duration;
 
+use rustls::pki_types::{
+    CertificateDer,
+    pem::{PemObject, SectionKind},
+};
 use tokenfold_core::transforms::redaction::contains_secret;
 use ureq::http::{
     Uri,
     uri::{Authority, PathAndQuery, Scheme},
 };
+use ureq::tls::{Certificate, RootCerts, TlsConfig};
 
 use crate::guard::{MAX_URI_BYTES, request_target};
 
-pub fn agent(timeout: Duration) -> ureq::Agent {
+pub fn agent(timeout: Duration, roots: RootCerts) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
         .http_status_as_error(false)
         .max_redirects(0)
         .accept_encoding(ureq::config::AutoHeaderValue::None)
+        .tls_config(TlsConfig::builder().root_certs(roots).build())
         .build()
         .into()
+}
+
+pub fn tls_roots(bundle: Option<&Path>) -> Result<RootCerts, &'static str> {
+    let mut roots: Vec<_> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .map(|cert| Certificate::from_der(cert.as_ref()))
+        .collect();
+    if let Some(path) = bundle {
+        let pem = std::fs::read(path).map_err(|_| "could not read --ca-bundle")?;
+        let mut validation = rustls::RootCertStore::empty();
+        const INVALID: &str = "--ca-bundle must contain valid PEM CA certificates only";
+        for item in <(SectionKind, Vec<u8>)>::pem_slice_iter(&pem) {
+            let (kind, der) = item.map_err(|_| INVALID)?;
+            if kind != SectionKind::Certificate {
+                return Err(INVALID);
+            }
+            // ureq skips unparseable roots in a mixed store; an explicit bundle must not
+            // silently lose any configured certificate.
+            validation
+                .add(CertificateDer::from(der.as_slice()))
+                .map_err(|_| INVALID)?;
+            roots.push(Certificate::from_der(&der).to_owned());
+        }
+        if validation.is_empty() {
+            return Err(INVALID);
+        }
+    }
+    let native = rustls_native_certs::load_native_certs();
+    if !native.errors.is_empty() {
+        eprintln!("warning: could not load all system TLS roots; using available roots");
+    }
+    roots.extend(
+        native
+            .certs
+            .iter()
+            .map(|cert| Certificate::from_der(cert.as_ref()).to_owned()),
+    );
+    Ok(roots.into())
 }
 
 pub fn body_reader(body: ureq::Body) -> impl Read {
@@ -109,6 +154,19 @@ impl Upstream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_tls_keeps_bundled_mozilla_roots() {
+        let RootCerts::Specific(roots) = tls_roots(None).unwrap() else {
+            panic!("expected a merged root list");
+        };
+        let bundled = webpki_root_certs::TLS_SERVER_ROOT_CERTS;
+        assert!(!bundled.is_empty());
+        assert!(roots.len() >= bundled.len());
+        for (actual, mozilla) in roots.iter().zip(bundled) {
+            assert_eq!(actual.der(), mozilla.as_ref());
+        }
+    }
 
     #[test]
     fn keeps_base_prefix_port_and_query() {

@@ -74,6 +74,10 @@ fn main() {
             eprintln!("error: {message}");
             std::process::exit(5);
         });
+    let tls_roots = upstream::tls_roots(cli.ca_bundle.as_deref()).unwrap_or_else(|message| {
+        eprintln!("error: {message}");
+        std::process::exit(5);
+    });
     let bind_addr = proxy_bind_address(&cli.bind, sources["bind"])
         .unwrap_or_else(|error| invalid_proxy_args(error));
     let remote_bind = !bind_addr.ip().to_canonical().is_loopback();
@@ -156,7 +160,7 @@ fn main() {
     let config = server::ProxyConfig {
         workers,
         queue_capacity,
-        upstream_agent: upstream::agent(Duration::from_secs(cli.upstream_timeout_secs)),
+        upstream_agent: upstream::agent(Duration::from_secs(cli.upstream_timeout_secs), tls_roots),
         routes,
         admission,
         max_body_bytes: cli.max_body_bytes,

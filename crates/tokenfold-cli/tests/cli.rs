@@ -2410,6 +2410,41 @@ fn config_show_reports_proxy_value_sources_without_exposing_paths_or_credentials
 }
 
 #[test]
+fn config_show_reports_ca_bundle_presence_and_source_without_its_path() {
+    let config = unique_temp_dir("effective_tls_config").with_extension("toml");
+    std::fs::write(&config, "[proxy]\nca_bundle = \"private-tls-file.pem\"\n").unwrap();
+    for (env, source) in [
+        (None, "config_file"),
+        (Some("private-tls-env.pem"), "environment"),
+    ] {
+        let mut command = Command::new(bin());
+        command
+            .arg("--config")
+            .arg(&config)
+            .args(["config", "show"]);
+        if let Some(env) = env {
+            command.env("TOKENFOLD_PROXY_CA_BUNDLE", env);
+        } else {
+            command.env_remove("TOKENFOLD_PROXY_CA_BUNDLE");
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!stdout.contains("private-tls-"));
+        let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(
+            report["proxy"]["ca_bundle"],
+            serde_json::json!({"configured": true, "source": source})
+        );
+    }
+    std::fs::remove_file(config).unwrap();
+}
+
+#[test]
 fn config_show_reports_only_trusted_route_count_and_source() {
     let config = unique_temp_dir("effective_route_config").with_extension("toml");
     std::fs::write(

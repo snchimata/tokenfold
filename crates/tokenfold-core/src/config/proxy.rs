@@ -31,6 +31,9 @@ pub struct ProxyArgs {
     /// Trusted path route, PREFIX=URL[,name=N] (repeatable, longest whole prefix wins).
     #[arg(long = "route")]
     pub routes: Vec<String>,
+    /// Add PEM CA certificates to upstream TLS trust (verification remains enabled).
+    #[arg(long)]
+    pub ca_bundle: Option<PathBuf>,
     /// Address to bind. Defaults to loopback; use --allow-non-loopback-bind to change that.
     #[arg(long, default_value = "127.0.0.1:8787")]
     pub bind: String,
@@ -228,6 +231,7 @@ impl ResolvedProxyArgs {
         for (id, configured) in [
             ("config", source("config") != ProxySource::Default),
             ("upstream", a.upstream.is_some()),
+            ("ca_bundle", a.ca_bundle.is_some()),
             ("token_file", a.token_file.is_some()),
             ("retrieval_store_path", a.retrieval_store_path.is_some()),
             (
