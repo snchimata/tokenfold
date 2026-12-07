@@ -9,6 +9,8 @@
 - Capture nested provider usage and reported cache and reasoning tokens without changing response bytes.
 - Serialize local ledger writers across processes and compact the JSONL file atomically.
   CLI retention maintenance runs at most daily, outside appends.
+- Extend best-effort secret redaction and retrieval-store refusal to hyphenated
+  API keys, GitHub personal access tokens, and PEM private keys.
 
 ## [0.6.2] - 2026-12-05
 
