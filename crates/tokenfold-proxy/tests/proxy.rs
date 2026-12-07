@@ -240,20 +240,22 @@ fn refuses_http_upstream_without_insecure_flag() {
 }
 
 #[test]
-fn refuses_upstream_with_a_query_without_echoing_it() {
-    let output = Command::new(bin())
-        .args([
-            "--upstream",
-            "https://example.invalid/api?region=example",
-            "--bind",
-            "not-a-socket",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(5));
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("--upstream"));
-    assert!(!stderr.contains("region=example"));
+fn refuses_upstream_userinfo_query_and_fragment_without_echoing_them() {
+    for (upstream, private) in [
+        ("https://test-user@localhost/api", "test-user"),
+        ("https://localhost/api?region=example", "region=example"),
+        ("https://localhost/api#test-section", "test-section"),
+    ] {
+        // If upstream validation regresses, the invalid bind still prevents server startup.
+        let output = Command::new(bin())
+            .args(["--upstream", upstream, "--bind", "not-a-socket"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(5));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("--upstream"));
+        assert!(!stderr.contains(private));
+    }
 }
 
 #[test]
@@ -284,15 +286,36 @@ fn proxy_preserves_the_base_path_and_query_for_valid_requests() {
 }
 
 #[test]
-fn proxy_rejects_a_fragment_before_forwarding() {
-    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
-    let proxy = ProxyProcess::start(&format!("http://{}", upstream.server_addr()), &[]);
-    let response = raw_request(
-        &proxy.addr,
-        "GET /docs#section HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+fn proxy_rejects_non_origin_and_ambiguous_targets_without_connecting_upstream() {
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let canary = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(
+        &format!("http://{}", upstream.local_addr().unwrap()),
+        &["--upstream-timeout-secs", "1"],
     );
-    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
-    assert!(upstream.try_recv().unwrap().is_none());
+    let alternate = canary.local_addr().unwrap();
+    for target in [
+        format!("@{alternate}/v1/x"),
+        format!(".{alternate}/x"),
+        format!("http://{alternate}/x"),
+        "/../x".into(),
+        "/%2e%2e/x".into(),
+        "/docs#section".into(),
+    ] {
+        let response = raw_request(
+            &proxy.addr,
+            &format!("GET {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+        );
+        assert!(response.starts_with("HTTP/1.1 400"), "{target}: {response}");
+    }
+    for listener in [&upstream, &canary] {
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "a rejected request opened an upstream connection"
+        );
+    }
 }
 
 #[test]
