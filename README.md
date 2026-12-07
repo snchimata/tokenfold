@@ -250,7 +250,7 @@ are available through `tokenfold filters list`.
 ### Drop-in proxy for OpenAI-compatible clients
 
 Start the local proxy once, then point an existing client at it. The proxy
-forwards provider-shaped requests to your fixed upstream and applies Core's
+forwards provider-shaped requests to a configured upstream and applies Core's
 lossless transforms before forwarding.
 
 ```bash
@@ -303,11 +303,13 @@ chat-shaped JSON bodies (a non-empty `messages` array) on `/v1/chat/completions`
 and `/v1/messages` are eligible for compression. Other provider paths preserve
 the input bytes except for standard redaction of secret-shaped content in
 chat-shaped JSON when compression is enabled and not bypassed. Requests outside the local
-control routes forward upstream with the incoming path appended to `--upstream`, so
-point OpenAI-shaped clients at `<bind>/v1`. For a provider with a path prefix,
-put that prefix in `--upstream` rather than the client's local URL. `--upstream`
-accepts an HTTP(S) base URL with an optional path prefix, not credentials, a
-query, or a fragment.
+control routes forward upstream with the incoming path appended to the selected
+base URL, so point OpenAI-shaped clients at `<bind>/v1`. For a provider with a
+base path, put that prefix in the destination URL rather than the client's
+local URL. Use `--upstream` for the default and repeat
+`--route PREFIX=URL[,name=N]` to select other trusted destinations by path.
+The longest matching whole path prefix wins; clients cannot supply a
+destination. See [trusted upstream routing](docs/configuration.md#trusted-upstream-routing).
 Provider requests with a non-identity `Content-Encoding` are forwarded unchanged
 without body inspection, with `X-TokenFold-Skip-Reason: content_encoding` on the
 response.

@@ -449,12 +449,12 @@ a trusted `[proxy]` TOML table, in that order. TOML keys use snake case
 names use `allowed_hosts = ["localhost"]`. Use arrays for list settings and
 booleans for switches. Environment names use the uppercase flag spelling,
 for example `TOKENFOLD_PROXY_MAX_BODY_BYTES` or
-`TOKENFOLD_PROXY_ALLOWED_HOST` (comma-separated for lists).
+`TOKENFOLD_PROXY_ALLOWED_HOST` (comma-separated for host names).
 
 With `--config PATH` or `TOKENFOLD_PROXY_CONFIG`, the selected file is shared
 by the host loaders. Without explicit selection, the proxy can read
 `TOKENFOLD_CONFIG` or user-global settings, but not worktree-local defaults.
-The upstream can come from any trusted startup source, never from a request.
+Upstream destinations come from trusted startup settings, never from a request.
 Request-specific preset and target headers still apply only to that request
 and are stripped before forwarding.
 
@@ -466,6 +466,34 @@ bypassed response reports `X-TokenFold-Skip-Reason: client_bypass` unless
 another early skip reason applies, such as an encoded forwarding body.
 The control headers are never sent upstream; invalid or repeated mode
 headers on these routes return HTTP 400.
+
+### Trusted upstream routing
+
+`--upstream` remains required and handles forwarding requests with no matching
+route. Add repeatable `--route PREFIX=URL[,name=N]` settings to select other
+upstreams by path:
+
+```sh
+tokenfold-proxy --upstream https://api.openai.com \
+  --route '/v1/messages=https://api.anthropic.com,name=anthropic'
+```
+
+The longest whole-segment prefix wins: `/v1/messages` matches itself and
+`/v1/messages/batches`, not `/v1/messages-extra`. Matching is case-sensitive,
+does not decode escaped separators, and ignores the query. Trailing slashes in
+configured prefixes do not change the match. `/` matches every forwarding path.
+The proxy appends the **entire incoming path and query** to the selected base URL.
+Local control endpoints always stay local, and provider errors do not fall back
+to the default. Client-supplied `X-TokenFold-Upstream` is ignored and stripped.
+
+Every destination follows the same validation as `--upstream` (no credentials,
+query, or fragment; HTTP requires `--insecure-upstream`). A literal comma in a
+base URL path must be encoded as `%2C`. Prefixes and optional names must be
+unique; names use ASCII letters, digits, hyphens, or underscores and are
+reserved for future named selection. Only route count and source appear in
+`config show`. The other trusted sources are newline-separated
+`TOKENFOLD_PROXY_ROUTE` and the `routes` array under the `[proxy]` TOML table.
+Each higher-priority source replaces the entire route list.
 
 ### Forwarding size limits
 

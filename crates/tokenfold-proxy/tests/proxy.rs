@@ -111,6 +111,7 @@ impl ProxyProcess {
         ]);
         cmd.args(extra_args)
             .env_remove("TOKENFOLD_PROXY_TOKEN")
+            .env_remove("TOKENFOLD_PROXY_ROUTE")
             .env_remove("TOKENFOLD_CONFIG")
             .env_remove("TOKENFOLD_ANALYTICS_LEDGER_DB")
             .env_remove("TOKENFOLD_RETRIEVAL_TTL_SECONDS")
@@ -156,6 +157,188 @@ impl ProxyProcess {
 
     fn stderr_snapshot(&self) -> String {
         self.stderr.lock().unwrap().clone()
+    }
+}
+
+#[test]
+fn trusted_routes_choose_longest_literal_segment_without_rewriting_the_target() {
+    let default = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let broad = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let specific = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let broad_route = format!("/gateway=http://{}/broad", broad.server_addr());
+    let specific_route = format!(
+        "/gateway/chat/=http://{}/private-base/,name=private-route",
+        specific.server_addr()
+    );
+    let proxy = ProxyProcess::start(
+        &format!("http://{}/default", default.server_addr()),
+        &[
+            "--workers",
+            "1",
+            "--route",
+            &broad_route,
+            "--route",
+            &specific_route,
+        ],
+    );
+    let serve = |server: tiny_http::Server, paths: &'static [&str], status| {
+        thread::spawn(move || {
+            for path in paths {
+                let req = server
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .expect("expected request on the configured origin");
+                assert_eq!(req.url(), *path);
+                assert!(
+                    !req.headers()
+                        .iter()
+                        .any(|h| h.field.equiv("X-TokenFold-Upstream"))
+                );
+                req.respond(Response::from_string(*path).with_status_code(StatusCode(status)))
+                    .unwrap();
+            }
+        })
+    };
+    let default_worker = serve(
+        default,
+        &[
+            "/default/gatewayish",
+            "/default/gateway%2Fchat",
+            "/default/elsewhere?q=/gateway/chat",
+        ],
+        200,
+    );
+    let broad_worker = serve(broad, &["/broad/gateway", "/broad/gateway/chatty"], 200);
+    let specific_worker = serve(
+        specific,
+        &["/private-base/gateway/chat/models?q=a%2Fb"],
+        429,
+    );
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    for (path, expected_body, status) in [
+        (
+            "/gateway/chat/models?q=a%2Fb",
+            "/private-base/gateway/chat/models?q=a%2Fb",
+            429,
+        ),
+        ("/gateway", "/broad/gateway", 200),
+        ("/gateway/chatty", "/broad/gateway/chatty", 200),
+        ("/gatewayish", "/default/gatewayish", 200),
+        ("/gateway%2Fchat", "/default/gateway%2Fchat", 200),
+        (
+            "/elsewhere?q=/gateway/chat",
+            "/default/elsewhere?q=/gateway/chat",
+            200,
+        ),
+        ("/livez", "ok", 200),
+    ] {
+        let response = client
+            .get(proxy.url(path))
+            .header("X-TokenFold-Upstream", "private-route")
+            .call()
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(body_text(response), expected_body);
+    }
+    default_worker.join().unwrap();
+    broad_worker.join().unwrap();
+    specific_worker.join().unwrap();
+    let stderr = proxy.stderr_snapshot();
+    for private in ["private-route", "private-base", "/gateway"] {
+        assert!(!stderr.contains(private));
+    }
+}
+
+#[test]
+fn trusted_routes_from_host_config_keep_control_endpoints_local() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = upstream.server_addr();
+    let path = unique_temp_path("host_routes").with_extension("toml");
+    std::fs::write(&path, format!("[proxy]\nroutes = [\"/=http://{addr}\"]\n")).unwrap();
+    let proxy = ProxyProcess::start(
+        "http://127.0.0.1:1",
+        &["--config", path.to_str().unwrap(), "--workers", "1"],
+    );
+    let ready: serde_json::Value =
+        serde_json::from_str(&body_text(ureq::get(proxy.url("/readyz")).call().unwrap())).unwrap();
+    assert_eq!(ready["ready"], true);
+    let response = ureq::post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .send(br#"{"content":"local"}"#.as_slice())
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let provider = thread::spawn(move || {
+        let req = upstream
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        assert_eq!(req.url(), "/v1/models");
+        req.respond(Response::from_string("provider")).unwrap();
+    });
+    assert_eq!(
+        body_text(ureq::get(proxy.url("/v1/models")).call().unwrap()),
+        "provider"
+    );
+    provider.join().unwrap();
+    drop(proxy);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn trusted_routes_reject_invalid_settings_without_label_or_destination_disclosure() {
+    for (routes, allow_http) in [
+        (
+            &[
+                "/x=https://private-route.invalid",
+                "/x/=https://example.invalid",
+            ][..],
+            false,
+        ),
+        (
+            &[
+                "/x=https://private-route.invalid,name=private-route",
+                "/y=https://example.invalid,name=private-route",
+            ][..],
+            false,
+        ),
+        (&["/x?private-route=https://example.invalid"][..], false),
+        (
+            &["/health/private-route=https://example.invalid"][..],
+            false,
+        ),
+        (&["/x/../private-route=https://example.invalid"][..], false),
+        (&["/x=https://private-route@example.invalid"][..], false),
+        (&["/x=http://private-route.invalid"][..], false),
+        (&["/x=ftp://private-route.invalid"][..], true),
+        (
+            &["/x=https://example.invalid,name=private-route/invalid"][..],
+            false,
+        ),
+    ] {
+        let mut command = Command::new(bin());
+        command
+            .args([
+                "--upstream",
+                "https://example.invalid",
+                "--bind",
+                "127.0.0.1:0",
+            ])
+            .env_remove("TOKENFOLD_CONFIG")
+            .env_remove("TOKENFOLD_PROXY_CONFIG");
+        if allow_http {
+            command.arg("--insecure-upstream");
+        }
+        for route in routes {
+            command.args(["--route", route]);
+        }
+        let output = command.output().unwrap();
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(5), "{error}");
+        assert!(error.contains("--route"), "{error}");
+        assert!(!error.contains("private-route"), "{error}");
     }
 }
 

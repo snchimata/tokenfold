@@ -2410,6 +2410,51 @@ fn config_show_reports_proxy_value_sources_without_exposing_paths_or_credentials
 }
 
 #[test]
+fn config_show_reports_only_trusted_route_count_and_source() {
+    let config = unique_temp_dir("effective_route_config").with_extension("toml");
+    std::fs::write(
+        &config,
+        "[proxy]\nroutes = [\"/private-path=https://private-origin.invalid,name=private-label\"]\n",
+    )
+    .unwrap();
+    for (env, count, source) in [
+        (None, 1, "config_file"),
+        (
+            Some(
+                "/a=https://private-origin.invalid,name=private-label\n/b=https://example.invalid",
+            ),
+            2,
+            "environment",
+        ),
+    ] {
+        let mut command = Command::new(bin());
+        command
+            .arg("--config")
+            .arg(&config)
+            .args(["config", "show"]);
+        if let Some(env) = env {
+            command.env("TOKENFOLD_PROXY_ROUTE", env);
+        } else {
+            command.env_remove("TOKENFOLD_PROXY_ROUTE");
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!stdout.contains("private-"));
+        let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(
+            report["proxy"]["routes"],
+            serde_json::json!({"count": count, "source": source})
+        );
+    }
+    std::fs::remove_file(config).unwrap();
+}
+
+#[test]
 fn config_show_reports_effective_local_policy_and_previews_proxy_headers() {
     let config = unique_temp_dir("config_view_private_path").with_extension("toml");
     std::fs::write(

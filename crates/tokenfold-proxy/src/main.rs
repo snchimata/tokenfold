@@ -1,4 +1,5 @@
 mod guard;
+mod routes;
 mod server;
 mod upstream;
 
@@ -68,8 +69,8 @@ fn main() {
         eprintln!("error: configure --upstream, TOKENFOLD_PROXY_UPSTREAM or [proxy].upstream");
         std::process::exit(2);
     };
-    let upstream =
-        upstream::Upstream::parse(upstream, cli.insecure_upstream).unwrap_or_else(|message| {
+    let routes = routes::Routes::parse(upstream, &cli.routes, cli.insecure_upstream)
+        .unwrap_or_else(|message| {
             eprintln!("error: {message}");
             std::process::exit(5);
         });
@@ -156,7 +157,7 @@ fn main() {
         workers,
         queue_capacity,
         upstream_agent: upstream::agent(Duration::from_secs(cli.upstream_timeout_secs)),
-        upstream,
+        routes,
         admission,
         max_body_bytes: cli.max_body_bytes,
         max_compress_bytes: cli.max_compress_bytes,
@@ -194,7 +195,7 @@ fn main() {
     eprintln!(
         "tokenfold-proxy listening on {} -> {}",
         http_server.server_addr(),
-        config.upstream.display_host()
+        config.routes.default_host()
     );
     let stopping = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&stopping);

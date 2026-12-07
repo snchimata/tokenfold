@@ -1,0 +1,72 @@
+use std::{cmp::Reverse, collections::HashSet};
+
+use crate::{
+    guard::{control_route, path_has_prefix, request_target},
+    upstream::Upstream,
+};
+
+pub struct Routes {
+    default: Upstream,
+    by_prefix: Vec<(String, Upstream)>,
+}
+
+impl Routes {
+    pub fn parse(
+        default: &str,
+        entries: &[String],
+        allow_http: bool,
+    ) -> Result<Self, &'static str> {
+        const SYNTAX: &str = "--route requires PREFIX=URL[,name=N]";
+        let default = Upstream::parse(default, allow_http)?;
+        let (mut prefixes, mut names) = (HashSet::new(), HashSet::new());
+        let mut by_prefix = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let (prefix, destination) = entry.split_once('=').ok_or(SYNTAX)?;
+            if request_target(prefix).is_none()
+                || prefix.contains('?')
+                || control_route(prefix).is_some()
+            {
+                return Err("--route requires a valid path prefix outside local control routes");
+            }
+            let prefix = prefix.trim_end_matches('/');
+            if !prefixes.insert(prefix) {
+                return Err("duplicate --route path prefix");
+            }
+            let url = if let Some((url, label)) = destination.split_once(',') {
+                let name = label.strip_prefix("name=").ok_or(SYNTAX)?;
+                if name.is_empty()
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                {
+                    return Err(
+                        "--route name requires ASCII letters, digits, hyphens or underscores",
+                    );
+                }
+                if !names.insert(name) {
+                    return Err("duplicate --route name");
+                }
+                url
+            } else {
+                destination
+            };
+            let upstream = Upstream::parse(url, allow_http).map_err(|_| {
+                "--route requires an HTTP(S) base URL without credentials, a query, or a fragment (HTTP requires --insecure-upstream)"
+            })?;
+            by_prefix.push((prefix.to_owned(), upstream));
+        }
+        by_prefix.sort_unstable_by_key(|(prefix, _)| Reverse(prefix.len()));
+        Ok(Self { default, by_prefix })
+    }
+
+    pub fn default_host(&self) -> &str {
+        self.default.display_host()
+    }
+
+    pub fn upstream(&self, path: &str) -> &Upstream {
+        self.by_prefix
+            .iter()
+            .find(|(prefix, _)| path_has_prefix(path, prefix))
+            .map_or(&self.default, |(_, upstream)| upstream)
+    }
+}

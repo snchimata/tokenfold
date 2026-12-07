@@ -25,10 +25,12 @@ pub struct ProxyArgs {
     /// Explicit data representation for the compression route and opted-in observations.
     #[arg(long, default_value = "json")]
     pub representation: Representation,
-    /// Upstream base URL (e.g. <https://api.openai.com>). Fixed at process start; no request
-    /// header or body field can redirect it (SSRF invariant).
+    /// Default upstream base URL (e.g. <https://api.openai.com>), fixed at process start.
     #[arg(long)]
     pub upstream: Option<String>,
+    /// Trusted path route, PREFIX=URL[,name=N] (repeatable, longest whole prefix wins).
+    #[arg(long = "route")]
+    pub routes: Vec<String>,
     /// Address to bind. Defaults to loopback; use --allow-non-loopback-bind to change that.
     #[arg(long, default_value = "127.0.0.1:8787")]
     pub bind: String,
@@ -240,6 +242,7 @@ impl ResolvedProxyArgs {
         }
         for (id, count) in [
             ("allowed_hosts", a.allowed_hosts.len()),
+            ("routes", a.routes.len()),
             ("compressors", a.compressors.len()),
             ("disable", a.disable.len()),
         ] {
@@ -378,8 +381,7 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
                 });
             if let Some((key, value)) = inherited {
                 let error = || ProxyArgsError::config(format!("invalid proxy setting in {key}"));
-                let values =
-                    env_values(arg.get_action(), value, numeric_setting(id)).ok_or_else(error)?;
+                let values = env_values(arg.get_action(), value, id).ok_or_else(error)?;
                 extend(&mut effective, long, values);
                 ProxySource::Environment
             } else if let Some((value, table, key)) = saved {
@@ -471,7 +473,7 @@ fn numeric_setting(id: &str) -> bool {
     )
 }
 
-fn env_values(action: &ArgAction, value: OsString, numeric: bool) -> Option<Values> {
+fn env_values(action: &ArgAction, value: OsString, id: &str) -> Option<Values> {
     match action {
         ArgAction::SetTrue => Some(Values::Switch(
             super::parse_bool("proxy option", value.to_str()?).ok()?,
@@ -479,13 +481,13 @@ fn env_values(action: &ArgAction, value: OsString, numeric: bool) -> Option<Valu
         ArgAction::Append => Some(Values::Set(
             value
                 .to_str()?
-                .split(',')
+                .split(if id == "routes" { '\n' } else { ',' })
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(OsString::from)
                 .collect(),
         )),
-        ArgAction::Set if numeric => {
+        ArgAction::Set if numeric_setting(id) => {
             Some(Values::Set(vec![OsString::from(value.to_str()?.trim())]))
         }
         ArgAction::Set => Some(Values::Set(vec![value])),

@@ -219,12 +219,14 @@ pub fn control_route(path: &str) -> Option<&'static str> {
         "/mcp",
     ]
     .into_iter()
-    .find(|prefix| {
-        path == *prefix
-            || path
-                .strip_prefix(prefix)
-                .is_some_and(|suffix| suffix.starts_with('/'))
-    })
+    .find(|prefix| path_has_prefix(path, prefix))
+}
+
+pub fn path_has_prefix(path: &str, prefix: &str) -> bool {
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
 // PathAndQuery stores its query offset in a u16 and reserves the maximum as a sentinel.

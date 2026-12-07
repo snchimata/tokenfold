@@ -52,7 +52,7 @@ use tokenfold_core::{
 };
 use ureq::http::{Uri, uri::PathAndQuery};
 
-use crate::{guard, upstream::Upstream};
+use crate::{guard, routes::Routes};
 
 type BodyReader = Box<dyn Read>;
 const MAX_BUFFERED_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -104,7 +104,7 @@ pub struct ProxyConfig {
     pub workers: usize,
     pub queue_capacity: usize,
     pub upstream_agent: ureq::Agent,
-    pub upstream: Upstream,
+    pub routes: Routes,
     pub admission: guard::Admission,
     pub analytics: AnalyticsSettings,
     pub max_body_bytes: usize,
@@ -295,11 +295,11 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
         (Method::Get, "/livez") => text_response(200, "ok"),
         (Method::Get, "/readyz") => json_response(
             200,
-            &json!({"ready": true, "upstream": config.upstream.display_host(), "version": env!("CARGO_PKG_VERSION")}),
+            &json!({"ready": true, "upstream": config.routes.default_host(), "version": env!("CARGO_PKG_VERSION")}),
         ),
         (Method::Get, "/health") => json_response(
             200,
-            &json!({"status": "ok", "upstream": config.upstream.display_host(), "version": env!("CARGO_PKG_VERSION"), "feature_digest": host_feature_digest(config)}),
+            &json!({"status": "ok", "upstream": config.routes.default_host(), "version": env!("CARGO_PKG_VERSION"), "feature_digest": host_feature_digest(config)}),
         ),
         (Method::Post, "/v1/compress") => handle_compress(config, &headers, &body),
         (Method::Post, "/v1/retrieve") => handle_retrieve_post(config, &headers, &body),
@@ -868,7 +868,8 @@ fn handle_passthrough(
     body: Vec<u8>,
     accounting: &mut Option<ProxyLedgerAttempt>,
 ) -> (u16, Response<BodyReader>) {
-    let Some(uri) = config.upstream.request_uri(target) else {
+    let route = target.path();
+    let Some(uri) = config.routes.upstream(route).request_uri(target) else {
         return error_response(400, "invalid HTTP request target");
     };
     let (preset, target_tokens) = match effective_request_policy(config, headers, None, None) {
@@ -885,7 +886,6 @@ fn handle_passthrough(
         Ok(bypassed) => bypassed,
         Err(message) => return error_response(400, &message),
     };
-    let route = target.path();
     // A messages array alone doesn't authorize rewriting a generic upstream route.
     let chat_route = is_chat_route(route);
     // Both opaque and large bodies skip even the metadata parse. The compression cap does not
@@ -1857,7 +1857,7 @@ mod response_tests {
                 workers: 1,
                 queue_capacity: 1,
                 upstream_agent: crate::upstream::agent(timeout),
-                upstream: Upstream::parse(&format!("http://{}", upstream.server_addr()), true)
+                routes: Routes::parse(&format!("http://{}", upstream.server_addr()), &[], true)
                     .unwrap(),
                 admission: guard::Admission::load(&[], None, false).unwrap(),
                 analytics: AnalyticsSettings {
