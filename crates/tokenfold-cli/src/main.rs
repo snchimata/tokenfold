@@ -64,6 +64,11 @@ struct Cli {
 enum Command {
     /// Experimental whole-group context selection with an optional approved local scorer.
     Select(select_cmd::SelectArgs),
+    /// Print the detected content kind without rewriting the input.
+    Detect {
+        #[arg(default_value = "-")]
+        input: Input,
+    },
     /// Dry-run preview of achievable savings (previews per-transform even with no target).
     Inspect {
         #[arg(default_value = "-")]
@@ -320,6 +325,10 @@ fn main() {
     let cli = Cli::parse();
     let global = GlobalFlags::from_cli(&cli);
     let result = match cli.cmd {
+        Command::Detect { input } => read_input(&input, "detect").map(|bytes| {
+            println!("{}", tokenfold_core::router::detect(&bytes));
+            0
+        }),
         Command::Inspect {
             input,
             format,

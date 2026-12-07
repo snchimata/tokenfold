@@ -36,6 +36,47 @@ fn payload_path() -> String {
 }
 
 #[test]
+fn detect_reports_router_classes_without_rewriting_input() {
+    let cases: &[(&[u8], &str)] = &[
+        (br#"{"records":[1,2]}"#, "json"),
+        (
+            br#"{"messages":[{"role":"user","content":"hi"}]}"#,
+            "json_messages",
+        ),
+        (b"src/router.rs:12:fn detect() {}\n", "search"),
+        (b"   Compiling tokenfold-core v0.6.2\n", "build_log"),
+        (b"--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n", "diff"),
+        (b"<!DOCTYPE html>\n<html><p>Hi</p></html>", "html"),
+        (b"| Name | Count |\n| --- | ---: |\n| one | 1 |\n", "table"),
+        (b"[retrieval]\nttl_seconds = 60\n", "config"),
+        (b"fn main() {\n    println!(\"hello\");\n}\n", "code:rust"),
+        (
+            b"We discussed the diff in our last meeting.\n+++ Next steps\n",
+            "prose",
+        ),
+        (
+            b"## main...origin/main\n M src/router.rs\n?? docs/new.md\n",
+            "git_status",
+        ),
+        (b"GIF89a\x00\xff", "binary"),
+    ];
+    for (input, expected) in cases {
+        let mut child = Command::new(bin())
+            .arg("detect")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), *expected);
+        assert!(output.stderr.is_empty());
+    }
+}
+
+#[test]
 fn compress_reads_stdin_and_keeps_payload_on_stdout() {
     let mut child = Command::new(bin())
         .args(["compress", "-", "--format", "text"])
