@@ -132,6 +132,14 @@ impl CompressionPolicy {
         CompressionPolicyBuilder::default()
     }
 
+    pub(crate) fn pruning_enabled(&self) -> bool {
+        self.lossy.is_some()
+            && !self
+                .disabled
+                .iter()
+                .any(|id| id == crate::transforms::json_prune::TRANSFORM_ID)
+    }
+
     /// Re-checks the same invariants `CompressionPolicyBuilder::build` enforces, against the
     /// concrete built struct rather than the builder's `Option` fields. Every field here is
     /// `pub`, so a caller can construct or mutate a `CompressionPolicy` directly without ever
@@ -163,7 +171,7 @@ impl CompressionPolicy {
                 self.lossy_ratio
             )));
         }
-        if self.lossy.is_some() {
+        if self.pruning_enabled() {
             // Design doc §4/§8: "must refuse to run when retrieval_backend == Memory or the TTL
             // is below a floor" -- a lossy run with no durable receipt is real data loss, not
             // "lossy but recoverable".

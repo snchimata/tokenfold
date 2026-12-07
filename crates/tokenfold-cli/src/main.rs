@@ -52,6 +52,12 @@ struct Cli {
     task_scope: Option<TaskScopeArg>,
     #[arg(long = "enable", global = true, value_delimiter = ',', hide = true)]
     enable: Vec<String>,
+    /// Restrict optional compressors to these comma-separated IDs.
+    #[arg(long, global = true, value_delimiter = ',')]
+    compressors: Vec<String>,
+    /// Disable these optional compressors, even if allowlisted.
+    #[arg(long, global = true, value_delimiter = ',')]
+    disable: Vec<String>,
     #[arg(long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
     #[arg(long = "no-truncate", global = true, hide = true)]
@@ -302,6 +308,8 @@ struct GlobalFlags {
     experimental: bool,
     task_scope: Option<TaskScopeArg>,
     enable: Vec<String>,
+    compressors: Vec<String>,
+    disable: Vec<String>,
     config: Option<PathBuf>,
     no_truncate: bool,
 }
@@ -315,6 +323,8 @@ impl GlobalFlags {
             experimental: cli.experimental,
             task_scope: cli.task_scope,
             enable: cli.enable.clone(),
+            compressors: cli.compressors.clone(),
+            disable: cli.disable.clone(),
             config: cli.config.clone(),
             no_truncate: cli.no_truncate,
         }
@@ -323,6 +333,12 @@ impl GlobalFlags {
 
 fn main() {
     let cli = Cli::parse();
+    if let Err(err) =
+        tokenfold_core::config::CompressorControls::validate_flags(&cli.compressors, &cli.disable)
+    {
+        eprintln!("error: {err}");
+        std::process::exit(err.exit_code());
+    }
     let global = GlobalFlags::from_cli(&cli);
     let result = match cli.cmd {
         Command::Detect { input } => read_input(&input, "detect").map(|bytes| {
@@ -434,7 +450,11 @@ fn main() {
         ),
         Command::Mcp {
             action: McpAction::Serve,
-        } => mcp::serve(global.config.as_deref()),
+        } => mcp::serve(
+            global.config.as_deref(),
+            &global.compressors,
+            &global.disable,
+        ),
         Command::Stats {
             report_globs,
             csv,
@@ -461,13 +481,11 @@ fn main() {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn overrides_for(
     global: &GlobalFlags,
     preset: Option<PresetArg>,
     target_tokens: Option<usize>,
     format: Option<FormatArg>,
-    disable: Vec<String>,
     store_originals: bool,
     retrieve_namespace: Option<String>,
 ) -> CliOverrides {
@@ -475,7 +493,8 @@ fn overrides_for(
         preset,
         target_tokens,
         format,
-        disable,
+        compressors: global.compressors.clone(),
+        disable: global.disable.clone(),
         json: global.json,
         no_color: global.no_color,
         quiet: global.quiet,
@@ -551,7 +570,6 @@ fn build_policy(
         builder = builder.enable(id.clone());
     }
     if prune {
-        builder = builder.store_originals(true);
         builder = builder.pruning(tokenfold_core::PruningPolicy {
             keep_ratio,
             preserve_paths: preserve.to_vec(),
@@ -725,7 +743,6 @@ fn cmd_inspect(
         preset,
         target_tokens,
         format,
-        Vec::new(),
         false,
         retrieval_namespace,
     );
@@ -784,7 +801,6 @@ fn cmd_compress(
         preset,
         target_tokens,
         format,
-        Vec::new(),
         false,
         retrieval_namespace,
     );
@@ -924,7 +940,7 @@ fn cmd_output_savings(
 }
 
 fn cmd_learn(global: &GlobalFlags, apply: bool) -> Result<i32, TokenFoldError> {
-    let overrides = overrides_for(global, None, None, None, Vec::new(), false, None);
+    let overrides = overrides_for(global, None, None, None, false, None);
     let resolved = config::resolve(&overrides, global.config.as_deref())?;
 
     let records = if resolved.effective.analytics_enabled {
@@ -1307,7 +1323,6 @@ fn cmd_wrap(
         None,
         None,
         None,
-        Vec::new(),
         store_originals,
         retrieve_namespace,
     );
@@ -1913,7 +1928,7 @@ fn cmd_retrieve(
     retrieval_store: Option<PathBuf>,
     output: Option<PathBuf>,
 ) -> Result<i32, TokenFoldError> {
-    let overrides = overrides_for(global, None, None, None, Vec::new(), false, None);
+    let overrides = overrides_for(global, None, None, None, false, None);
     let resolved = config::resolve(&overrides, global.config.as_deref())?;
 
     // A path to an existing `CompressionReport` JSON file: this pass's `RetrievalReport`
@@ -2063,7 +2078,7 @@ fn cmd_stats(
     window: Option<String>,
     ledger_override: Option<PathBuf>,
 ) -> Result<i32, TokenFoldError> {
-    let overrides = overrides_for(global, None, None, None, Vec::new(), false, None);
+    let overrides = overrides_for(global, None, None, None, false, None);
     let resolved = config::resolve(&overrides, global.config.as_deref())?;
 
     let mut records = Vec::new();
@@ -2104,7 +2119,7 @@ fn cmd_gain(
     since: Option<String>,
     csv: bool,
 ) -> Result<i32, TokenFoldError> {
-    let overrides = overrides_for(global, None, None, None, Vec::new(), false, None);
+    let overrides = overrides_for(global, None, None, None, false, None);
     let resolved = config::resolve(&overrides, global.config.as_deref())?;
 
     let since_arg = since.unwrap_or_else(|| "30d".to_string());
@@ -2132,7 +2147,7 @@ fn cmd_gain(
 /// `tokenfold session [--recent N] [--json]`. Host-session command-wrapping coverage:
 /// total/wrapped/raw commands, bypasses, and `coverage_pct`.
 fn cmd_session(global: &GlobalFlags, recent: Option<usize>) -> Result<i32, TokenFoldError> {
-    let overrides = overrides_for(global, None, None, None, Vec::new(), false, None);
+    let overrides = overrides_for(global, None, None, None, false, None);
     let resolved = config::resolve(&overrides, global.config.as_deref())?;
 
     let records = if resolved.effective.analytics_enabled {
@@ -2156,7 +2171,7 @@ fn cmd_session(global: &GlobalFlags, recent: Option<usize>) -> Result<i32, Token
 
 /// `tokenfold filters list|verify|trust`.
 fn cmd_filters(global: &GlobalFlags, action: FiltersAction) -> Result<i32, TokenFoldError> {
-    let overrides = overrides_for(global, None, None, None, Vec::new(), false, None);
+    let overrides = overrides_for(global, None, None, None, false, None);
     let resolved = config::resolve(&overrides, global.config.as_deref())?;
     match action {
         FiltersAction::List => cmd_filters_list(global, &resolved.effective),

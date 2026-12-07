@@ -1099,6 +1099,66 @@ fn compression_deadline_forwards_a_redacted_baseline_on_both_provider_paths() {
 }
 
 #[test]
+fn compressor_controls_restrict_local_and_provider_paths_without_disabling_redaction() {
+    for observations in [false, true] {
+        let (upstream, received) = spawn_echo_upstream();
+        let mut flags = vec!["--workers", "1", "--compressors", "secret_redaction"];
+        if observations {
+            flags.push("--observations");
+        }
+        let proxy = ProxyProcess::start(&format!("http://{upstream}"), &flags);
+        let plain = r#"{ "items": [1, 2] }"#;
+        let local = ureq::post(proxy.url("/v1/compress"))
+            .header("Content-Type", "application/json")
+            .send(serde_json::json!({"content":plain}).to_string().as_bytes())
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap();
+        let local: serde_json::Value = serde_json::from_str(&local).unwrap();
+        assert_eq!(local["content"], plain);
+
+        let mut request = chat_with_one_tool_result();
+        let sample = "sk-TESTONLY0123456789abcdefghijkl";
+        request["messages"][0]["content"] = serde_json::json!(sample);
+        let raw = request.to_string();
+        let response = ureq::post(proxy.url("/v1/chat/completions"))
+            .header("Content-Type", "application/json")
+            .send(raw.as_bytes())
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            received.lock().unwrap().as_slice(),
+            raw.replace(sample, "[REDACTED:api_key]").as_bytes(),
+        );
+    }
+}
+
+#[test]
+fn proxy_compressor_controls_distinguish_bad_flags_and_config() {
+    let run = |args: &[&str]| {
+        Command::new(bin())
+            .args(["--upstream", "http://127.0.0.1:1", "--insecure-upstream"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let bad_flag = run(&["--disable", "not_a_compressor"]);
+    assert_eq!(bad_flag.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_flag.stderr).contains("unknown compressor ID"));
+    let config = unique_temp_path("invalid_compressor_config").with_extension("toml");
+    std::fs::write(
+        &config,
+        "[compression]\ncompressors = [\"not_a_compressor\"]\n",
+    )
+    .unwrap();
+    let bad_config = run(&["--config", config.to_str().unwrap()]);
+    std::fs::remove_file(config).unwrap();
+    assert_eq!(bad_config.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&bad_config.stderr).contains("unknown compressor ID"));
+}
+
+#[test]
 fn malformed_provider_json_only_changes_for_secret_redaction() {
     let key = "sk-proj-synthetic_passthrough_never_a_key";
     let raw = |value: &str| {

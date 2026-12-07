@@ -1,4 +1,4 @@
-//! Config discovery and analytics settings shared by the CLI and host services.
+//! Config discovery and settings shared by the CLI and host services.
 
 use std::path::{Path, PathBuf};
 
@@ -48,6 +48,61 @@ impl PolicySection {
         }
         let (config, _, _) = load::<Config>(explicit, false)?;
         config.policy.deadline_ms()
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct CompressorControls {
+    pub compressors: Option<Vec<String>>,
+    pub disabled: Vec<String>,
+}
+
+impl CompressorControls {
+    /// Resolve the trusted service configuration without project discovery.
+    pub fn load_host(explicit: Option<&Path>) -> Result<Self, TokenFoldError> {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Config {
+            compression: CompressorControls,
+        }
+        let (config, _, _) = load::<Config>(explicit, false)?;
+        Ok(config.compression)
+    }
+
+    pub fn validate_flags(allow: &[String], disable: &[String]) -> Result<(), TokenFoldError> {
+        for (list, disabled) in [(allow, false), (disable, true)] {
+            for id in list {
+                crate::modes::validate_compressor_id(id, disabled)
+                    .map_err(TokenFoldError::InvalidInput)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The flag allowlist narrows config; explicit disables always win. The
+    /// environment disable list retains its legacy precedence over the file.
+    pub fn resolve(
+        self,
+        allow: &[String],
+        disable: &[String],
+    ) -> Result<Vec<String>, TokenFoldError> {
+        Self::validate_flags(allow, disable)?;
+        for id in &self.disabled {
+            crate::modes::validate_compressor_id(id, true).map_err(TokenFoldError::ConfigError)?;
+        }
+        let mut builder = crate::CompressionPolicy::builder();
+        if let Some(ids) = self.compressors {
+            builder = builder.restrict_compressors(&ids)?;
+        }
+        if !allow.is_empty() {
+            builder = builder.restrict_compressors(allow)?;
+        }
+        let configured = env_csv("TOKENFOLD_COMPRESSION_DISABLED").unwrap_or(self.disabled);
+        for id in configured.into_iter().chain(disable.iter().cloned()) {
+            builder = builder.disable(id);
+        }
+        Ok(builder.build()?.disabled)
     }
 }
 
@@ -193,6 +248,16 @@ fn discover_config(project: bool) -> Option<(PathBuf, bool)> {
 
 pub fn env_string(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|s| !s.is_empty())
+}
+
+pub fn env_csv(name: &str) -> Option<Vec<String>> {
+    env_string(name).map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .collect()
+    })
 }
 
 pub fn env_bool(name: &str) -> Option<Result<bool, TokenFoldError>> {

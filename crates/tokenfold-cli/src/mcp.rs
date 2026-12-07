@@ -7,7 +7,8 @@
 //! (this is the local retrieval store, not a proxy-side one). `tokenfold_read` is still optional
 //! and off-by-default per spec, so it remains deferred.
 //!
-//! Analytics uses host config and environment overrides, never discovered project config.
+//! Analytics and compressor controls use host config and environment overrides,
+//! never discovered project config.
 //! Retrieval settings still come from the host environment.
 //!
 //! Recoverable pruning and retrieval share a host-configured filesystem root and namespace
@@ -23,7 +24,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use tokenfold_core::config::{AnalyticsSettings, PolicySection};
+use tokenfold_core::config::{AnalyticsSettings, CompressorControls, PolicySection};
 use tokenfold_core::report::CompressionReport;
 use tokenfold_core::retrieval_store::{
     RetrievalOutcome, RetrievalStore, parse_retrieval_reference,
@@ -39,9 +40,21 @@ use crate::format::FormatArg;
 
 const PROTOCOL_VERSION: &str = "2025-11-25";
 
-pub fn serve(config: Option<&Path>) -> Result<i32, TokenFoldError> {
+struct CompressionSettings {
+    deadline_ms: Option<u64>,
+    disabled: Vec<String>,
+}
+
+pub fn serve(
+    config: Option<&Path>,
+    allow: &[String],
+    disable: &[String],
+) -> Result<i32, TokenFoldError> {
     let analytics = AnalyticsSettings::load_host(config)?;
-    let deadline_ms = PolicySection::host_deadline_ms(config)?;
+    let compression = CompressionSettings {
+        deadline_ms: PolicySection::host_deadline_ms(config)?,
+        disabled: CompressorControls::load_host(config)?.resolve(allow, disable)?,
+    };
     let _maintenance = analytics.start_maintenance();
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -65,7 +78,7 @@ pub fn serve(config: Option<&Path>) -> Result<i32, TokenFoldError> {
                 continue;
             }
         };
-        if let Some(response) = handle_request(&request, &analytics, deadline_ms) {
+        if let Some(response) = handle_request(&request, &analytics, &compression) {
             write_message(&mut stdout, &response)?;
         }
     }
@@ -82,7 +95,7 @@ fn write_message(stdout: &mut impl Write, value: &Value) -> Result<(), TokenFold
 fn handle_request(
     request: &Value,
     analytics: &AnalyticsSettings,
-    deadline_ms: Option<u64>,
+    compression: &CompressionSettings,
 ) -> Option<Value> {
     let id = request.get("id").cloned()?;
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
@@ -92,7 +105,7 @@ fn handle_request(
         "initialize" => Ok(handle_initialize(&params)),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(handle_tools_list()),
-        "tools/call" => handle_tools_call(&params, analytics, deadline_ms),
+        "tools/call" => handle_tools_call(&params, analytics, compression),
         _ => Err((-32601, format!("method not found: {method}"))),
     };
 
@@ -136,6 +149,14 @@ fn tool_input_schema() -> Value {
             "preset": {"type": "string", "enum": ["conservative", "balanced", "aggressive"]},
             "target_tokens": {"type": "integer", "minimum": 1},
             "encoding": {"type": "string", "enum": ["json", "toon"]},
+            "compressors": {
+                "type": "array", "items": {"type": "string"},
+                "description": "Optional compressor IDs to allow. Can only narrow host settings.",
+            },
+            "disable": {
+                "type": "array", "items": {"type": "string"},
+                "description": "Optional compressor IDs to disable. Secret redaction always runs.",
+            },
             "pruning": {
                 "type": "object",
                 "properties": {
@@ -228,7 +249,7 @@ fn handle_tools_list() -> Value {
 fn handle_tools_call(
     params: &Value,
     analytics: &AnalyticsSettings,
-    deadline_ms: Option<u64>,
+    compression: &CompressionSettings,
 ) -> Result<Value, (i32, String)> {
     let name = params
         .get("name")
@@ -236,8 +257,8 @@ fn handle_tools_call(
         .ok_or((-32602, "missing tool name".to_string()))?;
     let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
     match name {
-        "tokenfold_compress" => Ok(call_compress(&arguments, false, analytics, deadline_ms)),
-        "tokenfold_inspect" => Ok(call_compress(&arguments, true, analytics, deadline_ms)),
+        "tokenfold_compress" => Ok(call_compress(&arguments, false, analytics, compression)),
+        "tokenfold_inspect" => Ok(call_compress(&arguments, true, analytics, compression)),
         "tokenfold_detect" => Ok(match arguments.get("content").and_then(Value::as_str) {
             Some(content) => tool_success(json!({
                 "kind": tokenfold_core::router::detect(content.as_bytes()).to_string(),
@@ -257,9 +278,9 @@ fn call_compress(
     arguments: &Value,
     is_inspect: bool,
     analytics: &AnalyticsSettings,
-    deadline_ms: Option<u64>,
+    compression: &CompressionSettings,
 ) -> Value {
-    let attempt = run_compress(arguments, is_inspect, deadline_ms);
+    let attempt = run_compress(arguments, is_inspect, compression);
     if !is_inspect && let Some(store) = analytics.store() {
         let request_id = stats::generate_request_id();
         let timestamp = stats::format_unix_timestamp(stats::now_unix());
@@ -288,11 +309,10 @@ fn call_compress(
 fn run_compress(
     arguments: &Value,
     is_inspect: bool,
-    deadline_ms: Option<u64>,
+    compression: &CompressionSettings,
 ) -> Result<(Value, CompressionReport), String> {
     let (input, from_messages) = build_input(arguments)?;
-    let mut policy = build_policy(arguments, is_inspect)?;
-    policy.deadline_ms = deadline_ms;
+    let policy = build_policy(arguments, is_inspect, compression)?;
     let output = tokenfold_core::compress(input, &policy).map_err(|e| e.to_string())?;
 
     if is_inspect {
@@ -343,7 +363,11 @@ fn build_input(arguments: &Value) -> Result<(CompressionInput, bool), String> {
     }
 }
 
-fn build_policy(arguments: &Value, is_inspect: bool) -> Result<CompressionPolicy, String> {
+fn build_policy(
+    arguments: &Value,
+    is_inspect: bool,
+    compression: &CompressionSettings,
+) -> Result<CompressionPolicy, String> {
     if arguments.get("store_originals").is_some() {
         return Err("store_originals was removed; use the typed pruning policy".to_string());
     }
@@ -355,6 +379,31 @@ fn build_policy(arguments: &Value, is_inspect: bool) -> Result<CompressionPolicy
         .preset(preset)
         .preview(is_inspect)
         .retrieval_max_store_bytes(env_u64("TOKENFOLD_RETRIEVAL_MAX_STORE_BYTES")?);
+    if let Some(ms) = compression.deadline_ms {
+        builder = builder.deadline_ms(ms);
+    }
+    let ids_for = |name: &str| {
+        arguments
+            .get(name)
+            .map(|value| {
+                serde_json::from_value::<Vec<String>>(value.clone())
+                    .map_err(|_| format!("{name} must be an array of strings"))
+            })
+            .transpose()
+    };
+    if let Some(allow) = ids_for("compressors")? {
+        builder = builder
+            .restrict_compressors(&allow)
+            .map_err(|e| e.to_string())?;
+    }
+    for id in compression
+        .disabled
+        .iter()
+        .cloned()
+        .chain(ids_for("disable")?.into_iter().flatten())
+    {
+        builder = builder.disable(id);
+    }
     if let Some(t) = arguments.get("target_tokens").and_then(Value::as_u64) {
         builder = builder.target_tokens(t as usize);
     }
@@ -387,9 +436,6 @@ fn build_policy(arguments: &Value, is_inspect: bool) -> Result<CompressionPolicy
         }
         let backend =
             std::env::var("TOKENFOLD_RETRIEVAL_BACKEND").unwrap_or_else(|_| "filesystem".into());
-        if backend != "filesystem" {
-            return Err("MCP pruning requires a persistent filesystem retrieval backend".into());
-        }
         let preserve_paths = pruning
             .get("preserve_paths")
             .and_then(Value::as_array)
@@ -406,7 +452,7 @@ fn build_policy(arguments: &Value, is_inspect: bool) -> Result<CompressionPolicy
             })
             .transpose()?
             .unwrap_or_default();
-        builder = builder.pruning(PruningPolicy {
+        builder = builder.retrieval_backend(backend).pruning(PruningPolicy {
             keep_ratio: pruning.get("keep_ratio").and_then(Value::as_f64),
             preserve_paths,
             retrieval_store: Some(trusted_store),
@@ -416,10 +462,6 @@ fn build_policy(arguments: &Value, is_inspect: bool) -> Result<CompressionPolicy
     builder.build().map_err(|e| e.to_string())
 }
 
-/// Opens the local retrieval store `tokenfold_retrieve` reads from. This file never
-/// parses `tokenfold.toml` (see the top-of-file doc comment), so — consistently with that
-/// existing scope cut — only the same-named environment overrides `tokenfold-cli::config`
-/// already documents are honored here, defaulting to the standard filesystem store.
 fn env_u64(name: &str) -> Result<Option<u64>, String> {
     std::env::var(name)
         .ok()
@@ -431,6 +473,8 @@ fn env_u64(name: &str) -> Result<Option<u64>, String> {
         .transpose()
 }
 
+/// Retrieval uses only the documented host environment and never a tool argument
+/// or project-discovered store setting.
 fn retrieval_store_from_env() -> Result<RetrievalStore, String> {
     let backend =
         std::env::var("TOKENFOLD_RETRIEVAL_BACKEND").unwrap_or_else(|_| "filesystem".to_string());

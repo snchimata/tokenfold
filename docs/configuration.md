@@ -2,7 +2,7 @@
 
 CLI flags override environment variables, which override `tokenfold.toml` / `.tokenfoldrc`, which
 override built-in defaults. Boolean environment values accept `1/0`, `true/false`, `yes/no`, and
-`on/off` (case-insensitive). Comma-separated transform lists ignore empty items.
+`on/off` (case-insensitive). Comma-separated environment lists ignore empty items.
 
 ## MCP stdio clients
 
@@ -50,7 +50,7 @@ environment overrides; MCP compression arguments do not load a project config fi
 For recoverable MCP pruning, configure `TOKENFOLD_RETRIEVAL_STORE_PATH` in the host's
 MCP server environment. Compression and retrieval use this same trusted root, including
 after restart. A tool argument cannot select another root. Without an override, both use
-the default persistent store. Pruning requires the `filesystem` backend, and configured
+the default persistent store. Enabled pruning requires the `filesystem` backend, and configured
 `TOKENFOLD_RETRIEVAL_AUTHORIZED_NAMESPACES` restricts writes as well as reads. A request
 for another root or an unauthorized namespace returns a tool error before any write.
 This is explicit payload/retrieval integration, not automatic history mutation or tool replay.
@@ -75,17 +75,44 @@ an already-running tokenizer, regex, serialization, or atomic storage operation.
 If an already-verified retrieval candidate commits just after the deadline, its
 markers are retained rather than orphaning the stored originals.
 
+## Compressor controls
+
+```toml
+[compression]
+compressors = ["json_minify", "json_field_fold"]
+disabled = ["json_field_fold"]
+```
+
+The CLI and proxy accept comma-separated `--compressors` and `--disable` flags.
+The MCP `tokenfold_compress` and `tokenfold_inspect` tools accept the same controls
+as arrays of strings, for example `{"compressors":["json_minify"]}`.
+An allowlist narrows the compressors selected by the preset and format; it does
+not opt into experimental or pruning behavior. A disable always wins, and
+`compressors = []` in config or MCP runs no optional compressor.
+
+Known IDs: `json_minify`, `json_field_fold`, `json_value_dict`,
+`schema_compaction`, `log_field_fold`, `log_compaction`, `diff_compaction`, and
+`json_prune`. `secret_redaction` is also a known ID but cannot be disabled.
+Explicit output codecs and wrap's separately configured filters are not compressor
+IDs.
+
+MCP and proxy settings come from the host, not discovered project files; a tool
+call cannot widen the host selection. `TOKENFOLD_COMPRESSION_DISABLED` overrides
+the file's disabled list, while a flag or tool call can further restrict it.
+Unknown IDs on a flag exit with code 2; unknown IDs in config exit with code 5.
+MCP tool arguments with unknown IDs or invalid types return a tool error.
+
 ## Environment overrides
 
 | Variable | Value | Applies to MCP |
 | --- | --- | --- |
-| `TOKENFOLD_CONFIG` | Explicit config-file path | No |
+| `TOKENFOLD_CONFIG` | Explicit config-file path | Yes; host config only |
 | `TOKENFOLD_COMPRESSION_MODE` | `conservative`, `balanced`, `aggressive` | No; use tool argument |
 | `TOKENFOLD_COMPRESSION_TARGET_TOKENS` | Non-negative integer | No; use tool argument |
 | `TOKENFOLD_POLICY_DEADLINE_MS` | Non-negative milliseconds; overrides `[policy].deadline_ms` | Yes; host only |
 | `TOKENFOLD_COMPRESSION_FORMAT` | CLI format name | No; use tool argument |
 | `TOKENFOLD_COMPRESSION_TASK_SCOPE` | Task-scope name | No |
-| `TOKENFOLD_COMPRESSION_DISABLED` | Comma-separated transform IDs | No |
+| `TOKENFOLD_COMPRESSION_DISABLED` | Comma-separated compressor IDs; overrides `[compression].disabled` | Yes; host only |
 | `TOKENFOLD_COMPRESSION_ENABLE` | Comma-separated transform IDs | No |
 | `TOKENFOLD_COMPRESSION_EXPERIMENTAL` | Boolean | No |
 | `TOKENFOLD_COMPRESSION_PRESERVE_LATEST_USER_MESSAGE` | Boolean | No |

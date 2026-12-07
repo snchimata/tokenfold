@@ -381,6 +381,58 @@ fn mcp_deadline_from_host_environment_keeps_the_last_safe_output() {
 }
 
 #[test]
+fn mcp_compressor_controls_cannot_widen_host_policy() {
+    let config = unique_temp_path("mcp_compressor_policy").with_extension("toml");
+    std::fs::write(
+        &config,
+        "[compression]\ndisabled = [\"json_minify\", \"json_prune\"]\n",
+    )
+    .unwrap();
+    let raw = r#"{ "items": [1, 2] }"#;
+    let calls = [
+        (
+            "tokenfold_compress",
+            serde_json::json!({
+                "compressors":["json_minify","json_prune"],
+                "pruning":{"keep_ratio":0.5},
+            }),
+        ),
+        ("tokenfold_inspect", serde_json::json!({"disable":["typo"]})),
+        (
+            "tokenfold_compress",
+            serde_json::json!({"compressors":"json_minify"}),
+        ),
+        (
+            "tokenfold_compress",
+            serde_json::json!({"disable":["secret_redaction"]}),
+        ),
+    ];
+    let mut requests = String::new();
+    for (i, (name, mut arguments)) in calls.into_iter().enumerate() {
+        arguments["content"] = serde_json::json!(raw);
+        requests.push_str(&format!(
+            "{}\n",
+            serde_json::json!({
+                "jsonrpc":"2.0", "id":i+1, "method":"tools/call",
+                "params":{"name":name, "arguments":arguments},
+            })
+        ));
+    }
+    let replies = run_mcp_with_env(
+        &requests,
+        &[
+            ("TOKENFOLD_CONFIG", config.to_str().unwrap()),
+            ("TOKENFOLD_RETRIEVAL_BACKEND", "memory"),
+        ],
+    );
+    std::fs::remove_file(&config).unwrap();
+    assert_eq!(replies[0]["result"]["structuredContent"]["content"], raw);
+    for reply in &replies[1..] {
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+    }
+}
+
+#[test]
 fn tools_call_inspect_never_returns_a_modified_payload() {
     let request = serde_json::json!({
         "jsonrpc": "2.0",

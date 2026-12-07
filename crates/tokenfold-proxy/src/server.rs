@@ -105,6 +105,7 @@ pub struct ProxyConfig {
     pub preset: Preset,
     pub target_tokens: Option<usize>,
     pub deadline_ms: Option<u64>,
+    pub disabled_compressors: Vec<String>,
     /// Retrieval-store backend passed to `RetrievalStore::open` for `/v1/retrieve*` and
     /// `X-TokenFold-Store-Originals`-triggered storage on `/v1/compress`/passthrough.
     pub retrieval_backend: String,
@@ -615,6 +616,9 @@ fn compression_builder(
     if let Some(deadline_ms) = config.deadline_ms {
         builder = builder.deadline_ms(deadline_ms);
     }
+    for id in &config.disabled_compressors {
+        builder = builder.disable(id.clone());
+    }
     builder
 }
 
@@ -724,6 +728,7 @@ fn handle_passthrough(
     let mut report: Option<CompressionReport> = None;
     let mut transform_micros: Option<u64> = None;
     let mut observation: Option<ObservationRun> = None;
+    let mut observation_redacted = false;
     let mut compression_panicked = false;
     if invalid_json {
         // Do not repair, compress, or retain a malformed provider envelope. The
@@ -746,7 +751,18 @@ fn handle_passthrough(
         };
         if let Some(format) = observation_format {
             // Core's transforms are applied to the eligible tool-result strings only, so the
-            // provider envelope is never folded.
+            // provider envelope is never folded. The adapter requires an already-redacted
+            // baseline, including when host policy forbids all optional transforms.
+            if contains_secret(&forward_body) {
+                let Some(redaction) = recover_private(|| {
+                    tokenfold_core::pipeline::redact_safe_baseline(&forward_body)
+                })
+                .and_then(Result::ok) else {
+                    return error_response(500, "compression safety fallback failed");
+                };
+                observation_redacted = redaction.redacted_count != 0;
+                forward_body = redaction.bytes;
+            }
             let builder = compression_builder(config, preset, target_tokens);
             if let Ok(policy) = builder.build() {
                 // The session id is caller-supplied and therefore untrusted input, but it is
@@ -851,7 +867,11 @@ fn handle_passthrough(
             );
         }
     }
-    let shape = if report.is_some() || observation.is_some() || compression_panicked {
+    let shape = if report.is_some()
+        || observation.is_some()
+        || observation_redacted
+        || compression_panicked
+    {
         request_shape(&forward_body).ok()
     } else {
         original_shape.and_then(Result::ok)
@@ -1664,6 +1684,7 @@ mod response_tests {
                 preset: Preset::Balanced,
                 target_tokens: None,
                 deadline_ms: None,
+                disabled_compressors: Vec::new(),
                 retrieval_backend: "memory".into(),
                 retrieval_store_path: None,
                 observations: ObservationPolicy {

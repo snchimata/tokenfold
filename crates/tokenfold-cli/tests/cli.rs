@@ -197,6 +197,93 @@ fn list_transforms_reports_known_canonical_ids() {
 }
 
 #[test]
+fn compressor_controls_are_shared_by_compress_inspect_and_wrap() {
+    let raw = br#"{ "items": [1, 2] }"#;
+    let out = run_stdin(&["compress", "--compressors", "json_minify", "-"], raw);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, br#"{"items":[1,2]}"#);
+    let blocked = ["--compressors", "json_minify", "--disable", "json_minify"];
+    let out = run_stdin(&[&blocked[..], &["compress", "-"]].concat(), raw);
+    assert!(out.status.success(), "{:?}", out.stderr);
+    assert_eq!(out.stdout, raw);
+    let inspect = run_stdin(&[&blocked[..], &["inspect", "-"]].concat(), raw);
+    assert!(inspect.status.success(), "{:?}", inspect.stderr);
+    assert!(!String::from_utf8_lossy(&inspect.stdout).contains("json_minify"));
+
+    let input = unique_temp_dir("wrap_compressor_controls").with_extension("json");
+    std::fs::write(&input, raw).unwrap();
+    let wrap = Command::new(bin())
+        .env("TOKENFOLD_POLICY_DEADLINE_MS", "5000")
+        .args(blocked)
+        .args(["wrap", "--", bin(), "decode", "--from", "text"])
+        .arg(&input)
+        .output()
+        .unwrap();
+    std::fs::remove_file(&input).unwrap();
+    assert!(wrap.status.success(), "{:?}", wrap.stderr);
+    assert_eq!(wrap.stdout, raw);
+}
+
+#[test]
+fn compressor_controls_distinguish_bad_flags_and_config() {
+    for flags in [
+        ["--compressors", "not_a_compressor"],
+        ["--disable", "not_a_compressor"],
+        ["--disable", "secret_redaction"],
+    ] {
+        let out = run_stdin(&["compress", flags[0], flags[1], "-"], b"{}");
+        assert_eq!(out.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(flags[1]), "{stderr}");
+        assert!(!stderr.contains("unexpected argument"), "{stderr}");
+    }
+    let config = analytics_config("[compression]\ncompressors = [\"not_a_compressor\"]\n");
+    let out = run_stdin(
+        &["compress", "--config", config.to_str().unwrap(), "-"],
+        b"{}",
+    );
+    assert_eq!(out.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown compressor ID"));
+}
+
+#[test]
+fn compressor_controls_disable_pruning_without_writing_or_requiring_a_store() {
+    let raw = br#"{ "items": [1, 2] }"#;
+    let store = unique_temp_dir("disabled_pruning_store");
+    for backend in ["filesystem", "memory"] {
+        let config = analytics_config(&format!("[retrieval]\nbackend = {backend:?}\n"));
+        let out = run_stdin(
+            &[
+                "compress",
+                "--config",
+                config.to_str().unwrap(),
+                "--disable",
+                "json_prune",
+                "--prune",
+                "--keep-ratio",
+                "0.5",
+                "--retrieval-store",
+                store.to_str().unwrap(),
+                "-",
+            ],
+            raw,
+        );
+        std::fs::remove_file(config).unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stdout, br#"{"items":[1,2]}"#);
+        assert!(!store.exists());
+    }
+}
+
+#[test]
 fn init_with_no_supported_host_is_a_clear_non_success() {
     let out = Command::new(bin())
         .args(["init", "--agent", "made-up-host"])

@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use tokenfold_core::config::{
-    AnalyticsSection, PolicySection, env_bool, env_string, load_local_config_with_project_source,
+    AnalyticsSection, CompressorControls, PolicySection, env_bool, env_csv, env_string,
+    load_local_config_with_project_source,
 };
 use tokenfold_core::{InputFormat, Preset, TaskScope, TokenFoldError};
 
@@ -36,6 +37,7 @@ struct CompressionSection {
     format: Option<String>,
     task_scope: Option<TaskScopeArg>,
     preserve_latest_user_message: Option<bool>,
+    compressors: Option<Vec<String>>,
     disabled: Vec<String>,
     experimental: bool,
     enable: Vec<String>,
@@ -83,6 +85,7 @@ pub struct CliOverrides {
     pub preset: Option<PresetArg>,
     pub target_tokens: Option<usize>,
     pub format: Option<FormatArg>,
+    pub compressors: Vec<String>,
     pub disable: Vec<String>,
     pub json: bool,
     pub no_color: bool,
@@ -205,13 +208,11 @@ pub fn resolve(
         TaskScope::All
     };
 
-    let disabled = if !overrides.disable.is_empty() {
-        overrides.disable.clone()
-    } else if let Some(v) = env_csv("TOKENFOLD_COMPRESSION_DISABLED") {
-        v
-    } else {
-        cfg.compression.disabled.clone()
-    };
+    let disabled = CompressorControls {
+        compressors: cfg.compression.compressors,
+        disabled: cfg.compression.disabled,
+    }
+    .resolve(&overrides.compressors, &overrides.disable)?;
 
     let enable = if !overrides.enable.is_empty() {
         overrides.enable.clone()
@@ -416,15 +417,6 @@ pub fn resolve(
     })
 }
 
-fn env_csv(name: &str) -> Option<Vec<String>> {
-    env_string(name).map(|raw| {
-        raw.split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect()
-    })
-}
-
 /// `flags > env > config` for a boolean setting. The CLI layer only ever contributes `true`
 /// (bare presence flags like `--quiet` can't express "explicitly false"), so a lower layer's
 /// value only surfaces when the higher layer wasn't set at all — critically, an env var that's
@@ -566,17 +558,12 @@ mod tests {
         // test could observe a half-mutated environment another test is concurrently writing, and
         // the assertion below would depend on which thread won the race.
         let _g = lock();
-        // secret_redaction rejection itself is enforced by CompressionPolicyBuilder::build,
-        // but `resolve()` must still surface the id through unmodified so that check can fire.
         let overrides = CliOverrides {
             disable: vec!["secret_redaction".to_string()],
             ..Default::default()
         };
-        let resolved = resolve(&overrides, None).unwrap();
-        assert_eq!(
-            resolved.effective.disabled,
-            vec!["secret_redaction".to_string()]
-        );
+        let err = resolve(&overrides, None).unwrap_err();
+        assert!(matches!(err, TokenFoldError::InvalidInput(_)));
     }
 
     #[test]

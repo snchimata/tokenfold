@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use tokenfold_core::Preset;
-use tokenfold_core::config::{AnalyticsSettings, PolicySection};
+use tokenfold_core::config::{AnalyticsSettings, CompressorControls, PolicySection};
 
 /// HTTP proxy that compresses provider-shaped JSON requests before forwarding them upstream.
 /// Deliberately a separate binary rather than a `tokenfold` subcommand, so the HTTP server and
@@ -23,7 +23,7 @@ use tokenfold_core::config::{AnalyticsSettings, PolicySection};
 #[derive(Parser)]
 #[command(name = "tokenfold-proxy", version, about)]
 struct Cli {
-    /// Read analytics settings from this host-managed config file.
+    /// Read settings from this host-managed config file.
     #[arg(long)]
     config: Option<PathBuf>,
     /// Upstream base URL (e.g. <https://api.openai.com>). Fixed at process start; no request
@@ -66,6 +66,12 @@ struct Cli {
     /// Disable request-body compression (pure passthrough proxy).
     #[arg(long)]
     no_compress: bool,
+    /// Restrict optional compressors to these comma-separated IDs.
+    #[arg(long, value_delimiter = ',')]
+    compressors: Vec<String>,
+    /// Disable these optional compressors, even if allowlisted.
+    #[arg(long, value_delimiter = ',')]
+    disable: Vec<String>,
     #[arg(long, default_value = "balanced")]
     preset: String,
     #[arg(long)]
@@ -101,6 +107,13 @@ struct Cli {
 
 fn main() {
     let cli = Cli::parse();
+    let disabled_compressors = CompressorControls::validate_flags(&cli.compressors, &cli.disable)
+        .and_then(|()| CompressorControls::load_host(cli.config.as_deref()))
+        .and_then(|controls| controls.resolve(&cli.compressors, &cli.disable))
+        .unwrap_or_else(|error| {
+            eprintln!("error: {error}");
+            std::process::exit(error.exit_code());
+        });
 
     if cli.unsafe_disable_redaction {
         eprintln!("error: --unsafe-disable-redaction is forbidden in proxy preset");
@@ -192,6 +205,7 @@ fn main() {
         preset,
         target_tokens: cli.target_tokens,
         deadline_ms,
+        disabled_compressors,
         retrieval_backend: cli.retrieval_backend,
         retrieval_store_path: cli.retrieval_store_path,
         observations: ObservationPolicy {
