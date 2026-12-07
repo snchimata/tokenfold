@@ -436,15 +436,6 @@ fn header_value<'a>(headers: &'a [Header], name: &str) -> Option<&'a str> {
         .map(|h| h.value.as_str())
 }
 
-fn parse_preset(value: &str) -> Option<Preset> {
-    match value {
-        "conservative" => Some(Preset::Conservative),
-        "balanced" => Some(Preset::Balanced),
-        "aggressive" => Some(Preset::Aggressive),
-        _ => None,
-    }
-}
-
 fn single_policy_header<'a>(headers: &'a [Header], name: &str) -> Result<Option<&'a str>, String> {
     let mut values = headers
         .iter()
@@ -462,11 +453,12 @@ fn effective_request_policy(
     explicit_preset: Option<Preset>,
     explicit_target: Option<usize>,
 ) -> Result<(Preset, Option<usize>), String> {
+    use tokenfold_core::config::proxy::{request_preset, request_target};
     let preset = if let Some(preset) = explicit_preset {
         preset
     } else {
         match single_policy_header(headers, "X-TokenFold-Preset")? {
-            Some(value) => parse_preset(value).ok_or("invalid X-TokenFold-Preset header")?,
+            Some(value) => request_preset(value)?,
             None => config.preset,
         }
     };
@@ -474,11 +466,7 @@ fn effective_request_policy(
         explicit_target
     } else {
         match single_policy_header(headers, "X-TokenFold-Target-Tokens")? {
-            Some(value) => Some(
-                value
-                    .parse::<usize>()
-                    .map_err(|_| "invalid X-TokenFold-Target-Tokens header")?,
-            ),
+            Some(value) => Some(request_target(value)?),
             None => config.target_tokens,
         }
     };
@@ -637,7 +625,10 @@ fn build_policy(
     let preset = value
         .get("preset")
         .and_then(Value::as_str)
-        .map(|value| parse_preset(value).ok_or_else(|| format!("unknown preset: {value}")))
+        .map(|value| {
+            tokenfold_core::config::proxy::request_preset(value)
+                .map_err(|_| format!("unknown preset: {value}"))
+        })
         .transpose()?;
     let target = value
         .get("target_tokens")

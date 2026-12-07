@@ -2405,6 +2405,233 @@ fn config_show_reports_proxy_value_sources_without_exposing_paths_or_credentials
 }
 
 #[test]
+fn config_show_reports_effective_local_policy_and_previews_proxy_headers() {
+    let config = unique_temp_dir("config_view_private_path").with_extension("toml");
+    std::fs::write(
+        &config,
+        r#"
+[compression]
+preset = "conservative"
+target_tokens = 70
+format = "json"
+compressors = ["json_minify", "json_field_fold"]
+[policy]
+reserve_output_tokens = 44
+compress_system = true
+min_items = 0
+[output]
+quiet = false
+[retrieval]
+namespace = "private-namespace-sentinel"
+store_path = "private-retrieval-path-sentinel"
+authorized_namespaces = ["private-authorized-sentinel"]
+[analytics]
+enabled = false
+ledger_db = "private-ledger-path-sentinel"
+[filters]
+trust_store = "private-filters-path-sentinel"
+[proxy]
+preset = "aggressive"
+target_tokens = 120
+"#,
+    )
+    .unwrap();
+    let output = Command::new(bin())
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "config",
+            "show",
+            "--preset",
+            "balanced",
+            "--representation",
+            "json",
+            "--disable",
+            "json_field_fold",
+            "--request-target-tokens",
+            "90",
+        ])
+        .env("TOKENFOLD_COMPRESSION_TARGET_TOKENS", "83")
+        .env_remove("TOKENFOLD_COMPRESSION_FORMAT")
+        .env_remove("TOKENFOLD_COMPRESSION_DISABLED")
+        .env_remove("TOKENFOLD_PROXY_PRESET")
+        .env_remove("TOKENFOLD_PROXY_TARGET_TOKENS")
+        .env_remove("TOKENFOLD_ANALYTICS_ENABLED")
+        .env_remove("TOKENFOLD_ANALYTICS_LEDGER_DB")
+        .output()
+        .unwrap();
+    std::fs::remove_file(&config).unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = String::from_utf8(output.stdout).unwrap();
+    for private in [
+        "config_view_private_path",
+        "private-namespace-sentinel",
+        "private-authorized-sentinel",
+        "private-retrieval-path-sentinel",
+        "private-ledger-path-sentinel",
+        "private-filters-path-sentinel",
+    ] {
+        assert!(!json.contains(private), "{private} leaked to config show");
+    }
+    let view: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let local = &view["local"];
+    assert_eq!(
+        local["compression"]["preset"],
+        serde_json::json!({"value":"balanced","source":"flag"})
+    );
+    assert_eq!(
+        local["compression"]["representation"],
+        serde_json::json!({"value":"json","source":"flag"})
+    );
+    assert_eq!(
+        local["compression"]["target_tokens"],
+        serde_json::json!({"value":83,"source":"environment"})
+    );
+    assert_eq!(
+        local["compression"]["format"],
+        serde_json::json!({"value":"json","source":"config_file"})
+    );
+    let disabled = &local["compression"]["disabled"];
+    assert!(
+        disabled["value"]
+            .as_array()
+            .unwrap()
+            .contains(&"json_field_fold".into())
+    );
+    assert_eq!(
+        disabled["sources"],
+        serde_json::json!(["flag", "config_file"])
+    );
+    assert_eq!(
+        local["policy"]["min_items"],
+        serde_json::json!({"value":0,"source":"config_file"})
+    );
+    assert_eq!(
+        local["output"]["quiet"],
+        serde_json::json!({"value":false,"source":"config_file"})
+    );
+    assert_eq!(
+        local["retrieval"]["authorized_namespaces"],
+        serde_json::json!({"count":1,"source":"config_file"})
+    );
+    assert_eq!(
+        view["proxy"]["policy"]["compress_system"],
+        serde_json::json!({"value":true,"source":"config_file"})
+    );
+    assert_eq!(
+        view["proxy"]["analytics"]["enabled"],
+        serde_json::json!({"value":false,"source":"config_file"})
+    );
+    assert_eq!(
+        view["proxy"]["target_tokens"],
+        serde_json::json!({"value":120,"source":"config_file"})
+    );
+    assert_eq!(
+        view["proxy_request"]["preset"],
+        serde_json::json!({"value":"aggressive","source":"config_file"})
+    );
+    assert_eq!(
+        view["proxy_request"]["target_tokens"],
+        serde_json::json!({"value":90,"source":"request_header"})
+    );
+}
+
+#[test]
+fn config_show_separates_project_policy_from_host_and_sanitizes_errors() {
+    let root = unique_temp_dir("config_view_project");
+    let host = root.join("host");
+    std::fs::create_dir_all(&host).unwrap();
+    std::fs::write(
+        root.join("tokenfold.toml"),
+        "[policy]\ncompress_system = true\nreserve_output_tokens = 99\n",
+    )
+    .unwrap();
+    std::fs::write(
+        host.join("config.toml"),
+        "[policy]\ncompress_system = true\nreserve_output_tokens = 23\n",
+    )
+    .unwrap();
+    let command = || {
+        let mut cmd = Command::new(bin());
+        cmd.current_dir(&root)
+            .env_remove("TOKENFOLD_CONFIG")
+            .env_remove("TOKENFOLD_PROXY_CONFIG")
+            .env("TOKENFOLD_CONFIG_DIR", &host)
+            .args(["config", "show"]);
+        cmd
+    };
+    let output = command().output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let view: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(view["local"]["config"]["project"], true);
+    assert_eq!(
+        view["local"]["compression"]["representation"],
+        serde_json::json!({"value":"json","source":"default"})
+    );
+    assert_eq!(
+        view["local"]["policy"]["compress_system"],
+        serde_json::json!({"value":false,"source":"default"})
+    );
+    assert_eq!(
+        view["local"]["policy"]["reserve_output_tokens"],
+        serde_json::json!({"value":0,"source":"default"})
+    );
+    assert_eq!(
+        view["proxy"]["policy"]["reserve_output_tokens"],
+        serde_json::json!({"value":23,"source":"config_file"})
+    );
+    let preview = command()
+        .args([
+            "--request-preset",
+            "conservative",
+            "--request-target-tokens",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let view: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(
+        view["proxy_request"]["preset"],
+        serde_json::json!({"value":"conservative","source":"request_header"})
+    );
+    assert_eq!(
+        view["proxy_request"]["target_tokens"],
+        serde_json::json!({"value":0,"source":"request_header"})
+    );
+    let private = "do-not-display-invalid-setting-canary";
+    let bad_env = command()
+        .env("TOKENFOLD_COMPRESSION_TARGET_TOKENS", private)
+        .output()
+        .unwrap();
+    assert_eq!(bad_env.status.code(), Some(5));
+    let bad_header = command()
+        .args(["--request-preset", private])
+        .output()
+        .unwrap();
+    assert_eq!(bad_header.status.code(), Some(2));
+    let bad_flag = command().args(["--disable", private]).output().unwrap();
+    assert_eq!(bad_flag.status.code(), Some(2));
+    for failure in [bad_env, bad_header, bad_flag] {
+        assert!(failure.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&failure.stderr).contains(private));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn features_status_matches_the_receipt_and_does_not_claim_blocked_modes() {
     let show = |args: &[&str]| {
         let out = Command::new(bin())

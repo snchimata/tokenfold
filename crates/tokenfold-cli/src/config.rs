@@ -18,6 +18,8 @@ use tokenfold_core::{InputFormat, Preset, TaskScope, TokenFoldError};
 use crate::args::{PresetArg, TaskScopeArg};
 use crate::format::FormatArg;
 
+pub mod show;
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RawConfig {
@@ -235,6 +237,15 @@ pub fn resolve(
 ) -> Result<Resolved, TokenFoldError> {
     let (cfg, config_path, from_project) =
         load_local_config_with_project_source::<RawConfig>(explicit_config)?;
+    resolve_loaded(overrides, cfg, config_path, from_project)
+}
+
+fn resolve_loaded(
+    overrides: &CliOverrides,
+    cfg: RawConfig,
+    config_path: Option<PathBuf>,
+    from_project: bool,
+) -> Result<Resolved, TokenFoldError> {
     let project_retrieval_settings = from_project && cfg.retrieval != RetrievalSection::default();
 
     let preset = match overrides.preset {

@@ -275,6 +275,23 @@ pub fn proxy_preset(preset: &str, source: ProxySource) -> Result<Preset, ProxyAr
     }
 }
 
+/// Parse the exact per-request preset spelling; startup flags retain their own rules.
+pub fn request_preset(value: &str) -> Result<Preset, &'static str> {
+    match value {
+        "conservative" => Ok(Preset::Conservative),
+        "balanced" => Ok(Preset::Balanced),
+        "aggressive" => Ok(Preset::Aggressive),
+        _ => Err("invalid X-TokenFold-Preset header"),
+    }
+}
+
+/// Parse the per-request target without printing the submitted value on error.
+pub fn request_target(value: &str) -> Result<usize, &'static str> {
+    value
+        .parse()
+        .map_err(|_| "invalid X-TokenFold-Target-Tokens header")
+}
+
 fn invalid_value(source: ProxySource, message: &'static str) -> ProxyArgsError {
     if source == ProxySource::Flag {
         ProxyArgsError::Cli(clap::Error::raw(ErrorKind::InvalidValue, message))

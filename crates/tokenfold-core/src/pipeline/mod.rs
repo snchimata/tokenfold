@@ -1744,7 +1744,8 @@ fn ratio(before: usize, after: usize) -> f64 {
     }
 }
 
-pub(crate) fn mode_label(preset: Preset) -> &'static str {
+/// The stable preset spelling used in reports and diagnostics.
+pub fn mode_label(preset: Preset) -> &'static str {
     match preset {
         Preset::Conservative => "conservative",
         Preset::Balanced => "balanced",
@@ -1752,7 +1753,8 @@ pub(crate) fn mode_label(preset: Preset) -> &'static str {
     }
 }
 
-fn format_label(format: InputFormat) -> &'static str {
+/// The stable input-format spelling used in reports and diagnostics.
+pub fn format_label(format: InputFormat) -> &'static str {
     match format {
         InputFormat::Auto => "auto",
         InputFormat::OpenAiJson => "openai_json",
@@ -1764,7 +1766,8 @@ fn format_label(format: InputFormat) -> &'static str {
     }
 }
 
-pub(crate) fn task_scope_label(scope: TaskScope) -> &'static str {
+/// The stable task-scope spelling used in reports and diagnostics.
+pub fn task_scope_label(scope: TaskScope) -> &'static str {
     match scope {
         TaskScope::All => "all",
         TaskScope::General => "general",

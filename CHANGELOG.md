@@ -29,6 +29,8 @@
   Older Fit receipts without the field still load in Python and Node.
 - Use shared `TOKENFOLD_CONFIG_DIR` and `TOKENFOLD_DATA_DIR` roots for user settings,
   model overrides, retrieval, analytics and filter trust; retain existing default locations.
+- Expand `tokenfold config show` with redacted local and trusted proxy policy settings,
+  their sources, and a preview of the proxy request preset and target headers.
 - Validate proxy request targets before routing and reject invalid upstream base URLs at startup.
 - Return upstream error and redirect responses without following redirects, and record
   the original HTTP status in measurement events (schema 1.1; readers accept 1.x).

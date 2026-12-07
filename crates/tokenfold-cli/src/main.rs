@@ -59,9 +59,9 @@ struct Cli {
     /// Disable these optional compressors, even if allowlisted.
     #[arg(long, global = true, value_delimiter = ',')]
     disable: Vec<String>,
-    /// Keep JSON values directly readable, or explicitly fold JSON rows into columns.
-    #[arg(long, global = true, default_value = "json")]
-    representation: Representation,
+    /// Keep JSON values directly readable (default), or explicitly fold JSON rows into columns.
+    #[arg(long, global = true)]
+    representation: Option<Representation>,
     #[arg(long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
     /// How long a newly stored original is retrievable, in seconds.
@@ -314,8 +314,8 @@ enum Command {
 
 #[derive(Subcommand)]
 enum ConfigAction {
-    /// Show proxy startup settings and their sources, with sensitive values omitted.
-    Show,
+    /// Show effective local and proxy settings and their sources, without sensitive values.
+    Show(config::show::ShowArgs),
 }
 
 #[derive(Subcommand)]
@@ -373,6 +373,7 @@ struct GlobalFlags {
     compressors: Vec<String>,
     disable: Vec<String>,
     representation: Representation,
+    representation_explicit: bool,
     config: Option<PathBuf>,
     retrieval_ttl_secs: Option<u64>,
     no_truncate: bool,
@@ -389,7 +390,8 @@ impl GlobalFlags {
             enable: cli.enable.clone(),
             compressors: cli.compressors.clone(),
             disable: cli.disable.clone(),
-            representation: cli.representation,
+            representation: cli.representation.unwrap_or_default(),
+            representation_explicit: cli.representation.is_some(),
             config: cli.config.clone(),
             retrieval_ttl_secs: cli.retrieval_ttl_secs,
             no_truncate: cli.no_truncate,
@@ -405,7 +407,16 @@ fn main() {
                 tokenfold_core::config::CompressorControls::validate_flags(&cli.enable, &[])
             })
     {
-        eprintln!("error: {err}");
+        if matches!(
+            &cli.cmd,
+            Command::Config {
+                action: ConfigAction::Show(_)
+            }
+        ) {
+            eprintln!("error: invalid compressor flag for config show");
+        } else {
+            eprintln!("error: {err}");
+        }
         std::process::exit(err.exit_code());
     }
     let global = GlobalFlags::from_cli(&cli);
@@ -522,8 +533,8 @@ fn main() {
             output,
         ),
         Command::Config {
-            action: ConfigAction::Show,
-        } => cmd_config_show(&global),
+            action: ConfigAction::Show(args),
+        } => config::show::run(&global, args),
         Command::Features { action } => cmd_features(&global, action),
         Command::Mcp {
             action: McpAction::Serve,
@@ -2086,31 +2097,6 @@ fn cmd_doctor(global: &GlobalFlags, agent: Option<String>) -> Result<i32, TokenF
         }
     }
     Ok(if config_error.is_some() { 5 } else { 0 })
-}
-
-fn cmd_config_show(global: &GlobalFlags) -> Result<i32, TokenFoldError> {
-    use tokenfold_core::config::proxy::{ProxyArgsError, resolve_proxy_args};
-
-    let mut argv = vec![std::ffi::OsString::from("tokenfold-proxy")];
-    if let Some(config) = &global.config {
-        argv.push("--config".into());
-        argv.push(config.as_os_str().to_owned());
-    }
-    let configuration_error = |error| match error {
-        ProxyArgsError::Config(error) => error,
-        ProxyArgsError::Cli(_) => {
-            TokenFoldError::InvalidInput("could not inspect proxy configuration".into())
-        }
-    };
-    let resolved = resolve_proxy_args(argv).map_err(configuration_error)?;
-    println!(
-        "{}",
-        json_pretty(&serde_json::json!({
-            "scope": "proxy_startup_without_daemon_flags",
-            "proxy": resolved.public_view().map_err(configuration_error)?,
-        }))?
-    );
-    Ok(0)
 }
 
 fn cmd_features(global: &GlobalFlags, action: FeaturesAction) -> Result<i32, TokenFoldError> {

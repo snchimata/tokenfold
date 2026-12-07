@@ -458,12 +458,24 @@ The upstream can come from any trusted startup source, never from a request.
 Request-specific preset and target headers still apply only to that request
 and are stripped before forwarding.
 
-Run `tokenfold config show` (optionally with `--config PATH`) to see the
-proxy's startup defaults, file, and environment values with their sources.
-It does not inspect the flags of an already-running daemon. Sensitive
-settings such as upstream URLs, token-file paths, and host lists are shown
-as presence or counts, not values. The snapshot covers proxy startup
-options; it does not expand policy tables or per-request overrides.
+Run `tokenfold config show` (optionally with `--config PATH`) for a JSON
+snapshot of local CLI settings and trusted proxy startup settings, including
+their policy and analytics settings. Values are labeled by source: flag,
+environment, config file, or default. The effective local compressor deny
+list can combine sources. Paths, namespaces, URLs and host lists are shown
+as presence or counts rather than raw values.
+
+`--preset`, `--target-tokens` and `--format` preview local CLI options.
+`--request-preset` and `--request-target-tokens` instead preview the
+corresponding proxy request headers in `proxy_request`:
+
+```sh
+tokenfold config show --target-tokens 1000 --request-preset conservative --request-target-tokens 800
+```
+
+The snapshot does not read a payload, make a request, inspect a running
+daemon's flags, or authorize storage or a transform. Command-specific safety
+checks still apply when the actual command runs.
 
 ### Proxy retention
 
