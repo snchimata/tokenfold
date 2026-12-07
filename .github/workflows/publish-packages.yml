@@ -309,8 +309,17 @@ jobs:
         working-directory: smoke
         shell: bash
         run: |
-          npx --no-install tokenfold --version | grep "tokenfold $VERSION"
-          npx --no-install tokenfold-proxy --version | grep "tokenfold-proxy $VERSION"
+          cli_version=$(./node_modules/.bin/tokenfold --version)
+          test "$cli_version" = "tokenfold $VERSION"
+          proxy_version=$(./node_modules/.bin/tokenfold-proxy --version)
+          test "$proxy_version" = "tokenfold-proxy $VERSION"
+          node --input-type=commonjs <<'JS'
+          const assert = require('node:assert/strict');
+          const platform = `${process.platform}-${process.arch}`;
+          for (const name of ["tokenfold", `@tokenfold/cli-${platform}`, `@tokenfold/native-${platform}`]) {
+            assert.equal(require(`./node_modules/${name}/package.json`).version, process.env.VERSION, name);
+          }
+          JS
           node --input-type=module --eval "import {fit} from 'tokenfold'; if ((await fit('installed native', {targetTokens:32})).requireMet() !== 'installed native') process.exit(1);"
           node --input-type=module --eval "import { compress, inspect } from 'tokenfold/cli'; const input = Uint8Array.from(Buffer.from('[{\"status\":\"ok\"},{\"status\":\"ok\"},{\"status\":\"ok\"},{\"status\":\"ok\"}]')); const a = await compress(input, { format: 'json' }); const b = await inspect(input, { format: 'json' }); if (a.report.schema_version !== '2.0' || b.schema_version !== '2.0' || !a.payload.byteLength) process.exit(1);"
       - if: runner.os == 'Linux'

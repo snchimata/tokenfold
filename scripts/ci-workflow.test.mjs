@@ -284,7 +284,11 @@ test("registry publishing validates the proxy after its dependencies and smokes 
   assert.match(publish, /cargo package .* -p tokenfold-proxy --locked/);
   assert.match(publish, /cargo publish -p "\$1" --dry-run --locked/);
   assert.match(publish, /publish tokenfold-core\s+publish tokenfold-adapters[\s\S]*?publish tokenfold-proxy/);
-  assert.match(publish, /npx --no-install tokenfold-proxy --version/);
+  const smoke = publish.slice(publish.indexOf("      - name: Smoke CLI and TypeScript API"), publish.indexOf("        name: Prove Linux executables are static"));
+  assert.match(smoke, /cli_version=\$\(\.\/node_modules\/\.bin\/tokenfold --version\)\s+test "\$cli_version" = "tokenfold \$VERSION"/);
+  assert.match(smoke, /proxy_version=\$\(\.\/node_modules\/\.bin\/tokenfold-proxy --version\)\s+test "\$proxy_version" = "tokenfold-proxy \$VERSION"/);
+  assert.match(smoke, /\["tokenfold", `@tokenfold\/cli-\$\{platform\}`, `@tokenfold\/native-\$\{platform\}`\]/);
+  assert.match(smoke, /assert\.equal\(require\(`\.\/node_modules\/\$\{name\}\/package\.json`\)\.version, process\.env\.VERSION, name\);/);
 });
 
 test("each AppImage keeps the CLI default, smokes the proxy and checks its embedded update selector", () => {
