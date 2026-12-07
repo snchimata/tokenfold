@@ -16,6 +16,7 @@
   remote proxy clients independently of provider authorization.
 - Forward content-encoded proxy requests unchanged and explain why compression was skipped.
 - Add provider credential-kind labels to proxy measurement events without logging credential values.
+- Read additive 2.x compression receipts and 1.x measurement events across Rust, Python, and Node without changing the writer schemas.
 - Extend best-effort secret redaction and retrieval-store refusal to hyphenated
   API keys, GitHub personal access tokens, and PEM private keys.
 

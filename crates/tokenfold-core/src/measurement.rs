@@ -714,6 +714,28 @@ mod tests {
 
     #[test]
     fn measurement_readers_accept_additive_fields_in_any_1_x_version() {
+        let fixtures = [
+            (
+                include_str!("../../../tests/fixtures/measurement_event_v1.json"),
+                "1.0",
+                118,
+            ),
+            (
+                include_str!("../../../tests/fixtures/measurement_event_v1_1.json"),
+                "1.1",
+                11,
+            ),
+            (
+                include_str!("../../../tests/fixtures/measurement_event_v1_9.json"),
+                "1.9",
+                9,
+            ),
+        ];
+        for (data, version, tokens) in fixtures {
+            let event = parse_event(data).unwrap();
+            assert_eq!(event.schema_version, version);
+            assert_eq!(event.provider_usage.unwrap().prompt_tokens, Some(tokens));
+        }
         let legacy = r#"{"schema_version":"1.0","request_id":"old","attempt":1,"usage_disposition":"absent","completion":"failed"}"#;
         let event = parse_event(legacy).unwrap();
         assert_eq!(event.request_id, "old");

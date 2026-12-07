@@ -135,6 +135,30 @@ def test_bytes_that_are_not_a_receipt_are_refused():
         tokenfold.parse_report(b"definitely not a receipt")
 
 
+def test_cross_sdk_v2_receipts_keep_known_fields():
+    for suffix, version, tokens in [("", "2.0", 28), ("_1", "2.1", 19), ("_9", "2.9", 27)]:
+        report = tokenfold.parse_report((FIXTURES / f"compression_report_v2{suffix}.json").read_bytes())
+        assert (report.schema_version, report.compressed_tokens, report.estimator.is_exact) == (version, tokens, True)
+
+
+def test_cross_sdk_v1_events_keep_known_fields():
+    for suffix, version, tokens in [("", "1.0", 118), ("_1", "1.1", 11), ("_9", "1.9", 9)]:
+        event = tokenfold.parse_measurement_event((FIXTURES / f"measurement_event_v1{suffix}.json").read_bytes())
+        assert (event["schema_version"], event["provider_usage"]["prompt_tokens"]) == (version, tokens)
+    assert event["auth_kind"] == "other"
+    assert "future_optional" not in event
+    assert "future_count" not in event["provider_usage"]
+    for data in [b"\xff", b'{}', (FIXTURES / "measurement_event_v1.json").read_bytes().replace(b'"1.0"', b'"2.0"', 1)]:
+        with pytest.raises(tokenfold.InvalidInputError):
+            tokenfold.parse_measurement_event(data)
+
+
+def test_measurement_retains_an_exact_large_python_integer():
+    event = json.loads((FIXTURES / "measurement_event_v1_1.json").read_bytes())
+    event["local_before_tokens"] = 9007199254740993
+    assert tokenfold.parse_measurement_event(json.dumps(event).encode())["local_before_tokens"] == 9007199254740993
+
+
 def test_compression_admission_quota_keeps_rows_inline(tmp_path):
     source = (Path(__file__).parents[1] / "examples" / "incident_feed.json").read_bytes()
     pruning = tokenfold.PruningPolicy(keep_ratio=0.05, retrieval_store=tmp_path, retrieval_namespace="quota")

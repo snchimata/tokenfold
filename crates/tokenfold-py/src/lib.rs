@@ -556,9 +556,7 @@ pub struct PyCompressionReport {
 /// Reads a receipt from `bytes` using the versioned reader.
 ///
 /// Exposed so a binding caller can read an *archived* receipt, not just one this process just
-/// produced. Going through the versioned reader is the point: an unrecognized `schema_version` is
-/// refused rather than best-effort parsed, so a caller can never be handed numbers from a contract
-/// this build does not actually read.
+/// produced. The versioned reader accepts the additive 2.x family and refuses unknown majors.
 ///
 /// v1 receipts are normalized on the way in (`mode` -> `preset`, plus the sections v1 predates),
 /// so an old receipt stays readable without ever inventing a measurement for a section that was
@@ -568,6 +566,17 @@ fn parse_report<'py>(py: Python<'py>, bytes: &[u8]) -> PyResult<Py<PyCompression
     let report = tokenfold_core::report::CompressionReport::parse_versioned(bytes)
         .map_err(|error| InvalidInputError::new_err(error.to_string()))?;
     report_to_py(py, &report)
+}
+
+/// Reads the JSON payload of a 1.x provider measurement event.
+#[pyfunction]
+fn parse_measurement_event(py: Python<'_>, bytes: &[u8]) -> PyResult<Py<PyAny>> {
+    let json = std::str::from_utf8(bytes)
+        .map_err(|_| InvalidInputError::new_err("measurement event is not UTF-8"))?;
+    let event = tokenfold_core::measurement::parse_event(json)
+        .map_err(|error| InvalidInputError::new_err(error.to_string()))?;
+    let value = serde_json::to_value(event).map_err(|e| InternalError::new_err(e.to_string()))?;
+    json_to_py(py, &value)
 }
 
 fn report_to_py(
@@ -1136,6 +1145,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compress, m)?)?;
     m.add_function(wrap_pyfunction!(inspect, m)?)?;
     m.add_function(wrap_pyfunction!(parse_report, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_measurement_event, m)?)?;
     m.add_function(wrap_pyfunction!(decode, m)?)?;
     m.add_function(wrap_pyfunction!(retrieve, m)?)?;
     fit::register(py, m)?;

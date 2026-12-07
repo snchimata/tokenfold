@@ -54,6 +54,13 @@ pub fn receipt_json(source: String) -> Result<String> {
         .map_err(fit_error)
 }
 
+#[napi]
+pub fn measurement_event_json(source: String) -> Result<String> {
+    let event = tokenfold_core::measurement::parse_event(&source)
+        .map_err(|_| error("InvalidInputError"))?;
+    serde_json::to_string(&event).map_err(|_| error("InternalError"))
+}
+
 #[derive(Default)]
 struct Cancel {
     cancelled: AtomicBool,
