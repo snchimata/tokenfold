@@ -1099,6 +1099,39 @@ fn compression_deadline_forwards_a_redacted_baseline_on_both_provider_paths() {
 }
 
 #[test]
+fn size_thresholds_apply_to_proxy_local_and_observation_units() {
+    let config = unique_temp_path("proxy_size_thresholds").with_extension("toml");
+    std::fs::write(&config, "[policy]\nmin_unit_tokens = 10000\n").unwrap();
+    let (upstream, received) = spawn_echo_upstream();
+    let proxy = ProxyProcess::start(
+        &format!("http://{upstream}"),
+        &[
+            "--config",
+            config.to_str().unwrap(),
+            "--observations",
+            "--workers",
+            "1",
+        ],
+    );
+    std::fs::remove_file(config).unwrap();
+    let plain = r#"{ "items": [1, 2] }"#;
+    let mut response = ureq::post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .send(serde_json::json!({"content":plain}).to_string().as_bytes())
+        .unwrap();
+    let local: serde_json::Value =
+        serde_json::from_str(&response.body_mut().read_to_string().unwrap()).unwrap();
+    assert_eq!(local["content"], plain);
+    let fixture = chat_with_one_tool_result().to_string();
+    let response = ureq::post(proxy.url("/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .send(fixture.as_bytes())
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(received.lock().unwrap().as_slice(), fixture.as_bytes());
+}
+
+#[test]
 fn compressor_controls_restrict_local_and_provider_paths_without_disabling_redaction() {
     for observations in [false, true] {
         let (upstream, received) = spawn_echo_upstream();

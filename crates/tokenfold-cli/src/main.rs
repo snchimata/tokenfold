@@ -544,6 +544,7 @@ fn build_policy(
         .preset(effective.preset)
         .task_scope(effective.task_scope)
         .preserve_latest_user_message(effective.preserve_latest_user_message)
+        .thresholds(effective.thresholds)
         .experimental(effective.experimental)
         .store_originals(effective.retrieval_store_originals)
         .retrieval_namespace(effective.retrieval_namespace.clone())
@@ -1400,10 +1401,18 @@ fn cmd_wrap(
     // (they live inside compress()).
     let mut truncation_attempted = false;
     let mut wrap_marker = None;
+    let thresholds = policy.thresholds;
     let (pipeline_input, filter_pack_id, filter_version, filter_never_worse_reverted) =
         if rtk_ran || preserve_git_status || invalid_json || remaining().is_zero() {
             (raw.clone(), None, None, false)
         } else {
+            let mut raw_tokens = None;
+            let mut enough_tokens = |minimum: usize| {
+                minimum == 0
+                    || *raw_tokens.get_or_insert_with(|| {
+                        tokenfold_core::pipeline::configured_estimator().count_bytes(&raw)
+                    }) >= minimum
+            };
             let filter_match = tokenfold_core::filters::resolve_matching_filter(
                 &tokenfold_core::filters::FilterLookup {
                     argv: &argv,
@@ -1416,7 +1425,22 @@ fn cmd_wrap(
                 },
             );
             match &filter_match {
-                Some(matched) if !remaining().is_zero() => {
+                Some(matched)
+                    if !remaining().is_zero()
+                        && enough_tokens(thresholds.min_unit_tokens)
+                        && (!matched.filter.stages.iter().any(|stage| {
+                            use tokenfold_core::filters::Stage;
+                            matches!(
+                                stage,
+                                Stage::MaxLines { .. }
+                                    | Stage::Truncate { .. }
+                                    | Stage::Head { .. }
+                                    | Stage::Tail { .. }
+                            )
+                        }) || (enough_tokens(thresholds.min_lossy_tokens)
+                            && thresholds.shell_size_allowed(&raw)))
+                        && !remaining().is_zero() =>
+                {
                     let (filtered, truncated) = matched
                         .filter
                         .apply_with_truncation_until(&raw, || remaining().is_zero())?

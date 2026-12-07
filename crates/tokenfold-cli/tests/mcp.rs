@@ -381,6 +381,26 @@ fn mcp_deadline_from_host_environment_keeps_the_last_safe_output() {
 }
 
 #[test]
+fn size_thresholds_apply_to_mcp_host_configuration() {
+    let config = unique_temp_path("mcp_size_thresholds").with_extension("toml");
+    std::fs::write(&config, "[policy]\nmin_unit_tokens = 10000\n").unwrap();
+    let content = r#"{ "items": [1, 2] }"#;
+    let request = serde_json::json!({
+        "jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"tokenfold_compress","arguments":{"content":content}},
+    });
+    let replies = run_mcp_with_env(
+        &format!("{request}\n"),
+        &[("TOKENFOLD_CONFIG", config.to_str().unwrap())],
+    );
+    std::fs::remove_file(config).unwrap();
+    assert_eq!(
+        replies[0]["result"]["structuredContent"]["content"],
+        content
+    );
+}
+
+#[test]
 fn mcp_compressor_controls_cannot_widen_host_policy() {
     let config = unique_temp_path("mcp_compressor_policy").with_extension("toml");
     std::fs::write(

@@ -250,9 +250,15 @@ pub fn compress_observations_in_session(
     let Ok(baseline) = serde_json::from_slice::<Value>(payload) else {
         return Ok(keep(Disposition::NotAChatRequest));
     };
-    let skip = |content: &str| match session {
-        Some((ledger, Some(id))) => ledger.is_committed(Some(id), content, Instant::now()),
-        _ => false,
+    let minimum = compression.thresholds.min_unit_tokens;
+    let skip = |content: &str| {
+        (minimum != 0
+            && tokenfold_core::pipeline::configured_estimator().count_bytes(content.as_bytes())
+                < minimum)
+            || match session {
+                Some((ledger, Some(id))) => ledger.is_committed(Some(id), content, Instant::now()),
+                _ => false,
+            }
     };
     let eligible = match format {
         AdapterFormat::OpenAiResponses => {
@@ -729,6 +735,40 @@ mod tests {
             enabled: true,
             min_content_tokens: 0,
         }
+    }
+
+    #[test]
+    fn size_thresholds_skip_a_small_group_without_blocking_other_groups() {
+        let small = "{ \"items\": [1, 2] }".to_owned();
+        let large = shrinkable_result();
+        let mut history = chat_with_results(vec![small.clone()]);
+        let mut later = chat_with_results(vec![large.clone()]);
+        later["messages"][1]["tool_calls"][0]["id"] = json!("call_later");
+        later["messages"][2]["tool_call_id"] = json!("call_later");
+        history["messages"]
+            .as_array_mut()
+            .unwrap()
+            .append(later["messages"].as_array_mut().unwrap());
+        let policy = CompressionPolicy::builder()
+            .thresholds(tokenfold_core::budget::SizeThresholds {
+                min_unit_tokens: tokenfold_core::pipeline::configured_estimator()
+                    .count_bytes(large.as_bytes()),
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        let payload = history.to_string();
+        let output = compress_observations(
+            AdapterFormat::OpenAiChat,
+            payload.as_bytes(),
+            &enabled(),
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(output.compressed_results, 1, "{:?}", output.disposition);
+        let output: Value = serde_json::from_slice(&output.bytes).unwrap();
+        assert_eq!(output["messages"][2]["content"], small);
+        assert_ne!(output["messages"][5]["content"], large);
     }
 
     #[test]

@@ -1,5 +1,127 @@
 use super::*;
-use crate::budget::CompressionPolicy;
+use crate::budget::{CompressionPolicy, SizeThresholds};
+
+#[test]
+fn size_thresholds_gate_the_uncompressed_unit_inclusively() {
+    let raw = br#"{ "items": [1, 2] }"#;
+    let estimator = ByteHeuristicEstimator;
+    let count = estimator.count_bytes(raw);
+    for (minimum, enabled) in [
+        (0, true),
+        (count - 1, true),
+        (count, true),
+        (count + 1, false),
+    ] {
+        let policy = CompressionPolicy::builder()
+            .thresholds(SizeThresholds {
+                min_unit_tokens: minimum,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        let output =
+            compress_with_estimator(CompressionInput::json(raw), &policy, &estimator).unwrap();
+        assert_eq!(output.bytes != raw, enabled);
+    }
+
+    let raw = br#"{ "key": "sk-TESTONLY0123456789abcdefghijkl" }"#;
+    let policy = CompressionPolicy::builder()
+        .thresholds(SizeThresholds {
+            min_unit_tokens: usize::MAX,
+            ..Default::default()
+        })
+        .build()
+        .unwrap();
+    let output = compress_with_estimator(CompressionInput::json(raw), &policy, &estimator).unwrap();
+    assert_eq!(output.bytes, br#"{ "key": "[REDACTED:api_key]" }"#);
+}
+
+#[test]
+fn size_thresholds_do_not_prune_or_store_below_a_preserved_ancestor() {
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold_threshold_preserved_{}",
+        std::process::id()
+    ));
+    let padded = "record payload ".repeat(40);
+    let users: Vec<_> = (0..6)
+        .map(|id| serde_json::json!({"id":id, "payload":padded}))
+        .collect();
+    let raw = serde_json::to_vec(&serde_json::json!({"groups":[{"users":users}, {}]})).unwrap();
+    let policy = CompressionPolicy::builder()
+        .pruning(crate::PruningPolicy {
+            keep_ratio: Some(0.2),
+            preserve_paths: vec!["groups".into()],
+            retrieval_store: Some(root.clone()),
+            retrieval_namespace: Some("size_threshold".into()),
+        })
+        .thresholds(SizeThresholds {
+            min_items: 4,
+            ..Default::default()
+        })
+        .build()
+        .unwrap();
+    let output = compress_with_estimator(
+        CompressionInput::json(raw),
+        &policy,
+        &ByteHeuristicEstimator,
+    )
+    .unwrap();
+    let stored = root.exists();
+    if stored {
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    assert!(!stored);
+    assert!(output.report.retrieval.is_none());
+    assert!(!output.report.pruning.unwrap().applied);
+}
+
+#[test]
+fn size_thresholds_gate_shell_lossy_transforms_by_tokens_and_unicode_chars() {
+    let text = "warn café not ready\n".repeat(20);
+    let estimator = ByteHeuristicEstimator;
+    let tokens = estimator.count_bytes(text.as_bytes());
+    let chars = text.chars().count();
+    for (min_tokens, min_chars, blocked) in [
+        (0, 0, false),
+        (tokens - 1, chars - 1, false),
+        (tokens, chars, false),
+        (tokens + 1, 0, true),
+        (0, chars + 1, true),
+    ] {
+        let policy = CompressionPolicy::builder()
+            .enable("log_compaction")
+            .disable("log_field_fold")
+            .task_scope(crate::TaskScope::General)
+            .thresholds(SizeThresholds {
+                min_lossy_tokens: min_tokens,
+                shell_lossy_min_chars: min_chars,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        let input = CompressionInput {
+            format: InputFormat::CommandOutput,
+            bytes: text.as_bytes().to_vec(),
+        };
+        let output = compress_with_estimator(input, &policy, &estimator).unwrap();
+        let log = output
+            .report
+            .transforms
+            .iter()
+            .find(|report| report.id == "log_compaction")
+            .unwrap();
+        assert_eq!(
+            log.skipped_reason == Some(SkippedReason::DisabledByUser),
+            blocked
+        );
+        if blocked {
+            assert_eq!(
+                serde_json::to_value(log).unwrap()["skipped_reason"],
+                "disabled_by_user"
+            );
+        }
+    }
+}
 
 #[test]
 fn disabled_pruning_does_not_store_an_implicit_original() {

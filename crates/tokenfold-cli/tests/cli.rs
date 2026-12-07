@@ -284,6 +284,50 @@ fn compressor_controls_disable_pruning_without_writing_or_requiring_a_store() {
 }
 
 #[test]
+fn size_thresholds_keep_small_units_and_do_not_store_ineligible_pruning_inputs() {
+    let raw = br#"{ "items": [1, 2] }"#;
+    let config = analytics_config("[policy]\nmin_unit_tokens = 10000\n");
+    let out = run_stdin(
+        &["compress", "--config", config.to_str().unwrap(), "-"],
+        raw,
+    );
+    std::fs::remove_file(config).unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, raw);
+
+    for key in ["min_lossy_tokens", "min_items"] {
+        let config = analytics_config(&format!("[policy]\n{key} = 10000\n"));
+        let store = unique_temp_dir("size_gated_pruning");
+        let out = run_stdin(
+            &[
+                "compress",
+                "--config",
+                config.to_str().unwrap(),
+                "--prune",
+                "--keep-ratio",
+                "0.5",
+                "--retrieval-store",
+                store.to_str().unwrap(),
+                "-",
+            ],
+            raw,
+        );
+        std::fs::remove_file(config).unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stdout, br#"{"items":[1,2]}"#);
+        assert!(!store.exists(), "{key} allowed implicit retrieval storage");
+    }
+}
+
+#[test]
 fn init_with_no_supported_host_is_a_clear_non_success() {
     let out = Command::new(bin())
         .args(["init", "--agent", "made-up-host"])
@@ -1082,6 +1126,21 @@ limit = 12
         !store.exists(),
         "zero deadline must not publish truncation evidence"
     );
+
+    std::fs::write(
+        &config,
+        format!(
+            "{}\n[policy]\ndeadline_ms = 5000\nshell_lossy_min_chars = 10000\n",
+            config_text(&root.join("threshold-store"))
+        ),
+    )
+    .unwrap();
+    let below_size = wrapped(&clean_hash, true);
+    assert!(
+        !below_size.contains("[tokenfold:retrieve hash=") && below_size.contains("test final_case"),
+        "bounded wrap filter ran below the configured shell size",
+    );
+    std::fs::write(&config, config_text(&store)).unwrap();
 
     let keys = [
         "sk-TESTONLY0123456789abcdefghijkl",

@@ -102,6 +102,7 @@ pub struct Effective {
     pub preset: Preset,
     pub target_tokens: Option<usize>,
     pub deadline_ms: Option<u64>,
+    pub thresholds: tokenfold_core::budget::SizeThresholds,
     /// `None` means the user did not pin a format: detect it per input in core.
     pub format: Option<InputFormat>,
     pub task_scope: TaskScope,
@@ -385,6 +386,7 @@ pub fn resolve(
             preset,
             target_tokens,
             deadline_ms: cfg.policy.deadline_ms()?,
+            thresholds: cfg.policy.thresholds,
             format,
             task_scope,
             disabled,

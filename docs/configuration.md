@@ -75,6 +75,31 @@ an already-running tokenizer, regex, serialization, or atomic storage operation.
 If an already-verified retrieval candidate commits just after the deadline, its
 markers are retained rather than orphaning the stored originals.
 
+## Compression size thresholds
+
+```toml
+[policy]
+min_unit_tokens = 0
+min_lossy_tokens = 0
+min_items = 0
+shell_lossy_min_chars = 0
+```
+
+Zero disables that threshold. An input at the minimum qualifies.
+
+| Key | What it gates |
+| --- | --- |
+| `min_unit_tokens` | Optional compression by the original unit's local token count. For observation compression the gate is per tool-result unit, not a count of the provider envelope. Mandatory redaction still runs. |
+| `min_lossy_tokens` | Optional lossy stages by the original unit's local token count. Lossless compression can still run. |
+| `min_items` | Recoverable JSON pruning by the number of items in each candidate array. The built-in pruning safety minimum remains in effect. |
+| `shell_lossy_min_chars` | Native lossy shell-output transforms and bounded `wrap` filters by Unicode character count. It does not configure an external RTK process. |
+
+MCP and proxy load these thresholds from host settings, not discovered project
+files. The proxy's existing observation minimum-byte flag remains independent.
+Pruning excluded by these thresholds does not implicitly store the full input.
+When a receipt lists a lossy stage skipped by a configured size gate, it uses
+the existing `disabled_by_user` reason.
+
 ## Compressor controls
 
 ```toml

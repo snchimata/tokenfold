@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, de::DeserializeOwned};
 
-use crate::{TokenFoldError, stats::LedgerStore};
+use crate::{TokenFoldError, budget::SizeThresholds, stats::LedgerStore};
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -25,6 +25,8 @@ pub struct AnalyticsSettings {
 #[derive(Debug, Default, Deserialize)]
 pub struct PolicySection {
     pub deadline_ms: Option<u64>,
+    #[serde(flatten)]
+    pub thresholds: SizeThresholds,
 }
 
 impl PolicySection {
@@ -41,13 +43,18 @@ impl PolicySection {
 
     /// Services do not let discovered project files set request deadlines.
     pub fn host_deadline_ms(explicit: Option<&Path>) -> Result<Option<u64>, TokenFoldError> {
+        Self::load_host(explicit)?.deadline_ms()
+    }
+
+    /// Services read policy only from explicit, environment or user-global config.
+    pub fn load_host(explicit: Option<&Path>) -> Result<Self, TokenFoldError> {
         #[derive(Default, Deserialize)]
         #[serde(default)]
         struct Config {
             policy: PolicySection,
         }
         let (config, _, _) = load::<Config>(explicit, false)?;
-        config.policy.deadline_ms()
+        Ok(config.policy)
     }
 }
 

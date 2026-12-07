@@ -42,6 +42,7 @@ const PROTOCOL_VERSION: &str = "2025-11-25";
 
 struct CompressionSettings {
     deadline_ms: Option<u64>,
+    thresholds: tokenfold_core::budget::SizeThresholds,
     disabled: Vec<String>,
 }
 
@@ -51,8 +52,10 @@ pub fn serve(
     disable: &[String],
 ) -> Result<i32, TokenFoldError> {
     let analytics = AnalyticsSettings::load_host(config)?;
+    let host_policy = PolicySection::load_host(config)?;
     let compression = CompressionSettings {
-        deadline_ms: PolicySection::host_deadline_ms(config)?,
+        deadline_ms: host_policy.deadline_ms()?,
+        thresholds: host_policy.thresholds,
         disabled: CompressorControls::load_host(config)?.resolve(allow, disable)?,
     };
     let _maintenance = analytics.start_maintenance();
@@ -376,6 +379,7 @@ fn build_policy(
         None => Preset::Balanced,
     };
     let mut builder = CompressionPolicy::builder()
+        .thresholds(compression.thresholds)
         .preset(preset)
         .preview(is_inspect)
         .retrieval_max_store_bytes(env_u64("TOKENFOLD_RETRIEVAL_MAX_STORE_BYTES")?);

@@ -11,12 +11,34 @@ use crate::token_estimator::TokenEstimator;
 /// instant," not final.
 pub const MIN_LOSSY_TTL_SECONDS: u64 = 86_400;
 
+/// Optional size gates. Zero leaves that gate disabled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+pub struct SizeThresholds {
+    pub min_unit_tokens: usize,
+    pub min_lossy_tokens: usize,
+    pub min_items: usize,
+    pub shell_lossy_min_chars: usize,
+}
+
+impl SizeThresholds {
+    pub fn shell_size_allowed(self, bytes: &[u8]) -> bool {
+        self.shell_lossy_min_chars == 0
+            || String::from_utf8_lossy(bytes)
+                .chars()
+                .take(self.shell_lossy_min_chars)
+                .count()
+                == self.shell_lossy_min_chars
+    }
+}
+
 // NOT Eq: `lossy_ratio` holds an f64 (same precedent as `CompressionOutput`/`CompressionReport`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompressionPolicy {
     pub target_tokens: Option<usize>,
     /// Time budget for optional compression stages, in milliseconds.
     pub deadline_ms: Option<u64>,
+    pub thresholds: SizeThresholds,
     pub reserve_output_tokens: usize,
     pub preset: Preset,
     pub task_scope: TaskScope,
@@ -200,6 +222,7 @@ impl CompressionPolicy {
 pub struct CompressionPolicyBuilder {
     target_tokens: Option<usize>,
     deadline_ms: Option<u64>,
+    thresholds: SizeThresholds,
     reserve_output_tokens: Option<usize>,
     preset: Option<Preset>,
     task_scope: Option<TaskScope>,
@@ -229,6 +252,11 @@ impl CompressionPolicyBuilder {
 
     pub fn deadline_ms(mut self, deadline_ms: u64) -> Self {
         self.deadline_ms = Some(deadline_ms);
+        self
+    }
+
+    pub fn thresholds(mut self, thresholds: SizeThresholds) -> Self {
+        self.thresholds = thresholds;
         self
     }
 
@@ -364,6 +392,7 @@ impl CompressionPolicyBuilder {
     pub fn build(self) -> Result<CompressionPolicy, TokenFoldError> {
         let policy = CompressionPolicy {
             deadline_ms: self.deadline_ms,
+            thresholds: self.thresholds,
             target_tokens: self.target_tokens,
             reserve_output_tokens: self.reserve_output_tokens.unwrap_or(0),
             preset: self.preset.unwrap_or(Preset::Balanced),

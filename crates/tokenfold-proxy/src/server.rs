@@ -105,6 +105,7 @@ pub struct ProxyConfig {
     pub preset: Preset,
     pub target_tokens: Option<usize>,
     pub deadline_ms: Option<u64>,
+    pub thresholds: tokenfold_core::budget::SizeThresholds,
     pub disabled_compressors: Vec<String>,
     /// Retrieval-store backend passed to `RetrievalStore::open` for `/v1/retrieve*` and
     /// `X-TokenFold-Store-Originals`-triggered storage on `/v1/compress`/passthrough.
@@ -609,7 +610,9 @@ fn compression_builder(
     preset: Preset,
     target: Option<usize>,
 ) -> CompressionPolicyBuilder {
-    let mut builder = CompressionPolicy::builder().preset(preset);
+    let mut builder = CompressionPolicy::builder()
+        .preset(preset)
+        .thresholds(config.thresholds);
     if let Some(target) = target {
         builder = builder.target_tokens(target);
     }
@@ -1684,6 +1687,7 @@ mod response_tests {
                 preset: Preset::Balanced,
                 target_tokens: None,
                 deadline_ms: None,
+                thresholds: Default::default(),
                 disabled_compressors: Vec::new(),
                 retrieval_backend: "memory".into(),
                 retrieval_store_path: None,

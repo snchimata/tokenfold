@@ -122,13 +122,23 @@ pub fn prune(
     options: &LossyOptions,
     estimator: &dyn TokenEstimator,
 ) -> Result<Option<PruneOutcome>, JsonPruneError> {
+    prune_with_min_items(input, options, estimator, 0)
+}
+
+pub(crate) fn prune_with_min_items(
+    input: &[u8],
+    options: &LossyOptions,
+    estimator: &dyn TokenEstimator,
+    min_items: usize,
+) -> Result<Option<PruneOutcome>, JsonPruneError> {
     if input.is_empty() || options.ratio >= 1.0 {
         return Ok(None);
     }
     let value: Value = serde_json::from_slice(input)?;
+    let min_items = min_items.max(MIN_ARRAY_LEN);
 
     let mut arrays = Vec::new();
-    collect_eligible_arrays(&value, String::new(), String::new(), &mut arrays);
+    collect_eligible_arrays(&value, String::new(), String::new(), &mut arrays, min_items);
     if arrays.is_empty() {
         return Ok(None);
     }
@@ -333,7 +343,14 @@ pub fn prune(
     }
 
     let mut cursor = 0usize;
-    let pruned = rewrite_tree(&value, &mut cursor, &preserved_array, &kept_mask, &markers);
+    let pruned = rewrite_tree(
+        &value,
+        &mut cursor,
+        &preserved_array,
+        &kept_mask,
+        &markers,
+        min_items,
+    );
 
     let mut dropped = Vec::new();
     for (array_idx, mask) in kept_mask.iter().enumerate() {
@@ -485,7 +502,31 @@ struct EligibleArray {
     items: Vec<Value>,
 }
 
-/// Recursively finds every array with `len() >= MIN_ARRAY_LEN` in document order (objects
+pub(crate) fn has_prunable_array(value: &Value, minimum: usize, preserved: &[String]) -> bool {
+    fn walk(value: &Value, path: &str, minimum: usize, preserved: &[String]) -> bool {
+        match value {
+            Value::Array(items) if items.len() >= minimum => !is_preserved(path, preserved),
+            Value::Array(items) => items
+                .iter()
+                .any(|item| walk(item, path, minimum, preserved)),
+            Value::Object(map) => map
+                .iter()
+                .any(|(key, item)| walk(item, &array_child_path(path, key), minimum, preserved)),
+            _ => false,
+        }
+    }
+    walk(value, "", minimum.max(MIN_ARRAY_LEN), preserved)
+}
+
+fn array_child_path(parent: &str, key: &str) -> String {
+    if parent.is_empty() {
+        key.to_owned()
+    } else {
+        format!("{parent}.{key}")
+    }
+}
+
+/// Recursively finds every array meeting the minimum in document order (objects
 /// visited key-by-key, arrays visited index-by-index). Deliberately does NOT recurse into an
 /// eligible array's own items to look for further nested eligible arrays inside them — doing so
 /// would let a dropped parent item "orphan" child candidates that were independently scored,
@@ -499,9 +540,10 @@ fn collect_eligible_arrays(
     path: String,
     pointer: String,
     out: &mut Vec<EligibleArray>,
+    min_items: usize,
 ) {
     match value {
-        Value::Array(items) if items.len() >= MIN_ARRAY_LEN => {
+        Value::Array(items) if items.len() >= min_items => {
             out.push(EligibleArray {
                 path,
                 pointer,
@@ -510,18 +552,26 @@ fn collect_eligible_arrays(
         }
         Value::Array(items) => {
             for (index, item) in items.iter().enumerate() {
-                collect_eligible_arrays(item, path.clone(), format!("{pointer}/{index}"), out);
+                collect_eligible_arrays(
+                    item,
+                    path.clone(),
+                    format!("{pointer}/{index}"),
+                    out,
+                    min_items,
+                );
             }
         }
         Value::Object(map) => {
             for (k, v) in map {
-                let child_path = if path.is_empty() {
-                    k.clone()
-                } else {
-                    format!("{path}.{k}")
-                };
+                let child_path = array_child_path(&path, k);
                 let escaped = k.replace('~', "~0").replace('/', "~1");
-                collect_eligible_arrays(v, child_path, format!("{pointer}/{escaped}"), out);
+                collect_eligible_arrays(
+                    v,
+                    child_path,
+                    format!("{pointer}/{escaped}"),
+                    out,
+                    min_items,
+                );
             }
         }
         _ => {}
@@ -537,9 +587,10 @@ fn rewrite_tree(
     preserved_array: &[bool],
     kept_mask: &[Vec<bool>],
     markers: &[Vec<Value>],
+    min_items: usize,
 ) -> Value {
     match value {
-        Value::Array(items) if items.len() >= MIN_ARRAY_LEN => {
+        Value::Array(items) if items.len() >= min_items => {
             let idx = *cursor;
             *cursor += 1;
             if preserved_array[idx] {
@@ -561,7 +612,9 @@ fn rewrite_tree(
         Value::Array(items) => Value::Array(
             items
                 .iter()
-                .map(|item| rewrite_tree(item, cursor, preserved_array, kept_mask, markers))
+                .map(|item| {
+                    rewrite_tree(item, cursor, preserved_array, kept_mask, markers, min_items)
+                })
                 .collect(),
         ),
         Value::Object(map) => {
@@ -569,7 +622,7 @@ fn rewrite_tree(
             for (k, v) in map {
                 out.insert(
                     k.clone(),
-                    rewrite_tree(v, cursor, preserved_array, kept_mask, markers),
+                    rewrite_tree(v, cursor, preserved_array, kept_mask, markers, min_items),
                 );
             }
             Value::Object(out)
@@ -620,9 +673,14 @@ fn is_preserved(array_path: &str, preserve_paths: &[String]) -> bool {
     } else {
         format!("{array_path}.")
     };
-    preserve_paths
-        .iter()
-        .any(|p| p == array_path || (p.len() > prefix.len() && p.starts_with(&prefix)))
+    preserve_paths.iter().any(|p| {
+        p == array_path
+            || (p.len() > prefix.len() && p.starts_with(&prefix))
+            // A size gate can send the traversal into a previously eligible parent.
+            // A protected ancestor must still cover that nested candidate.
+            || (!p.is_empty() && array_path.strip_prefix(p)
+                .is_some_and(|suffix| suffix.len() > 1 && suffix.starts_with('.')))
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -802,6 +860,38 @@ mod tests {
         let input = br#"{"a":1,"items":[1]}"#; // single-item array is below MIN_ARRAY_LEN
         assert!(
             prune(input, &opts(0.1), &ByteHeuristicEstimator)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn size_thresholds_keep_smaller_arrays_and_match_nested_rewrite_paths() {
+        let padded = padding();
+        let value = serde_json::json!({
+            "small": [{"id":1,"pad":padded},{"id":2,"pad":padded}],
+            "wrapper": [{"results":[{"id":1,"pad":padded},{"id":2,"pad":padded},
+                                    {"id":3,"pad":padded},{"id":4,"pad":padded}]}],
+        });
+        let bytes = serde_json::to_vec(&value).unwrap();
+        for minimum in [0, 3, 4] {
+            let outcome =
+                prune_with_min_items(&bytes, &opts(0.0), &ByteHeuristicEstimator, minimum)
+                    .unwrap()
+                    .unwrap();
+            assert!(!outcome.dropped.is_empty());
+            if minimum > 2 {
+                assert_eq!(outcome.json["small"], value["small"]);
+                assert!(
+                    outcome
+                        .dropped
+                        .iter()
+                        .all(|item| item.pointer.starts_with("/wrapper/0/results/"))
+                );
+            }
+        }
+        assert!(
+            prune_with_min_items(&bytes, &opts(0.0), &ByteHeuristicEstimator, 5)
                 .unwrap()
                 .is_none()
         );
@@ -1084,7 +1174,13 @@ mod tests {
         let bytes = serde_json::to_vec(&input).unwrap();
         let mut arrays = Vec::new();
         let value: Value = serde_json::from_slice(&bytes).unwrap();
-        collect_eligible_arrays(&value, String::new(), String::new(), &mut arrays);
+        collect_eligible_arrays(
+            &value,
+            String::new(),
+            String::new(),
+            &mut arrays,
+            MIN_ARRAY_LEN,
+        );
         assert_eq!(
             arrays.len(),
             1,
@@ -1250,7 +1346,13 @@ mod tests {
         let bytes = serde_json::to_vec(&input).unwrap();
         let value: Value = serde_json::from_slice(&bytes).unwrap();
         let mut arrays = Vec::new();
-        collect_eligible_arrays(&value, String::new(), String::new(), &mut arrays);
+        collect_eligible_arrays(
+            &value,
+            String::new(),
+            String::new(),
+            &mut arrays,
+            MIN_ARRAY_LEN,
+        );
         let mut paths: Vec<&str> = arrays.iter().map(|a| a.path.as_str()).collect();
         paths.sort_unstable();
         assert_eq!(paths, vec!["a", "b.c"]);

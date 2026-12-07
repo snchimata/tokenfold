@@ -204,6 +204,11 @@ fn compress_configured(
     policy: &CompressionPolicy,
     path: CompressionPath,
 ) -> Result<CompressionOutput, TokenFoldError> {
+    compress_inner(input, policy, configured_estimator(), path)
+}
+
+/// Counts used by the default compression entrypoints and provider unit selection.
+pub fn configured_estimator() -> &'static dyn TokenEstimator {
     #[cfg(feature = "tiktoken")]
     {
         static ESTIMATOR: OnceLock<Option<crate::token_estimator::TiktokenEstimator>> =
@@ -211,10 +216,10 @@ fn compress_configured(
         if let Some(estimator) =
             ESTIMATOR.get_or_init(|| crate::token_estimator::TiktokenEstimator::o200k_base().ok())
         {
-            return compress_inner(input, policy, estimator, path);
+            return estimator;
         }
     }
-    compress_inner(input, policy, &ByteHeuristicEstimator, path)
+    &ByteHeuristicEstimator
 }
 
 pub fn compress_with_estimator(
@@ -256,23 +261,44 @@ fn compress_inner(
         }
         _ => input.format,
     };
-    let estimator_info = if matches!(
+    let json = if matches!(
         input.format,
         InputFormat::Json | InputFormat::OpenAiJson | InputFormat::AnthropicJson
     ) {
-        let json = serde_json::from_slice::<Value>(&input.bytes)
-            .map_err(|error| TokenFoldError::InvalidInput(format!("invalid JSON: {error}")))?;
-        crate::token_estimator::for_json_request(estimator.info(), input.format, &json)
+        Some(
+            serde_json::from_slice::<Value>(&input.bytes)
+                .map_err(|error| TokenFoldError::InvalidInput(format!("invalid JSON: {error}")))?,
+        )
     } else {
-        estimator.info()
+        None
+    };
+    let estimator_info = match &json {
+        Some(json) => {
+            crate::token_estimator::for_json_request(estimator.info(), input.format, json)
+        }
+        None => estimator.info(),
     };
     let original_tokens = estimator.count_bytes(&input.bytes);
+    let implicit_store = policy.pruning_enabled()
+        && input.format == InputFormat::Json
+        && original_tokens >= policy.thresholds.min_unit_tokens
+        && original_tokens >= policy.thresholds.min_lossy_tokens
+        && !deadline.expired()
+        && (policy.thresholds.min_items == 0
+            || json.as_ref().is_some_and(|value| {
+                transforms::json_prune::has_prunable_array(
+                    value,
+                    policy.thresholds.min_items,
+                    &policy.lossy_preserve,
+                )
+            }));
+    drop(json);
     // Whole-payload reversible evidence store, best-effort. Runs against the full pre-transform
     // input regardless of which status path below is taken, so it must be computed up front.
     let retrieval = if redact_only {
         None
     } else {
-        maybe_store_originals(&input.bytes, input.format, policy, &deadline)
+        maybe_store_originals(&input.bytes, implicit_store, policy, &deadline)
     };
 
     let format = input.format;
@@ -388,7 +414,7 @@ fn budget_status(target: Option<usize>, floor: usize, achieved: usize) -> Budget
 /// secret-shaped content. Any storage failure is reported as `skipped_original_bytes`.
 fn maybe_store_originals(
     input_bytes: &[u8],
-    format: InputFormat,
+    implicit_store: bool,
     policy: &CompressionPolicy,
     deadline: &Deadline,
 ) -> Option<RetrievalReport> {
@@ -399,18 +425,9 @@ fn maybe_store_originals(
     if policy.preview {
         return None;
     }
-    // Design doc §4: a lossy run always gets a durable receipt for the pre-transform input too,
-    // regardless of whether the user separately asked for `--store-originals`. That receipt is
-    // owed only where the lossy stage can actually run, though: `apply_lossy_reduction` skips
-    // every format but generic `Json` (`NotApplicableToFormat`), so on an OpenAI/Anthropic
-    // payload -- or an unresolved `Auto`, which core never sniffs -- `--lossy` used to persist
-    // the whole unmodified input to disk (a live repro: `json_prune: skipped`, yet
-    // `persisted_original_bytes: 22586` and a freshly created store directory) in exchange for
-    // nothing. Writing a user's full payload to durable storage is exactly the side effect that
-    // must not happen as an accident of an inapplicable flag; `--store-originals` still requests
-    // it independently, on any format.
-    let lossy_can_run = policy.pruning_enabled() && format == InputFormat::Json;
-    if (!policy.store_originals && !lossy_can_run) || deadline.expired() {
+    // A pruning run may need the full pre-transform input. An inapplicable
+    // pruning request does not authorize that write; explicit storage still does.
+    if (!policy.store_originals && !implicit_store) || deadline.expired() {
         return None;
     }
     let ttl_seconds = policy
@@ -536,7 +553,11 @@ fn apply_transforms(
             message: format!("target {t} tokens is below the protected floor of {floor} tokens"),
         });
     }
-    if preserve_output || target.is_some_and(|t| t < floor) || deadline.expired() {
+    if preserve_output
+        || original_tokens < policy.thresholds.min_unit_tokens
+        || target.is_some_and(|t| t < floor)
+        || deadline.expired()
+    {
         let mut report = CompressionReport::new(
             original_tokens,
             current_tokens,
@@ -580,8 +601,10 @@ fn apply_transforms(
     // would have done the real work had been switched off for a stage that never ran. So they are
     // held back here and replayed below through the identical gates whenever the lossy stage ends
     // up NoOp/Skipped/RolledBack.
+    let lossy_size_allowed = original_tokens >= policy.thresholds.min_lossy_tokens;
+    let prune = policy.pruning_enabled() && lossy_size_allowed;
     let defer_for_lossy = |entry: &ModeEntry| {
-        policy.pruning_enabled()
+        prune
             && matches!(
                 entry.transform_id,
                 TransformId::JsonFieldFold | TransformId::JsonValueDict
@@ -597,19 +620,38 @@ fn apply_transforms(
     );
     let mut deferred: Vec<&ModeEntry> = Vec::new();
     let mut code = None;
+    let mut shell_size_allowed = None;
+    let shell = input.format == InputFormat::CommandOutput
+        || matches!(path, CompressionPath::Detect(InputFormat::CommandOutput, _));
     for entry in entries {
         if deadline.expired() {
             break;
         }
-        if matches!(
+        let lossy_text = matches!(
             entry.transform_id,
             TransformId::LogCompaction | TransformId::DiffCompaction
-        ) && *code.get_or_insert_with(|| {
-            matches!(
-                crate::router::detect(&input.bytes),
-                crate::router::ContentKind::Code(_)
-            )
-        }) {
+        );
+        if lossy_text
+            && (!lossy_size_allowed
+                || (shell
+                    && !*shell_size_allowed
+                        .get_or_insert_with(|| policy.thresholds.shell_size_allowed(&input.bytes))))
+        {
+            transform_reports.push(skipped(
+                entry,
+                current_tokens,
+                SkippedReason::DisabledByUser,
+            ));
+            continue;
+        }
+        if lossy_text
+            && *code.get_or_insert_with(|| {
+                matches!(
+                    crate::router::detect(&input.bytes),
+                    crate::router::ContentKind::Code(_)
+                )
+            })
+        {
             transform_reports.push(skipped(
                 entry,
                 current_tokens,
@@ -652,7 +694,15 @@ fn apply_transforms(
     let mut retrieval = retrieval;
     let mut lossy_applied = false;
     let mut committed_pruning = None;
-    if policy.pruning_enabled() && !deadline.expired() {
+    if policy.pruning_enabled() && !lossy_size_allowed && !deadline.expired() {
+        transform_reports.push(skipped_at(
+            transforms::json_prune::TRANSFORM_ID,
+            transforms::json_prune::TRANSFORM_VERSION,
+            current_tokens,
+            SkippedReason::DisabledByUser,
+        ));
+    }
+    if prune && !deadline.expired() {
         // The lossless branch, computed on a clone: exactly what a run without `--lossy` would
         // have emitted from this point on.
         let mut lossless_bytes = bytes.clone();
@@ -1045,7 +1095,9 @@ fn apply_lossy_reduction(
         ratio: policy.lossy_ratio,
         namespace: policy.retrieval_namespace.clone(),
     };
-    let mut selected = transforms::json_prune::prune(bytes, &options, estimator);
+    let min_items = policy.thresholds.min_items;
+    let mut selected =
+        transforms::json_prune::prune_with_min_items(bytes, &options, estimator, min_items);
     if deadline.expired() {
         return Ok(deadline_hit());
     }
@@ -1061,7 +1113,8 @@ fn apply_lossy_reduction(
             }
             let ratio = (low + high) / 2.0;
             options.ratio = ratio;
-            let candidate = transforms::json_prune::prune(bytes, &options, estimator);
+            let candidate =
+                transforms::json_prune::prune_with_min_items(bytes, &options, estimator, min_items);
             let meets = candidate
                 .as_ref()
                 .ok()
