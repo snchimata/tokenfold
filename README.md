@@ -354,6 +354,18 @@ tokenfold inspect payload.json --format json
 tokenfold compress payload.json --format json --output payload.compact.json
 ```
 
+`tokenfold wrap --store-originals -- cargo test` can shorten long logs while
+keeping the head and tail. When a Tokenfold filter truncates, the output includes a
+`tokenfold:retrieve` marker; pass its hash to `tokenfold retrieve <hash>` under
+the same retrieval configuration to restore the exact captured bytes. If the
+original is not opted in, is flagged by secret scanning, or cannot be stored or
+retrieved under the current settings, wrap keeps the full output with mandatory
+redaction. Use a private filesystem store and a retention window of at least
+one day. Auto-discovered worktree retrieval settings cannot authorize wrap
+storage; use an explicit `--config` for trusted project settings. Git status
+bypasses truncation altogether. Explicit `--rtk` uses RTK's separate filtering
+behavior for other commands.
+
 CLI analytics use a local JSONL ledger. `compress` and `wrap` check its
 `[analytics].retention_days` at startup and compact at most once a day.
 MCP and proxy stats accept the same `[analytics]` settings through `--config`,

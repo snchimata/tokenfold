@@ -9,7 +9,9 @@
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use tokenfold_core::config::{AnalyticsSection, env_bool, env_string, load_local_config};
+use tokenfold_core::config::{
+    AnalyticsSection, env_bool, env_string, load_local_config_with_project_source,
+};
 use tokenfold_core::{InputFormat, Preset, TaskScope, TokenFoldError};
 
 use crate::args::{PresetArg, TaskScopeArg};
@@ -46,12 +48,8 @@ struct OutputSection {
     json: bool,
 }
 
-/// `[retrieval]` — settings for the reversible evidence store. `store_originals`/`namespace`
-/// are threaded into `CompressionPolicy` (see `build_policy`); `ttl_seconds`/`max_store_bytes`
-/// only affect `tokenfold retrieve`'s store construction in this pass — `compress`/`wrap`-time
-/// storage always uses `retrieval_store`'s own default TTL/backend/path (a documented v0.2 scope
-/// cut against the store's planned TTL/max-size/gc lifecycle).
-#[derive(Debug, Default, Deserialize)]
+/// `[retrieval]` — settings for publishing and reading reversible evidence.
+#[derive(Debug, Default, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 struct RetrievalSection {
     store_originals: bool,
@@ -136,13 +134,16 @@ pub struct Effective {
 pub struct Resolved {
     pub effective: Effective,
     pub config_path: Option<PathBuf>,
+    pub project_retrieval_settings: bool,
 }
 
 pub fn resolve(
     overrides: &CliOverrides,
     explicit_config: Option<&Path>,
 ) -> Result<Resolved, TokenFoldError> {
-    let (cfg, config_path) = load_local_config::<RawConfig>(explicit_config)?;
+    let (cfg, config_path, from_project) =
+        load_local_config_with_project_source::<RawConfig>(explicit_config)?;
+    let project_retrieval_settings = from_project && cfg.retrieval != RetrievalSection::default();
 
     let preset = match overrides.preset {
         Some(m) => m.to_core(),
@@ -408,6 +409,7 @@ pub fn resolve(
             filters_trust_project_filters,
         },
         config_path,
+        project_retrieval_settings,
     })
 }
 

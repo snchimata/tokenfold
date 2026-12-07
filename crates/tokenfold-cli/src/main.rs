@@ -11,7 +11,11 @@ mod stats_cmd;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
-use tokenfold_core::report::{CommandReport, EstimatorInfo, PipelineReport, PipelineStageReport};
+use tokenfold_core::report::{
+    CommandReport, EstimatorInfo, PipelineReport, PipelineStageReport, RetrievalReport,
+    TransformStatus,
+};
+use tokenfold_core::retrieval_store::{RetrievalMarker, RetrievalStore};
 use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TiktokenEstimator, TokenEstimator};
 use tokenfold_core::{CompressionInput, CompressionPolicy, InputFormat, TokenFoldError};
 
@@ -1072,6 +1076,83 @@ fn run_child(program: &str, args: &[String]) -> Result<ChildRun, TokenFoldError>
     ))
 }
 
+fn is_git_status(program: &str, args: &[String]) -> bool {
+    if !Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("git") || name.eq_ignore_ascii_case("git.exe")
+        })
+    {
+        return false;
+    }
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+            | "--super-prefix" => {
+                args.next();
+            }
+            "status" => return true,
+            arg if !arg.starts_with('-') => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn stored_wrap_truncation(
+    raw: &[u8],
+    mut candidate: Vec<u8>,
+    config: &config::Effective,
+) -> Option<(Vec<u8>, RetrievalMarker)> {
+    let namespace = &config.retrieval_namespace;
+    let ttl = config
+        .retrieval_ttl_seconds
+        .unwrap_or(tokenfold_core::retrieval_store::DEFAULT_TTL_SECONDS);
+    if config.retrieval_backend != "filesystem"
+        || ttl < tokenfold_core::budget::MIN_LOSSY_TTL_SECONDS
+        || (!config.retrieval_authorized_namespaces.is_empty()
+            && !config.retrieval_authorized_namespaces.contains(namespace))
+        || config
+            .retrieval_max_restore_bytes
+            .is_some_and(|limit| raw.len() > limit)
+        || candidate.len() >= raw.len()
+    {
+        return None;
+    }
+    let hash = tokenfold_core::retrieval_store::hex_sha256(raw);
+    let marker = format!(
+        "[tokenfold:retrieve hash={hash} alg=sha256 namespace={namespace} bytes={} ttl={ttl}]\n",
+        raw.len()
+    );
+    if tokenfold_core::transforms::redaction::contains_secret(marker.as_bytes()) {
+        return None;
+    }
+    if !candidate.is_empty() && !candidate.ends_with(b"\n") {
+        candidate.push(b'\n');
+    }
+    candidate.extend_from_slice(marker.as_bytes());
+    if !tokenfold_core::filters::never_worse(raw, &candidate).used_filtered {
+        return None;
+    }
+    let store = RetrievalStore::filesystem(
+        config
+            .retrieval_store_path
+            .clone()
+            .unwrap_or_else(tokenfold_core::retrieval_store::default_store_path),
+    );
+    // The store screens the entire raw original before creating any files, including the omitted bytes.
+    let marker = store
+        .store_batch_within(
+            &[(raw, namespace.as_str(), Some(ttl))],
+            config.retrieval_max_store_bytes,
+        )
+        .ok()?
+        .pop()?;
+    Some((candidate, marker))
+}
+
 /// Inputs to [`build_pipeline_report`]. Grouped into a struct because there are too many for a
 /// readable positional signature.
 struct BuildPipeline<'a> {
@@ -1215,6 +1296,7 @@ fn cmd_wrap(
             "wrap requires a command after `--`, e.g. `tokenfold wrap -- git diff`".to_string(),
         ));
     };
+    let preserve_git_status = is_git_status(program, args);
 
     let overrides = overrides_for(
         global,
@@ -1227,7 +1309,8 @@ fn cmd_wrap(
     );
     let resolved = config::resolve(&overrides, global.config.as_deref())?;
     validate_enable_requires_experimental(&resolved.effective)?;
-    let policy = build_policy(&resolved.effective, false, None, &[], false, None, None)?;
+    let mut policy = build_policy(&resolved.effective, false, None, &[], false, None, None)?;
+    policy.store_originals &= !resolved.project_retrieval_settings;
     maintain_ledger(&resolved.effective);
 
     // --- Stage 1: acquire command output, RTK-composed or direct. ---
@@ -1241,27 +1324,28 @@ fn cmd_wrap(
     let mut rtk_stage_status = "not_applicable".to_string();
     let mut rtk_bypass_reason: Option<String> = None;
 
-    let (raw, child_exit_code, duration_ms, stdout_bytes, stderr_bytes) = if use_rtk {
-        match rtk::preflight() {
-            rtk::Preflight::Ready { path, version } => {
-                let run = rtk::run(&path, &version, &argv, rtk_capture_raw)?;
-                rtk_ran = true;
-                rtk_version = Some(run.version.clone());
-                rtk_duration_ms = Some(run.duration_ms);
-                rtk_raw_capture = run.raw_capture;
-                rtk_stage_status = run.stage_status.clone();
-                let n = run.output.len();
-                (run.output, run.exit_code, run.duration_ms as u64, n, 0)
+    let (raw, child_exit_code, duration_ms, stdout_bytes, stderr_bytes) =
+        if use_rtk && !preserve_git_status {
+            match rtk::preflight() {
+                rtk::Preflight::Ready { path, version } => {
+                    let run = rtk::run(&path, &version, &argv, rtk_capture_raw)?;
+                    rtk_ran = true;
+                    rtk_version = Some(run.version.clone());
+                    rtk_duration_ms = Some(run.duration_ms);
+                    rtk_raw_capture = run.raw_capture;
+                    rtk_stage_status = run.stage_status.clone();
+                    let n = run.output.len();
+                    (run.output, run.exit_code, run.duration_ms as u64, n, 0)
+                }
+                rtk::Preflight::FailOpen { status, note } => {
+                    rtk_stage_status = status;
+                    rtk_bypass_reason = Some(note);
+                    run_child(program, args)?
+                }
             }
-            rtk::Preflight::FailOpen { status, note } => {
-                rtk_stage_status = status;
-                rtk_bypass_reason = Some(note);
-                run_child(program, args)?
-            }
-        }
-    } else {
-        run_child(program, args)?
-    };
+        } else {
+            run_child(program, args)?
+        };
 
     // Check for a trusted filter pack matching the invoked argv *before* the generic
     // compress() pipeline runs. Composition choice (a command filter may run either before
@@ -1277,36 +1361,71 @@ fn cmd_wrap(
     // filtering, so tokenfold's overlapping filter pack is skipped. Mandatory redaction,
     // generic compression, safety rollback, and the compress-level never_worse guard still run
     // (they live inside compress()).
-    let (pipeline_input, filter_pack_id, filter_version, filter_never_worse_reverted) = if rtk_ran {
-        (raw.clone(), None, None, false)
-    } else {
-        let filter_match = tokenfold_core::filters::resolve_matching_filter(
-            &tokenfold_core::filters::FilterLookup {
-                argv: &argv,
-                raw_output: &raw,
-                enabled: resolved.effective.filters_enabled,
-                project_filters_path: Some(&resolved.effective.filters_project_filters_path),
-                user_filters_path: Some(&resolved.effective.filters_user_filters_path),
-                trust_store_path: &resolved.effective.filters_trust_store_path,
-                trust_project_filters: resolved.effective.filters_trust_project_filters,
-            },
-        );
-        match &filter_match {
-            Some(matched) => {
-                let filtered = matched.filter.apply(&raw)?;
-                let guarded = tokenfold_core::filters::never_worse(&raw, &filtered);
-                (
-                    guarded.bytes,
-                    Some(matched.pack_id.clone()),
-                    Some(matched.filter.version.clone()),
-                    !guarded.used_filtered,
-                )
+    let mut truncation_attempted = false;
+    let mut wrap_marker = None;
+    let (pipeline_input, filter_pack_id, filter_version, filter_never_worse_reverted) =
+        if rtk_ran || preserve_git_status {
+            (raw.clone(), None, None, false)
+        } else {
+            let filter_match = tokenfold_core::filters::resolve_matching_filter(
+                &tokenfold_core::filters::FilterLookup {
+                    argv: &argv,
+                    raw_output: &raw,
+                    enabled: resolved.effective.filters_enabled,
+                    project_filters_path: Some(&resolved.effective.filters_project_filters_path),
+                    user_filters_path: Some(&resolved.effective.filters_user_filters_path),
+                    trust_store_path: &resolved.effective.filters_trust_store_path,
+                    trust_project_filters: resolved.effective.filters_trust_project_filters,
+                },
+            );
+            match &filter_match {
+                Some(matched) => {
+                    let (filtered, truncated) = matched.filter.apply_with_truncation(&raw)?;
+                    truncation_attempted = truncated;
+                    let (bytes, reverted) = if truncated {
+                        let stored = if policy.store_originals {
+                            stored_wrap_truncation(&raw, filtered, &resolved.effective)
+                        } else {
+                            None
+                        };
+                        match stored {
+                            Some((bytes, marker)) => {
+                                wrap_marker = Some(marker);
+                                (bytes, false)
+                            }
+                            None => (raw.clone(), false),
+                        }
+                    } else {
+                        let guarded = tokenfold_core::filters::never_worse(&raw, &filtered);
+                        (guarded.bytes, !guarded.used_filtered)
+                    };
+                    (
+                        bytes,
+                        Some(matched.pack_id.clone()),
+                        Some(matched.filter.version.clone()),
+                        reverted,
+                    )
+                }
+                None => (raw.clone(), None, None, false),
             }
-            None => (raw.clone(), None, None, false),
-        }
-    };
+        };
 
-    let resolved_format = resolve_format(resolved.effective.format, &pipeline_input, true);
+    let preserve_output = preserve_git_status || truncation_attempted;
+    let resolved_format = if preserve_output {
+        // Do not let generic compression lose the retained tail, the retrieval marker, or a fallback's full output.
+        policy.disabled.extend(
+            tokenfold_core::modes::ALL_ENTRIES
+                .iter()
+                .map(|entry| entry.transform_id.as_str().to_owned()),
+        );
+        if truncation_attempted {
+            policy.store_originals = false;
+        }
+        InputFormat::CommandOutput
+    } else {
+        resolve_format(resolved.effective.format, &pipeline_input, true)
+    };
+    let compress_input_bytes = pipeline_input.len();
     let compression_input = CompressionInput {
         format: resolved_format,
         bytes: pipeline_input.clone(),
@@ -1315,9 +1434,24 @@ fn cmd_wrap(
     let mut output = tokenfold_core::compress(compression_input, &policy)?;
     let compress_ms = compress_start.elapsed().as_secs_f64() * 1000.0;
 
-    let compress_never_worse = output.report.compressed_tokens > output.report.original_tokens;
-    if compress_never_worse {
-        output.bytes = pipeline_input.clone();
+    let redaction_applied =
+        output.report.transforms.iter().any(|entry| {
+            entry.id == "secret_redaction" && entry.status == TransformStatus::Applied
+        });
+    let compress_never_worse =
+        !redaction_applied && output.report.compressed_tokens > output.report.original_tokens;
+    if compress_never_worse || (preserve_output && !redaction_applied) {
+        output.bytes = pipeline_input;
+    }
+    if let Some(marker) = &wrap_marker {
+        output.report.retrieval = Some(RetrievalReport {
+            store_namespace: marker.namespace.clone(),
+            hash_algorithm: marker.alg.into(),
+            marker_count: 1,
+            ttl_seconds: marker.ttl_seconds,
+            persisted_original_bytes: marker.bytes,
+            skipped_original_bytes: 0,
+        });
     }
     let never_worse_applied = filter_never_worse_reverted || compress_never_worse;
 
@@ -1385,7 +1519,7 @@ fn cmd_wrap(
             // What compress() actually sees: post-RTK bytes on the RTK path, post-filter bytes on
             // the fail-open path (pipeline_input == raw.clone() when rtk ran). The true pre-filter
             // raw byte count stays visible via CommandReport.raw_output_bytes.
-            compress_input_bytes: pipeline_input.len(),
+            compress_input_bytes,
             final_output_bytes,
             store_originals,
             compress_ms,
@@ -1407,7 +1541,8 @@ fn cmd_wrap(
         filter_pack_id,
         filter_version,
         never_worse_applied,
-        bypass_reason: None,
+        bypass_reason: (truncation_attempted && wrap_marker.is_none())
+            .then(|| "truncation_not_stored".into()),
     });
 
     write_payload(None, &output.bytes)?;

@@ -9,7 +9,7 @@ use crate::token_estimator::TokenEstimator;
 /// `CompressionPolicyBuilder::build`'s lossy validation. The exact retention policy is still an
 /// open owner decision, not yet confirmed; this value only needs to be "clearly more than
 /// instant," not final.
-const MIN_LOSSY_TTL_SECONDS: u64 = 86_400;
+pub const MIN_LOSSY_TTL_SECONDS: u64 = 86_400;
 
 // NOT Eq: `lossy_ratio` holds an f64 (same precedent as `CompressionOutput`/`CompressionReport`).
 #[derive(Debug, Clone, PartialEq)]

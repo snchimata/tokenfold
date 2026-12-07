@@ -284,11 +284,28 @@ impl Filter {
     /// Applies every stage in declared order to `input` (treated as best-effort UTF-8, mirroring
     /// `transforms::redaction`'s `from_utf8_lossy` convention).
     pub fn apply(&self, input: &[u8]) -> Result<Vec<u8>, TokenFoldError> {
+        self.apply_with_truncation(input).map(|(bytes, _)| bytes)
+    }
+
+    /// Reports whether a bounded-output stage dropped bytes. A wrapper must make the
+    /// original recoverable before emitting such a candidate.
+    pub fn apply_with_truncation(&self, input: &[u8]) -> Result<(Vec<u8>, bool), TokenFoldError> {
         let mut text = String::from_utf8_lossy(input).into_owned();
+        let mut truncated = false;
         for stage in &self.stages {
-            text = apply_stage(stage, &text)?;
+            let candidate = apply_stage(stage, &text)?;
+            if !truncated && candidate != text {
+                truncated = match stage {
+                    Stage::MaxLines { .. } | Stage::Truncate { .. } => true,
+                    Stage::Head { count } | Stage::Tail { count } => {
+                        text.lines().nth(*count).is_some()
+                    }
+                    _ => false,
+                };
+            }
+            text = candidate;
         }
-        Ok(text.into_bytes())
+        Ok((text.into_bytes(), truncated))
     }
 }
 
@@ -335,15 +352,23 @@ fn apply_stage(stage: &Stage, text: &str) -> Result<String, TokenFoldError> {
             Ok(lines[start..].join("\n"))
         }
         Stage::MaxLines { limit } => {
-            let lines: Vec<&str> = text.lines().collect();
+            if *limit < 2 {
+                return Ok(text.to_owned());
+            }
+            let lines: Vec<&str> = text.split_inclusive('\n').collect();
             if lines.len() <= *limit {
                 Ok(text.to_string())
             } else {
                 let removed = lines.len() - limit;
-                let mut kept = lines[..*limit].join("\n");
+                let head = limit / 2;
+                let tail = limit - head;
+                let mut kept = lines[..head].concat();
                 kept.push_str(&format!(
-                    "\n... [tokenfold: truncated {removed} more lines]"
+                    "... [tokenfold: truncated {removed} more lines]\n"
                 ));
+                for line in &lines[lines.len() - tail..] {
+                    kept.push_str(line);
+                }
                 Ok(kept)
             }
         }
@@ -718,15 +743,6 @@ fn git_status_pack() -> FilterPack {
         "\n",
         "no changes added to commit (use \"git add\" and/or \"git commit -a\")"
     );
-    let output = concat!(
-        "On branch main\n",
-        "Your branch is up to date with 'origin/main'.\n",
-        "\n",
-        "Changes not staged for commit:\n",
-        "\tmodified:   src/lib.rs\n",
-        "\n",
-        "no changes added to commit (use \"git add\" and/or \"git commit -a\")"
-    );
     FilterPack {
         schema_version: SCHEMA_VERSION.to_string(),
         pack: PackMeta {
@@ -738,18 +754,12 @@ fn git_status_pack() -> FilterPack {
             version: "1.0.0".to_string(),
             match_command: vec!["git".to_string(), "status".to_string()],
             match_output: None,
-            stages: vec![
-                Stage::StripAnsi,
-                Stage::StripLines {
-                    pattern: r"^\s*\(use ".to_string(),
-                },
-                Stage::MaxLines { limit: 200 },
-            ],
+            stages: vec![],
             fixtures: vec![Fixture {
-                name: "strips-use-hint-lines".to_string(),
+                name: "preserves-status-output".to_string(),
                 input: input.to_string(),
-                output: output.to_string(),
-                expected_token_delta: 33,
+                output: input.to_string(),
+                expected_token_delta: 0,
             }],
         }],
     }
@@ -1022,10 +1032,35 @@ shell = "rm -rf /"
     }
 
     #[test]
-    fn stage_max_lines_truncates_and_reports_count_over_limit() {
+    fn stage_max_lines_does_not_drop_an_end_when_the_limit_is_below_two() {
+        for limit in [0, 1] {
+            let stage = Stage::MaxLines { limit };
+            assert_eq!(apply_stage(&stage, "a\nb\nc").unwrap(), "a\nb\nc");
+        }
+    }
+
+    #[test]
+    fn stage_max_lines_keeps_the_head_and_tail_and_reports_omissions() {
         let stage = Stage::MaxLines { limit: 2 };
-        let out = apply_stage(&stage, "a\nb\nc\nd").unwrap();
-        assert_eq!(out, "a\nb\n... [tokenfold: truncated 2 more lines]");
+        let out = apply_stage(&stage, "a\r\nb\r\nc\r\nd\r\n").unwrap();
+        assert_eq!(out, "a\r\n... [tokenfold: truncated 2 more lines]\nd\r\n");
+    }
+
+    #[test]
+    fn cargo_test_line_cap_keeps_the_failure_and_summary_at_the_tail() {
+        let filter = &build_test_log_pack().filters[0];
+        let mut input = (0..1998)
+            .map(|n| format!("test case_{n} ... ok\n"))
+            .collect::<String>();
+        input.push_str("test final_case ... FAILED\ntest result: FAILED. 1998 passed; 1 failed\n");
+        let filtered = String::from_utf8(filter.apply(input.as_bytes()).unwrap()).unwrap();
+        assert!(filtered.starts_with("test case_0 ... ok\n"));
+        assert!(
+            filtered.trim_end_matches('\n').ends_with(
+                "test final_case ... FAILED\ntest result: FAILED. 1998 passed; 1 failed"
+            )
+        );
+        assert_eq!(filtered.lines().count(), 301);
     }
 
     #[test]

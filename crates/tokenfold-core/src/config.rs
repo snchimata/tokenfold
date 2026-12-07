@@ -62,7 +62,7 @@ impl AnalyticsSettings {
             analytics: AnalyticsSection,
         }
 
-        let (mut config, path) = load::<Config>(explicit, false)?;
+        let (mut config, path, _) = load::<Config>(explicit, false)?;
         if let Some(dir) = path.as_deref().and_then(Path::parent)
             && let Some(ledger) = &mut config.analytics.ledger_db
             && ledger.is_relative()
@@ -103,18 +103,26 @@ impl AnalyticsSettings {
 pub fn load_local_config<T: Default + DeserializeOwned>(
     explicit: Option<&Path>,
 ) -> Result<(T, Option<PathBuf>), TokenFoldError> {
+    let (config, path, _) = load(explicit, true)?;
+    Ok((config, path))
+}
+
+/// The boolean is true only for a config auto-discovered in the working directory.
+pub fn load_local_config_with_project_source<T: Default + DeserializeOwned>(
+    explicit: Option<&Path>,
+) -> Result<(T, Option<PathBuf>, bool), TokenFoldError> {
     load(explicit, true)
 }
 
 fn load<T: Default + DeserializeOwned>(
     explicit: Option<&Path>,
     project: bool,
-) -> Result<(T, Option<PathBuf>), TokenFoldError> {
-    let Some(path) = explicit
-        .map(Path::to_path_buf)
+) -> Result<(T, Option<PathBuf>, bool), TokenFoldError> {
+    let Some((path, from_project)) = explicit
+        .map(|path| (path.to_path_buf(), false))
         .or_else(|| discover_config(project))
     else {
-        return Ok((T::default(), None));
+        return Ok((T::default(), None, false));
     };
     let text = std::fs::read_to_string(&path).map_err(|e| {
         TokenFoldError::ConfigError(format!("failed to read {}: {e}", path.display()))
@@ -122,12 +130,12 @@ fn load<T: Default + DeserializeOwned>(
     let config = toml::from_str(&text).map_err(|e| {
         TokenFoldError::ConfigError(format!("invalid config at {}: {e}", path.display()))
     })?;
-    Ok((config, Some(path)))
+    Ok((config, Some(path), from_project))
 }
 
-fn discover_config(project: bool) -> Option<PathBuf> {
+fn discover_config(project: bool) -> Option<(PathBuf, bool)> {
     if let Some(path) = std::env::var_os("TOKENFOLD_CONFIG") {
-        return Some(path.into());
+        return Some((path.into(), false));
     }
     if project
         && let Some(path) = ["tokenfold.toml", ".tokenfoldrc"]
@@ -135,7 +143,7 @@ fn discover_config(project: bool) -> Option<PathBuf> {
             .map(PathBuf::from)
             .find(|path| path.exists())
     {
-        return Some(path);
+        return Some((path, true));
     }
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -147,10 +155,11 @@ fn discover_config(project: bool) -> Option<PathBuf> {
         .map(|dir| dir.join("tokenfold/config.toml"))
         .filter(|path| path.exists())
     {
-        return Some(path);
+        return Some((path, false));
     }
     home.map(|path| path.join(".tokenfoldrc"))
         .filter(|path| path.exists())
+        .map(|path| (path, false))
 }
 
 pub fn env_string(name: &str) -> Option<String> {
