@@ -352,15 +352,19 @@ jobs:
         shell: bash
         run: |
           test -n "$NODE_AUTH_TOKEN"
+          dist_tag=()
+          case "${VERSION%%+*}" in
+            *-*) dist_tag=(--tag next) ;;
+          esac
           publish() {
             local name="$1"
             local package="$2"
             if npm view "$name@$VERSION" version >/dev/null 2>&1; then
               echo "$name@$VERSION already exists; skipping"
             elif [[ "$name" == @tokenfold/native-* ]]; then
-              env -u NODE_AUTH_TOKEN NPM_CONFIG_USERCONFIG=/dev/null npm publish "$package" --access public --provenance
+              env -u NODE_AUTH_TOKEN NPM_CONFIG_USERCONFIG=/dev/null npm publish "$package" --access public --provenance "${dist_tag[@]}"
             else
-              npm publish "$package" --access public --provenance
+              npm publish "$package" --access public --provenance "${dist_tag[@]}"
             fi
           }
           publish @tokenfold/cli-darwin-arm64 "./tarballs/tokenfold-cli-darwin-arm64-$VERSION.tgz"

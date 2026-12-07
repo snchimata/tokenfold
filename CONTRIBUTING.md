@@ -77,6 +77,11 @@ creating a release or publishing packages. It skips the advisory release
 benchmark and keeps the npm addon artifacts for one day. This rehearsal does not
 replace tagged-candidate or registry qualification.
 
+Alpha, beta, and RC tags create GitHub prereleases. Their AppImages use the
+exact release tag instead of `latest`; download newer candidates explicitly.
+When registry publication is approved, npm candidates go to `next` without
+moving `latest`. Use the exact version for installs and qualification.
+
 ```sh
 VERSION=0.7.0  # example; substitute the version being released
 git switch main && git pull
@@ -102,10 +107,13 @@ for crate in tokenfold-core tokenfold-adapters tokenfold-rag tokenfold-output to
   path="${crate:0:2}/${crate:2:2}/$crate"
   curl -sS "https://index.crates.io/$path" | jq -e --arg v "$VERSION" 'select(.vers == $v)' >/dev/null
 done
-curl -sS https://pypi.org/pypi/tokenfold/json | jq -e --arg v "$VERSION" '.releases[$v] | length > 0' >/dev/null
+# For candidates, set PYPI_VERSION to the version in the built wheel metadata.
+curl -sS https://pypi.org/pypi/tokenfold/json | jq -e --arg v "${PYPI_VERSION:-$VERSION}" '.releases[$v] | length > 0' >/dev/null
+npm_tag=latest
+case "${VERSION%%+*}" in *-*) npm_tag=next ;; esac
 for package in tokenfold @tokenfold/cli-darwin-x64 @tokenfold/cli-darwin-arm64 @tokenfold/cli-linux-x64 @tokenfold/cli-linux-arm64 @tokenfold/cli-win32-x64; do
   encoded=${package/\//%2f}
-  test "$(curl -sS "https://registry.npmjs.org/$encoded" | jq -r '.["dist-tags"].latest')" = "$VERSION"
+  test "$(curl -sS "https://registry.npmjs.org/$encoded" | jq -r --arg tag "$npm_tag" '.["dist-tags"][$tag]')" = "$VERSION"
 done
 ```
 

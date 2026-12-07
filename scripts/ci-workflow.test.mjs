@@ -213,11 +213,12 @@ test("GitHub prereleases stay off the stable AppImage update channel", () => {
   }
 });
 
-test("npm native publication uses OIDC without falling back to the release token", () => {
+test("npm candidates use next without changing stable publication or native OIDC", () => {
   const workflow = readFileSync(new URL("../.github/workflows/publish-packages.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
   const publish = workflow.slice(workflow.indexOf("\n  publish-npm:"));
   assert.match(publish, /id-token: write/);
-  assert.match(publish, /elif \[\[ "\$name" == @tokenfold\/native-\* \]\]; then\n +env -u NODE_AUTH_TOKEN NPM_CONFIG_USERCONFIG=\/dev\/null npm publish "\$package" --access public --provenance\n +else\n +npm publish "\$package" --access public --provenance/);
+  assert.match(publish, /dist_tag=\(\)\n +case "\$\{VERSION%%\+\*\}" in\n +\*-\*\) dist_tag=\(--tag next\) ;;\n +esac/);
+  assert.match(publish, /elif \[\[ "\$name" == @tokenfold\/native-\* \]\]; then\n +env -u NODE_AUTH_TOKEN NPM_CONFIG_USERCONFIG=\/dev\/null npm publish "\$package" --access public --provenance "\$\{dist_tag\[@\]\}"\n +else\n +npm publish "\$package" --access public --provenance "\$\{dist_tag\[@\]\}"/);
 });
 
 test("npm packaging uses the pinned release-run addons, never the public copies or a rebuild", () => {
