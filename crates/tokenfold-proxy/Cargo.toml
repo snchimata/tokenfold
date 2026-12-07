@@ -12,9 +12,8 @@ name = "tokenfold-proxy"
 path = "src/main.rs"
 
 [dependencies]
-tokenfold-core = { path = "../tokenfold-core", version = "0.6.2" }
+tokenfold-core = { path = "../tokenfold-core", version = "0.6.2", features = ["proxy-config"] }
 tokenfold-adapters = { path = "../tokenfold-adapters", version = "0.6.2" }
-clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

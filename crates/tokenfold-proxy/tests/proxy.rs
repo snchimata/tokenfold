@@ -124,6 +124,10 @@ impl ProxyProcess {
         for (key, value) in envs {
             cmd.env(key, value);
         }
+        Self::spawn_configured(cmd)
+    }
+
+    fn spawn_configured(mut cmd: Command) -> Self {
         cmd.stdout(Stdio::null()).stderr(Stdio::piped());
         let mut child = cmd.spawn().expect("spawn tokenfold-proxy");
         let stderr_pipe = child.stderr.take().unwrap();
@@ -153,6 +157,114 @@ impl ProxyProcess {
     fn stderr_snapshot(&self) -> String {
         self.stderr.lock().unwrap().clone()
     }
+}
+
+#[test]
+fn proxy_config_table_env_and_flags_apply_in_precedence_order() {
+    let path = unique_temp_path("host_proxy_settings").with_extension("toml");
+    std::fs::write(&path, "[proxy]\nupstream = \"http://127.0.0.1:1\"\ninsecure_upstream = true\nbind = \"127.0.0.1:0\"\nworkers = 1\npreset = \"conservative\"\nmax_body_bytes = 120\n").unwrap();
+    let mut command = Command::new(bin());
+    command
+        .arg("--config")
+        .arg(&path)
+        .args(["--preset", "balanced"])
+        .env_remove("TOKENFOLD_PROXY_TOKEN")
+        .env("TOKENFOLD_ANALYTICS_ENABLED", "false")
+        .env("XDG_DATA_HOME", unique_temp_path("proxy_config_data"))
+        .env("TOKENFOLD_PROXY_PRESET", "aggressive")
+        .env("TOKENFOLD_PROXY_MAX_BODY_BYTES", "48");
+    let proxy = ProxyProcess::spawn_configured(command);
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let small = client
+        .post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .send(br#"{"content":"small"}"#.as_slice())
+        .unwrap();
+    assert_eq!(small.status(), 200);
+    let result: serde_json::Value = serde_json::from_str(&body_text(small)).unwrap();
+    assert_eq!(result["report"]["preset"], "balanced");
+    let large = client
+        .post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .send(
+            serde_json::json!({"content":"longer payload ".repeat(4)})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    assert_eq!(large.status(), 413);
+    drop(proxy);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn proxy_config_refuses_invalid_inherited_settings_without_echoing_values() {
+    let path = unique_temp_path("proxy_config_unknown_key").with_extension("toml");
+    std::fs::write(
+        &path,
+        "[proxy]\nunknown_key = \"unpublished-option-value\"\n",
+    )
+    .unwrap();
+    let from_file = Command::new(bin())
+        .arg("--config")
+        .arg(&path)
+        .args(["--upstream", "not-a-url"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&from_file.stderr);
+    assert_eq!(from_file.status.code(), Some(5), "{stderr}");
+    assert!(stderr.contains("unknown setting in [proxy]"), "{stderr}");
+    assert!(!stderr.contains("unpublished-option-value"), "{stderr}");
+
+    std::fs::write(&path, "").unwrap();
+    let from_env = Command::new(bin())
+        .arg("--config")
+        .arg(&path)
+        .args(["--upstream", "not-a-url"])
+        .env("TOKENFOLD_PROXY_WORKERS", "unpublished-option-value")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&from_env.stderr);
+    assert_eq!(from_env.status.code(), Some(5), "{stderr}");
+    assert!(stderr.contains("invalid proxy option from"), "{stderr}");
+    assert!(!stderr.contains("unpublished-option-value"), "{stderr}");
+    std::fs::write(
+        &path,
+        "[analytics]\nretention_days = \"unpublished-option-value\"\n",
+    )
+    .unwrap();
+    let analytics = Command::new(bin())
+        .args(["--upstream", "http://127.0.0.1:1", "--insecure-upstream"])
+        .env("TOKENFOLD_PROXY_CONFIG", &path)
+        .env_remove("TOKENFOLD_CONFIG")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&analytics.stderr);
+    assert_eq!(analytics.status.code(), Some(5), "{stderr}");
+    assert!(
+        stderr.contains("invalid trusted [analytics] settings"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("unpublished-option-value"), "{stderr}");
+    std::fs::write(&path, "[retrieval]\nstore_path = 0\n").unwrap();
+    let path_type = Command::new(bin())
+        .arg("--config")
+        .arg(&path)
+        .args(["--upstream", "not-a-url"])
+        .env_remove("TOKENFOLD_PROXY_RETRIEVAL_STORE_PATH")
+        .env_remove("TOKENFOLD_RETRIEVAL_STORE_PATH")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&path_type.stderr);
+    assert_eq!(path_type.status.code(), Some(5), "{stderr}");
+    assert!(
+        stderr.contains("invalid [retrieval].store_path setting"),
+        "{stderr}"
+    );
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]

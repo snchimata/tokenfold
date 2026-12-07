@@ -30,7 +30,9 @@ use tokenfold_adapters::observation::{
 };
 use tokenfold_adapters::session::SessionLedger;
 use tokenfold_core::budget::CompressionPolicyBuilder;
-use tokenfold_core::config::{AnalyticsSettings, RetrievalRetention};
+use tokenfold_core::config::{
+    AnalyticsSettings, DEFAULT_RETRIEVAL_GC_INTERVAL_SECS, RetrievalRetention,
+};
 use tokenfold_core::measurement::{
     AuthKind, CompletionState, EventSink, MeasurementEvent, MeasurementReader, MeasurementSpec,
     UsageDisposition, format_event_line, opaque_id, resolve_model,
@@ -132,8 +134,12 @@ pub fn run(config: &ProxyConfig, server: &tiny_http::Server, stopping: &AtomicBo
     let rx = Arc::new(Mutex::new(rx));
     let gc_cancelled = &AtomicBool::new(false);
     let (gc_wake, gc_stop) = mpsc::channel::<()>();
-    let gc_interval =
-        Duration::from_secs(config.retrieval_retention.gc_interval_secs.unwrap_or(3600));
+    let gc_interval = Duration::from_secs(
+        config
+            .retrieval_retention
+            .gc_interval_secs
+            .unwrap_or(DEFAULT_RETRIEVAL_GC_INTERVAL_SECS),
+    );
 
     std::thread::scope(|scope| {
         if !gc_interval.is_zero() {

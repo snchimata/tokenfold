@@ -243,6 +243,11 @@ enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Inspect effective host settings without starting a service.
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
     /// Aggregate ad-hoc `CompressionReport` JSON files and/or the local ledger.
     #[command(hide = true)]
     Stats {
@@ -300,6 +305,12 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// Show proxy startup settings and their sources, with sensitive values omitted.
+    Show,
 }
 
 #[derive(Subcommand)]
@@ -477,6 +488,9 @@ fn main() {
             retrieval_store,
             output,
         ),
+        Command::Config {
+            action: ConfigAction::Show,
+        } => cmd_config_show(&global),
         Command::Mcp {
             action: McpAction::Serve,
         } => mcp::serve(
@@ -2032,6 +2046,31 @@ fn cmd_doctor(global: &GlobalFlags, agent: Option<String>) -> Result<i32, TokenF
         }
     }
     Ok(if config_error.is_some() { 5 } else { 0 })
+}
+
+fn cmd_config_show(global: &GlobalFlags) -> Result<i32, TokenFoldError> {
+    use tokenfold_core::config::proxy::{ProxyArgsError, resolve_proxy_args};
+
+    let mut argv = vec![std::ffi::OsString::from("tokenfold-proxy")];
+    if let Some(config) = &global.config {
+        argv.push("--config".into());
+        argv.push(config.as_os_str().to_owned());
+    }
+    let configuration_error = |error| match error {
+        ProxyArgsError::Config(error) => error,
+        ProxyArgsError::Cli(_) => {
+            TokenFoldError::InvalidInput("could not inspect proxy configuration".into())
+        }
+    };
+    let resolved = resolve_proxy_args(argv).map_err(configuration_error)?;
+    println!(
+        "{}",
+        json_pretty(&serde_json::json!({
+            "scope": "proxy_startup_without_daemon_flags",
+            "proxy": resolved.public_view().map_err(configuration_error)?,
+        }))?
+    );
+    Ok(0)
 }
 
 /// `tokenfold retrieve <hash-or-marker-or-report-path>`.

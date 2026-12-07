@@ -1,0 +1,513 @@
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use clap::{ArgAction, CommandFactory, Parser, error::ErrorKind, parser::ValueSource};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::TokenFoldError;
+use crate::{Preset, Representation};
+
+/// HTTP proxy that compresses provider-shaped JSON requests before forwarding them upstream.
+/// Deliberately a separate binary rather than a `tokenfold` subcommand, so the HTTP server and
+/// its network surface stay out of the CLI.
+#[derive(Parser)]
+#[command(name = "tokenfold-proxy", version, about)]
+pub struct ProxyArgs {
+    /// Read settings from this host-managed config file.
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+    /// Explicit data representation for the compression route and opted-in observations.
+    #[arg(long, default_value = "json")]
+    pub representation: Representation,
+    /// Upstream base URL (e.g. <https://api.openai.com>). Fixed at process start; no request
+    /// header or body field can redirect it (SSRF invariant).
+    #[arg(long)]
+    pub upstream: Option<String>,
+    /// Address to bind. Defaults to loopback; use --allow-non-loopback-bind to change that.
+    #[arg(long, default_value = "127.0.0.1:8787")]
+    pub bind: String,
+    /// Allow a plain http:// upstream (default requires https://).
+    #[arg(long)]
+    pub insecure_upstream: bool,
+    /// Allow binding a non-loopback address.
+    #[arg(long)]
+    pub allow_non_loopback_bind: bool,
+    /// Read the remote-client proxy token from a file instead of TOKENFOLD_PROXY_TOKEN.
+    #[arg(long)]
+    pub token_file: Option<PathBuf>,
+    /// Additional allowed HTTP Host value (repeatable; optional port).
+    #[arg(long = "allowed-host")]
+    pub allowed_hosts: Vec<String>,
+    /// Permit remote clients without a token (only behind a trusted gateway).
+    #[arg(long)]
+    pub allow_unauthenticated_bind: bool,
+    /// Reject request bodies larger than this many bytes.
+    #[arg(long, default_value_t = 100 * 1024 * 1024)]
+    pub max_body_bytes: usize,
+    /// Worker count (default: CPU count clamped to 2-16).
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=256))]
+    pub workers: Option<u16>,
+    /// Pending application requests (default: twice the worker count).
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=1024))]
+    pub queue_capacity: Option<u16>,
+    /// Whole upstream exchange deadline, including SSE body (not an idle timeout).
+    #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=86400))]
+    pub upstream_timeout_secs: u64,
+    /// Drain deadline after a termination signal; forced exit is code 6.
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=300))]
+    pub shutdown_timeout_secs: u64,
+    /// Disable request-body compression (pure passthrough proxy).
+    #[arg(long)]
+    pub no_compress: bool,
+    /// Restrict optional compressors to these comma-separated IDs.
+    #[arg(long, value_delimiter = ',')]
+    pub compressors: Vec<String>,
+    /// Disable these optional compressors, even if allowlisted.
+    #[arg(long, value_delimiter = ',')]
+    pub disable: Vec<String>,
+    #[arg(long, default_value = "balanced")]
+    pub preset: String,
+    #[arg(long)]
+    pub target_tokens: Option<usize>,
+    /// Always rejected: secret redaction cannot be disabled in proxy preset.
+    #[arg(long = "unsafe-disable-redaction", hide = true)]
+    pub unsafe_disable_redaction: bool,
+    /// Retrieval-store backend used by `/v1/retrieve*` and `X-TokenFold-Store-Originals`.
+    #[arg(long, value_parser = ["filesystem", "memory", "sqlite"])]
+    pub retrieval_backend: Option<String>,
+    /// Retrieval-store filesystem root override; defaults to the standard XDG-based path.
+    #[arg(long)]
+    pub retrieval_store_path: Option<PathBuf>,
+    /// How long new originals are retrievable, in seconds.
+    #[arg(long)]
+    pub retrieval_ttl_secs: Option<u64>,
+    /// Maximum stored payload bytes before new writes are refused.
+    #[arg(long)]
+    pub retrieval_max_store_bytes: Option<u64>,
+    /// Seconds between background retrieval-store sweeps (default: 3600; 0 disables).
+    #[arg(long)]
+    pub retrieval_gc_interval_secs: Option<u64>,
+    /// Enable lossless tool-result observation compression on /v1/chat/completions. Off by
+    /// default: it rewrites request bodies, so an operator opts in explicitly.
+    #[arg(long)]
+    pub observations: bool,
+    /// Skip tool results smaller than this many bytes. Below the threshold, re-encoding and
+    /// validation cost more than the compression can save.
+    #[arg(long, default_value_t = 0)]
+    pub observation_min_content_bytes: usize,
+    /// How long a session's committed observations are remembered. After this, a replayed
+    /// session is treated as unknown: no idempotence and no cross-turn claim.
+    #[arg(long, default_value_t = 3600)]
+    pub observation_session_ttl_secs: u64,
+    /// Most sessions tracked at once, so a caller cannot grow the map with session ids.
+    #[arg(long, default_value_t = 4096)]
+    pub observation_max_sessions: usize,
+    /// Persist observation fingerprints across restarts. Host-owned, exclusively locked file.
+    #[arg(long)]
+    pub observation_ledger_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxySource {
+    Flag,
+    Environment,
+    ConfigFile,
+    Default,
+}
+
+pub struct ResolvedProxyArgs {
+    pub args: ProxyArgs,
+    pub sources: BTreeMap<String, ProxySource>,
+}
+
+impl ProxyArgs {
+    pub fn worker_count(&self) -> usize {
+        self.workers.map(usize::from).unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(2)
+                .clamp(2, 16)
+        })
+    }
+
+    pub fn effective_queue_capacity(&self) -> usize {
+        self.queue_capacity
+            .map(usize::from)
+            .unwrap_or_else(|| self.worker_count() * 2)
+    }
+}
+
+impl ResolvedProxyArgs {
+    /// A deliberately allowlisted projection, not serialization of argv, paths or raw TOML.
+    pub fn public_view(&self) -> Result<Value, ProxyArgsError> {
+        let a = &self.args;
+        let source = |id: &str| {
+            self.sources
+                .get(id)
+                .copied()
+                .unwrap_or(ProxySource::Default)
+        };
+        let bind = proxy_bind_address(&a.bind, source("bind"))?;
+        proxy_preset(&a.preset, source("preset"))?;
+        let mut view = serde_json::Map::new();
+        for (id, value) in [
+            ("representation", json!(a.representation)),
+            (
+                "bind",
+                json!({"loopback": bind.ip().to_canonical().is_loopback(), "port": bind.port()}),
+            ),
+            ("insecure_upstream", json!(a.insecure_upstream)),
+            ("allow_non_loopback_bind", json!(a.allow_non_loopback_bind)),
+            (
+                "allow_unauthenticated_bind",
+                json!(a.allow_unauthenticated_bind),
+            ),
+            ("max_body_bytes", json!(a.max_body_bytes)),
+            ("workers", json!(a.worker_count())),
+            ("queue_capacity", json!(a.effective_queue_capacity())),
+            ("upstream_timeout_secs", json!(a.upstream_timeout_secs)),
+            ("shutdown_timeout_secs", json!(a.shutdown_timeout_secs)),
+            ("no_compress", json!(a.no_compress)),
+            ("preset", json!(a.preset.to_ascii_lowercase())),
+            ("target_tokens", json!(a.target_tokens)),
+            (
+                "unsafe_disable_redaction",
+                json!(a.unsafe_disable_redaction),
+            ),
+            (
+                "retrieval_backend",
+                json!(a.retrieval_backend.as_deref().unwrap_or("filesystem")),
+            ),
+            (
+                "retrieval_ttl_secs",
+                json!(
+                    a.retrieval_ttl_secs
+                        .unwrap_or(crate::retrieval_store::DEFAULT_TTL_SECONDS)
+                ),
+            ),
+            (
+                "retrieval_max_store_bytes",
+                json!(a.retrieval_max_store_bytes),
+            ),
+            (
+                "retrieval_gc_interval_secs",
+                json!(
+                    a.retrieval_gc_interval_secs
+                        .unwrap_or(super::DEFAULT_RETRIEVAL_GC_INTERVAL_SECS)
+                ),
+            ),
+            ("observations", json!(a.observations)),
+            (
+                "observation_min_content_bytes",
+                json!(a.observation_min_content_bytes),
+            ),
+            (
+                "observation_session_ttl_secs",
+                json!(a.observation_session_ttl_secs),
+            ),
+            (
+                "observation_max_sessions",
+                json!(a.observation_max_sessions),
+            ),
+        ] {
+            view.insert(id.into(), json!({"value":value,"source":source(id)}));
+        }
+        for (id, configured) in [
+            ("config", source("config") != ProxySource::Default),
+            ("upstream", a.upstream.is_some()),
+            ("token_file", a.token_file.is_some()),
+            ("retrieval_store_path", a.retrieval_store_path.is_some()),
+            (
+                "observation_ledger_path",
+                a.observation_ledger_path.is_some(),
+            ),
+        ] {
+            view.insert(
+                id.into(),
+                json!({"configured":configured,"source":source(id)}),
+            );
+        }
+        for (id, count) in [
+            ("allowed_hosts", a.allowed_hosts.len()),
+            ("compressors", a.compressors.len()),
+            ("disable", a.disable.len()),
+        ] {
+            view.insert(id.into(), json!({"count":count,"source":source(id)}));
+        }
+        Ok(Value::Object(view))
+    }
+}
+
+#[derive(Debug)]
+pub enum ProxyArgsError {
+    Cli(clap::Error),
+    Config(TokenFoldError),
+}
+
+impl ProxyArgsError {
+    fn config(message: impl Into<String>) -> Self {
+        Self::Config(TokenFoldError::ConfigError(message.into()))
+    }
+}
+
+pub fn proxy_bind_address(bind: &str, source: ProxySource) -> Result<SocketAddr, ProxyArgsError> {
+    bind.parse().map_err(|_| {
+        invalid_value(
+            source,
+            "invalid --bind address; expected an IP address and port",
+        )
+    })
+}
+
+pub fn proxy_preset(preset: &str, source: ProxySource) -> Result<Preset, ProxyArgsError> {
+    match preset.to_ascii_lowercase().as_str() {
+        "conservative" => Ok(Preset::Conservative),
+        "balanced" => Ok(Preset::Balanced),
+        "aggressive" => Ok(Preset::Aggressive),
+        _ => Err(invalid_value(
+            source,
+            "invalid --preset; expected conservative, balanced or aggressive",
+        )),
+    }
+}
+
+fn invalid_value(source: ProxySource, message: &'static str) -> ProxyArgsError {
+    if source == ProxySource::Flag {
+        ProxyArgsError::Cli(clap::Error::raw(ErrorKind::InvalidValue, message))
+    } else {
+        ProxyArgsError::config(message)
+    }
+}
+
+/// Apply host settings to the native proxy's existing CLI schema. Only explicitly supplied
+/// flags beat environment and file settings; Clap defaults are applied last.
+pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, ProxyArgsError> {
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct Config {
+        proxy: toml::Table,
+        retrieval: toml::Table,
+    }
+
+    let schema = ProxyArgs::command();
+    let flags = schema
+        .clone()
+        .try_get_matches_from(&argv)
+        .map_err(ProxyArgsError::Cli)?;
+    let config_env = std::env::var_os("TOKENFOLD_PROXY_CONFIG")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let config_path = flags
+        .get_one::<PathBuf>("config")
+        .cloned()
+        .or(config_env.clone());
+    let (file, loaded, _) = super::load::<Config>(config_path.as_deref(), false)
+        .map_err(|_| ProxyArgsError::config("could not read or parse trusted proxy config"))?;
+    let mut proxy = file.proxy;
+    let mut sources = BTreeMap::from([(
+        "config".into(),
+        if flags.get_one::<PathBuf>("config").is_some() {
+            ProxySource::Flag
+        } else if config_env.is_some() || std::env::var_os("TOKENFOLD_CONFIG").is_some() {
+            ProxySource::Environment
+        } else if loaded.is_some() {
+            ProxySource::ConfigFile
+        } else {
+            ProxySource::Default
+        },
+    )]);
+
+    let mut effective = argv.first().cloned().into_iter().collect::<Vec<_>>();
+    for arg in schema.get_arguments() {
+        let id = arg.get_id().as_str();
+        let Some(long) = arg.get_long() else { continue };
+        if matches!(id, "config" | "help" | "version") {
+            continue;
+        }
+        let alias = retrieval_alias(id);
+        let saved = proxy
+            .remove(id)
+            .map(|value| (value, "proxy", id))
+            .or_else(|| {
+                let key = alias?.1;
+                file.retrieval
+                    .get(key)
+                    .cloned()
+                    .map(|value| (value, "retrieval", key))
+            });
+        let source = if flags.value_source(id) == Some(ValueSource::CommandLine) {
+            ProxySource::Flag
+        } else {
+            let variable = format!(
+                "TOKENFOLD_PROXY_{}",
+                long.to_ascii_uppercase().replace('-', "_")
+            );
+            let inherited = nonempty_env(&variable)
+                .map(|value| (&*variable, value))
+                .or_else(|| {
+                    let key = alias?.0;
+                    nonempty_env(key).map(|value| (key, value))
+                });
+            if let Some((key, value)) = inherited {
+                let error = || ProxyArgsError::config(format!("invalid proxy setting in {key}"));
+                let values =
+                    env_values(arg.get_action(), value, numeric_setting(id)).ok_or_else(error)?;
+                extend(&mut effective, long, values);
+                ProxySource::Environment
+            } else if let Some((value, table, key)) = saved {
+                let error = || ProxyArgsError::config(format!("invalid [{table}].{key} setting"));
+                let values =
+                    file_values(arg.get_action(), value, numeric_setting(id)).ok_or_else(error)?;
+                extend(&mut effective, long, values);
+                ProxySource::ConfigFile
+            } else {
+                ProxySource::Default
+            }
+        };
+        sources.insert(id.to_owned(), source);
+    }
+    if !proxy.is_empty() {
+        return Err(ProxyArgsError::config("unknown setting in [proxy]"));
+    }
+    effective.extend(argv.into_iter().skip(1));
+    // Clap errors for inherited values can quote secrets. The explicit argv was already
+    // validated above, so never print the final parser's raw error.
+    let mut args = ProxyArgs::try_parse_from(effective).map_err(|_| {
+        ProxyArgsError::config("invalid proxy option from [proxy] or TOKENFOLD_PROXY_*; see --help")
+    })?;
+    args.config = loaded;
+    for (invalid, id, message) in [
+        (
+            args.allow_unauthenticated_bind && !args.allow_non_loopback_bind,
+            "allow_unauthenticated_bind",
+            "--allow-unauthenticated-bind requires --allow-non-loopback-bind",
+        ),
+        (
+            args.observation_ledger_path.is_some() && !args.observations,
+            "observation_ledger_path",
+            "--observation-ledger-path requires --observations",
+        ),
+    ] {
+        if invalid {
+            return Err(if sources.get(id) == Some(&ProxySource::Flag) {
+                ProxyArgsError::Cli(clap::Error::raw(
+                    ErrorKind::MissingRequiredArgument,
+                    message,
+                ))
+            } else {
+                ProxyArgsError::config(message)
+            });
+        }
+    }
+    Ok(ResolvedProxyArgs { args, sources })
+}
+
+fn nonempty_env(key: &str) -> Option<OsString> {
+    std::env::var_os(key).filter(|value| !value.is_empty())
+}
+
+fn retrieval_alias(id: &str) -> Option<(&'static str, &'static str)> {
+    Some(match id {
+        "retrieval_backend" => ("TOKENFOLD_RETRIEVAL_BACKEND", "backend"),
+        "retrieval_store_path" => ("TOKENFOLD_RETRIEVAL_STORE_PATH", "store_path"),
+        "retrieval_ttl_secs" => ("TOKENFOLD_RETRIEVAL_TTL_SECONDS", "ttl_seconds"),
+        "retrieval_max_store_bytes" => ("TOKENFOLD_RETRIEVAL_MAX_STORE_BYTES", "max_store_bytes"),
+        "retrieval_gc_interval_secs" => {
+            ("TOKENFOLD_RETRIEVAL_GC_INTERVAL_SECS", "gc_interval_secs")
+        }
+        _ => return None,
+    })
+}
+
+enum Values {
+    Switch(bool),
+    Set(Vec<OsString>),
+}
+
+fn numeric_setting(id: &str) -> bool {
+    matches!(
+        id,
+        "max_body_bytes"
+            | "workers"
+            | "queue_capacity"
+            | "upstream_timeout_secs"
+            | "shutdown_timeout_secs"
+            | "target_tokens"
+            | "retrieval_ttl_secs"
+            | "retrieval_max_store_bytes"
+            | "retrieval_gc_interval_secs"
+            | "observation_min_content_bytes"
+            | "observation_session_ttl_secs"
+            | "observation_max_sessions"
+    )
+}
+
+fn env_values(action: &ArgAction, value: OsString, numeric: bool) -> Option<Values> {
+    match action {
+        ArgAction::SetTrue => Some(Values::Switch(
+            super::parse_bool("proxy option", value.to_str()?).ok()?,
+        )),
+        ArgAction::Append => Some(Values::Set(
+            value
+                .to_str()?
+                .split(',')
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(OsString::from)
+                .collect(),
+        )),
+        ArgAction::Set if numeric => {
+            Some(Values::Set(vec![OsString::from(value.to_str()?.trim())]))
+        }
+        ArgAction::Set => Some(Values::Set(vec![value])),
+        _ => None,
+    }
+}
+
+fn file_values(action: &ArgAction, value: toml::Value, numeric: bool) -> Option<Values> {
+    match (action, value) {
+        (ArgAction::SetTrue, toml::Value::Boolean(value)) => Some(Values::Switch(value)),
+        (ArgAction::Set, toml::Value::String(value)) if !numeric => {
+            Some(Values::Set(vec![OsString::from(value)]))
+        }
+        (ArgAction::Set, toml::Value::Integer(value)) if numeric => {
+            Some(Values::Set(vec![OsString::from(value.to_string())]))
+        }
+        (ArgAction::Append, toml::Value::Array(values)) => values
+            .iter()
+            .map(|value| value.as_str().map(OsString::from))
+            .collect::<Option<Vec<_>>>()
+            .map(Values::Set),
+        _ => None,
+    }
+}
+
+fn extend(args: &mut Vec<OsString>, long: &str, values: Values) {
+    match values {
+        Values::Switch(true) => args.push(OsString::from(format!("--{long}"))),
+        Values::Switch(false) => {}
+        // The '=' keeps inherited strings as data, even if they begin with '--'.
+        Values::Set(values) => args.extend(values.iter().map(|value| {
+            let mut arg = OsString::from(format!("--{long}="));
+            arg.push(value);
+            arg
+        })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_body_limit_defaults_to_100_mib() {
+        let cli =
+            ProxyArgs::try_parse_from(["tokenfold-proxy", "--upstream", "https://example.invalid"])
+                .unwrap();
+        assert_eq!(cli.max_body_bytes, 100 * 1024 * 1024);
+    }
+}

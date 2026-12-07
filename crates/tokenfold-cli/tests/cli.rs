@@ -2196,6 +2196,69 @@ fn retrieval_gc_does_not_follow_auto_discovered_project_settings() {
 }
 
 #[test]
+fn config_show_reports_proxy_value_sources_without_exposing_paths_or_credentials() {
+    let config = unique_temp_dir("effective_proxy_config").with_extension("toml");
+    let upstream = "https://example-user:keep-this-out-of-output@example.invalid/private";
+    let token_file = "E:/fixture-private/token.path";
+    std::fs::write(
+        &config,
+        format!("[proxy]\nupstream = {upstream:?}\ntoken_file = {token_file:?}\nmax_body_bytes = 50\nretrieval_ttl_secs = 120\nno_compress = true\nretrieval_store_path = \"--allow-non-loopback-bind\"\n"),
+    ).unwrap();
+    let result = Command::new(bin())
+        .arg("--config")
+        .arg(&config)
+        .args(["config", "show"])
+        .env("TOKENFOLD_PROXY_WORKERS", "3")
+        .env("TOKENFOLD_PROXY_NO_COMPRESS", "false")
+        .env("TOKENFOLD_RETRIEVAL_TTL_SECONDS", " 240 ")
+        .env_remove("TOKENFOLD_PROXY_RETRIEVAL_TTL_SECS")
+        .env_remove("TOKENFOLD_PROXY_MAX_BODY_BYTES")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(
+        !text.contains("keep-this-out-of-output")
+            && !text.contains("fixture-private")
+            && !text.contains("effective_proxy_config")
+    );
+    let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        report["proxy"]["workers"],
+        serde_json::json!({"value":3,"source":"environment"})
+    );
+    assert_eq!(
+        report["proxy"]["max_body_bytes"],
+        serde_json::json!({"value":50,"source":"config_file"})
+    );
+    assert_eq!(
+        report["proxy"]["retrieval_ttl_secs"],
+        serde_json::json!({"value":240,"source":"environment"})
+    );
+    assert_eq!(
+        report["proxy"]["upstream"],
+        serde_json::json!({"configured":true,"source":"config_file"})
+    );
+    assert_eq!(
+        report["proxy"]["no_compress"],
+        serde_json::json!({"value":false,"source":"environment"})
+    );
+    assert_eq!(
+        report["proxy"]["allow_non_loopback_bind"],
+        serde_json::json!({"value":false,"source":"default"})
+    );
+    assert_eq!(
+        report["proxy"]["retrieval_store_path"],
+        serde_json::json!({"configured":true,"source":"config_file"})
+    );
+    std::fs::remove_file(config).unwrap();
+}
+
+#[test]
 fn v2_missing_retrieval_reference_exits_eight() {
     let out = Command::new(bin())
         .args(["retrieve", &"a".repeat(64)])

@@ -18,6 +18,9 @@
   GC removes expired bytes while retaining a bounded, metadata-only expiry record.
 - Use a shared retrieval store across proxy requests, with host-controlled TTL, quota,
   and periodic cleanup that skips a busy store.
+- Resolve proxy startup settings from CLI flags, environment twins and trusted `[proxy]`
+  TOML. Inspect their sources without printing credentials or private paths with
+  `tokenfold config show`.
 - Validate proxy request targets before routing and reject invalid upstream base URLs at startup.
 - Return upstream error and redirect responses without following redirects, and record
   the original HTTP status in measurement events (schema 1.1; readers accept 1.x).

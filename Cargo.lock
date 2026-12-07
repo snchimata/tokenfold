@@ -1393,6 +1393,7 @@ dependencies = [
 name = "tokenfold-core"
 version = "0.6.2"
 dependencies = [
+ "clap",
  "proptest",
  "regex",
  "serde",
@@ -1439,7 +1440,6 @@ dependencies = [
 name = "tokenfold-proxy"
 version = "0.6.2"
 dependencies = [
- "clap",
  "ctrlc",
  "serde",
  "serde_json",

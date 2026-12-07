@@ -11,6 +11,7 @@ keywords = ["llm", "tokenizer", "compression", "tiktoken", "token-optimization"]
 categories = ["compression", "text-processing"]
 
 [dependencies]
+clap = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -26,6 +27,7 @@ proptest = { workspace = true }
 [features]
 default = ["tiktoken"]
 tiktoken = ["dep:tiktoken-rs"]
+proxy-config = ["dep:clap"]
 
 [[bench]]
 name = "compression_bench"
