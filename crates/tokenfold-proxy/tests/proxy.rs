@@ -1390,6 +1390,71 @@ fn chat_request(model: &str, stream: bool) -> Vec<u8> {
 }
 
 #[test]
+fn proxy_omits_accept_encoding_and_measures_nested_stream_usage() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(&format!("http://{}", upstream.server_addr()), &[]);
+    let stream = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11,\"cache_read_input_tokens\":9,\"cache_creation_input_tokens\":3}}}\n\n";
+    let handled = thread::spawn(move || {
+        let request = upstream
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let encoding = request
+            .headers()
+            .iter()
+            .find(|header| header.field.equiv("Accept-Encoding"))
+            .map(|header| header.value.as_str().to_owned());
+        request
+            .respond(
+                Response::from_string(stream)
+                    .with_header(Header::from_bytes("Content-Type", "text/event-stream").unwrap()),
+            )
+            .unwrap();
+        encoding
+    });
+    let response = ureq::get(proxy.url("/v1/messages"))
+        .header("Accept-Encoding", "gzip, br")
+        .call()
+        .unwrap();
+    assert_eq!(body_text(response), stream);
+    assert_eq!(handled.join().unwrap(), None);
+    let events = wait_for_events(&proxy, 1);
+    assert_eq!(events.len(), 1);
+    let usage = serde_json::to_value(events[0].provider_usage.unwrap()).unwrap();
+    assert_eq!(usage["cache_read_tokens"], 9);
+    assert_eq!(usage["cache_write_tokens"], 3);
+}
+
+#[test]
+fn proxy_does_not_scan_a_content_encoded_response_for_usage() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(&format!("http://{}", upstream.server_addr()), &[]);
+    // Even bytes that resemble JSON must not be interpreted under an unknown coding.
+    let body = r#"{"usage":{"total_tokens":37}}"#;
+    let handled = thread::spawn(move || {
+        let request = upstream
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        request
+            .respond(
+                Response::from_string(body)
+                    .with_header(Header::from_bytes("Content-Encoding", "test-coding").unwrap()),
+            )
+            .unwrap();
+    });
+    let response = ureq::get(proxy.url("/v1/models")).call().unwrap();
+    assert_eq!(response.headers()["content-encoding"], "test-coding");
+    assert_eq!(body_text(response), body);
+    handled.join().unwrap();
+    let events = wait_for_events(&proxy, 1);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].completion, CompletionState::Completed);
+    assert_eq!(events[0].usage_disposition, UsageDisposition::Absent);
+    assert_eq!(events[0].provider_usage, None);
+}
+
+#[test]
 fn streamed_sse_usage_emits_exactly_one_measurement_event() {
     let upstream_addr = spawn_sse_upstream(vec![
         "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",

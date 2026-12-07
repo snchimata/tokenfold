@@ -1,0 +1,11 @@
+{
+  "schema_version": "1.9",
+  "request_id": "tc-future",
+  "attempt": 1,
+  "model": { "known": { "model": "gpt-4o", "tokenizer": "o200k_base", "future_detail": true } },
+  "provider_usage": { "prompt_tokens": 9, "cache_read_tokens": 2, "future_count": 2 },
+  "usage_disposition": "reported",
+  "completion": "completed",
+  "upstream_status": 200,
+  "future_optional": true
+}

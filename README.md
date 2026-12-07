@@ -281,6 +281,8 @@ SSE responses stream through unbuffered with a whole-exchange
 and `Retry-After` header without following redirects. It buffers ordinary responses
 with a known length up to 1 MiB and streams larger responses. A transport failure
 before sending response headers returns an `error` JSON message with status 502 or 504.
+The proxy omits `Accept-Encoding` from upstream requests. If an upstream still
+returns encoded content, the proxy forwards it unchanged and omits usage measurement.
 
 Every forwarded request also emits exactly one measurement event on stderr, as
 a single JSON line (`tokenfold.measurement {...}`, schema 1.1 from
@@ -291,8 +293,12 @@ provider's own `usage` when it reports any (streamed SSE or buffered JSON,
 merged snapshot by snapshot), a signed local-versus-provider delta, and how the
 attempt ended. `completion: completed` describes the transfer, not whether the provider returned
 a success status. `upstream_status` is omitted if the proxy never received a response.
-A provider that reports no usage, or a body
-whose usage cannot be read cleanly, records `usage_disposition: absent|malformed|oversized` with a
+When reported, cache reads, cache writes (including Anthropic's one-hour subtotal),
+and reasoning tokens appear as separate counters. These do not change existing
+prompt, completion, or total counts. For Anthropic, the reported prompt count is
+uncached input, so the local delta is not a comparison against full provider input.
+A provider that reports no usage, or a body whose usage
+cannot be read cleanly, records `usage_disposition: absent|malformed|oversized` with a
 `null` count rather than a zero -- and never changes what is forwarded.
 
 </details>

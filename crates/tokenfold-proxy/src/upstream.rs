@@ -14,6 +14,7 @@ pub fn agent(timeout: Duration) -> ureq::Agent {
         .timeout_global(Some(timeout))
         .http_status_as_error(false)
         .max_redirects(0)
+        .accept_encoding(ureq::config::AutoHeaderValue::None)
         .build()
         .into()
 }

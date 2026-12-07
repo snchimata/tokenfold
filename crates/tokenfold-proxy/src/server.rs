@@ -706,7 +706,7 @@ fn with_headers<B>(
 ) -> ureq::RequestBuilder<B> {
     for header in headers {
         let name = header.field.as_str().as_str();
-        if should_forward_header(name) {
+        if should_forward_header(name) && !name.eq_ignore_ascii_case("accept-encoding") {
             builder = builder.header(name, header.value.as_str());
         }
     }
@@ -734,6 +734,17 @@ fn build_upstream_response(
         .and_then(|len| usize::try_from(len).ok());
     let is_streaming = content_type.contains("text/event-stream")
         || content_length.is_none_or(|len| len > MAX_BUFFERED_RESPONSE_BYTES);
+    let encoded = response
+        .headers()
+        .get_all("content-encoding")
+        .iter()
+        .any(|value| {
+            value.to_str().map_or(true, |value| {
+                value
+                    .split(',')
+                    .any(|encoding| !encoding.trim().eq_ignore_ascii_case("identity"))
+            })
+        });
 
     let mut out_headers: Vec<Header> = response
         .headers()
@@ -754,11 +765,13 @@ fn build_upstream_response(
     let body = response.into_body();
     // Every byte below is forwarded exactly as received: the measuring reader observes the stream
     // in passing and emits one terminal event when it ends, errors, or is abandoned.
-    let mut measured: BodyReader = Box::new(MeasurementReader::new(
-        crate::upstream::body_reader(body),
-        spec,
-        measurement_sink(),
-    ));
+    let measured =
+        MeasurementReader::new(crate::upstream::body_reader(body), spec, measurement_sink());
+    let mut measured: BodyReader = Box::new(if encoded {
+        measured.without_usage_scan()
+    } else {
+        measured
+    });
     if is_streaming {
         (
             status,

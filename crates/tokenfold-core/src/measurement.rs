@@ -79,8 +79,7 @@ impl CompletionState {
 pub enum UsageDisposition {
     /// At least one usage snapshot was seen and the whole body was scanned cleanly.
     Reported,
-    /// The body was scanned cleanly and carried no usage (e.g. streaming without
-    /// `stream_options.include_usage`).
+    /// No readable usage (e.g. no usage in the response, or scanning disabled for encoded bytes).
     Absent,
     /// A payload was unparseable, or its `usage` was present but unusable.
     Malformed,
@@ -140,10 +139,22 @@ pub struct ProviderUsage {
     pub prompt_tokens: Option<usize>,
     pub completion_tokens: Option<usize>,
     pub total_tokens: Option<usize>,
+    /// Input tokens read from a cache when the provider reports them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<usize>,
+    /// All input tokens written to a cache, including any one-hour writes below.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h_tokens: Option<usize>,
+    /// Reasoning tokens reported separately; not additional output tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<usize>,
 }
 
 impl ProviderUsage {
-    /// The provider's own total, or the sum of its two parts when it reported both.
+    /// The provider's own total, or prompt plus completion when it reported both. This fallback
+    /// preserves the source counts; it excludes separate cache components for Anthropic.
     pub fn total(&self) -> Option<usize> {
         self.total_tokens
             .or_else(|| Some(self.prompt_tokens? + self.completion_tokens?))
@@ -152,15 +163,13 @@ impl ProviderUsage {
     /// Folds a later cumulative snapshot over an earlier one, field by field. Overwriting (rather
     /// than accumulating) is what stops a repeated snapshot from being counted twice.
     fn merge(&mut self, later: ProviderUsage) {
-        if later.prompt_tokens.is_some() {
-            self.prompt_tokens = later.prompt_tokens;
-        }
-        if later.completion_tokens.is_some() {
-            self.completion_tokens = later.completion_tokens;
-        }
-        if later.total_tokens.is_some() {
-            self.total_tokens = later.total_tokens;
-        }
+        self.prompt_tokens = later.prompt_tokens.or(self.prompt_tokens);
+        self.completion_tokens = later.completion_tokens.or(self.completion_tokens);
+        self.total_tokens = later.total_tokens.or(self.total_tokens);
+        self.cache_read_tokens = later.cache_read_tokens.or(self.cache_read_tokens);
+        self.cache_write_tokens = later.cache_write_tokens.or(self.cache_write_tokens);
+        self.cache_write_1h_tokens = later.cache_write_1h_tokens.or(self.cache_write_1h_tokens);
+        self.reasoning_tokens = later.reasoning_tokens.or(self.reasoning_tokens);
     }
 }
 
@@ -438,8 +447,16 @@ impl UsageScanner {
     }
 
     fn read_usage(&mut self, value: &Value) {
-        match value.get("usage") {
-            None | Some(Value::Null) => {
+        let raw = [
+            value.get("usage"),
+            value.pointer("/message/usage"),
+            value.pointer("/response/usage"),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|usage| !usage.is_null());
+        match raw {
+            None => {
                 // No nested object: the object itself may be the usage, as in Ollama's
                 // non-streaming chat (`prompt_eval_count`/`eval_count` at the top level).
                 // Anything else is a chunk without usage — ignored, never malformed.
@@ -479,22 +496,37 @@ impl UsageScanner {
 /// prompt/completion equivalent. `None` means the value cannot be accounted for (wrong type, or
 /// none of the known counters), which the caller treats as malformed.
 fn usage_from_json(raw: &Value) -> Option<ProviderUsage> {
-    let object = raw.as_object()?;
-    let counter = |keys: &[&str]| {
-        keys.iter()
-            .find_map(|key| object.get(*key).and_then(Value::as_u64))
-            .map(|value| value as usize)
+    raw.as_object()?;
+    let counter = |keys: &[&str]| keys.iter().find_map(|key| token_count(raw, key));
+    let detail = |groups: &[&str], key| {
+        groups
+            .iter()
+            .find_map(|group| token_count(raw.get(*group)?, key))
     };
+    let input_details = ["prompt_tokens_details", "input_tokens_details"];
     let usage = ProviderUsage {
         prompt_tokens: counter(&["prompt_tokens", "input_tokens", "prompt_eval_count"]),
         completion_tokens: counter(&["completion_tokens", "output_tokens", "eval_count"]),
         total_tokens: counter(&["total_tokens"]),
+        cache_read_tokens: token_count(raw, "cache_read_input_tokens")
+            .or_else(|| detail(&input_details, "cached_tokens")),
+        cache_write_tokens: token_count(raw, "cache_creation_input_tokens")
+            .or_else(|| detail(&input_details, "cache_write_tokens")),
+        cache_write_1h_tokens: detail(&["cache_creation"], "ephemeral_1h_input_tokens"),
+        reasoning_tokens: detail(
+            &["completion_tokens_details", "output_tokens_details"],
+            "reasoning_tokens",
+        ),
     };
     if usage == ProviderUsage::default() {
         None
     } else {
         Some(usage)
     }
+}
+
+fn token_count(value: &Value, key: &str) -> Option<usize> {
+    usize::try_from(value.get(key)?.as_u64()?).ok()
 }
 
 fn trim_ascii(bytes: &[u8]) -> &[u8] {
@@ -519,7 +551,7 @@ pub struct MeasurementReader<R: Read> {
     inner: R,
     spec: MeasurementSpec,
     sink: EventSink,
-    scanner: UsageScanner,
+    scanner: Option<UsageScanner>,
     emitted: bool,
 }
 
@@ -529,9 +561,15 @@ impl<R: Read> MeasurementReader<R> {
             inner,
             spec,
             sink,
-            scanner: UsageScanner::default(),
+            scanner: Some(UsageScanner::default()),
             emitted: false,
         }
+    }
+
+    /// Keep transfer telemetry and forward bytes, but do not interpret them as usage data.
+    pub fn without_usage_scan(mut self) -> Self {
+        self.scanner = None;
+        self
     }
 
     fn emit(&mut self, completion: CompletionState) {
@@ -539,8 +577,13 @@ impl<R: Read> MeasurementReader<R> {
             return;
         }
         self.emitted = true;
-        self.scanner.finish();
-        let (disposition, usage) = self.scanner.outcome();
+        let (disposition, usage) =
+            self.scanner
+                .as_mut()
+                .map_or((UsageDisposition::Absent, None), |scanner| {
+                    scanner.finish();
+                    scanner.outcome()
+                });
         (self.sink)(self.spec.finish(completion, usage, disposition));
     }
 }
@@ -553,7 +596,9 @@ impl<R: Read> Read for MeasurementReader<R> {
                 Ok(0)
             }
             Ok(read) => {
-                self.scanner.push(&buf[..read]);
+                if let Some(scanner) = &mut self.scanner {
+                    scanner.push(&buf[..read]);
+                }
                 Ok(read)
             }
             Err(error) => {
@@ -654,10 +699,12 @@ mod tests {
         assert_eq!(event.request_id, "old");
         assert!(serde_json::to_value(event).unwrap()["upstream_status"].is_null());
 
-        let future = r#"{"schema_version":"1.9","request_id":"new","attempt":1,"model":{"known":{"model":"gpt-4o","tokenizer":"o200k_base","future_detail":true}},"provider_usage":{"prompt_tokens":9,"future_count":2},"usage_disposition":"reported","completion":"completed","upstream_status":429,"future_optional":true}"#;
+        let future = include_str!("../../../tests/fixtures/measurement_event_v1_9.json");
         let event = parse_event(future).unwrap();
-        assert_eq!(event.provider_usage.unwrap().prompt_tokens, Some(9));
-        assert_eq!(serde_json::to_value(event).unwrap()["upstream_status"], 429);
+        let usage = event.provider_usage.unwrap();
+        assert_eq!(usage.prompt_tokens, Some(9));
+        assert_eq!(usage.cache_read_tokens, Some(2));
+        assert_eq!(event.upstream_status, Some(200));
 
         for version in ["1.", "1.9.0", "2.0"] {
             assert!(parse_event(&legacy.replace("1.0", version)).is_err());
@@ -667,24 +714,27 @@ mod tests {
     #[test]
     fn writes_only_documented_measurement_fields() {
         let mut spec = spec();
-        spec.upstream_status = Some(429);
-        let line = format_event_line(&spec.finish(
-            CompletionState::Completed,
-            None,
-            UsageDisposition::Absent,
+        spec.upstream_status = Some(200);
+        let body = br#"{"usage":{"input_tokens":11,"output_tokens":7,"cache_read_input_tokens":5,"cache_creation_input_tokens":10,"cache_creation":{"ephemeral_1h_input_tokens":7}}}"#;
+        let (_, events) = forward(body, spec);
+        let line = format_event_line(&events[0]).unwrap();
+        let json = line.strip_prefix("tokenfold.measurement ").unwrap();
+        let fixture = include_str!("../../../tests/fixtures/measurement_event_v1_1.json");
+        assert_eq!(parse_event(fixture).unwrap(), events[0]);
+        let expected: Value = serde_json::from_str(fixture).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(json).unwrap(), expected);
+        let schema: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/measurement_event_v1_1.schema.json"
         ))
         .unwrap();
-        let json = line.strip_prefix("tokenfold.measurement ").unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(json).unwrap(),
-            serde_json::json!({
-                "schema_version": "1.1", "request_id": "tc-test", "session_id": null,
-                "attempt": 1, "model": null, "policy_revision": null, "estimator": null,
-                "local_before_tokens": null, "local_after_tokens": null, "local_transform_micros": null,
-                "provider_usage": null, "usage_disposition": "absent", "provider_delta_tokens": null,
-                "completion": "completed", "upstream_status": 429
-            })
-        );
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(schema["properties"]["schema_version"]["const"], "1.1");
+        for key in expected.as_object().unwrap().keys() {
+            assert!(
+                !schema["properties"][key].is_null(),
+                "undocumented field {key}"
+            );
+        }
     }
 
     #[test]
@@ -783,8 +833,9 @@ mod tests {
     fn fragmented_sse_usage_is_found_and_every_byte_is_forwarded() {
         let body = concat!(
             "event: message_start\r\n",
-            "data: {\"type\":\"message_start\",\"usage\":{\"input_tokens\":11}}\r\n\r\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11,\"output_tokens\":1,\"cache_read_input_tokens\":5,\"cache_creation_input_tokens\":10,\"cache_creation\":{\"ephemeral_1h_input_tokens\":7,\"ephemeral_5m_input_tokens\":3}}}}\r\n\r\n",
             ": keep-alive\n\n",
+            "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n",
             "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n",
             "data: [DONE]\n\n"
         );
@@ -801,12 +852,38 @@ mod tests {
         assert_eq!(events[0].completion, CompletionState::Completed);
         assert_eq!(events[0].usage_disposition, UsageDisposition::Reported);
         assert_eq!(
-            events[0].provider_usage.unwrap(),
-            ProviderUsage {
-                prompt_tokens: Some(11),
-                completion_tokens: Some(7),
-                total_tokens: None
-            }
+            serde_json::to_value(events[0].provider_usage.unwrap()).unwrap(),
+            serde_json::json!({"prompt_tokens":11,"completion_tokens":7,"total_tokens":null,"cache_read_tokens":5,"cache_write_tokens":10,"cache_write_1h_tokens":7})
+        );
+    }
+
+    #[test]
+    fn responses_usage_reports_cache_and_reasoning_without_changing_totals() {
+        let body = concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"usage\":null}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":18,\"output_tokens\":7,\"total_tokens\":25,\"input_tokens_details\":{\"cached_tokens\":10,\"cache_write_tokens\":2},\"output_tokens_details\":{\"reasoning_tokens\":4}}}}\n\n",
+        );
+        let (forwarded, events) = forward(body.as_bytes(), spec());
+        assert_eq!(forwarded, body.as_bytes());
+        let usage = events[0].provider_usage.unwrap();
+        assert_eq!(usage.total(), Some(25));
+        assert_eq!(
+            serde_json::to_value(usage).unwrap(),
+            serde_json::json!({
+                "prompt_tokens":18,"completion_tokens":7,"total_tokens":25,"cache_read_tokens":10,"cache_write_tokens":2,"reasoning_tokens":4
+            })
+        );
+    }
+
+    #[test]
+    fn chat_usage_preserves_reported_zero_and_omits_unreported_fields() {
+        let body = br#"{"usage":{"prompt_tokens":13,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":2}}}"#;
+        let (_, events) = forward(body, spec());
+        assert_eq!(
+            serde_json::to_value(events[0].provider_usage.unwrap()).unwrap(),
+            serde_json::json!({
+                "prompt_tokens":13,"completion_tokens":5,"total_tokens":null,"cache_read_tokens":0,"reasoning_tokens":2
+            })
         );
     }
 
