@@ -7,5 +7,6 @@
   "usage_disposition": "reported",
   "completion": "completed",
   "upstream_status": 200,
+  "auth_kind": "future_kind",
   "future_optional": true
 }

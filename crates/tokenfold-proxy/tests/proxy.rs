@@ -1313,6 +1313,73 @@ fn body_text(mut response: ureq::http::Response<ureq::Body>) -> String {
 }
 
 #[test]
+fn provider_attempt_events_record_credential_kind_without_values() {
+    type Case = (&'static str, &'static [(&'static str, &'static str)]);
+    const CASES: &[Case] = &[
+        ("none", &[]),
+        ("bearer", &[("Authorization", "bEaReR sample-bearer-value")]),
+        ("basic", &[("Authorization", "Basic dXNlcjpwYXNz")]),
+        ("api_key", &[("X-Api-Key", "sample-x-api-key-value")]),
+        ("api_key", &[("Api-Key", "sample-api-key-value")]),
+        ("api_key", &[("X-Goog-Api-Key", "sample-google-key-value")]),
+        (
+            "other",
+            &[("Authorization", "SamplePrivateScheme sample-opaque-value")],
+        ),
+        (
+            "multiple",
+            &[
+                ("Authorization", "Bearer sample-multi-bearer"),
+                ("X-Api-Key", "sample-multi-key"),
+            ],
+        ),
+    ];
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{}", upstream.server_addr()),
+        &[],
+        &[("TOKENFOLD_PROXY_TOKEN", "sample-proxy-only-value")],
+    );
+    let provider = thread::spawn(move || {
+        for (_, credentials) in CASES {
+            let request = upstream
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            for &(name, expected) in *credentials {
+                let header = request
+                    .headers()
+                    .iter()
+                    .find(|header| header.field.as_str().as_str().eq_ignore_ascii_case(name));
+                assert_eq!(header.map(|h| h.value.as_str()), Some(expected));
+            }
+            request.respond(Response::from_string("ok")).unwrap();
+        }
+    });
+    for (_, credentials) in CASES {
+        let mut request = ureq::get(proxy.url("/v1/models"))
+            .header("X-TokenFold-Proxy-Token", "sample-proxy-only-value");
+        for &(name, value) in *credentials {
+            request = request.header(name, value);
+        }
+        assert_eq!(body_text(request.call().unwrap()), "ok");
+    }
+    provider.join().unwrap();
+    let events = wait_for_events(&proxy, CASES.len());
+    assert_eq!(events.len(), CASES.len());
+    for (event, (expected, _)) in events.into_iter().zip(CASES) {
+        assert_eq!(serde_json::to_value(event).unwrap()["auth_kind"], *expected);
+    }
+    let stderr = proxy.stderr_snapshot();
+    for forbidden in ["sample-", "dXNlcjpwYXNz", "SamplePrivateScheme"] {
+        assert!(
+            !stderr.contains(forbidden),
+            "credential text reached stderr"
+        );
+    }
+}
+
+#[test]
 fn upstream_http_errors_preserve_status_body_and_retry_after() {
     let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let proxy = ProxyProcess::start(&format!("http://{}", upstream.server_addr()), &[]);

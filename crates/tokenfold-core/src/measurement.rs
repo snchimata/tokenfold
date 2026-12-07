@@ -58,6 +58,19 @@ pub enum CompletionState {
     Failed,
 }
 
+/// Provider credential headers observed on an attempt, not an authentication result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthKind {
+    None,
+    Bearer,
+    Basic,
+    ApiKey,
+    Multiple,
+    #[serde(other)]
+    Other,
+}
+
 impl CompletionState {
     /// Maps a transport read error onto the attempt's terminal state.
     fn from_read_error(error: &std::io::Error) -> Self {
@@ -192,6 +205,8 @@ pub struct MeasurementSpec {
     pub local_after_tokens: Option<usize>,
     pub local_transform_micros: Option<u64>,
     pub upstream_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_kind: Option<AuthKind>,
 }
 
 impl MeasurementSpec {
@@ -207,6 +222,7 @@ impl MeasurementSpec {
             local_after_tokens: None,
             local_transform_micros: None,
             upstream_status: None,
+            auth_kind: None,
         }
     }
 
@@ -238,6 +254,7 @@ impl MeasurementSpec {
             provider_delta_tokens,
             completion,
             upstream_status: self.upstream_status,
+            auth_kind: self.auth_kind,
         }
     }
 }
@@ -268,6 +285,9 @@ pub struct MeasurementEvent {
     /// Original HTTP response status. Omitted if the attempt never received a response.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upstream_status: Option<u16>,
+    /// Fixed label only; absent for older events and surfaces without provider header metadata.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_kind: Option<AuthKind>,
 }
 
 /// Derives an opaque, stable session key from a caller-supplied identifier: 16 hex characters of
@@ -697,6 +717,7 @@ mod tests {
         let legacy = r#"{"schema_version":"1.0","request_id":"old","attempt":1,"usage_disposition":"absent","completion":"failed"}"#;
         let event = parse_event(legacy).unwrap();
         assert_eq!(event.request_id, "old");
+        assert_eq!(event.auth_kind, None);
         assert!(serde_json::to_value(event).unwrap()["upstream_status"].is_null());
 
         let future = include_str!("../../../tests/fixtures/measurement_event_v1_9.json");
@@ -705,6 +726,7 @@ mod tests {
         assert_eq!(usage.prompt_tokens, Some(9));
         assert_eq!(usage.cache_read_tokens, Some(2));
         assert_eq!(event.upstream_status, Some(200));
+        assert_eq!(event.auth_kind, Some(AuthKind::Other));
 
         for version in ["1.", "1.9.0", "2.0"] {
             assert!(parse_event(&legacy.replace("1.0", version)).is_err());
@@ -715,6 +737,7 @@ mod tests {
     fn writes_only_documented_measurement_fields() {
         let mut spec = spec();
         spec.upstream_status = Some(200);
+        spec.auth_kind = Some(AuthKind::Bearer);
         let body = br#"{"usage":{"input_tokens":11,"output_tokens":7,"cache_read_input_tokens":5,"cache_creation_input_tokens":10,"cache_creation":{"ephemeral_1h_input_tokens":7}}}"#;
         let (_, events) = forward(body, spec);
         let line = format_event_line(&events[0]).unwrap();

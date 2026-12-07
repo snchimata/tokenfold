@@ -309,6 +309,10 @@ provider's own `usage` when it reports any (streamed SSE or buffered JSON,
 merged snapshot by snapshot), a signed local-versus-provider delta, and how the
 attempt ended. `completion: completed` describes the transfer, not whether the provider returned
 a success status. `upstream_status` is omitted if the proxy never received a response.
+`auth_kind` records only the kind of provider credential header seen: `none`,
+`bearer`, `basic`, `api_key`, `multiple`, or `other`. It does not include values,
+query credentials, or the proxy's own access token, and does not indicate whether
+the provider accepted the credential.
 When reported, cache reads, cache writes (including Anthropic's one-hour subtotal),
 and reasoning tokens appear as separate counters. These do not change existing
 prompt, completion, or total counts. For Anthropic, the reported prompt count is

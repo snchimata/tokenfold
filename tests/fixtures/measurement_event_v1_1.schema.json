@@ -24,7 +24,8 @@
     "usage_disposition": { "enum": ["reported", "absent", "malformed", "oversized"] },
     "provider_delta_tokens": { "type": ["integer", "null"] },
     "completion": { "enum": ["completed", "timed_out", "cancelled", "failed"] },
-    "upstream_status": { "type": "integer", "minimum": 100, "maximum": 999 }
+    "upstream_status": { "type": "integer", "minimum": 100, "maximum": 999 },
+    "auth_kind": { "enum": ["none", "bearer", "basic", "api_key", "multiple", "other"] }
   },
   "$defs": {
     "count": { "type": "integer", "minimum": 0 },

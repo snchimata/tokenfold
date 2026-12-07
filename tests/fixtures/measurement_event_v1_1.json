@@ -20,5 +20,6 @@
   "usage_disposition": "reported",
   "provider_delta_tokens": null,
   "completion": "completed",
-  "upstream_status": 200
+  "upstream_status": 200,
+  "auth_kind": "bearer"
 }

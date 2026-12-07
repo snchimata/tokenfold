@@ -27,7 +27,7 @@ use tokenfold_adapters::session::SessionLedger;
 use tokenfold_core::budget::CompressionPolicyBuilder;
 use tokenfold_core::config::AnalyticsSettings;
 use tokenfold_core::measurement::{
-    CompletionState, EventSink, MeasurementEvent, MeasurementReader, MeasurementSpec,
+    AuthKind, CompletionState, EventSink, MeasurementEvent, MeasurementReader, MeasurementSpec,
     UsageDisposition, format_event_line, opaque_id, resolve_model,
 };
 use tokenfold_core::report::{CompressionReport, TransformStatus};
@@ -737,6 +737,7 @@ fn measurement_spec(
     // The session id is caller-supplied and hashed before it is recorded; the raw value never
     // reaches a log line, and `x-tokenfold-*` headers are never forwarded upstream.
     spec.session_id = header_value(headers, "x-tokenfold-session-id").map(opaque_id);
+    spec.auth_kind = Some(provider_auth_kind(headers));
     spec.model = model.map(resolve_model);
     spec.estimator = report.map(|report| report.estimator.clone());
     if let Some(run) = observation {
@@ -760,6 +761,30 @@ fn measurement_spec(
     }
     spec.local_transform_micros = transform_micros;
     spec
+}
+
+fn provider_auth_kind(headers: &[Header]) -> AuthKind {
+    let mut kinds = headers.iter().filter_map(|header| {
+        if header.field.equiv("Authorization") {
+            let scheme = header.value.as_str().split_ascii_whitespace().next();
+            Some(match scheme {
+                Some(s) if s.eq_ignore_ascii_case("Bearer") => AuthKind::Bearer,
+                Some(s) if s.eq_ignore_ascii_case("Basic") => AuthKind::Basic,
+                _ => AuthKind::Other,
+            })
+        } else if ["X-Api-Key", "Api-Key", "X-Goog-Api-Key"]
+            .iter()
+            .any(|name| header.field.equiv(name))
+        {
+            Some(AuthKind::ApiKey)
+        } else {
+            None
+        }
+    });
+    match (kinds.next(), kinds.next()) {
+        (_, Some(_)) => AuthKind::Multiple,
+        (first, None) => first.unwrap_or(AuthKind::None),
+    }
 }
 
 /// What one observation pass did, kept only long enough to label its measurement event.
