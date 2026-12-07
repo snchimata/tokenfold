@@ -4,7 +4,11 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, de::DeserializeOwned};
 
-use crate::{TokenFoldError, budget::SizeThresholds, stats::LedgerStore};
+use crate::{
+    TokenFoldError,
+    budget::{RolePolicy, SizeThresholds},
+    stats::LedgerStore,
+};
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -27,6 +31,8 @@ pub struct PolicySection {
     pub deadline_ms: Option<u64>,
     #[serde(flatten)]
     pub thresholds: SizeThresholds,
+    #[serde(flatten)]
+    pub role_policy: RolePolicy,
 }
 
 impl PolicySection {

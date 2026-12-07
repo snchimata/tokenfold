@@ -54,6 +54,7 @@ use crate::session::SessionLedger;
 use crate::{AdapterFormat, verify_shape_parity};
 
 mod provider;
+mod roles;
 
 /// The only route this increment activates. Anything else is forwarded untouched rather than
 /// guessed at: a wrong guess here means rewriting a request shape nobody validated.
@@ -135,12 +136,15 @@ struct Eligible<'a> {
     wire: &'a str,
     content: &'a str,
     object: bool,
+    role_format: Option<InputFormat>,
 }
 
 #[derive(Deserialize)]
 struct RawChat<'a> {
     #[serde(borrow)]
     messages: Vec<RawMessage<'a>>,
+    #[serde(borrow)]
+    system: Option<&'a RawValue>,
 }
 
 /// Borrow the exact spelling of each content value. Serde's struct visitor also
@@ -260,9 +264,15 @@ pub fn compress_observations_in_session(
                 _ => false,
             }
     };
-    let eligible = match format {
+    let role_units =
+        compression.role_policy.compress_system || compression.role_policy.compress_user_messages;
+    let mut eligible = match format {
         AdapterFormat::OpenAiResponses => {
-            if !baseline["input"].is_array() {
+            if !baseline["input"].is_array()
+                && !(role_units
+                    && (baseline["input"].is_string()
+                        || (baseline["input"].is_null() && baseline["instructions"].is_string())))
+            {
                 return Ok(keep(Disposition::NotAChatRequest));
             }
             provider::responses_units(&baseline, payload, policy, &skip, &expired)
@@ -289,6 +299,25 @@ pub fn compress_observations_in_session(
             }
         }
     };
+    let mut tool_count = eligible.len();
+    if role_units {
+        let selection = roles::Selection {
+            compression,
+            observation: policy,
+            skip: &skip,
+            expired: &expired,
+        };
+        match format {
+            AdapterFormat::OpenAiResponses => {
+                provider::responses_role_units(&baseline, payload, &selection, &mut eligible);
+            }
+            AdapterFormat::GeminiGenerateContent => {
+                provider::gemini_role_units(&baseline, payload, &selection, &mut eligible);
+            }
+            _ => roles::chat_roles(format, &baseline, payload, &selection, &mut eligible),
+        }
+        eligible.sort_unstable_by_key(|unit| unit.wire.as_ptr() as usize);
+    }
     if expired() {
         return Ok(keep(Disposition::Deadline));
     }
@@ -302,6 +331,13 @@ pub fn compress_observations_in_session(
     lossless.store_originals = false;
     lossless.pruning = None;
     lossless.lossy = None;
+    let role_policy = (eligible.len() > tool_count).then(|| {
+        let mut policy = lossless.clone();
+        policy
+            .disabled
+            .extend(["log_compaction".into(), "diff_compaction".into()]);
+        policy
+    });
     if format == AdapterFormat::GeminiGenerateContent {
         if lossless.encoding != OutputEncoding::Json {
             return Ok(keep(Disposition::KeptBaseline {
@@ -317,9 +353,35 @@ pub fn compress_observations_in_session(
                 .map(str::to_owned),
         );
     }
-    match build_candidate(format, payload, &eligible, &lossless, start, expired) {
+    let mut candidate = build_candidate(
+        format,
+        payload,
+        &eligible,
+        (&lossless, role_policy.as_ref()),
+        start,
+        expired,
+    );
+    // Preserve tool-batch atomicity without suppressing independent, opted-in
+    // role text when a tool candidate loses. Reuse the same deadline.
+    if role_policy.is_some()
+        && tool_count != 0
+        && candidate.as_ref().is_err_and(|reason| reason != "deadline")
+        && !expired()
+    {
+        eligible.retain(|item| item.role_format.is_some());
+        tool_count = 0;
+        candidate = build_candidate(
+            format,
+            payload,
+            &eligible,
+            (&lossless, role_policy.as_ref()),
+            start,
+            expired,
+        );
+    }
+    match candidate {
         _ if expired() => Ok(keep(Disposition::Deadline)),
-        Ok(candidate_bytes) => {
+        Ok((candidate_bytes, role_replacements)) => {
             let compressed_bytes = candidate_bytes.len();
             if compressed_bytes >= original_bytes {
                 return Ok(keep(Disposition::KeptBaseline {
@@ -331,7 +393,8 @@ pub fn compress_observations_in_session(
             // Commit only what was actually emitted and verified, read back out of the
             // candidate the caller is about to forward -- never the input we were given.
             if let Some((ledger, Some(id))) = session {
-                let contents = tool_result_contents(format, &candidate_bytes, &expired);
+                let mut contents = tool_result_contents(format, &candidate_bytes, &expired);
+                contents.extend(role_replacements);
                 if expired() {
                     return Ok(keep(Disposition::Deadline));
                 }
@@ -340,7 +403,7 @@ pub fn compress_observations_in_session(
             Ok(ObservationOutcome {
                 bytes: candidate_bytes,
                 disposition: Disposition::Compressed,
-                compressed_results: eligible.len(),
+                compressed_results: tool_count,
                 original_bytes,
                 compressed_bytes,
             })
@@ -389,12 +452,13 @@ fn tool_result_contents(
 /// pipeline cannot improve comes back unchanged, which the caller's size check then rejects.
 fn compress_result(
     content: &str,
+    format: InputFormat,
     compression: &CompressionPolicy,
     start: Instant,
 ) -> Result<Option<String>, &'static str> {
     let Ok(output) = tokenfold_core::pipeline::compress_since(
         CompressionInput {
-            format: InputFormat::Json,
+            format,
             bytes: content.as_bytes().to_vec(),
         },
         compression,
@@ -462,6 +526,7 @@ fn eligible_results<'a>(
                     wire,
                     content,
                     object: false,
+                    role_format: None,
                 })
             })
             .collect();
@@ -567,6 +632,7 @@ fn anthropic_group<'a>(
                 wire,
                 content,
                 object: false,
+                role_format: None,
             });
         }
         if start == units.len() {
@@ -645,11 +711,13 @@ fn build_candidate(
     format: AdapterFormat,
     payload: &[u8],
     eligible: &[Eligible<'_>],
-    compression: &CompressionPolicy,
+    policies: (&CompressionPolicy, Option<&CompressionPolicy>),
     start: Instant,
     expired: impl Fn() -> bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, Vec<String>), String> {
+    let (compression, role_policy) = policies;
     let mut candidate = Vec::with_capacity(payload.len());
+    let mut role_replacements = Vec::new();
     compression
         .validate()
         .map_err(|_| "invalid observation compression policy")?;
@@ -673,7 +741,9 @@ fn build_candidate(
         candidate.extend_from_slice(&payload[cursor..offset]);
         cursor = offset + content.len();
         if item.object {
-            let Some(replacement) = compress_result(content, compression, start)? else {
+            let Some(replacement) =
+                compress_result(content, InputFormat::Json, compression, start)?
+            else {
                 return Err("selected observation object did not compress".into());
             };
             let expected = minify_json(content.as_bytes())
@@ -690,7 +760,21 @@ fn build_candidate(
         if expired() {
             return Err("deadline".into());
         }
-        let Some(replacement) = compress_result(item.content, compression, start)? else {
+        if let (Some(format), Some(policy)) = (item.role_format, role_policy) {
+            let replacement = compress_result(item.content, format, policy, start)?
+                .filter(|replacement| proves_role_replacement(item.content, replacement, format));
+            if let Some(replacement) = replacement {
+                serde_json::to_writer(&mut candidate, &replacement)
+                    .map_err(|_| "replacement cannot be serialized as a JSON string")?;
+                role_replacements.push(replacement);
+            } else {
+                candidate.extend_from_slice(content.as_bytes());
+            }
+            continue;
+        }
+        let Some(replacement) =
+            compress_result(item.content, InputFormat::Json, compression, start)?
+        else {
             return Err("selected tool result did not compress".into());
         };
         // Compare lexical JSON after decoding. A parsed-value comparison can hide
@@ -709,14 +793,34 @@ fn build_candidate(
     }
 
     candidate.extend_from_slice(&payload[cursor..]);
-    verify_shape_parity(format, payload, &candidate)
-        .map_err(|e| format!("envelope parity failed: {e}"))?;
+    if role_replacements.is_empty() {
+        verify_shape_parity(format, payload, &candidate)
+            .map_err(|e| format!("envelope parity failed: {e}"))?;
+    } else {
+        // Legacy parity treats role text as fixed. Here checked, disjoint spans
+        // prove that exactly the approved strings changed; confirm valid JSON.
+        serde_json::from_slice::<Value>(&candidate)
+            .map_err(|_| "role splice produced invalid provider JSON")?;
+    }
     let estimator = ByteHeuristicEstimator;
     if estimator.count_bytes(&candidate) >= estimator.count_bytes(payload) {
         return Err("assembled candidate does not reduce the local token estimate".to_string());
     }
 
-    Ok(candidate)
+    Ok((candidate, role_replacements))
+}
+
+fn proves_role_replacement(original: &str, replacement: &str, format: InputFormat) -> bool {
+    if format == InputFormat::Json {
+        parse_unambiguous_json(replacement.as_bytes()).is_ok()
+            && tokenfold_core::decode(replacement.as_bytes(), DecodeFormat::Json)
+                .ok()
+                .zip(minify_json(original.as_bytes()).ok())
+                .is_some_and(|(decoded, expected)| decoded == expected)
+    } else {
+        tokenfold_core::decode(replacement.as_bytes(), DecodeFormat::Text)
+            .is_ok_and(|decoded| decoded == original.as_bytes())
+    }
 }
 
 #[cfg(test)]
@@ -735,6 +839,232 @@ mod tests {
             enabled: true,
             min_content_tokens: 0,
         }
+    }
+
+    #[test]
+    fn role_opt_ins_change_only_the_explicitly_selected_roles() {
+        let content = shrinkable_result();
+        let system = content.replace("queue.status", "queue.system");
+        let user = content.replace("queue.status", "queue.user");
+        let last = content.replace("queue.status", "queue.latest");
+        let fixtures = [
+            (
+                AdapterFormat::OpenAiChat,
+                json!({"messages":[
+                    {"role":"system","content":system},
+                    {"role":"user","content":[{"type":"text","text":user}]},
+                    {"role":"assistant","content":[{"type":"text","text":user}]},
+                    {"role":"user","content":last}
+                ]}),
+                "/messages/0/content",
+                "/messages/1/content/0/text",
+            ),
+            (
+                AdapterFormat::AnthropicMessages,
+                json!({
+                    "system":[{"type":"text","text":system,"cache_control":{"type":"ephemeral"}}],
+                    "messages":[
+                        {"role":"user","content":[{"type":"text","text":user},{"type":"image","source":{"data":"keep"}}]},
+                        {"role":"assistant","content":[{"type":"text","text":user},{"type":"thinking","thinking":"notes","signature":"keep/signature"}]},
+                        {"role":"user","content":last}
+                    ]
+                }),
+                "/system/0/text",
+                "/messages/0/content/0/text",
+            ),
+            (
+                AdapterFormat::OpenAiResponses,
+                json!({
+                    "instructions":system,
+                    "input":[
+                        {"role":"user","content":[{"type":"input_text","text":user}]},
+                        {"type":"message","role":"assistant","content":[{"type":"output_text","text":user}]},
+                        {"type":"message","role":"user","content":last}
+                    ]
+                }),
+                "/instructions",
+                "/input/0/content/0/text",
+            ),
+            (
+                AdapterFormat::GeminiGenerateContent,
+                json!({
+                    "systemInstruction":{"parts":[{"text":system}]},
+                    "contents":[
+                        {"role":"user","parts":[{"text":user},{"inlineData":{"mimeType":"image/png","data":"AA=="}}]},
+                        {"role":"model","parts":[{"text":user,"thoughtSignature":"keep/signature"}]},
+                        {"role":"user","parts":[{"text":last}]}
+                    ]
+                }),
+                "/systemInstruction/parts/0/text",
+                "/contents/0/parts/0/text",
+            ),
+        ];
+        for (format, value, system_path, user_path) in fixtures {
+            let payload = serde_json::to_string_pretty(&value)
+                .unwrap()
+                .replace("keep/signature", r"keep\/signature");
+            for (allow_system, allow_user, path, selected) in [
+                (false, false, "", ""),
+                (true, false, system_path, system.as_str()),
+                (false, true, user_path, user.as_str()),
+            ] {
+                let policy = CompressionPolicy::builder()
+                    .role_policy(tokenfold_core::budget::RolePolicy {
+                        compress_system: allow_system,
+                        compress_user_messages: allow_user,
+                    })
+                    .build()
+                    .unwrap();
+                let result =
+                    compress_observations(format, payload.as_bytes(), &enabled(), &policy).unwrap();
+                assert_eq!(result.compressed_results, 0);
+                if !allow_system && !allow_user {
+                    assert_eq!(result.bytes, payload.as_bytes(), "{format:?}");
+                    continue;
+                }
+                assert_eq!(result.disposition, Disposition::Compressed, "{format:?}");
+                let changed: Value = serde_json::from_slice(&result.bytes).unwrap();
+                let replacement = changed.pointer(path).and_then(Value::as_str).unwrap();
+                assert!(replacement.len() < selected.len());
+                let expected = payload.replacen(
+                    &serde_json::to_string(selected).unwrap(),
+                    &serde_json::to_string(replacement).unwrap(),
+                    1,
+                );
+                assert_eq!(result.bytes, expected.as_bytes(), "{format:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn role_opt_ins_respect_latest_user_protection() {
+        let body = json!({"messages":[{"role":"user","content":shrinkable_result()}]}).to_string();
+        for preserve in [true, false] {
+            let policy = CompressionPolicy::builder()
+                .preserve_latest_user_message(preserve)
+                .role_policy(tokenfold_core::budget::RolePolicy {
+                    compress_user_messages: true,
+                    compress_system: false,
+                })
+                .build()
+                .unwrap();
+            let out = compress_observations(
+                AdapterFormat::OpenAiChat,
+                body.as_bytes(),
+                &enabled(),
+                &policy,
+            )
+            .unwrap();
+            assert_eq!(out.bytes == body.as_bytes(), preserve);
+        }
+    }
+
+    #[test]
+    fn role_opt_ins_keep_malformed_text_blocks_unchanged() {
+        let content = shrinkable_result();
+        let body = json!({"input":[{"type":"message","role":"developer","content":[
+            {"type":"input_text","text":false},{"type":"input_text","text":content}
+        ]}]})
+        .to_string();
+        let policy = CompressionPolicy::builder()
+            .role_policy(tokenfold_core::budget::RolePolicy {
+                compress_system: true,
+                compress_user_messages: false,
+            })
+            .build()
+            .unwrap();
+        let result = compress_observations(
+            AdapterFormat::OpenAiResponses,
+            body.as_bytes(),
+            &enabled(),
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(result.bytes, body.as_bytes());
+    }
+
+    #[test]
+    fn role_opt_ins_still_apply_when_a_tool_result_cannot_shrink() {
+        let content = shrinkable_result();
+        let mut value = chat_with_results(vec![r#"{"ok":true}"#.to_owned()]);
+        value["messages"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"role":"system","content":content}));
+        let body = value.to_string();
+        let policy = CompressionPolicy::builder()
+            .role_policy(tokenfold_core::budget::RolePolicy {
+                compress_system: true,
+                compress_user_messages: false,
+            })
+            .build()
+            .unwrap();
+        let result = compress_observations(
+            AdapterFormat::OpenAiChat,
+            body.as_bytes(),
+            &enabled(),
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(result.disposition, Disposition::Compressed);
+        assert_eq!(result.compressed_results, 0);
+        let parsed: Value = serde_json::from_slice(&result.bytes).unwrap();
+        let replacement = parsed["messages"][0]["content"].as_str().unwrap();
+        assert!(replacement.len() < content.len());
+        assert_eq!(
+            result.bytes,
+            body.replacen(
+                &serde_json::to_string(&content).unwrap(),
+                &serde_json::to_string(replacement).unwrap(),
+                1
+            )
+            .as_bytes()
+        );
+    }
+
+    #[test]
+    fn role_opt_ins_fold_build_logs_losslessly_and_commit_only_emitted_text() {
+        let log = (0..32)
+            .map(|n| {
+                format!("Compiling synthetic_worker_{n:03} v0.1.0 candidate build target completed")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            tokenfold_core::router::detect(log.as_bytes()),
+            tokenfold_core::router::ContentKind::BuildLog
+        );
+        let body = json!({"messages":[{"role":"system","content":log}]}).to_string();
+        let policy = CompressionPolicy::builder()
+            .enable("log_compaction")
+            .role_policy(tokenfold_core::budget::RolePolicy {
+                compress_system: true,
+                compress_user_messages: false,
+            })
+            .build()
+            .unwrap();
+        let ledger = SessionLedger::new(Duration::from_secs(60), 2);
+        let run = |bytes: &[u8]| {
+            compress_observations_in_session(
+                AdapterFormat::OpenAiChat,
+                bytes,
+                &enabled(),
+                &policy,
+                Some((&ledger, Some("fixture"))),
+            )
+            .unwrap()
+        };
+        let output = run(body.as_bytes());
+        assert_eq!(output.disposition, Disposition::Compressed);
+        let parsed: Value = serde_json::from_slice(&output.bytes).unwrap();
+        let replacement = parsed["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(
+            tokenfold_core::decode(replacement.as_bytes(), DecodeFormat::Text).unwrap(),
+            log.as_bytes()
+        );
+        assert!(ledger.is_committed(Some("fixture"), replacement, Instant::now()));
+        assert!(!ledger.is_committed(Some("fixture"), &log, Instant::now()));
+        assert_eq!(run(&output.bytes).bytes, output.bytes);
     }
 
     #[test]

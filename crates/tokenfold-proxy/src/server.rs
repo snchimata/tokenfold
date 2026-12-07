@@ -106,6 +106,7 @@ pub struct ProxyConfig {
     pub target_tokens: Option<usize>,
     pub deadline_ms: Option<u64>,
     pub thresholds: tokenfold_core::budget::SizeThresholds,
+    pub role_policy: tokenfold_core::budget::RolePolicy,
     pub disabled_compressors: Vec<String>,
     /// Retrieval-store backend passed to `RetrievalStore::open` for `/v1/retrieve*` and
     /// `X-TokenFold-Store-Originals`-triggered storage on `/v1/compress`/passthrough.
@@ -612,7 +613,8 @@ fn compression_builder(
 ) -> CompressionPolicyBuilder {
     let mut builder = CompressionPolicy::builder()
         .preset(preset)
-        .thresholds(config.thresholds);
+        .thresholds(config.thresholds)
+        .role_policy(config.role_policy);
     if let Some(target) = target {
         builder = builder.target_tokens(target);
     }
@@ -753,8 +755,8 @@ fn handle_passthrough(
             None
         };
         if let Some(format) = observation_format {
-            // Core's transforms are applied to the eligible tool-result strings only, so the
-            // provider envelope is never folded. The adapter requires an already-redacted
+            // Core's transforms apply to eligible tool results and explicitly approved role
+            // text; the provider envelope is never folded. The adapter requires an already-redacted
             // baseline, including when host policy forbids all optional transforms.
             if contains_secret(&forward_body) {
                 let Some(redaction) = recover_private(|| {
@@ -1688,6 +1690,7 @@ mod response_tests {
                 target_tokens: None,
                 deadline_ms: None,
                 thresholds: Default::default(),
+                role_policy: Default::default(),
                 disabled_compressors: Vec::new(),
                 retrieval_backend: "memory".into(),
                 retrieval_store_path: None,

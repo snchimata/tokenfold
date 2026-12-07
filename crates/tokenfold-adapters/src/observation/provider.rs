@@ -1,6 +1,8 @@
 //! Explicit Responses and GenerateContent selectors. Selection is independent of proxy routing.
 
-use super::{Eligible, ObservationPolicy, RawBlock, is_eligible, result_text_parts};
+use super::{
+    Eligible, ObservationPolicy, RawBlock, is_eligible, result_text_parts, roles::Selection,
+};
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 use std::collections::{HashMap, HashSet};
@@ -13,7 +15,9 @@ struct RawResponses<'a> {
     #[serde(rename = "conversation", borrow)]
     _conversation: Option<&'a RawValue>,
     #[serde(borrow)]
-    input: Vec<RawResponseItem<'a>>,
+    input: Option<&'a RawValue>,
+    #[serde(borrow)]
+    instructions: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -24,8 +28,12 @@ struct RawResponseItem<'a> {
     _call_id: Option<&'a RawValue>,
     #[serde(rename = "status", borrow)]
     _status: Option<&'a RawValue>,
+    #[serde(rename = "role", borrow)]
+    _role: Option<&'a RawValue>,
     #[serde(borrow)]
     output: Option<&'a RawValue>,
+    #[serde(borrow)]
+    content: Option<&'a RawValue>,
 }
 
 fn is_output(item: &Value) -> bool {
@@ -43,6 +51,12 @@ pub(super) fn responses_units<'a>(
         return Vec::new();
     };
     let Ok(raw) = serde_json::from_slice::<RawResponses<'a>>(payload) else {
+        return Vec::new();
+    };
+    let Some(input) = raw
+        .input
+        .and_then(|input| serde_json::from_str::<Vec<RawResponseItem<'a>>>(input.get()).ok())
+    else {
         return Vec::new();
     };
     let server_context = [
@@ -64,7 +78,7 @@ pub(super) fn responses_units<'a>(
     let complete = |counts: &HashMap<usize, usize>, sizes: &[usize]| {
         counts.iter().all(|(&batch, &count)| sizes[batch] == count)
     };
-    for (item, raw) in items.iter().zip(raw.input) {
+    for (item, raw) in items.iter().zip(input) {
         if expired() {
             return Vec::new();
         }
@@ -150,6 +164,7 @@ fn response_item_units<'a>(
                 wire,
                 content,
                 object: false,
+                role_format: None,
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -167,10 +182,65 @@ pub(super) fn responses_result_contents(baseline: &Value) -> Vec<String> {
         .collect()
 }
 
+fn responses_message(item: &Value) -> bool {
+    (item.get("type").is_none() || item["type"] == "message")
+        && (item["status"].is_null() || item["status"] == "completed")
+}
+
+pub(super) fn responses_role_units<'a>(
+    baseline: &'a Value,
+    payload: &'a [u8],
+    selection: &Selection<'_>,
+    units: &mut Vec<Eligible<'a>>,
+) {
+    let Ok(raw) = serde_json::from_slice::<RawResponses<'a>>(payload) else {
+        return;
+    };
+    let roles = selection.compression.role_policy;
+    if roles.compress_system {
+        units.extend(selection.text(&baseline["instructions"], raw.instructions));
+    }
+    let Some(items) = baseline["input"].as_array() else {
+        if selection.user_allowed(0, Some(0)) {
+            units.extend(selection.text(&baseline["input"], raw.input));
+        }
+        return;
+    };
+    let Some(input) = raw
+        .input
+        .and_then(|input| serde_json::from_str::<Vec<RawResponseItem<'a>>>(input.get()).ok())
+    else {
+        return;
+    };
+    let latest = items.iter().rposition(|item| {
+        responses_message(item)
+            && item["role"] == "user"
+            && result_text_parts(&item["content"], "input_text").any(|(_, text)| text.is_some())
+    });
+    for (index, (item, wire)) in items.iter().zip(input).enumerate() {
+        if (selection.expired)() {
+            return;
+        }
+        if !responses_message(item) {
+            continue;
+        }
+        let allowed = match item["role"].as_str() {
+            Some("user") => selection.user_allowed(index, latest),
+            Some("system" | "developer") => roles.compress_system,
+            _ => false,
+        };
+        if allowed {
+            selection.content(&item["content"], wire.content, "input_text", units);
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct RawGemini<'a> {
     #[serde(borrow)]
     contents: Vec<RawGeminiTurn<'a>>,
+    #[serde(rename = "systemInstruction", borrow)]
+    system_instruction: Option<RawGeminiTurn<'a>>,
 }
 
 #[derive(Deserialize)]
@@ -188,6 +258,8 @@ struct RawGeminiPart<'a> {
     _function_call: Option<RawGeminiFunction<'a>>,
     #[serde(borrow)]
     function_response: Option<RawGeminiFunction<'a>>,
+    #[serde(borrow)]
+    text: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -294,6 +366,7 @@ fn gemini_latest_exchange<'a>(
                 wire,
                 content: wire,
                 object: true,
+                role_format: None,
             });
         }
     }
@@ -314,4 +387,69 @@ pub(super) fn gemini_result_contents(body: &[u8], expired: &dyn Fn() -> bool) ->
     .into_iter()
     .map(|unit| unit.wire.to_owned())
     .collect()
+}
+
+fn gemini_role_text(part: &Value) -> bool {
+    exclusive_function_part(part, "text")
+        && part["text"].is_string()
+        && !part
+            .get("thought")
+            .is_some_and(|value| value.as_bool() != Some(false))
+        && part.get("thoughtSignature").is_none()
+        && part.get("thought_signature").is_none()
+}
+
+pub(super) fn gemini_role_units<'a>(
+    baseline: &'a Value,
+    payload: &'a [u8],
+    selection: &Selection<'_>,
+    units: &mut Vec<Eligible<'a>>,
+) {
+    let Some(turns) = baseline["contents"].as_array() else {
+        return;
+    };
+    let Ok(raw) = serde_json::from_slice::<RawGemini<'a>>(payload) else {
+        return;
+    };
+    let role_texts = |turn: &'a Value, raw: RawGeminiTurn<'a>, units: &mut Vec<Eligible<'a>>| {
+        let Some(parts) = turn["parts"].as_array() else {
+            return;
+        };
+        if parts.iter().any(|part| {
+            part.get("text")
+                .is_some_and(|text| !text.is_string() || !exclusive_function_part(part, "text"))
+        }) {
+            return;
+        }
+        for (part, wire) in parts.iter().zip(raw.parts) {
+            if (selection.expired)() {
+                return;
+            }
+            if gemini_role_text(part) {
+                units.extend(selection.text(&part["text"], wire.text));
+            }
+        }
+    };
+    if selection.compression.role_policy.compress_system
+        && let Some(system) = raw.system_instruction
+    {
+        role_texts(&baseline["systemInstruction"], system, units);
+    }
+    let is_user = |turn: &Value| turn["role"] == "user" || turn.get("role").is_none();
+    let latest = turns.iter().rposition(|turn| {
+        is_user(turn)
+            && turn["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(gemini_role_text)
+    });
+    for (index, (turn, wire)) in turns.iter().zip(raw.contents).enumerate() {
+        if (selection.expired)() {
+            return;
+        }
+        if is_user(turn) && selection.user_allowed(index, latest) {
+            role_texts(turn, wire, units);
+        }
+    }
 }

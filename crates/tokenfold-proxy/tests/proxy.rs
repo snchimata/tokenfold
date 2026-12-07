@@ -1132,6 +1132,51 @@ fn size_thresholds_apply_to_proxy_local_and_observation_units() {
 }
 
 #[test]
+fn role_opt_ins_use_host_settings_on_the_existing_observation_route() {
+    let config = unique_temp_path("proxy_role_opt_ins").with_extension("toml");
+    std::fs::write(
+        &config,
+        "[policy]\ncompress_system = true\ncompress_user_messages = false\nmin_unit_tokens = 1\n",
+    )
+    .unwrap();
+    let (upstream, received) = spawn_echo_upstream();
+    let proxy = ProxyProcess::start(
+        &format!("http://{upstream}"),
+        &[
+            "--config",
+            config.to_str().unwrap(),
+            "--observations",
+            "--workers",
+            "1",
+        ],
+    );
+    std::fs::remove_file(config).unwrap();
+    let fixture = chat_with_one_tool_result();
+    let content = fixture["messages"][2]["content"].as_str().unwrap();
+    let payload = serde_json::to_string_pretty(&serde_json::json!({"messages":[
+        {"role":"system","content":content},
+        {"role":"user","content":content},
+        {"role":"assistant","content":content}
+    ]}))
+    .unwrap();
+    let response = ureq::post(proxy.url("/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .send(payload.as_bytes())
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let forwarded = received.lock().unwrap();
+    let decoded: serde_json::Value = serde_json::from_slice(&forwarded).unwrap();
+    let replacement = decoded["messages"][0]["content"].as_str().unwrap();
+    assert!(replacement.len() < content.len());
+    let expected = payload.replacen(
+        &serde_json::to_string(content).unwrap(),
+        &serde_json::to_string(replacement).unwrap(),
+        1,
+    );
+    assert_eq!(forwarded.as_slice(), expected.as_bytes());
+}
+
+#[test]
 fn compressor_controls_restrict_local_and_provider_paths_without_disabling_redaction() {
     for observations in [false, true] {
         let (upstream, received) = spawn_echo_upstream();

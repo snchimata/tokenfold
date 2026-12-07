@@ -11,6 +11,14 @@ use crate::token_estimator::TokenEstimator;
 /// instant," not final.
 pub const MIN_LOSSY_TTL_SECONDS: u64 = 86_400;
 
+/// Opt-ins for the provider unit adapter. Neither flag authorizes changes to assistant text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+pub struct RolePolicy {
+    pub compress_user_messages: bool,
+    pub compress_system: bool,
+}
+
 /// Optional size gates. Zero leaves that gate disabled.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(default)]
@@ -39,6 +47,7 @@ pub struct CompressionPolicy {
     /// Time budget for optional compression stages, in milliseconds.
     pub deadline_ms: Option<u64>,
     pub thresholds: SizeThresholds,
+    pub role_policy: RolePolicy,
     pub reserve_output_tokens: usize,
     pub preset: Preset,
     pub task_scope: TaskScope,
@@ -223,6 +232,7 @@ pub struct CompressionPolicyBuilder {
     target_tokens: Option<usize>,
     deadline_ms: Option<u64>,
     thresholds: SizeThresholds,
+    role_policy: RolePolicy,
     reserve_output_tokens: Option<usize>,
     preset: Option<Preset>,
     task_scope: Option<TaskScope>,
@@ -257,6 +267,11 @@ impl CompressionPolicyBuilder {
 
     pub fn thresholds(mut self, thresholds: SizeThresholds) -> Self {
         self.thresholds = thresholds;
+        self
+    }
+
+    pub fn role_policy(mut self, role_policy: RolePolicy) -> Self {
+        self.role_policy = role_policy;
         self
     }
 
@@ -393,6 +408,7 @@ impl CompressionPolicyBuilder {
         let policy = CompressionPolicy {
             deadline_ms: self.deadline_ms,
             thresholds: self.thresholds,
+            role_policy: self.role_policy,
             target_tokens: self.target_tokens,
             reserve_output_tokens: self.reserve_output_tokens.unwrap_or(0),
             preset: self.preset.unwrap_or(Preset::Balanced),

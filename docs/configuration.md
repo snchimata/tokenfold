@@ -100,6 +100,24 @@ Pruning excluded by these thresholds does not implicitly store the full input.
 When a receipt lists a lossy stage skipped by a configured size gate, it uses
 the existing `disabled_by_user` reason.
 
+## Provider observation roles
+
+```toml
+[policy]
+compress_user_messages = false
+compress_system = false
+```
+
+Provider observations select tool results by default. These independent opt-ins
+also allow lossless compression of older user text or system/developer
+instructions. Assistant text, reasoning, media, and tool metadata are not
+eligible as role text. The newest user text remains protected unless the caller
+explicitly clears the adapter's latest-user protection.
+
+The flags apply to explicitly selected Rust provider adapters and the existing
+proxy Chat Completions route with `--observations` enabled. They do not enable
+new proxy routes or change how the legacy CLI/MCP whole-payload path works.
+
 ## Compressor controls
 
 ```toml
