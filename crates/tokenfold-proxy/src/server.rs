@@ -47,6 +47,8 @@ use crate::{guard, upstream::Upstream};
 
 type BodyReader = Box<dyn Read>;
 const MAX_BUFFERED_RESPONSE_BYTES: usize = 1024 * 1024;
+// Raising the accepted body limit must not raise the application's explicit post-refusal drain.
+const MAX_REFUSAL_DRAIN_BYTES: usize = 10_000_000;
 
 pub struct ProxyConfig {
     pub workers: usize,
@@ -186,8 +188,19 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
         let _ = request.respond(response);
         return status;
     }
+    let path = target.path();
+    let is_control = guard::control_route(path).is_some();
+    let retain_body =
+        !is_control || (method == Method::Post && matches!(path, "/v1/compress" | "/v1/retrieve"));
+    let body = match read_body_or_refuse(&mut request, config.max_body_bytes, retain_body) {
+        Ok(body) => body,
+        Err((status, response)) => {
+            let _ = request.respond(response);
+            return status;
+        }
+    };
     let mut ledger = None;
-    let (status, resp) = match (method.clone(), target.path()) {
+    let (status, resp) = match (method.clone(), path) {
         (Method::Get, "/livez") => text_response(200, "ok"),
         (Method::Get, "/readyz") => json_response(
             200,
@@ -197,30 +210,15 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
             200,
             &json!({"status": "ok", "upstream": config.upstream.display_host(), "version": env!("CARGO_PKG_VERSION")}),
         ),
-        (Method::Post, "/v1/compress") => {
-            match read_body_or_refuse(&mut request, config.max_body_bytes) {
-                Ok(body) => handle_compress(config, &headers, &body),
-                Err(refusal) => refusal,
-            }
-        }
-        (Method::Post, "/v1/retrieve") => {
-            match read_body_or_refuse(&mut request, config.max_body_bytes) {
-                Ok(body) => handle_retrieve_post(config, &headers, &body),
-                Err(refusal) => refusal,
-            }
-        }
+        (Method::Post, "/v1/compress") => handle_compress(config, &headers, &body),
+        (Method::Post, "/v1/retrieve") => handle_retrieve_post(config, &headers, &body),
         (Method::Get, "/v1/retrieve/stats") => handle_retrieve_stats(config),
         (Method::Get, p) if p.starts_with("/v1/retrieve/") => {
             handle_retrieve_get(config, &headers, p)
         }
         (Method::Get, "/stats") => handle_stats(config, &url),
-        (_, path) if guard::control_route(path).is_some() => {
-            error_response(404, "unknown control route")
-        }
-        _ => match read_body_or_refuse(&mut request, config.max_body_bytes) {
-            Ok(body) => handle_passthrough(config, method, &target, &headers, body, &mut ledger),
-            Err(refusal) => refusal,
-        },
+        _ if is_control => error_response(404, "unknown control route"),
+        _ => handle_passthrough(config, method, &target, &headers, body, &mut ledger),
     };
     let _ = request.respond(resp);
     if let Some(ledger) = ledger {
@@ -281,7 +279,9 @@ fn check_framing(headers: &[Header]) -> Result<(), String> {
 /// worth reporting — the request is already being refused either way.
 fn discard_body(request: &mut Request, max_bytes: usize) {
     let _ = std::io::copy(
-        &mut request.as_reader().take(max_bytes as u64),
+        &mut request
+            .as_reader()
+            .take(max_bytes.min(MAX_REFUSAL_DRAIN_BYTES) as u64),
         &mut std::io::sink(),
     );
 }
@@ -291,28 +291,49 @@ fn discard_body(request: &mut Request, max_bytes: usize) {
 /// An oversized body is only partly read before the 413, so the socket still holds unread bytes
 /// when the connection closes; that turns the 413 into a reset on the client, which cannot tell a
 /// refusal from a network fault. Draining here can help deliver the refusal. This explicit drain
-/// is bounded by the same limit; tiny_http may separately drain unread data on request drop.
+/// is bounded independently; tiny_http may separately drain unread data on request drop.
 fn read_body_or_refuse(
     request: &mut Request,
     max_bytes: usize,
+    retain: bool,
 ) -> Result<Vec<u8>, (u16, Response<BodyReader>)> {
-    match read_body(request, max_bytes) {
+    match read_body(request, max_bytes, retain) {
         Ok(body) => Ok(body),
         Err(status) => {
             discard_body(request, max_bytes);
-            Err(error_response(
-                status,
-                "request body exceeds max_body_bytes",
-            ))
+            if status == 413 {
+                let (status, mut response) =
+                    error_response(status, "request body exceeds max_body_bytes");
+                response.add_header(
+                    Header::from_bytes("X-TokenFold-Skip-Reason", "oversized").unwrap(),
+                );
+                Err((status, response))
+            } else {
+                Err(error_response(status, "could not read request body"))
+            }
         }
     }
 }
 
-fn read_body(request: &mut Request, max_bytes: usize) -> Result<Vec<u8>, u16> {
+fn read_body(request: &mut Request, max_bytes: usize, retain: bool) -> Result<Vec<u8>, u16> {
     let mut buf = Vec::new();
-    let mut limited = request.as_reader().take(max_bytes as u64 + 1);
-    limited.read_to_end(&mut buf).map_err(|_| 400u16)?;
-    if buf.len() > max_bytes {
+    if !retain
+        && request.body_length().unwrap_or(0) == 0
+        && header_value(request.headers(), "transfer-encoding").is_none()
+    {
+        return Ok(buf);
+    }
+    let mut limited = request
+        .as_reader()
+        .take((max_bytes as u64).saturating_add(1));
+    let read = if retain {
+        limited.read_to_end(&mut buf).map(|length| length as u64)
+    } else {
+        // Read-only routes still enforce the ceiling without allocating for an unused body.
+        std::io::copy(&mut limited, &mut std::io::sink())
+    }
+    .map_err(|_| 400u16)?;
+    if read > max_bytes as u64 {
         return Err(413);
     }
     Ok(buf)

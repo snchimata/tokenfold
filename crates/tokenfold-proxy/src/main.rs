@@ -48,8 +48,8 @@ struct Cli {
     /// Permit remote clients without a token (only behind a trusted gateway).
     #[arg(long, requires = "allow_non_loopback_bind")]
     allow_unauthenticated_bind: bool,
-    /// Reject non-streaming request bodies larger than this many bytes.
-    #[arg(long, default_value_t = 10_000_000)]
+    /// Reject request bodies larger than this many bytes.
+    #[arg(long, default_value_t = 100 * 1024 * 1024)]
     max_body_bytes: usize,
     /// Worker count (default: CPU count clamped to 2-16).
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=256))]
@@ -228,4 +228,16 @@ fn main() {
     }
     let _maintenance = config.analytics.start_maintenance();
     server::run(&config, &http_server, &stopping);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_body_limit_defaults_to_100_mib() {
+        let cli = Cli::try_parse_from(["tokenfold-proxy", "--upstream", "https://example.invalid"])
+            .unwrap();
+        assert_eq!(cli.max_body_bytes, 100 * 1024 * 1024);
+    }
 }

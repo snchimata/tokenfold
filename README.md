@@ -297,6 +297,12 @@ URL with an optional path prefix, not credentials, a query, or a fragment.
 Provider requests with a non-identity `Content-Encoding` are forwarded unchanged
 without body inspection, with `X-TokenFold-Skip-Reason: content_encoding` on the
 response.
+The request-body limit defaults to 100 MiB and is configurable with
+`--max-body-bytes`. After admission, bodies over the limit are refused with HTTP
+413 and `X-TokenFold-Skip-Reason: oversized` without forwarding them. The limit
+is per request, not a process memory budget: each busy worker can buffer a body
+and compression can allocate more. Set a lower `--max-body-bytes` and
+`--workers` for memory-constrained deployments.
 Use `POST /v1/compress` with `{"format":"json","content":"{\"items\":[1,2]}"}` to select
 generic JSON explicitly rather than relying on format detection. Chat `messages`
 cannot use the generic format because generic folds may change the array shape.

@@ -1062,15 +1062,74 @@ fn a_refused_request_with_a_body_returns_the_refusal_instead_of_resetting() {
 // ---- request body size limit ----
 
 #[test]
-fn oversized_request_body_is_rejected_with_413() {
+fn oversized_request_bodies_are_rejected_with_a_reason_before_forwarding() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(
+        &format!("http://{}", upstream.server_addr()),
+        &["--max-body-bytes", "10"],
+    );
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(3)))
+        .build()
+        .into();
+    for (path, chunked) in [
+        ("/v1/compress", false),
+        ("/v1/retrieve", false),
+        ("/v1/messages", false),
+        ("/v1/messages", true),
+    ] {
+        let request = client
+            .post(proxy.url(path))
+            .header("Content-Type", "application/octet-stream");
+        let response = if chunked {
+            request.send(ureq::SendBody::from_reader(&mut b"elevenbytes".as_slice()))
+        } else {
+            request.send(b"elevenbytes")
+        }
+        .unwrap();
+        assert_eq!(response.status(), 413);
+        assert_eq!(response.headers()["x-tokenfold-skip-reason"], "oversized");
+        assert_eq!(
+            body_text(response),
+            r#"{"error":"request body exceeds max_body_bytes"}"#
+        );
+    }
+    assert!(upstream.try_recv().unwrap().is_none());
+}
+
+#[test]
+fn request_at_the_body_limit_is_forwarded_unchanged() {
+    let (upstream_addr, received) = spawn_echo_upstream();
+    let proxy = ProxyProcess::start(
+        &format!("http://{upstream_addr}"),
+        &["--max-body-bytes", "10"],
+    );
+    let response = ureq::post(proxy.url("/v1/messages"))
+        .header("Content-Type", "application/octet-stream")
+        .send(b"0123456789")
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(received.lock().unwrap().as_slice(), b"0123456789");
+    assert!(!response.headers().contains_key("x-tokenfold-skip-reason"));
+}
+
+#[test]
+fn body_limit_applies_to_read_only_control_routes() {
     let proxy = ProxyProcess::start("https://example.invalid", &["--max-body-bytes", "10"]);
-    let result = ureq::post(proxy.url("/v1/compress"))
-        .header("Content-Type", "application/json")
-        .send(b"{\"content\": \"this body is well over ten bytes\"}");
-    let err = result.unwrap_err();
-    match err {
-        ureq::Error::StatusCode(413) => {}
-        other => panic!("expected 413, got {other:?}"),
+    for path in ["/health", "/stats"] {
+        let response = raw_request(
+            &proxy.addr,
+            &format!(
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 11\r\nConnection: close\r\n\r\nelevenbytes"
+            ),
+        );
+        assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+        assert!(
+            response
+                .to_ascii_lowercase()
+                .contains("x-tokenfold-skip-reason: oversized\r\n")
+        );
     }
 }
 
