@@ -64,22 +64,22 @@ checks. GNU native addons and musl CLI binaries are distinct assets. A local Win
 pass is not evidence for other targets. See [SDK migration](docs/sdk-migration.md).
 
 ```sh
+VERSION=0.7.0  # example; substitute the version being released
 git switch main && git pull
-git switch -c release/v0.4.1
+git switch -c "release/v$VERSION"
 # bump: Cargo.toml [workspace.package], inter-crate dep pins, cargo update -w,
 #       packages/tokenfold/package.json + optionalDependencies,
 #       npm install --package-lock-only, test version assertions, CHANGELOG.md
-git push -u origin release/v0.4.1
+git push -u origin "release/v$VERSION"
 gh pr create --fill && gh pr merge --squash --delete-branch
 
 git switch main && git pull
-git tag -a v0.4.1 -m "v0.4.1" && git push origin v0.4.1   # fires release.yml
+git tag -a "v$VERSION" -m "v$VERSION" && git push origin "v$VERSION"   # fires release.yml
 # wait for the GitHub Release to exist, then:
-gh workflow run publish-packages.yml -f version=0.4.1
+gh workflow run publish-packages.yml --ref "v$VERSION" -f version="$VERSION"
 
-# After the workflow succeeds, verify every registry artifact (replace VERSION).
-VERSION=0.4.1
-for crate in tokenfold-core tokenfold-output tokenfold-learn tokenfold-cli; do
+# After the workflow succeeds, verify the Cargo registry chain.
+for crate in tokenfold-core tokenfold-adapters tokenfold-rag tokenfold-output tokenfold-learn tokenfold-cli tokenfold-proxy; do
   path="${crate:0:2}/${crate:2:2}/$crate"
   curl -sS "https://index.crates.io/$path" | jq -e --arg v "$VERSION" 'select(.vers == $v)' >/dev/null
 done

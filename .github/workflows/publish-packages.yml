@@ -4,9 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Existing GitHub release version to publish
+        description: Existing GitHub release version with paired CLI/proxy archives
         required: true
-        default: 0.6.2
 
 permissions:
   contents: read
@@ -40,13 +39,18 @@ jobs:
           npm_version=$(node -p "require('./packages/tokenfold/package.json').version")
           test "$VERSION" = "$cargo_version"
           test "$VERSION" = "$npm_version"
+          IFS=. read -r major minor _ <<< "$VERSION"
+          if (( major == 0 && minor < 7 )); then
+            echo "For versions before 0.7, dispatch the workflow from the version tag." >&2
+            exit 1
+          fi
           python3 scripts/check-release-versions.py
           test "v$VERSION" = "$(git describe --tags --exact-match)"
       - run: cargo publish -p tokenfold-core --dry-run --locked
       - name: Validate registry packages from the locked source tree
         run: |
           cargo test -p tokenfold-adapters -p tokenfold-rag --locked
-          cargo package -p tokenfold-core -p tokenfold-adapters -p tokenfold-rag -p tokenfold-output -p tokenfold-learn -p tokenfold-cli --locked
+          cargo package -p tokenfold-core -p tokenfold-adapters -p tokenfold-rag -p tokenfold-output -p tokenfold-learn -p tokenfold-cli -p tokenfold-proxy --locked
       - run: npm ci
         working-directory: packages/tokenfold
       - run: npm run build
@@ -92,6 +96,7 @@ jobs:
           publish tokenfold-output
           publish tokenfold-learn
           publish tokenfold-cli
+          publish tokenfold-proxy
 
   python-wheels:
     needs: validate
@@ -271,15 +276,20 @@ jobs:
         shell: bash
         run: |
           npx --no-install tokenfold --version | grep "tokenfold $VERSION"
+          npx --no-install tokenfold-proxy --version | grep "tokenfold-proxy $VERSION"
           node --input-type=module --eval "import {fit} from 'tokenfold'; if ((await fit('installed native', {targetTokens:32})).requireMet() !== 'installed native') process.exit(1);"
           node --input-type=module --eval "import { compress, inspect } from 'tokenfold/cli'; const input = Uint8Array.from(Buffer.from('[{\"status\":\"ok\"},{\"status\":\"ok\"},{\"status\":\"ok\"},{\"status\":\"ok\"}]')); const a = await compress(input, { format: 'json' }); const b = await inspect(input, { format: 'json' }); if (a.report.schema_version !== '2.0' || b.schema_version !== '2.0' || !a.payload.byteLength) process.exit(1);"
       - if: runner.os == 'Linux'
-        name: Prove Linux binary is static
+        name: Prove Linux executables are static
         shell: bash
         run: |
-          binary=$(find smoke/node_modules/@tokenfold -type f -path '*/bin/tokenfold' | head -1)
-          file "$binary" | grep -q 'static'
-          ! readelf -l "$binary" | grep -q INTERP
+          platform=$(node -p 'process.platform + "-" + process.arch')
+          for name in tokenfold tokenfold-proxy; do
+            binary="smoke/node_modules/@tokenfold/cli-$platform/bin/$name"
+            file "$binary" | grep -q 'static'
+            headers=$(readelf -l "$binary")
+            if grep -q INTERP <<< "$headers"; then exit 1; fi
+          done
 
   release-ready:
     needs: [validate, sdk-artifacts, python-wheels, python-sdist, runtime-python, npm-smoke]

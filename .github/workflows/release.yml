@@ -119,25 +119,34 @@ jobs:
       - if: matrix.cross
         run: cargo install cross --locked
       - if: matrix.cross
-        run: cross build --release --locked --target ${{ matrix.target }} -p tokenfold-cli
+        run: cross build --release --locked --target ${{ matrix.target }} -p tokenfold-cli -p tokenfold-proxy
       - if: ${{ !matrix.cross }}
-        run: cargo build --release --locked --target ${{ matrix.target }} -p tokenfold-cli
+        run: cargo build --release --locked --target ${{ matrix.target }} -p tokenfold-cli -p tokenfold-proxy
       - name: package
         shell: bash
         run: |
           set -euo pipefail
-          bin=tokenfold
+          target="${{ matrix.target }}"
           ext=""
-          if [[ "${{ matrix.target }}" == *windows* ]]; then ext=".exe"; fi
-          out="tokenfold-${{ matrix.target }}${ext}"
-          cp "target/${{ matrix.target }}/release/${bin}${ext}" "$out"
-          sha256sum "$out" > "$out.sha256" 2>/dev/null || shasum -a 256 "$out" > "$out.sha256"
+          if [[ "$target" == *windows* ]]; then ext=".exe"; fi
+          mkdir release-assets
+          build="target/$target/release"
+          # The raw CLI filename is used by existing installers.
+          cp "$build/tokenfold$ext" "release-assets/tokenfold-$target$ext"
+          tar -czf "release-assets/tokenfold-$target.tar.gz" -C "$build" "tokenfold$ext" "tokenfold-proxy$ext"
+          cd release-assets
+          for asset in "tokenfold-$target$ext" "tokenfold-$target.tar.gz"; do
+            if command -v sha256sum >/dev/null; then
+              sha256sum "$asset" > "$asset.sha256"
+            else
+              shasum -a 256 "$asset" > "$asset.sha256"
+            fi
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: tokenfold-${{ matrix.target }}
-          path: |
-            tokenfold-${{ matrix.target }}*
-            !*.d
+          path: release-assets/*
+          if-no-files-found: error
 
   sbom:
     name: sbom

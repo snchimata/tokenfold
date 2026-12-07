@@ -23,10 +23,13 @@ async function fixture() {
   const output = join(directory, "output");
   await mkdir(assets);
   for (const name of assetNames) {
-    const bytes = Buffer.from(`fixture:${name}`);
-    const checksum = createHash("sha256").update(bytes).digest("hex");
-    await writeFile(join(assets, name), bytes);
-    await writeFile(join(assets, `${name}.sha256`), `${checksum}  ${name}\n`);
+    const ext = name.endsWith(".exe") ? ".exe" : "";
+    const archive = `${name.slice(0, name.length - ext.length)}.tar.gz`;
+    const members = [`tokenfold${ext}`, `tokenfold-proxy${ext}`];
+    for (const member of members) await writeFile(join(directory, member), `fixture:${name}:${member}`);
+    execFileSync("tar", ["-czf", join(assets, archive), ...members], { cwd: directory });
+    const checksum = createHash("sha256").update(await readFile(join(assets, archive))).digest("hex");
+    await writeFile(join(assets, `${archive}.sha256`), `${checksum}  ${archive}\n`);
   }
   return { assets, directory, output };
 }
@@ -42,14 +45,21 @@ test("stages five exact-version platform packages with verified checksums", asyn
       "cli-linux-arm64",
       "cli-win32-x64",
     ];
-    for (const packageDirectory of packages) {
+    for (const [index, packageDirectory] of packages.entries()) {
       const manifest = JSON.parse(await readFile(join(output, packageDirectory, "package.json")));
       assert.equal(manifest.version, version);
       assert.equal(manifest.publishConfig.provenance, true);
-    }
-    if (process.platform !== "win32") {
-      const mode = (await stat(join(output, "cli-linux-x64", "bin", "tokenfold"))).mode;
-      assert.notEqual(mode & 0o111, 0);
+      const asset = assetNames[index];
+      const ext = asset.endsWith(".exe") ? ".exe" : "";
+      assert.deepEqual(manifest.bin, { "tokenfold-proxy": `bin/tokenfold-proxy${ext}` });
+      for (const member of [`tokenfold${ext}`, `tokenfold-proxy${ext}`]) {
+        const path = join(output, packageDirectory, "bin", member);
+        const contents = `fixture:${asset}:${member}`;
+        assert.equal(await readFile(path, "utf8"), contents);
+        const digest = createHash("sha256").update(contents).digest("hex");
+        assert.equal(await readFile(`${path}.sha256`, "utf8"), `${digest}  ${member}\n`);
+        if (process.platform !== "win32" && !ext) assert.notEqual((await stat(path)).mode & 0o111, 0);
+      }
     }
   } finally {
     await rm(directory, { recursive: true, force: true });
@@ -59,14 +69,31 @@ test("stages five exact-version platform packages with verified checksums", asyn
 test("rejects a mismatched platform checksum", async () => {
   const { assets, directory, output } = await fixture();
   try {
-    await writeFile(join(assets, `${assetNames[0]}.sha256`), `${"0".repeat(64)}  bad\n`);
+    await writeFile(join(assets, `${assetNames[0]}.tar.gz.sha256`), `${"0".repeat(64)}  bad\n`);
     assert.throws(
       () => execFileSync(process.execPath, [script, version, assets, output], {
         cwd: root,
         stdio: "pipe",
       }),
-      /Command failed/,
+      error => /SHA-256 mismatch for tokenfold-x86_64-apple-darwin\.tar\.gz/.test(error.stderr),
     );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("rejects a checksummed archive missing its proxy", async () => {
+  const { assets, directory, output } = await fixture();
+  try {
+    const name = "tokenfold-aarch64-apple-darwin.tar.gz";
+    const archive = join(assets, name);
+    execFileSync("tar", ["-czf", archive, "tokenfold"], { cwd: directory });
+    const checksum = createHash("sha256").update(await readFile(archive)).digest("hex");
+    await writeFile(`${archive}.sha256`, `${checksum}  ${name}\n`);
+    assert.throws(() => execFileSync(process.execPath, [script, version, assets, output], {
+      cwd: root,
+      stdio: "pipe",
+    }), error => /archive must contain tokenfold and tokenfold-proxy/.test(error.stderr));
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

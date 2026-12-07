@@ -11,6 +11,9 @@ def check(root: Path) -> str:
     def js(path):
         return json.loads((root / path).read_bytes())
     version = toml("Cargo.toml")["workspace"]["package"]["version"]
+    proxy = toml("crates/tokenfold-proxy/Cargo.toml")["dependencies"]
+    for name in ("tokenfold-core", "tokenfold-adapters"):
+        assert proxy[name].get("version") == version, f"tokenfold-proxy must pin {name}"
     for path in (root / "crates").glob("*/Cargo.toml"):
         manifest = toml(path)
         assert manifest["package"]["version"] == {"workspace": True}, path

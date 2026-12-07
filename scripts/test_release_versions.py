@@ -26,7 +26,13 @@ class ReleaseVersions(unittest.TestCase):
                 dest = root / path.relative_to(ROOT)
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(path, dest)
-            module.check(root)
+            version = module.check(root)
+            proxy = root / "crates/tokenfold-proxy/Cargo.toml"
+            original = proxy.read_text()
+            proxy.write_text(original.replace(f', version = "{version}"', '', 1))
+            with self.assertRaisesRegex(AssertionError, "tokenfold-proxy"):
+                module.check(root)
+            proxy.write_text(original)
             manifest = root / "crates/tokenfold-node/npm/win32-x64/package.json"
             value = json.loads(manifest.read_text())
             value["version"] = "0.0.0"

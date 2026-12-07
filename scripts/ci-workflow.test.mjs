@@ -147,3 +147,23 @@ test("npm packs the checksummed GitHub release addons without rebuilding them", 
   assert.match(pack, /cd target\/npm-assets\n +for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-x64; do/);
   assert.match(pack, /package="tokenfold-native-\$platform-\$VERSION\.tgz"[\s\S]*?sha256sum --check --strict\n +cp "\$package" \.\.\/npm-tarballs\//);
 });
+
+test("the five release targets build and archive the CLI and proxy together", () => {
+  const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
+  const build = release.slice(release.indexOf("\n  cross-compile:"), release.indexOf("\n  sbom:"));
+  assert.equal([...build.matchAll(/^\s+- target: (\S+)$/gm)].length, 5);
+  for (const cmd of ["cargo", "cross"]) assert.ok(build.includes(`${cmd} build --release --locked --target \${{ matrix.target }} -p tokenfold-cli -p tokenfold-proxy`));
+  assert.match(build, /cp "\$build\/tokenfold\$ext" "release-assets\/tokenfold-\$target\$ext"/);
+  assert.match(build, /tar -czf "release-assets\/tokenfold-\$target\.tar\.gz" -C "\$build" "tokenfold\$ext" "tokenfold-proxy\$ext"/);
+  assert.match(build, /if-no-files-found: error/);
+});
+
+test("registry publishing validates the proxy after its dependencies and smokes the npm command", () => {
+  const publish = readFileSync(new URL("../.github/workflows/publish-packages.yml", import.meta.url), "utf8");
+  assert.match(publish, /For versions before 0\.7, dispatch the workflow from the version tag/);
+  assert.doesNotMatch(publish, /^\s+default: 0\.6\.2/m);
+  assert.match(publish, /cargo package .* -p tokenfold-proxy --locked/);
+  assert.match(publish, /cargo publish -p "\$1" --dry-run --locked/);
+  assert.match(publish, /publish tokenfold-core\s+publish tokenfold-adapters[\s\S]*?publish tokenfold-proxy/);
+  assert.match(publish, /npx --no-install tokenfold-proxy --version/);
+});
