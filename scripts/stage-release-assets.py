@@ -1,4 +1,5 @@
 """Validate the public asset inventory before giving files to GitHub Releases."""
+import gzip
 import hashlib
 import json
 from pathlib import Path
@@ -6,6 +7,7 @@ import re
 import shutil
 import sys
 import tarfile
+import zlib
 
 
 # Keep in sync with the release and SDK build matrices. CLI Linux uses musl;
@@ -17,6 +19,32 @@ PLATFORMS = {
     "aarch64-unknown-linux-musl": "linux-arm64",
     "x86_64-pc-windows-msvc": "win32-x64",
 }
+
+
+def verify_cli_archive(path: Path, extension: str, standalone_digest: str) -> None:
+    cli = "tokenfold" + extension
+    missing = {cli, "tokenfold-proxy" + extension}
+    try:
+        with gzip.open(path, "rb") as stream, tarfile.open(fileobj=stream, mode="r|") as archive:
+            for member in archive:
+                if member.name not in missing:
+                    raise ValueError(f"unexpected archive member in {path.name}: {member.name}")
+                if member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE) or member.size <= 0:
+                    raise ValueError(f"invalid executable file in {path.name}: {member.name}")
+                if not extension and not member.mode & 0o100:
+                    raise ValueError(f"archive member not executable in {path.name}: {member.name}")
+                missing.remove(member.name)
+                if member.name == cli:
+                    with archive.extractfile(member) as binary:
+                        if hashlib.file_digest(binary, "sha256").hexdigest() != standalone_digest:
+                            raise ValueError(f"archived CLI does not match the standalone CLI in {path.name}")
+            # Tar iteration can stop before gzip has checked its integrity trailer.
+            while stream.read(64 * 1024):
+                pass
+    except (gzip.BadGzipFile, tarfile.TarError, EOFError, zlib.error) as error:
+        raise ValueError(f"invalid binary archive {path.name}: {error}") from error
+    if missing:
+        raise ValueError(f"missing executable in {path.name}: {min(missing)}")
 
 
 def verify_sboms(path: Path, version: str) -> None:
@@ -52,6 +80,7 @@ def stage(version: str, dist: Path, output: Path) -> None:
         raise ValueError(f"invalid release version: {version}")
     assets = {}
     checksummed = set()
+    cli_archives = []
 
     def add(folder: str, name: str, *, checksum: bool = False) -> None:
         if name in assets:
@@ -66,6 +95,7 @@ def stage(version: str, dist: Path, output: Path) -> None:
         extension = ".exe" if platform == "win32-x64" else ""
         add(cli, cli + extension, checksum=True)
         add(cli, cli + ".tar.gz", checksum=True)
+        cli_archives.append((cli + extension, cli + ".tar.gz", extension))
         # Public fallback until publishing can retrieve the exact release-run artifacts.
         addon = f"sdk-native-{target.replace('-musl', '-gnu')}"
         add(addon, f"tokenfold-native-{platform}-{version}.tgz", checksum=True)
@@ -95,13 +125,20 @@ def stage(version: str, dist: Path, output: Path) -> None:
         if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
             raise ValueError(f"unexpected non-file or empty release asset: {path}")
 
+    digests = {}
     for name in sorted(checksummed):
-        fields = assets[name + ".sha256"].read_text(encoding="ascii").split()
-        if len(fields) != 2 or not re.fullmatch(r"[0-9a-f]{64}", fields[0]) or fields[1] != name:
+        # GNU sha256sum prefixes the filename with '*' in binary mode (Git Bash on Windows).
+        sidecar = assets[name + ".sha256"].read_bytes().decode("ascii")
+        match = re.fullmatch(r"([0-9a-f]{64}) [ *]" + re.escape(name) + r"(?:\r?\n)?", sidecar)
+        if match is None:
             raise ValueError(f"invalid SHA-256 sidecar for {name}")
+        digest = match[1]
         with assets[name].open("rb") as asset:
-            if hashlib.file_digest(asset, "sha256").hexdigest() != fields[0]:
+            if hashlib.file_digest(asset, "sha256").hexdigest() != digest:
                 raise ValueError(f"checksum mismatch for {name}")
+        digests[name] = digest
+    for cli, archive, extension in cli_archives:
+        verify_cli_archive(assets[archive], extension, digests[cli])
     verify_sboms(assets["tokenfold-sboms.tar.gz"], version)
 
     output.mkdir()  # A retry must not reuse a partially staged directory.

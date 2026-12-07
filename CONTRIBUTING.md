@@ -70,6 +70,8 @@ downloads, paired CLI/proxy archives, AppImages and npm addon tarballs before
 staging the public assets. The two AppImage `.zsync` files are required. One
 `tokenfold-sboms.tar.gz` contains indexed CLI and proxy CycloneDX inventories
 for all five release targets; it does not describe the AppImages or SDKs.
+Each paired archive must contain the CLI and proxy executables, and the archived
+CLI must match the standalone download byte for byte.
 Use a manual **Release** workflow run to build and verify that inventory without
 creating a release or publishing packages. It skips the advisory release
 benchmark and keeps the npm addon artifacts for one day. This rehearsal does not

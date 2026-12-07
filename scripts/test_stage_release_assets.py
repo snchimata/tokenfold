@@ -30,8 +30,13 @@ class StageAssets(unittest.TestCase):
         self.expected = set()
         for target, platform in TARGETS:
             folder = f"tokenfold-{target}"
-            self.asset(folder, folder + (".exe" if platform.startswith("win32") else ""), checksum=True)
-            self.asset(folder, f"{folder}.tar.gz", checksum=True)
+            extension = ".exe" if platform.startswith("win32") else ""
+            cli_name = folder + extension
+            self.asset(folder, cli_name, checksum=True)
+            self.write_cli_archive(target, [
+                ("tokenfold" + extension, (self.dist / folder / cli_name).read_bytes()),
+                ("tokenfold-proxy" + extension, b"fixture:proxy"),
+            ])
             self.asset(f"sdk-native-{target.replace('-musl', '-gnu')}",
                        f"tokenfold-native-{platform}-{VERSION}.tgz", checksum=True)
         for arch in ("x86_64", "aarch64"):
@@ -40,6 +45,19 @@ class StageAssets(unittest.TestCase):
             self.asset(f"tokenfold-anylinux-{arch}", name + ".zsync")
         self.asset("sbom", "tokenfold-sboms.tar.gz")
         self.write_bundle()
+
+    def write_cli_archive(self, target, members, *, mode=0o755):
+        filename = f"tokenfold-{target}.tar.gz"
+        path = self.dist / f"tokenfold-{target}" / filename
+        with tarfile.open(path, "w:gz") as archive:
+            for name, contents in members:
+                entry = tarfile.TarInfo(name)
+                entry.mode = mode
+                entry.size = len(contents)
+                archive.addfile(entry, io.BytesIO(contents))
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        path.with_name(filename + ".sha256").write_text(f"{digest}  {filename}\n")
+        self.expected.update((filename, filename + ".sha256"))
 
     def write_bundle(self, *, version=VERSION, bad_checksum=False):
         bundle = self.dist / "sbom/tokenfold-sboms.tar.gz"
@@ -81,6 +99,14 @@ class StageAssets(unittest.TestCase):
         for path in self.out.iterdir():
             self.assertEqual(path.read_bytes(), next(self.dist.glob(f"*/{path.name}")).read_bytes())
 
+    def test_stages_windows_sha256sum_binary_sidecars(self):
+        directory = self.dist / "tokenfold-x86_64-pc-windows-msvc"
+        for sidecar in directory.glob("*.sha256"):
+            digest, filename = sidecar.read_text().split()
+            sidecar.write_text(f"{digest} *{filename}\n")
+        result = self.run_stage()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_rejects_a_missing_appimage_updater(self):
         next(self.dist.glob("*/*.zsync")).unlink()
         self.assert_refused("missing")
@@ -99,7 +125,7 @@ class StageAssets(unittest.TestCase):
     def test_rejects_mismatched_digest_or_sidecar_filename(self):
         sidecar = next(self.dist.glob("sdk-native-*/*.sha256"))
         original = sidecar.read_text()
-        sidecar.write_text(original.replace(sidecar.stem, "wrong.tgz"))
+        sidecar.write_text(original.replace(sidecar.stem, "*wrong.tgz"))
         self.assert_refused("sidecar")
         sidecar.write_text(original)
         sidecar.with_suffix("").write_text("wrong bytes")
@@ -112,6 +138,43 @@ class StageAssets(unittest.TestCase):
         self.assert_refused("SBOM bundle version")
         self.write_bundle(bad_checksum=True)
         self.assert_refused("SBOM checksum mismatch")
+
+    def test_rejects_checksumming_a_binary_archive_missing_its_proxy(self):
+        target = "x86_64-apple-darwin"
+        cli = (self.dist / f"tokenfold-{target}" / f"tokenfold-{target}").read_bytes()
+        self.write_cli_archive(target, [("tokenfold", cli)])
+        self.assert_refused("missing executable")
+
+    def test_rejects_an_archived_cli_that_differs_from_the_standalone_cli(self):
+        target = "x86_64-pc-windows-msvc"
+        raw_cli = self.dist / f"tokenfold-{target}" / f"tokenfold-{target}.exe"
+        self.write_cli_archive(target, [("tokenfold.exe", b"x" * raw_cli.stat().st_size),
+                                        ("tokenfold-proxy.exe", b"proxy")])
+        self.assert_refused("archived CLI does not match")
+
+    def test_rejects_a_corrupt_gzip_trailer_even_with_a_matching_outer_checksum(self):
+        folder = "tokenfold-x86_64-apple-darwin"
+        path = self.dist / folder / f"{folder}.tar.gz"
+        data = bytearray(path.read_bytes())
+        data[-8] ^= 1  # Alter the gzip CRC, not the tar headers or executable contents.
+        path.write_bytes(data)
+        digest = hashlib.sha256(data).hexdigest()
+        path.with_name(path.name + ".sha256").write_text(f"{digest}  {path.name}\n")
+        self.assert_refused("invalid binary archive")
+
+    def test_rejects_checksum_records_split_over_multiple_lines(self):
+        sidecar = next(self.dist.glob("sdk-native-*/*.sha256"))
+        sidecar.write_text(sidecar.read_text().replace("  ", "\n", 1))
+        self.assert_refused("invalid SHA-256 sidecar")
+
+    def test_rejects_duplicate_and_nonexecutable_archive_members(self):
+        target = "aarch64-unknown-linux-musl"
+        cli = (self.dist / f"tokenfold-{target}" / f"tokenfold-{target}").read_bytes()
+        members = [("tokenfold", cli), ("tokenfold-proxy", b"proxy")]
+        self.write_cli_archive(target, [*members, members[1]])
+        self.assert_refused("unexpected archive member")
+        self.write_cli_archive(target, members, mode=0o644)
+        self.assert_refused("not executable")
 
     def assert_refused(self, explanation):
         result = self.run_stage()
