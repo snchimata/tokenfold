@@ -146,12 +146,12 @@ pub fn model_for_request(
     static REGISTRY: OnceLock<Result<ModelRegistry, String>> = OnceLock::new();
     let registry = REGISTRY
         .get_or_init(|| {
-            ModelRegistry::load(crate::config::model_config_dir().as_deref()).map_err(|error| {
-                match error {
+            ModelRegistry::load(crate::paths::config_dir().as_deref()).map_err(
+                |error| match error {
                     TokenFoldError::ConfigError(message) => message,
                     _ => error.to_string(),
-                }
-            })
+                },
+            )
         })
         .as_ref()
         .map_err(|message| TokenFoldError::ConfigError(message.clone()))?;

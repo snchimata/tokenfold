@@ -4,6 +4,28 @@ CLI flags override environment variables, which override `tokenfold.toml` / `.to
 override built-in defaults. Boolean environment values accept `1/0`, `true/false`, `yes/no`, and
 `on/off` (case-insensitive). Comma-separated environment lists ignore empty items.
 
+## Config and data directories
+
+| Root | First choice | Fallbacks | Files under the root |
+| --- | --- | --- | --- |
+| Config | `TOKENFOLD_CONFIG_DIR` | `XDG_CONFIG_HOME/tokenfold`, then `~/.config/tokenfold` | `config.toml`, `models.toml`, `filters.toml` |
+| Data | `TOKENFOLD_DATA_DIR` | `XDG_DATA_HOME/tokenfold`, then `~/.local/share/tokenfold` | `retrieve/`, `ledger.db`, `trusted_filters.json` |
+
+Set directory variables to absolute paths; empty and relative values are ignored.
+Tokenfold uses the explicit roots as-is: it does not append `tokenfold` or move
+existing files. Home discovery uses `HOME`, then `USERPROFILE`.
+
+For the main config file, `--config` and `TOKENFOLD_CONFIG` take precedence.
+Local CLI commands still discover `tokenfold.toml` or `.tokenfoldrc` in the
+working directory before consulting the user config root. The proxy and MCP
+do not discover those project files. Without `TOKENFOLD_CONFIG_DIR`, the legacy
+`~/.tokenfoldrc` is tried if the user config file is absent. An explicit root
+does not fall back to an older user config in another directory.
+
+Existing file-specific settings (such as `TOKENFOLD_RETRIEVAL_STORE_PATH`,
+`TOKENFOLD_ANALYTICS_LEDGER_DB`, and filter path overrides) still take precedence
+over the default paths under these roots.
+
 ## MCP stdio clients
 
 Tokenfold serves newline-delimited MCP JSON-RPC on stdio:
@@ -240,6 +262,8 @@ MCP tool arguments with unknown IDs or invalid types return a tool error.
 | Variable | Value | Applies to MCP |
 | --- | --- | --- |
 | `TOKENFOLD_CONFIG` | Explicit config-file path | Yes; host config only |
+| `TOKENFOLD_CONFIG_DIR` | Absolute user config directory | Yes; host config only |
+| `TOKENFOLD_DATA_DIR` | Absolute default state directory | Yes; retrieval and analytics |
 | `TOKENFOLD_COMPRESSION_MODE` | `conservative`, `balanced`, `aggressive` | No; use tool argument |
 | `TOKENFOLD_COMPRESSION_TARGET_TOKENS` | Non-negative integer | No; use tool argument |
 | `TOKENFOLD_POLICY_DEADLINE_MS` | Non-negative milliseconds; overrides `[policy].deadline_ms` | Yes; host only |
@@ -451,9 +475,8 @@ Choose the backend and root with `--retrieval-backend` and
 override the corresponding `TOKENFOLD_RETRIEVAL_BACKEND` /
 `TOKENFOLD_RETRIEVAL_STORE_PATH` aliases. In trusted config, the corresponding
 `[proxy]` keys beat the shared `[retrieval].backend` /
-`[retrieval].store_path` defaults. Implicit global config
-discovery requires absolute home and config directories. An implicit
-filesystem store also requires an absolute data or home directory;
+`[retrieval].store_path` defaults. Implicit global config discovery requires an
+absolute config root. An implicit filesystem store requires an absolute data root;
 otherwise pass `--retrieval-store-path`.
 
 The proxy accepts `--retrieval-ttl-secs` and `--retrieval-max-store-bytes`.

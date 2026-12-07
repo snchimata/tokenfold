@@ -79,7 +79,12 @@ def test_hard_target_error_contains_receipt():
     assert raised.value.receipt.raw["budget"]["status"] in {"best_effort", "unreachable"}
 
 
-def test_pruned_evidence_can_be_retrieved(tmp_path):
+@pytest.mark.parametrize("shared_root", [False, True])
+def test_pruned_evidence_can_be_retrieved(tmp_path, monkeypatch, shared_root):
+    data = tmp_path / "data"
+    monkeypatch.setenv("TOKENFOLD_DATA_DIR", str(data))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    store = None if shared_root else tmp_path / "explicit"
     source = Path(__file__).parents[1] / "examples" / "incident_feed.json"
     result = tokenfold.compress(
         source.read_bytes(),
@@ -87,7 +92,7 @@ def test_pruned_evidence_can_be_retrieved(tmp_path):
         target_tokens=50,
         pruning=tokenfold.PruningPolicy(
             keep_ratio=0.05,
-            retrieval_store=tmp_path,
+            retrieval_store=store,
             retrieval_namespace="py-test",
         ),
     )
@@ -96,7 +101,9 @@ def test_pruned_evidence_can_be_retrieved(tmp_path):
         for node in json.loads(result.payload)["events"]
         if isinstance(node, dict) and "$tf_ref" in node
     )
-    assert tokenfold.retrieve(marker, retrieval_store=tmp_path, namespace="py-test")
+    assert tokenfold.retrieve(marker, retrieval_store=store, namespace="py-test")
+    assert (data / "retrieve" / "py-test").is_dir() == shared_root
+    assert not (tmp_path / "xdg" / "tokenfold" / "retrieve").exists()
 
 
 def test_invalid_inputs_are_typed_errors():

@@ -273,45 +273,15 @@ fn discover_config(project: bool) -> Option<(PathBuf, bool)> {
     {
         return Some((path, true));
     }
-    // Implicit global config must not resolve through the current worktree.
-    let absolute = |key| {
-        std::env::var_os(key)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-    };
-    let home = absolute("HOME").or_else(|| absolute("USERPROFILE"));
-    let xdg =
-        absolute("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|path| path.join(".config")));
-    if let Some(path) = xdg
-        .map(|dir| dir.join("tokenfold/config.toml"))
+    if let Some(path) = crate::paths::config_dir()
+        .map(|dir| dir.join("config.toml"))
         .filter(|path| path.exists())
     {
         return Some((path, false));
     }
-    home.map(|path| path.join(".tokenfoldrc"))
+    crate::paths::legacy_config_file()
         .filter(|path| path.exists())
         .map(|path| (path, false))
-}
-
-/// Model overrides are never discovered in the worktree.
-pub(crate) fn model_config_dir() -> Option<PathBuf> {
-    let absolute = |key| {
-        std::env::var_os(key)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-    };
-    std::env::var_os("TOKENFOLD_CONFIG_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            absolute("XDG_CONFIG_HOME")
-                .or_else(|| {
-                    absolute("HOME")
-                        .or_else(|| absolute("USERPROFILE"))
-                        .map(|home| home.join(".config"))
-                })
-                .map(|base| base.join("tokenfold"))
-        })
 }
 
 pub fn env_string(name: &str) -> Option<String> {

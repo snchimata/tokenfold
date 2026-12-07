@@ -1384,25 +1384,9 @@ pub fn hex_sha256(bytes: &[u8]) -> String {
     hex
 }
 
-/// `$XDG_DATA_HOME/tokenfold/retrieve`, falling back to `<home>/.local/share/tokenfold/retrieve`
-/// when `XDG_DATA_HOME` is unset or relative. Storage services require an explicit path
-/// when no absolute implicit location is available.
+/// `retrieve` under the shared [`crate::paths::data_dir`] root.
 pub fn default_store_path() -> PathBuf {
-    let absolute = |key| {
-        std::env::var_os(key)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-    };
-    if let Some(dir) = absolute("XDG_DATA_HOME") {
-        return dir.join("tokenfold").join("retrieve");
-    }
-    let home = absolute("HOME")
-        .or_else(|| absolute("USERPROFILE"))
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".local")
-        .join("share")
-        .join("tokenfold")
-        .join("retrieve")
+    crate::paths::data_dir().join("retrieve")
 }
 
 #[cfg(test)]

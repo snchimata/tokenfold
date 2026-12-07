@@ -519,18 +519,9 @@ impl LedgerStore {
         LedgerStore { path: path.into() }
     }
 
-    /// `$XDG_DATA_HOME/tokenfold/ledger.db`, falling back to
-    /// `<home>/.local/share/tokenfold/ledger.db` — mirrors
-    /// `retrieval_store::default_store_path`'s HOME/USERPROFILE fallback.
+    /// `ledger.db` under the shared [`crate::paths::data_dir`] root.
     pub fn default_path() -> PathBuf {
-        if let Some(dir) = std::env::var_os("XDG_DATA_HOME") {
-            return PathBuf::from(dir).join("tokenfold").join("ledger.db");
-        }
-        let home = home_dir().unwrap_or_else(|| PathBuf::from("."));
-        home.join(".local")
-            .join("share")
-            .join("tokenfold")
-            .join("ledger.db")
+        crate::paths::data_dir().join("ledger.db")
     }
 
     pub fn path(&self) -> &Path {
@@ -894,12 +885,6 @@ mod windows_ledger_security {
         fs::remove_file(&path).unwrap();
         fs::remove_file(ledger_sidecar(&path, ".lock")).unwrap();
     }
-}
-
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
 }
 
 #[cfg(test)]

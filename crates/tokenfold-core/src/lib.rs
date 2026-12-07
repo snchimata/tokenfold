@@ -11,6 +11,7 @@ pub mod input;
 pub mod measurement;
 pub mod models;
 pub mod modes;
+pub mod paths;
 pub mod pipeline;
 pub mod profiles;
 pub mod report;

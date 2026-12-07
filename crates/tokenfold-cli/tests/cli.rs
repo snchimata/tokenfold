@@ -1161,6 +1161,137 @@ replacement = "{replacement}"
 }
 
 #[test]
+fn shared_roots_keep_cli_config_precedence_and_place_ledger_and_filter_trust() {
+    let root = unique_temp_dir("shared_roots_cli");
+    let config = root.join("config");
+    let data = root.join("data");
+    let xdg = root.join("xdg");
+    let home = root.join("home");
+    let project = root.join("project");
+    for dir in [&config, &project, &home, &xdg.join("tokenfold")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let preset_config = |preset| format!("[compression]\npreset = \"{preset}\"\n");
+    std::fs::write(config.join("config.toml"), preset_config("aggressive")).unwrap();
+    std::fs::write(
+        xdg.join("tokenfold/config.toml"),
+        preset_config("conservative"),
+    )
+    .unwrap();
+    std::fs::write(home.join(".tokenfoldrc"), preset_config("conservative")).unwrap();
+    let explicitly_selected = root.join("explicit.toml");
+    std::fs::write(&explicitly_selected, preset_config("balanced")).unwrap();
+    let command = || {
+        let mut cmd = Command::new(bin());
+        cmd.current_dir(&project)
+            .env_remove("TOKENFOLD_CONFIG")
+            .env_remove("TOKENFOLD_COMPRESSION_PRESET")
+            .env_remove("TOKENFOLD_ANALYTICS_LEDGER_DB")
+            .env_remove("TOKENFOLD_FILTERS_USER_FILTERS")
+            .env_remove("TOKENFOLD_FILTERS_TRUST_STORE")
+            .env("TOKENFOLD_ANALYTICS_ENABLED", "true")
+            .env("TOKENFOLD_CONFIG_DIR", &config)
+            .env("TOKENFOLD_DATA_DIR", &data)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("XDG_DATA_HOME", &xdg)
+            .env("HOME", &home);
+        cmd
+    };
+    let read_json = |cmd: &mut Command| {
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let preset =
+        |cmd: &mut Command| read_json(cmd.args(["features", "status", "--json"]))["preset"].clone();
+    assert_eq!(preset(&mut command()), "aggressive");
+    assert_eq!(
+        preset(command().env("TOKENFOLD_CONFIG_DIR", "../config")),
+        "conservative"
+    );
+    assert_eq!(
+        preset(
+            command()
+                .env_remove("TOKENFOLD_CONFIG_DIR")
+                .env("XDG_CONFIG_HOME", root.join("missing-xdg"))
+        ),
+        "conservative"
+    );
+    assert_eq!(
+        preset(command().env("TOKENFOLD_CONFIG_DIR", root.join("unused"))),
+        "balanced"
+    );
+    std::fs::write(
+        project.join("tokenfold.toml"),
+        preset_config("conservative"),
+    )
+    .unwrap();
+    assert_eq!(preset(&mut command()), "conservative");
+    assert_eq!(
+        preset(command().env("TOKENFOLD_CONFIG", &explicitly_selected)),
+        "balanced"
+    );
+    assert_eq!(
+        preset(
+            command()
+                .env("TOKENFOLD_CONFIG", project.join("tokenfold.toml"))
+                .arg("--config")
+                .arg(&explicitly_selected)
+        ),
+        "balanced"
+    );
+
+    let pack = config.join("filters.toml");
+    write_test_filter_pack(&pack, "shared-root-user-pack", "git version", "GITVER");
+    assert_eq!(
+        read_json(command().args(["--json", "filters", "trust"]).arg(&pack))["trusted"],
+        true
+    );
+    let packs = read_json(command().args(["--json", "filters", "list"]));
+    assert!(
+        packs
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["pack_id"] == "shared-root-user-pack" && row["trusted"] == true)
+    );
+    assert!(data.join("trusted_filters.json").is_file());
+
+    let source = project.join("payload.txt");
+    std::fs::write(&source, "local ledger check").unwrap();
+    let compress = |cmd: &mut Command| {
+        let output = cmd
+            .args(["--quiet", "compress"])
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    compress(&mut command());
+    assert!(data.join("ledger.db").is_file());
+    let explicit_ledger = root.join("explicit.db");
+    compress(command().env("TOKENFOLD_ANALYTICS_LEDGER_DB", &explicit_ledger));
+    assert!(explicit_ledger.is_file());
+    compress(
+        command()
+            .env("TOKENFOLD_DATA_DIR", "../data")
+            .env("XDG_DATA_HOME", "."),
+    );
+    assert!(home.join(".local/share/tokenfold/ledger.db").is_file());
+    assert!(!project.join("tokenfold/ledger.db").exists());
+    assert!(!xdg.join("tokenfold/ledger.db").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn filters_list_json_includes_all_three_built_ins() {
     let out = Command::new(bin())
         .args(["--json", "filters", "list"])

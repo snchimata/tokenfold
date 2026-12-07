@@ -1648,6 +1648,60 @@ fn proxy_retrieval_rejects_relative_host_discovery_as_project_config() {
 }
 
 #[test]
+fn proxy_shared_roots_choose_trusted_config_and_persist_originals_under_data_dir() {
+    let root = unique_temp_path("proxy_shared_roots");
+    let config = root.join("host");
+    let data = root.join("data");
+    let xdg = root.join("xdg");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(xdg.join("tokenfold")).unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        "[retrieval]\nttl_seconds = 8000\n",
+    )
+    .unwrap();
+    std::fs::write(
+        xdg.join("tokenfold/config.toml"),
+        "[retrieval]\nttl_seconds = 9000\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tokenfold.toml"),
+        "[retrieval]\nttl_seconds = 0\n",
+    )
+    .unwrap();
+    let proxy = ProxyProcess::start_in_dir(
+        "http://127.0.0.1:1",
+        &["--workers", "1"],
+        &[
+            ("TOKENFOLD_CONFIG_DIR", config.to_str().unwrap()),
+            ("TOKENFOLD_DATA_DIR", data.to_str().unwrap()),
+            ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+            ("XDG_DATA_HOME", xdg.to_str().unwrap()),
+        ],
+        Some(&root),
+    );
+    let original = "an original requested for local retrieval";
+    let response = ureq::post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .header("X-TokenFold-Store-Originals", "true")
+        .send(
+            serde_json::json!({"content":original})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+    assert_eq!(report["report"]["retrieval"]["ttl_seconds"], 8000);
+    let hash = tokenfold_core::retrieval_store::hex_sha256(original.as_bytes());
+    let path = data.join("retrieve/default").join(format!("{hash}.bin"));
+    assert_eq!(std::fs::read(path).unwrap(), original.as_bytes());
+    assert!(!xdg.join("tokenfold/retrieve").exists());
+    drop(proxy);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn proxy_retrieval_ignores_a_relative_implicit_data_directory() {
     let root = unique_temp_path("proxy_relative_data_root");
     let home = root.join("trusted-home");

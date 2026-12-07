@@ -148,6 +148,52 @@ fn run_mcp(requests: &str) -> Vec<serde_json::Value> {
 }
 
 #[test]
+fn mcp_shared_roots_supply_host_configuration_and_retrieval() {
+    let root = unique_temp_path("mcp_shared_roots");
+    let config = root.join("config");
+    let data = root.join("data");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("config.toml"), "[policy]\ndeadline_ms = 0\n").unwrap();
+    let source = b"original stored in the Tokenfold data root";
+    let store = tokenfold_core::retrieval_store::RetrievalStore::filesystem(data.join("retrieve"));
+    let marker = store.store(source, "default", None).unwrap();
+    let call = |id, name, arguments| {
+        serde_json::json!({
+            "jsonrpc":"2.0", "id":id, "method":"tools/call", "params":{"name":name,"arguments":arguments}
+        })
+    };
+    let requests = format!(
+        "{}\n{}\n",
+        call(
+            1,
+            "tokenfold_compress",
+            serde_json::json!({"content":"{ \"k\": true }","format":"json"})
+        ),
+        call(
+            2,
+            "tokenfold_retrieve",
+            serde_json::json!({"hash":marker.hash})
+        ),
+    );
+    let replies = run_mcp_with_env(
+        &requests,
+        &[
+            ("TOKENFOLD_CONFIG_DIR", config.to_str().unwrap()),
+            ("TOKENFOLD_DATA_DIR", data.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(
+        replies[0]["result"]["structuredContent"]["report"]["bypass"]["reason"],
+        "deadline"
+    );
+    assert_eq!(
+        replies[1]["result"]["structuredContent"]["content"],
+        std::str::from_utf8(source).unwrap()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn pruning_and_retrieval_share_the_host_configured_store_after_restart() {
     let store_path = unique_temp_path("pruning_host_store");
     let content = include_str!("../../../examples/incident_feed.json");

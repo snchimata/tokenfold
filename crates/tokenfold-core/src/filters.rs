@@ -11,9 +11,9 @@
 //! construction rather than by policy.
 //!
 //! Trust: built-in filters (this module's [`built_in_packs`]) are always trusted. Project
-//! (`.tokenfold/filters.toml`) and user (`$XDG_CONFIG_HOME/tokenfold/filters.toml`) filters are
+//! (`.tokenfold/filters.toml`) and user (under [`crate::paths::config_dir`]) filters are
 //! skipped — not applied, not a hard error — until their exact file content is recorded in the
-//! trust store (`$XDG_DATA_HOME/tokenfold/trusted_filters.json`, see [`TrustStore`]), unless the
+//! trust store (under [`crate::paths::data_dir`], see [`TrustStore`]), unless the
 //! CI escape hatch `TOKENFOLD_TRUST_PROJECT_FILTERS=1` is set (project tier only — see
 //! `resolve_matching_filter`'s doc comment).
 //!
@@ -469,20 +469,9 @@ pub struct TrustStore {
 }
 
 impl TrustStore {
-    /// `$XDG_DATA_HOME/tokenfold/trusted_filters.json`, falling back to
-    /// `<home>/.local/share/tokenfold/trusted_filters.json` — mirrors
-    /// `retrieval_store::default_store_path`'s HOME/USERPROFILE fallback.
+    /// `trusted_filters.json` under the shared [`crate::paths::data_dir`] root.
     pub fn default_path() -> PathBuf {
-        if let Some(dir) = std::env::var_os("XDG_DATA_HOME") {
-            return PathBuf::from(dir)
-                .join("tokenfold")
-                .join("trusted_filters.json");
-        }
-        let home = home_dir().unwrap_or_else(|| PathBuf::from("."));
-        home.join(".local")
-            .join("share")
-            .join("tokenfold")
-            .join("trusted_filters.json")
+        crate::paths::data_dir().join("trusted_filters.json")
     }
 
     /// A missing or unparsable trust store fails closed to "nothing is trusted" rather than a
@@ -529,24 +518,11 @@ impl TrustStore {
     }
 }
 
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-}
-
-/// `$XDG_CONFIG_HOME/tokenfold/filters.toml`, falling back to
-/// `<home>/.config/tokenfold/filters.toml`.
+/// `filters.toml` under the shared config root, retaining the CLI's legacy no-home fallback.
 pub fn default_user_filters_path() -> PathBuf {
-    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| home_dir().map(|h| h.join(".config")));
-    match xdg_config_home {
-        Some(dir) => dir.join("tokenfold").join("filters.toml"),
-        None => PathBuf::from(".config")
-            .join("tokenfold")
-            .join("filters.toml"),
-    }
+    crate::paths::config_dir()
+        .unwrap_or_else(|| PathBuf::from(".config").join("tokenfold"))
+        .join("filters.toml")
 }
 
 // ---------------------------------------------------------------------------------------------
