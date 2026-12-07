@@ -439,6 +439,32 @@ fn compress_route_shrinks_repetitive_content_and_reports_savings() {
 }
 
 #[test]
+fn compress_route_accepts_explicit_generic_json() {
+    let proxy = ProxyProcess::start("https://example.invalid", &[]);
+    let body = serde_json::json!({"content": "{ \"a\" : [ 1, 2 ] }", "format": "json"});
+    let response = ureq::post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .send(body.to_string().as_bytes())
+        .unwrap();
+    assert_eq!(response.headers()["x-tokenfold-format"], "json");
+    let value: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+    assert_eq!(value["report"]["format"], "json");
+    let content: serde_json::Value =
+        serde_json::from_str(value["content"].as_str().unwrap()).unwrap();
+    assert_eq!(content, serde_json::json!({"a": [1, 2]}));
+}
+
+#[test]
+fn compress_route_refuses_generic_json_for_chat_messages() {
+    let proxy = ProxyProcess::start("https://example.invalid", &[]);
+    let body = serde_json::json!({"format": "json", "messages": [{"role": "system", "content": "Keep me"}]});
+    let response = ureq::post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .send(body.to_string().as_bytes());
+    assert!(matches!(response, Err(ureq::Error::StatusCode(422))));
+}
+
+#[test]
 fn compress_route_rejects_body_missing_content_and_messages() {
     let proxy = ProxyProcess::start("https://example.invalid", &[]);
     let result = ureq::post(proxy.url("/v1/compress"))
@@ -740,9 +766,9 @@ fn passthrough_compresses_chat_json_before_forwarding_upstream() {
 
     let filler = "restate this exact background context every single turn please. ".repeat(100);
     let payload = serde_json::json!({
-        "model": "gpt-4",
+        "model": "gpt-4.5-preview",
         "messages": [
-            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "system", "content": "You are a helpful assistant.\nKeep the \"quoted\" text."},
             {"role": "user", "content": filler},
         ]
     });
@@ -768,6 +794,17 @@ fn passthrough_compresses_chat_json_before_forwarding_upstream() {
         "expected upstream to receive a smaller, compressed body: {} vs original {}",
         forwarded.len(),
         raw_len
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&forwarded).unwrap(),
+        payload
+    );
+    assert_eq!(
+        wait_for_events(&proxy, 1)[0].model,
+        Some(ModelResolution::Known {
+            model: "gpt-4.5-preview".into(),
+            tokenizer: "o200k_base".into(),
+        })
     );
 
     // The Authorization credential must reach upstream (pass-through auth)...
@@ -1519,9 +1556,13 @@ fn large_upstream_response_streams_before_the_body_is_complete() {
 fn incomplete_buffered_response_keeps_provider_status_only_in_telemetry() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy = ProxyProcess::start(&format!("http://{}", listener.local_addr().unwrap()), &[]);
+    let (release, wait) = std::sync::mpsc::channel();
     let handled = thread::spawn(move || {
         let mut stream = receive_fixture_request(&listener);
         stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 9\r\nConnection: close\r\n\r\npartial").unwrap();
+        // Deliver a short body followed by EOF, not an early socket reset on Windows.
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let _ = wait.recv_timeout(Duration::from_secs(4));
     });
     let client: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
@@ -1530,11 +1571,17 @@ fn incomplete_buffered_response_keeps_provider_status_only_in_telemetry() {
     let response = client.get(proxy.url("/v1/models")).call().unwrap();
     assert_eq!(response.status(), 502);
     let body: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
-    assert_eq!(body["error"], "upstream response body incomplete");
+    assert_eq!(
+        body["error"],
+        "upstream response body incomplete",
+        "{}",
+        proxy.stderr_snapshot()
+    );
     let events = wait_for_events(&proxy, 1);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].upstream_status, Some(429));
     assert_ne!(events[0].completion, CompletionState::Completed);
+    release.send(()).unwrap();
     handled.join().unwrap();
 }
 

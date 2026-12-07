@@ -377,6 +377,10 @@ fn build_input(value: &Value) -> Result<(CompressionInput, bool), String> {
             Ok((CompressionInput { format, bytes }, false))
         }
         (false, true) => {
+            // Generic folds may replace the messages array with a folded document.
+            if explicit_format == Some(InputFormat::Json) {
+                return Err("format `json` requires `content`, not `messages`".into());
+            }
             let messages = value["messages"]
                 .as_array()
                 .ok_or("`messages` must be an array")?;
@@ -391,6 +395,7 @@ fn build_input(value: &Value) -> Result<(CompressionInput, bool), String> {
 fn parse_format(raw: Option<&str>) -> Result<Option<InputFormat>, String> {
     match raw {
         None | Some("auto") => Ok(None),
+        Some("json") => Ok(Some(InputFormat::Json)),
         Some("openai_json") | Some("openai") => Ok(Some(InputFormat::OpenAiJson)),
         Some("anthropic_json") | Some("anthropic") => Ok(Some(InputFormat::AnthropicJson)),
         Some("plain_text") | Some("text") => Ok(Some(InputFormat::PlainText)),

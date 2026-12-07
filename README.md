@@ -289,6 +289,9 @@ URL with an optional path prefix, not credentials, a query, or a fragment.
 Provider requests with a non-identity `Content-Encoding` are forwarded unchanged
 without body inspection, with `X-TokenFold-Skip-Reason: content_encoding` on the
 response.
+Use `POST /v1/compress` with `{"format":"json","content":"{\"items\":[1,2]}"}` to select
+generic JSON explicitly rather than relying on format detection. Chat `messages`
+cannot use the generic format because generic folds may change the array shape.
 Requests must use a slash-prefixed path and an optional query; ambiguous paths
 return HTTP 400. Prebuilt, checksummed release
 binaries are published for the CLI only; the proxy has no prebuilt binary.

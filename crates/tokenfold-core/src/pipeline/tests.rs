@@ -128,6 +128,51 @@ fn json_minify_actually_applies_and_reduces_tokens_for_openai_json() {
 }
 
 #[test]
+fn chat_minify_preserves_escaped_content_in_both_provider_formats() {
+    let cases: &[(InputFormat, &[u8], &[u8])] = &[
+        (
+            InputFormat::OpenAiJson,
+            br#"{ "messages" : [ { "role" : "system", "content" : "Line\nwith \"quotes\"" }, { "role" : "user", "content" : "  first\tsecond\u00e9" } ], "temperature" : 1.0 }"#,
+            br#"{"messages":[{"role":"system","content":"Line\nwith \"quotes\""},{"role":"user","content":"  first\tsecond\u00e9"}],"temperature":1.0}"#,
+        ),
+        (
+            InputFormat::AnthropicJson,
+            br#"{ "system" : [ { "type" : "text", "text" : "Line\nwith \"quotes\"" } ], "messages" : [ { "role" : "user", "content" : [ { "type" : "text", "text" : "first\u0020second" } ] } ] }"#,
+            br#"{"system":[{"type":"text","text":"Line\nwith \"quotes\""}],"messages":[{"role":"user","content":[{"type":"text","text":"first\u0020second"}]}]}"#,
+        ),
+    ];
+    let policy = CompressionPolicy::builder().build().unwrap();
+    for &(format, input, expected) in cases {
+        let input = CompressionInput {
+            format,
+            bytes: input.to_vec(),
+        };
+        let output = compress_with_estimator(input, &policy, &ByteHeuristicEstimator).unwrap();
+        assert_eq!(output.bytes, expected, "{format:?}");
+        assert!(
+            output
+                .report
+                .transforms
+                .iter()
+                .any(|t| t.id == "json_minify" && t.status == TransformStatus::Applied)
+        );
+    }
+}
+
+#[test]
+fn chat_minify_safety_rejects_moving_protected_text_under_a_different_role() {
+    let before = br#"{ "messages" : [{ "role":"system", "content":"keep this" }, { "role":"assistant", "content":"other" }] }"#;
+    let after = br#"{"messages":[{"role":"assistant","content":"keep this"},{"role":"system","content":"other"}]}"#;
+    assert!(!validate_safety(
+        TransformId::JsonMinify,
+        InputFormat::OpenAiJson,
+        before,
+        after,
+        &[b"keep this".to_vec()],
+    ));
+}
+
+#[test]
 fn json_data_transforms_never_regress_token_count() {
     // The "exact-token chooser" property: each JSON-data stage (minify -> fold -> dict) is
     // adopted only if it lowers the exact token count, so no input can come out larger —

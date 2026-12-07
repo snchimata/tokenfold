@@ -1009,6 +1009,11 @@ fn validate_safety(
                 return false;
             }
         }
+        TransformId::JsonMinify
+            if matches!(format, InputFormat::OpenAiJson | InputFormat::AnthropicJson) =>
+        {
+            return safety::chat_minify_preserves_content(before, after);
+        }
         // json_minify / schema_compaction on any JSON-family format: output must stay valid
         // JSON with byte-for-byte key order preserved.
         TransformId::JsonMinify | TransformId::SchemaCompaction => {

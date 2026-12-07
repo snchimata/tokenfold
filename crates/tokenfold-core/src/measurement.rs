@@ -117,8 +117,16 @@ pub enum ModelResolution {
 /// every locally served model name — resolves to [`ModelResolution::Unknown`] rather than
 /// borrowing another family's exactness.
 pub fn resolve_model(model: &str) -> ModelResolution {
-    // Order matters: `gpt-4o`/`gpt-4.1` must be tested before the shorter `gpt-4` prefix.
-    const O200K_PREFIXES: &[&str] = &["gpt-4o", "gpt-4.1", "chatgpt-4o", "o1", "o3", "o4"];
+    // Test specific GPT-4 families before the shorter `gpt-4` prefix.
+    const O200K_PREFIXES: &[&str] = &[
+        "gpt-4o",
+        "gpt-4.1",
+        "gpt-4.5",
+        "chatgpt-4o",
+        "o1",
+        "o3",
+        "o4",
+    ];
     const CL100K_PREFIXES: &[&str] = &[
         "gpt-4-turbo",
         "gpt-4",
@@ -816,6 +824,13 @@ mod tests {
             resolve_model("gpt-4.1-2025-04-14"),
             ModelResolution::Known {
                 model: "gpt-4.1-2025-04-14".to_string(),
+                tokenizer: "o200k_base".to_string()
+            }
+        );
+        assert_eq!(
+            resolve_model("gpt-4.5-preview"),
+            ModelResolution::Known {
+                model: "gpt-4.5-preview".to_string(),
                 tokenizer: "o200k_base".to_string()
             }
         );
