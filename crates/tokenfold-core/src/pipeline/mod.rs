@@ -383,12 +383,17 @@ fn budget_status(target: Option<usize>, floor: usize, achieved: usize) -> Budget
     }
 }
 
+fn pruning_enabled(policy: &CompressionPolicy) -> bool {
+    policy.lossy.is_some()
+        && !policy
+            .disabled
+            .iter()
+            .any(|id| id == transforms::json_prune::TRANSFORM_ID)
+}
+
 /// When `policy.store_originals` is set, persists the full pre-transform input to the
-/// configured reversible evidence store (`policy.retrieval_backend`/`retrieval_store_path`)
-/// under its SHA-256 hash, unless it contains secret-shaped content (`RetrievalStore::store`'s
-/// own unconditional gate — never bypassable from here). Best-effort: any storage failure
-/// (an unopenable store, e.g. the documented `backend = "sqlite"` scope cut, or the secret
-/// gate) is reported as `skipped_original_bytes`, never as a compression error.
+/// configured reversible evidence store under its SHA-256 hash, unless it contains
+/// secret-shaped content. Any storage failure is reported as `skipped_original_bytes`.
 fn maybe_store_originals(
     input_bytes: &[u8],
     format: InputFormat,
@@ -412,7 +417,7 @@ fn maybe_store_originals(
     // nothing. Writing a user's full payload to durable storage is exactly the side effect that
     // must not happen as an accident of an inapplicable flag; `--store-originals` still requests
     // it independently, on any format.
-    let lossy_can_run = policy.lossy.is_some() && format == InputFormat::Json;
+    let lossy_can_run = pruning_enabled(policy) && format == InputFormat::Json;
     if (!policy.store_originals && !lossy_can_run) || deadline.expired() {
         return None;
     }
@@ -584,7 +589,7 @@ fn apply_transforms(
     // held back here and replayed below through the identical gates whenever the lossy stage ends
     // up NoOp/Skipped/RolledBack.
     let defer_for_lossy = |entry: &ModeEntry| {
-        policy.lossy.is_some()
+        pruning_enabled(policy)
             && matches!(
                 entry.transform_id,
                 TransformId::JsonFieldFold | TransformId::JsonValueDict
@@ -655,7 +660,7 @@ fn apply_transforms(
     let mut retrieval = retrieval;
     let mut lossy_applied = false;
     let mut committed_pruning = None;
-    if policy.lossy.is_some() && !deadline.expired() {
+    if pruning_enabled(policy) && !deadline.expired() {
         // The lossless branch, computed on a clone: exactly what a run without `--lossy` would
         // have emitted from this point on.
         let mut lossless_bytes = bytes.clone();
@@ -785,7 +790,7 @@ fn apply_transforms(
     }
     report.retrieval = retrieval;
     report.pruning = committed_pruning.or_else(|| {
-        policy.lossy.filter(|_| !deadline.expired()).map(|_| {
+        (pruning_enabled(policy) && !deadline.expired()).then(|| {
             let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
             pruning_report(policy, &value, lossy_applied)
         })

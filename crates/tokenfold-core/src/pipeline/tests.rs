@@ -2,6 +2,34 @@ use super::*;
 use crate::budget::CompressionPolicy;
 
 #[test]
+fn disabled_pruning_does_not_store_an_implicit_original() {
+    let root =
+        std::env::temp_dir().join(format!("tokenfold_disabled_pruning_{}", std::process::id()));
+    let input = CompressionInput::json(br#"{"items":[{"id":1},{"id":2}]}"#.to_vec());
+    let policy = CompressionPolicy::builder()
+        .pruning(crate::PruningPolicy {
+            keep_ratio: Some(0.5),
+            preserve_paths: vec![],
+            retrieval_store: Some(root.clone()),
+            retrieval_namespace: Some("disabled_pruning".into()),
+        })
+        .disable("json_prune")
+        .build()
+        .unwrap();
+    let output = compress_with_estimator(input, &policy, &ByteHeuristicEstimator).unwrap();
+    assert!(!root.exists());
+    assert!(output.report.retrieval.is_none());
+    assert!(output.report.pruning.is_none());
+    assert!(
+        !output
+            .report
+            .transforms
+            .iter()
+            .any(|entry| entry.id == "json_prune")
+    );
+}
+
+#[test]
 fn zero_deadline_does_not_publish_implicit_lossy_original() {
     let root = std::env::temp_dir().join(format!(
         "tokenfold_expired_retrieval_{}",

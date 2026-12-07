@@ -213,6 +213,23 @@ pub static ALL_ENTRIES: &[ModeEntry] = &[
 /// Returns the ordered, applicable transform list for a given (preset, task_scope, format).
 /// `secret_redaction` is not part of this table: the pipeline always runs it first,
 /// unconditionally, before consulting this function.
+/// Validate the stable ID accepted by compressor-control inputs. Safety redaction
+/// may be listed but can never be killed.
+pub fn validate_compressor_id(id: &str, disable: bool) -> Result<(), String> {
+    if id == "secret_redaction" {
+        if disable {
+            return Err("secret_redaction cannot be disabled".to_string());
+        }
+    } else if id != crate::transforms::json_prune::TRANSFORM_ID
+        && !ALL_ENTRIES
+            .iter()
+            .any(|entry| entry.transform_id.as_str() == id)
+    {
+        return Err(format!("unknown compressor ID {id:?}"));
+    }
+    Ok(())
+}
+
 pub fn pipeline_for(
     preset: Preset,
     task_scope: TaskScope,

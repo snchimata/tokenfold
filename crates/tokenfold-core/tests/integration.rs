@@ -6,6 +6,49 @@ use tokenfold_core::status::Status;
 use tokenfold_core::{CompressionInput, CompressionPolicy, InputFormat, Preset};
 
 #[test]
+fn compressor_allowlist_narrows_pipeline_without_disabling_redaction() {
+    let raw = br#"{ "key": "sk-TESTONLY0123456789abcdefghijkl", "items": [1,2] }"#;
+    let minify = vec!["json_minify".to_string()];
+    let builder = CompressionPolicy::builder()
+        .restrict_compressors(&minify)
+        .unwrap();
+    let minified = tokenfold_core::compress(
+        CompressionInput::json(raw),
+        &builder.clone().build().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        minified.bytes,
+        br#"{"key":"[REDACTED:api_key]","items":[1,2]}"#
+    );
+
+    let restricted = builder
+        .restrict_compressors(&["json_field_fold".to_string()])
+        .unwrap()
+        .build()
+        .unwrap();
+    let unminified = tokenfold_core::compress(CompressionInput::json(raw), &restricted).unwrap();
+    assert_eq!(
+        unminified.bytes,
+        br#"{ "key": "[REDACTED:api_key]", "items": [1,2] }"#
+    );
+    assert_eq!(unminified.report.transforms.len(), 1);
+}
+
+#[test]
+fn unknown_compressor_ids_are_config_errors() {
+    use tokenfold_core::TokenFoldError;
+    assert!(matches!(
+        CompressionPolicy::builder().disable("typo").build(),
+        Err(TokenFoldError::ConfigError(_))
+    ));
+    assert!(matches!(
+        CompressionPolicy::builder().restrict_compressors(&["typo".to_string()]),
+        Err(TokenFoldError::ConfigError(_))
+    ));
+}
+
+#[test]
 fn zero_deadline_skips_optional_transforms_but_redacts() {
     let raw = br#"{ "key": "sk-TESTONLY0123456789abcdefghijkl", "items": [1,2] }"#;
     let policy = CompressionPolicy::builder().deadline_ms(0).build().unwrap();

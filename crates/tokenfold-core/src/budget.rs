@@ -154,10 +154,8 @@ impl CompressionPolicy {
                 ));
             }
         }
-        if self.disabled.iter().any(|id| id == "secret_redaction") {
-            return Err(TokenFoldError::ConfigError(
-                "secret_redaction cannot be disabled via CompressionPolicy.disabled".to_string(),
-            ));
+        for id in &self.disabled {
+            crate::modes::validate_compressor_id(id, true).map_err(TokenFoldError::ConfigError)?;
         }
         if !(0.0..=1.0).contains(&self.lossy_ratio) {
             return Err(TokenFoldError::ConfigError(format!(
@@ -268,6 +266,26 @@ impl CompressionPolicyBuilder {
     pub fn disable(mut self, transform_id: impl Into<String>) -> Self {
         self.disabled.push(transform_id.into());
         self
+    }
+
+    /// Narrows optional transforms, without enabling any transform that the
+    /// preset or safety gates would otherwise exclude. Repeated calls intersect.
+    pub fn restrict_compressors(mut self, allowed: &[String]) -> Result<Self, TokenFoldError> {
+        for id in allowed {
+            crate::modes::validate_compressor_id(id, false).map_err(TokenFoldError::ConfigError)?;
+        }
+        let ids = crate::modes::ALL_ENTRIES
+            .iter()
+            .map(|entry| entry.transform_id.as_str())
+            .chain([crate::transforms::json_prune::TRANSFORM_ID]);
+        for id in ids {
+            if !allowed.iter().any(|value| value == id)
+                && !self.disabled.iter().any(|value| value == id)
+            {
+                self.disabled.push(id.to_string());
+            }
+        }
+        Ok(self)
     }
 
     pub fn experimental(mut self, experimental: bool) -> Self {
