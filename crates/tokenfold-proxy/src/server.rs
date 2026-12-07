@@ -110,6 +110,7 @@ pub struct ProxyConfig {
     pub max_body_bytes: usize,
     pub max_compress_bytes: usize,
     pub compress: bool,
+    pub observe: bool,
     pub preset: Preset,
     pub target_tokens: Option<usize>,
     pub deadline_ms: Option<u64>,
@@ -793,13 +794,17 @@ fn forwarding_feature_digest(
         ("redaction_only", None)
     };
     let policy = compression_builder(config, preset, target)
-        .store_originals(mode == "compression" && storage_requested)
+        .store_originals(mode == "compression" && storage_requested && !config.observe)
         .build()
         .expect("the proxy validates its host compressor controls at startup");
     let digest = tokenfold_core::features::snapshot(&policy).feature_digest;
     // This describes the route's admitted policy, not runtime switches based on body or outcome.
     let snapshot = serde_json::to_vec(&(
-        "proxy-feature-policy:2",
+        if config.observe {
+            "proxy-feature-policy:2:observe"
+        } else {
+            "proxy-feature-policy:2"
+        },
         digest,
         mode,
         observation,
@@ -918,6 +923,8 @@ fn handle_passthrough(
         .as_ref()
         .map(|_| ByteHeuristicEstimator.count_bytes(&body));
     let mut forward_body = body;
+    let original =
+        (config.observe && can_compress_json && !invalid_json).then(|| forward_body.clone());
     let mut report: Option<CompressionReport> = None;
     let mut transform_micros: Option<u64> = None;
     let mut observation: Option<ObservationRun> = None;
@@ -926,9 +933,11 @@ fn handle_passthrough(
     if invalid_json {
         // Do not repair, compress, or retain a malformed provider envelope. The
         // mandatory secret mask is the only exception to byte-exact passthrough.
-        let redaction = redact_preserving_bytes(&forward_body);
-        if redaction.redacted_count != 0 {
-            forward_body = redaction.bytes;
+        if !config.observe {
+            let redaction = redact_preserving_bytes(&forward_body);
+            if redaction.redacted_count != 0 {
+                forward_body = redaction.bytes;
+            }
         }
         eprintln!("warning: invalid JSON provider request forwarded without compression");
     } else if can_compress_json {
@@ -942,23 +951,32 @@ fn handle_passthrough(
             // text; the provider envelope is never folded. The adapter requires an already-redacted
             // baseline, including when host policy forbids all optional transforms.
             if contains_secret(&forward_body) {
-                let Some(redaction) = recover_private(|| {
+                let redaction = recover_private(|| {
                     tokenfold_core::pipeline::redact_safe_baseline(&forward_body)
                 })
-                .and_then(Result::ok) else {
+                .and_then(Result::ok);
+                if let Some(redaction) = redaction {
+                    observation_redacted = redaction.redacted_count != 0;
+                    forward_body = redaction.bytes;
+                } else if config.observe {
+                    skip_reason = Some("observation_unavailable");
+                } else {
                     return error_response(500, "compression safety fallback failed");
-                };
-                observation_redacted = redaction.redacted_count != 0;
-                forward_body = redaction.bytes;
+                }
             }
-            let builder = compression_builder(config, preset, target_tokens);
-            if let Ok(policy) = builder.build() {
+            let builder =
+                compression_builder(config, preset, target_tokens).preview(config.observe);
+            if skip_reason.is_none()
+                && let Ok(policy) = builder.build()
+            {
                 // The session id is caller-supplied and therefore untrusted input, but it is
                 // only ever an opaque key: the ledger hashes content, and the id itself is
                 // never logged. With no id the ledger is neither consulted nor written, so a
                 // caller that does not opt in keeps byte-identical stateless behaviour.
                 let session_id = header_value(headers, "x-tokenfold-session-id");
-                let session = session_id.map(|id| (&config.sessions, Some(id)));
+                let session = session_id
+                    .filter(|_| !config.observe)
+                    .map(|id| (&config.sessions, Some(id)));
                 match recover_compression(config, || {
                     compress_observations_in_session(
                         format,
@@ -997,9 +1015,12 @@ fn handle_passthrough(
                 .and_then(|result| result.as_ref().ok())
                 .and_then(|shape| shape.format)
         {
-            let mut builder = compression_builder(config, preset, target_tokens);
+            let mut builder =
+                compression_builder(config, preset, target_tokens).preview(config.observe);
             if chat_route {
-                builder = apply_retrieval_overrides(builder, config, headers);
+                if !config.observe {
+                    builder = apply_retrieval_overrides(builder, config, headers);
+                }
             } else {
                 // Preserve mandatory redaction for previously eligible bodies, but no other
                 // transform or original storage is justified on a generic route.
@@ -1028,6 +1049,11 @@ fn handle_passthrough(
                         forward_body = output.bytes;
                         report = Some(output.report);
                     }
+                    Some(Err(
+                        TokenFoldError::SafetyViolation(_) | TokenFoldError::ConfigError(_),
+                    )) if config.observe => {
+                        skip_reason = Some("observation_unavailable");
+                    }
                     Some(Err(TokenFoldError::SafetyViolation(_))) => {
                         return error_response(500, "compression safety fallback failed");
                     }
@@ -1040,7 +1066,12 @@ fn handle_passthrough(
             }
         }
     }
-    if compression_panicked || (report.is_none() && skip_reason == Some("deadline")) {
+    if config.observe && compression_panicked {
+        skip_reason = Some("compression_panic");
+        eprintln!("warning: provider observation panicked; forwarding original bytes");
+    } else if !config.observe
+        && (compression_panicked || (report.is_none() && skip_reason == Some("deadline")))
+    {
         let Some(redaction) =
             recover_private(|| tokenfold_core::pipeline::redact_safe_baseline(&forward_body))
                 .and_then(Result::ok)
@@ -1058,10 +1089,24 @@ fn handle_passthrough(
             );
         }
     }
-    let shape = if report.is_some()
-        || observation.is_some()
-        || observation_redacted
-        || compression_panicked
+    let mut projected_saved_tokens = None;
+    if let Some(original) = original {
+        if skip_reason.is_none() {
+            projected_saved_tokens = report.as_ref().map(|r| r.saved_tokens).or_else(|| {
+                observation.as_ref().map(|_| {
+                    ByteHeuristicEstimator
+                        .count_bytes(&original)
+                        .saturating_sub(ByteHeuristicEstimator.count_bytes(&forward_body))
+                })
+            });
+        }
+        forward_body = original;
+    }
+    let shape = if !config.observe
+        && (report.is_some()
+            || observation.is_some()
+            || observation_redacted
+            || compression_panicked)
     {
         request_shape(&forward_body).ok()
     } else {
@@ -1091,6 +1136,15 @@ fn handle_passthrough(
         observation.as_ref(),
     );
     spec.feature_digest = Some(feature_digest.clone());
+    if config.observe {
+        spec.status = Some("observed".into());
+        spec.projected_saved_tokens = projected_saved_tokens;
+        if observation.is_some() {
+            spec.estimator = Some(ByteHeuristicEstimator.info());
+            spec.local_before_tokens = Some(ByteHeuristicEstimator.count_bytes(&forward_body));
+        }
+        spec.local_after_tokens = spec.local_before_tokens;
+    }
     *accounting = ledger.zip(estimated_before).map(|(store, before)| {
         // Client-supplied values never become raw IDs in persistent telemetry.
         let id = client_request_id
@@ -1137,6 +1191,13 @@ fn handle_passthrough(
                 ..LedgerRecord::default()
             }
         };
+        if config.observe {
+            record.status = "observed".into();
+            record.projected_saved_tokens = projected_saved_tokens;
+            record.compressed_tokens = record.original_tokens;
+            record.saved_tokens = 0;
+            record.savings_pct = 0.0;
+        }
         record.surface = "proxy".into();
         record.route = Some(provider_route(route).into());
         record.model = shape.model.as_deref().and_then(ledger_model);
@@ -1150,7 +1211,8 @@ fn handle_passthrough(
     let (status, mut response) =
         match send_upstream(&config.upstream_agent, uri, method, headers, &forward_body) {
             Ok(response) => {
-                build_upstream_response(response, report.as_ref(), &request_id, spec, sink)
+                let applied_report = report.as_ref().filter(|_| !config.observe);
+                build_upstream_response(response, applied_report, &request_id, spec, sink)
             }
             Err(e) => {
                 // An attempt that never reached the provider still gets its terminal event, so the
@@ -1849,7 +1911,8 @@ mod response_tests {
             br#"{"messages":[{"role":"user","content":"sk-TESTONLY0123456789abcdefghijkl"}]}"#;
         let redacted = br#"{"messages":[{"role":"user","content":"[REDACTED:api_key]"}]}"#;
         let mask_crosses_fields = br#"{"messages":[{"role":"user","content":"https://viewer:sample"},{"role":"user","content":"other@example.test"}]}"#;
-        for observations in [false, true] {
+        for (observations, observe) in [(false, false), (true, false), (false, true), (true, true)]
+        {
             let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
             let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
             let timeout = Duration::from_secs(5);
@@ -1869,6 +1932,7 @@ mod response_tests {
                 max_body_bytes: 4096,
                 max_compress_bytes: 4096,
                 compress: true,
+                observe,
                 preset: Preset::Balanced,
                 target_tokens: None,
                 deadline_ms: None,
@@ -1894,7 +1958,7 @@ mod response_tests {
                     let capture = scope.spawn(|| {
                         let mut seen = Vec::new();
                         loop {
-                            let wait = if seen.len() < 3 {
+                            let wait = if seen.len() < if observe { 4 } else { 3 } {
                                 timeout
                             } else {
                                 Duration::from_millis(150)
@@ -1956,15 +2020,25 @@ mod response_tests {
                 with_secret.1["x-tokenfold-skip-reason"],
                 "compression_panic"
             );
-            assert_eq!(seen.len(), 3, "one upstream send for each provider request");
+            assert_eq!(
+                seen.len(),
+                if observe { 4 } else { 3 },
+                "one upstream send for each admitted provider request"
+            );
             assert_eq!(seen[0], original);
-            assert_eq!(seen[2], redacted);
+            if observe {
+                assert_eq!(seen[1], original);
+                assert_eq!(seen[2], secret);
+                assert_eq!(seen[3], mask_crosses_fields);
+            } else {
+                assert_eq!(seen[2], redacted);
+            }
             let local = local.unwrap();
             assert_eq!(local.0, 200);
             assert_eq!(local.1["x-tokenfold-skip-reason"], "compression_panic");
             let value: Value = serde_json::from_str(&local.2).unwrap();
             assert_eq!(value["messages"][0]["content"], "[REDACTED:api_key]");
-            assert_eq!(blocked_provider.unwrap().0, 500);
+            assert_eq!(blocked_provider.unwrap().0, if observe { 200 } else { 500 });
             assert_eq!(blocked_local.unwrap().0, 500);
         }
     }

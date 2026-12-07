@@ -101,6 +101,9 @@ pub struct LedgerRecord {
     pub original_tokens: usize,
     pub compressed_tokens: usize,
     pub saved_tokens: usize,
+    /// Observe-mode projection, excluded from actual savings (including rollups).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projected_saved_tokens: Option<usize>,
     pub savings_pct: f64,
     pub bypass_reason: Option<String>,
     pub project_hash: Option<String>,

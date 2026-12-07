@@ -200,6 +200,10 @@ impl ProviderUsage {
 #[serde(deny_unknown_fields)]
 pub struct MeasurementSpec {
     pub request_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projected_saved_tokens: Option<usize>,
     /// Opaque, privacy-safe session key — see [`opaque_id`]. Absent when the caller supplied none.
     pub session_id: Option<String>,
     /// 1-based attempt number within `request_id` (retries and agent steps increment it).
@@ -224,6 +228,8 @@ impl MeasurementSpec {
     pub fn new(request_id: impl Into<String>) -> Self {
         Self {
             request_id: request_id.into(),
+            status: None,
+            projected_saved_tokens: None,
             session_id: None,
             attempt: 1,
             model: None,
@@ -253,6 +259,8 @@ impl MeasurementSpec {
         MeasurementEvent {
             schema_version: MEASUREMENT_SCHEMA_VERSION.to_string(),
             request_id: self.request_id.clone(),
+            status: self.status.clone(),
+            projected_saved_tokens: self.projected_saved_tokens,
             session_id: self.session_id.clone(),
             attempt: self.attempt,
             model: self.model.clone(),
@@ -278,6 +286,12 @@ impl MeasurementSpec {
 pub struct MeasurementEvent {
     pub schema_version: String,
     pub request_id: String,
+    /// Local processing mode when it differs from ordinary forwarding; not the transport outcome.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Observe-mode estimate, never part of actual local-after or provider accounting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projected_saved_tokens: Option<usize>,
     pub session_id: Option<String>,
     pub attempt: u32,
     pub model: Option<ModelResolution>,

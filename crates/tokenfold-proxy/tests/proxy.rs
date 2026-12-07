@@ -1573,12 +1573,19 @@ fn a_kept_baseline_is_forwarded_and_explained() {
 }
 
 fn spawn_echo_upstream() -> (String, Arc<Mutex<Vec<u8>>>) {
+    spawn_echo_upstream_for(1)
+}
+
+fn spawn_echo_upstream_for(requests: usize) -> (String, Arc<Mutex<Vec<u8>>>) {
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let addr = server.server_addr().to_string();
     let received = Arc::new(Mutex::new(Vec::new()));
     let captured = received.clone();
     thread::spawn(move || {
-        if let Ok(mut request) = server.recv() {
+        for _ in 0..requests {
+            let Ok(Some(mut request)) = server.recv_timeout(Duration::from_secs(15)) else {
+                break;
+            };
             let mut body = Vec::new();
             let _ = request.as_reader().read_to_end(&mut body);
             *captured.lock().unwrap() = body;
@@ -2505,6 +2512,130 @@ fn content_encoded_requests_are_forwarded_without_inspection() {
     drop(proxy);
     std::fs::remove_file(&ledger).unwrap();
     std::fs::remove_file(ledger.with_extension("db.lock")).unwrap();
+}
+
+#[test]
+fn observe_mode_projects_savings_without_rewriting_or_retaining_request_bodies() {
+    for adapter in [false, true] {
+        let (addr, captured) = spawn_echo_upstream_for(5);
+        let ledger = unique_temp_path("observe_ledger").with_extension("db");
+        let store = unique_temp_path("observe_evidence");
+        let mut args = vec![
+            "--observe",
+            "--workers",
+            "1",
+            "--retrieval-backend",
+            "filesystem",
+            "--retrieval-gc-interval-secs",
+            "0",
+            "--retrieval-store-path",
+            store.to_str().unwrap(),
+        ];
+        if adapter {
+            args.extend(["--observations", "--representation", "folded"]);
+        }
+        let fixture = "sk-TESTONLY0123456789abcdefghijkl";
+        let body = serde_json::to_vec_pretty(&chat_with_one_tool_result()).unwrap();
+        let cap = (body.len() + 64).to_string();
+        args.extend(["--max-compress-bytes", &cap]);
+        let proxy = ProxyProcess::start_with_env(
+            &format!("http://{addr}"),
+            &args,
+            &[
+                ("TOKENFOLD_ANALYTICS_ENABLED", "true"),
+                ("TOKENFOLD_ANALYTICS_LEDGER_DB", ledger.to_str().unwrap()),
+            ],
+        );
+
+        let response = ureq::post(proxy.url("/v1/chat/completions"))
+            .header("Content-Type", "application/json")
+            .header("X-TokenFold-Store-Originals", "true")
+            .header("X-TokenFold-Session-Id", "test-observe-session")
+            .send(&body)
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(!response.headers().contains_key("x-tokenfold-status"));
+        assert_eq!(
+            response.headers()["x-tokenfold-feature-digest"]
+                .to_str()
+                .unwrap(),
+            host_feature_digest(&proxy)
+        );
+        assert_eq!(captured.lock().unwrap().as_slice(), body);
+        let first = serde_json::to_value(&wait_for_events(&proxy, 1)[0]).unwrap();
+        assert_eq!(first["status"], "observed");
+        let projected = first["projected_saved_tokens"]
+            .as_u64()
+            .expect("projected tokens");
+        assert!(projected > 0);
+        assert_eq!(first["local_before_tokens"], first["local_after_tokens"]);
+
+        let oversize = vec![b'x'; cap.parse::<usize>().unwrap() + 1];
+        let malformed = format!(r#"{{"content":"{fixture}","#);
+        for (body, header, skip) in [
+            (
+                body.as_slice(),
+                Some(("X-TokenFold-Mode", "passthrough")),
+                "client_bypass",
+            ),
+            (
+                body.as_slice(),
+                Some(("Content-Encoding", "gzip")),
+                "content_encoding",
+            ),
+            (oversize.as_slice(), None, "oversized"),
+            (malformed.as_bytes(), None, "invalid_json"),
+        ] {
+            let mut request = ureq::post(proxy.url("/v1/chat/completions"))
+                .header("Content-Type", "application/json");
+            if let Some((name, value)) = header {
+                request = request.header(name, value);
+            }
+            let response = request.send(body).unwrap();
+            assert_eq!(response.headers()["x-tokenfold-skip-reason"], skip);
+            assert_eq!(captured.lock().unwrap().as_slice(), body);
+        }
+        let events = wait_for_events(&proxy, 5);
+        for event in &events[1..] {
+            let value = serde_json::to_value(event).unwrap();
+            assert_eq!(value["status"], "observed");
+            assert!(value.get("projected_saved_tokens").is_none());
+        }
+        let stats: serde_json::Value =
+            serde_json::from_str(&body_text(ureq::get(proxy.url("/stats")).call().unwrap()))
+                .unwrap();
+        assert_eq!(stats["requests"], 5);
+        assert_eq!(stats["saved_tokens"], 0);
+        let rows = stats["recent_requests"].as_array().unwrap();
+        assert!(
+            rows.iter()
+                .all(|row| row["status"] == "observed" && row["saved_tokens"] == 0)
+        );
+        assert_eq!(
+            rows.iter()
+                .filter_map(|row| row["projected_saved_tokens"].as_u64())
+                .collect::<Vec<_>>(),
+            [projected]
+        );
+        assert!(!store.join("default").exists());
+        let local = ureq::post(proxy.url("/v1/compress"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({"content": fixture})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        assert!(body_text(local).contains("[REDACTED:api_key]"));
+        assert!(!proxy.stderr_snapshot().contains(fixture));
+        assert!(!std::fs::read_to_string(&ledger).unwrap().contains(fixture));
+        drop(proxy);
+        std::fs::remove_file(&ledger).unwrap();
+        std::fs::remove_file(ledger.with_extension("db.lock")).unwrap();
+        if store.is_dir() {
+            std::fs::remove_dir(&store).unwrap();
+        }
+    }
 }
 
 #[test]

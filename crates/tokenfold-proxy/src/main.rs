@@ -166,6 +166,7 @@ fn main() {
         max_body_bytes: cli.max_body_bytes,
         max_compress_bytes: cli.max_compress_bytes,
         compress: !cli.no_compress,
+        observe: cli.observe,
         preset,
         target_tokens: cli.target_tokens,
         deadline_ms,

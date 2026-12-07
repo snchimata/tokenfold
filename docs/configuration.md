@@ -467,6 +467,28 @@ another early skip reason applies, such as an encoded forwarding body.
 The control headers are never sent upstream; invalid or repeated mode
 headers on these routes return HTTP 400.
 
+### Observe mode
+
+Run `tokenfold-proxy --upstream https://api.openai.com --observe` to see what
+compression might save before enabling rewrites. Set the same mode with
+`TOKENFOLD_PROXY_OBSERVE=true` or `observe = true` in trusted `[proxy]` settings.
+Do not combine it with `--no-compress`, which skips the compression pass entirely.
+
+Observe mode always sends admitted provider request bodies **byte for byte**.
+That also means it **does not redact the forwarded body**; use it only with
+an upstream that is already trusted to receive the original input. It does
+not change local `/v1/compress`, upload limits, or provider responses. It
+does not retain originals or update observation sessions. Encoded, oversized,
+client-bypassed, malformed, or unmeasurable requests do not get projections.
+
+Look for `"status":"observed"` in the proxy's terminal measurement log and
+in `recent_requests` from `GET /stats` when analytics is enabled.
+`projected_saved_tokens`, when present, is an estimate from the dry run,
+not a reduction in billed or transmitted tokens. The run records zero actual
+savings in the ledger and does not alter provider usage. If the observation
+adapter is enabled with `--observations`, its projection uses a byte-based
+estimate and runs without session history.
+
 ### Trusted upstream routing
 
 `--upstream` remains required and handles forwarding requests with no matching

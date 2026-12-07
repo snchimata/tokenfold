@@ -2356,6 +2356,7 @@ fn config_show_reports_proxy_value_sources_without_exposing_paths_or_credentials
         .args(["config", "show"])
         .env("TOKENFOLD_PROXY_WORKERS", "3")
         .env("TOKENFOLD_PROXY_NO_COMPRESS", "false")
+        .env("TOKENFOLD_PROXY_OBSERVE", "true")
         .env("TOKENFOLD_PROXY_MAX_COMPRESS_BYTES", " 43 ")
         .env("TOKENFOLD_RETRIEVAL_TTL_SECONDS", " 240 ")
         .env_remove("TOKENFOLD_PROXY_RETRIEVAL_TTL_SECS")
@@ -2397,6 +2398,10 @@ fn config_show_reports_proxy_value_sources_without_exposing_paths_or_credentials
     assert_eq!(
         report["proxy"]["no_compress"],
         serde_json::json!({"value":false,"source":"environment"})
+    );
+    assert_eq!(
+        report["proxy"]["observe"],
+        serde_json::json!({"value":true,"source":"environment"})
     );
     assert_eq!(
         report["proxy"]["allow_non_loopback_bind"],

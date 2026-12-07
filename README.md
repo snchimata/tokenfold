@@ -313,6 +313,8 @@ destination. See [trusted upstream routing](docs/configuration.md#trusted-upstre
 HTTPS checks certificates and hostnames against bundled Mozilla and system
 roots. Use a host-managed `--ca-bundle` to add a private CA without turning off
 verification. See [upstream TLS trust](docs/configuration.md#upstream-tls-trust).
+`--observe` measures potential savings while sending the original body unchanged,
+including any secrets it already contains. See [observe mode](docs/configuration.md#observe-mode).
 Provider requests with a non-identity `Content-Encoding` are forwarded unchanged
 without body inspection, with `X-TokenFold-Skip-Reason: content_encoding` on the
 response.

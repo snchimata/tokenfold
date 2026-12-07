@@ -187,6 +187,15 @@ def test_measurement_feature_digest_is_additive():
     assert tokenfold.parse_measurement_event(json.dumps(event).encode())["feature_digest"] == event["feature_digest"]
 
 
+def test_measurement_observe_fields_are_additive():
+    fixture = (FIXTURES / "measurement_event_v1_1.json").read_bytes()
+    assert "status" not in tokenfold.parse_measurement_event(fixture)
+    event = json.loads(fixture)
+    event.update(status="observed", projected_saved_tokens=7, local_before_tokens=23, local_after_tokens=23)
+    parsed = tokenfold.parse_measurement_event(json.dumps(event).encode())
+    assert (parsed["status"], parsed["projected_saved_tokens"], parsed["local_after_tokens"]) == ("observed", 7, 23)
+
+
 def test_compression_admission_quota_keeps_rows_inline(tmp_path):
     source = (Path(__file__).parents[1] / "examples" / "incident_feed.json").read_bytes()
     pruning = tokenfold.PruningPolicy(keep_ratio=0.05, retrieval_store=tmp_path, retrieval_namespace="quota")

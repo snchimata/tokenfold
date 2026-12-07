@@ -73,6 +73,9 @@ pub struct ProxyArgs {
     /// Disable request-body compression (pure passthrough proxy).
     #[arg(long)]
     pub no_compress: bool,
+    /// Project compression savings but send admitted provider request bytes unchanged.
+    #[arg(long)]
+    pub observe: bool,
     /// Restrict optional compressors to these comma-separated IDs.
     #[arg(long, value_delimiter = ',')]
     pub compressors: Vec<String>,
@@ -184,6 +187,7 @@ impl ResolvedProxyArgs {
             ("upstream_timeout_secs", json!(a.upstream_timeout_secs)),
             ("shutdown_timeout_secs", json!(a.shutdown_timeout_secs)),
             ("no_compress", json!(a.no_compress)),
+            ("observe", json!(a.observe)),
             ("preset", json!(a.preset.to_ascii_lowercase())),
             ("target_tokens", json!(a.target_tokens)),
             (
@@ -411,6 +415,11 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
     })?;
     args.config = loaded;
     for (invalid, id, message) in [
+        (
+            args.observe && args.no_compress,
+            "observe",
+            "--observe cannot be used with --no-compress",
+        ),
         (
             args.allow_unauthenticated_bind && !args.allow_non_loopback_bind,
             "allow_unauthenticated_bind",

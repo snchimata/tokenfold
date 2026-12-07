@@ -33,3 +33,12 @@ test("measurement feature digests are additive in 1.1", async () => {
   const digest = "01".repeat(32);
   assert.equal(tokenfold.parseMeasurementEvent(JSON.stringify({ ...JSON.parse(fixture), feature_digest: digest })).feature_digest, digest);
 });
+
+test("observe projections are additive and distinct from actual token counts", async () => {
+  const fixture = await readFile(new URL("../../../tests/fixtures/measurement_event_v1_1.json", import.meta.url));
+  assert.equal(Object.hasOwn(tokenfold.parseMeasurementEvent(fixture), "status"), false);
+  const parsed = tokenfold.parseMeasurementEvent(JSON.stringify({
+    ...JSON.parse(fixture), status: "observed", projected_saved_tokens: 7, local_before_tokens: 23, local_after_tokens: 23,
+  }));
+  assert.deepEqual([parsed.status, parsed.projected_saved_tokens, parsed.local_after_tokens], ["observed", 7, 23]);
+});
