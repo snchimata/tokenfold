@@ -129,6 +129,10 @@ elapsed time and either a lossless proof or a skip reason. A reverted unit
 reports identical before/after values and counts toward `reverted_units`.
 Whole-payload counts are measured on the complete input and returned output,
 not added up from units. Receipts without unit diagnostics retain schema 2.0.
+Rust callers that already hold an authorized, redacted provider body can use
+`observation::compress_observations_with_receipts` for the same diagnostics
+across Chat Completions, Anthropic Messages, Responses and Gemini. The regular
+observation entrypoints do not calculate unit hashes or counts.
 
 ## Compressor controls
 

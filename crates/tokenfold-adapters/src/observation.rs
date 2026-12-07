@@ -136,6 +136,14 @@ pub struct ObservationOutcome {
     pub compressed_bytes: usize,
 }
 
+/// An observation result with schema 2.1 unit diagnostics for the caller's receipt.
+#[derive(Debug, Clone)]
+pub struct ReportedObservation {
+    pub outcome: ObservationOutcome,
+    pub units: Vec<UnitReport>,
+    pub reverted_units: usize,
+}
+
 /// A selected provider value. Objects keep their wire type and data, without folding.
 struct Eligible<'a> {
     wire: &'a str,
@@ -218,6 +226,13 @@ impl UnitReceipts {
             unit.skip_reason = Some("candidate_reverted".into());
         }
     }
+
+    fn reverted_count(&self) -> usize {
+        self.units
+            .iter()
+            .filter(|unit| unit.skip_reason.as_deref() == Some("candidate_reverted"))
+            .count()
+    }
 }
 
 /// Local reporting surfaces opt in through trusted host policy. Keep the legacy pipeline
@@ -255,6 +270,9 @@ pub fn compress_local(
         route: Some(route),
         ..Default::default()
     };
+    // A target on the complete envelope is not a target on an individual unit.
+    let mut unit_policy = compression.clone();
+    unit_policy.target_tokens = None;
     let observation = observe_since(
         format,
         &output.bytes,
@@ -262,7 +280,7 @@ pub fn compress_local(
             enabled: true,
             min_content_tokens: 0,
         },
-        compression,
+        &unit_policy,
         None,
         start,
         &mut receipts,
@@ -285,13 +303,7 @@ pub fn compress_local(
     }
     if !receipts.units.is_empty() {
         output.report.schema_version = tokenfold_core::report::UNIT_SCHEMA_VERSION.into();
-        output.report.reverted_units = Some(
-            receipts
-                .units
-                .iter()
-                .filter(|unit| unit.skip_reason.as_deref() == Some("candidate_reverted"))
-                .count(),
-        );
+        output.report.reverted_units = Some(receipts.reverted_count());
         output.report.units = receipts.units;
     }
     Ok(output)
@@ -392,6 +404,49 @@ pub fn compress_observations_in_session(
         Instant::now(),
         &mut UnitReceipts::default(),
     )
+}
+
+/// Like [`compress_observations_in_session`], but also measures selected wire spans for a receipt.
+///
+/// The input must be the authorized post-redaction baseline. Locations use static provider routes
+/// rather than request URLs. Counting and hashing share the compression deadline; the measured
+/// path may keep the baseline if the additional work exhausts that time.
+pub fn compress_observations_with_receipts(
+    format: AdapterFormat,
+    payload: &[u8],
+    policy: &ObservationPolicy,
+    compression: &CompressionPolicy,
+    session: Option<(&SessionLedger, Option<&str>)>,
+) -> Result<ReportedObservation, TokenFoldError> {
+    let route = match format {
+        AdapterFormat::OpenAiChat | AdapterFormat::LiteLlmProxy | AdapterFormat::VercelAiSdk => {
+            CHAT_COMPLETIONS_ROUTE
+        }
+        AdapterFormat::AnthropicMessages => "/v1/messages",
+        AdapterFormat::OpenAiResponses => "/v1/responses",
+        AdapterFormat::GeminiGenerateContent => "/v1beta/models/{model}:generateContent",
+    };
+    let mut receipts = UnitReceipts {
+        route: Some(route),
+        ..Default::default()
+    };
+    let outcome = observe_since(
+        format,
+        payload,
+        policy,
+        compression,
+        session,
+        Instant::now(),
+        &mut receipts,
+    )?;
+    if !outcome.disposition.is_compressed() {
+        receipts.revert();
+    }
+    Ok(ReportedObservation {
+        outcome,
+        reverted_units: receipts.reverted_count(),
+        units: receipts.units,
+    })
 }
 
 fn observe_since(
@@ -509,10 +564,6 @@ fn observe_since(
     lossless.store_originals = false;
     lossless.pruning = None;
     lossless.lossy = None;
-    if receipts.route.is_some() {
-        // A target on the complete envelope is not a target on an individual unit.
-        lossless.target_tokens = None;
-    }
     let role_policy = (eligible.len() > tool_count).then(|| {
         let mut policy = lossless.clone();
         policy
@@ -1232,9 +1283,24 @@ mod tests {
                     .unwrap();
                 let result =
                     compress_observations(format, payload.as_bytes(), &enabled(), &policy).unwrap();
+                let with_receipts = compress_observations_with_receipts(
+                    format,
+                    payload.as_bytes(),
+                    &enabled(),
+                    &policy,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(with_receipts.outcome.bytes, result.bytes, "{format:?}");
+                assert_eq!(
+                    with_receipts.outcome.disposition, result.disposition,
+                    "{format:?}"
+                );
+                assert_eq!(with_receipts.reverted_units, 0);
                 assert_eq!(result.compressed_results, 0);
                 if !allow_system && !allow_user {
                     assert_eq!(result.bytes, payload.as_bytes(), "{format:?}");
+                    assert!(with_receipts.units.is_empty());
                     continue;
                 }
                 assert_eq!(result.disposition, Disposition::Compressed, "{format:?}");
@@ -1247,6 +1313,21 @@ mod tests {
                     1,
                 );
                 assert_eq!(result.bytes, expected.as_bytes(), "{format:?}");
+                let [receipt] = with_receipts.units.as_slice() else {
+                    panic!("expected exactly one receipt for {format:?}");
+                };
+                assert_eq!(receipt.path, path);
+                assert_eq!(receipt.role, if allow_system { "system" } else { "user" });
+                assert_eq!(receipt.lossless_proof.as_deref(), Some("json_roundtrip"));
+                assert_eq!(
+                    receipt.sha256_before,
+                    hex_sha256(&serde_json::to_vec(selected).unwrap())
+                );
+                assert_eq!(
+                    receipt.sha256_after,
+                    hex_sha256(&serde_json::to_vec(replacement).unwrap())
+                );
+                assert!(receipt.skip_reason.is_none());
             }
         }
     }
@@ -1754,6 +1835,53 @@ mod tests {
             &compression_policy(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn observation_receipts_report_reverted_tool_groups_and_keep_policy_unchanged() {
+        let content = shrinkable_result();
+        let bytes =
+            serde_json::to_vec(&chat_with_results(vec![content.clone(), "{}".into()])).unwrap();
+        let observed = compress_observations_with_receipts(
+            AdapterFormat::OpenAiChat,
+            &bytes,
+            &enabled(),
+            &compression_policy(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(observed.outcome.bytes, bytes);
+        assert_eq!(observed.reverted_units, 1);
+        let unit = &observed.units[0];
+        assert_eq!(unit.path, "/messages/2/content");
+        assert_eq!(unit.route, "/v1/chat/completions");
+        assert_eq!(unit.skip_reason.as_deref(), Some("candidate_reverted"));
+        assert!(unit.lossless_proof.is_none());
+        assert_eq!(unit.sha256_before, unit.sha256_after);
+        assert_eq!(unit.tokens_before, unit.tokens_after);
+
+        let bytes = serde_json::to_vec(&chat_with_results(vec![content])).unwrap();
+        let bounded = CompressionPolicy::builder()
+            .target_tokens(10_000)
+            .build()
+            .unwrap();
+        let old =
+            compress_observations(AdapterFormat::OpenAiChat, &bytes, &enabled(), &bounded).unwrap();
+        let reported = compress_observations_with_receipts(
+            AdapterFormat::OpenAiChat,
+            &bytes,
+            &enabled(),
+            &bounded,
+            None,
+        )
+        .unwrap();
+        assert_eq!(reported.outcome.bytes, old.bytes);
+        assert_eq!(reported.outcome.disposition, old.disposition);
+        assert_eq!(reported.reverted_units, 0);
+        assert_eq!(
+            reported.units[0].skip_reason.as_deref(),
+            Some("unit_rejected")
+        );
     }
 
     #[test]
