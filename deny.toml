@@ -16,6 +16,12 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
 ]
 
+# Patched serde_json uses foldhash for preserve_order; limit Zlib to this version.
+[[licenses.exceptions]]
+name = "foldhash"
+version = "=0.2.0"
+allow = ["Zlib"]
+
 [bans]
 multiple-versions = "warn"
 
