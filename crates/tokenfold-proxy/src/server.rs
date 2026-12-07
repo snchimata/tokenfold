@@ -26,7 +26,8 @@ use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 use tokenfold_adapters::ObservationPolicy;
 use tokenfold_adapters::observation::{
-    CHAT_COMPLETIONS_ROUTE, Disposition, compress_observations_in_session, format_for_route,
+    CHAT_COMPLETIONS_ROUTE, Disposition, OBSERVATION_POLICY_REVISION,
+    compress_observations_in_session, format_for_route,
 };
 use tokenfold_adapters::session::SessionLedger;
 use tokenfold_core::budget::CompressionPolicyBuilder;
@@ -1235,11 +1236,6 @@ struct ObservationRun {
     original_bytes: usize,
     compressed_bytes: usize,
 }
-
-/// Version tag for the observation path's policy identity in measurement events. Bump when the
-/// eligibility rules or verification steps change, so a recorded run can be attributed to the code
-/// that produced it.
-const OBSERVATION_POLICY_REVISION: &str = "1.0";
 
 /// Writes the one terminal event per attempt as a single JSON line on stderr, beside the access
 /// log. Counters, IDs and revisions only: never payload text, headers, or credentials.

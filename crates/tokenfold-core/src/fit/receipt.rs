@@ -58,6 +58,9 @@ pub struct TimingsMs {
 pub struct Receipt {
     pub kind: String,
     pub schema_version: String,
+    /// Stable identity of the requested fit policy, omitted in archived receipts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feature_digest: Option<String>,
     pub format: FitFormat,
     pub budget_mode: BudgetMode,
     pub budget_status: BudgetStatus,
@@ -166,6 +169,10 @@ impl Receipt {
         if self.kind != "tokenfold.fit"
             || self.schema_version != "1.0"
             || self.target_tokens > MAX_SAFE_INTEGER
+            || self
+                .feature_digest
+                .as_deref()
+                .is_some_and(|value| !crate::features::is_digest(value))
         {
             return Err(invalid());
         }

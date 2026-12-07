@@ -27,6 +27,7 @@ async function check() {
   const id: string = r.receipt.accounting.counterId;
   const queue: number | null = r.receipt.timingsMs.scoreQueue;
   const hash: string | undefined = r.receipt.scorer?.manifestHash;
+  const featureDigest: string | undefined = r.receipt.featureDigest;
   Receipt.fromJSON(r.receipt.toJSON());
   // @ts-expect-error wrong payload assumption
   const wrong: string = r.payload;

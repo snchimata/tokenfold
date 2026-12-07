@@ -165,6 +165,10 @@ pub trait FitRequest: Send {
     fn selection_supported(&self) -> bool {
         true
     }
+    /// Whether the request explicitly permits lossless folding for its structured data.
+    fn folds_data(&self) -> bool {
+        false
+    }
     fn render(&self, kept_ids: &[GroupId], pass: RenderPass) -> Result<RenderedRequest, FitError>;
     fn validate(&self, candidate: &RenderedRequest, kept_ids: &[GroupId]) -> Result<(), FitError>;
 }
@@ -849,6 +853,36 @@ impl FitSession {
             false,
         )
     }
+
+    fn feature_digest(&self, format: FitFormat) -> Result<String, FitError> {
+        let folded = self
+            .input
+            .folds_data()
+            .then(request::folded_data_policy)
+            .transpose()?
+            .map(|policy| crate::features::snapshot(&policy).feature_digest);
+        let approved = self
+            .options
+            .select
+            .as_ref()
+            .filter(|_| self.options.allow_selection);
+        let manifest = approved
+            .map(|pin| pin.manifest_hash.as_str())
+            .filter(|value| crate::features::is_digest(value));
+        // Do not fingerprint callback IDs, local paths, payloads or the success of a stage.
+        let snapshot = serde_json::to_vec(&(
+            "fit-feature-policy:1",
+            format,
+            self.options.target_tokens,
+            self.options.budget_mode,
+            self.options.allow_selection,
+            approved.is_some(),
+            manifest,
+            folded,
+        ))
+        .map_err(|_| FitError::Internal)?;
+        Ok(crate::retrieval_store::hex_sha256(&snapshot))
+    }
     fn finish(
         &mut self,
         index: usize,
@@ -894,6 +928,7 @@ impl FitSession {
         let receipt = Receipt {
             kind: "tokenfold.fit".into(),
             schema_version: "1.0".into(),
+            feature_digest: Some(self.feature_digest(current.request.format)?),
             format: current.request.format,
             budget_mode: self.options.budget_mode,
             budget_status: budget_status(count, self.options.target_tokens),

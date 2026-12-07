@@ -12,6 +12,14 @@ use crate::transforms::json_prune;
 
 pub const SNAPSHOT_VERSION: &str = "1.0";
 
+/// The canonical on-wire form of a feature digest or a SHA-256 pin.
+pub fn is_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FeatureStatus {
     pub id: &'static str,

@@ -1,8 +1,8 @@
 """Keeps README.md's fixture-backed compression claim honest.
 
-The README publishes the exact token counts the bundled API-response fixture
-compresses to. Fixture edits and transform changes both move that number, so this
-test re-measures it with the installed binding and fails on drift. It skips when
+The README publishes the exact token counts of the historical low-level API
+response example. This test re-measures the historical mode with the installed
+binding and fails on drift. It skips when
 the repository files are absent (e.g. a wheel-only test run), because then there
 is no claim to check.
 """
@@ -22,7 +22,7 @@ FIXTURE = REPO_ROOT / "examples" / "api_response.json"
 METRICS = REPO_ROOT / "tests" / "fixtures" / "readme_metrics.json"
 
 CLAIM = re.compile(
-    r"The bundled (\d+)-record API response reports ([\d,]+)\D+([\d,]+) tokens,\s+"
+    r"the bundled (\d+)-record API response fell from ([\d,]+)\s+to\s+([\d,]+) tokens,\s+"
     r"a \*\*([\d.]+)%",
 )
 

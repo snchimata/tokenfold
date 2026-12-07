@@ -104,6 +104,18 @@ pub fn run(
         target_tokens: args.target_tokens,
         inference_timeout: std::time::Duration::from_millis(args.inference_timeout_ms),
     };
+    let fingerprint = serde_json::to_vec(&(
+        "context-selection-policy:1",
+        policy.enabled,
+        policy.target_tokens,
+        args.inference_timeout_ms,
+        runtime.is_some(),
+        runtime
+            .as_ref()
+            .map(|pin| pin.executable_sha256.as_str())
+            .filter(|digest| tokenfold_core::features::is_digest(digest)),
+    ))
+    .expect("the selection feature policy is JSON-compatible");
     let result = tokenfold_adapters::select::select_context(
         &context,
         &args.query,
@@ -113,6 +125,7 @@ pub fn run(
         None,
     );
     let receipt = serde_json::json!({"schema_version":"1.0", "kind":"context_selection",
+        "feature_digest":tokenfold_core::retrieval_store::hex_sha256(&fingerprint),
         "selected":result.selected,"used_scorer":result.used_scorer,"fallback_reason":result.fallback_reason,
         "baseline_tokens":result.baseline_tokens,"output_tokens":result.output_tokens,
         "target_tokens":args.target_tokens,"budget_met":result.output_tokens <= args.target_tokens,

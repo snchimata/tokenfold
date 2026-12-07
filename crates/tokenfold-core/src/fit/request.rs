@@ -29,7 +29,7 @@ impl DataRequest {
     }
     fn rendered(&self, pass: RenderPass) -> Result<(String, Vec<String>), FitError> {
         let bytes = serde_json::to_vec(&self.value).map_err(|_| FitError::Internal)?;
-        if pass == RenderPass::Original || self.representation == DataRepresentation::Json {
+        if pass == RenderPass::Original || !self.folds_data() {
             return Ok((
                 String::from_utf8(bytes).map_err(|_| FitError::Internal)?,
                 vec![],
@@ -39,7 +39,7 @@ impl DataRequest {
         let guide = guide_estimator()?;
         #[cfg(feature = "tiktoken")]
         {
-            let policy = core_policy()?;
+            let policy = folded_data_policy()?;
             let output = tokenizer_operation(|| {
                 crate::compress_with_estimator(crate::CompressionInput::json(bytes), &policy, guide)
             })?
@@ -64,8 +64,7 @@ impl DataRequest {
     }
 }
 
-#[cfg(feature = "tiktoken")]
-fn core_policy() -> Result<crate::CompressionPolicy, FitError> {
+pub(super) fn folded_data_policy() -> Result<crate::CompressionPolicy, FitError> {
     crate::CompressionPolicy::builder()
         .fidelity(crate::Fidelity::Lossless)
         .representation(DataRepresentation::Folded)
@@ -78,7 +77,7 @@ mod tests {
     use super::*;
     #[test]
     fn fitting_policy_cannot_enter_target_lossy_or_store_paths() {
-        let policy = core_policy().unwrap();
+        let policy = folded_data_policy().unwrap();
         assert!(policy.target_tokens.is_none());
         assert!(policy.pruning.is_none());
         assert!(policy.lossy.is_none());
@@ -89,6 +88,9 @@ mod tests {
     }
 }
 impl FitRequest for DataRequest {
+    fn folds_data(&self) -> bool {
+        self.representation == DataRepresentation::Folded
+    }
     fn source_groups(&self) -> &[SourceGroup] {
         &[]
     }
@@ -233,6 +235,11 @@ impl ContextRequest {
     }
 }
 impl FitRequest for ContextRequest {
+    fn folds_data(&self) -> bool {
+        self.groups
+            .iter()
+            .any(|group| matches!(&group.content, GroupContent::Data(data) if data.folds_data()))
+    }
     fn source_groups(&self) -> &[SourceGroup] {
         &self.sources
     }

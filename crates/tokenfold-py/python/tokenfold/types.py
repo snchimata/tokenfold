@@ -170,6 +170,7 @@ class Receipt:
     groups_dropped: tuple[str, ...]
     warnings: tuple[FitWarning, ...]
     timings_ms: TimingsMs
+    feature_digest: str | None = None
     def to_json(self) -> str:
         return _native.receipt_json(json.dumps(asdict(self), ensure_ascii=False, separators=(",", ":")))
     @classmethod

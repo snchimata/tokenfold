@@ -2390,6 +2390,7 @@ fn select_command_is_gated_and_unreachable_budget_keeps_all_context() {
             assert_eq!(output.stdout, b"SYSTEM: required facts optional facts END");
             let receipt: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
             assert_eq!(receipt["kind"], "context_selection");
+            assert_eq!(receipt["feature_digest"].as_str().unwrap().len(), 64);
             assert_eq!(receipt["selected"], false);
             assert_eq!(receipt["used_scorer"], false);
             assert!(receipt.get("estimator").is_some());

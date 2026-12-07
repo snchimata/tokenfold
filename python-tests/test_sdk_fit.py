@@ -16,6 +16,19 @@ def test_native_fit_and_immutable_receipt():
         result.receipt.target_tokens = 0
 
 
+def test_feature_digest_is_preserved_without_changing_archived_receipts():
+    result = tf.fit("short", target_tokens=20)
+    other = tf.fit("much longer context " * 100, target_tokens=20)
+    assert result.budget_status != other.budget_status
+    assert result.receipt.feature_digest == other.receipt.feature_digest
+    wire = json.loads(result.receipt.to_json())
+    assert len(wire["feature_digest"]) == 64
+    assert wire.pop("feature_digest") == result.receipt.feature_digest
+    archived = tf.Receipt.from_json(json.dumps(wire))
+    assert archived.feature_digest is None
+    assert json.loads(archived.to_json()) == wire
+
+
 def test_data_and_full_provider_snapshot():
     value = {"z": [1, 2], "a": True}
     assert tf.fit(tf.Data(value), target_tokens=100).payload == '{"z":[1,2],"a":true}'

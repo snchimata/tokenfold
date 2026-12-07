@@ -65,6 +65,8 @@ mod roles;
 /// The only route this increment activates. Anything else is forwarded untouched rather than
 /// guessed at: a wrong guess here means rewriting a request shape nobody validated.
 pub const CHAT_COMPLETIONS_ROUTE: &str = "/v1/chat/completions";
+/// Bump when observation eligibility or verification rules change.
+pub const OBSERVATION_POLICY_REVISION: &str = "1.0";
 
 /// Maps an explicit request route to the adapter that owns it.
 ///
@@ -141,6 +143,7 @@ pub struct ObservationOutcome {
 #[derive(Debug, Clone)]
 pub struct ReportedObservation {
     pub outcome: ObservationOutcome,
+    pub feature_digest: String,
     pub units: Vec<UnitReport>,
     pub reverted_units: usize,
 }
@@ -462,8 +465,17 @@ pub fn compress_observations_with_receipts(
     if !outcome.disposition.is_compressed() {
         receipts.revert();
     }
+    let fingerprint = serde_json::to_vec(&(
+        "observation-feature-policy:1",
+        OBSERVATION_POLICY_REVISION,
+        route,
+        policy.enabled.then_some(policy.min_content_tokens),
+        tokenfold_core::features::snapshot(compression).feature_digest,
+    ))
+    .expect("the observation feature policy is JSON-compatible");
     Ok(ReportedObservation {
         outcome,
+        feature_digest: hex_sha256(&fingerprint),
         reverted_units: receipts.reverted_count(),
         units: receipts.units,
     })
@@ -1958,8 +1970,22 @@ mod tests {
         assert!(unit.lossless_proof.is_none());
         assert_eq!(unit.sha256_before, unit.sha256_after);
         assert_eq!(unit.tokens_before, unit.tokens_after);
+        assert_eq!(observed.feature_digest.len(), 64);
 
         let bytes = serde_json::to_vec(&chat_with_results(vec![content])).unwrap();
+        let same_policy = compress_observations_with_receipts(
+            AdapterFormat::OpenAiChat,
+            &bytes,
+            &enabled(),
+            &compression_policy(),
+            None,
+        )
+        .unwrap();
+        assert_ne!(
+            same_policy.outcome.disposition,
+            observed.outcome.disposition
+        );
+        assert_eq!(same_policy.feature_digest, observed.feature_digest);
         let bounded = CompressionPolicy::builder()
             .target_tokens(10_000)
             .build()
@@ -1976,6 +2002,7 @@ mod tests {
         .unwrap();
         assert_eq!(reported.outcome.bytes, old.bytes);
         assert_eq!(reported.outcome.disposition, old.disposition);
+        assert_ne!(reported.feature_digest, observed.feature_digest);
         assert_eq!(reported.reverted_units, 0);
         assert_eq!(
             reported.units[0].skip_reason.as_deref(),

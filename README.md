@@ -81,6 +81,11 @@ See the [Python example](examples/sdk_fit.py), [migration guide](docs/sdk-migrat
 and [0.6.0 validation status](docs/sdk-validation-0.6.0.md). Advanced compression lives
 under `tokenfold.lowlevel`.
 
+New Fit receipts carry a stable hash of the requested budget, folding and selection policy.
+Read `receipt.feature_digest` in Python or `receipt.featureDigest` in Node. The JSON
+field is `feature_digest`; older receipts can omit it. It identifies configuration,
+not the input or whether fitting succeeded.
+
 For callers using the lower-level compression API, import it from
 `tokenfold.lowlevel`:
 
@@ -164,7 +169,9 @@ Saved fixture results, not universal savings or downstream quality guarantees:
 These structural counts use exact `o200k_base` accounting. Inputs and provenance
 live in [the metric manifest](tests/fixtures/readme_metrics.json); see
 [full comparisons and methods](#measured-results) and the
-[pruning showcase](#recoverable-lossy-pruning). The historical **67.6%** result
+[pruning showcase](#recoverable-lossy-pruning). Under the 0.6 low-level default,
+the bundled 30-record API response fell from 3,812 to 1,376 tokens, a **63.9% reduction**.
+The historical **67.6%** result
 is a 50-record CHANGELOG measurement without a versioned source fixture; it was
 not reproduced in the SDK rerun and is not used in the headline.
 

@@ -103,6 +103,67 @@ fn core_fit() {
 }
 
 #[test]
+fn fit_receipt_digest_tracks_policy_not_payload_or_outcome() {
+    let counter = EncodingCounter::new("o200k_base").unwrap();
+    let run = |value, representation, target, budget_mode, selection| {
+        let input = DataRequest::new(value, representation).unwrap();
+        let mut session = FitSession::new(
+            Box::new(input),
+            FitOptions {
+                target_tokens: target,
+                budget_mode,
+                allow_selection: selection,
+                counter_id: counter.id().into(),
+                select: None,
+            },
+        )
+        .unwrap();
+        let FitAction::Done(result) = session.drive(&counter, None).unwrap() else {
+            panic!("Core-only fit must finish");
+        };
+        serde_json::to_value(result.receipt).unwrap()
+    };
+    let json = DataRepresentation::Json;
+    let folded = DataRepresentation::Folded;
+    let strict = BudgetMode::Strict;
+    let short = run(json!("short"), json, 12, strict, false);
+    let long = run(
+        json!("the long payload ".repeat(120)),
+        json,
+        12,
+        strict,
+        false,
+    );
+    assert_ne!(short["budget_status"], long["budget_status"]);
+    let digest = short["feature_digest"]
+        .as_str()
+        .expect("Fit feature digest");
+    assert_eq!(digest.len(), 64);
+    assert_eq!(long["feature_digest"], digest);
+    for changed in [
+        run(json!("short"), folded, 12, strict, false),
+        run(json!("short"), json, 13, strict, false),
+        run(json!("short"), json, 12, BudgetMode::BestEffort, false),
+        run(json!("short"), json, 12, strict, true),
+    ] {
+        assert_ne!(changed["feature_digest"], digest);
+    }
+    let read = |wire: &Value| Receipt::from_json(&wire.to_string());
+    assert_eq!(serde_json::to_value(read(&short).unwrap()).unwrap(), short);
+    let mut archived = short;
+    archived
+        .as_object_mut()
+        .unwrap()
+        .shift_remove("feature_digest");
+    assert_eq!(
+        serde_json::to_value(read(&archived).unwrap()).unwrap(),
+        archived
+    );
+    archived["feature_digest"] = json!("not a digest");
+    assert!(read(&archived).is_err());
+}
+
+#[test]
 fn unknown_accounting() {
     for mode in [BudgetMode::Strict, BudgetMode::BestEffort] {
         let output = complete(TokenCount::estimated(20), TokenCount::estimated(12), mode);
@@ -471,6 +532,34 @@ fn attempted_scorer() -> ScorerInfo {
         precision: "fp32".into(),
         qualification: "unqualified".into(),
     }
+}
+
+#[test]
+fn fit_receipt_binds_an_authorized_manifest_even_when_the_scorer_is_not_used() {
+    let counter = EncodingCounter::new("o200k_base").unwrap();
+    let run = |manifest_hash, allow_selection| {
+        let mut session = FitSession::new(
+            Box::new(TextRequest::new("already fits".into()).unwrap()),
+            FitOptions {
+                target_tokens: 20,
+                counter_id: counter.id().into(),
+                allow_selection,
+                select: Some(ScorerInfo {
+                    manifest_hash,
+                    ..attempted_scorer()
+                }),
+                ..FitOptions::default()
+            },
+        )
+        .unwrap();
+        let FitAction::Done(result) = session.drive(&counter, None).unwrap() else {
+            panic!("under-budget input must not request scoring");
+        };
+        assert!(!result.receipt.scorer_attempted);
+        result.receipt.feature_digest.unwrap()
+    };
+    assert_ne!(run("a".repeat(64), true), run("b".repeat(64), true));
+    assert_eq!(run("a".repeat(64), false), run("b".repeat(64), false));
 }
 
 #[test]

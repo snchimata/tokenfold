@@ -24,6 +24,7 @@ export interface FitWarning { readonly code: string; readonly message: string }
 export interface TimingsMs { readonly total: number | null; readonly core: number | null; readonly accounting: number | null; readonly scoreQueue: number | null; readonly startup: number | null; readonly scoring: number | null }
 export interface Receipt {
   readonly kind: 'tokenfold.fit'; readonly schemaVersion: '1.0'; readonly format: FitFormat;
+  readonly featureDigest?: string;
   readonly budgetMode: BudgetMode; readonly budgetStatus: BudgetStatus; readonly reason: FitReason | null;
   readonly targetTokens: number; readonly originalTokens: number | null; readonly baselineTokens: number | null; readonly finalTokens: number | null;
   readonly accounting: Accounting; readonly coreTransforms: readonly string[]; readonly scorerAttempted: boolean; readonly scorerSucceeded: boolean;
