@@ -2077,7 +2077,7 @@ fn retrieval_ttl_flag_overrides_the_environment_and_trusted_config() {
     let store = root.join("store");
     std::fs::write(
         &config,
-        "[retrieval]\nttl_seconds = 30\nstore_originals = true\n",
+        "[retrieval]\nttl_seconds = 30\nstore_originals = true\ngc_interval_secs = 0\n",
     )
     .unwrap();
     let mut cmd = Command::new(bin());

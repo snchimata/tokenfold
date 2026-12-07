@@ -7,7 +7,7 @@ use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tiny_http::{Header, Response, StatusCode};
 use tokenfold_core::measurement::{
@@ -85,11 +85,23 @@ impl ProxyProcess {
     }
 
     fn start_with_env(upstream: &str, extra_args: &[&str], envs: &[(&str, &str)]) -> Self {
+        Self::start_in_dir(upstream, extra_args, envs, None)
+    }
+
+    fn start_in_dir(
+        upstream: &str,
+        extra_args: &[&str],
+        envs: &[(&str, &str)],
+        cwd: Option<&std::path::Path>,
+    ) -> Self {
         // Let the kernel pick the port and read back what it actually bound. Picking a port here
         // and releasing it was a race: the proxy then had to re-bind a port that was free only
         // momentarily, and under parallel runs two proxies could take the same one, leaving a test
         // talking to a sibling's proxy (or to nothing) while `wait_ready` was satisfied by it.
         let mut cmd = Command::new(bin());
+        if let Some(cwd) = cwd {
+            cmd.current_dir(cwd);
+        }
         cmd.args([
             "--upstream",
             upstream,
@@ -101,6 +113,11 @@ impl ProxyProcess {
             .env_remove("TOKENFOLD_PROXY_TOKEN")
             .env_remove("TOKENFOLD_CONFIG")
             .env_remove("TOKENFOLD_ANALYTICS_LEDGER_DB")
+            .env_remove("TOKENFOLD_RETRIEVAL_TTL_SECONDS")
+            .env_remove("TOKENFOLD_RETRIEVAL_MAX_STORE_BYTES")
+            .env_remove("TOKENFOLD_RETRIEVAL_GC_INTERVAL_SECS")
+            .env_remove("TOKENFOLD_RETRIEVAL_STORE_PATH")
+            .env_remove("TOKENFOLD_RETRIEVAL_BACKEND")
             .env("XDG_DATA_HOME", unique_temp_path("isolated_data"))
             .env("TOKENFOLD_ANALYTICS_RETENTION_DAYS", "36500")
             .env("TOKENFOLD_ANALYTICS_ENABLED", "false");
@@ -1298,6 +1315,302 @@ fn untrusted_fidelity_is_refused_by_the_proxy() {
     let reply: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
     assert!(reply.get("content").is_none());
     assert!(reply["error"].as_str().unwrap().contains("unrecoverable"));
+}
+
+#[test]
+fn proxy_retrieval_shares_memory_originals_across_requests() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(
+        &format!("http://{}", upstream.server_addr()),
+        &["--retrieval-backend", "memory", "--workers", "2"],
+    );
+    let original = r#"{"rows":[1,2,3],"note":"shared retrieval original"}"#;
+    let request = serde_json::json!({"content":original}).to_string();
+    let compressed = ureq::post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .header("X-TokenFold-Store-Originals", "true")
+        .send(request.as_bytes())
+        .unwrap();
+    let output: serde_json::Value = serde_json::from_str(&body_text(compressed)).unwrap();
+    assert_eq!(output["report"]["retrieval"]["marker_count"], 1);
+    let hash = tokenfold_core::retrieval_store::hex_sha256(original.as_bytes());
+    let response = ureq::get(proxy.url(&format!("/v1/retrieve/{hash}")))
+        .call()
+        .unwrap();
+    let found: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+    assert_eq!(found["content"], original);
+    let response = ureq::post(proxy.url("/v1/retrieve"))
+        .header("Content-Type", "application/json")
+        .send(serde_json::json!({"hash":hash}).to_string().as_bytes())
+        .unwrap();
+    let found: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+    assert_eq!(found["content"], original);
+
+    let provider =
+        r#"{"model":"gpt-4o","messages":[{"role":"user","content":"provider memory evidence"}]}"#;
+    let upstream_reply = thread::spawn(move || {
+        let request = upstream
+            .recv_timeout(Duration::from_secs(4))
+            .unwrap()
+            .unwrap();
+        assert!(
+            !request
+                .headers()
+                .iter()
+                .any(|header| header.field.equiv("X-TokenFold-Store-Originals"))
+        );
+        request.respond(Response::from_string("{}")).unwrap();
+    });
+    let response = ureq::post(proxy.url("/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .header("X-TokenFold-Store-Originals", "true")
+        .send(provider.as_bytes())
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    upstream_reply.join().unwrap();
+    let hash = tokenfold_core::retrieval_store::hex_sha256(provider.as_bytes());
+    let response = ureq::get(proxy.url(&format!("/v1/retrieve/{hash}")))
+        .call()
+        .unwrap();
+    let found: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+    assert_eq!(found["content"], provider);
+}
+
+#[test]
+fn proxy_retrieval_ttl_uses_only_trusted_host_settings() {
+    let root = unique_temp_path("proxy_retrieval_ttl");
+    std::fs::create_dir(&root).unwrap();
+    let config = root.join("proxy.toml");
+    let store = root.join("evidence");
+    let original = r#"{"rows":[1,2,3],"note":"quick ttl receipt"}"#;
+    std::fs::write(
+        &config,
+        format!(
+            "[retrieval]\nttl_seconds = 90\nmax_store_bytes = {}\nstore_path = {:?}\n",
+            original.len(),
+            store.to_string_lossy().replace('\\', "/"),
+        ),
+    )
+    .unwrap();
+    let proxy = ProxyProcess::start_with_env(
+        "http://127.0.0.1:1",
+        &[
+            "--config",
+            config.to_str().unwrap(),
+            "--retrieval-ttl-secs",
+            "300",
+            "--retrieval-gc-interval-secs",
+            "0",
+        ],
+        &[("TOKENFOLD_RETRIEVAL_TTL_SECONDS", "120")],
+    );
+    let request = serde_json::json!({"content":original,"retrieval_ttl_secs":0}).to_string();
+    let response = ureq::post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .header("X-TokenFold-Store-Originals", "true")
+        .header("X-TokenFold-Retrieval-Ttl-Secs", "0")
+        .send(request.as_bytes())
+        .unwrap();
+    let output: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+    assert_eq!(output["report"]["retrieval"]["ttl_seconds"], 300);
+    let hash = tokenfold_core::retrieval_store::hex_sha256(original.as_bytes());
+    let metadata: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(store.join("default").join(format!("{hash}.meta.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(metadata["ttl_seconds"], 300);
+    let overflow = r#"{"note":"this distinct original would exceed the quota"}"#;
+    let response = ureq::post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .header("X-TokenFold-Store-Originals", "true")
+        .send(
+            serde_json::json!({"content":overflow})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    let output: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+    assert_eq!(output["content"], overflow);
+    assert_eq!(output["report"]["retrieval"]["persisted_original_bytes"], 0);
+    assert_eq!(
+        output["report"]["retrieval"]["skipped_original_bytes"],
+        overflow.len()
+    );
+    drop(proxy);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn proxy_retrieval_rejects_relative_host_discovery_as_project_config() {
+    let root = unique_temp_path("proxy_project_retention");
+    std::fs::create_dir_all(root.join("tokenfold")).unwrap();
+    for file in ["tokenfold.toml", "tokenfold/config.toml", ".tokenfoldrc"] {
+        std::fs::write(root.join(file), "[retrieval]\nttl_seconds = 0\n").unwrap();
+    }
+    let proxy = ProxyProcess::start_in_dir(
+        "http://127.0.0.1:1",
+        &["--retrieval-backend", "memory", "--workers", "1"],
+        &[
+            ("XDG_CONFIG_HOME", "."),
+            ("HOME", "."),
+            ("USERPROFILE", "."),
+        ],
+        Some(&root),
+    );
+    let response = ureq::post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .header("X-TokenFold-Store-Originals", "true")
+        .send(br#"{"content":"independent of worktree settings"}"#.as_slice())
+        .unwrap();
+    let output: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+    assert_eq!(
+        output["report"]["retrieval"]["ttl_seconds"],
+        tokenfold_core::retrieval_store::DEFAULT_TTL_SECONDS
+    );
+    drop(proxy);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn proxy_retrieval_ignores_a_relative_implicit_data_directory() {
+    let root = unique_temp_path("proxy_relative_data_root");
+    let home = root.join("trusted-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let proxy = ProxyProcess::start_in_dir(
+        "http://127.0.0.1:1",
+        &["--workers", "1"],
+        &[("XDG_DATA_HOME", "."), ("HOME", home.to_str().unwrap())],
+        Some(&root),
+    );
+    let original = "write outside the worktree data directory";
+    let response = ureq::post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .header("X-TokenFold-Store-Originals", "true")
+        .send(
+            serde_json::json!({"content":original})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    let output: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+    assert_eq!(output["report"]["retrieval"]["marker_count"], 1);
+    let hash = tokenfold_core::retrieval_store::hex_sha256(original.as_bytes());
+    assert!(
+        home.join(".local/share/tokenfold/retrieve/default")
+            .join(format!("{hash}.bin"))
+            .is_file()
+    );
+    assert!(!root.join("tokenfold/retrieve").exists());
+    drop(proxy);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn proxy_retrieval_periodic_gc_removes_expired_bytes_but_not_active_leases() {
+    use tokenfold_core::retrieval_store::RetrievalStore;
+    let root = unique_temp_path("proxy_retrieval_gc");
+    let store = RetrievalStore::filesystem(&root);
+    let expired = store.store(b"expired output", "default", Some(0)).unwrap();
+    let leased = store.store(b"leased output", "default", Some(0)).unwrap();
+    store
+        .acquire_lease(&leased.hash, "default", "test-holder", 60)
+        .unwrap();
+    let proxy = ProxyProcess::start(
+        "http://127.0.0.1:1",
+        &[
+            "--retrieval-store-path",
+            root.to_str().unwrap(),
+            "--retrieval-gc-interval-secs",
+            "1",
+        ],
+    );
+    let expired_blob = root.join("default").join(format!("{}.bin", expired.hash));
+    let until = Instant::now() + Duration::from_secs(8);
+    while expired_blob.exists() && Instant::now() < until {
+        thread::sleep(Duration::from_millis(40));
+    }
+    assert!(!expired_blob.exists(), "collector never ran");
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let expired = client
+        .get(proxy.url(&format!("/v1/retrieve/{}", expired.hash)))
+        .call()
+        .unwrap();
+    assert_eq!(expired.status(), 410);
+    let leased = client
+        .get(proxy.url(&format!("/v1/retrieve/{}", leased.hash)))
+        .call()
+        .unwrap();
+    assert_eq!(leased.status(), 200);
+    drop(proxy);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn proxy_retrieval_gc_can_be_disabled_and_failure_stays_off_request_path() {
+    use tokenfold_core::retrieval_store::RetrievalStore;
+    let root = unique_temp_path("proxy_retrieval_gc_isolation");
+    let store = RetrievalStore::filesystem(&root);
+    let expired = store
+        .store(
+            b"no background collection when disabled",
+            "default",
+            Some(0),
+        )
+        .unwrap();
+    let blob = root.join("default").join(format!("{}.bin", expired.hash));
+    let proxy = ProxyProcess::start(
+        "http://127.0.0.1:1",
+        &[
+            "--workers",
+            "1",
+            "--retrieval-store-path",
+            root.to_str().unwrap(),
+            "--retrieval-gc-interval-secs",
+            "0",
+        ],
+    );
+    thread::sleep(Duration::from_millis(1150));
+    assert!(blob.is_file());
+    drop(proxy);
+
+    let lock_path = root.join(".tokenfold.lock");
+    std::fs::remove_file(&lock_path).unwrap();
+    std::fs::create_dir(&lock_path).unwrap();
+    let proxy = ProxyProcess::start(
+        "http://127.0.0.1:1",
+        &[
+            "--workers",
+            "1",
+            "--retrieval-store-path",
+            root.to_str().unwrap(),
+            "--retrieval-gc-interval-secs",
+            "1",
+        ],
+    );
+    let until = Instant::now() + Duration::from_secs(8);
+    let failure = "warning: retrieval store cleanup failed; will retry";
+    while !proxy.stderr_snapshot().contains(failure) && Instant::now() < until {
+        thread::sleep(Duration::from_millis(35));
+    }
+    let stderr = proxy.stderr_snapshot();
+    assert!(stderr.contains(failure), "{stderr}");
+    assert!(
+        !stderr.contains(root.to_str().unwrap()),
+        "keep the private path out of the diagnostic"
+    );
+    let health = ureq::get(proxy.url("/livez")).call().unwrap();
+    assert_eq!(health.status(), 200);
+    let compress = ureq::post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .send(br#"{"content":"ordinary request without storage"}"#.as_slice())
+        .unwrap();
+    assert_eq!(compress.status(), 200);
+    assert!(blob.is_file());
+    drop(proxy);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

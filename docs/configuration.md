@@ -396,6 +396,31 @@ references or fail the entire compression. A full original receipt also consumes
 Preview cannot know durable occupancy and conservatively projects no drops when a quota
 is configured. Upgrade all writers/GC together before relying on retention.
 
+### Proxy retention
+
+The proxy uses one store for publication, lookup and cleanup. The
+`memory` backend lasts only as long as that proxy process; reversible
+pruning still requires a durable filesystem store.
+Choose the backend and root with `--retrieval-backend` and
+`--retrieval-store-path`; these override `TOKENFOLD_RETRIEVAL_BACKEND` /
+`TOKENFOLD_RETRIEVAL_STORE_PATH`, then `[retrieval].backend` /
+`[retrieval].store_path` in a trusted config. Implicit global config
+discovery requires absolute home and config directories. An implicit
+filesystem store also requires an absolute data or home directory;
+otherwise pass `--retrieval-store-path`.
+
+The proxy accepts `--retrieval-ttl-secs`, with the same environment and
+trusted TOML precedence as the CLI. It uses
+`TOKENFOLD_RETRIEVAL_MAX_STORE_BYTES` or `[retrieval].max_store_bytes` for
+write admission and cleanup. Clients cannot override TTL or quota.
+
+Background GC runs outside request handlers every hour by default. Set
+`--retrieval-gc-interval-secs`, `TOKENFOLD_RETRIEVAL_GC_INTERVAL_SECS`, or
+`[retrieval].gc_interval_secs` (in that order) to change the interval;
+`0` disables it. Each scheduled attempt skips a busy store instead of
+waiting for its lock. Failed cleanup leaves the proxy serving requests and
+is retried at the next interval.
+
 ### Host-published MCP evidence search
 
 `tokenfold_retrieve` also accepts `query`, `namespace` and `top_k` (default 5, maximum 20).

@@ -1,8 +1,10 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::codec::OutputEncoding;
 use crate::errors::TokenFoldError;
 use crate::input::{CompressionInput, InputFormat};
+use crate::retrieval_store::RetrievalStore;
 use crate::token_estimator::TokenEstimator;
 
 /// Placeholder floor for `retrieval_ttl_seconds` whenever `lossy` is set — see
@@ -37,6 +39,21 @@ impl SizeThresholds {
                 .take(self.shell_lossy_min_chars)
                 .count()
                 == self.shell_lossy_min_chars
+    }
+}
+
+#[derive(Clone)]
+struct SharedRetrievalStore(Arc<RetrievalStore>);
+
+impl std::fmt::Debug for SharedRetrievalStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedRetrievalStore")
+    }
+}
+
+impl PartialEq for SharedRetrievalStore {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -91,6 +108,7 @@ pub struct CompressionPolicy {
     /// Filesystem backend root override. `None` means
     /// `retrieval_store::default_store_path()`.
     pub retrieval_store_path: Option<PathBuf>,
+    retrieval_store_handle: Option<SharedRetrievalStore>,
     /// Opt-in lossy JSON array-item selection: array items are dropped and replaced by a
     /// recoverable `$tf_ref` marker. `None` (the default) means the lossless pipeline is
     /// untouched — this field is set only by an explicit CLI flag, never derived from
@@ -215,6 +233,18 @@ pub enum TaskScope {
 }
 
 impl CompressionPolicy {
+    pub(crate) fn open_retrieval_store(&self) -> Result<Arc<RetrievalStore>, TokenFoldError> {
+        if let Some(store) = &self.retrieval_store_handle {
+            return Ok(Arc::clone(&store.0));
+        }
+        RetrievalStore::open(
+            &self.retrieval_backend,
+            "sha256",
+            self.retrieval_store_path.clone(),
+        )
+        .map(Arc::new)
+    }
+
     pub fn retrieval_max_store_bytes(&self) -> Option<u64> {
         self.retrieval_max_store_bytes
     }
@@ -306,11 +336,20 @@ impl CompressionPolicy {
             // Design doc §4/§8: "must refuse to run when retrieval_backend == Memory or the TTL
             // is below a floor" -- a lossy run with no durable receipt is real data loss, not
             // "lossy but recoverable".
-            if self.retrieval_backend != "filesystem" {
+            let backend = match self
+                .retrieval_store_handle
+                .as_ref()
+                .map(|store| store.0.as_ref())
+            {
+                Some(RetrievalStore::Memory(_)) => "memory",
+                Some(RetrievalStore::Filesystem { .. }) => "filesystem",
+                None => &self.retrieval_backend,
+            };
+            if backend != "filesystem" {
                 return Err(TokenFoldError::ConfigError(format!(
                     "lossy pruning requires a durable retrieval backend (\"filesystem\"); \
                      {:?} would make dropped items unrecoverable",
-                    self.retrieval_backend
+                    backend
                 )));
             }
             let effective_ttl = self
@@ -352,6 +391,7 @@ pub struct CompressionPolicyBuilder {
     retrieval_max_store_bytes: Option<u64>,
     retrieval_backend: Option<String>,
     retrieval_store_path: Option<PathBuf>,
+    retrieval_store_handle: Option<SharedRetrievalStore>,
     lossy: Option<LossyPath>,
     lossy_ratio: Option<f64>,
     lossy_preserve: Vec<String>,
@@ -359,6 +399,12 @@ pub struct CompressionPolicyBuilder {
 }
 
 impl CompressionPolicyBuilder {
+    /// Host-owned shared store, taking precedence over the backend name and path.
+    pub fn retrieval_store_handle(mut self, store: Arc<RetrievalStore>) -> Self {
+        self.retrieval_store_handle = Some(SharedRetrievalStore(store));
+        self
+    }
+
     pub fn target_tokens(mut self, target_tokens: usize) -> Self {
         self.target_tokens = Some(target_tokens);
         self
@@ -558,6 +604,7 @@ impl CompressionPolicyBuilder {
                 .retrieval_backend
                 .unwrap_or_else(|| "filesystem".to_string()),
             retrieval_store_path: self.retrieval_store_path,
+            retrieval_store_handle: self.retrieval_store_handle,
             lossy: self.lossy,
             lossy_ratio: self.lossy_ratio.unwrap_or(0.3),
             lossy_preserve: self.lossy_preserve,
@@ -941,6 +988,24 @@ mod tests {
         assert_eq!(policy.lossy, Some(LossyPath::Heuristic));
         assert_eq!(policy.lossy_ratio, 0.5);
         assert_eq!(policy.lossy_preserve, vec!["items", "data.results"]);
+    }
+
+    #[test]
+    fn reversible_pruning_checks_the_shared_stores_actual_backend() {
+        let result = CompressionPolicy::builder()
+            .fidelity(Fidelity::Reversible)
+            .retrieval_backend("filesystem")
+            .retrieval_store_handle(Arc::new(RetrievalStore::memory()))
+            .pruning(PruningPolicy {
+                keep_ratio: Some(0.5),
+                preserve_paths: Vec::new(),
+                retrieval_store: None,
+                retrieval_namespace: None,
+            })
+            .build();
+        assert!(
+            matches!(result, Err(TokenFoldError::ConfigError(message)) if message.contains("durable retrieval"))
+        );
     }
 
     #[test]

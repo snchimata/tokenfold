@@ -58,6 +58,9 @@ struct RetrievalSection {
     store_originals: bool,
     namespace: Option<String>,
     ttl_seconds: Option<u64>,
+    /// Accepted when the CLI shares a host config with the proxy; only the proxy runs this timer.
+    #[serde(rename = "gc_interval_secs")]
+    _gc_interval_secs: Option<u64>,
     max_store_bytes: Option<u64>,
     backend: Option<String>,
     store_path: Option<PathBuf>,

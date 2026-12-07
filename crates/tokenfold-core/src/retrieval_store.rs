@@ -812,13 +812,47 @@ impl RetrievalStore {
     /// expiry phase, because they cannot be shown to be unleased.
     /// Expiry leaves a short-lived metadata-only record; eviction does not.
     pub fn gc(&self, max_store_bytes: Option<u64>) -> Result<GcOutcome, TokenFoldError> {
+        self.gc_inner(max_store_bytes, false, || false)
+            .map(Option::unwrap_or_default)
+    }
+
+    /// Run background GC only if the store is idle. A started sweep checks cancellation
+    /// between entries; shutdown does not have to wait for another process's lock.
+    pub fn try_gc(
+        &self,
+        max_store_bytes: Option<u64>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<GcOutcome>, TokenFoldError> {
+        self.gc_inner(max_store_bytes, true, cancelled)
+    }
+
+    fn gc_inner(
+        &self,
+        max_store_bytes: Option<u64>,
+        skip_busy: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<GcOutcome>, TokenFoldError> {
+        if cancelled() {
+            return Ok(None);
+        }
         match self {
             RetrievalStore::Memory(map) => {
-                let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = if skip_busy {
+                    match map.try_lock() {
+                        Ok(lock) => lock,
+                        Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+                        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+                    }
+                } else {
+                    map.lock().unwrap_or_else(|e| e.into_inner())
+                };
                 let now = now_unix();
                 let mut outcome = GcOutcome::default();
 
                 guard.retain(|_, entry| {
+                    if cancelled() {
+                        return true;
+                    }
                     if let Some(removed_at) = entry.meta.expired_removed_at {
                         return expiry_record_is_live(removed_at, now);
                     }
@@ -834,7 +868,9 @@ impl RetrievalStore {
                     true
                 });
 
-                if let Some(cap) = max_store_bytes {
+                if let Some(cap) = max_store_bytes
+                    && !cancelled()
+                {
                     let mut total: u64 = guard.values().map(|e| e.meta.bytes as u64).sum();
                     if total > cap {
                         let mut remaining: Vec<_> = guard
@@ -846,7 +882,7 @@ impl RetrievalStore {
                             .collect();
                         remaining.sort_by_key(|(_, stored_at, _)| *stored_at);
                         for (key, _, bytes) in remaining {
-                            if total <= cap {
+                            if total <= cap || cancelled() {
                                 break;
                             }
                             // Skip protected entries without giving up: an older protected entry
@@ -864,18 +900,30 @@ impl RetrievalStore {
                         }
                     }
                 }
-                Ok(outcome)
+                Ok(Some(outcome))
             }
             RetrievalStore::Filesystem { root } => {
                 let mut outcome = GcOutcome::default();
                 if !root.is_dir() {
-                    return Ok(outcome);
+                    return Ok(Some(outcome));
                 }
-                let _lock = lock_store(root)?;
+                let _lock = if skip_busy {
+                    let lock = open_store_lock(root)?;
+                    match lock.try_lock() {
+                        Ok(()) => lock,
+                        Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+                        Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+                    }
+                } else {
+                    lock_store(root)?
+                };
                 let now = now_unix();
 
                 let mut live: Vec<(PathBuf, PathBuf, EntryMeta)> = Vec::new();
                 for ns_entry in std::fs::read_dir(root)? {
+                    if cancelled() {
+                        return Ok(Some(outcome));
+                    }
                     let ns_entry = ns_entry?;
                     if !ns_entry.file_type()?.is_dir() {
                         continue;
@@ -883,6 +931,9 @@ impl RetrievalStore {
                     let ns_dir = ns_entry.path();
                     let mut aged_records = Vec::new();
                     for file_entry in std::fs::read_dir(&ns_dir)? {
+                        if cancelled() {
+                            return Ok(Some(outcome));
+                        }
                         let file_entry = file_entry?;
                         let meta_path = file_entry.path();
                         let Some(name) = meta_path.file_name().and_then(|n| n.to_str()) else {
@@ -934,16 +985,21 @@ impl RetrievalStore {
                         live.push((meta_path, data_path, meta));
                     }
                     for aged in aged_records {
+                        if cancelled() {
+                            return Ok(Some(outcome));
+                        }
                         remove_file_if_present(&aged)?;
                     }
                 }
 
-                if let Some(cap) = max_store_bytes {
+                if let Some(cap) = max_store_bytes
+                    && !cancelled()
+                {
                     let mut total: u64 = live.iter().map(|(_, _, m)| m.bytes as u64).sum();
                     if total > cap {
                         live.sort_by_key(|(_, _, m)| m.stored_at_unix);
                         for (meta_path, data_path, meta) in live {
-                            if total <= cap {
+                            if total <= cap || cancelled() {
                                 break;
                             }
                             // Same rule as the memory backend: a protected entry is skipped, and
@@ -959,7 +1015,7 @@ impl RetrievalStore {
                         }
                     }
                 }
-                Ok(outcome)
+                Ok(Some(outcome))
             }
         }
     }
@@ -1012,15 +1068,19 @@ fn validate_store_input(bytes: &[u8], namespace: &str) -> Result<(), TokenFoldEr
 }
 
 fn lock_store(root: &Path) -> Result<File, TokenFoldError> {
+    let file = open_store_lock(root)?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn open_store_lock(root: &Path) -> Result<File, TokenFoldError> {
     std::fs::create_dir_all(root)?;
-    let file = OpenOptions::new()
+    Ok(OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(root.join(".tokenfold.lock"))?;
-    file.lock()?;
-    Ok(file)
+        .open(root.join(".tokenfold.lock"))?)
 }
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1324,21 +1384,21 @@ pub fn hex_sha256(bytes: &[u8]) -> String {
     hex
 }
 
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-}
-
 /// `$XDG_DATA_HOME/tokenfold/retrieve`, falling back to `<home>/.local/share/tokenfold/retrieve`
-/// when `XDG_DATA_HOME` is unset — mirrors `tokenfold-cli::config`'s HOME/USERPROFILE fallback
-/// for `home_dir()`. Deliberately not a Windows-native path (e.g. `%LOCALAPPDATA%`): the rest
-/// of the codebase is XDG-everywhere by convention.
+/// when `XDG_DATA_HOME` is unset or relative. Storage services require an explicit path
+/// when no absolute implicit location is available.
 pub fn default_store_path() -> PathBuf {
-    if let Some(dir) = std::env::var_os("XDG_DATA_HOME") {
-        return PathBuf::from(dir).join("tokenfold").join("retrieve");
+    let absolute = |key| {
+        std::env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    if let Some(dir) = absolute("XDG_DATA_HOME") {
+        return dir.join("tokenfold").join("retrieve");
     }
-    let home = home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let home = absolute("HOME")
+        .or_else(|| absolute("USERPROFILE"))
+        .unwrap_or_else(|| PathBuf::from("."));
     home.join(".local")
         .join("share")
         .join("tokenfold")
@@ -1988,6 +2048,35 @@ mod tests {
             store.retrieve(&marker.hash, "default"),
             RetrievalOutcome::Found(b"never expires".to_vec())
         );
+    }
+
+    #[test]
+    fn background_gc_skips_a_busy_store_and_can_be_cancelled() {
+        let root = temp_root("idle_retrieval_gc");
+        let store = RetrievalStore::filesystem(&root);
+        let entry = store.store(b"background expiry", "mine", Some(0)).unwrap();
+        let lock = lock_store(&root).unwrap();
+        assert!(store.try_gc(None, || false).unwrap().is_none());
+        drop(lock);
+        assert!(store.try_gc(None, || true).unwrap().is_none());
+        let running = std::cell::Cell::new(false);
+        let cancelled = store
+            .try_gc(None, || running.replace(true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cancelled.expired_removed, 0);
+        let original = root.join("mine").join(format!("{}.bin", entry.hash));
+        assert!(original.is_file());
+        assert_eq!(
+            store
+                .try_gc(None, || false)
+                .unwrap()
+                .unwrap()
+                .expired_removed,
+            1
+        );
+        assert!(!original.exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -14,7 +14,10 @@ use std::sync::{
 use std::time::Duration;
 
 use clap::Parser;
-use tokenfold_core::config::{AnalyticsSettings, CompressorControls, PolicySection};
+use tokenfold_core::config::{
+    AnalyticsSettings, CompressorControls, PolicySection, RetrievalRetention,
+};
+use tokenfold_core::retrieval_store::RetrievalStore;
 use tokenfold_core::{Preset, Representation};
 
 /// HTTP proxy that compresses provider-shaped JSON requests before forwarding them upstream.
@@ -83,11 +86,17 @@ struct Cli {
     #[arg(long = "unsafe-disable-redaction", hide = true)]
     unsafe_disable_redaction: bool,
     /// Retrieval-store backend used by `/v1/retrieve*` and `X-TokenFold-Store-Originals`.
-    #[arg(long, default_value = "filesystem")]
-    retrieval_backend: String,
+    #[arg(long)]
+    retrieval_backend: Option<String>,
     /// Retrieval-store filesystem root override; defaults to the standard XDG-based path.
     #[arg(long)]
     retrieval_store_path: Option<PathBuf>,
+    /// How long new originals are retrievable, in seconds.
+    #[arg(long)]
+    retrieval_ttl_secs: Option<u64>,
+    /// Seconds between background retrieval-store sweeps (default: 3600; 0 disables).
+    #[arg(long)]
+    retrieval_gc_interval_secs: Option<u64>,
     /// Enable lossless tool-result observation compression on /v1/chat/completions. Off by
     /// default: it rewrites request bodies, so an operator opts in explicitly.
     #[arg(long)]
@@ -200,6 +209,38 @@ fn main() {
         eprintln!("error: {error}");
         std::process::exit(error.exit_code());
     });
+    let retrieval_retention = RetrievalRetention::load_host(
+        cli.config.as_deref(),
+        cli.retrieval_ttl_secs,
+        cli.retrieval_gc_interval_secs,
+    )
+    .unwrap_or_else(|error| {
+        eprintln!("error: {error}");
+        std::process::exit(error.exit_code());
+    });
+    let backend = cli
+        .retrieval_backend
+        .as_deref()
+        .or(retrieval_retention.backend.as_deref())
+        .unwrap_or("filesystem");
+    let mut store_path = cli
+        .retrieval_store_path
+        .or_else(|| retrieval_retention.store_path.clone());
+    if backend == "filesystem" && store_path.is_none() {
+        let default = tokenfold_core::retrieval_store::default_store_path();
+        if !default.is_absolute() {
+            eprintln!(
+                "error: implicit retrieval store needs an absolute data or home directory; use --retrieval-store-path"
+            );
+            std::process::exit(5);
+        }
+        store_path = Some(default);
+    }
+    let retrieval_store =
+        RetrievalStore::open(backend, "sha256", store_path).unwrap_or_else(|error| {
+            eprintln!("error: {error}");
+            std::process::exit(error.exit_code());
+        });
     let config = server::ProxyConfig {
         workers,
         queue_capacity: cli.queue_capacity.map(usize::from).unwrap_or(workers * 2),
@@ -216,8 +257,8 @@ fn main() {
         role_policy: host_policy.role_policy,
         representation: cli.representation,
         disabled_compressors,
-        retrieval_backend: cli.retrieval_backend,
-        retrieval_store_path: cli.retrieval_store_path,
+        retrieval_store: Arc::new(retrieval_store),
+        retrieval_retention,
         observations: ObservationPolicy {
             enabled: cli.observations,
             min_content_tokens: cli.observation_min_content_bytes,

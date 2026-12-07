@@ -11,6 +11,69 @@ use crate::{
 };
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct RetrievalRetention {
+    pub backend: Option<String>,
+    pub store_path: Option<PathBuf>,
+    pub ttl_seconds: Option<u64>,
+    pub max_store_bytes: Option<u64>,
+    pub gc_interval_secs: Option<u64>,
+}
+
+impl RetrievalRetention {
+    /// Service options are host-owned: flags, environment, then trusted TOML.
+    pub fn load_host(
+        explicit: Option<&Path>,
+        ttl_seconds: Option<u64>,
+        gc_interval_secs: Option<u64>,
+    ) -> Result<Self, TokenFoldError> {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Config {
+            retrieval: RetrievalRetention,
+        }
+        let (config, _, _) = load::<Config>(explicit, false)?;
+        let resolve = |flag, env: &str, config| {
+            if let Some(flag) = flag {
+                return Ok(Some(flag));
+            }
+            env_string(env)
+                .map(|value| {
+                    value.trim().parse::<u64>().map_err(|_| {
+                        TokenFoldError::ConfigError(format!(
+                            "invalid non-negative integer for {env}"
+                        ))
+                    })
+                })
+                .transpose()
+                .map(|value| value.or(config))
+        };
+        Ok(Self {
+            backend: env_string("TOKENFOLD_RETRIEVAL_BACKEND").or(config.retrieval.backend),
+            store_path: std::env::var_os("TOKENFOLD_RETRIEVAL_STORE_PATH")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .or(config.retrieval.store_path),
+            ttl_seconds: resolve(
+                ttl_seconds,
+                "TOKENFOLD_RETRIEVAL_TTL_SECONDS",
+                config.retrieval.ttl_seconds,
+            )?,
+            max_store_bytes: resolve(
+                None,
+                "TOKENFOLD_RETRIEVAL_MAX_STORE_BYTES",
+                config.retrieval.max_store_bytes,
+            )?,
+            gc_interval_secs: resolve(
+                gc_interval_secs,
+                "TOKENFOLD_RETRIEVAL_GC_INTERVAL_SECS",
+                config.retrieval.gc_interval_secs,
+            )?,
+        })
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AnalyticsSection {
     enabled: Option<bool>,
@@ -244,12 +307,15 @@ fn discover_config(project: bool) -> Option<(PathBuf, bool)> {
     {
         return Some((path, true));
     }
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from);
-    let xdg = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|path| path.join(".config")));
+    // Implicit global config must not resolve through the current worktree.
+    let absolute = |key| {
+        std::env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let home = absolute("HOME").or_else(|| absolute("USERPROFILE"));
+    let xdg =
+        absolute("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|path| path.join(".config")));
     if let Some(path) = xdg
         .map(|dir| dir.join("tokenfold/config.toml"))
         .filter(|path| path.exists())

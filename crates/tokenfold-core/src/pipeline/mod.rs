@@ -534,11 +534,7 @@ fn maybe_store_originals(
         persisted_original_bytes: 0,
         skipped_original_bytes: input_bytes.len(),
     };
-    let store = RetrievalStore::open(
-        &policy.retrieval_backend,
-        "sha256",
-        policy.retrieval_store_path.clone(),
-    );
+    let store = policy.open_retrieval_store();
     if deadline.expired() {
         return None;
     }
@@ -1411,12 +1407,7 @@ fn apply_lossy_reduction(
     let store = if policy.preview {
         None
     } else {
-        RetrievalStore::open(
-            &policy.retrieval_backend,
-            "sha256",
-            policy.retrieval_store_path.clone(),
-        )
-        .ok()
+        policy.open_retrieval_store().ok()
     };
 
     // Preview never performs a REAL store — but it DOES run every dropped item through the same

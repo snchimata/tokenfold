@@ -16,6 +16,7 @@
 use std::cell::Cell;
 use std::io::{Cursor, Read};
 use std::panic::{self, AssertUnwindSafe};
+#[cfg(test)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, mpsc};
@@ -29,7 +30,7 @@ use tokenfold_adapters::observation::{
 };
 use tokenfold_adapters::session::SessionLedger;
 use tokenfold_core::budget::CompressionPolicyBuilder;
-use tokenfold_core::config::AnalyticsSettings;
+use tokenfold_core::config::{AnalyticsSettings, RetrievalRetention};
 use tokenfold_core::measurement::{
     AuthKind, CompletionState, EventSink, MeasurementEvent, MeasurementReader, MeasurementSpec,
     UsageDisposition, format_event_line, opaque_id, resolve_model,
@@ -113,11 +114,8 @@ pub struct ProxyConfig {
     pub role_policy: tokenfold_core::budget::RolePolicy,
     pub representation: Representation,
     pub disabled_compressors: Vec<String>,
-    /// Retrieval-store backend passed to `RetrievalStore::open` for `/v1/retrieve*` and
-    /// `X-TokenFold-Store-Originals`-triggered storage on `/v1/compress`/passthrough.
-    pub retrieval_backend: String,
-    /// Retrieval-store filesystem root override; `None` means `retrieval_store::default_store_path()`.
-    pub retrieval_store_path: Option<PathBuf>,
+    pub retrieval_store: Arc<RetrievalStore>,
+    pub retrieval_retention: RetrievalRetention,
     /// Lossless tool-result observation compression. Disabled unless the operator opts in.
     pub observations: ObservationPolicy,
     /// What each session has already been sent, so a committed observation is never
@@ -132,8 +130,33 @@ pub fn run(config: &ProxyConfig, server: &tiny_http::Server, stopping: &AtomicBo
     let workers = config.workers;
     let (tx, rx) = mpsc::sync_channel::<Request>(config.queue_capacity);
     let rx = Arc::new(Mutex::new(rx));
+    let gc_cancelled = &AtomicBool::new(false);
+    let (gc_wake, gc_stop) = mpsc::channel::<()>();
+    let gc_interval =
+        Duration::from_secs(config.retrieval_retention.gc_interval_secs.unwrap_or(3600));
 
     std::thread::scope(|scope| {
+        if !gc_interval.is_zero() {
+            scope.spawn(move || {
+                let cancelled =
+                    || gc_cancelled.load(Ordering::Relaxed) || stopping.load(Ordering::Relaxed);
+                while matches!(
+                    gc_stop.recv_timeout(gc_interval),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    if cancelled() {
+                        break;
+                    }
+                    if config
+                        .retrieval_store
+                        .try_gc(config.retrieval_retention.max_store_bytes, cancelled)
+                        .is_err()
+                    {
+                        eprintln!("warning: retrieval store cleanup failed; will retry");
+                    }
+                }
+            });
+        }
         for _ in 0..workers {
             let rx = Arc::clone(&rx);
             scope.spawn(move || {
@@ -201,6 +224,8 @@ pub fn run(config: &ProxyConfig, server: &tiny_http::Server, stopping: &AtomicBo
         }
         // Close before scoped threads join, otherwise idle workers wait forever in recv().
         drop(tx);
+        gc_cancelled.store(true, Ordering::Relaxed);
+        drop(gc_wake);
     });
 }
 
@@ -705,8 +730,9 @@ fn apply_retrieval_overrides(
 ) -> CompressionPolicyBuilder {
     builder = builder
         .store_originals(original_storage_requested(headers))
-        .retrieval_backend(config.retrieval_backend.clone())
-        .retrieval_store_path(config.retrieval_store_path.clone());
+        .retrieval_store_handle(Arc::clone(&config.retrieval_store))
+        .retrieval_ttl_seconds(config.retrieval_retention.ttl_seconds)
+        .retrieval_max_store_bytes(config.retrieval_retention.max_store_bytes);
     if let Some(namespace) = header_value(headers, "x-tokenfold-retrieve-store") {
         builder = builder.retrieval_namespace(namespace);
     }
@@ -1359,15 +1385,6 @@ fn build_response_from_reader(
 
 // ---- /v1/retrieve, /v1/retrieve/{hash}, /v1/retrieve/stats ----
 
-fn open_retrieval_store(config: &ProxyConfig) -> Result<RetrievalStore, String> {
-    RetrievalStore::open(
-        &config.retrieval_backend,
-        "sha256",
-        config.retrieval_store_path.clone(),
-    )
-    .map_err(|e| e.to_string())
-}
-
 /// `X-TokenFold-Retrieve-Store` selects the namespace to look a bare `hash` up under (a marker
 /// carries its own namespace); falls back to `"default"`, the same fallback
 /// `CompressionPolicyBuilder::build` uses when nothing sets `retrieval_namespace`.
@@ -1467,11 +1484,7 @@ fn handle_retrieve_post(
         Ok(pair) => pair,
         Err(message) => return error_response(400, &message),
     };
-    let store = match open_retrieval_store(config) {
-        Ok(store) => store,
-        Err(message) => return error_response(500, &message),
-    };
-    retrieve_response(store.retrieve_with_metadata_authorized(
+    retrieve_response(config.retrieval_store.retrieve_with_metadata_authorized(
         &hash,
         &namespace,
         &authorized_namespaces_from_env(),
@@ -1490,11 +1503,7 @@ fn handle_retrieve_get(
         Err(error) => return error_response(400, &error.to_string()),
     };
     let namespace = retrieval_namespace_header(headers);
-    let store = match open_retrieval_store(config) {
-        Ok(store) => store,
-        Err(message) => return error_response(500, &message),
-    };
-    retrieve_response(store.retrieve_with_metadata_authorized(
+    retrieve_response(config.retrieval_store.retrieve_with_metadata_authorized(
         &hash,
         &namespace,
         &authorized_namespaces_from_env(),
@@ -1763,8 +1772,8 @@ mod response_tests {
                 role_policy: Default::default(),
                 representation: Representation::Json,
                 disabled_compressors: Vec::new(),
-                retrieval_backend: "memory".into(),
-                retrieval_store_path: None,
+                retrieval_store: Arc::new(RetrievalStore::memory()),
+                retrieval_retention: RetrievalRetention::default(),
                 observations: ObservationPolicy {
                     enabled: observations,
                     min_content_tokens: 0,
