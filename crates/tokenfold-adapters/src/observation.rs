@@ -25,9 +25,8 @@
 //! After replacement the candidate is validated three ways, because each catches a different class
 //! of defect the others cannot see:
 //!
-//! 1. **Restore-and-compare.** The original strings are put back at exactly the recorded indices
-//!    and the result must equal the baseline. This proves no *sibling* value was touched,
-//!    including a nested field that happens to contain the same text.
+//! 1. **Byte-range splicing.** A selected string must match the original value at its
+//!    unambiguous wire location. Every byte outside the selected ranges is copied unchanged.
 //! 2. **Inner round-trip.** Each replacement must still parse, and its decoded value must equal the
 //!    original inner value. A transform that emitted a well-formed envelope holding a truncated
 //!    observation passes check 3 and fails here.
@@ -41,7 +40,8 @@
 //! [`Disposition::KeptBaseline`] and a reason. This is an optional optimization on a path that
 //! already works, so a candidate that cannot be proven safe is never emitted.
 
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Value, value::RawValue};
 use std::time::{Duration, Instant};
 
 use tokenfold_core::codec::DecodeFormat;
@@ -132,6 +132,32 @@ struct Eligible {
     content: String,
 }
 
+#[derive(Deserialize)]
+struct RawChat<'a> {
+    #[serde(borrow)]
+    messages: Vec<RawMessage<'a>>,
+}
+
+/// Borrow the exact spelling of each content value. Serde's struct visitor also
+/// rejects duplicate keys that could otherwise make selection provider-dependent.
+#[derive(Deserialize)]
+struct RawMessage<'a> {
+    #[serde(rename = "role", borrow)]
+    _role: Option<&'a RawValue>,
+    #[serde(rename = "tool_call_id", borrow)]
+    _tool_call_id: Option<&'a RawValue>,
+    #[serde(rename = "tool_calls", borrow)]
+    _tool_calls: Option<Vec<RawCall<'a>>>,
+    #[serde(borrow)]
+    content: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct RawCall<'a> {
+    #[serde(rename = "id", borrow)]
+    _id: Option<&'a RawValue>,
+}
+
 /// Compresses the eligible tool results in `payload` when `format` is one this increment owns.
 ///
 /// `payload` must already be the authorized post-redaction baseline. This function never restores
@@ -214,7 +240,7 @@ pub fn compress_observations_in_session(
         return Ok(keep(Disposition::NoEligibleResult));
     };
 
-    match build_candidate(&baseline, &eligible, compression, start, expired) {
+    match build_candidate(payload, &eligible, compression, start, expired) {
         _ if expired() => Ok(keep(Disposition::Deadline)),
         Ok(candidate_bytes) => {
             let compressed_bytes = candidate_bytes.len();
@@ -409,14 +435,16 @@ fn is_eligible(message: &Value, policy: &ObservationPolicy) -> bool {
 /// Builds and fully verifies the candidate, returning its serialized bytes or the reason it was
 /// rejected.
 fn build_candidate(
-    baseline: &Value,
+    payload: &[u8],
     eligible: &[Eligible],
     compression: &CompressionPolicy,
     start: Instant,
     expired: impl Fn() -> bool,
 ) -> Result<Vec<u8>, String> {
-    let mut candidate = baseline.clone();
-    let mut replacements: Vec<(usize, &str, String)> = Vec::new();
+    let raw: RawChat<'_> = serde_json::from_slice(payload)
+        .map_err(|_| "cannot identify unambiguous observation locations")?;
+    let mut candidate = Vec::with_capacity(payload.len());
+    let mut cursor = 0;
     for item in eligible {
         // One ineligible result invalidates the whole candidate: emitting the rest would make the
         // savings depend on which order results happened to appear in.
@@ -429,81 +457,53 @@ fn build_candidate(
                 item.message_index
             ));
         };
-        replacements.push((item.message_index, &item.content, replacement.clone()));
-        candidate["messages"][item.message_index]["content"] = Value::String(replacement);
-    }
-
-    let baseline_bytes =
-        serde_json::to_vec(baseline).map_err(|e| format!("baseline is not serializable: {e}"))?;
-
-    // 1. Restore-and-compare: putting the originals back must reproduce the baseline exactly, which
-    //    is what proves no sibling value was disturbed.
-    let mut restored = candidate.clone();
-    for (index, original, _) in &replacements {
-        restored["messages"][*index]["content"] = Value::String((*original).to_string());
-    }
-    if restored != *baseline {
-        return Err("candidate changed values outside the selected result locations".to_string());
-    }
-    // Ordering is checked separately because JSON-value equality ignores object key order, and a
-    // body re-serialized in a different order is still a changed request.
-    let restored_bytes = serde_json::to_vec(&restored)
-        .map_err(|e| format!("restored clone is not serializable: {e}"))?;
-    if restored_bytes != baseline_bytes {
-        return Err("candidate changed JSON key order".to_string());
-    }
-
-    // 2. Inner round-trip: each replacement must decode back to exactly the original value. The
-    //    data transforms are *representational* (`json_field_fold` emits a columnar frame), so
-    //    equality is checked through Core's decoder rather than on the raw text -- comparing the
-    //    two strings would reject every correct fold, and skipping the check would accept a
-    //    truncated observation that still happens to be well-formed JSON.
-    for (index, original, replacement) in &replacements {
+        let content = raw
+            .messages
+            .get(item.message_index)
+            .and_then(|message| message.content)
+            .map(RawValue::get)
+            .ok_or("selected observation is missing its wire value")?;
+        let offset = (content.as_ptr() as usize)
+            .checked_sub(payload.as_ptr() as usize)
+            .filter(|&offset| {
+                offset >= cursor
+                    && payload
+                        .get(offset..)
+                        .is_some_and(|tail| tail.starts_with(content.as_bytes()))
+            })
+            .ok_or("selected observation is outside the unused payload")?;
+        if serde_json::from_str::<String>(content).ok().as_deref() != Some(item.content.as_str()) {
+            return Err("selected observation does not match its wire value".into());
+        }
         if expired() {
             return Err("deadline".into());
         }
-        let Ok(before) = serde_json::from_slice::<Value>(original.as_bytes()) else {
-            return Err(format!(
-                "message index {index}: original inner value is not JSON"
-            ));
-        };
-        // The replacement must be a JSON value at all, independent of whether it decodes.
-        if let Err(e) = serde_json::from_str::<Value>(replacement) {
-            return Err(format!(
-                "message index {index}: replacement is not valid JSON ({e})"
-            ));
-        }
+        // Validate the representation and decode it before replacing the string.
+        let before = serde_json::from_str::<Value>(&item.content)
+            .map_err(|_| "original observation is not valid JSON")?;
+        serde_json::from_str::<Value>(&replacement).map_err(|_| "replacement is not valid JSON")?;
         let decoded = tokenfold_core::decode(replacement.as_bytes(), DecodeFormat::Json)
-            .map_err(|e| format!("message index {index}: replacement does not decode ({e})"))?;
+            .map_err(|_| "replacement does not decode")?;
         let after = serde_json::from_slice::<Value>(&decoded)
-            .map_err(|e| format!("message index {index}: decoded replacement is not JSON ({e})"))?;
+            .map_err(|_| "decoded replacement is not valid JSON")?;
         if after != before {
-            return Err(format!(
-                "message index {index}: replacement does not decode to the original value"
-            ));
+            return Err("replacement does not decode to the original observation".into());
         }
-        // The escaped string form is a separate surface: a value can be valid once decoded and
-        // still not survive being embedded back into the envelope as a string.
-        if serde_json::to_string(&Value::String(replacement.clone())).is_err() {
-            return Err(format!(
-                "message index {index}: replacement cannot be serialized as a JSON string"
-            ));
-        }
+        candidate.extend_from_slice(&payload[cursor..offset]);
+        serde_json::to_writer(&mut candidate, &replacement)
+            .map_err(|_| "replacement cannot be serialized as a JSON string")?;
+        cursor = offset + content.len();
     }
 
-    // 3. Envelope parity, then a recount of the assembled body: per-result savings are not
-    //    additive across the envelope's quoting and separators, so a sum would be a number the
-    //    request never had.
-    let candidate_bytes = serde_json::to_vec(&candidate)
-        .map_err(|e| format!("candidate is not serializable: {e}"))?;
-    verify_shape_parity(AdapterFormat::OpenAiChat, &baseline_bytes, &candidate_bytes)
+    candidate.extend_from_slice(&payload[cursor..]);
+    verify_shape_parity(AdapterFormat::OpenAiChat, payload, &candidate)
         .map_err(|e| format!("envelope parity failed: {e}"))?;
     let estimator = ByteHeuristicEstimator;
-    if estimator.count_bytes(&candidate_bytes) >= estimator.count_bytes(&baseline_bytes) {
+    if estimator.count_bytes(&candidate) >= estimator.count_bytes(payload) {
         return Err("assembled candidate does not reduce the local token estimate".to_string());
     }
 
-    Ok(candidate_bytes)
+    Ok(candidate)
 }
 
 #[cfg(test)]
@@ -576,6 +576,56 @@ mod tests {
             &compression_policy(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn observation_splicing_preserves_every_byte_outside_the_tool_result() {
+        let content = shrinkable_result();
+        let payload = serde_json::to_string_pretty(&chat_with_results(vec![content.clone()]))
+            .unwrap()
+            .replacen(
+                r#""summarize the queue""#,
+                r#""summarize\u0020the queue""#,
+                1,
+            )
+            .replacen(
+                r#""model": "gpt-4","#,
+                r#""model": "gpt-4", "opaque": [1e+00, {"signature":"\u0061\/b"}],"#,
+                1,
+            );
+        let outcome = compress_observations(
+            AdapterFormat::OpenAiChat,
+            payload.as_bytes(),
+            &enabled(),
+            &compression_policy(),
+        )
+        .unwrap();
+        assert_eq!(outcome.disposition, Disposition::Compressed);
+        let output: Value = serde_json::from_slice(&outcome.bytes).unwrap();
+        let new_content = output["messages"][2]["content"].as_str().unwrap();
+        assert!(new_content.len() < content.len());
+        let expected = payload.replacen(
+            &serde_json::to_string(&content).unwrap(),
+            &serde_json::to_string(new_content).unwrap(),
+            1,
+        );
+        assert_eq!(String::from_utf8(outcome.bytes).unwrap(), expected);
+    }
+
+    #[test]
+    fn observation_splicing_keeps_baseline_for_duplicate_role_fields() {
+        let payload = chat_with_results(vec![shrinkable_result()])
+            .to_string()
+            .replacen(r#""role":"tool""#, r#""role":"assistant","role":"tool""#, 1);
+        let outcome = compress_observations(
+            AdapterFormat::OpenAiChat,
+            payload.as_bytes(),
+            &enabled(),
+            &compression_policy(),
+        )
+        .unwrap();
+        assert!(!outcome.disposition.is_compressed());
+        assert_eq!(outcome.bytes, payload.as_bytes());
     }
 
     /// Runs a pass with a session ledger attached, returning the outcome.
