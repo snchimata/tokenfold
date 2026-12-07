@@ -150,6 +150,34 @@ fn wrap_without_a_command_is_a_clear_invalid_input_error() {
 }
 
 #[test]
+fn wrap_reads_deadline_from_policy_config_and_keeps_the_child_bytes() {
+    let root = unique_temp_dir("wrap_deadline");
+    std::fs::create_dir(&root).unwrap();
+    let input = root.join("child-output.json");
+    let config = root.join("tokenfold.toml");
+    let raw = br#"{ "items": [1, 2], "x": "sk-TESTONLY0123456789abcdefghijkl" }"#;
+    std::fs::write(&input, raw).unwrap();
+    std::fs::write(&config, "[policy]\ndeadline_ms = 0\n").unwrap();
+    let out = Command::new(bin())
+        .env_remove("TOKENFOLD_POLICY_DEADLINE_MS")
+        .env("TOKENFOLD_ANALYTICS_ENABLED", "false")
+        .args(["--json", "wrap", "--config"])
+        .arg(&config)
+        .args(["--", bin(), "decode", "--from", "text"])
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", out.stderr);
+    assert_eq!(
+        out.stdout,
+        br#"{ "items": [1, 2], "x": "[REDACTED:api_key]" }"#
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(report["bypass"]["reason"], "deadline");
+    assert_eq!(report["command"]["bypass_reason"], "deadline");
+}
+
+#[test]
 fn list_transforms_reports_known_canonical_ids() {
     let out = Command::new(bin())
         .args(["inspect", "--list-transforms"])
@@ -376,6 +404,7 @@ fn wrap_records_a_ledger_entry_that_stats_can_aggregate() {
     ));
 
     let out = Command::new(bin())
+        .env("TOKENFOLD_POLICY_DEADLINE_MS", "5000")
         .args(["wrap", "--config"])
         .arg(&config_path)
         .args(["--", "git", "--version"])
@@ -604,6 +633,7 @@ fn session_reports_wrap_coverage_and_respects_recent_limit() {
 
     for _ in 0..2 {
         let out = Command::new(bin())
+            .env("TOKENFOLD_POLICY_DEADLINE_MS", "5000")
             .args(["wrap", "--config"])
             .arg(&config_path)
             .args(["--", "git", "--version"])
@@ -946,6 +976,25 @@ limit = 12
     let explicit_json = run_stdin(&["compress", "--format", "json"], malformed.as_bytes());
     assert_eq!(explicit_json.status.code(), Some(2));
     assert!(explicit_json.stdout.is_empty());
+
+    let no_time = Command::new(bin())
+        .current_dir(&root)
+        .env("TOKENFOLD_POLICY_DEADLINE_MS", "0")
+        .env("TOKENFOLD_ANALYTICS_ENABLED", "false")
+        .args(["--json", "wrap", "--store-originals", "--config"])
+        .arg(&config)
+        .args(["--", "git", "cat-file", "blob", &clean_hash])
+        .output()
+        .unwrap();
+    assert!(no_time.status.success(), "{:?}", no_time.stderr);
+    assert_eq!(no_time.stdout, clean.as_bytes());
+    let report: serde_json::Value = serde_json::from_slice(&no_time.stderr).unwrap();
+    assert_eq!(report["bypass"]["reason"], "deadline");
+    assert!(report["command"]["filter_pack_id"].is_null());
+    assert!(
+        !store.exists(),
+        "zero deadline must not publish truncation evidence"
+    );
 
     let keys = [
         "sk-TESTONLY0123456789abcdefghijkl",

@@ -42,7 +42,7 @@ use tokenfold_core::stats::{self, LedgerRecord, LedgerStore};
 use tokenfold_core::status::Status;
 use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TokenEstimator};
 use tokenfold_core::transforms::redaction::{contains_secret, redact_preserving_bytes};
-use tokenfold_core::{CompressionInput, CompressionPolicy, InputFormat, Preset};
+use tokenfold_core::{CompressionInput, CompressionPolicy, InputFormat, Preset, TokenFoldError};
 use ureq::http::{Uri, uri::PathAndQuery};
 
 use crate::{guard, upstream::Upstream};
@@ -104,6 +104,7 @@ pub struct ProxyConfig {
     pub compress: bool,
     pub preset: Preset,
     pub target_tokens: Option<usize>,
+    pub deadline_ms: Option<u64>,
     /// Retrieval-store backend passed to `RetrievalStore::open` for `/v1/retrieve*` and
     /// `X-TokenFold-Store-Originals`-triggered storage on `/v1/compress`/passthrough.
     pub retrieval_backend: String,
@@ -597,12 +598,24 @@ fn build_policy(
         .and_then(Value::as_u64)
         .map(|t| t as usize);
     let (preset, target) = effective_request_policy(config, headers, preset, target)?;
+    let mut builder = compression_builder(config, preset, target);
+    builder = apply_retrieval_overrides(builder, config, headers);
+    builder.build().map_err(|e| e.to_string())
+}
+
+fn compression_builder(
+    config: &ProxyConfig,
+    preset: Preset,
+    target: Option<usize>,
+) -> CompressionPolicyBuilder {
     let mut builder = CompressionPolicy::builder().preset(preset);
     if let Some(target) = target {
         builder = builder.target_tokens(target);
     }
-    builder = apply_retrieval_overrides(builder, config, headers);
-    builder.build().map_err(|e| e.to_string())
+    if let Some(deadline_ms) = config.deadline_ms {
+        builder = builder.deadline_ms(deadline_ms);
+    }
+    builder
 }
 
 /// Wires the `X-TokenFold-Store-Originals` (enable storage) and `X-TokenFold-Retrieve-Store`
@@ -734,10 +747,7 @@ fn handle_passthrough(
         if let Some(format) = observation_format {
             // Core's transforms are applied to the eligible tool-result strings only, so the
             // provider envelope is never folded.
-            let mut builder = CompressionPolicy::builder().preset(preset);
-            if let Some(target) = target_tokens {
-                builder = builder.target_tokens(target);
-            }
+            let builder = compression_builder(config, preset, target_tokens);
             if let Ok(policy) = builder.build() {
                 // The session id is caller-supplied and therefore untrusted input, but it is
                 // only ever an opaque key: the ledger hashes content, and the id itself is
@@ -767,6 +777,7 @@ fn handle_passthrough(
                     // already returned the baseline bytes; the reason is logged so a kept baseline is
                     // explainable without re-running it.
                     Some(Ok(outcome)) => match outcome.disposition {
+                        Disposition::Deadline => skip_reason = Some("deadline"),
                         Disposition::KeptBaseline { .. } => {
                             eprintln!("observation kept baseline: candidate rejected");
                         }
@@ -782,10 +793,7 @@ fn handle_passthrough(
                 .and_then(|result| result.as_ref().ok())
                 .and_then(|shape| shape.format)
         {
-            let mut builder = CompressionPolicy::builder().preset(preset);
-            if let Some(target) = target_tokens {
-                builder = builder.target_tokens(target);
-            }
+            let mut builder = compression_builder(config, preset, target_tokens);
             if chat_route {
                 builder = apply_retrieval_overrides(builder, config, headers);
             } else {
@@ -800,11 +808,24 @@ fn handle_passthrough(
                     format,
                     bytes: forward_body.clone(),
                 };
-                match recover_compression(config, || tokenfold_core::compress(input, &policy)) {
+                match recover_compression(config, || {
+                    tokenfold_core::pipeline::compress_since(input, &policy, started)
+                }) {
                     Some(Ok(output)) => {
+                        if output
+                            .report
+                            .bypass
+                            .as_ref()
+                            .is_some_and(|bypass| bypass.reason == "deadline")
+                        {
+                            skip_reason = Some("deadline");
+                        }
                         transform_micros = Some(started.elapsed().as_micros() as u64);
                         forward_body = output.bytes;
                         report = Some(output.report);
+                    }
+                    Some(Err(TokenFoldError::SafetyViolation(_))) => {
+                        return error_response(500, "compression safety fallback failed");
                     }
                     Some(Err(_)) => {}
                     None => compression_panicked = true,
@@ -812,17 +833,23 @@ fn handle_passthrough(
             }
         }
     }
-    if compression_panicked {
+    if compression_panicked || (report.is_none() && skip_reason == Some("deadline")) {
         let Some(redaction) =
-            recover_private(|| tokenfold_core::pipeline::redact_panic_baseline(&forward_body))
+            recover_private(|| tokenfold_core::pipeline::redact_safe_baseline(&forward_body))
                 .and_then(Result::ok)
         else {
             eprintln!("warning: provider compression safety fallback failed");
             return error_response(500, "compression safety fallback failed");
         };
         forward_body = redaction.bytes;
-        skip_reason = Some("compression_panic");
-        eprintln!("warning: provider compression panicked; forwarding the redacted baseline");
+        if compression_panicked {
+            skip_reason = Some("compression_panic");
+            eprintln!("warning: provider compression panicked; forwarding the redacted baseline");
+        } else {
+            eprintln!(
+                "warning: provider compression deadline reached; forwarding the redacted baseline"
+            );
+        }
     }
     let shape = if report.is_some() || observation.is_some() || compression_panicked {
         request_shape(&forward_body).ok()
@@ -1636,6 +1663,7 @@ mod response_tests {
                 compress: true,
                 preset: Preset::Balanced,
                 target_tokens: None,
+                deadline_ms: None,
                 retrieval_backend: "memory".into(),
                 retrieval_store_path: None,
                 observations: ObservationPolicy {

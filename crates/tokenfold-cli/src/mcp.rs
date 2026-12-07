@@ -23,7 +23,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use tokenfold_core::config::AnalyticsSettings;
+use tokenfold_core::config::{AnalyticsSettings, PolicySection};
 use tokenfold_core::report::CompressionReport;
 use tokenfold_core::retrieval_store::{
     RetrievalOutcome, RetrievalStore, parse_retrieval_reference,
@@ -41,6 +41,7 @@ const PROTOCOL_VERSION: &str = "2025-11-25";
 
 pub fn serve(config: Option<&Path>) -> Result<i32, TokenFoldError> {
     let analytics = AnalyticsSettings::load_host(config)?;
+    let deadline_ms = PolicySection::host_deadline_ms(config)?;
     let _maintenance = analytics.start_maintenance();
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -64,7 +65,7 @@ pub fn serve(config: Option<&Path>) -> Result<i32, TokenFoldError> {
                 continue;
             }
         };
-        if let Some(response) = handle_request(&request, &analytics) {
+        if let Some(response) = handle_request(&request, &analytics, deadline_ms) {
             write_message(&mut stdout, &response)?;
         }
     }
@@ -78,7 +79,11 @@ fn write_message(stdout: &mut impl Write, value: &Value) -> Result<(), TokenFold
 
 /// Returns `None` for notifications (no `id`), which per JSON-RPC 2.0 never get a response —
 /// this is how `notifications/initialized` is handled, with no special-case on method name.
-fn handle_request(request: &Value, analytics: &AnalyticsSettings) -> Option<Value> {
+fn handle_request(
+    request: &Value,
+    analytics: &AnalyticsSettings,
+    deadline_ms: Option<u64>,
+) -> Option<Value> {
     let id = request.get("id").cloned()?;
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
     let params = request.get("params").cloned().unwrap_or(Value::Null);
@@ -87,7 +92,7 @@ fn handle_request(request: &Value, analytics: &AnalyticsSettings) -> Option<Valu
         "initialize" => Ok(handle_initialize(&params)),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(handle_tools_list()),
-        "tools/call" => handle_tools_call(&params, analytics),
+        "tools/call" => handle_tools_call(&params, analytics, deadline_ms),
         _ => Err((-32601, format!("method not found: {method}"))),
     };
 
@@ -223,6 +228,7 @@ fn handle_tools_list() -> Value {
 fn handle_tools_call(
     params: &Value,
     analytics: &AnalyticsSettings,
+    deadline_ms: Option<u64>,
 ) -> Result<Value, (i32, String)> {
     let name = params
         .get("name")
@@ -230,8 +236,8 @@ fn handle_tools_call(
         .ok_or((-32602, "missing tool name".to_string()))?;
     let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
     match name {
-        "tokenfold_compress" => Ok(call_compress(&arguments, false, analytics)),
-        "tokenfold_inspect" => Ok(call_compress(&arguments, true, analytics)),
+        "tokenfold_compress" => Ok(call_compress(&arguments, false, analytics, deadline_ms)),
+        "tokenfold_inspect" => Ok(call_compress(&arguments, true, analytics, deadline_ms)),
         "tokenfold_detect" => Ok(match arguments.get("content").and_then(Value::as_str) {
             Some(content) => tool_success(json!({
                 "kind": tokenfold_core::router::detect(content.as_bytes()).to_string(),
@@ -247,8 +253,13 @@ fn handle_tools_call(
 /// Tool-level failures (bad arguments, compression errors) are reported as a successful
 /// JSON-RPC result with `isError: true`, per MCP convention — only request-shape problems
 /// (missing/unknown tool name, in `handle_tools_call`) are JSON-RPC protocol errors.
-fn call_compress(arguments: &Value, is_inspect: bool, analytics: &AnalyticsSettings) -> Value {
-    let attempt = run_compress(arguments, is_inspect);
+fn call_compress(
+    arguments: &Value,
+    is_inspect: bool,
+    analytics: &AnalyticsSettings,
+    deadline_ms: Option<u64>,
+) -> Value {
+    let attempt = run_compress(arguments, is_inspect, deadline_ms);
     if !is_inspect && let Some(store) = analytics.store() {
         let request_id = stats::generate_request_id();
         let timestamp = stats::format_unix_timestamp(stats::now_unix());
@@ -274,9 +285,14 @@ fn call_compress(arguments: &Value, is_inspect: bool, analytics: &AnalyticsSetti
     }
 }
 
-fn run_compress(arguments: &Value, is_inspect: bool) -> Result<(Value, CompressionReport), String> {
+fn run_compress(
+    arguments: &Value,
+    is_inspect: bool,
+    deadline_ms: Option<u64>,
+) -> Result<(Value, CompressionReport), String> {
     let (input, from_messages) = build_input(arguments)?;
-    let policy = build_policy(arguments, is_inspect)?;
+    let mut policy = build_policy(arguments, is_inspect)?;
+    policy.deadline_ms = deadline_ms;
     let output = tokenfold_core::compress(input, &policy).map_err(|e| e.to_string())?;
 
     if is_inspect {

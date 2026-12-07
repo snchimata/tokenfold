@@ -55,6 +55,26 @@ the default persistent store. Pruning requires the `filesystem` backend, and con
 for another root or an unauthorized namespace returns a tool error before any write.
 This is explicit payload/retrieval integration, not automatic history mutation or tool replay.
 
+## Compression deadline
+
+```toml
+[policy]
+deadline_ms = 250
+```
+
+The budget stops optional compression at checkpoints and keeps the last verified
+output. Zero runs no optional transforms; mandatory redaction still applies.
+`wrap` defaults to 250 ms for local work after the child returns. The CLI,
+MCP, and proxy otherwise have no compression deadline unless configured.
+MCP and proxy use only host configuration and environment, not project discovery.
+
+A timeout records `deadline` in the receipt and the proxy's
+`X-TokenFold-Skip-Reason`. The deadline does not replace the upstream HTTP
+timeout or change an explicitly requested output codec. It does not interrupt
+an already-running tokenizer, regex, serialization, or atomic storage operation.
+If an already-verified retrieval candidate commits just after the deadline, its
+markers are retained rather than orphaning the stored originals.
+
 ## Environment overrides
 
 | Variable | Value | Applies to MCP |
@@ -62,6 +82,7 @@ This is explicit payload/retrieval integration, not automatic history mutation o
 | `TOKENFOLD_CONFIG` | Explicit config-file path | No |
 | `TOKENFOLD_COMPRESSION_MODE` | `conservative`, `balanced`, `aggressive` | No; use tool argument |
 | `TOKENFOLD_COMPRESSION_TARGET_TOKENS` | Non-negative integer | No; use tool argument |
+| `TOKENFOLD_POLICY_DEADLINE_MS` | Non-negative milliseconds; overrides `[policy].deadline_ms` | Yes; host only |
 | `TOKENFOLD_COMPRESSION_FORMAT` | CLI format name | No; use tool argument |
 | `TOKENFOLD_COMPRESSION_TASK_SCOPE` | Task-scope name | No |
 | `TOKENFOLD_COMPRESSION_DISABLED` | Comma-separated transform IDs | No |

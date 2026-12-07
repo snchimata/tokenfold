@@ -1,6 +1,8 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 #[cfg(feature = "tiktoken")]
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -28,7 +30,20 @@ pub fn compress(
     compress_configured(
         input,
         policy,
-        CompressionPath::Detect(InputFormat::PlainText),
+        CompressionPath::Detect(InputFormat::PlainText, None),
+    )
+}
+
+/// Compress one input using the start of a shared operation's budget.
+pub fn compress_since(
+    input: CompressionInput,
+    policy: &CompressionPolicy,
+    start: Instant,
+) -> Result<CompressionOutput, TokenFoldError> {
+    compress_configured(
+        input,
+        policy,
+        CompressionPath::Detect(InputFormat::PlainText, Some(start)),
     )
 }
 
@@ -37,11 +52,12 @@ pub fn compress(
 pub fn compress_wrapped(
     input: CompressionInput,
     policy: &CompressionPolicy,
+    start: Instant,
 ) -> Result<CompressionOutput, TokenFoldError> {
     compress_configured(
         input,
         policy,
-        CompressionPath::Detect(InputFormat::CommandOutput),
+        CompressionPath::Detect(InputFormat::CommandOutput, Some(start)),
     )
 }
 
@@ -111,14 +127,43 @@ pub fn compress_resolved(
 
 #[derive(Clone, Copy)]
 enum CompressionPath {
-    Detect(InputFormat),
+    Detect(InputFormat, Option<Instant>),
     Declared,
     RedactOnly { check_json: bool },
 }
 
+struct Deadline {
+    clock: Option<(Instant, Duration)>,
+    reached: Cell<bool>,
+}
+
+impl Deadline {
+    fn new(ms: Option<u64>, start: Option<Instant>) -> Self {
+        Self {
+            clock: ms.map(|ms| {
+                (
+                    start.unwrap_or_else(Instant::now),
+                    Duration::from_millis(ms),
+                )
+            }),
+            reached: Cell::new(false),
+        }
+    }
+
+    fn expired(&self) -> bool {
+        if self
+            .clock
+            .is_some_and(|(start, limit)| start.elapsed() >= limit)
+        {
+            self.reached.set(true);
+        }
+        self.reached.get()
+    }
+}
+
 /// Keep the original bytes outside mandatory masks. Do not forward a JSON
 /// document if raw masking would cross its string/field boundaries.
-pub fn redact_panic_baseline(
+pub fn redact_safe_baseline(
     bytes: &[u8],
 ) -> Result<transforms::redaction::RedactionOutcome, TokenFoldError> {
     let redacted = transforms::redaction::redact_preserving_bytes(bytes);
@@ -181,7 +226,7 @@ pub fn compress_with_estimator(
         input,
         policy,
         estimator,
-        CompressionPath::Detect(InputFormat::PlainText),
+        CompressionPath::Detect(InputFormat::PlainText, None),
     )
 }
 
@@ -196,9 +241,14 @@ fn compress_inner(
     // policy can't silently bypass the same invariants (e.g. lossy-without-durable-retrieval)
     // the builder enforces for free.
     policy.validate()?;
+    let start = match path {
+        CompressionPath::Detect(_, start) => start,
+        _ => None,
+    };
+    let deadline = Deadline::new(policy.deadline_ms, start);
     let redact_only = matches!(path, CompressionPath::RedactOnly { .. });
     input.format = match path {
-        CompressionPath::Detect(fallback) => {
+        CompressionPath::Detect(fallback, _) => {
             crate::router::resolve_format(input.format, &input.bytes, fallback)
         }
         CompressionPath::RedactOnly { .. } if input.format != InputFormat::CommandOutput => {
@@ -222,7 +272,7 @@ fn compress_inner(
     let retrieval = if redact_only {
         None
     } else {
-        maybe_store_originals(&input.bytes, input.format, policy)
+        maybe_store_originals(&input.bytes, input.format, policy, &deadline)
     };
 
     let format = input.format;
@@ -234,11 +284,31 @@ fn compress_inner(
         original_tokens,
         retrieval,
         path,
+        &deadline,
     )?;
     if !redact_only {
         apply_output_encoding(&mut output, format, policy, estimator)?;
     }
+    if deadline.reached.get() {
+        note_deadline(&mut output.report);
+    }
     Ok(output)
+}
+
+/// Record an optional-work deadline without replacing a specific bypass.
+pub fn note_deadline(report: &mut CompressionReport) {
+    if report.bypass.is_none() {
+        report.bypass = Some(BypassReport {
+            reason: "deadline".into(),
+            source: "pipeline".into(),
+        });
+        report.warnings.push(Warning {
+            code: WarningCode::SafetyDowngrade,
+            severity: Severity::Warn,
+            transform: None,
+            message: "compression deadline reached; kept the last verified output".into(),
+        });
+    }
 }
 
 fn apply_output_encoding(
@@ -254,7 +324,8 @@ fn apply_output_encoding(
                 "TOON encoding is only valid for generic JSON input".to_string(),
             ));
         }
-        let tokens_before = estimator.count_bytes(&output.bytes);
+        // Explicit encoding is part of the output contract, not an optional transform.
+        let tokens_before = output.report.compressed_tokens;
         let encoded = crate::codec::encode_toon(&output.bytes)?;
         let tokens_after = estimator.count_bytes(&encoded);
         let token_delta = tokens_after as i64 - tokens_before as i64;
@@ -322,6 +393,7 @@ fn maybe_store_originals(
     input_bytes: &[u8],
     format: InputFormat,
     policy: &CompressionPolicy,
+    deadline: &Deadline,
 ) -> Option<RetrievalReport> {
     // A preview (`tokenfold inspect` / `compress --dry-run`) must never write anything real to
     // disk, no matter what store_originals/lossy say -- report nothing rather than either a
@@ -341,7 +413,7 @@ fn maybe_store_originals(
     // must not happen as an accident of an inapplicable flag; `--store-originals` still requests
     // it independently, on any format.
     let lossy_can_run = policy.lossy.is_some() && format == InputFormat::Json;
-    if !policy.store_originals && !lossy_can_run {
+    if (!policy.store_originals && !lossy_can_run) || deadline.expired() {
         return None;
     }
     let ttl_seconds = policy
@@ -355,31 +427,38 @@ fn maybe_store_originals(
         persisted_original_bytes: 0,
         skipped_original_bytes: input_bytes.len(),
     };
-    let Ok(store) = RetrievalStore::open(
+    let store = RetrievalStore::open(
         &policy.retrieval_backend,
         "sha256",
         policy.retrieval_store_path.clone(),
-    ) else {
+    );
+    if deadline.expired() {
+        return None;
+    }
+    let Ok(store) = store else {
         return Some(skipped());
     };
-    Some(
-        match store.store_batch_within(
-            &[(input_bytes, &policy.retrieval_namespace, Some(ttl_seconds))],
-            policy.retrieval_max_store_bytes,
-        ) {
-            Ok(_marker) => RetrievalReport {
-                store_namespace: policy.retrieval_namespace.clone(),
-                hash_algorithm: "sha256".to_string(),
-                marker_count: 1,
-                ttl_seconds: Some(ttl_seconds),
-                persisted_original_bytes: input_bytes.len(),
-                skipped_original_bytes: 0,
-            },
-            Err(_) => skipped(),
-        },
-    )
+    let stored = store.store_batch_within_until(
+        &[(input_bytes, &policy.retrieval_namespace, Some(ttl_seconds))],
+        policy.retrieval_max_store_bytes,
+        || deadline.expired(),
+    );
+    deadline.expired();
+    match stored {
+        Ok(Some(_)) => Some(RetrievalReport {
+            store_namespace: policy.retrieval_namespace.clone(),
+            hash_algorithm: "sha256".to_string(),
+            marker_count: 1,
+            ttl_seconds: Some(ttl_seconds),
+            persisted_original_bytes: input_bytes.len(),
+            skipped_original_bytes: 0,
+        }),
+        Ok(None) => None,
+        Err(_) => Some(skipped()),
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_transforms(
     input: CompressionInput,
     policy: &CompressionPolicy,
@@ -388,6 +467,7 @@ fn apply_transforms(
     original_tokens: usize,
     retrieval: Option<RetrievalReport>,
     path: CompressionPath,
+    deadline: &Deadline,
 ) -> Result<CompressionOutput, TokenFoldError> {
     let target = policy.target_tokens;
     let mut warnings = Vec::new();
@@ -399,10 +479,11 @@ fn apply_transforms(
     // Step 1: secret_redaction — mandatory, always first, cannot be disabled via `disabled`
     // (CompressionPolicyBuilder::build rejects that).
     let outcome = match path {
-        CompressionPath::RedactOnly { check_json: true } => redact_panic_baseline(&input.bytes)?,
+        CompressionPath::RedactOnly { check_json: true } => redact_safe_baseline(&input.bytes)?,
         CompressionPath::RedactOnly { check_json: false } => {
             transforms::redaction::redact_preserving_bytes(&input.bytes)
         }
+        _ if policy.deadline_ms.is_some() => redact_safe_baseline(&input.bytes)?,
         _ => transforms::redaction::redact(&input.bytes),
     };
     let tokens_after = estimator.count_bytes(&outcome.bytes);
@@ -458,7 +539,7 @@ fn apply_transforms(
             message: format!("target {t} tokens is below the protected floor of {floor} tokens"),
         });
     }
-    if preserve_output || target.is_some_and(|t| t < floor) {
+    if preserve_output || target.is_some_and(|t| t < floor) || deadline.expired() {
         let mut report = CompressionReport::new(
             original_tokens,
             current_tokens,
@@ -520,6 +601,9 @@ fn apply_transforms(
     let mut deferred: Vec<&ModeEntry> = Vec::new();
     let mut code = None;
     for entry in entries {
+        if deadline.expired() {
+            break;
+        }
         if matches!(
             entry.transform_id,
             TransformId::LogCompaction | TransformId::DiffCompaction
@@ -551,6 +635,7 @@ fn apply_transforms(
             &mut current_tokens,
             &mut transform_reports,
             &mut warnings,
+            deadline,
         );
     }
 
@@ -569,7 +654,8 @@ fn apply_transforms(
     // produce, so the lossless branch is what the lossy branch has to beat.
     let mut retrieval = retrieval;
     let mut lossy_applied = false;
-    if policy.lossy.is_some() {
+    let mut committed_pruning = None;
+    if policy.lossy.is_some() && !deadline.expired() {
         // The lossless branch, computed on a clone: exactly what a run without `--lossy` would
         // have emitted from this point on.
         let mut lossless_bytes = bytes.clone();
@@ -577,6 +663,9 @@ fn apply_transforms(
         let mut lossless_reports = Vec::new();
         let mut lossless_warnings = Vec::new();
         for entry in &deferred {
+            if deadline.expired() {
+                break;
+            }
             run_transform_entry(
                 entry,
                 policy,
@@ -588,6 +677,7 @@ fn apply_transforms(
                 &mut lossless_tokens,
                 &mut lossless_reports,
                 &mut lossless_warnings,
+                deadline,
             );
         }
 
@@ -600,13 +690,15 @@ fn apply_transforms(
         // `current_tokens` — if compression without data loss meets the target, data loss is never
         // warranted, whichever deferred transform got it there.
         let target_met_losslessly = target.is_some_and(|t| lossless_tokens <= t);
-        let lossy_report = if target_met_losslessly {
-            skipped_at(
+        if deadline.expired() {
+            // Retain the last verified output of the lossless branch below.
+        } else if target_met_losslessly {
+            transform_reports.push(skipped_at(
                 transforms::json_prune::TRANSFORM_ID,
                 transforms::json_prune::TRANSFORM_VERSION,
                 current_tokens,
                 SkippedReason::TargetAlreadyMet,
-            )
+            ));
         } else {
             let (new_bytes, new_tokens, lossy_report) = apply_lossy_reduction(
                 &bytes,
@@ -617,16 +709,17 @@ fn apply_transforms(
                 estimator,
                 &protected,
                 &mut retrieval,
+                &mut committed_pruning,
                 target,
+                deadline,
             )?;
             lossy_applied = lossy_report.status == TransformStatus::Applied;
             if lossy_applied {
                 bytes = new_bytes;
                 current_tokens = new_tokens;
             }
-            lossy_report
-        };
-        transform_reports.push(lossy_report);
+            transform_reports.push(lossy_report);
+        }
 
         if lossy_applied {
             // The deferred transforms stay off: their restructuring would rewrite an array that
@@ -691,44 +784,38 @@ fn apply_transforms(
         });
     }
     report.retrieval = retrieval;
-    report.pruning = policy.lossy.map(|_| {
-        let pruned_items = count_retrieval_markers(&bytes);
-        PruningReport {
-            requested: true,
-            applied: lossy_applied,
-            preview: policy.preview,
-            candidate_items: count_array_items(&bytes),
-            retained_items: count_array_items(&bytes).saturating_sub(pruned_items),
-            pruned_items,
-            evidence_refs: if policy.preview { 0 } else { pruned_items },
-            preserve_paths: policy.lossy_preserve.clone(),
-        }
+    report.pruning = committed_pruning.or_else(|| {
+        policy.lossy.filter(|_| !deadline.expired()).map(|_| {
+            let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            pruning_report(policy, &value, lossy_applied)
+        })
     });
     Ok(CompressionOutput { bytes, report })
 }
 
-fn count_retrieval_markers(bytes: &[u8]) -> usize {
-    fn walk(value: &Value) -> usize {
+fn pruning_report(policy: &CompressionPolicy, value: &Value, applied: bool) -> PruningReport {
+    fn counts(value: &Value) -> (usize, usize) {
+        let add = |(a, b), (c, d)| (a + c, b + d);
         match value {
-            Value::Object(map) => {
-                usize::from(map.contains_key("$tf_ref")) + map.values().map(walk).sum::<usize>()
-            }
-            Value::Array(items) => items.iter().map(walk).sum(),
-            _ => 0,
+            Value::Object(map) => map
+                .values()
+                .map(counts)
+                .fold((0, usize::from(map.contains_key("$tf_ref"))), add),
+            Value::Array(items) => items.iter().map(counts).fold((items.len(), 0), add),
+            _ => (0, 0),
         }
     }
-    serde_json::from_slice::<Value>(bytes).map_or(0, |value| walk(&value))
-}
-
-fn count_array_items(bytes: &[u8]) -> usize {
-    fn walk(value: &Value) -> usize {
-        match value {
-            Value::Object(map) => map.values().map(walk).sum(),
-            Value::Array(items) => items.len() + items.iter().map(walk).sum::<usize>(),
-            _ => 0,
-        }
+    let (candidate_items, pruned_items) = counts(value);
+    PruningReport {
+        requested: true,
+        applied,
+        preview: policy.preview,
+        candidate_items,
+        retained_items: candidate_items.saturating_sub(pruned_items),
+        pruned_items,
+        evidence_refs: if policy.preview { 0 } else { pruned_items },
+        preserve_paths: policy.lossy_preserve.clone(),
     }
-    serde_json::from_slice::<Value>(bytes).map_or(0, |value| walk(&value))
 }
 
 /// One iteration of the preset-matrix transform loop: budget early-exit, run, regression check,
@@ -747,7 +834,11 @@ fn run_transform_entry(
     current_tokens: &mut usize,
     transform_reports: &mut Vec<TransformReport>,
     warnings: &mut Vec<Warning>,
+    deadline: &Deadline,
 ) {
+    if deadline.expired() {
+        return;
+    }
     if let Some(t) = target
         && *current_tokens <= t
     {
@@ -762,7 +853,12 @@ fn run_transform_entry(
     let tokens_before = *current_tokens;
     let max_ratio = entry.max_ratio_for(policy.preset);
 
-    let candidate = match apply_single_transform(entry.transform_id, bytes, policy) {
+    let candidate = apply_single_transform(entry.transform_id, bytes, policy, deadline);
+    if deadline.expired() {
+        transform_reports.push(rolled_back(entry, tokens_before));
+        return;
+    }
+    let candidate = match candidate {
         Ok(candidate) => candidate,
         Err(_) => {
             transform_reports.push(skipped(
@@ -775,6 +871,10 @@ fn run_transform_entry(
     };
 
     let tokens_after_candidate = estimator.count_bytes(&candidate);
+    if deadline.expired() {
+        transform_reports.push(rolled_back(entry, tokens_before));
+        return;
+    }
     if tokens_after_candidate > tokens_before {
         // A genuine regression: never adopt a transform that costs more tokens than it saves.
         transform_reports.push(skipped(
@@ -811,7 +911,19 @@ fn run_transform_entry(
         return;
     }
 
-    if !validate_safety(entry.transform_id, format, bytes, &candidate, protected) {
+    let safe = validate_safety(
+        entry.transform_id,
+        format,
+        bytes,
+        &candidate,
+        protected,
+        deadline,
+    );
+    if deadline.expired() {
+        transform_reports.push(rolled_back(entry, tokens_before));
+        return;
+    }
+    if !safe {
         transform_reports.push(rolled_back(entry, tokens_before));
         warnings.push(safety_downgrade_warning(entry.transform_id.as_str()));
         return;
@@ -837,6 +949,7 @@ fn apply_single_transform(
     transform_id: TransformId,
     bytes: &[u8],
     policy: &CompressionPolicy,
+    deadline: &Deadline,
 ) -> Result<Vec<u8>, String> {
     match transform_id {
         TransformId::JsonMinify => transforms::json::minify_json(bytes).map_err(|e| e.to_string()),
@@ -854,7 +967,9 @@ fn apply_single_transform(
         }
         TransformId::LogFieldFold => {
             let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
-            Ok(transforms::log_fold::fold_log(text).into_bytes())
+            transforms::log_fold::fold_log_checked(text, || deadline.expired())
+                .map(String::into_bytes)
+                .ok_or_else(|| "compression deadline reached".into())
         }
         TransformId::LogCompaction => {
             let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
@@ -883,7 +998,9 @@ fn apply_lossy_reduction(
     estimator: &dyn TokenEstimator,
     protected: &[Vec<u8>],
     retrieval: &mut Option<RetrievalReport>,
+    committed_pruning: &mut Option<PruningReport>,
     target: Option<usize>,
+    deadline: &Deadline,
 ) -> Result<(Vec<u8>, usize, TransformReport), TokenFoldError> {
     let noop = |status, reason| TransformReport {
         id: transforms::json_prune::TRANSFORM_ID.to_string(),
@@ -896,6 +1013,13 @@ fn apply_lossy_reduction(
         status,
         skipped_reason: reason,
         warnings: Vec::new(),
+    };
+    let deadline_hit = || {
+        (
+            Vec::new(),
+            tokens_before,
+            noop(TransformStatus::Skipped, None),
+        )
     };
 
     // json_prune has no concept of message roles: it treats a `messages`/`system` array the
@@ -925,6 +1049,9 @@ fn apply_lossy_reduction(
         namespace: policy.retrieval_namespace.clone(),
     };
     let mut selected = transforms::json_prune::prune(bytes, &options, estimator);
+    if deadline.expired() {
+        return Ok(deadline_hit());
+    }
     if let Some(target) = target
         && let Ok(Some(minimum)) = &selected
         && estimator.count_bytes(&serde_json::to_vec(&minimum.json).unwrap_or_default()) <= target
@@ -932,6 +1059,9 @@ fn apply_lossy_reduction(
         let mut low = policy.lossy_ratio;
         let mut high = 1.0;
         for _ in 0..12 {
+            if deadline.expired() {
+                return Ok(deadline_hit());
+            }
             let ratio = (low + high) / 2.0;
             options.ratio = ratio;
             let candidate = transforms::json_prune::prune(bytes, &options, estimator);
@@ -990,11 +1120,25 @@ fn apply_lossy_reduction(
     let best_case_bytes = serde_json::to_vec(&outcome.json).map_err(|e| {
         TokenFoldError::InternalError(format!("failed to serialize pruned json: {e}"))
     })?;
-    if estimator.count_bytes(&best_case_bytes) >= must_beat_tokens {
+    let best_case_tokens = estimator.count_bytes(&best_case_bytes);
+    let best_case_safe = safety::protected_segments_present(protected, &best_case_bytes);
+    if deadline.expired() {
+        return Ok(deadline_hit());
+    }
+    if best_case_tokens >= must_beat_tokens || !best_case_safe {
+        let mut report = noop(TransformStatus::RolledBack, None);
+        if !best_case_safe {
+            report.warnings.push(safety_downgrade_warning(
+                transforms::json_prune::TRANSFORM_ID,
+            ));
+        }
+        return Ok((bytes.to_vec(), tokens_before, report));
+    }
+    if best_case_bytes == bytes {
         return Ok((
             bytes.to_vec(),
             tokens_before,
-            noop(TransformStatus::RolledBack, None),
+            noop(TransformStatus::NoOp, None),
         ));
     }
 
@@ -1033,6 +1177,9 @@ fn apply_lossy_reduction(
     let mut marker_count = 0usize;
     if let Some(probe) = &preview_probe {
         for item in &outcome.dropped {
+            if deadline.expired() {
+                return Ok(deadline_hit());
+            }
             // A preview cannot know durable occupancy; configured quotas project no drops.
             let would_store = policy.retrieval_max_store_bytes.is_none()
                 && probe
@@ -1064,15 +1211,26 @@ fn apply_lossy_reduction(
                 )
             })
             .collect();
-        let stored_all = store.as_ref().is_some_and(|store| {
-            store
-                .store_batch_within(&entries, policy.retrieval_max_store_bytes)
-                .is_ok()
+        let candidate_pruning = pruning_report(policy, &outcome.json, true);
+        if deadline.expired() {
+            return Ok(deadline_hit());
+        }
+        let stored = store.as_ref().map(|store| {
+            store.store_batch_within_until(&entries, policy.retrieval_max_store_bytes, || {
+                deadline.expired()
+            })
         });
-        if stored_all {
+        if matches!(stored, Some(Ok(None))) {
+            return Ok(deadline_hit());
+        }
+        if matches!(stored, Some(Ok(Some(_)))) {
+            *committed_pruning = Some(candidate_pruning);
             persisted_bytes = outcome.dropped.iter().map(|item| item.bytes.len()).sum();
             marker_count = outcome.dropped.len();
         } else {
+            if deadline.expired() {
+                return Ok(deadline_hit());
+            }
             for item in &outcome.dropped {
                 let original: Value = serde_json::from_slice(&item.bytes).map_err(|e| {
                     TokenFoldError::InternalError(format!(
@@ -1085,11 +1243,23 @@ fn apply_lossy_reduction(
         }
     }
 
-    let final_json = transforms::json_prune::revert_markers(&outcome.json, &restore);
-    let final_bytes = serde_json::to_vec(&final_json).map_err(|e| {
-        TokenFoldError::InternalError(format!("failed to serialize pruned json: {e}"))
-    })?;
-    let tokens_after_candidate = estimator.count_bytes(&final_bytes);
+    let (final_bytes, tokens_after_candidate, violates_protected_segments) = if marker_count > 0 {
+        // Atomic publication commits this already-verified payload. Dropping its
+        // markers after a slow write would orphan the originals we just stored.
+        deadline.expired();
+        (best_case_bytes, best_case_tokens, false)
+    } else {
+        let final_json = transforms::json_prune::revert_markers(&outcome.json, &restore);
+        let final_bytes = serde_json::to_vec(&final_json).map_err(|e| {
+            TokenFoldError::InternalError(format!("failed to serialize pruned json: {e}"))
+        })?;
+        let tokens = estimator.count_bytes(&final_bytes);
+        let violates = !safety::protected_segments_present(protected, &final_bytes);
+        if deadline.expired() {
+            return Ok(deadline_hit());
+        }
+        (final_bytes, tokens, violates)
+    };
 
     // A regression here means every proposed drop failed to store (fail-closed put everything
     // back) while the marker scaffolding still added overhead -- report it plainly rather than
@@ -1105,7 +1275,6 @@ fn apply_lossy_reduction(
     // how `validate_safety()` gates every lossless transform in the loop above via
     // `safety::protected_segments_present` -- a protected-segment violation is treated identically
     // to a token regression: roll the whole stage back, never partially apply it.
-    let violates_protected_segments = !safety::protected_segments_present(protected, &final_bytes);
     // `must_beat_tokens` is the LOSSLESS branch's own result (see `apply_transforms`), which is
     // always <= `tokens_before`, so this subsumes the plain token-regression check. `>=`, not
     // `>`: an output that merely ties the lossless one while having thrown items away is
@@ -1192,6 +1361,7 @@ fn validate_safety(
     before: &[u8],
     after: &[u8],
     protected: &[Vec<u8>],
+    deadline: &Deadline,
 ) -> bool {
     match transform_id {
         // json_field_fold intentionally restructures JSON (arrays of objects -> columnar
@@ -1239,7 +1409,7 @@ fn validate_safety(
         // log_field_fold restructures templated log lines into a columnar form, so its safety
         // invariant is exact reversibility: unfolding the output must reproduce the input bytes.
         TransformId::LogFieldFold => {
-            if !transforms::log_fold::round_trips(before, after) {
+            if !transforms::log_fold::round_trips_checked(before, after, || deadline.expired()) {
                 return false;
             }
         }

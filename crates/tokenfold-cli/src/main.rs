@@ -541,6 +541,9 @@ fn build_policy(
     if let Some(t) = effective.target_tokens {
         builder = builder.target_tokens(t);
     }
+    if let Some(deadline_ms) = effective.deadline_ms {
+        builder = builder.deadline_ms(deadline_ms);
+    }
     for id in &effective.disabled {
         builder = builder.disable(id.clone());
     }
@@ -1104,6 +1107,7 @@ fn stored_wrap_truncation(
     raw: &[u8],
     mut candidate: Vec<u8>,
     config: &config::Effective,
+    expired: impl Fn() -> bool,
 ) -> Option<(Vec<u8>, RetrievalMarker)> {
     let namespace = &config.retrieval_namespace;
     let ttl = config
@@ -1132,7 +1136,7 @@ fn stored_wrap_truncation(
         candidate.push(b'\n');
     }
     candidate.extend_from_slice(marker.as_bytes());
-    if !tokenfold_core::filters::never_worse(raw, &candidate).used_filtered {
+    if !tokenfold_core::filters::never_worse(raw, &candidate).used_filtered || expired() {
         return None;
     }
     let store = RetrievalStore::filesystem(
@@ -1143,11 +1147,12 @@ fn stored_wrap_truncation(
     );
     // The store screens the entire raw original before creating any files, including the omitted bytes.
     let marker = store
-        .store_batch_within(
+        .store_batch_within_until(
             &[(raw, namespace.as_str(), Some(ttl))],
             config.retrieval_max_store_bytes,
+            expired,
         )
-        .ok()?
+        .ok()??
         .pop()?;
     Some((candidate, marker))
 }
@@ -1309,6 +1314,7 @@ fn cmd_wrap(
     let resolved = config::resolve(&overrides, global.config.as_deref())?;
     validate_enable_requires_experimental(&resolved.effective)?;
     let mut policy = build_policy(&resolved.effective, false, None, &[], false, None, None)?;
+    let wrap_limit = std::time::Duration::from_millis(policy.deadline_ms.unwrap_or(250));
     policy.store_originals &= !resolved.project_retrieval_settings;
     maintain_ledger(&resolved.effective);
 
@@ -1346,6 +1352,8 @@ fn cmd_wrap(
             run_child(program, args)?
         };
 
+    let budget_start = std::time::Instant::now();
+    let remaining = || wrap_limit.saturating_sub(budget_start.elapsed());
     let requested_format = resolved.effective.format.unwrap_or(InputFormat::Auto);
     let invalid_capture = rtk_raw_capture.as_ref().filter(|capture| {
         capture.completeness == "complete"
@@ -1378,7 +1386,7 @@ fn cmd_wrap(
     let mut truncation_attempted = false;
     let mut wrap_marker = None;
     let (pipeline_input, filter_pack_id, filter_version, filter_never_worse_reverted) =
-        if rtk_ran || preserve_git_status || invalid_json {
+        if rtk_ran || preserve_git_status || invalid_json || remaining().is_zero() {
             (raw.clone(), None, None, false)
         } else {
             let filter_match = tokenfold_core::filters::resolve_matching_filter(
@@ -1393,12 +1401,17 @@ fn cmd_wrap(
                 },
             );
             match &filter_match {
-                Some(matched) => {
-                    let (filtered, truncated) = matched.filter.apply_with_truncation(&raw)?;
+                Some(matched) if !remaining().is_zero() => {
+                    let (filtered, truncated) = matched
+                        .filter
+                        .apply_with_truncation_until(&raw, || remaining().is_zero())?
+                        .unwrap_or_else(|| (raw.clone(), false));
                     truncation_attempted = truncated;
                     let (bytes, reverted) = if truncated {
-                        let stored = if policy.store_originals {
-                            stored_wrap_truncation(&raw, filtered, &resolved.effective)
+                        let stored = if policy.store_originals && !remaining().is_zero() {
+                            stored_wrap_truncation(&raw, filtered, &resolved.effective, || {
+                                remaining().is_zero()
+                            })
                         } else {
                             None
                         };
@@ -1411,7 +1424,11 @@ fn cmd_wrap(
                         }
                     } else {
                         let guarded = tokenfold_core::filters::never_worse(&raw, &filtered);
-                        (guarded.bytes, !guarded.used_filtered)
+                        if remaining().is_zero() {
+                            (raw.clone(), true)
+                        } else {
+                            (guarded.bytes, !guarded.used_filtered)
+                        }
                     };
                     (
                         bytes,
@@ -1420,7 +1437,7 @@ fn cmd_wrap(
                         reverted,
                     )
                 }
-                None => (raw.clone(), None, None, false),
+                _ => (raw.clone(), None, None, false),
             }
         };
 
@@ -1447,12 +1464,17 @@ fn cmd_wrap(
         bytes: pipeline_input.clone(),
     };
     let compress_start = std::time::Instant::now();
+    policy.deadline_ms = Some(wrap_limit.as_millis() as u64);
     let mut output = if invalid_json {
         tokenfold_core::pipeline::compress_invalid_json(compression_input, &policy, "wrap")
     } else {
-        tokenfold_core::pipeline::compress_wrapped(compression_input, &policy)
+        tokenfold_core::pipeline::compress_wrapped(compression_input, &policy, budget_start)
     }?;
     let compress_ms = compress_start.elapsed().as_secs_f64() * 1000.0;
+    let deadline_elapsed = || remaining().is_zero();
+    if !invalid_json && deadline_elapsed() && !preserve_git_status {
+        tokenfold_core::pipeline::note_deadline(&mut output.report);
+    }
 
     let redaction_applied =
         output.report.transforms.iter().any(|entry| {
@@ -1486,27 +1508,50 @@ fn cmd_wrap(
     let mut raw_stored = false;
     if let Some(cap) = &rtk_raw_capture {
         if cap.completeness == "complete" {
-            let est = estimator_for(&output.report.estimator);
             raw_input_bytes = Some(cap.bytes.len());
-            raw_input_tokens = Some(est.count_bytes(&cap.bytes));
+            if !deadline_elapsed() {
+                let est = estimator_for(&output.report.estimator);
+                raw_input_tokens = Some(est.count_bytes(&cap.bytes));
+            }
         }
         if invalid_json {
             rtk_bypass_reason
                 .get_or_insert_with(|| "raw capture not persisted after invalid JSON".into());
+        } else if deadline_elapsed()
+            || output
+                .report
+                .bypass
+                .as_ref()
+                .is_some_and(|bypass| bypass.reason == "deadline")
+        {
+            tokenfold_core::pipeline::note_deadline(&mut output.report);
+            rtk_bypass_reason = Some("raw capture not persisted after compression deadline".into());
         } else if cap.completeness == "complete" {
             let store = tokenfold_core::retrieval_store::RetrievalStore::open(
                 &resolved.effective.retrieval_backend,
                 "sha256",
                 resolved.effective.retrieval_store_path.clone(),
             )?;
-            match store.store(
-                &cap.bytes,
-                &resolved.effective.retrieval_namespace,
-                resolved.effective.retrieval_ttl_seconds,
+            match store.store_batch_within_until(
+                &[(
+                    &cap.bytes,
+                    &resolved.effective.retrieval_namespace,
+                    resolved.effective.retrieval_ttl_seconds,
+                )],
+                None,
+                deadline_elapsed,
             ) {
-                Ok(marker) => {
+                Ok(Some(mut markers)) => {
                     raw_stored = true;
-                    rtk_evidence_ref = Some(marker.hash);
+                    rtk_evidence_ref = markers.pop().map(|marker| marker.hash);
+                    if deadline_elapsed() {
+                        tokenfold_core::pipeline::note_deadline(&mut output.report);
+                    }
+                }
+                Ok(None) => {
+                    tokenfold_core::pipeline::note_deadline(&mut output.report);
+                    rtk_bypass_reason =
+                        Some("raw capture not persisted after compression deadline".into());
                 }
                 Err(TokenFoldError::SafetyViolation(_)) => {
                     // Never persisted; the receipt labels the pre-RTK stage unrecoverable.
@@ -1568,6 +1613,8 @@ fn cmd_wrap(
         never_worse_applied,
         bypass_reason: if invalid_json {
             Some("invalid_json".into())
+        } else if let Some(bypass) = &output.report.bypass {
+            Some(bypass.reason.clone())
         } else {
             (truncation_attempted && wrap_marker.is_none()).then(|| "truncation_not_stored".into())
         },

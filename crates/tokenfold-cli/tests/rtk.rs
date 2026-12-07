@@ -70,7 +70,8 @@ fn fake_rtk(dir: &Path) -> PathBuf {
 fn tf(dir: &Path) -> Command {
     let mut c = Command::new(bin());
     c.env("XDG_DATA_HOME", dir.join("xdg"))
-        .env("HOME", dir.join("home"));
+        .env("HOME", dir.join("home"))
+        .env("TOKENFOLD_POLICY_DEADLINE_MS", "5000");
     c
 }
 
@@ -232,6 +233,38 @@ fn ccr_complete_capture_persists_and_reports_full() {
         !stored_bins(&store).is_empty(),
         "expected a stored raw capture under {store:?}"
     );
+}
+
+#[test]
+fn ccr_deadline_does_not_persist_the_complete_raw_capture() {
+    let dir = unique_dir("ccr_deadline");
+    let rtk = fake_rtk(&dir);
+    let store = dir.join("store");
+    let out = tf(&dir)
+        .env("TOKENFOLD_RTK_BIN", &rtk)
+        .env("TOKENFOLD_POLICY_DEADLINE_MS", "0")
+        .env("TOKENFOLD_RETRIEVAL_STORE_PATH", &store)
+        .env(
+            "FAKE_RTK_TEE",
+            "complete pre-RTK output longer than the filtered result",
+        )
+        .args([
+            "wrap",
+            "--rtk",
+            "--rtk-capture-raw",
+            "--json",
+            "--",
+            "git",
+            "--version",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let report = report_from_stderr(&out.stderr);
+    assert_eq!(report["bypass"]["reason"], "deadline");
+    assert_eq!(report["pipeline"]["raw_capture"], "complete");
+    assert!(report["pipeline"]["stages"][0]["evidence_ref"].is_null());
+    assert!(stored_bins(&store).is_empty());
 }
 
 #[test]

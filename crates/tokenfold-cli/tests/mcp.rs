@@ -365,6 +365,22 @@ fn shared_auto_mcp_routes_content_and_preserves_explicit_text() {
 }
 
 #[test]
+fn mcp_deadline_from_host_environment_keeps_the_last_safe_output() {
+    let content = r#"{ "items": [1, 2] }"#;
+    let request = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "tokenfold_compress", "arguments": {"content":content}},
+    });
+    let responses = run_mcp_with_env(
+        &format!("{request}\n"),
+        &[("TOKENFOLD_POLICY_DEADLINE_MS", "0")],
+    );
+    let value = &responses[0]["result"]["structuredContent"];
+    assert_eq!(value["content"], content);
+    assert_eq!(value["report"]["bypass"]["reason"], "deadline");
+}
+
+#[test]
 fn tools_call_inspect_never_returns_a_modified_payload() {
     let request = serde_json::json!({
         "jsonrpc": "2.0",

@@ -290,10 +290,30 @@ impl Filter {
     /// Reports whether a bounded-output stage dropped bytes. A wrapper must make the
     /// original recoverable before emitting such a candidate.
     pub fn apply_with_truncation(&self, input: &[u8]) -> Result<(Vec<u8>, bool), TokenFoldError> {
+        self.apply_with_truncation_until(input, || false)
+            .map(|output| output.expect("unlimited filter stages cannot expire"))
+    }
+
+    /// Check the deadline between stages. Partial filter output has not been verified.
+    pub fn apply_with_truncation_until(
+        &self,
+        input: &[u8],
+        mut expired: impl FnMut() -> bool,
+    ) -> Result<Option<(Vec<u8>, bool)>, TokenFoldError> {
+        if expired() {
+            return Ok(None);
+        }
         let mut text = String::from_utf8_lossy(input).into_owned();
         let mut truncated = false;
         for stage in &self.stages {
-            let candidate = apply_stage(stage, &text)?;
+            if expired() {
+                return Ok(None);
+            }
+            let candidate = apply_stage(stage, &text);
+            if expired() {
+                return Ok(None);
+            }
+            let candidate = candidate?;
             if !truncated && candidate != text {
                 truncated = match stage {
                     Stage::MaxLines { .. } | Stage::Truncate { .. } => true,
@@ -305,7 +325,7 @@ impl Filter {
             }
             text = candidate;
         }
-        Ok((text.into_bytes(), truncated))
+        Ok(Some((text.into_bytes(), truncated)))
     }
 }
 

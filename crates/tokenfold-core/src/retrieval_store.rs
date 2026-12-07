@@ -313,6 +313,22 @@ impl RetrievalStore {
         entries: &[(&[u8], &str, Option<u64>)],
         max_store_bytes: Option<u64>,
     ) -> Result<Vec<RetrievalMarker>, TokenFoldError> {
+        self.store_batch_within_until(entries, max_store_bytes, || false)
+            .map(|markers| markers.expect("unlimited storage cannot expire"))
+    }
+
+    /// Cooperatively checks expiry before publishing any entry under the store lock.
+    /// A started atomic publication must finish as a unit. `None` means no originals
+    /// were published because the deadline elapsed.
+    pub fn store_batch_within_until(
+        &self,
+        entries: &[(&[u8], &str, Option<u64>)],
+        max_store_bytes: Option<u64>,
+        mut expired: impl FnMut() -> bool,
+    ) -> Result<Option<Vec<RetrievalMarker>>, TokenFoldError> {
+        if expired() {
+            return Ok(None);
+        }
         let prepared: Vec<_> = entries
             .iter()
             .map(|(bytes, namespace, ttl_seconds)| {
@@ -335,6 +351,9 @@ impl RetrievalStore {
                 Ok((bytes.to_vec(), meta, marker))
             })
             .collect::<Result<_, TokenFoldError>>()?;
+        if expired() {
+            return Ok(None);
+        }
 
         match self {
             RetrievalStore::Memory(map) => {
@@ -345,6 +364,9 @@ impl RetrievalStore {
                     guard.values().map(|entry| entry.meta.bytes as u64).sum(),
                     |marker| guard.contains_key(&(marker.namespace.clone(), marker.hash.clone())),
                 )?;
+                if expired() {
+                    return Ok(None);
+                }
                 for (bytes, meta, marker) in &prepared {
                     let mut meta = meta.clone();
                     if let Some(existing) =
@@ -376,6 +398,9 @@ impl RetrievalStore {
                             && dir.join(format!("{}.bin", marker.hash)).is_file()
                     })?;
                 }
+                if expired() {
+                    return Ok(None);
+                }
                 let mut created = Vec::new();
                 for (bytes, meta, marker) in &prepared {
                     match store_filesystem_entry(root, bytes, meta, marker) {
@@ -394,7 +419,9 @@ impl RetrievalStore {
             }
         }
 
-        Ok(prepared.into_iter().map(|(_, _, marker)| marker).collect())
+        Ok(Some(
+            prepared.into_iter().map(|(_, _, marker)| marker).collect(),
+        ))
     }
 
     /// The unlimited-quota form of [`RetrievalStore::store_batch_within`], kept byte-for-byte
@@ -1207,6 +1234,30 @@ mod tests {
             "tokenfold_retrieval_store_test_{tag}_{}_{n}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn deadline_under_store_lock_does_not_publish() {
+        let root = temp_root("deadline_before_publish");
+        let bytes = b"public example";
+        for store in [RetrievalStore::memory(), RetrievalStore::filesystem(&root)] {
+            let mut checks = 0;
+            let result = store
+                .store_batch_within_until(&[(bytes, "default", None)], Some(1000), || {
+                    checks += 1;
+                    checks >= 3
+                })
+                .unwrap();
+            assert_eq!(checks, 3);
+            assert!(result.is_none());
+            assert_eq!(
+                store.retrieve(&hex_sha256(bytes), "default"),
+                RetrievalOutcome::Missing
+            );
+        }
+        if root.exists() {
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

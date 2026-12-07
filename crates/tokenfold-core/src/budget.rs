@@ -15,6 +15,8 @@ pub const MIN_LOSSY_TTL_SECONDS: u64 = 86_400;
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompressionPolicy {
     pub target_tokens: Option<usize>,
+    /// Time budget for optional compression stages, in milliseconds.
+    pub deadline_ms: Option<u64>,
     pub reserve_output_tokens: usize,
     pub preset: Preset,
     pub task_scope: TaskScope,
@@ -191,6 +193,7 @@ impl CompressionPolicy {
 #[derive(Debug, Clone, Default)]
 pub struct CompressionPolicyBuilder {
     target_tokens: Option<usize>,
+    deadline_ms: Option<u64>,
     reserve_output_tokens: Option<usize>,
     preset: Option<Preset>,
     task_scope: Option<TaskScope>,
@@ -215,6 +218,11 @@ pub struct CompressionPolicyBuilder {
 impl CompressionPolicyBuilder {
     pub fn target_tokens(mut self, target_tokens: usize) -> Self {
         self.target_tokens = Some(target_tokens);
+        self
+    }
+
+    pub fn deadline_ms(mut self, deadline_ms: u64) -> Self {
+        self.deadline_ms = Some(deadline_ms);
         self
     }
 
@@ -329,6 +337,7 @@ impl CompressionPolicyBuilder {
 
     pub fn build(self) -> Result<CompressionPolicy, TokenFoldError> {
         let policy = CompressionPolicy {
+            deadline_ms: self.deadline_ms,
             target_tokens: self.target_tokens,
             reserve_output_tokens: self.reserve_output_tokens.unwrap_or(0),
             preset: self.preset.unwrap_or(Preset::Balanced),

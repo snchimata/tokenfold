@@ -1,6 +1,6 @@
 //! `tokenfold.toml` / env-var / flag precedence: flags beat environment variables, which beat
 //! the config file (`tokenfold.toml` / `.tokenfoldrc`), which beats built-in defaults. Only the
-//! `[compression]`, `[output]`, `[safety]`, `[retrieval]`, `[analytics]`, and `[filters]`
+//! `[compression]`, `[policy]`, `[output]`, `[safety]`, `[retrieval]`, `[analytics]`, and `[filters]`
 //! sections are implemented — the remaining documented sections (`proxy`,
 //! `update`, `benchmark`, `estimator`) describe subsystems that don't exist yet (v0.2+); they
 //! parse as ignored unknown top-level tables rather than being rejected, so a config file
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use tokenfold_core::config::{
-    AnalyticsSection, env_bool, env_string, load_local_config_with_project_source,
+    AnalyticsSection, PolicySection, env_bool, env_string, load_local_config_with_project_source,
 };
 use tokenfold_core::{InputFormat, Preset, TaskScope, TokenFoldError};
 
@@ -21,6 +21,7 @@ use crate::format::FormatArg;
 #[serde(default)]
 struct RawConfig {
     compression: CompressionSection,
+    policy: PolicySection,
     output: OutputSection,
     retrieval: RetrievalSection,
     analytics: AnalyticsSection,
@@ -97,6 +98,7 @@ pub struct CliOverrides {
 pub struct Effective {
     pub preset: Preset,
     pub target_tokens: Option<usize>,
+    pub deadline_ms: Option<u64>,
     /// `None` means the user did not pin a format: detect it per input in core.
     pub format: Option<InputFormat>,
     pub task_scope: TaskScope,
@@ -381,6 +383,7 @@ pub fn resolve(
         effective: Effective {
             preset,
             target_tokens,
+            deadline_ms: cfg.policy.deadline_ms()?,
             format,
             task_scope,
             disabled,

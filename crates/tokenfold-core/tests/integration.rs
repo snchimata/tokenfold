@@ -6,6 +6,112 @@ use tokenfold_core::status::Status;
 use tokenfold_core::{CompressionInput, CompressionPolicy, InputFormat, Preset};
 
 #[test]
+fn zero_deadline_skips_optional_transforms_but_redacts() {
+    let raw = br#"{ "key": "sk-TESTONLY0123456789abcdefghijkl", "items": [1,2] }"#;
+    let policy = CompressionPolicy::builder().deadline_ms(0).build().unwrap();
+    let output = tokenfold_core::compress(CompressionInput::json(raw), &policy).unwrap();
+    assert_eq!(
+        output.bytes,
+        br#"{ "key": "[REDACTED:api_key]", "items": [1,2] }"#
+    );
+    assert_eq!(output.report.transforms.len(), 1);
+    assert_eq!(output.report.transforms[0].id, "secret_redaction");
+    assert_eq!(output.report.bypass.unwrap().reason, "deadline");
+    assert_eq!(output.report.output_encoding, "json");
+}
+
+#[test]
+fn compression_deadline_inherits_a_batch_start_that_already_elapsed() {
+    use std::time::{Duration, Instant};
+    let raw = br#"{ "items": [1, 2] }"#;
+    let policy = CompressionPolicy::builder()
+        .deadline_ms(100)
+        .build()
+        .unwrap();
+    let old_start = Instant::now() - Duration::from_millis(101);
+    let output =
+        tokenfold_core::pipeline::compress_since(CompressionInput::json(raw), &policy, old_start)
+            .unwrap();
+    assert_eq!(output.bytes, raw);
+    assert_eq!(output.report.bypass.unwrap().reason, "deadline");
+}
+
+#[test]
+fn deadline_does_not_substitute_json_for_an_explicit_toon_encoding() {
+    let raw = br#"{ "items": [{"id":1},{"id":2}] }"#;
+    let policy = CompressionPolicy::builder()
+        .deadline_ms(0)
+        .encoding(tokenfold_core::OutputEncoding::Toon)
+        .build()
+        .unwrap();
+    let output = tokenfold_core::compress(CompressionInput::json(raw), &policy).unwrap();
+    assert_eq!(output.report.output_encoding, "toon");
+    assert_eq!(output.report.bypass.unwrap().reason, "deadline");
+    let decoded =
+        tokenfold_core::decode(&output.bytes, tokenfold_core::DecodeFormat::Toon).unwrap();
+    let json = |bytes| serde_json::from_slice::<serde_json::Value>(bytes).unwrap();
+    assert_eq!(json(&decoded), json(raw));
+}
+
+#[test]
+fn candidate_that_finishes_late_keeps_the_last_verified_transform() {
+    use std::{
+        cell::Cell,
+        time::{Duration, Instant},
+    };
+    use tokenfold_core::report::{EstimatorInfo, TransformStatus};
+    use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TokenEstimator};
+
+    struct SlowSecondCandidate {
+        counts: Cell<usize>,
+        stop_at: Instant,
+    }
+    impl TokenEstimator for SlowSecondCandidate {
+        fn info(&self) -> EstimatorInfo {
+            ByteHeuristicEstimator.info()
+        }
+        fn count_bytes(&self, bytes: &[u8]) -> usize {
+            let call = self.counts.get() + 1;
+            self.counts.set(call);
+            // Original, redacted, protected floor, minify, then field folding.
+            if call == 5 {
+                std::thread::sleep(self.stop_at.saturating_duration_since(Instant::now()));
+            }
+            bytes.len()
+        }
+    }
+    let rows: Vec<_> = (0..40)
+        .map(|id| serde_json::json!({"lengthy_id_field":id,"other_shared_field":"ready"}))
+        .collect();
+    let original = serde_json::to_vec_pretty(&rows).unwrap();
+    let minified = serde_json::to_vec(&rows).unwrap();
+    let policy = CompressionPolicy::builder()
+        .deadline_ms(100)
+        .build()
+        .unwrap();
+    let estimator = SlowSecondCandidate {
+        counts: Cell::new(0),
+        stop_at: Instant::now() + Duration::from_millis(110),
+    };
+    let output = tokenfold_core::compress_with_estimator(
+        CompressionInput::json(original),
+        &policy,
+        &estimator,
+    )
+    .unwrap();
+    assert_eq!(output.bytes, minified);
+    assert_eq!(output.report.bypass.unwrap().reason, "deadline");
+    let statuses: Vec<_> = output
+        .report
+        .transforms
+        .iter()
+        .map(|step| (step.id.as_str(), step.status.clone()))
+        .collect();
+    assert!(statuses.contains(&("json_minify", TransformStatus::Applied)));
+    assert!(statuses.contains(&("json_field_fold", TransformStatus::RolledBack)));
+}
+
+#[test]
 fn invalid_json_fallback_counts_and_preserves_the_exact_bytes_it_returns() {
     let policy = CompressionPolicy::builder().build().unwrap();
     let raw = b"{\"incomplete\":\"\xff";
@@ -87,7 +193,9 @@ fn wrapped_auto_uses_command_output_fallback_without_overriding_explicit_format(
             format,
             bytes: bytes.to_vec(),
         };
-        let output = tokenfold_core::pipeline::compress_wrapped(input, &policy).unwrap();
+        let output =
+            tokenfold_core::pipeline::compress_wrapped(input, &policy, std::time::Instant::now())
+                .unwrap();
         assert_eq!(output.report.format, expected);
     }
 }

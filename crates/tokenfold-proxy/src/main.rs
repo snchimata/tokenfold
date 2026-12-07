@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use tokenfold_core::Preset;
-use tokenfold_core::config::AnalyticsSettings;
+use tokenfold_core::config::{AnalyticsSettings, PolicySection};
 
 /// HTTP proxy that compresses provider-shaped JSON requests before forwarding them upstream.
 /// Deliberately a separate binary rather than a `tokenfold` subcommand, so the HTTP server and
@@ -176,6 +176,11 @@ fn main() {
         eprintln!("error: {error}");
         std::process::exit(error.exit_code());
     });
+    let deadline_ms =
+        PolicySection::host_deadline_ms(cli.config.as_deref()).unwrap_or_else(|error| {
+            eprintln!("error: {error}");
+            std::process::exit(error.exit_code());
+        });
     let config = server::ProxyConfig {
         workers,
         queue_capacity: cli.queue_capacity.map(usize::from).unwrap_or(workers * 2),
@@ -186,6 +191,7 @@ fn main() {
         compress: !cli.no_compress,
         preset,
         target_tokens: cli.target_tokens,
+        deadline_ms,
         retrieval_backend: cli.retrieval_backend,
         retrieval_store_path: cli.retrieval_store_path,
         observations: ObservationPolicy {

@@ -1066,6 +1066,39 @@ fn truncated_provider_json_is_forwarded_unchanged_and_explained() {
 }
 
 #[test]
+fn compression_deadline_forwards_a_redacted_baseline_on_both_provider_paths() {
+    for flags in [&[][..], &["--observations"][..]] {
+        let (upstream_addr, received) = spawn_echo_upstream();
+        let proxy = ProxyProcess::start_with_env(
+            &format!("http://{upstream_addr}"),
+            flags,
+            &[("TOKENFOLD_POLICY_DEADLINE_MS", "0")],
+        );
+        let raw =
+            br#"{ "messages": [{"role":"user","content":"sk-TESTONLY0123456789abcdefghijkl"}] }"#;
+        let response = ureq::post(proxy.url("/v1/chat/completions"))
+            .header("Content-Type", "application/json")
+            .send(raw.as_slice())
+            .unwrap();
+        assert_eq!(response.headers()["x-tokenfold-skip-reason"], "deadline");
+        assert_eq!(
+            received.lock().unwrap().as_slice(),
+            br#"{ "messages": [{"role":"user","content":"[REDACTED:api_key]"}] }"#
+        );
+        let local = ureq::post(proxy.url("/v1/compress"))
+            .header("Content-Type", "application/json")
+            .send(br#"{"content":"{ \"foo\": 1 }"}"#.as_slice())
+            .unwrap();
+        assert_eq!(local.headers()["x-tokenfold-skip-reason"], "deadline");
+        let crosses_fields = br#"{"messages":[{"role":"user","content":"https://viewer:sample"},{"role":"user","content":"other@example.test"}]}"#;
+        let blocked = ureq::post(proxy.url("/v1/chat/completions"))
+            .header("Content-Type", "application/json")
+            .send(crosses_fields.as_slice());
+        assert!(matches!(blocked, Err(ureq::Error::StatusCode(500))));
+    }
+}
+
+#[test]
 fn malformed_provider_json_only_changes_for_secret_redaction() {
     let key = "sk-proj-synthetic_passthrough_never_a_key";
     let raw = |value: &str| {

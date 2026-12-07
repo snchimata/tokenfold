@@ -2,6 +2,30 @@ use super::*;
 use crate::budget::CompressionPolicy;
 
 #[test]
+fn zero_deadline_does_not_publish_implicit_lossy_original() {
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold_expired_retrieval_{}",
+        std::process::id()
+    ));
+    let input = CompressionInput::json(br#"{"items":[{"id":1},{"id":2}]}"#.to_vec());
+    let policy = CompressionPolicy::builder()
+        .pruning(crate::PruningPolicy {
+            keep_ratio: Some(0.5),
+            preserve_paths: vec![],
+            retrieval_store: Some(root.clone()),
+            retrieval_namespace: Some("deadline".into()),
+        })
+        .deadline_ms(0)
+        .build()
+        .unwrap();
+    assert!(!policy.store_originals);
+    let output = compress_with_estimator(input, &policy, &ByteHeuristicEstimator).unwrap();
+    assert_eq!(output.report.bypass.unwrap().reason, "deadline");
+    assert!(output.report.retrieval.is_none());
+    assert!(!root.exists());
+}
+
+#[test]
 fn admission_exhaustion_keeps_every_pruned_row_inline() {
     let root = std::env::temp_dir().join(format!("tokenfold_quota_{}", std::process::id()));
     let bytes = include_bytes!("../../../../examples/incident_feed.json").to_vec();
@@ -241,6 +265,7 @@ fn chat_minify_safety_rejects_moving_protected_text_under_a_different_role() {
         before,
         after,
         &[b"keep this".to_vec()],
+        &Deadline::new(None, None),
     ));
 }
 

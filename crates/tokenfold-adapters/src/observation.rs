@@ -42,7 +42,7 @@
 //! already works, so a candidate that cannot be proven safe is never emitted.
 
 use serde_json::Value;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokenfold_core::codec::DecodeFormat;
 use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TokenEstimator};
@@ -78,6 +78,8 @@ pub enum Disposition {
     NotAChatRequest,
     /// No tool result cleared every eligibility rule.
     NoEligibleResult,
+    /// The shared compression budget elapsed before the candidate was verified.
+    Deadline,
     /// A candidate was built and verified, and the assembled body is smaller.
     Compressed,
     /// A candidate was rejected; `reason` says which check it failed. The baseline is returned.
@@ -166,6 +168,13 @@ pub fn compress_observations_in_session(
     compression: &CompressionPolicy,
     session: Option<(&SessionLedger, Option<&str>)>,
 ) -> Result<ObservationOutcome, TokenFoldError> {
+    let start = Instant::now();
+    let remaining = || {
+        compression
+            .deadline_ms
+            .map(|ms| Duration::from_millis(ms).saturating_sub(start.elapsed()))
+    };
+    let expired = || remaining().is_some_and(|time| time.is_zero());
     let original_bytes = payload.len();
     let keep = |disposition: Disposition| ObservationOutcome {
         bytes: payload.to_vec(),
@@ -181,6 +190,9 @@ pub fn compress_observations_in_session(
     if format != AdapterFormat::OpenAiChat {
         return Ok(keep(Disposition::UnsupportedRoute));
     }
+    if expired() {
+        return Ok(keep(Disposition::Deadline));
+    }
 
     let Ok(baseline) = serde_json::from_slice::<Value>(payload) else {
         return Ok(keep(Disposition::NotAChatRequest));
@@ -194,11 +206,16 @@ pub fn compress_observations_in_session(
         Some((ledger, Some(id))) => ledger.is_committed(Some(id), content, Instant::now()),
         _ => false,
     };
-    let Some(eligible) = eligible_results(&baseline, policy, &skip) else {
+    let eligible = eligible_results(&baseline, policy, &skip, &expired);
+    if expired() {
+        return Ok(keep(Disposition::Deadline));
+    }
+    let Some(eligible) = eligible else {
         return Ok(keep(Disposition::NoEligibleResult));
     };
 
-    match build_candidate(&baseline, &eligible, compression) {
+    match build_candidate(&baseline, &eligible, compression, start, expired) {
+        _ if expired() => Ok(keep(Disposition::Deadline)),
         Ok(candidate_bytes) => {
             let compressed_bytes = candidate_bytes.len();
             if compressed_bytes >= original_bytes {
@@ -211,11 +228,11 @@ pub fn compress_observations_in_session(
             // Commit only what was actually emitted and verified, read back out of the
             // candidate the caller is about to forward -- never the input we were given.
             if let Some((ledger, Some(id))) = session {
-                ledger.commit(
-                    Some(id),
-                    &tool_result_contents(&candidate_bytes),
-                    Instant::now(),
-                );
+                let contents = tool_result_contents(&candidate_bytes);
+                if expired() {
+                    return Ok(keep(Disposition::Deadline));
+                }
+                ledger.commit(Some(id), &contents, Instant::now());
             }
             Ok(ObservationOutcome {
                 bytes: candidate_bytes,
@@ -225,6 +242,7 @@ pub fn compress_observations_in_session(
                 compressed_bytes,
             })
         }
+        Err(reason) if reason == "deadline" => Ok(keep(Disposition::Deadline)),
         Err(reason) => Ok(keep(Disposition::KeptBaseline { reason })),
     }
 }
@@ -254,17 +272,33 @@ fn tool_result_contents(body: &[u8]) -> Vec<String> {
 /// `InputFormat::Json` is the point of the whole exercise: the *observation* is generic JSON data,
 /// so it gets the data transforms, while the envelope around it is never touched. A result the
 /// pipeline cannot improve comes back unchanged, which the caller's size check then rejects.
-fn compress_result(content: &str, compression: &CompressionPolicy) -> Option<String> {
-    let output = tokenfold_core::compress(
+fn compress_result(
+    content: &str,
+    compression: &CompressionPolicy,
+    start: Instant,
+) -> Result<Option<String>, &'static str> {
+    let Ok(output) = tokenfold_core::pipeline::compress_since(
         CompressionInput {
             format: InputFormat::Json,
             bytes: content.as_bytes().to_vec(),
         },
         compression,
-    )
-    .ok()?;
-    let compressed = String::from_utf8(output.bytes).ok()?;
-    (compressed.len() < content.len()).then_some(compressed)
+        start,
+    ) else {
+        return Ok(None);
+    };
+    if output
+        .report
+        .bypass
+        .as_ref()
+        .is_some_and(|bypass| bypass.reason == "deadline")
+    {
+        return Err("deadline");
+    }
+    let Ok(compressed) = String::from_utf8(output.bytes) else {
+        return Ok(None);
+    };
+    Ok((compressed.len() < content.len()).then_some(compressed))
 }
 
 /// Collects the eligible results, or `None` when there are none.
@@ -276,12 +310,16 @@ fn eligible_results(
     baseline: &Value,
     policy: &ObservationPolicy,
     skip: &dyn Fn(&str) -> bool,
+    expired: &dyn Fn() -> bool,
 ) -> Option<Vec<Eligible>> {
     let messages = baseline.get("messages")?.as_array()?;
     let mut eligible: Vec<Eligible> = Vec::new();
     let mut index = 0usize;
 
     while index < messages.len() {
+        if expired() {
+            return None;
+        }
         if messages[index].get("role").and_then(Value::as_str) != Some("tool") {
             index += 1;
             continue;
@@ -299,13 +337,13 @@ fn eligible_results(
             index = next;
             continue;
         }
-        if group.iter().all(|m| is_eligible(m, policy)) {
+        if group.iter().all(|m| !expired() && is_eligible(m, policy)) {
             // A group the session already committed is skipped whole, never in part:
             // re-folding one member of a parallel group would mix a committed frame with
             // a fresh one and break the prefix this session is supposed to keep stable.
             let any_committed = group
                 .iter()
-                .any(|m| m["content"].as_str().is_some_and(skip));
+                .any(|m| expired() || m["content"].as_str().is_some_and(skip));
             if !any_committed {
                 eligible.extend(group.into_iter().enumerate().map(|(offset, m)| Eligible {
                     message_index: index + offset,
@@ -374,13 +412,18 @@ fn build_candidate(
     baseline: &Value,
     eligible: &[Eligible],
     compression: &CompressionPolicy,
+    start: Instant,
+    expired: impl Fn() -> bool,
 ) -> Result<Vec<u8>, String> {
     let mut candidate = baseline.clone();
     let mut replacements: Vec<(usize, &str, String)> = Vec::new();
     for item in eligible {
         // One ineligible result invalidates the whole candidate: emitting the rest would make the
         // savings depend on which order results happened to appear in.
-        let Some(replacement) = compress_result(&item.content, compression) else {
+        if expired() {
+            return Err("deadline".into());
+        }
+        let Some(replacement) = compress_result(&item.content, compression, start)? else {
             return Err(format!(
                 "tool result at message index {} did not compress",
                 item.message_index
@@ -416,6 +459,9 @@ fn build_candidate(
     //    two strings would reject every correct fold, and skipping the check would accept a
     //    truncated observation that still happens to be well-formed JSON.
     for (index, original, replacement) in &replacements {
+        if expired() {
+            return Err("deadline".into());
+        }
         let Ok(before) = serde_json::from_slice::<Value>(original.as_bytes()) else {
             return Err(format!(
                 "message index {index}: original inner value is not JSON"

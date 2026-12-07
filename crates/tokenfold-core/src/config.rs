@@ -22,6 +22,35 @@ pub struct AnalyticsSettings {
     pub hash_project_paths: bool,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct PolicySection {
+    pub deadline_ms: Option<u64>,
+}
+
+impl PolicySection {
+    pub fn deadline_ms(&self) -> Result<Option<u64>, TokenFoldError> {
+        if let Some(raw) = env_string("TOKENFOLD_POLICY_DEADLINE_MS") {
+            return raw.trim().parse().map(Some).map_err(|_| {
+                TokenFoldError::ConfigError(
+                    "invalid integer for TOKENFOLD_POLICY_DEADLINE_MS".into(),
+                )
+            });
+        }
+        Ok(self.deadline_ms)
+    }
+
+    /// Services do not let discovered project files set request deadlines.
+    pub fn host_deadline_ms(explicit: Option<&Path>) -> Result<Option<u64>, TokenFoldError> {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Config {
+            policy: PolicySection,
+        }
+        let (config, _, _) = load::<Config>(explicit, false)?;
+        config.policy.deadline_ms()
+    }
+}
+
 impl AnalyticsSection {
     pub fn resolve(self) -> Result<AnalyticsSettings, TokenFoldError> {
         const ENABLED: &str = "TOKENFOLD_ANALYTICS_ENABLED";
