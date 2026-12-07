@@ -431,6 +431,34 @@ fn local_provider_units_apply_host_role_policy_and_recount_mcp_output() {
 }
 
 #[test]
+fn mcp_reserved_output_tokens_apply_to_a_complete_provider_envelope() {
+    let config = unique_temp_path("mcp_reserved_output").with_extension("toml");
+    std::fs::write(&config, "[policy]\nreserve_output_tokens = 127994\n").unwrap();
+    let payload = serde_json::json!({"model":"gpt-4o","messages":[
+        {"role":"system","content":"These system instructions must be preserved exactly."}
+    ]})
+    .to_string();
+    let request = serde_json::json!({
+        "jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tokenfold_compress","arguments":{"content":payload}}
+    });
+    let results = run_mcp_with_env(
+        &format!("{request}\n"),
+        &[
+            ("TOKENFOLD_CONFIG", config.to_str().unwrap()),
+            (
+                "TOKENFOLD_CONFIG_DIR",
+                config.with_extension("missing").to_str().unwrap(),
+            ),
+        ],
+    );
+    std::fs::remove_file(config).unwrap();
+    let result = &results[0]["result"]["structuredContent"];
+    assert_eq!(result["content"], payload);
+    assert_eq!(result["report"]["budget"]["target_tokens"], 6);
+    assert_eq!(result["report"]["budget"]["status"], "unreachable");
+}
+
+#[test]
 fn mcp_compressor_controls_cannot_widen_host_policy() {
     let config = unique_temp_path("mcp_compressor_policy").with_extension("toml");
     std::fs::write(

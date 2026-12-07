@@ -304,6 +304,15 @@ fn compress_inner(
         }
         None => estimator.info(),
     };
+    let reserved_target = crate::models::reserved_input_target(input.format, &input.bytes, policy)?;
+    let adjusted = reserved_target
+        .filter(|target| Some(*target) != policy.target_tokens)
+        .map(|target| {
+            let mut adjusted = policy.clone();
+            adjusted.target_tokens = Some(target);
+            adjusted
+        });
+    let policy = adjusted.as_ref().unwrap_or(policy);
     let original_tokens = estimator.count_bytes(&input.bytes);
     let implicit_store = policy.pruning_enabled()
         && input.format == InputFormat::Json
@@ -337,6 +346,7 @@ fn compress_inner(
         retrieval,
         path,
         &deadline,
+        reserved_target == Some(0),
     )?;
     if !redact_only {
         apply_output_encoding(&mut output, format, policy, estimator)?;
@@ -508,6 +518,7 @@ fn apply_transforms(
     retrieval: Option<RetrievalReport>,
     path: CompressionPath,
     deadline: &Deadline,
+    reserve_exhausts_context: bool,
 ) -> Result<CompressionOutput, TokenFoldError> {
     let target = policy.target_tokens;
     let mut warnings = Vec::new();
@@ -569,6 +580,12 @@ fn apply_transforms(
         tokens_after
     } else {
         estimator.count_bytes(&protected.concat())
+    };
+    // A provider envelope requires at least one token even without protected text.
+    let floor = if reserve_exhausts_context {
+        floor.max(1)
+    } else {
+        floor
     };
     let mut current_tokens = tokens_after;
 

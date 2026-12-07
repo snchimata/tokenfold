@@ -437,6 +437,62 @@ fn local_provider_units_require_trusted_config_for_cli_inspect_opt_in() {
 }
 
 #[test]
+fn provider_output_reserve_uses_the_host_model_context_and_keeps_narrower_targets() {
+    let root = unique_temp_dir("model-reserve");
+    std::fs::create_dir(&root).unwrap();
+    let config = root.join("tokenfold.toml");
+    let model_file = root.join("models.toml");
+    let input = root.join("request.json");
+    std::fs::write(&config, "[policy]\nreserve_output_tokens = 54\n").unwrap();
+    std::fs::write(
+        &model_file,
+        r#"
+[models."local-chat"]
+provider = "openai"
+tokenizer = "o200k_base"
+is_exact = false
+context_tokens = 60
+max_output_tokens = 32
+"#,
+    )
+    .unwrap();
+    for (model, explicit, expected, status) in [
+        ("local-chat", Some(80), Some(6), "unreachable"),
+        ("local-chat", Some(4), Some(4), "unreachable"),
+        ("local-chat-missing", None, None, "not_requested"),
+    ] {
+        std::fs::write(&input, serde_json::json!({
+            "model":model,"messages":[{"role":"system","content":"These words stay protected even when a target is too small for them."}]
+        }).to_string()).unwrap();
+        let mut cmd = Command::new(bin());
+        cmd.env("TOKENFOLD_CONFIG_DIR", &root)
+            .env_remove("TOKENFOLD_COMPRESSION_TARGET_TOKENS")
+            .args(["--json", "inspect", "--config"])
+            .arg(&config)
+            .arg(&input);
+        if let Some(target) = explicit {
+            cmd.arg("--target-tokens").arg(target.to_string());
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            report["budget"]["target_tokens"],
+            serde_json::json!(expected)
+        );
+        assert_eq!(report["budget"]["status"], status);
+    }
+    for path in [config, model_file, input] {
+        std::fs::remove_file(path).unwrap();
+    }
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
 fn init_with_no_supported_host_is_a_clear_non_success() {
     let out = Command::new(bin())
         .args(["init", "--agent", "made-up-host"])

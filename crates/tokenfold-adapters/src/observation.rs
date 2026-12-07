@@ -273,6 +273,7 @@ pub fn compress_local(
     // A target on the complete envelope is not a target on an individual unit.
     let mut unit_policy = compression.clone();
     unit_policy.target_tokens = None;
+    unit_policy.reserve_output_tokens = 0;
     let observation = observe_since(
         format,
         &output.bytes,
@@ -487,6 +488,32 @@ fn observe_since(
     let Ok(baseline) = serde_json::from_slice::<Value>(payload) else {
         return Ok(keep(Disposition::NotAChatRequest));
     };
+    let model_format = match format {
+        AdapterFormat::OpenAiChat | AdapterFormat::OpenAiResponses => InputFormat::OpenAiJson,
+        AdapterFormat::AnthropicMessages => InputFormat::AnthropicJson,
+        _ => InputFormat::Json,
+    };
+    let reserved_target =
+        tokenfold_core::models::reserved_input_target(model_format, payload, compression)?;
+    let reserved_before = if let Some(target) = reserved_target {
+        if target == 0 {
+            return Ok(keep(Disposition::KeptBaseline {
+                reason: "output reserve leaves no input budget".into(),
+            }));
+        }
+        let tokens = configured_estimator().count_bytes(payload);
+        if expired() {
+            return Ok(keep(Disposition::Deadline));
+        }
+        if tokens <= target {
+            return Ok(keep(Disposition::KeptBaseline {
+                reason: "reserved input target already met".into(),
+            }));
+        }
+        Some(tokens)
+    } else {
+        None
+    };
     let minimum = compression.thresholds.min_unit_tokens;
     let skip = |content: &str| {
         (minimum != 0
@@ -564,6 +591,10 @@ fn observe_since(
     lossless.store_originals = false;
     lossless.pruning = None;
     lossless.lossy = None;
+    if reserved_before.is_some() {
+        lossless.target_tokens = None;
+        lossless.reserve_output_tokens = 0;
+    }
     let role_policy = (eligible.len() > tool_count).then(|| {
         let mut policy = lossless.clone();
         policy
@@ -626,6 +657,18 @@ fn observe_since(
                         "assembled candidate is not smaller ({compressed_bytes} >= {original_bytes} bytes)"
                     ),
                 }));
+            }
+            if let Some(before) = reserved_before {
+                let after = configured_estimator().count_bytes(&candidate_bytes);
+                if expired() {
+                    return Ok(keep(Disposition::Deadline));
+                }
+                if after >= before {
+                    return Ok(keep(Disposition::KeptBaseline {
+                        reason: "assembled candidate does not reduce the configured token count"
+                            .into(),
+                    }));
+                }
             }
             // Commit only what was actually emitted and verified, read back out of the
             // candidate the caller is about to forward -- never the input we were given.
@@ -1882,6 +1925,39 @@ mod tests {
             reported.units[0].skip_reason.as_deref(),
             Some("unit_rejected")
         );
+    }
+
+    #[test]
+    fn observation_uses_the_reserved_provider_budget_on_the_complete_envelope() {
+        let mut body = chat_with_results(vec![shrinkable_result()]);
+        body["model"] = json!("gpt-4o-2024-08-06");
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let original = configured_estimator().count_bytes(&bytes);
+        let no_target = compress_observations(
+            AdapterFormat::OpenAiChat,
+            &bytes,
+            &enabled(),
+            &compression_policy(),
+        )
+        .unwrap();
+        assert!(no_target.disposition.is_compressed());
+        let compressed = configured_estimator().count_bytes(&no_target.bytes);
+        assert!(compressed < original);
+        for (target, compressed_expected) in [(original, false), (compressed, true), (0, false)] {
+            let policy = CompressionPolicy::builder()
+                .target_tokens(original)
+                .reserve_output_tokens(128_000 - target)
+                .build()
+                .unwrap();
+            let outcome =
+                compress_observations(AdapterFormat::OpenAiChat, &bytes, &enabled(), &policy)
+                    .unwrap();
+            assert_eq!(
+                outcome.disposition.is_compressed(),
+                compressed_expected,
+                "target {target}"
+            );
+        }
     }
 
     #[test]

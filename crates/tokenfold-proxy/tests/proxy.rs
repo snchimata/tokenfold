@@ -1222,6 +1222,98 @@ fn local_provider_units_return_role_receipts_from_proxy_compression_endpoint() {
 }
 
 #[test]
+fn invalid_model_override_never_forwards_the_unredacted_provider_request() {
+    let root = unique_temp_path("invalid_model_override");
+    std::fs::create_dir(&root).unwrap();
+    let config = root.join("tokenfold.toml");
+    let models = root.join("models.toml");
+    std::fs::write(&config, "[policy]\nreserve_output_tokens = 10\n").unwrap();
+    std::fs::write(&models, "[broken-model-table\n").unwrap();
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let address = upstream.server_addr().to_string();
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{address}"),
+        &["--config", config.to_str().unwrap(), "--workers", "1"],
+        &[("TOKENFOLD_CONFIG_DIR", root.to_str().unwrap())],
+    );
+    let captured = thread::spawn(move || {
+        if let Some(request) = upstream.recv_timeout(Duration::from_secs(2)).unwrap() {
+            request.respond(Response::empty(200)).unwrap();
+            true
+        } else {
+            false
+        }
+    });
+    let payload = serde_json::json!({"model":"gpt-4o","messages":[
+        {"role":"user","content":"sk-proj-synthetic_never_forward_test_value"}
+    ]})
+    .to_string();
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let response = client
+        .post(proxy.url("/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .send(payload.as_bytes())
+        .unwrap();
+    let status = response.status();
+    let response_body = body_text(response);
+    let forwarded = captured.join().unwrap();
+    let local = client
+        .post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .send(
+            serde_json::json!({"content":payload})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    std::fs::remove_file(config).unwrap();
+    std::fs::remove_file(models).unwrap();
+    std::fs::remove_dir(root).unwrap();
+    assert_eq!(status, 500);
+    assert!(
+        !forwarded,
+        "a misconfigured reserve must not bypass mandatory redaction"
+    );
+    assert!(!response_body.contains("models.toml"));
+    assert_eq!(local.status(), 500);
+    assert!(!body_text(local).contains("models.toml"));
+}
+
+#[test]
+fn proxy_local_reserved_output_tokens_report_the_provider_input_budget() {
+    let config = unique_temp_path("proxy_reserved_output").with_extension("toml");
+    std::fs::write(&config, "[policy]\nreserve_output_tokens = 127994\n").unwrap();
+    let proxy = ProxyProcess::start_with_env(
+        "http://127.0.0.1:1",
+        &["--config", config.to_str().unwrap(), "--workers", "1"],
+        &[(
+            "TOKENFOLD_CONFIG_DIR",
+            config.with_extension("missing").to_str().unwrap(),
+        )],
+    );
+    std::fs::remove_file(config).unwrap();
+    let payload = serde_json::json!({"model":"gpt-4o","messages":[
+        {"role":"system","content":"These system instructions must be preserved exactly."}
+    ]})
+    .to_string();
+    let response = ureq::post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .send(
+            serde_json::json!({"content":payload})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    let result: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+    assert_eq!(result["content"], payload);
+    assert_eq!(result["report"]["budget"]["target_tokens"], 6);
+    assert_eq!(result["report"]["budget"]["status"], "unreachable");
+}
+
+#[test]
 fn compressor_controls_restrict_local_and_provider_paths_without_disabling_redaction() {
     for observations in [false, true] {
         let (upstream, received) = spawn_echo_upstream();

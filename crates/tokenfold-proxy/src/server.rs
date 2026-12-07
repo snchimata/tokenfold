@@ -106,6 +106,7 @@ pub struct ProxyConfig {
     pub target_tokens: Option<usize>,
     pub deadline_ms: Option<u64>,
     pub thresholds: tokenfold_core::budget::SizeThresholds,
+    pub reserve_output_tokens: usize,
     pub role_policy: tokenfold_core::budget::RolePolicy,
     pub disabled_compressors: Vec<String>,
     /// Retrieval-store backend passed to `RetrievalStore::open` for `/v1/retrieve*` and
@@ -499,7 +500,10 @@ fn run_compress(
         }
     });
     let output = match attempt {
-        Some(result) => result.map_err(|e| invalid_request(e.to_string()))?,
+        Some(result) => result.map_err(|error| match error {
+            TokenFoldError::ConfigError(_) => (500, "compression configuration unavailable".into()),
+            error => invalid_request(error.to_string()),
+        })?,
         None => {
             let (baseline, _) = build_input(value).map_err(invalid_request)?;
             let fallback = recover_private(|| {
@@ -614,6 +618,7 @@ fn compression_builder(
     let mut builder = CompressionPolicy::builder()
         .preset(preset)
         .thresholds(config.thresholds)
+        .reserve_output_tokens(config.reserve_output_tokens)
         .role_policy(config.role_policy);
     if let Some(target) = target {
         builder = builder.target_tokens(target);
@@ -847,6 +852,9 @@ fn handle_passthrough(
                     }
                     Some(Err(TokenFoldError::SafetyViolation(_))) => {
                         return error_response(500, "compression safety fallback failed");
+                    }
+                    Some(Err(TokenFoldError::ConfigError(_))) => {
+                        return error_response(500, "compression configuration unavailable");
                     }
                     Some(Err(_)) => {}
                     None => compression_panicked = true,
@@ -1690,6 +1698,7 @@ mod response_tests {
                 target_tokens: None,
                 deadline_ms: None,
                 thresholds: Default::default(),
+                reserve_output_tokens: 0,
                 role_policy: Default::default(),
                 disabled_compressors: Vec::new(),
                 retrieval_backend: "memory".into(),

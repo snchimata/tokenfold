@@ -209,6 +209,7 @@ fn main() {
         target_tokens: cli.target_tokens,
         deadline_ms,
         thresholds: host_policy.thresholds,
+        reserve_output_tokens: host_policy.reserve_output_tokens,
         role_policy: host_policy.role_policy,
         disabled_compressors,
         retrieval_backend: cli.retrieval_backend,

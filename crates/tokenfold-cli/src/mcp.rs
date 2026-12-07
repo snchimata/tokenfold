@@ -43,6 +43,7 @@ const PROTOCOL_VERSION: &str = "2025-11-25";
 struct CompressionSettings {
     deadline_ms: Option<u64>,
     thresholds: tokenfold_core::budget::SizeThresholds,
+    reserve_output_tokens: usize,
     role_policy: tokenfold_core::budget::RolePolicy,
     disabled: Vec<String>,
 }
@@ -57,6 +58,7 @@ pub fn serve(
     let compression = CompressionSettings {
         deadline_ms: host_policy.deadline_ms()?,
         thresholds: host_policy.thresholds,
+        reserve_output_tokens: host_policy.reserve_output_tokens,
         role_policy: host_policy.role_policy,
         disabled: CompressorControls::load_host(config)?.resolve(allow, disable)?,
     };
@@ -383,6 +385,7 @@ fn build_policy(
     };
     let mut builder = CompressionPolicy::builder()
         .thresholds(compression.thresholds)
+        .reserve_output_tokens(compression.reserve_output_tokens)
         .role_policy(compression.role_policy)
         .preset(preset)
         .preview(is_inspect)

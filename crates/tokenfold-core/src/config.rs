@@ -29,6 +29,8 @@ pub struct AnalyticsSettings {
 #[derive(Debug, Default, Deserialize)]
 pub struct PolicySection {
     pub deadline_ms: Option<u64>,
+    #[serde(default)]
+    pub reserve_output_tokens: usize,
     #[serde(flatten)]
     pub thresholds: SizeThresholds,
     #[serde(flatten)]
@@ -257,6 +259,27 @@ fn discover_config(project: bool) -> Option<(PathBuf, bool)> {
     home.map(|path| path.join(".tokenfoldrc"))
         .filter(|path| path.exists())
         .map(|path| (path, false))
+}
+
+/// Model overrides are never discovered in the worktree.
+pub(crate) fn model_config_dir() -> Option<PathBuf> {
+    let absolute = |key| {
+        std::env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    std::env::var_os("TOKENFOLD_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            absolute("XDG_CONFIG_HOME")
+                .or_else(|| {
+                    absolute("HOME")
+                        .or_else(|| absolute("USERPROFILE"))
+                        .map(|home| home.join(".config"))
+                })
+                .map(|base| base.join("tokenfold"))
+        })
 }
 
 pub fn env_string(name: &str) -> Option<String> {

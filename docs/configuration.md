@@ -134,6 +134,28 @@ Rust callers that already hold an authorized, redacted provider body can use
 across Chat Completions, Anthropic Messages, Responses and Gemini. The regular
 observation entrypoints do not calculate unit hashes or counts.
 
+## Model output reserve
+
+```toml
+[policy]
+reserve_output_tokens = 4096
+```
+
+The default is zero (off). For a recognized OpenAI or Anthropic request with a
+model ID in the [bundled model table](../crates/tokenfold-core/models.toml), a
+nonzero reserve caps the input budget at the model context window minus the
+reserve. A lower explicit input target wins. Unknown models and generic JSON
+keep their original budget. The reserve never changes the provider's generation
+parameters and does not guarantee how many tokens the provider will count.
+
+The CLI requires trusted configuration for this setting, as do MCP and the
+proxy. For MCP and proxy `/v1/compress`, pass the complete provider envelope
+as `content`: the `messages` shortcut has no model ID. To override limits for
+exact model IDs, put a `models.toml` containing
+`[models."<model-id>"]` tables in `$TOKENFOLD_CONFIG_DIR` or the normal user
+configuration directory. Use the same fields as the bundled table without
+its top-level date. Model overrides are read once per process when needed.
+
 ## Compressor controls
 
 ```toml

@@ -8,6 +8,7 @@ pub mod fit;
 pub mod holdout;
 pub mod input;
 pub mod measurement;
+pub mod models;
 pub mod modes;
 pub mod pipeline;
 pub mod profiles;

@@ -545,6 +545,7 @@ fn build_policy(
         .task_scope(effective.task_scope)
         .preserve_latest_user_message(effective.preserve_latest_user_message)
         .thresholds(effective.thresholds)
+        .reserve_output_tokens(effective.reserve_output_tokens)
         .role_policy(effective.role_policy)
         .experimental(effective.experimental)
         .store_originals(effective.retrieval_store_originals)
@@ -838,7 +839,13 @@ fn cmd_compress(
         eprintln!(
             "tokenfold: budget unmet: achieved {} tokens; target {}. Output suppressed (--require-target).",
             output.report.compressed_tokens,
-            target_tokens.expect("validated above"),
+            output
+                .report
+                .budget
+                .as_ref()
+                .and_then(|budget| budget.target_tokens)
+                .or(target_tokens)
+                .expect("validated above"),
         );
         return Ok(7);
     }
