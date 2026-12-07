@@ -89,7 +89,7 @@ jobs:
         with:
           key: ${{ runner.os }}-${{ runner.arch }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - run: cargo test -p tokenfold-cli -p tokenfold-proxy --locked
+      - run: cargo test -p tokenfold-core -p tokenfold-adapters -p tokenfold-cli -p tokenfold-proxy --locked
 
   sdk-artifacts:
     uses: ./.github/workflows/sdk-artifacts.yml
@@ -188,6 +188,9 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo test --workspace --locked -- golden
+      - name: Alpha 1 proxy, ledger and schema tests
+        if: runner.os == 'macOS'
+        run: cargo test -p tokenfold-core -p tokenfold-adapters -p tokenfold-cli -p tokenfold-proxy --locked
 
   # Exercises the release SBOM step on every PR without publishing anything.
   sbom-smoke:

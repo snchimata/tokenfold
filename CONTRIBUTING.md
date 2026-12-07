@@ -62,6 +62,8 @@ Before release, require the five-platform installed-artifact matrix (Python 3.12
 Node 22/24), wheel/sdist and packed addon execution, shared fixtures and lifecycle
 checks. GNU native addons and musl CLI binaries are distinct assets. A local Windows
 pass is not evidence for other targets. See [SDK migration](docs/sdk-migration.md).
+Alpha 1 Rust tests also run on Linux, Windows, and both macOS architectures in
+the existing workspace, Windows smoke, and cross-platform golden CI jobs.
 
 Release publication validates the names and SHA-256 sidecars of the raw CLI
 downloads, paired CLI/proxy archives, AppImages and npm addon tarballs before

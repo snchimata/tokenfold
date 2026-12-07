@@ -90,6 +90,15 @@ test("required test, platform, binding, safety and fidelity lanes remain", () =>
   assert.match(job("eval-harness"), /python eval\/audit_quality_sample.py --check/);
 });
 
+test("existing CI jobs exercise the Alpha 1 Rust packages on all three operating systems", () => {
+  const alpha = "cargo test -p tokenfold-core -p tokenfold-adapters -p tokenfold-cli -p tokenfold-proxy --locked";
+  assert.match(job("test"), /runs-on: ubuntu-latest[\s\S]*?run: cargo test --workspace --locked/);
+  assert.ok(job("windows-smoke").includes(`run: ${alpha}`));
+  const macAndLinux = job("golden-cross-platform");
+  assert.match(macAndLinux, /os: \[macos-15, macos-15-intel, ubuntu-latest\]/);
+  assert.ok(macAndLinux.includes(`if: runner.os == 'macOS'\n        run: ${alpha}`));
+});
+
 test("Linux SDK wheels use pinned manylinux tooling without the release-archive installer", () => {
   const sdk = readFileSync(new URL("../.github/workflows/sdk-artifacts.yml", import.meta.url), "utf8");
   assert.match(sdk, /if: runner\.os == 'Linux'\s+shell: bash\s+env:[\s\S]*?ghcr\.io\/pyo3\/maturin:v[\d.]+@sha256:[a-f0-9]{64}/);
