@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use tokenfold_core::config::{
     AnalyticsSection, CompressorControls, PolicySection, env_bool, env_csv, env_string,
-    load_local_config_with_project_source,
+    load_host_config, load_local_config_with_project_source,
 };
 use tokenfold_core::{InputFormat, Preset, TaskScope, TokenFoldError};
 
@@ -149,6 +149,86 @@ pub struct Resolved {
     pub project_retrieval_settings: bool,
 }
 
+pub struct FeatureSelection {
+    pub task_scope: TaskScope,
+    pub experimental: bool,
+    pub enable: Vec<String>,
+}
+
+impl FeatureSelection {
+    pub fn load_host(
+        explicit: Option<&Path>,
+        overrides: &CliOverrides,
+    ) -> Result<Self, TokenFoldError> {
+        // Keep ignoring unrelated config keys at MCP startup.
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Config {
+            compression: SelectionSection,
+        }
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct SelectionSection {
+            task_scope: Option<TaskScopeArg>,
+            experimental: bool,
+            enable: Vec<String>,
+        }
+        let Config { compression } = load_host_config(explicit)?;
+        Self::resolve(
+            overrides,
+            compression.task_scope,
+            compression.experimental,
+            compression.enable,
+        )
+    }
+
+    fn resolve(
+        overrides: &CliOverrides,
+        task_scope: Option<TaskScopeArg>,
+        experimental: bool,
+        file_enable: Vec<String>,
+    ) -> Result<Self, TokenFoldError> {
+        let validate = |ids: &[String], source| {
+            for id in ids {
+                tokenfold_core::modes::validate_compressor_id(id, false).map_err(|_| {
+                    TokenFoldError::ConfigError(format!("unknown compressor ID in {source}"))
+                })?;
+            }
+            Ok::<_, TokenFoldError>(())
+        };
+        validate(&file_enable, "[compression].enable")?;
+        let env_enable = env_csv("TOKENFOLD_COMPRESSION_ENABLE");
+        if let Some(ids) = &env_enable {
+            validate(ids, "TOKENFOLD_COMPRESSION_ENABLE")?;
+        }
+        let enable = if overrides.enable.is_empty() {
+            env_enable.unwrap_or(file_enable)
+        } else {
+            CompressorControls::validate_flags(&overrides.enable, &[])?;
+            overrides.enable.clone()
+        };
+        let task_scope = if let Some(scope) = overrides.task_scope {
+            scope.to_core()
+        } else if let Some(scope) = env_string("TOKENFOLD_COMPRESSION_TASK_SCOPE") {
+            TaskScopeArg::parse(&scope)
+                .map_err(TokenFoldError::ConfigError)?
+                .to_core()
+        } else {
+            task_scope.map_or(TaskScope::All, TaskScopeArg::to_core)
+        };
+        let experimental = resolve_bool(
+            overrides.experimental,
+            "TOKENFOLD_COMPRESSION_EXPERIMENTAL",
+            experimental,
+        )?;
+        Ok(Self {
+            task_scope,
+            experimental,
+            enable,
+        })
+    }
+}
+
 pub fn resolve(
     overrides: &CliOverrides,
     explicit_config: Option<&Path>,
@@ -203,37 +283,22 @@ pub fn resolve(
     // `auto` is the same as "unset": both mean "sniff the format from content".
     let format = format.filter(|f| !matches!(f, InputFormat::Auto));
 
-    let task_scope = if let Some(t) = overrides.task_scope {
-        t.to_core()
-    } else if let Some(s) = env_string("TOKENFOLD_COMPRESSION_TASK_SCOPE") {
-        TaskScopeArg::parse(&s)
-            .map_err(TokenFoldError::ConfigError)?
-            .to_core()
-    } else if let Some(t) = cfg.compression.task_scope {
-        t.to_core()
-    } else {
-        TaskScope::All
-    };
+    let FeatureSelection {
+        task_scope,
+        experimental,
+        enable,
+    } = FeatureSelection::resolve(
+        overrides,
+        cfg.compression.task_scope,
+        cfg.compression.experimental,
+        cfg.compression.enable,
+    )?;
 
     let disabled = CompressorControls {
         compressors: cfg.compression.compressors,
         disabled: cfg.compression.disabled,
     }
     .resolve(&overrides.compressors, &overrides.disable)?;
-
-    let enable = if !overrides.enable.is_empty() {
-        overrides.enable.clone()
-    } else if let Some(v) = env_csv("TOKENFOLD_COMPRESSION_ENABLE") {
-        v
-    } else {
-        cfg.compression.enable.clone()
-    };
-
-    let experimental = resolve_bool(
-        overrides.experimental,
-        "TOKENFOLD_COMPRESSION_EXPERIMENTAL",
-        cfg.compression.experimental,
-    )?;
 
     let preserve_latest_user_message = if let Some(v) =
         env_bool("TOKENFOLD_COMPRESSION_PRESERVE_LATEST_USER_MESSAGE").transpose()?

@@ -3,6 +3,7 @@ pub mod budget;
 pub mod codec;
 pub mod config;
 pub mod errors;
+pub mod features;
 pub mod filters;
 pub mod fit;
 pub mod holdout;

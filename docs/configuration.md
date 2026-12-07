@@ -396,6 +396,27 @@ references or fail the entire compression. A full original receipt also consumes
 Preview cannot know durable occupancy and conservatively projects no drops when a quota
 is configured. Upgrade all writers/GC together before relying on retention.
 
+## Compression feature status
+
+Run `tokenfold features status --json` to see the resolved compression feature
+policy, including each transform's version, availability and reason. Status
+uses the same preset, fidelity, representation and compressor controls as
+`compress`. Redaction is always on. Disables win over explicit opt-ins, and
+experimental, fidelity and preset restrictions cannot be overridden by an
+allowlist. An unknown ID in a flag exits 2; one inherited from configuration
+exits 5.
+
+For example, `tokenfold features status --json --disable json_minify` reports
+why minification is off under that policy. Match the optional `feature_digest`
+in a compression receipt against the digest in feature status to identify the
+policy used. This digest describes requested features and limits, not which
+transforms actually ran or saved tokens. A `preset_bound` feature cannot
+contribute savings under that preset. MCP reads selection controls from its
+trusted host configuration and startup flags, not the working directory.
+The digest does not include input bytes,
+timings, credentials, paths or retrieval namespaces. Archived receipts can omit
+the field.
+
 ## Proxy startup settings
 
 The proxy accepts flags, `TOKENFOLD_PROXY_<FLAG>` environment variables, and

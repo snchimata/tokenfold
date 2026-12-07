@@ -1,0 +1,236 @@
+//! Input-independent compression feature policy used for status and receipt correlation.
+
+use serde::Serialize;
+
+use crate::budget::{CompressionPolicy, Fidelity, Representation};
+use crate::codec::OutputEncoding;
+pub use crate::modes::FeatureReason;
+use crate::modes::{ALL_ENTRIES, REDACTION_ID, REDACTION_VERSION};
+use crate::pipeline::{mode_label, task_scope_label};
+use crate::retrieval_store::hex_sha256;
+use crate::transforms::json_prune;
+
+pub const SNAPSHOT_VERSION: &str = "1.0";
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FeatureStatus {
+    pub id: &'static str,
+    pub version: &'static str,
+    pub experimental: bool,
+    pub enabled: bool,
+    pub reason: FeatureReason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_savings_ratio: Option<f64>,
+}
+
+impl FeatureStatus {
+    fn new(
+        id: &'static str,
+        version: &'static str,
+        experimental: bool,
+        reason: FeatureReason,
+    ) -> Self {
+        Self {
+            id,
+            version,
+            experimental,
+            enabled: reason.is_enabled(),
+            reason,
+            max_savings_ratio: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FeatureSnapshot {
+    pub snapshot_version: &'static str,
+    pub feature_digest: String,
+    #[serde(flatten)]
+    pub settings: FeatureSettings,
+    pub features: Vec<FeatureStatus>,
+}
+
+/// Only portable policy settings. No paths, namespaces, credentials, payload-derived data,
+/// arbitrary options, timestamps, resource handles or platform-specific configuration.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FeatureSettings {
+    pub preset: &'static str,
+    pub task_scope: &'static str,
+    pub fidelity: Option<Fidelity>,
+    pub representation: Option<Representation>,
+    pub encoding: OutputEncoding,
+    pub target_tokens: Option<usize>,
+    pub reserve_output_tokens: usize,
+    pub require_target: bool,
+    pub deadline_ms: Option<u64>,
+    pub experimental: bool,
+    pub min_unit_tokens: usize,
+    pub min_lossy_tokens: usize,
+    pub min_items: usize,
+    pub shell_lossy_min_chars: usize,
+    pub preserve_latest_user_message: bool,
+    pub compress_system: bool,
+    pub compress_user_messages: bool,
+    pub store_originals: bool,
+    pub keep_ratio: Option<f64>,
+}
+
+/// The digest identifies capabilities and configured limits, not which transforms ran or saved
+/// tokens for a particular payload. The ordered catalog and fixed-field digest input are
+/// independent of hash-map iteration, OS paths, config source, and user input.
+pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
+    let settings = FeatureSettings {
+        preset: mode_label(policy.preset),
+        task_scope: task_scope_label(policy.task_scope),
+        fidelity: policy.fidelity,
+        representation: policy.representation,
+        encoding: policy.encoding,
+        target_tokens: policy.target_tokens,
+        reserve_output_tokens: policy.reserve_output_tokens,
+        require_target: policy.require_target,
+        deadline_ms: policy.deadline_ms,
+        experimental: policy.experimental,
+        min_unit_tokens: policy.thresholds.min_unit_tokens,
+        min_lossy_tokens: policy.thresholds.min_lossy_tokens,
+        min_items: policy.thresholds.min_items,
+        shell_lossy_min_chars: policy.thresholds.shell_lossy_min_chars,
+        preserve_latest_user_message: policy.preserve_latest_user_message,
+        compress_system: policy.role_policy.compress_system,
+        compress_user_messages: policy.role_policy.compress_user_messages,
+        store_originals: policy.store_originals,
+        keep_ratio: policy.pruning_enabled().then_some(policy.lossy_ratio),
+    };
+    let mut features = Vec::with_capacity(ALL_ENTRIES.len() + 2);
+    features.push(FeatureStatus::new(
+        REDACTION_ID,
+        REDACTION_VERSION,
+        false,
+        FeatureReason::Mandatory,
+    ));
+    for entry in ALL_ENTRIES {
+        let selection = entry.selection(
+            policy.preset,
+            policy.task_scope,
+            policy.experimental,
+            &policy.enable,
+            &policy.disabled,
+        );
+        let max_ratio = entry.max_ratio_for(policy.preset);
+        let reason = if selection == FeatureReason::Disabled {
+            selection
+        } else if !entry.allows_fidelity(policy.fidelity) {
+            FeatureReason::FidelityDenied
+        } else if !entry.allows_representation(policy.representation) {
+            FeatureReason::RepresentationDenied
+        } else if selection.is_enabled() && max_ratio == 0.0 {
+            FeatureReason::PresetBound
+        } else {
+            selection
+        };
+        let mut status = FeatureStatus::new(
+            entry.transform_id.as_str(),
+            entry.version,
+            entry.experimental,
+            reason,
+        );
+        status.max_savings_ratio = Some(max_ratio);
+        features.push(status);
+    }
+    let pruning = if policy
+        .disabled
+        .iter()
+        .any(|id| id == json_prune::TRANSFORM_ID)
+    {
+        FeatureReason::Disabled
+    } else if policy.fidelity == Some(Fidelity::Lossless) {
+        FeatureReason::FidelityDenied
+    } else if policy.pruning_enabled() {
+        FeatureReason::Explicit
+    } else {
+        FeatureReason::DefaultOff
+    };
+    features.push(FeatureStatus::new(
+        json_prune::TRANSFORM_ID,
+        json_prune::TRANSFORM_VERSION,
+        false,
+        pruning,
+    ));
+    let bytes = serde_json::to_vec(&(SNAPSHOT_VERSION, &settings, &features))
+        .expect("the feature snapshot contains only JSON-compatible fields");
+    FeatureSnapshot {
+        snapshot_version: SNAPSHOT_VERSION,
+        feature_digest: hex_sha256(&bytes),
+        settings,
+        features,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_native_policy_digest_has_a_portable_golden_value() {
+        let policy = CompressionPolicy::builder()
+            .representation(Representation::Json)
+            .fidelity(Fidelity::Lossless)
+            .build()
+            .unwrap();
+        assert_eq!(
+            snapshot(&policy).feature_digest,
+            "058d30297d4f857655c6817fd3b52439855d1ac6f44c7fa978361af1ad4db2de"
+        );
+    }
+
+    #[test]
+    fn digest_is_independent_of_list_order_duplicates_and_local_paths() {
+        let policy = |disabled: &[&str], dir, namespace| {
+            disabled
+                .iter()
+                .fold(
+                    CompressionPolicy::builder()
+                        .representation(Representation::Json)
+                        .fidelity(Fidelity::Lossless)
+                        .retrieval_store_path(Some(std::path::PathBuf::from(dir)))
+                        .retrieval_namespace(namespace),
+                    |builder, id| builder.disable(*id),
+                )
+                .build()
+                .unwrap()
+        };
+        let first = policy(
+            &["log_compaction", "json_minify"],
+            "D:/private-store",
+            "first",
+        );
+        let second = policy(
+            &["json_minify", "log_compaction", "json_minify"],
+            "/tmp/other-store",
+            "second",
+        );
+        assert_eq!(snapshot(&first), snapshot(&second));
+        let clean = serde_json::to_string(&snapshot(&first)).unwrap();
+        assert!(
+            !clean.contains("private-store") && !clean.contains("first"),
+            "{clean}"
+        );
+    }
+
+    #[test]
+    fn a_zero_preset_cap_cannot_be_overridden_into_a_saving_mode() {
+        let policy = CompressionPolicy::builder()
+            .preset(crate::Preset::Conservative)
+            .fidelity(Fidelity::Lossless)
+            .representation(Representation::Folded)
+            .enable("json_field_fold")
+            .build()
+            .unwrap();
+        let features = snapshot(&policy).features;
+        let fold = features
+            .iter()
+            .find(|feature| feature.id == "json_field_fold")
+            .unwrap();
+        assert_eq!(fold.reason, FeatureReason::PresetBound);
+        assert!(!fold.enabled);
+    }
+}

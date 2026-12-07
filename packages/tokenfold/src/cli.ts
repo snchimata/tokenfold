@@ -31,6 +31,7 @@ export interface CompressionReceipt {
   schema_version: string; status: "compressed" | "passthrough"; original_tokens: number;
   compressed_tokens: number; saved_tokens: number; savings_ratio: number; savings_pct: number;
   estimator: EstimatorInfo; preset: Preset; format: string; output_encoding: string; task_scope: string;
+  feature_digest?: string;
   request_id: string | null; pipeline: PipelineReport | null; quality: QualityReport | null;
   budget: BudgetReport | null; encoding: EncodingReport | null; pruning: PruningReport | null;
   retrieval: RetrievalReport | null; transforms: readonly TransformReport[]; warnings: readonly Warning[];

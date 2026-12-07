@@ -34,6 +34,9 @@ pub struct CompressionReport {
     /// Authorized fidelity, independent of whether a reduction was actually applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fidelity: Option<Fidelity>,
+    /// Portable fingerprint of the requested feature policy, independent of applied transforms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub units: Vec<UnitReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -126,6 +129,7 @@ impl CompressionReport {
             command: None,
             ledger: None,
             fidelity: None,
+            feature_digest: None,
             units: Vec::new(),
             reverted_units: None,
             transforms,
@@ -605,6 +609,7 @@ mod tests {
             .as_object()
             .unwrap()
             .keys()
+            .filter(|key| key.as_str() != "feature_digest")
             .collect::<Vec<_>>();
         assert_eq!(schema_keys, expected_keys);
         assert_eq!(
@@ -639,6 +644,7 @@ mod tests {
                 .as_object()
                 .unwrap()
                 .keys()
+                .filter(|key| key.as_str() != "feature_digest")
                 .collect::<Vec<_>>(),
             expected.as_object().unwrap().keys().collect::<Vec<_>>(),
         );
@@ -661,6 +667,7 @@ mod tests {
         let report = CompressionReport::parse_versioned(bytes).unwrap();
         assert_eq!(report.schema_version, FIDELITY_SCHEMA_VERSION);
         assert_eq!(report.fidelity, Some(Fidelity::Lossless));
+        assert_eq!(report.feature_digest.as_deref().unwrap().len(), 64);
         assert_eq!(serde_json::to_value(report).unwrap(), expected);
 
         let schema: serde_json::Value = serde_json::from_str(include_str!(
@@ -677,8 +684,13 @@ mod tests {
         for field in ["units", "reverted_units"] {
             expected.as_object_mut().unwrap().shift_remove(field);
         }
+        expected
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("feature_digest");
         let ordinary =
             CompressionReport::parse_versioned(&serde_json::to_vec(&expected).unwrap()).unwrap();
+        assert!(ordinary.feature_digest.is_none());
         assert_eq!(serde_json::to_value(ordinary).unwrap(), expected);
         for required in schema["required"].as_array().unwrap() {
             assert!(expected.get(required.as_str().unwrap()).is_some());

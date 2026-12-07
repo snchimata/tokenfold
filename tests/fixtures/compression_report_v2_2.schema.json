@@ -46,6 +46,7 @@
     "command": { "$ref": "#/$defs/nullableObject" },
     "ledger": { "$ref": "#/$defs/nullableObject" },
     "fidelity": { "enum": ["lossless", "reversible", "lossy"] },
+    "feature_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
     "units": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/unit" } },
     "reverted_units": { "$ref": "#/$defs/nonNegativeInteger" },
     "transforms": { "type": "array", "items": { "type": "object" } },

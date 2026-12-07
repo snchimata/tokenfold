@@ -1,4 +1,7 @@
 import { fit, Tokenfold, Receipt, EncodingCounter, ProviderCounter, type Data, type Context, type Request, type JsonObject, type FitResult, type MessageGroup, type TokenCounter } from 'tokenfold';
+import type { CompressionReceipt } from 'tokenfold/cli';
+declare const compression: CompressionReceipt;
+const digest: string | undefined = compression.feature_digest;
 const data: Data = {kind:'json_data', value:{z:1,a:true}};
 const context: Context = {kind:'context',query:'q',groups:[{id:'a',content:{...data}},{id:'b',content:'text',required:true}]};
 const groups: MessageGroup[] = [];
@@ -38,4 +41,4 @@ fit<JsonObject>('text',{targetTokens:10});
 const wrong: Promise<FitResult<JsonObject>> = fit('text',{targetTokens:10});
 // @ts-expect-error unknown data representation
 fit({kind:'json_data',value:{},representation:'xml'},{targetTokens:10});
-void [text,structured,contextual,precise,encoding,profile,check,wrong];
+void [text,structured,contextual,precise,encoding,profile,check,wrong,digest];

@@ -33,6 +33,7 @@
   "command": null,
   "ledger": null,
   "fidelity": "lossless",
+  "feature_digest": "058d30297d4f857655c6817fd3b52439855d1ac6f44c7fa978361af1ad4db2de",
   "units": [
     {
       "path": "/messages/0/content",

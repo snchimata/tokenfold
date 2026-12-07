@@ -36,6 +36,7 @@ use tokenfold_core::{
 };
 
 use crate::args::PresetArg;
+use crate::config::{CliOverrides, FeatureSelection};
 use crate::format::FormatArg;
 
 const PROTOCOL_VERSION: &str = "2025-11-25";
@@ -46,13 +47,13 @@ struct CompressionSettings {
     reserve_output_tokens: usize,
     role_policy: tokenfold_core::budget::RolePolicy,
     disabled: Vec<String>,
+    selection: FeatureSelection,
     representation: Representation,
 }
 
 pub fn serve(
     config: Option<&Path>,
-    allow: &[String],
-    disable: &[String],
+    overrides: &CliOverrides,
     representation: Representation,
 ) -> Result<i32, TokenFoldError> {
     let analytics = AnalyticsSettings::load_host(config)?;
@@ -62,7 +63,9 @@ pub fn serve(
         thresholds: host_policy.thresholds,
         reserve_output_tokens: host_policy.reserve_output_tokens,
         role_policy: host_policy.role_policy,
-        disabled: CompressorControls::load_host(config)?.resolve(allow, disable)?,
+        disabled: CompressorControls::load_host(config)?
+            .resolve(&overrides.compressors, &overrides.disable)?,
+        selection: FeatureSelection::load_host(config, overrides)?,
         representation,
     };
     let _maintenance = analytics.start_maintenance();
@@ -427,11 +430,16 @@ fn build_policy(
         .thresholds(compression.thresholds)
         .reserve_output_tokens(compression.reserve_output_tokens)
         .role_policy(compression.role_policy)
+        .task_scope(compression.selection.task_scope)
+        .experimental(compression.selection.experimental)
         .preset(preset)
         .preview(is_inspect)
         .retrieval_max_store_bytes(env_u64("TOKENFOLD_RETRIEVAL_MAX_STORE_BYTES")?);
     if let Some(ms) = compression.deadline_ms {
         builder = builder.deadline_ms(ms);
+    }
+    for id in &compression.selection.enable {
+        builder = builder.enable(id.clone());
     }
     let ids_for = |name: &str| {
         arguments

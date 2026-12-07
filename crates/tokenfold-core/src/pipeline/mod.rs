@@ -272,6 +272,7 @@ fn compress_inner(
     // policy can't silently bypass the same invariants (e.g. lossy-without-durable-retrieval)
     // the builder enforces for free.
     policy.validate()?;
+    let requested_policy = policy;
     let start = match path {
         CompressionPath::Detect(_, start) => start,
         CompressionPath::ProviderBaseline(start) => Some(start),
@@ -400,6 +401,7 @@ fn compress_inner(
         output.report.fidelity = Some(fidelity);
         output.report.schema_version = crate::report::FIDELITY_SCHEMA_VERSION.into();
     }
+    output.report.feature_digest = Some(crate::features::snapshot(requested_policy).feature_digest);
     if deadline.reached.get() {
         note_deadline(&mut output.report);
     }
@@ -596,13 +598,13 @@ fn apply_transforms(
     warnings.push(Warning {
         code: WarningCode::UnredactedContentPossible,
         severity: Severity::Info,
-        transform: Some("secret_redaction".to_string()),
+        transform: Some(modes::REDACTION_ID.to_string()),
         message: "redaction is best-effort; it is not a guarantee that no secret survives"
             .to_string(),
     });
     transform_reports.push(TransformReport {
-        id: "secret_redaction".to_string(),
-        version: "1.0.0".to_string(),
+        id: modes::REDACTION_ID.to_string(),
+        version: modes::REDACTION_VERSION.to_string(),
         tokens_before: original_tokens,
         tokens_after,
         saved_tokens: original_tokens.saturating_sub(tokens_after),
@@ -724,27 +726,14 @@ fn apply_transforms(
     let shell = input.format == InputFormat::CommandOutput
         || matches!(path, CompressionPath::Detect(InputFormat::CommandOutput, _));
     for entry in entries {
-        if matches!(
-            (policy.representation, entry.transform_id),
-            (
-                Some(Representation::Json),
-                TransformId::JsonFieldFold | TransformId::JsonValueDict
-            ) | (Some(Representation::Folded), TransformId::JsonValueDict)
-        ) {
+        if !entry.allows_representation(policy.representation) {
             continue;
         }
         if deadline.expired() {
             break;
         }
-        let lossy_text = matches!(
-            entry.transform_id,
-            TransformId::LogCompaction | TransformId::DiffCompaction
-        );
-        if matches!(
-            policy.fidelity,
-            Some(Fidelity::Lossless | Fidelity::Reversible)
-        ) && (lossy_text || entry.transform_id == TransformId::SchemaCompaction)
-        {
+        let lossy_text = entry.lossy_text();
+        if !entry.allows_fidelity(policy.fidelity) {
             transform_reports.push(skipped(
                 entry,
                 current_tokens,
@@ -1755,7 +1744,7 @@ fn ratio(before: usize, after: usize) -> f64 {
     }
 }
 
-fn mode_label(preset: Preset) -> &'static str {
+pub(crate) fn mode_label(preset: Preset) -> &'static str {
     match preset {
         Preset::Conservative => "conservative",
         Preset::Balanced => "balanced",
@@ -1775,7 +1764,7 @@ fn format_label(format: InputFormat) -> &'static str {
     }
 }
 
-fn task_scope_label(scope: TaskScope) -> &'static str {
+pub(crate) fn task_scope_label(scope: TaskScope) -> &'static str {
     match scope {
         TaskScope::All => "all",
         TaskScope::General => "general",

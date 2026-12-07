@@ -6,8 +6,36 @@
 //! `tests/fixtures/mode_matrix.toml` mirrors this table for cross-surface testing
 //! (this table is authoritative; the fixture must be kept in sync with it).
 
-use crate::budget::{Preset, TaskScope};
+use crate::budget::{Fidelity, Preset, Representation, TaskScope};
 use crate::input::InputFormat;
+
+pub(crate) const REDACTION_ID: &str = "secret_redaction";
+pub(crate) const REDACTION_VERSION: &str = "1.0.0";
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeatureReason {
+    Mandatory,
+    Disabled,
+    FidelityDenied,
+    RepresentationDenied,
+    ExperimentalRequired,
+    TaskScope,
+    PresetBound,
+    Explicit,
+    ExperimentalOptIn,
+    Preset,
+    DefaultOff,
+}
+
+impl FeatureReason {
+    pub(crate) fn is_enabled(self) -> bool {
+        matches!(
+            self,
+            Self::Mandatory | Self::Explicit | Self::ExperimentalOptIn | Self::Preset
+        )
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TransformId {
@@ -50,6 +78,61 @@ pub struct ModeEntry {
 }
 
 impl ModeEntry {
+    pub(crate) fn selection(
+        &self,
+        preset: Preset,
+        task_scope: TaskScope,
+        experimental: bool,
+        enabled_ids: &[String],
+        disabled_ids: &[String],
+    ) -> FeatureReason {
+        if disabled_ids
+            .iter()
+            .any(|id| id == self.transform_id.as_str())
+        {
+            FeatureReason::Disabled
+        } else if self.experimental && !experimental {
+            FeatureReason::ExperimentalRequired
+        } else if !self.task_scopes.contains(&TaskScope::All)
+            && !self.task_scopes.contains(&task_scope)
+        {
+            FeatureReason::TaskScope
+        } else if enabled_ids
+            .iter()
+            .any(|id| id == self.transform_id.as_str())
+        {
+            FeatureReason::Explicit
+        } else if self.experimental {
+            FeatureReason::ExperimentalOptIn
+        } else if self.enabled_for(preset) {
+            FeatureReason::Preset
+        } else {
+            FeatureReason::DefaultOff
+        }
+    }
+
+    pub(crate) fn allows_representation(&self, representation: Option<Representation>) -> bool {
+        !matches!(
+            (representation, self.transform_id),
+            (
+                Some(Representation::Json),
+                TransformId::JsonFieldFold | TransformId::JsonValueDict
+            ) | (Some(Representation::Folded), TransformId::JsonValueDict)
+        )
+    }
+
+    pub(crate) fn lossy_text(&self) -> bool {
+        matches!(
+            self.transform_id,
+            TransformId::LogCompaction | TransformId::DiffCompaction
+        )
+    }
+
+    pub(crate) fn allows_fidelity(&self, fidelity: Option<Fidelity>) -> bool {
+        !(matches!(fidelity, Some(Fidelity::Lossless | Fidelity::Reversible))
+            && (self.lossy_text() || self.transform_id == TransformId::SchemaCompaction))
+    }
+
     pub fn enabled_for(&self, preset: Preset) -> bool {
         match preset {
             Preset::Conservative => self.conservative_enabled,
@@ -216,7 +299,7 @@ pub static ALL_ENTRIES: &[ModeEntry] = &[
 /// Validate the stable ID accepted by compressor-control inputs. Safety redaction
 /// may be listed but can never be killed.
 pub fn validate_compressor_id(id: &str, disable: bool) -> Result<(), String> {
-    if id == "secret_redaction" {
+    if id == REDACTION_ID {
         if disable {
             return Err("secret_redaction cannot be disabled".to_string());
         }
@@ -241,14 +324,9 @@ pub fn pipeline_for(
     ALL_ENTRIES
         .iter()
         .filter(|e| {
-            let mode_enabled = e.enabled_for(preset);
-            let experimentally_enabled = e.experimental && experimental;
-            let explicitly_enabled = (!e.experimental || experimental)
-                && enabled_ids.iter().any(|id| id == e.transform_id.as_str());
-            mode_enabled || experimentally_enabled || explicitly_enabled
+            e.selection(preset, task_scope, experimental, enabled_ids, disabled_ids)
+                .is_enabled()
         })
-        .filter(|e| !disabled_ids.iter().any(|id| id == e.transform_id.as_str()))
-        .filter(|e| e.task_scopes.contains(&TaskScope::All) || e.task_scopes.contains(&task_scope))
         .filter(|e| e.applies_to_format(format))
         .collect()
 }

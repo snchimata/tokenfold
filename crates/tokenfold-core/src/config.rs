@@ -227,6 +227,14 @@ pub fn load_local_config<T: Default + DeserializeOwned>(
     Ok((config, path))
 }
 
+/// Services trust only explicit, environment-selected or user-global configuration.
+pub fn load_host_config<T: Default + DeserializeOwned>(
+    explicit: Option<&Path>,
+) -> Result<T, TokenFoldError> {
+    let (config, _, _) = load(explicit, false)?;
+    Ok(config)
+}
+
 /// The boolean is true only for a config auto-discovered in the working directory.
 pub fn load_local_config_with_project_source<T: Default + DeserializeOwned>(
     explicit: Option<&Path>,

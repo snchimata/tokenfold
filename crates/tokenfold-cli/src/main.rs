@@ -248,6 +248,11 @@ enum Command {
         #[command(subcommand)]
         action: ConfigAction,
     },
+    /// Inspect which compression features the resolved policy permits.
+    Features {
+        #[command(subcommand)]
+        action: FeaturesAction,
+    },
     /// Aggregate ad-hoc `CompressionReport` JSON files and/or the local ledger.
     #[command(hide = true)]
     Stats {
@@ -314,6 +319,31 @@ enum ConfigAction {
 }
 
 #[derive(Subcommand)]
+enum FeaturesAction {
+    /// Show the feature registry, reasons and portable policy digest.
+    Status {
+        #[command(flatten)]
+        fidelity: FidelityArgs,
+        #[arg(long)]
+        preset: Option<PresetArg>,
+        #[arg(long)]
+        target_tokens: Option<usize>,
+        #[arg(long)]
+        require_target: bool,
+        #[arg(long)]
+        prune: bool,
+        #[arg(long)]
+        keep_ratio: Option<f64>,
+        #[arg(long)]
+        preserve: Vec<String>,
+        #[arg(long)]
+        encoding: Option<EncodingArg>,
+        #[arg(long)]
+        retrieval_namespace: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum McpAction {
     /// Start the MCP stdio server: newline-delimited JSON-RPC 2.0, blocking until stdin closes.
     Serve,
@@ -371,6 +401,9 @@ fn main() {
     let cli = Cli::parse();
     if let Err(err) =
         tokenfold_core::config::CompressorControls::validate_flags(&cli.compressors, &cli.disable)
+            .and_then(|()| {
+                tokenfold_core::config::CompressorControls::validate_flags(&cli.enable, &[])
+            })
     {
         eprintln!("error: {err}");
         std::process::exit(err.exit_code());
@@ -491,12 +524,12 @@ fn main() {
         Command::Config {
             action: ConfigAction::Show,
         } => cmd_config_show(&global),
+        Command::Features { action } => cmd_features(&global, action),
         Command::Mcp {
             action: McpAction::Serve,
         } => mcp::serve(
             global.config.as_deref(),
-            &global.compressors,
-            &global.disable,
+            &overrides_for(&global, None, None, None, false, None),
             global.representation,
         ),
         Command::Stats {
@@ -766,6 +799,11 @@ fn receipt_bytes(
         && let Some(fidelity) = report.fidelity
     {
         bytes.extend_from_slice(format!("\nfidelity: {fidelity}").as_bytes());
+    }
+    if matches!(format, ReceiptFormatArg::Text)
+        && let Some(digest) = &report.feature_digest
+    {
+        bytes.extend_from_slice(format!("\nfeature_digest: {digest}").as_bytes());
     }
     bytes.push(b'\n');
     Ok(bytes)
@@ -1430,7 +1468,9 @@ fn cmd_wrap(
         false,
     )?;
     let wrap_limit = std::time::Duration::from_millis(policy.deadline_ms.unwrap_or(250));
+    policy.deadline_ms = Some(wrap_limit.as_millis() as u64);
     policy.store_originals &= !resolved.project_retrieval_settings;
+    let feature_digest = tokenfold_core::features::snapshot(&policy).feature_digest;
     maintain_ledger(&resolved.effective);
 
     // --- Stage 1: acquire command output, RTK-composed or direct. ---
@@ -1602,12 +1642,12 @@ fn cmd_wrap(
         bytes: pipeline_input.clone(),
     };
     let compress_start = std::time::Instant::now();
-    policy.deadline_ms = Some(wrap_limit.as_millis() as u64);
     let mut output = if invalid_json {
         tokenfold_core::pipeline::compress_invalid_json(compression_input, &policy, "wrap")
     } else {
         tokenfold_core::pipeline::compress_wrapped(compression_input, &policy, budget_start)
     }?;
+    output.report.feature_digest = Some(feature_digest);
     let compress_ms = compress_start.elapsed().as_secs_f64() * 1000.0;
     let deadline_elapsed = || remaining().is_zero();
     if !invalid_json && deadline_elapsed() && !preserve_git_status {
@@ -2070,6 +2110,53 @@ fn cmd_config_show(global: &GlobalFlags) -> Result<i32, TokenFoldError> {
             "proxy": resolved.public_view().map_err(configuration_error)?,
         }))?
     );
+    Ok(0)
+}
+
+fn cmd_features(global: &GlobalFlags, action: FeaturesAction) -> Result<i32, TokenFoldError> {
+    let FeaturesAction::Status {
+        fidelity,
+        preset,
+        target_tokens,
+        require_target,
+        prune,
+        keep_ratio,
+        preserve,
+        encoding,
+        retrieval_namespace,
+    } = action;
+    validate_compression_request(target_tokens, require_target, prune, keep_ratio)?;
+    let overrides = overrides_for(
+        global,
+        preset,
+        target_tokens,
+        None,
+        false,
+        retrieval_namespace,
+    );
+    let resolved = config::resolve(&overrides, global.config.as_deref())?;
+    let policy = build_policy(
+        &resolved.effective,
+        prune,
+        keep_ratio,
+        &preserve,
+        false,
+        encoding,
+        None,
+        global.representation,
+        fidelity,
+        require_target,
+    )?;
+    let snapshot = tokenfold_core::features::snapshot(&policy);
+    if global.json {
+        println!("{}", json_pretty(&snapshot)?);
+    } else {
+        println!("Feature digest: {}", snapshot.feature_digest);
+        for feature in snapshot.features {
+            let state = if feature.enabled { "on" } else { "off" };
+            println!("{:<20} {state:<3} {:?}", feature.id, feature.reason);
+        }
+    }
     Ok(0)
 }
 

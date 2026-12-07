@@ -1542,7 +1542,22 @@ limit = 12
         assert!(!store.join("wrap-test").exists());
     }
     std::fs::write(&config, config_text(&store)).unwrap();
-    let output = wrapped(&clean_hash, true);
+    let truncated = Command::new(bin())
+        .current_dir(&root)
+        .env("TOKENFOLD_ANALYTICS_ENABLED", "false")
+        .args(["--json", "wrap", "--store-originals", "--config"])
+        .arg(&config)
+        .args(["--", "git", "cat-file", "blob", &clean_hash])
+        .output()
+        .unwrap();
+    assert!(truncated.status.success(), "{:?}", truncated.stderr);
+    let truncated_receipt: serde_json::Value = serde_json::from_slice(&truncated.stderr).unwrap();
+    assert_eq!(truncated_receipt["retrieval"]["marker_count"], 1);
+    assert_eq!(
+        truncated_receipt["feature_digest"],
+        receipt["feature_digest"]
+    );
+    let output = String::from_utf8(truncated.stdout).unwrap();
     assert!(output.starts_with("test case_000") && output.contains(tail));
     assert!(!output.contains("test case_100"));
     let marker = output
@@ -2256,6 +2271,92 @@ fn config_show_reports_proxy_value_sources_without_exposing_paths_or_credentials
         serde_json::json!({"configured":true,"source":"config_file"})
     );
     std::fs::remove_file(config).unwrap();
+}
+
+#[test]
+fn features_status_matches_the_receipt_and_does_not_claim_blocked_modes() {
+    let show = |args: &[&str]| {
+        let out = Command::new(bin())
+            .args(["features", "status", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let args = [
+        "--experimental",
+        "--enable",
+        "diff_compaction",
+        "--disable",
+        "json_minify",
+    ];
+    let status = show(&args);
+    let features = status["features"].as_array().unwrap();
+    let feature = |name: &str| features.iter().find(|row| row["id"] == name).unwrap();
+    assert_eq!(feature("secret_redaction")["enabled"], true);
+    assert_eq!(feature("json_minify")["reason"], "disabled");
+    assert_eq!(
+        feature("json_value_dict")["reason"],
+        "representation_denied"
+    );
+    assert_eq!(feature("diff_compaction")["reason"], "fidelity_denied");
+    assert_eq!(status["feature_digest"].as_str().unwrap().len(), 64);
+
+    let mut compress = vec!["compress"];
+    compress.extend(args);
+    let out = run_stdin(&compress, br#"{"example":[1,2,3]}"#);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(report["feature_digest"], status["feature_digest"]);
+    let original = show(&[]);
+    assert_ne!(original["feature_digest"], status["feature_digest"]);
+    assert_ne!(
+        original["feature_digest"],
+        show(&["--target-tokens", "100"])["feature_digest"]
+    );
+}
+
+#[test]
+fn features_reject_unknown_enable_at_the_correct_boundary() {
+    let flag = Command::new(bin())
+        .args(["features", "status", "--enable", "imaginary_compressor"])
+        .output()
+        .unwrap();
+    assert_eq!(flag.status.code(), Some(2));
+    let path = unique_temp_dir("unknown_feature_config").with_extension("toml");
+    std::fs::write(
+        &path,
+        "[compression]\nenable = [\"imaginary_compressor\"]\n",
+    )
+    .unwrap();
+    for command in [["features", "status"], ["mcp", "serve"]] {
+        let output = Command::new(bin())
+            .arg("--config")
+            .arg(&path)
+            .args(command)
+            .args(["--enable", "json_minify"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(5), "{command:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("unknown compressor ID"), "{stderr}");
+        assert!(!stderr.contains("imaginary_compressor"), "{stderr}");
+    }
+    let mcp_flag = Command::new(bin())
+        .args(["mcp", "serve", "--enable", "imaginary_compressor"])
+        .output()
+        .unwrap();
+    assert_eq!(mcp_flag.status.code(), Some(2));
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]

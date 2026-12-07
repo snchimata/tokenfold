@@ -34,6 +34,7 @@ test("versioned reader retains archived receipts and refuses unsupported shapes"
   assert.equal(old.schema_version, "1.0");
   assert.equal(old.preset, "balanced");
   assert.equal(old.output_encoding, "native");
+  assert.equal(old.feature_digest, undefined);
   for (const key of ["quality", "budget", "retrieval", "pipeline", "pruning", "encoding", "ledger"]) assert.equal(old[key], null);
   const current = JSON.parse(await readFile(path.join(fixtures, "compression_report_v2.json"), "utf8"));
   assert.deepEqual(parseReport(JSON.stringify(current)), current);
@@ -64,15 +65,16 @@ test("compress returns bytes and a v2 receipt", async () => {
     preset: "aggressive",
   });
   assert.ok(result.payload instanceof Uint8Array);
-  assert.equal(result.report.schema_version, "2.0");
+  assert.equal(result.report.schema_version, "2.2");
   assert.equal(result.report.preset, "aggressive");
   assert.equal(result.report.output_encoding, "json");
+  assert.match(result.report.feature_digest, /^[0-9a-f]{64}$/);
   assert.equal(result.text, Buffer.from(result.payload).toString("utf8"));
 });
 
 test("inspect returns only the receipt", async () => {
   const receipt = await inspect(Uint8Array.from([0, 255, 1]), { format: "text" });
-  assert.equal(receipt.schema_version, "2.0");
+  assert.equal(receipt.schema_version, "2.2");
   assert.equal(receipt.format, "plain_text");
   assert.equal("payload" in receipt, false);
 });
@@ -93,7 +95,7 @@ test("requireTarget raises BudgetUnmetError with its receipt", async () => {
     }),
     (error) => {
       assert.ok(error instanceof BudgetUnmetError);
-      assert.equal(error.receipt.schema_version, "2.0");
+      assert.equal(error.receipt.schema_version, "2.2");
       assert.ok(["best_effort", "unreachable"].includes(error.receipt.budget?.status));
       return true;
     },

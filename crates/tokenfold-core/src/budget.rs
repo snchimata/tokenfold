@@ -326,6 +326,9 @@ impl CompressionPolicy {
         for id in &self.disabled {
             crate::modes::validate_compressor_id(id, true).map_err(TokenFoldError::ConfigError)?;
         }
+        for id in &self.enable {
+            crate::modes::validate_compressor_id(id, false).map_err(TokenFoldError::ConfigError)?;
+        }
         if !(0.0..=1.0).contains(&self.lossy_ratio) {
             return Err(TokenFoldError::ConfigError(format!(
                 "lossy_ratio must be between 0.0 and 1.0, got {}",

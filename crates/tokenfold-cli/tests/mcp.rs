@@ -336,6 +336,15 @@ fn tools_call_compress_returns_messages_array_and_report() {
     let structured = &responses[0]["result"]["structuredContent"];
     assert!(structured["messages"].is_array());
     assert_eq!(structured["report"]["schema_version"], "2.2");
+    let native = tokenfold_core::CompressionPolicy::builder()
+        .representation(tokenfold_core::Representation::Json)
+        .fidelity(tokenfold_core::Fidelity::Lossless)
+        .build()
+        .unwrap();
+    assert_eq!(
+        structured["report"]["feature_digest"],
+        tokenfold_core::features::snapshot(&native).feature_digest
+    );
     assert_eq!(responses[0]["result"]["isError"], false);
 }
 
@@ -613,6 +622,46 @@ fn mcp_compressor_controls_cannot_widen_host_policy() {
     for reply in &replies[1..] {
         assert_eq!(reply["result"]["isError"], true, "{reply}");
     }
+}
+
+#[test]
+fn trusted_mcp_selection_matches_cli_feature_status() {
+    let config = unique_temp_path("mcp_host_features").with_extension("toml");
+    std::fs::write(
+        &config,
+        "[compression]\nexperimental = true\ntask_scope = \"code_review\"\nenable = [\"json_field_fold\"]\n",
+    )
+    .unwrap();
+    let request = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": "tokenfold_compress",
+            "arguments": {"content": "{\"example\": 1}", "representation": "folded"}
+        }
+    });
+    let replies = run_mcp_with_env(
+        &format!("{request}\n"),
+        &[("TOKENFOLD_CONFIG", config.to_str().unwrap())],
+    );
+    let status = Command::new(bin())
+        .args([
+            "features",
+            "status",
+            "--json",
+            "--representation",
+            "folded",
+            "--config",
+        ])
+        .arg(&config)
+        .output()
+        .unwrap();
+    std::fs::remove_file(&config).unwrap();
+    assert!(status.status.success(), "{:?}", status.stderr);
+    let snapshot: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(
+        replies[0]["result"]["structuredContent"]["report"]["feature_digest"],
+        snapshot["feature_digest"],
+    );
 }
 
 #[test]

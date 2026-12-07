@@ -44,6 +44,7 @@
     "bypass": { "$ref": "#/$defs/nullableObject" },
     "command": { "$ref": "#/$defs/nullableObject" },
     "ledger": { "$ref": "#/$defs/nullableObject" },
+    "feature_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
     "transforms": { "type": "array", "items": { "type": "object" } },
     "warnings": { "type": "array", "items": { "type": "object" } }
   },
