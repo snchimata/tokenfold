@@ -7,6 +7,8 @@
 - Return upstream error and redirect responses without following redirects, and record
   the original HTTP status in measurement events (schema 1.1; readers accept 1.x).
 - Capture nested provider usage and reported cache and reasoning tokens without changing response bytes.
+- Serialize local ledger writers across processes and compact the JSONL file atomically.
+  CLI retention maintenance runs at most daily, outside appends.
 
 ## [0.6.2] - 2026-12-05
 
