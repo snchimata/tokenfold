@@ -303,6 +303,10 @@ query, or a fragment.
 Provider requests with a non-identity `Content-Encoding` are forwarded unchanged
 without body inspection, with `X-TokenFold-Skip-Reason: content_encoding` on the
 response.
+When provider compression is enabled and not bypassed, malformed
+`application/json` and `+json` requests skip compression and retrieval. The proxy
+forwards the bytes apart from mandatory secret redaction and sets
+`X-TokenFold-Skip-Reason: invalid_json`. This does not apply to JSON streams such as NDJSON.
 The request-body limit defaults to 100 MiB and is configurable with
 `--max-body-bytes`. After admission, bodies over the limit are refused with HTTP
 413 and `X-TokenFold-Skip-Reason: oversized` without forwarding them. The limit
@@ -313,6 +317,8 @@ The local `POST /v1/compress` endpoint shares format detection with the CLI and
 MCP. Pass `{"format":"json","content":"{\"items\":[1,2]}"}` to select generic JSON
 explicitly. Chat `messages` cannot use the generic format because generic folds
 may change the array shape.
+Malformed JSON inside `content` is returned with the same skip reason, after
+secret redaction. A malformed outer API request still returns HTTP 400.
 Set `X-TokenFold-Preset` (`conservative`, `balanced`, or `aggressive`) or
 `X-TokenFold-Target-Tokens` (a nonnegative integer) for a single request. These
 headers override the proxy defaults but never reach the provider. Explicit
@@ -411,6 +417,12 @@ one day. Auto-discovered worktree retrieval settings cannot authorize wrap
 storage; use an explicit `--config` for trusted project settings. Git status
 bypasses truncation altogether. Explicit `--rtk` uses RTK's separate filtering
 behavior for other commands.
+
+If captured command output is malformed JSON, `wrap` skips filters and retrieval,
+keeps the bytes apart from mandatory secret redaction, and records `invalid_json`.
+`tokenfold compress --format json` still exits 2 for malformed JSON.
+When `--rtk` rewrites output, Tokenfold can restore the original malformed output
+only if a complete raw capture is available.
 
 CLI analytics use a local JSONL ledger. `compress` and `wrap` check its
 `[analytics].retention_days` at startup and compact at most once a day.

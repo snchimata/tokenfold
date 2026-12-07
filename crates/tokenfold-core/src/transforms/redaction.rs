@@ -12,6 +12,8 @@
 //! permitted in this file's problem space — see `deny.toml` at the workspace root.
 
 use regex::Regex;
+use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::OnceLock;
 
 /// Result of running [`redact`] over a byte buffer.
@@ -104,60 +106,150 @@ pub fn contains_secret(input: &[u8]) -> bool {
 /// via `String::from_utf8_lossy`, which substitutes the standard replacement character for any
 /// invalid byte sequences before the patterns below are applied.
 pub fn redact(input: &[u8]) -> RedactionOutcome {
+    redact_inner(input, false)
+}
+
+/// Scan with the same rules as `redact`, but keep invalid UTF-8 outside masked spans.
+pub fn redact_preserving_bytes(input: &[u8]) -> RedactionOutcome {
+    redact_inner(input, true)
+}
+
+fn redact_inner(input: &[u8], preserve_bytes: bool) -> RedactionOutcome {
     let mut text = String::from_utf8_lossy(input).into_owned();
     let mut redacted_count = 0usize;
-
-    let mut masked = String::new();
-    let mut end = 0;
-    for key in private_key_matches(&text) {
-        masked.push_str(&text[end..key.start()]);
-        masked.push_str("[REDACTED:private_key]");
-        end = key.end();
-        redacted_count += 1;
+    let mut original = (preserve_bytes && text.as_bytes() != input).then_some(Cow::Borrowed(input));
+    macro_rules! replace {
+        ($ranges:expr, $marker:literal) => {
+            if let Some((masked, count)) = replace_masks(
+                original.as_deref().unwrap_or(text.as_bytes()),
+                original.is_some(),
+                $ranges,
+                $marker,
+            ) {
+                drop(text);
+                match String::from_utf8(masked) {
+                    Ok(masked) => {
+                        text = masked;
+                        original = None;
+                    }
+                    Err(error) => {
+                        let bytes = error.into_bytes();
+                        text = String::from_utf8_lossy(&bytes).into_owned();
+                        original = Some(Cow::Owned(bytes));
+                    }
+                }
+                redacted_count += count;
+            }
+        };
     }
-    if end > 0 {
-        masked.push_str(&text[end..]);
-        text = masked;
-    }
-
-    let re = jwt_pattern();
-    redacted_count += re.find_iter(&text).count();
-    text = re.replace_all(&text, "[REDACTED:jwt]").into_owned();
-
-    let re = api_key_pattern();
-    redacted_count += re.find_iter(&text).count();
-    text = re.replace_all(&text, "[REDACTED:api_key]").into_owned();
-
-    let re = aws_key_pattern();
-    redacted_count += re.find_iter(&text).count();
-    text = re.replace_all(&text, "[REDACTED:aws_key]").into_owned();
-
-    let re = basic_auth_pattern();
-    redacted_count += re.find_iter(&text).count();
-    // No colon inside this marker: "scheme://[REDACTED:basic_auth]@" would itself re-match
-    // `basic_auth_pattern` on a second pass (the colon makes it look like another
-    // "user:pass" segment), which breaks redaction idempotency and the pipeline's
-    // no-bypass safety check (`safety::no_redaction_bypass`, which re-runs `redact` over its
-    // own output and expects zero further matches).
-    text = re
-        .replace_all(&text, "${1}[REDACTED-BASIC-AUTH]@")
-        .into_owned();
-
-    let re = bearer_pattern();
-    redacted_count += re.find_iter(&text).count();
-    text = re
-        .replace_all(&text, "Bearer [REDACTED:bearer_token]")
-        .into_owned();
+    replace!(
+        private_key_matches(&text).map(|m| m.range()),
+        "[REDACTED:private_key]"
+    );
+    replace!(
+        jwt_pattern().find_iter(&text).map(|m| m.range()),
+        "[REDACTED:jwt]"
+    );
+    replace!(
+        api_key_pattern().find_iter(&text).map(|m| m.range()),
+        "[REDACTED:api_key]"
+    );
+    replace!(
+        aws_key_pattern().find_iter(&text).map(|m| m.range()),
+        "[REDACTED:aws_key]"
+    );
+    // Retain the scheme. A colon in the mask would match basic auth again.
+    replace!(
+        basic_auth_pattern()
+            .captures_iter(&text)
+            .map(|c| c.get(1).unwrap().end()..c.get(0).unwrap().end()),
+        "[REDACTED-BASIC-AUTH]@"
+    );
+    replace!(
+        bearer_pattern().find_iter(&text).map(|m| m.range()),
+        "Bearer [REDACTED:bearer_token]"
+    );
 
     RedactionOutcome {
-        bytes: text.into_bytes(),
+        bytes: original.map_or_else(|| text.into_bytes(), Cow::into_owned),
         redacted_count,
     }
+}
+
+// Match boundaries are monotonically increasing UTF-8 offsets into the lossy
+// view. Project them back with one cursor, not a table proportional to bad bytes.
+fn original_offsets(input: &[u8]) -> impl FnMut(usize) -> usize + '_ {
+    let mut chunks = input
+        .utf8_chunks()
+        .scan((0, 0), |(raw, lossy), chunk| {
+            *raw += chunk.valid().len() + chunk.invalid().len();
+            *lossy += chunk.valid().len();
+            if !chunk.invalid().is_empty() {
+                *lossy += char::REPLACEMENT_CHARACTER.len_utf8();
+            }
+            Some((*lossy, *lossy - *raw))
+        })
+        .peekable();
+    let mut extra = 0;
+    move |offset| {
+        while let Some((_, delta)) = chunks.next_if(|(end, _)| *end <= offset) {
+            extra = delta;
+        }
+        offset - extra
+    }
+}
+
+fn replace_masks(
+    bytes: &[u8],
+    project_offsets: bool,
+    ranges: impl Iterator<Item = Range<usize>>,
+    marker: &str,
+) -> Option<(Vec<u8>, usize)> {
+    let mut ranges = ranges.peekable();
+    ranges.peek()?;
+    let mut original_offset = project_offsets.then(|| original_offsets(bytes));
+    let mut masked = Vec::with_capacity(bytes.len());
+    let mut end = 0;
+    let mut count = 0;
+    for range in ranges {
+        let start = original_offset
+            .as_mut()
+            .map_or(range.start, |offset| offset(range.start));
+        masked.extend_from_slice(&bytes[end..start]);
+        masked.extend_from_slice(marker.as_bytes());
+        end = original_offset
+            .as_mut()
+            .map_or(range.end, |offset| offset(range.end));
+        count += 1;
+    }
+    masked.extend_from_slice(&bytes[end..]);
+    Some((masked, count))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_preserving_redaction_keeps_only_unmatched_invalid_sequences() {
+        let input = b"\xff real \xef\xbf\xbd sk-TESTONLY0123456789abcdefghijkl and https://user:\xfe@example.test \xf0\x9f";
+        let expected = b"\xff real \xef\xbf\xbd [REDACTED:api_key] and https://[REDACTED-BASIC-AUTH]@example.test \xf0\x9f";
+        let redaction = redact_preserving_bytes(input);
+        assert_eq!(redaction.bytes, expected);
+        assert_eq!(redaction.redacted_count, 2);
+        assert_eq!(redact_preserving_bytes(expected).bytes, expected);
+        assert_eq!(redact_preserving_bytes(b"x\xffy").bytes, b"x\xffy");
+    }
+
+    #[test]
+    fn byte_preserving_redaction_scans_a_long_invalid_prefix_before_a_match() {
+        let mut input = vec![0xff; 64 * 1024];
+        input.extend_from_slice(b" sk-TESTONLY0123456789abcdefghijkl");
+        let redaction = redact_preserving_bytes(&input);
+        assert_eq!(redaction.redacted_count, 1);
+        assert_eq!(&redaction.bytes[..64 * 1024], &input[..64 * 1024]);
+        assert_eq!(&redaction.bytes[64 * 1024..], b" [REDACTED:api_key]");
+    }
 
     fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
         !needle.is_empty()

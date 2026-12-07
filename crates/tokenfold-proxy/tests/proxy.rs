@@ -532,6 +532,31 @@ fn compress_route_accepts_explicit_generic_json() {
 }
 
 #[test]
+fn compress_route_keeps_malformed_content_but_rejects_a_malformed_api_envelope() {
+    let proxy = ProxyProcess::start("https://example.invalid", &[]);
+    let content = "{ \"items\": [1, 2,";
+    for format in ["auto", "json"] {
+        let body = serde_json::json!({"format": format, "content": content}).to_string();
+        let response = ureq::post(proxy.url("/v1/compress"))
+            .header("Content-Type", "application/json")
+            .send(body.as_bytes())
+            .unwrap();
+        assert_eq!(
+            response.headers()["x-tokenfold-skip-reason"],
+            "invalid_json"
+        );
+        let payload: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+        assert_eq!(payload["content"], content);
+        assert_eq!(payload["report"]["bypass"]["reason"], "invalid_json");
+        assert!(payload["report"]["retrieval"].is_null());
+    }
+    let response = ureq::post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .send(content.as_bytes());
+    assert!(matches!(response, Err(ureq::Error::StatusCode(400))));
+}
+
+#[test]
 fn compress_route_auto_format_matches_shared_rules() {
     let proxy = ProxyProcess::start("https://example.invalid", &[]);
     for (content, expected) in [
@@ -1016,6 +1041,83 @@ fn spawn_echo_upstream() -> (String, Arc<Mutex<Vec<u8>>>) {
         }
     });
     (addr, received)
+}
+
+#[test]
+fn truncated_provider_json_is_forwarded_unchanged_and_explained() {
+    let raw = b"{\r\n  \"model\": \"fixture\",\r\n  \"messages\": [{\"role\":\"tool\",\"content\":\"incomplete";
+    for flags in [&[][..], &["--observations"][..]] {
+        let (upstream_addr, received) = spawn_echo_upstream();
+        let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), flags);
+        let response = ureq::post(proxy.url("/v1/chat/completions"))
+            .header("Content-Type", "Application/JSON; charset=utf-8")
+            .send(raw.as_slice())
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(received.lock().unwrap().as_slice(), raw);
+        assert_eq!(
+            response.headers()["x-tokenfold-skip-reason"],
+            "invalid_json"
+        );
+        assert!(!response.headers().contains_key("x-tokenfold-applied"));
+        wait_for_events(&proxy, 1);
+        assert!(proxy.stderr_snapshot().contains("warning: invalid JSON"));
+    }
+}
+
+#[test]
+fn malformed_provider_json_only_changes_for_secret_redaction() {
+    let key = "sk-proj-synthetic_passthrough_never_a_key";
+    let raw = |value: &str| {
+        let mut bytes = b"{ \"messages\": [{\"role\":\"tool\",\"content\":\"start ".to_vec();
+        bytes.push(0xff);
+        bytes.extend_from_slice(value.as_bytes());
+        bytes.push(0xfe);
+        bytes
+    };
+    let ledger = unique_temp_path("malformed_json").with_extension("db");
+    let (upstream_addr, received) = spawn_echo_upstream();
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{upstream_addr}"),
+        &["--observations"],
+        &[
+            ("TOKENFOLD_ANALYTICS_ENABLED", "true"),
+            ("TOKENFOLD_ANALYTICS_LEDGER_DB", ledger.to_str().unwrap()),
+        ],
+    );
+    let response = ureq::post(proxy.url("/v1/messages"))
+        .header("Content-Type", "application/json")
+        .send(raw(key).as_slice())
+        .unwrap();
+    assert_eq!(
+        response.headers()["x-tokenfold-skip-reason"],
+        "invalid_json"
+    );
+    assert!(received.lock().unwrap().as_slice() == raw("[REDACTED:api_key]"));
+    wait_for_events(&proxy, 1);
+    assert!(!proxy.stderr_snapshot().contains(key));
+    let row = std::fs::read_to_string(&ledger).unwrap();
+    assert!(!row.contains(key));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&row).unwrap()["bypass_reason"],
+        "invalid_json"
+    );
+    drop(proxy);
+    std::fs::remove_file(&ledger).unwrap();
+    std::fs::remove_file(ledger.with_extension("db.lock")).unwrap();
+}
+
+#[test]
+fn valid_ndjson_is_not_treated_as_a_malformed_json_document() {
+    let (upstream_addr, received) = spawn_echo_upstream();
+    let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), &[]);
+    let body = b"{\"line\":1}\n{\"content\":\"sk-proj-synthetic_ndjson_never_a_key\"}\n";
+    let response = ureq::post(proxy.url("/v1/batch-stream"))
+        .header("Content-Type", "application/x-ndjson")
+        .send(body.as_slice())
+        .unwrap();
+    assert_eq!(received.lock().unwrap().as_slice(), body);
+    assert!(!response.headers().contains_key("x-tokenfold-skip-reason"));
 }
 
 #[test]

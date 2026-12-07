@@ -275,6 +275,46 @@ fn ccr_secret_capture_is_never_persisted() {
 }
 
 #[test]
+fn ccr_malformed_capture_replaces_the_filtered_result_without_persisting() {
+    let dir = unique_dir("ccr_invalid_json");
+    let rtk = fake_rtk(&dir);
+    let store = dir.join("store");
+    let raw = r#"{"messages":[{"role":"tool","content":"incomplete"#;
+    let out = tf(&dir)
+        .env("TOKENFOLD_RTK_BIN", &rtk)
+        .env("FAKE_RTK_TEE", raw)
+        .env("TOKENFOLD_RETRIEVAL_STORE_PATH", &store)
+        .args([
+            "wrap",
+            "--rtk",
+            "--rtk-capture-raw",
+            "--json",
+            "--",
+            "git",
+            "--version",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let expected = if cfg!(windows) {
+        format!("{raw}\r\n")
+    } else {
+        raw.to_owned()
+    };
+    assert_eq!(out.stdout, expected.as_bytes());
+    let report = report_from_stderr(&out.stderr);
+    let pipeline = &report["pipeline"];
+    assert_eq!(report["bypass"]["reason"], "invalid_json");
+    assert_eq!(report["command"]["raw_output_bytes"], expected.len());
+    assert_eq!(report["command"]["stdout_bytes"], expected.len());
+    assert_eq!(report["command"]["stderr_bytes"], 0);
+    assert_eq!(pipeline["raw_capture"], "complete");
+    assert_eq!(pipeline["stages"][0]["status"], "rolled_back");
+    assert!(pipeline["stages"][0]["evidence_ref"].is_null());
+    assert!(stored_bins(&store).is_empty());
+}
+
+#[test]
 fn ccr_absent_capture_reports_unrecoverable() {
     let dir = unique_dir("ccr_absent");
     let rtk = fake_rtk(&dir); // FAKE_RTK_TEE unset -> RTK writes no tee file.

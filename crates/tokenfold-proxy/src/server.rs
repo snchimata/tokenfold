@@ -39,7 +39,7 @@ use tokenfold_core::retrieval_store::{
 use tokenfold_core::stats::{self, LedgerRecord, LedgerStore};
 use tokenfold_core::status::Status;
 use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TokenEstimator};
-use tokenfold_core::transforms::redaction::contains_secret;
+use tokenfold_core::transforms::redaction::{contains_secret, redact_preserving_bytes};
 use tokenfold_core::{CompressionInput, CompressionPolicy, InputFormat, Preset};
 use ureq::http::{Uri, uri::PathAndQuery};
 
@@ -419,6 +419,11 @@ fn handle_compress(
             for header in report_headers(&report, &request_id) {
                 resp.add_header(header);
             }
+            if let Some(bypass) = report.bypass
+                && let Ok(header) = Header::from_bytes("X-TokenFold-Skip-Reason", bypass.reason)
+            {
+                resp.add_header(header);
+            }
             (status, resp)
         }
         Err(message) => error_response(422, &message),
@@ -432,7 +437,13 @@ fn run_compress(
 ) -> Result<(Value, CompressionReport), String> {
     let (input, from_messages) = build_input(value)?;
     let policy = build_policy(config, headers, value)?;
-    let output = tokenfold_core::compress(input, &policy).map_err(|e| e.to_string())?;
+    let output =
+        if !from_messages && tokenfold_core::router::json_is_invalid(input.format, &input.bytes) {
+            tokenfold_core::pipeline::compress_invalid_json(input, &policy, "proxy_compress")
+        } else {
+            tokenfold_core::compress(input, &policy)
+        }
+        .map_err(|e| e.to_string())?;
     let report = output.report.clone();
     if from_messages {
         let parsed: Value = serde_json::from_slice(&output.bytes).map_err(|e| e.to_string())?;
@@ -553,10 +564,8 @@ struct RequestShape {
     model: Option<String>,
 }
 
-fn request_shape(bytes: &[u8]) -> RequestShape {
-    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
-        return RequestShape::default();
-    };
+fn request_shape(bytes: &[u8]) -> Result<RequestShape, serde_json::Error> {
+    let value: Value = serde_json::from_slice(bytes)?;
     let model = value
         .get("model")
         .and_then(Value::as_str)
@@ -572,7 +581,7 @@ fn request_shape(bytes: &[u8]) -> RequestShape {
             InputFormat::OpenAiJson
         })
     });
-    RequestShape { format, model }
+    Ok(RequestShape { format, model })
 }
 
 // ---- provider passthrough ----
@@ -592,7 +601,9 @@ fn handle_passthrough(
         Ok(defaults) => defaults,
         Err(message) => return error_response(400, &message),
     };
-    let content_type = header_value(headers, "content-type").unwrap_or("");
+    let content_type = header_value(headers, "content-type")
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let encoded = headers.iter().any(|header| {
         header.field.equiv("Content-Encoding") && has_content_coding(header.value.as_str())
     });
@@ -601,6 +612,25 @@ fn handle_passthrough(
     let route = target.path();
     // A messages array alone doesn't authorize rewriting a generic upstream route.
     let chat_route = matches!(route, CHAT_COMPLETIONS_ROUTE | "/v1/messages");
+    // Encoded bodies are opaque. A missing body on a probe or other bodyless request
+    // is not a truncated JSON document.
+    let original_shape = (!encoded).then(|| request_shape(&body));
+    let can_compress_json =
+        config.compress && !encoded && !bypassed && content_type.contains("json");
+    let media_type = content_type.split(';').next().unwrap_or("").trim();
+    let single_json = media_type == "application/json"
+        || media_type
+            .split_once('/')
+            .is_some_and(|(_, subtype)| subtype.ends_with("+json"));
+    let invalid_json = can_compress_json
+        && single_json
+        && !body.is_empty()
+        && original_shape.as_ref().is_some_and(Result::is_err);
+    let skip_reason = if encoded {
+        Some("content_encoding")
+    } else {
+        invalid_json.then_some("invalid_json")
+    };
 
     let ledger = config.analytics.store();
     let estimated_before = ledger
@@ -610,11 +640,15 @@ fn handle_passthrough(
     let mut report: Option<CompressionReport> = None;
     let mut transform_micros: Option<u64> = None;
     let mut observation: Option<ObservationRun> = None;
-    if config.compress
-        && !encoded
-        && !bypassed
-        && content_type.to_ascii_lowercase().contains("json")
-    {
+    if invalid_json {
+        // Do not repair, compress, or retain a malformed provider envelope. The
+        // mandatory secret mask is the only exception to byte-exact passthrough.
+        let redaction = redact_preserving_bytes(&forward_body);
+        if redaction.redacted_count != 0 {
+            forward_body = redaction.bytes;
+        }
+        eprintln!("warning: invalid JSON provider request forwarded without compression");
+    } else if can_compress_json {
         let started = Instant::now();
         // The observation path replaces the whole-body path *only* on a route it owns AND only
         // when switched on. Both conditions matter: dropping the second would silently remove the
@@ -668,7 +702,10 @@ fn handle_passthrough(
                 }
             }
         } else if (chat_route || contains_secret(&forward_body))
-            && let Some(format) = request_shape(&forward_body).format
+            && let Some(format) = original_shape
+                .as_ref()
+                .and_then(|result| result.as_ref().ok())
+                .and_then(|shape| shape.format)
         {
             let mut builder = CompressionPolicy::builder().preset(preset);
             if let Some(target) = target_tokens {
@@ -698,12 +735,12 @@ fn handle_passthrough(
             }
         }
     }
-    // Provider content codings are opaque, even when the raw bytes happen to parse as JSON.
-    let shape = if encoded {
-        RequestShape::default()
+    let shape = if report.is_some() || observation.is_some() {
+        request_shape(&forward_body).ok()
     } else {
-        request_shape(&forward_body)
-    };
+        original_shape.and_then(Result::ok)
+    }
+    .unwrap_or_default();
 
     let client_request_id = header_value(headers, "x-tokenfold-request-id");
     let request_id = request_id_for(client_request_id);
@@ -756,11 +793,9 @@ fn handle_passthrough(
                 } else {
                     saved as f64 / before as f64 * 100.0
                 },
-                bypass_reason: if encoded {
-                    Some("content_encoding".into())
-                } else {
-                    bypassed.then(|| "client_bypass".into())
-                },
+                bypass_reason: skip_reason
+                    .or(bypassed.then_some("client_bypass"))
+                    .map(str::to_owned),
                 estimator_is_exact: Some(false),
                 ..LedgerRecord::default()
             }
@@ -792,9 +827,8 @@ fn handle_passthrough(
                 }
             }
         };
-    if encoded {
-        response
-            .add_header(Header::from_bytes("X-TokenFold-Skip-Reason", "content_encoding").unwrap());
+    if let Some(reason) = skip_reason {
+        response.add_header(Header::from_bytes("X-TokenFold-Skip-Reason", reason).unwrap());
     }
     (status, response)
 }

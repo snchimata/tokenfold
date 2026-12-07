@@ -1184,8 +1184,8 @@ fn build_pipeline_report(p: BuildPipeline) -> PipelineReport {
     let report = p.report;
 
     // --- RTK stage ---
-    // When RTK ran there is no tokenfold filter between it and compress(), so RTK's output *is*
-    // the compress input; tokens == report.original_tokens.
+    // The effective result of the RTK stage is the input to compression; after
+    // a rollback this is the captured original rather than RTK's filtered output.
     let (rtk_output_bytes, rtk_output_tokens) = if p.rtk_ran {
         (Some(p.compress_input_bytes), Some(report.original_tokens))
     } else {
@@ -1323,7 +1323,7 @@ fn cmd_wrap(
     let mut rtk_stage_status = "not_applicable".to_string();
     let mut rtk_bypass_reason: Option<String> = None;
 
-    let (raw, child_exit_code, duration_ms, stdout_bytes, stderr_bytes) =
+    let (mut raw, child_exit_code, duration_ms, mut stdout_bytes, stderr_bytes) =
         if use_rtk && !preserve_git_status {
             match rtk::preflight() {
                 rtk::Preflight::Ready { path, version } => {
@@ -1346,6 +1346,21 @@ fn cmd_wrap(
             run_child(program, args)?
         };
 
+    let requested_format = resolved.effective.format.unwrap_or(InputFormat::Auto);
+    let invalid_capture = rtk_raw_capture.as_ref().filter(|capture| {
+        capture.completeness == "complete"
+            && tokenfold_core::router::json_is_invalid(requested_format, &capture.bytes)
+    });
+    let invalid_json = if let Some(capture) = invalid_capture {
+        raw.clone_from(&capture.bytes);
+        stdout_bytes = raw.len();
+        rtk_stage_status = "rolled_back".into();
+        rtk_bypass_reason = Some("invalid JSON in complete RTK raw capture".into());
+        true
+    } else {
+        !preserve_git_status && tokenfold_core::router::json_is_invalid(requested_format, &raw)
+    };
+
     // Check for a trusted filter pack matching the invoked argv *before* the generic
     // compress() pipeline runs. Composition choice (a command filter may run either before
     // or alongside generic log_compaction): the filter stage-pipeline runs first, its own
@@ -1363,7 +1378,7 @@ fn cmd_wrap(
     let mut truncation_attempted = false;
     let mut wrap_marker = None;
     let (pipeline_input, filter_pack_id, filter_version, filter_never_worse_reverted) =
-        if rtk_ran || preserve_git_status {
+        if rtk_ran || preserve_git_status || invalid_json {
             (raw.clone(), None, None, false)
         } else {
             let filter_match = tokenfold_core::filters::resolve_matching_filter(
@@ -1409,9 +1424,11 @@ fn cmd_wrap(
             }
         };
 
-    let preserve_output = preserve_git_status || truncation_attempted;
-    let format = if preserve_output {
-        // Do not let generic compression lose the retained tail, the retrieval marker, or a fallback's full output.
+    let preserve_output = preserve_git_status || truncation_attempted || invalid_json;
+    let format = if invalid_json {
+        InputFormat::CommandOutput
+    } else if preserve_output {
+        // Pass the full fallback, or the marked truncation, through mandatory redaction only.
         policy.disabled.extend(
             tokenfold_core::modes::ALL_ENTRIES
                 .iter()
@@ -1422,7 +1439,7 @@ fn cmd_wrap(
         }
         InputFormat::CommandOutput
     } else {
-        resolved.effective.format.unwrap_or(InputFormat::Auto)
+        requested_format
     };
     let compress_input_bytes = pipeline_input.len();
     let compression_input = CompressionInput {
@@ -1430,7 +1447,11 @@ fn cmd_wrap(
         bytes: pipeline_input.clone(),
     };
     let compress_start = std::time::Instant::now();
-    let mut output = tokenfold_core::pipeline::compress_wrapped(compression_input, &policy)?;
+    let mut output = if invalid_json {
+        tokenfold_core::pipeline::compress_invalid_json(compression_input, &policy, "wrap")
+    } else {
+        tokenfold_core::pipeline::compress_wrapped(compression_input, &policy)
+    }?;
     let compress_ms = compress_start.elapsed().as_secs_f64() * 1000.0;
 
     let redaction_applied =
@@ -1468,6 +1489,11 @@ fn cmd_wrap(
             let est = estimator_for(&output.report.estimator);
             raw_input_bytes = Some(cap.bytes.len());
             raw_input_tokens = Some(est.count_bytes(&cap.bytes));
+        }
+        if invalid_json {
+            rtk_bypass_reason
+                .get_or_insert_with(|| "raw capture not persisted after invalid JSON".into());
+        } else if cap.completeness == "complete" {
             let store = tokenfold_core::retrieval_store::RetrievalStore::open(
                 &resolved.effective.retrieval_backend,
                 "sha256",
@@ -1520,7 +1546,7 @@ fn cmd_wrap(
             // raw byte count stays visible via CommandReport.raw_output_bytes.
             compress_input_bytes,
             final_output_bytes,
-            store_originals,
+            store_originals: store_originals && !invalid_json,
             compress_ms,
             report: &output.report,
         });
@@ -1540,8 +1566,11 @@ fn cmd_wrap(
         filter_pack_id,
         filter_version,
         never_worse_applied,
-        bypass_reason: (truncation_attempted && wrap_marker.is_none())
-            .then(|| "truncation_not_stored".into()),
+        bypass_reason: if invalid_json {
+            Some("invalid_json".into())
+        } else {
+            (truncation_attempted && wrap_marker.is_none()).then(|| "truncation_not_stored".into())
+        },
     });
 
     write_payload(None, &output.bytes)?;

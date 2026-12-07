@@ -923,6 +923,30 @@ limit = 12
     );
     assert!(!store.exists());
 
+    let malformed = format!("{{ \"items\": [\n{}", "  {\"id\": 42},\n".repeat(32));
+    let malformed_hash = blob(malformed.as_bytes());
+    let out = Command::new(bin())
+        .current_dir(&root)
+        .env("TOKENFOLD_ANALYTICS_ENABLED", "false")
+        .args(["--json", "wrap", "--store-originals", "--config"])
+        .arg(&config)
+        .args(["--", "git", "cat-file", "blob", &malformed_hash])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let receipt: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert!(
+        out.stdout == malformed.as_bytes(),
+        "malformed JSON must bypass the command filter"
+    );
+    assert_eq!(receipt["bypass"]["reason"], "invalid_json");
+    assert_eq!(receipt["command"]["bypass_reason"], "invalid_json");
+    assert!(!store.exists(), "malformed JSON must not enter retrieval");
+
+    let explicit_json = run_stdin(&["compress", "--format", "json"], malformed.as_bytes());
+    assert_eq!(explicit_json.status.code(), Some(2));
+    assert!(explicit_json.stdout.is_empty());
+
     let keys = [
         "sk-TESTONLY0123456789abcdefghijkl",
         "sk-ant-api03-synthetic_wrap_never_a_key",

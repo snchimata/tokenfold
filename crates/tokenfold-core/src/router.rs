@@ -63,6 +63,32 @@ pub(crate) fn resolve_format(
     }
 }
 
+/// Preflight supplied content or captured output before any optional transform.
+/// Explicit JSON is always checked. Auto only checks plausible JSON containers;
+/// bracketed progress or severity prefixes are ordinary command output.
+pub fn json_is_invalid(format: InputFormat, bytes: &[u8]) -> bool {
+    let is_candidate = match format {
+        InputFormat::Json | InputFormat::OpenAiJson | InputFormat::AnthropicJson => true,
+        InputFormat::Auto => match bytes.trim_ascii_start() {
+            [b'{', rest @ ..] => {
+                matches!(rest.trim_ascii_start().first(), None | Some(b'"' | b'}'))
+            }
+            [b'[', rest @ ..] => {
+                let rest = rest.trim_ascii_start();
+                matches!(rest.first(), None | Some(b'{' | b'[' | b'"' | b']'))
+                    || (rest.contains(&b',') || !rest.contains(&b']'))
+                        && rest
+                            .split(|b| b.is_ascii_whitespace() || matches!(b, b',' | b']'))
+                            .next()
+                            .is_some_and(|value| serde_json::from_slice::<JsonShape>(value).is_ok())
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    is_candidate && serde_json::from_slice::<JsonShape>(bytes).is_err()
+}
+
 /// Check only the git-status signature when enforcing text passthrough.
 pub(crate) fn is_git_status_input(input: &CompressionInput) -> bool {
     if !matches!(
@@ -743,6 +769,30 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(detect_format(input), *expected, "{input:?}");
         }
+    }
+
+    #[test]
+    fn preflight_distinguishes_malformed_json_from_bracketed_logs() {
+        for broken in [
+            b"{\"key\":".as_slice(),
+            b"[{\"key\":false},",
+            b"[1,2",
+            b"\t[\"unfinished",
+        ] {
+            assert!(json_is_invalid(InputFormat::Auto, broken), "{broken:?}");
+        }
+        for other in [
+            b"[INFO] ready".as_slice(),
+            b"[1/4] compile",
+            b"[1] task started",
+            b"[1,2]",
+            b"[{\"key\":false}]",
+            b"plain output",
+        ] {
+            assert!(!json_is_invalid(InputFormat::Auto, other), "{other:?}");
+        }
+        assert!(json_is_invalid(InputFormat::Json, b"not JSON"));
+        assert!(!json_is_invalid(InputFormat::PlainText, b"{\"key\":"));
     }
 
     #[test]

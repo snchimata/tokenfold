@@ -9,9 +9,9 @@ use crate::errors::TokenFoldError;
 use crate::input::{CompressionInput, CompressionOutput, InputFormat};
 use crate::modes::{self, ModeEntry, TransformId};
 use crate::report::{
-    BudgetReport, BudgetStatus, CompressionReport, EncodingReport, EstimatorInfo, PruningReport,
-    QualityReport, RetrievalReport, Severity, SkippedReason, TransformReport, TransformStatus,
-    Warning, WarningCode,
+    BudgetReport, BudgetStatus, BypassReport, CompressionReport, EncodingReport, EstimatorInfo,
+    PruningReport, QualityReport, RetrievalReport, Severity, SkippedReason, TransformReport,
+    TransformStatus, Warning, WarningCode,
 };
 use crate::retrieval_store::{self, RetrievalStore};
 use crate::safety;
@@ -25,7 +25,11 @@ pub fn compress(
     input: CompressionInput,
     policy: &CompressionPolicy,
 ) -> Result<CompressionOutput, TokenFoldError> {
-    compress_configured(input, policy, Some(InputFormat::PlainText))
+    compress_configured(
+        input,
+        policy,
+        CompressionPath::Detect(InputFormat::PlainText),
+    )
 }
 
 /// Compress captured command output. Auto still detects structured input, with a
@@ -34,7 +38,32 @@ pub fn compress_wrapped(
     input: CompressionInput,
     policy: &CompressionPolicy,
 ) -> Result<CompressionOutput, TokenFoldError> {
-    compress_configured(input, policy, Some(InputFormat::CommandOutput))
+    compress_configured(
+        input,
+        policy,
+        CompressionPath::Detect(InputFormat::CommandOutput),
+    )
+}
+
+/// After a surface identifies malformed JSON, run only mandatory redaction and
+/// report why optional transforms and retrieval were skipped.
+pub fn compress_invalid_json(
+    input: CompressionInput,
+    policy: &CompressionPolicy,
+    source: &str,
+) -> Result<CompressionOutput, TokenFoldError> {
+    let mut output = compress_configured(input, policy, CompressionPath::InvalidJson)?;
+    output.report.bypass = Some(BypassReport {
+        reason: "invalid_json".into(),
+        source: source.into(),
+    });
+    output.report.warnings.push(Warning {
+        code: WarningCode::SafetyDowngrade,
+        severity: Severity::Warn,
+        transform: None,
+        message: "invalid JSON kept without compression".into(),
+    });
+    Ok(output)
 }
 
 // The 0.6 Python low-level API uses Auto for redaction-only passthrough.
@@ -43,13 +72,19 @@ pub fn compress_resolved(
     input: CompressionInput,
     policy: &CompressionPolicy,
 ) -> Result<CompressionOutput, TokenFoldError> {
-    compress_configured(input, policy, None)
+    compress_configured(input, policy, CompressionPath::Declared)
+}
+
+enum CompressionPath {
+    Detect(InputFormat),
+    Declared,
+    InvalidJson,
 }
 
 fn compress_configured(
     input: CompressionInput,
     policy: &CompressionPolicy,
-    auto_fallback: Option<InputFormat>,
+    path: CompressionPath,
 ) -> Result<CompressionOutput, TokenFoldError> {
     #[cfg(feature = "tiktoken")]
     {
@@ -58,10 +93,10 @@ fn compress_configured(
         if let Some(estimator) =
             ESTIMATOR.get_or_init(|| crate::token_estimator::TiktokenEstimator::o200k_base().ok())
         {
-            return compress_inner(input, policy, estimator, auto_fallback);
+            return compress_inner(input, policy, estimator, path);
         }
     }
-    compress_inner(input, policy, &ByteHeuristicEstimator, auto_fallback)
+    compress_inner(input, policy, &ByteHeuristicEstimator, path)
 }
 
 pub fn compress_with_estimator(
@@ -69,23 +104,35 @@ pub fn compress_with_estimator(
     policy: &CompressionPolicy,
     estimator: &dyn TokenEstimator,
 ) -> Result<CompressionOutput, TokenFoldError> {
-    compress_inner(input, policy, estimator, Some(InputFormat::PlainText))
+    compress_inner(
+        input,
+        policy,
+        estimator,
+        CompressionPath::Detect(InputFormat::PlainText),
+    )
 }
 
 fn compress_inner(
     mut input: CompressionInput,
     policy: &CompressionPolicy,
     estimator: &dyn TokenEstimator,
-    auto_fallback: Option<InputFormat>,
+    path: CompressionPath,
 ) -> Result<CompressionOutput, TokenFoldError> {
     // Every `CompressionPolicy` field is `pub`, so a caller can build or mutate one without
     // ever going through `CompressionPolicyBuilder::build` -- re-validate here so a hand-built
     // policy can't silently bypass the same invariants (e.g. lossy-without-durable-retrieval)
     // the builder enforces for free.
     policy.validate()?;
-    if let Some(fallback) = auto_fallback {
-        input.format = crate::router::resolve_format(input.format, &input.bytes, fallback);
-    }
+    let invalid_json = matches!(path, CompressionPath::InvalidJson);
+    input.format = match path {
+        CompressionPath::Detect(fallback) => {
+            crate::router::resolve_format(input.format, &input.bytes, fallback)
+        }
+        CompressionPath::InvalidJson if input.format != InputFormat::CommandOutput => {
+            InputFormat::PlainText
+        }
+        _ => input.format,
+    };
     let estimator_info = if matches!(
         input.format,
         InputFormat::Json | InputFormat::OpenAiJson | InputFormat::AnthropicJson
@@ -99,7 +146,11 @@ fn compress_inner(
     let original_tokens = estimator.count_bytes(&input.bytes);
     // Whole-payload reversible evidence store, best-effort. Runs against the full pre-transform
     // input regardless of which status path below is taken, so it must be computed up front.
-    let retrieval = maybe_store_originals(&input.bytes, input.format, policy);
+    let retrieval = if invalid_json {
+        None
+    } else {
+        maybe_store_originals(&input.bytes, input.format, policy)
+    };
 
     let format = input.format;
     let mut output = apply_transforms(
@@ -109,8 +160,11 @@ fn compress_inner(
         estimator_info,
         original_tokens,
         retrieval,
+        invalid_json,
     )?;
-    apply_output_encoding(&mut output, format, policy, estimator)?;
+    if !invalid_json {
+        apply_output_encoding(&mut output, format, policy, estimator)?;
+    }
     Ok(output)
 }
 
@@ -260,6 +314,7 @@ fn apply_transforms(
     estimator_info: EstimatorInfo,
     original_tokens: usize,
     retrieval: Option<RetrievalReport>,
+    invalid_json: bool,
 ) -> Result<CompressionOutput, TokenFoldError> {
     let target = policy.target_tokens;
     let mut warnings = Vec::new();
@@ -270,7 +325,11 @@ fn apply_transforms(
 
     // Step 1: secret_redaction — mandatory, always first, cannot be disabled via `disabled`
     // (CompressionPolicyBuilder::build rejects that).
-    let outcome = transforms::redaction::redact(&input.bytes);
+    let outcome = if invalid_json {
+        transforms::redaction::redact_preserving_bytes(&input.bytes)
+    } else {
+        transforms::redaction::redact(&input.bytes)
+    };
     let tokens_after = estimator.count_bytes(&outcome.bytes);
     warnings.push(Warning {
         code: WarningCode::UnredactedContentPossible,
@@ -297,16 +356,16 @@ fn apply_transforms(
     });
     let mut bytes = outcome.bytes;
     // Once detected, status listings bypass compressors, not mandatory redaction.
-    let preserve_git_status = crate::router::is_git_status_input(&input);
+    let preserve_output = invalid_json || crate::router::is_git_status_input(&input);
     // Protected content is computed against the POST-redaction view: redaction may
     // legitimately alter protected content that itself contained a secret, so later
     // transforms are held to "survives redaction", not "survives the original bytes".
-    let protected = if preserve_git_status {
+    let protected = if preserve_output {
         Vec::new()
     } else {
         protected_segments_for_format(&bytes, input.format, policy)
     };
-    let floor = if preserve_git_status {
+    let floor = if preserve_output {
         tokens_after
     } else {
         estimator.count_bytes(&protected.concat())
@@ -323,7 +382,7 @@ fn apply_transforms(
             message: format!("target {t} tokens is below the protected floor of {floor} tokens"),
         });
     }
-    if preserve_git_status || target.is_some_and(|t| t < floor) {
+    if preserve_output || target.is_some_and(|t| t < floor) {
         let mut report = CompressionReport::new(
             original_tokens,
             current_tokens,

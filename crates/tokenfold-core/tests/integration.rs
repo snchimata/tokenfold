@@ -6,6 +6,26 @@ use tokenfold_core::status::Status;
 use tokenfold_core::{CompressionInput, CompressionPolicy, InputFormat, Preset};
 
 #[test]
+fn invalid_json_fallback_counts_and_preserves_the_exact_bytes_it_returns() {
+    let policy = CompressionPolicy::builder().build().unwrap();
+    let raw = b"{\"incomplete\":\"\xff";
+    let output = tokenfold_core::pipeline::compress_invalid_json(
+        CompressionInput::command_output(raw),
+        &policy,
+        "wrap",
+    )
+    .unwrap();
+    assert_eq!(output.bytes, raw);
+    assert_eq!(output.report.status, Status::Passthrough);
+    assert_eq!(
+        output.report.compressed_tokens,
+        output.report.original_tokens
+    );
+    assert_eq!(output.report.output_encoding, "native");
+    assert_eq!(output.report.bypass.unwrap().reason, "invalid_json");
+}
+
+#[test]
 fn core_auto_matches_the_detected_pipeline() {
     use tokenfold_core::compress_with_estimator;
     use tokenfold_core::token_estimator::ByteHeuristicEstimator;
