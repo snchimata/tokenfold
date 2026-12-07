@@ -4,7 +4,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::budget::{CompressionPolicy, Preset, TaskScope, protected_segments_for_provider};
+use crate::budget::{
+    CompressionPolicy, Preset, Representation, TaskScope, protected_segments_for_provider,
+};
 use crate::errors::TokenFoldError;
 use crate::input::{CompressionInput, CompressionOutput, InputFormat};
 use crate::modes::{self, ModeEntry, TransformId};
@@ -297,6 +299,16 @@ fn compress_inner(
     } else {
         None
     };
+    if input.format == InputFormat::Json
+        && policy.representation == Some(Representation::Folded)
+        && json
+            .as_ref()
+            .is_some_and(crate::codec::contains_folded_frame)
+    {
+        return Err(TokenFoldError::InvalidInput(
+            "data collides with Tokenfold frame syntax".into(),
+        ));
+    }
     let model = if json.is_some() && (estimator.is_none() || policy.reserve_output_tokens != 0) {
         crate::models::model_for_request(input.format, &input.bytes)?
     } else {
@@ -683,6 +695,15 @@ fn apply_transforms(
     let shell = input.format == InputFormat::CommandOutput
         || matches!(path, CompressionPath::Detect(InputFormat::CommandOutput, _));
     for entry in entries {
+        if matches!(
+            (policy.representation, entry.transform_id),
+            (
+                Some(Representation::Json),
+                TransformId::JsonFieldFold | TransformId::JsonValueDict
+            ) | (Some(Representation::Folded), TransformId::JsonValueDict)
+        ) {
+            continue;
+        }
         if deadline.expired() {
             break;
         }
@@ -1024,6 +1045,7 @@ fn run_transform_entry(
         &candidate,
         protected,
         deadline,
+        policy.representation,
     );
     if deadline.expired() {
         transform_reports.push(rolled_back(entry, tokens_before));
@@ -1471,6 +1493,7 @@ fn validate_safety(
     after: &[u8],
     protected: &[Vec<u8>],
     deadline: &Deadline,
+    representation: Option<Representation>,
 ) -> bool {
     match transform_id {
         // json_field_fold intentionally restructures JSON (arrays of objects -> columnar
@@ -1480,7 +1503,21 @@ fn validate_safety(
             if !safety::json_still_valid(after) {
                 return false;
             }
-            if !transforms::json_fold::round_trips(before, after) {
+            let round_trips = if representation == Some(Representation::Folded) {
+                if !safety::parse_unambiguous_json(before)
+                    .is_ok_and(|value| !crate::codec::contains_folded_frame(&value))
+                {
+                    return false;
+                }
+                // Comparing parsed numbers can miss rounding or silently discarded duplicate keys.
+                matches!(
+                    (transforms::json::minify_json(before), crate::decode(after, crate::DecodeFormat::Json)),
+                    (Ok(original), Ok(restored)) if original == restored
+                )
+            } else {
+                transforms::json_fold::round_trips(before, after)
+            };
+            if !round_trips {
                 return false;
             }
         }

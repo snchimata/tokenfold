@@ -52,6 +52,9 @@ pub struct CompressionPolicy {
     pub preset: Preset,
     pub task_scope: TaskScope,
     pub encoding: OutputEncoding,
+    /// Explicit representation for 0.7 entrypoints. Archived low-level callers can still
+    /// select their legacy compressor matrix by leaving this unset.
+    pub representation: Option<Representation>,
     pub pruning: Option<PruningPolicy>,
     pub preserve_latest_user_message: bool,
     pub disabled: Vec<String>,
@@ -124,6 +127,26 @@ pub enum Preset {
     Aggressive,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Representation {
+    #[default]
+    Json,
+    Folded,
+}
+
+impl std::str::FromStr for Representation {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "json" => Ok(Self::Json),
+            "folded" => Ok(Self::Folded),
+            _ => Err("representation must be json or folded"),
+        }
+    }
+}
+
 /// Selection backend for opt-in lossy JSON pruning. `Heuristic` is the only Phase 1
 /// implementation; a future `Select` (Tokenfold Select as the scorer) is Phase 2 and not
 /// implemented — deliberately a single-variant enum for now rather than a bare `bool`, since the
@@ -178,6 +201,13 @@ impl CompressionPolicy {
     /// policy it receives so a hand-built policy can't silently skip the same fail-closed
     /// guarantees a builder-built one gets for free.
     pub fn validate(&self) -> Result<(), TokenFoldError> {
+        if self.representation == Some(Representation::Folded)
+            && self.encoding == OutputEncoding::Toon
+        {
+            return Err(TokenFoldError::ConfigError(
+                "folded representation cannot be combined with TOON encoding".into(),
+            ));
+        }
         if let Some(pruning) = &self.pruning {
             if pruning.keep_ratio.is_none() && self.target_tokens.is_none() {
                 return Err(TokenFoldError::ConfigError(
@@ -237,6 +267,7 @@ pub struct CompressionPolicyBuilder {
     preset: Option<Preset>,
     task_scope: Option<TaskScope>,
     encoding: Option<OutputEncoding>,
+    representation: Option<Representation>,
     pruning: Option<PruningPolicy>,
     preserve_latest_user_message: Option<bool>,
     disabled: Vec<String>,
@@ -292,6 +323,11 @@ impl CompressionPolicyBuilder {
 
     pub fn encoding(mut self, encoding: OutputEncoding) -> Self {
         self.encoding = Some(encoding);
+        self
+    }
+
+    pub fn representation(mut self, representation: Representation) -> Self {
+        self.representation = Some(representation);
         self
     }
 
@@ -414,6 +450,7 @@ impl CompressionPolicyBuilder {
             preset: self.preset.unwrap_or(Preset::Balanced),
             task_scope: self.task_scope.unwrap_or(TaskScope::All),
             encoding: self.encoding.unwrap_or_default(),
+            representation: self.representation,
             pruning: self.pruning,
             preserve_latest_user_message: self.preserve_latest_user_message.unwrap_or(true),
             disabled: self.disabled,

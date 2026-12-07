@@ -14,8 +14,8 @@ use std::sync::{
 use std::time::Duration;
 
 use clap::Parser;
-use tokenfold_core::Preset;
 use tokenfold_core::config::{AnalyticsSettings, CompressorControls, PolicySection};
+use tokenfold_core::{Preset, Representation};
 
 /// HTTP proxy that compresses provider-shaped JSON requests before forwarding them upstream.
 /// Deliberately a separate binary rather than a `tokenfold` subcommand, so the HTTP server and
@@ -26,6 +26,9 @@ struct Cli {
     /// Read settings from this host-managed config file.
     #[arg(long)]
     config: Option<PathBuf>,
+    /// Explicit data representation for the compression route and opted-in observations.
+    #[arg(long, default_value = "json")]
+    representation: Representation,
     /// Upstream base URL (e.g. <https://api.openai.com>). Fixed at process start; no request
     /// header or body field can redirect it (SSRF invariant).
     #[arg(long)]
@@ -211,6 +214,7 @@ fn main() {
         thresholds: host_policy.thresholds,
         reserve_output_tokens: host_policy.reserve_output_tokens,
         role_policy: host_policy.role_policy,
+        representation: cli.representation,
         disabled_compressors,
         retrieval_backend: cli.retrieval_backend,
         retrieval_store_path: cli.retrieval_store_path,

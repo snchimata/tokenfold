@@ -424,6 +424,7 @@ fn chat_minify_safety_rejects_moving_protected_text_under_a_different_role() {
         after,
         &[b"keep this".to_vec()],
         &Deadline::new(None, None),
+        None,
     ));
 }
 

@@ -42,7 +42,9 @@ use tokenfold_core::stats::{self, LedgerRecord, LedgerStore};
 use tokenfold_core::status::Status;
 use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TokenEstimator};
 use tokenfold_core::transforms::redaction::{contains_secret, redact_preserving_bytes};
-use tokenfold_core::{CompressionInput, CompressionPolicy, InputFormat, Preset, TokenFoldError};
+use tokenfold_core::{
+    CompressionInput, CompressionPolicy, InputFormat, Preset, Representation, TokenFoldError,
+};
 use ureq::http::{Uri, uri::PathAndQuery};
 
 use crate::{guard, upstream::Upstream};
@@ -108,6 +110,7 @@ pub struct ProxyConfig {
     pub thresholds: tokenfold_core::budget::SizeThresholds,
     pub reserve_output_tokens: usize,
     pub role_policy: tokenfold_core::budget::RolePolicy,
+    pub representation: Representation,
     pub disabled_compressors: Vec<String>,
     /// Retrieval-store backend passed to `RetrievalStore::open` for `/v1/retrieve*` and
     /// `X-TokenFold-Store-Originals`-triggered storage on `/v1/compress`/passthrough.
@@ -606,6 +609,11 @@ fn build_policy(
         .map(|t| t as usize);
     let (preset, target) = effective_request_policy(config, headers, preset, target)?;
     let mut builder = compression_builder(config, preset, target);
+    if let Some(value) = value.get("representation") {
+        let representation = serde_json::from_value::<Representation>(value.clone())
+            .map_err(|_| "representation must be json or folded")?;
+        builder = builder.representation(representation);
+    }
     builder = apply_retrieval_overrides(builder, config, headers);
     builder.build().map_err(|e| e.to_string())
 }
@@ -617,6 +625,7 @@ fn compression_builder(
 ) -> CompressionPolicyBuilder {
     let mut builder = CompressionPolicy::builder()
         .preset(preset)
+        .representation(config.representation)
         .thresholds(config.thresholds)
         .reserve_output_tokens(config.reserve_output_tokens)
         .role_policy(config.role_policy);
@@ -1700,6 +1709,7 @@ mod response_tests {
                 thresholds: Default::default(),
                 reserve_output_tokens: 0,
                 role_policy: Default::default(),
+                representation: Representation::Json,
                 disabled_compressors: Vec::new(),
                 retrieval_backend: "memory".into(),
                 retrieval_store_path: None,

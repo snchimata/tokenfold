@@ -16,7 +16,9 @@ use tokenfold_core::report::{
 };
 use tokenfold_core::retrieval_store::{RetrievalMarker, RetrievalStore};
 use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TiktokenEstimator, TokenEstimator};
-use tokenfold_core::{CompressionInput, CompressionPolicy, InputFormat, TokenFoldError};
+use tokenfold_core::{
+    CompressionInput, CompressionPolicy, InputFormat, Representation, TokenFoldError,
+};
 
 use args::{DecodeFormatArg, EncodingArg, Input, PresetArg, ReceiptFormatArg, TaskScopeArg};
 use config::CliOverrides;
@@ -57,6 +59,9 @@ struct Cli {
     /// Disable these optional compressors, even if allowlisted.
     #[arg(long, global = true, value_delimiter = ',')]
     disable: Vec<String>,
+    /// Keep JSON values directly readable, or explicitly fold JSON rows into columns.
+    #[arg(long, global = true, default_value = "json")]
+    representation: Representation,
     #[arg(long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
     #[arg(long = "no-truncate", global = true, hide = true)]
@@ -309,6 +314,7 @@ struct GlobalFlags {
     enable: Vec<String>,
     compressors: Vec<String>,
     disable: Vec<String>,
+    representation: Representation,
     config: Option<PathBuf>,
     no_truncate: bool,
 }
@@ -324,6 +330,7 @@ impl GlobalFlags {
             enable: cli.enable.clone(),
             compressors: cli.compressors.clone(),
             disable: cli.disable.clone(),
+            representation: cli.representation,
             config: cli.config.clone(),
             no_truncate: cli.no_truncate,
         }
@@ -453,6 +460,7 @@ fn main() {
             global.config.as_deref(),
             &global.compressors,
             &global.disable,
+            global.representation,
         ),
         Command::Stats {
             report_globs,
@@ -537,8 +545,10 @@ fn build_policy(
     preview: bool,
     encoding: Option<EncodingArg>,
     retrieval_store: Option<PathBuf>,
+    representation: Representation,
 ) -> Result<CompressionPolicy, TokenFoldError> {
     let mut builder = CompressionPolicy::builder()
+        .representation(representation)
         .preview(preview)
         .preset(effective.preset)
         .task_scope(effective.task_scope)
@@ -757,6 +767,7 @@ fn cmd_inspect(
         true,
         encoding,
         retrieval_store,
+        global.representation,
     )?;
     let bytes = read_input(&input, "input")?;
     let output = tokenfold_adapters::observation::compress_local(
@@ -816,6 +827,7 @@ fn cmd_compress(
         false,
         encoding,
         retrieval_store,
+        global.representation,
     )?;
     maintain_ledger(&resolved.effective);
     let bytes = read_input(&input, "input")?;
@@ -1326,7 +1338,16 @@ fn cmd_wrap(
     );
     let resolved = config::resolve(&overrides, global.config.as_deref())?;
     validate_enable_requires_experimental(&resolved.effective)?;
-    let mut policy = build_policy(&resolved.effective, false, None, &[], false, None, None)?;
+    let mut policy = build_policy(
+        &resolved.effective,
+        false,
+        None,
+        &[],
+        false,
+        None,
+        None,
+        global.representation,
+    )?;
     let wrap_limit = std::time::Duration::from_millis(policy.deadline_ms.unwrap_or(250));
     policy.store_originals &= !resolved.project_retrieval_settings;
     maintain_ledger(&resolved.effective);
@@ -1689,7 +1710,9 @@ fn cmd_benchmark(
             "benchmark requires at least one fixture path".to_string(),
         ));
     }
-    let policy = CompressionPolicy::builder().build()?;
+    let policy = CompressionPolicy::builder()
+        .representation(global.representation)
+        .build()?;
 
     let mut rows = Vec::new();
     for path in &fixtures {

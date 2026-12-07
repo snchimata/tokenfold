@@ -1,11 +1,7 @@
 use super::*;
 use serde_json::Value;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DataRepresentation {
-    Json,
-    Folded,
-}
+pub use crate::Representation as DataRepresentation;
 #[derive(Debug, Clone)]
 pub struct DataRequest {
     value: Value,
@@ -15,7 +11,9 @@ impl DataRequest {
     pub fn new(value: Value, representation: DataRepresentation) -> Result<Self, FitError> {
         let value = canonical_json_snapshot(value)?;
         // Inspect framing without decoding: a small dictionary can expand beyond the input bound.
-        if representation == DataRepresentation::Folded && contains_folded_frame(&value) {
+        if representation == DataRepresentation::Folded
+            && crate::codec::contains_folded_frame(&value)
+        {
             return Err(FitError::InvalidInput(
                 "data collides with folded codec syntax".into(),
             ));
@@ -66,40 +64,12 @@ impl DataRequest {
     }
 }
 
-fn contains_folded_frame(value: &Value) -> bool {
-    match value {
-        Value::Object(map) => {
-            let dictionary = map.len() == 2
-                && map.get("__tf_dict__").is_some_and(Value::is_array)
-                && map.contains_key("__tf_data__");
-            // Legacy unfolding can expand early rows before discovering a malformed later row.
-            let columns = map.len() == 2
-                && map
-                    .get("__tf_cols__")
-                    .and_then(Value::as_array)
-                    .is_some_and(|cols| {
-                        cols.iter().all(Value::is_string)
-                            && map.get("__tf_rows__").is_some_and(Value::is_array)
-                    });
-            dictionary || columns || map.values().any(contains_folded_frame)
-        }
-        Value::Array(items) => items.iter().any(contains_folded_frame),
-        _ => false,
-    }
-}
-
 #[cfg(feature = "tiktoken")]
 fn core_policy() -> Result<crate::CompressionPolicy, FitError> {
-    let mut policy = crate::CompressionPolicy::builder().preset(crate::Preset::Balanced);
-    for entry in crate::modes::ALL_ENTRIES {
-        if !matches!(
-            entry.transform_id,
-            crate::TransformId::JsonFieldFold | crate::TransformId::JsonValueDict
-        ) {
-            policy = policy.disable(entry.transform_id.as_str());
-        }
-    }
-    policy.build().map_err(|_| FitError::Internal)
+    crate::CompressionPolicy::builder()
+        .representation(DataRepresentation::Folded)
+        .build()
+        .map_err(|_| FitError::Internal)
 }
 
 #[cfg(all(test, feature = "tiktoken"))]
@@ -114,21 +84,7 @@ mod tests {
         assert!(!policy.store_originals);
         assert!(!policy.experimental);
         assert!(policy.enable.is_empty());
-        let modes = crate::modes::pipeline_for(
-            policy.preset,
-            policy.task_scope,
-            crate::InputFormat::Json,
-            policy.experimental,
-            &policy.enable,
-            &policy.disabled,
-        );
-        assert_eq!(
-            modes.iter().map(|m| m.transform_id).collect::<Vec<_>>(),
-            [
-                crate::TransformId::JsonFieldFold,
-                crate::TransformId::JsonValueDict
-            ]
-        );
+        assert_eq!(policy.representation, Some(DataRepresentation::Folded));
     }
 }
 impl FitRequest for DataRequest {

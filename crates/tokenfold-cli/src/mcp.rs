@@ -32,7 +32,7 @@ use tokenfold_core::retrieval_store::{
 use tokenfold_core::stats;
 use tokenfold_core::{
     CompressionInput, CompressionPolicy, InputFormat, OutputEncoding, Preset, PruningPolicy,
-    TokenFoldError,
+    Representation, TokenFoldError,
 };
 
 use crate::args::PresetArg;
@@ -46,12 +46,14 @@ struct CompressionSettings {
     reserve_output_tokens: usize,
     role_policy: tokenfold_core::budget::RolePolicy,
     disabled: Vec<String>,
+    representation: Representation,
 }
 
 pub fn serve(
     config: Option<&Path>,
     allow: &[String],
     disable: &[String],
+    representation: Representation,
 ) -> Result<i32, TokenFoldError> {
     let analytics = AnalyticsSettings::load_host(config)?;
     let host_policy = PolicySection::load_host(config)?;
@@ -61,6 +63,7 @@ pub fn serve(
         reserve_output_tokens: host_policy.reserve_output_tokens,
         role_policy: host_policy.role_policy,
         disabled: CompressorControls::load_host(config)?.resolve(allow, disable)?,
+        representation,
     };
     let _maintenance = analytics.start_maintenance();
     let stdin = std::io::stdin();
@@ -156,6 +159,7 @@ fn tool_input_schema() -> Value {
             "preset": {"type": "string", "enum": ["conservative", "balanced", "aggressive"]},
             "target_tokens": {"type": "integer", "minimum": 1},
             "encoding": {"type": "string", "enum": ["json", "toon"]},
+            "representation": {"type": "string", "enum": ["json", "folded"]},
             "compressors": {
                 "type": "array", "items": {"type": "string"},
                 "description": "Optional compressor IDs to allow. Can only narrow host settings.",
@@ -387,7 +391,16 @@ fn build_policy(
         Some(s) => PresetArg::parse(s)?.to_core(),
         None => Preset::Balanced,
     };
+    let representation = arguments
+        .get("representation")
+        .map(|value| {
+            serde_json::from_value::<Representation>(value.clone())
+                .map_err(|_| "representation must be json or folded")
+        })
+        .transpose()?
+        .unwrap_or(compression.representation);
     let mut builder = CompressionPolicy::builder()
+        .representation(representation)
         .thresholds(compression.thresholds)
         .reserve_output_tokens(compression.reserve_output_tokens)
         .role_policy(compression.role_policy)

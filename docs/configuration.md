@@ -134,6 +134,23 @@ Rust callers that already hold an authorized, redacted provider body can use
 across Chat Completions, Anthropic Messages, Responses and Gemini. The regular
 observation entrypoints do not calculate unit hashes or counts.
 
+## JSON representation
+
+The 0.7 default for native compression is `json`. After mandatory secret
+redaction, it minifies JSON without changing its data or requiring a decode
+step. Already-compact JSON can come back unchanged. Use
+`tokenfold compress --representation folded` for column
+folding with inline values. It never emits a value dictionary. If the receipt
+shows that `json_field_fold` was applied, `tokenfold decode` restores the
+compact original. If it wasn't applied, the JSON remains readable as-is.
+Explicit folding refuses input that already uses Tokenfold frame syntax;
+use the default JSON representation to treat those fields as literal data.
+
+The local proxy's `/v1/compress` endpoint and MCP accept
+`"representation":"folded"` in their arguments. On the forwarding path,
+the proxy operator must opt in with `--observations --representation folded`;
+this only changes eligible text, not the provider envelope.
+
 ## Model output reserve
 
 ```toml

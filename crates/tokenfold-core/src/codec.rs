@@ -66,10 +66,44 @@ pub fn decode(input: &[u8], from: DecodeFormat) -> Result<Vec<u8>, TokenFoldErro
 }
 
 fn decode_json(input: &[u8]) -> Result<Vec<u8>, TokenFoldError> {
+    if input.is_empty() {
+        return Ok(Vec::new());
+    }
+    let value: Value = serde_json::from_slice(input)
+        .map_err(|e| TokenFoldError::InvalidInput(format!("invalid Tokenfold JSON frame: {e}")))?;
+    if !contains_folded_frame(&value) {
+        // A no-op fold may return ordinary JSON. Do not round its numbers by reserializing Value.
+        return crate::transforms::json::minify_json(input)
+            .map_err(|e| TokenFoldError::InvalidInput(format!("invalid JSON: {e}")));
+    }
+    drop(value);
     let undicted = json_dict::undict_json(input)
         .map_err(|e| TokenFoldError::InvalidInput(format!("invalid Tokenfold JSON frame: {e}")))?;
     json_fold::unfold_json(&undicted)
         .map_err(|e| TokenFoldError::InvalidInput(format!("invalid Tokenfold JSON frame: {e}")))
+}
+
+/// Detect input that already uses our framing before trying to verify a new fold.
+pub(crate) fn contains_folded_frame(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            let dictionary = map.len() == 2
+                && map.get("__tf_dict__").is_some_and(Value::is_array)
+                && map.contains_key("__tf_data__");
+            // Legacy unfolding can expand early rows before discovering a malformed later row.
+            let columns = map.len() == 2
+                && map
+                    .get("__tf_cols__")
+                    .and_then(Value::as_array)
+                    .is_some_and(|cols| {
+                        cols.iter().all(Value::is_string)
+                            && map.get("__tf_rows__").is_some_and(Value::is_array)
+                    });
+            dictionary || columns || map.values().any(contains_folded_frame)
+        }
+        Value::Array(items) => items.iter().any(contains_folded_frame),
+        _ => false,
+    }
 }
 
 fn detect_decode_format(input: &[u8]) -> Result<DecodeFormat, TokenFoldError> {

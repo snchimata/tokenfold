@@ -410,6 +410,7 @@ fn local_provider_units_apply_host_role_policy_and_recount_mcp_output() {
     .to_string();
     let request = serde_json::json!({
        "jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tokenfold_compress","arguments":{
+          "representation":"folded",
           "messages":[{"role":"system","content":unit},{"role":"user","content":"keep unchanged"}]
        }}
     });
@@ -428,6 +429,40 @@ fn local_provider_units_apply_host_role_policy_and_recount_mcp_output() {
         tokenfold_core::pipeline::configured_estimator()
             .count_bytes(returned.to_string().as_bytes())
     );
+}
+
+#[test]
+fn mcp_data_stays_readable_unless_folded_is_requested() {
+    let content = serde_json::json!((0..12).map(|id|
+        serde_json::json!({"id":id,"display_status_for_queue":"repeated value kept inline"})
+    ).collect::<Vec<_>>())
+    .to_string();
+    let tool = |id, arguments| {
+        serde_json::json!({
+            "jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":"tokenfold_compress","arguments":arguments}
+        })
+    };
+    let plain = tool(1, serde_json::json!({"content":content}));
+    let folded = tool(
+        2,
+        serde_json::json!({"content":content,"representation":"folded"}),
+    );
+    let invalid = tool(
+        3,
+        serde_json::json!({"content":content,"representation":false}),
+    );
+    let result = run_mcp(&format!("{plain}\n{folded}\n{invalid}\n"));
+    assert_eq!(result[0]["result"]["structuredContent"]["content"], content);
+    let candidate = result[1]["result"]["structuredContent"]["content"]
+        .as_str()
+        .unwrap();
+    assert!(candidate.contains("__tf_cols__") && !candidate.contains("__tf_dict__"));
+    assert_eq!(
+        tokenfold_core::decode(candidate.as_bytes(), tokenfold_core::DecodeFormat::Json).unwrap(),
+        content.as_bytes()
+    );
+    assert_eq!(result[2]["result"]["isError"], true);
 }
 
 #[test]

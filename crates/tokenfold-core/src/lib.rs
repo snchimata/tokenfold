@@ -21,7 +21,7 @@ pub mod status;
 pub mod token_estimator;
 pub mod transforms;
 
-pub use budget::{CompressionPolicy, LossyPath, Preset, PruningPolicy, TaskScope};
+pub use budget::{CompressionPolicy, LossyPath, Preset, PruningPolicy, Representation, TaskScope};
 pub use codec::{DecodeFormat, OutputEncoding, decode, encode_toon};
 pub use errors::TokenFoldError;
 pub use input::{CompressionInput, CompressionOutput, InputFormat};

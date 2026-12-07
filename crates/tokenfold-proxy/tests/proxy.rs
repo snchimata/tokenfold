@@ -808,6 +808,8 @@ fn observation_commitments_survive_proxy_restart() {
     let path = root.join("ledger.json");
     let args = [
         "--observations",
+        "--representation",
+        "folded",
         "--observation-ledger-path",
         path.to_str().unwrap(),
     ];
@@ -857,7 +859,10 @@ fn observations_are_off_unless_the_operator_opts_in() {
 #[test]
 fn enabling_observations_shrinks_only_the_tool_result() {
     let (upstream_addr, received) = spawn_echo_upstream();
-    let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), &["--observations"]);
+    let proxy = ProxyProcess::start(
+        &format!("http://{upstream_addr}"),
+        &["--observations", "--representation", "folded"],
+    );
     let baseline = chat_with_one_tool_result();
     let raw_body = serde_json::to_vec(&baseline).unwrap();
 
@@ -887,6 +892,19 @@ fn enabling_observations_shrinks_only_the_tool_result() {
 }
 
 #[test]
+fn observations_keep_compact_json_tool_results_readable_by_default() {
+    let (upstream, received) = spawn_echo_upstream();
+    let proxy = ProxyProcess::start(&format!("http://{upstream}"), &["--observations"]);
+    let compact = chat_with_one_tool_result().to_string();
+    let response = ureq::post(proxy.url("/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .send(compact.as_bytes())
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(received.lock().unwrap().as_slice(), compact.as_bytes());
+}
+
+#[test]
 fn the_threshold_flag_suppresses_small_results() {
     let (upstream_addr, received) = spawn_echo_upstream();
     let raw_body = serde_json::to_vec(&chat_with_one_tool_result()).unwrap();
@@ -896,6 +914,8 @@ fn the_threshold_flag_suppresses_small_results() {
         &format!("http://{upstream_addr}"),
         &[
             "--observations",
+            "--representation",
+            "folded",
             "--observation-min-content-bytes",
             &threshold,
         ],
@@ -915,7 +935,10 @@ fn an_unactivated_route_never_consults_the_observation_adapter() {
     // Observations enabled, but this route is not the one the adapter owns. The body is a valid
     // chat payload, so a body-sniffing implementation would have rewritten it -- which is exactly
     // the guess this gate exists to prevent.
-    let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), &["--observations"]);
+    let proxy = ProxyProcess::start(
+        &format!("http://{upstream_addr}"),
+        &["--observations", "--representation", "folded"],
+    );
     // A small body the pre-existing whole-body path leaves alone, so the only thing that could
     // change it is the observation adapter.
     let raw_body = serde_json::to_vec(&serde_json::json!({
@@ -1109,6 +1132,8 @@ fn size_thresholds_apply_to_proxy_local_and_observation_units() {
             "--config",
             config.to_str().unwrap(),
             "--observations",
+            "--representation",
+            "folded",
             "--workers",
             "1",
         ],
@@ -1146,6 +1171,8 @@ fn role_opt_ins_use_host_settings_on_the_existing_observation_route() {
             "--config",
             config.to_str().unwrap(),
             "--observations",
+            "--representation",
+            "folded",
             "--workers",
             "1",
         ],
@@ -1195,7 +1222,7 @@ fn local_provider_units_return_role_receipts_from_proxy_compression_endpoint() {
     let mut response = ureq::post(proxy.url("/v1/compress"))
         .header("Content-Type", "application/json")
         .send(
-            serde_json::json!({"content":payload})
+            serde_json::json!({"content":payload,"representation":"folded"})
                 .to_string()
                 .as_bytes(),
         )
@@ -1219,6 +1246,35 @@ fn local_provider_units_return_role_receipts_from_proxy_compression_endpoint() {
         rsp["report"]["compressed_tokens"].as_u64().unwrap() as usize,
         tokenfold_core::pipeline::configured_estimator().count_bytes(returned.as_bytes())
     );
+}
+
+#[test]
+fn local_compress_defaults_to_json_and_accepts_explicit_column_folding() {
+    let proxy = ProxyProcess::start("http://127.0.0.1:1", &[]);
+    let fixture = chat_with_one_tool_result();
+    let content = fixture["messages"][2]["content"].as_str().unwrap();
+    for explicit in [false, true] {
+        let mut body = serde_json::json!({"content":content});
+        if explicit {
+            body["representation"] = serde_json::json!("folded");
+        }
+        let response = ureq::post(proxy.url("/v1/compress"))
+            .header("Content-Type", "application/json")
+            .send(body.to_string().as_bytes())
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+        let returned = result["content"].as_str().unwrap();
+        if explicit {
+            assert!(returned.contains("__tf_cols__") && !returned.contains("__tf_dict__"));
+            assert_eq!(
+                tokenfold_core::decode(returned.as_bytes(), tokenfold_core::DecodeFormat::Json)
+                    .unwrap(),
+                content.as_bytes()
+            );
+        } else {
+            assert_eq!(returned, content);
+        }
+    }
 }
 
 #[test]

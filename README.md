@@ -155,9 +155,10 @@ Saved fixture results, not universal savings or downstream quality guarantees:
 
 | Scope | Measured result | Limits and evidence |
 | --- | --- | --- |
-| Core structural compression | **45.6-63.9% on two fixtures, lossless** | Tool schemas and the 30-record API response; exact JSON-value recovery |
-| Core vs. Headroom | **6/6 fixture wins**, 13,071 -> 8,715 tokens (**33.3% saved**) | Default local generic-JSON paths; Tokenfold recovered 6/6 exactly, Headroom matched 4/6 |
-| Tokenfold JSON vs. TOON 4.1.1 | **7/7 fixture wins**, 12,776 vs. 14,841 tokens | 13.9% fewer tokens than TOON in this corpus; both paths round-trip |
+| 0.7 native JSON default | **37.9% fewer local tokens** | 30-record API response, 3,812 -> 2,366; whitespace only, no decode needed |
+| 0.6 structural compression (historical) | **45.6-63.9% on two fixtures, lossless** | Legacy folding, not the 0.7 JSON default; exact JSON-value recovery |
+| 0.6 Core vs. Headroom (historical) | **6/6 fixture wins**, 13,071 -> 8,715 tokens (**33.3% saved**) | Saved 0.6 generic-JSON paths; Tokenfold recovered 6/6 exactly, Headroom matched 4/6 |
+| 0.6 Tokenfold JSON vs. TOON 4.1.1 (historical) | **7/7 fixture wins**, 12,776 vs. 14,841 tokens | 13.9% fewer tokens than TOON in this corpus; both paths round-trip |
 | Opt-in, recoverable pruning | **Up to 96.3% fewer tokens (showcase)** | A 100-row heterogeneous feed; omitted rows stored behind local `$tf_ref` handles, not lossless inline compression |
 
 These structural counts use exact `o200k_base` accounting. Inputs and provenance
@@ -556,11 +557,11 @@ selection is explicitly enabled.
 | Preset | Behavior |
 | --- | --- |
 | `conservative` | Minification only; no restructuring of what the model sees. |
-| `balanced` (default) | Minification plus reversible columnar folding (`json_field_fold`, `json_value_dict`, `log_field_fold`) on eligible formats. |
+| `balanced` (default) | Minifies JSON. Eligible JSON rows fold only with `--representation folded`. Reversible log folding is selected separately by the input format. |
 | `aggressive` | Same default transform set as `balanced` today. |
 
 Provider message formats (`openai_json`, `anthropic_json`) use minification
-only; columnar folding applies to generic JSON (`--format json`). The default
+only; explicit column folding applies to generic JSON (`--format json`). The default
 proxy path follows this rule. Explicit `--observations` enables lossless
 compression of eligible JSON tool-result strings on `/v1/chat/completions`
 without folding the provider envelope; see [observation compression](docs/configuration.md#restart-safe-observation-commitments).
@@ -605,8 +606,9 @@ See the [full method, failures and limits](docs/sdk-benchmarks-0.6.0.md),
 
 ### Lossless corpus counts
 
-Exact `o200k_base` token counts, original input versus Tokenfold's lossless
-output across the six-fixture Headroom corpus:
+Historical 0.6 `o200k_base` counts, original input versus lossless output
+across the six-fixture Headroom corpus. This used the old folding default,
+not the native 0.7 JSON default:
 
 <div align="center">
   <img src="https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/assets/Chart.png" alt="Exact tokens: original input vs. Tokenfold lossless output across the six-fixture Headroom corpus" width="80%" />
@@ -615,6 +617,9 @@ output across the six-fixture Headroom corpus:
 <div align="center"><sub>Original input vs. Tokenfold lossless output, exact o200k_base token counts</sub></div>
 
 ### Competitive comparison
+
+The following tables record the saved 0.6 experiments, not results for the
+0.7 default or for its explicit column-only representation.
 
 #### Tokenfold Core vs. Headroom (all 6 fixtures)
 
@@ -668,9 +673,9 @@ comparator revisions, and full fixture-level results.
 <details>
 <summary><strong>Headroom benchmark methodology and reproduction</strong></summary>
 
-This comparison covers default local generic-JSON paths, not multi-turn message
-history or hosted proxy behavior. On these raw JSON arrays, schemas, and nested
-payloads, Tokenfold's default local path produced fewer tokens than
+This historical comparison covers the 0.6 default local generic-JSON paths,
+not multi-turn message history or hosted proxy behavior. On these raw JSON
+arrays, schemas, and nested payloads, the 0.6 Tokenfold path produced fewer tokens than
 [Headroom](https://github.com/headroomlabs-ai/headroom) on **all six** while
 decoding every value exactly.
 
@@ -820,15 +825,15 @@ explicit TOON output codec.
 
 ### Recoverable lossy pruning
 
-While Tokenfold Core defaults to lossless structural folding, heterogeneous
-array feeds (such as long logs or search results) benefit from recoverable
-pruning when strict context budgets apply:
+Native 0.7 compression keeps JSON readable by default, and column folding is
+opt-in. Large heterogeneous JSON arrays can also use recoverable pruning when
+strict context budgets apply:
 
 | | Lossless - default | Recoverable lossy - opt-in |
 | --- | --- | --- |
-| **What it does** | Minifies, folds repeated keys into columns, and stores repeated values once | Adds deterministic ranking and retrieval markers for selected array rows |
+| **What it does** | Minifies JSON; explicit `--representation folded` folds repeated keys into columns but keeps values inline | Adds deterministic ranking and retrieval markers for selected array rows |
 | **Best on** | Uniform records, schemas, logs, diffs | Search results, mixed event feeds, agent traces, long arrays |
-| **Measured here** | **45.6-63.9%** fewer tokens on two versioned fixtures | **51.7-96.3%** fewer tokens (40-event feed at 51.7-68.2%; 100-row showcase at 96.3%) |
+| **Measured here** | **37.9%** fewer local tokens on the 30-record API response with the native 0.7 default | **51.7-96.3%** fewer tokens in the saved pruning runs (40-event feed at 51.7-68.2%; 100-row showcase at 96.3%) |
 | **Recovery** | All data remains in the payload | Every emitted marker resolves through the local retrieval store |
 
 
@@ -993,8 +998,10 @@ cargo run --release --locked -p tokenfold-cli -- \
   inspect examples/api_response.json --format json
 ```
 
-The bundled 30-record API response reports 3,812 -> 1,376 tokens, a **63.9%
-lossless reduction**. Benchmark sources and thresholds live in [CHANGELOG.md](https://github.com/snchimata/tokenfold/blob/main/CHANGELOG.md)
+The bundled 30-record API response reports 3,812 -> 2,366 local tokens with
+the native 0.7 default, a **37.9% lossless reduction**. The saved 0.6 folding
+experiment reported 3,812 -> 1,376; it is not the current default.
+Benchmark sources and thresholds live in [CHANGELOG.md](https://github.com/snchimata/tokenfold/blob/main/CHANGELOG.md)
 and [`crates/tokenfold-core/benches/THRESHOLDS.toml`](https://github.com/snchimata/tokenfold/blob/main/crates/tokenfold-core/benches/THRESHOLDS.toml).
 
 <br />

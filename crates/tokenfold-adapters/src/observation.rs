@@ -52,7 +52,8 @@ use tokenfold_core::safety::parse_unambiguous_json;
 use tokenfold_core::token_estimator::{self, ByteHeuristicEstimator, TokenEstimator};
 use tokenfold_core::transforms::json::minify_json;
 use tokenfold_core::{
-    CompressionInput, CompressionOutput, CompressionPolicy, InputFormat, TokenFoldError,
+    CompressionInput, CompressionOutput, CompressionPolicy, InputFormat, Representation,
+    TokenFoldError,
 };
 
 use crate::session::SessionLedger;
@@ -1153,16 +1154,14 @@ fn splice_unit(
         return Err("deadline".into());
     }
     let format = item.role_format.unwrap_or(InputFormat::Json);
-    let Some(replacement) = compress_result(
-        item.content,
-        format,
-        role_policy
-            .filter(|_| item.role_format.is_some())
-            .unwrap_or(compression),
-        start,
-        estimator,
-    )?
-    .filter(|replacement| proves_role_replacement(item.content, replacement, format)) else {
+    let policy = role_policy
+        .filter(|_| item.role_format.is_some())
+        .unwrap_or(compression);
+    let Some(replacement) = compress_result(item.content, format, policy, start, estimator)?
+        .filter(|replacement| {
+            proves_role_replacement(item.content, replacement, format, policy.representation)
+        })
+    else {
         if item.role_format.is_none() {
             return Err("selected tool result did not compress or round-trip".into());
         }
@@ -1174,15 +1173,24 @@ fn splice_unit(
     if item.role_format.is_some() {
         role_replacements.push(replacement);
     }
-    Ok(Some(if format == InputFormat::Json {
-        "json_roundtrip"
-    } else {
-        "text_roundtrip"
+    Ok(Some(match (format, policy.representation) {
+        (InputFormat::Json, Some(Representation::Json)) => "json_whitespace_only",
+        (InputFormat::Json, _) => "json_roundtrip",
+        _ => "text_roundtrip",
     }))
 }
 
-fn proves_role_replacement(original: &str, replacement: &str, format: InputFormat) -> bool {
+fn proves_role_replacement(
+    original: &str,
+    replacement: &str,
+    format: InputFormat,
+    representation: Option<Representation>,
+) -> bool {
     if format == InputFormat::Json {
+        if representation == Some(Representation::Json) {
+            return minify_json(original.as_bytes())
+                .is_ok_and(|expected| expected == replacement.as_bytes());
+        }
         parse_unambiguous_json(replacement.as_bytes()).is_ok()
             && tokenfold_core::decode(replacement.as_bytes(), DecodeFormat::Json)
                 .ok()

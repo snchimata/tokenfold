@@ -97,6 +97,106 @@ fn compress_reads_stdin_and_keeps_payload_on_stdout() {
 }
 
 #[test]
+fn json_is_the_native_default_and_folded_is_explicit_and_column_only() {
+    let value = serde_json::json!({"rows":(0..20).map(|id|
+        serde_json::json!({"id":id,"status_code_description":"repetitive status text that stays inline even in a column"})
+    ).collect::<Vec<_>>()});
+    let compact = serde_json::to_vec(&value).unwrap();
+    let pretty = serde_json::to_vec_pretty(&value).unwrap();
+    for raw in [&compact, &pretty] {
+        let output = run_stdin(&["compress", "--format", "json", "-"], raw);
+        assert!(output.status.success());
+        assert!(
+            output.stdout == compact,
+            "default JSON must not require decoding"
+        );
+    }
+    let output = run_stdin(
+        &[
+            "--enable",
+            "json_value_dict",
+            "compress",
+            "--format",
+            "json",
+            "--representation",
+            "folded",
+            "-",
+        ],
+        &pretty,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let folded: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(folded["rows"]["__tf_cols__"].is_array());
+    assert_eq!(
+        folded["rows"]["__tf_rows__"][0][1],
+        value["rows"][0]["status_code_description"]
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("__tf_dict__"));
+    let restored =
+        tokenfold_core::decode(&output.stdout, tokenfold_core::DecodeFormat::Json).unwrap();
+    assert_eq!(restored, compact);
+}
+
+#[test]
+fn folded_keeps_unrepresentable_numbers_without_rounding() {
+    let row =
+        r#"{"very_long_exact_identifier":18446744073709551617,"constant_fixture_label":"same"}"#;
+    let raw = format!("[{}]", [row; 20].join(","));
+    let result = run_stdin(
+        &[
+            "compress",
+            "--format",
+            "json",
+            "--representation",
+            "folded",
+            "-",
+        ],
+        raw.as_bytes(),
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(result.stdout, raw.as_bytes());
+    let decoded = run_stdin(&["decode", "--from", "json", "-"], &result.stdout);
+    assert!(decoded.status.success());
+    assert!(
+        decoded.stdout == raw.as_bytes(),
+        "decode must not renormalize digit strings"
+    );
+}
+
+#[test]
+fn folded_refuses_input_with_an_ambiguous_existing_dictionary_frame() {
+    let raw = serde_json::json!({
+        "__tf_dict__": [],
+        "__tf_data__": (0..12).map(|id|
+            serde_json::json!({"id":id,"status_name_for_display":"keep the literal wrapper"})
+        ).collect::<Vec<_>>()
+    })
+    .to_string();
+    let output = run_stdin(
+        &[
+            "compress",
+            "--format",
+            "json",
+            "--representation",
+            "folded",
+            "-",
+        ],
+        raw.as_bytes(),
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("frame syntax"));
+}
+
+#[test]
 fn text_receipt_includes_savings_percentage() {
     let input = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -115,7 +215,7 @@ fn text_receipt_includes_savings_percentage() {
         .unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("savings_pct: 63.9"), "stdout was: {stdout}");
+    assert!(stdout.contains("savings_pct: 37.9"), "stdout was: {stdout}");
 }
 
 /// Regression test for a bug an adversarial review caught: `--dry-run` routes to the same code
@@ -345,6 +445,8 @@ fn local_provider_units_return_byte_exact_cli_splices_and_receipts() {
         &[
             "--json",
             "compress",
+            "--representation",
+            "folded",
             "--config",
             config.to_str().unwrap(),
             "-",
@@ -521,7 +623,13 @@ max_output_tokens = 32
     let out = Command::new(bin())
         .env("TOKENFOLD_CONFIG_DIR", &root)
         .env_remove("TOKENFOLD_COMPRESSION_TARGET_TOKENS")
-        .args(["--json", "compress", "--config"])
+        .args([
+            "--json",
+            "compress",
+            "--representation",
+            "folded",
+            "--config",
+        ])
         .arg(&config)
         .arg(&input)
         .output()
