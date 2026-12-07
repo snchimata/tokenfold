@@ -12,10 +12,15 @@ name: Release
 # picked; until then the release notes must say "checksummed, not signed."
 #
 # Pushing a `v*.*.*` tag builds and publishes the matching GitHub Release.
+# A manual run validates the same artifact set without publishing it.
 
 on:
   push:
     tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -24,7 +29,7 @@ jobs:
   sdk-artifacts:
     uses: ./.github/workflows/sdk-artifacts.yml
     with:
-      native_artifact_retention_days: 30
+      native_artifact_retention_days: ${{ github.event_name == 'push' && 30 || 1 }}
 
   lint:
     name: lint
@@ -35,6 +40,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - name: Verify tag matches Cargo version
+        if: github.event_name == 'push'
         run: |
           version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
           test "$GITHUB_REF_NAME" = "v$version"
@@ -77,6 +83,7 @@ jobs:
   # a signal to investigate, not an automatic release blocker, until a dedicated runner exists.
   bench-regression:
     name: bench-regression
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
@@ -93,7 +100,7 @@ jobs:
 
   cross-compile:
     name: cross-compile (${{ matrix.target }})
-    needs: [lint, test, security, golden-cross-platform, bench-regression, fidelity-smoke]
+    needs: [lint, test, security, golden-cross-platform, fidelity-smoke]
     strategy:
       matrix:
         include:
@@ -152,7 +159,7 @@ jobs:
 
   sbom:
     name: sbom
-    needs: [lint, test, security, golden-cross-platform, bench-regression, fidelity-smoke]
+    needs: [lint, test, security, golden-cross-platform, fidelity-smoke]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -168,12 +175,32 @@ jobs:
 
   appimage:
     name: appimage (anylinux-${{ matrix.arch }})
-    needs: [lint, test, security, golden-cross-platform, bench-regression, fidelity-smoke]
+    needs: [lint, test, security, golden-cross-platform, fidelity-smoke]
     uses: ./.github/workflows/appimage-build.yml
+
+  rehearse-release:
+    if: github.event_name == 'workflow_dispatch'
+    needs: [cross-compile, sbom, sdk-artifacts, appimage]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+      - name: Verify and stage allowed release assets without publishing
+        shell: bash
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.loads(open("Cargo.toml", encoding="utf-8").read())["workspace"]["package"]["version"])')
+          python3 scripts/stage-release-assets.py "$version" dist release
 
   publish-github-release:
     name: publish-github-release
-    needs: [cross-compile, sbom, sdk-artifacts, appimage]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [cross-compile, sbom, sdk-artifacts, appimage, bench-regression]
     runs-on: ubuntu-latest
     permissions:
       actions: read

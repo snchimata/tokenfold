@@ -161,6 +161,24 @@ test("release publication only sees assets checked by the allowlist", () => {
   assert.match(publish, /files: release\/\*/);
 });
 
+test("manual release staging uses the same build artifacts without GitHub write access", () => {
+  const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  assert.match(release, /^  workflow_dispatch:$/m);
+  assert.match(release, /^permissions:\n  contents: read$/m);
+  assert.equal([...release.matchAll(/^\s+contents: write$/gm)].length, 1);
+  assert.match(release, /bench-regression:\n +name: bench-regression\n +if: github\.event_name == 'push'/);
+  const rehearsal = release.slice(release.indexOf("\n  rehearse-release:"), release.indexOf("\n  publish-github-release:"));
+  const publish = release.slice(release.indexOf("\n  publish-github-release:"));
+  assert.match(rehearsal, /if: github\.event_name == 'workflow_dispatch'/);
+  assert.match(rehearsal, /needs: \[cross-compile, sbom, sdk-artifacts, appimage\]/);
+  assert.match(rehearsal, /permissions:\s+contents: read/);
+  assert.match(rehearsal, /scripts\/stage-release-assets\.py "\$version" dist release/);
+  assert.doesNotMatch(rehearsal, /contents: write|action-gh-release|native-addon-handoff\.py pin/);
+  assert.match(publish, /if: github\.event_name == 'push' && github\.ref_type == 'tag'/);
+  assert.match(publish, /needs: \[cross-compile, sbom, sdk-artifacts, appimage, bench-regression\]/);
+  assert.doesNotMatch(release, /needs: \[lint, test, security, golden-cross-platform, bench-regression/);
+});
+
 test("npm native publication uses OIDC without falling back to the release token", () => {
   const workflow = readFileSync(new URL("../.github/workflows/publish-packages.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
   const publish = workflow.slice(workflow.indexOf("\n  publish-npm:"));
@@ -184,7 +202,7 @@ test("npm packaging uses the pinned release-run addons, never the public copies 
   assert.match(pack, /native-addon-handoff\.py stage "\$VERSION" target\/release-addons target\/npm-tarballs/);
   assert.match(pack, /gh release download "v\$VERSION" .* --pattern "tokenfold-\*-\*\.tar\.gz\*" --dir target\/npm-assets/);
   assert.match(release, /native-addon-handoff\.py pin "\$GITHUB_RUN_ID" release-artifacts\.json/);
-  assert.match(release, /native_artifact_retention_days: 30/);
+  assert.match(release, /native_artifact_retention_days: \$\{\{ github\.event_name == 'push' && 30 \|\| 1 \}\}/);
   assert.match(sdk, /retention-days: \$\{\{ inputs\.native_artifact_retention_days \}\}/);
   assert.deepEqual([...receipt.matchAll(/^    "sdk-native-([^"]+)": "[^"]+",$/gm)].map(m => m[1]).sort(),
     [...sdk.matchAll(/, target: ([\w-]+)\}/g)].map(m => m[1]).sort());
