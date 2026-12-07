@@ -145,6 +145,17 @@ fn proxy_enforces_host_and_browser_origin_on_control_routes() {
         .http_status_as_error(false)
         .build()
         .into();
+    let assert_error = |response: ureq::http::Response<ureq::Body>, status| {
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        let body: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+        assert_eq!(body.as_object().unwrap().len(), 1);
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|message| !message.is_empty())
+        );
+    };
     for path in [
         "/livez",
         "/stats",
@@ -157,7 +168,7 @@ fn proxy_enforces_host_and_browser_origin_on_control_routes() {
             .header("Host", "unlisted.invalid")
             .call()
             .unwrap();
-        assert_eq!(response.status(), 421, "{path}");
+        assert_error(response, 421);
     }
     for path in ["/stats", "/dashboard", "/admin/unknown"] {
         let response = client
@@ -165,14 +176,14 @@ fn proxy_enforces_host_and_browser_origin_on_control_routes() {
             .header("Origin", "http://unlisted.invalid")
             .call()
             .unwrap();
-        assert_eq!(response.status(), 403, "{path}");
+        assert_error(response, 403);
     }
     let response = client
         .get(proxy.url("/stats"))
         .header("Sec-Fetch-Site", "cross-site")
         .call()
         .unwrap();
-    assert_eq!(response.status(), 403);
+    assert_error(response, 403);
     let response = client
         .get(proxy.url("/stats"))
         .header("Origin", format!("http://{}", proxy.addr))
@@ -180,7 +191,7 @@ fn proxy_enforces_host_and_browser_origin_on_control_routes() {
         .unwrap();
     assert_eq!(response.status(), 200);
     let response = client.get(proxy.url("/admin/unknown")).call().unwrap();
-    assert_eq!(response.status(), 404);
+    assert_error(response, 404);
 
     let refusal = raw_request(
         &proxy.addr,
@@ -256,6 +267,36 @@ fn refuses_upstream_userinfo_query_and_fragment_without_echoing_them() {
         assert!(stderr.contains("--upstream"));
         assert!(!stderr.contains(private));
     }
+}
+
+#[test]
+fn invalid_startup_arguments_and_unavailable_listener_have_distinct_exit_codes() {
+    let invalid = Command::new(bin())
+        .args(["--upstream", "https://localhost", "--bind", "not-a-socket"])
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid --bind"));
+
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut child = Command::new(bin())
+        .args(["--upstream", "https://localhost", "--bind"])
+        .arg(occupied.local_addr().unwrap().to_string())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("proxy did not exit when the listener was already occupied");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let unavailable = child.wait_with_output().unwrap();
+    assert_eq!(unavailable.status.code(), Some(6));
+    assert!(String::from_utf8_lossy(&unavailable.stderr).contains("failed to bind"));
 }
 
 #[test]
