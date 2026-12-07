@@ -299,9 +299,9 @@ fn build_input(arguments: &Value) -> Result<(CompressionInput, bool), String> {
     let content_present = arguments.get("content").is_some_and(|v| !v.is_null());
     let messages_present = arguments.get("messages").is_some_and(|v| !v.is_null());
 
-    let explicit_format = match arguments.get("format").and_then(Value::as_str) {
-        Some(s) => Some(FormatArg::parse(s).map(FormatArg::to_input_format)?),
-        None => None,
+    let format = match arguments.get("format").and_then(Value::as_str) {
+        Some(s) => FormatArg::parse(s).map(FormatArg::to_input_format)?,
+        None => InputFormat::Auto,
     };
 
     match (content_present, messages_present) {
@@ -314,9 +314,6 @@ fn build_input(arguments: &Value) -> Result<(CompressionInput, bool), String> {
                 .as_str()
                 .ok_or("`content` must be a string")?;
             let bytes = text.as_bytes().to_vec();
-            let format = explicit_format
-                .filter(|f| *f != InputFormat::Auto)
-                .unwrap_or_else(|| tokenfold_core::router::detect_format(&bytes));
             Ok((CompressionInput { format, bytes }, false))
         }
         (false, true) => {
@@ -325,9 +322,6 @@ fn build_input(arguments: &Value) -> Result<(CompressionInput, bool), String> {
                 .ok_or("`messages` must be an array")?;
             let bytes =
                 serde_json::to_vec(&json!({"messages": messages})).map_err(|e| e.to_string())?;
-            let format = explicit_format
-                .filter(|f| *f != InputFormat::Auto)
-                .unwrap_or_else(|| tokenfold_core::router::detect_format(&bytes));
             Ok((CompressionInput { format, bytes }, true))
         }
     }

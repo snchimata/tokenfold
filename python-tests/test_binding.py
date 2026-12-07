@@ -30,6 +30,19 @@ def test_compress_returns_bytes_and_v2_receipt():
     assert result.report.raw["output_encoding"] == "json"
 
 
+def test_legacy_auto_keeps_its_unchanged_payload_contract():
+    payload = b'{ "messages": [{"role": "user", "content": "keep this"}] }'
+    for kwargs in ({}, {"format": tokenfold.InputFormat.AUTO}, {"format": "auto"}):
+        result = tokenfold.compress(payload, **kwargs)
+        assert result.payload == payload
+        assert result.report.raw["format"] == "auto"
+        assert tokenfold.inspect(payload, **kwargs).raw["format"] == "auto"
+    secret = b"sk-TESTONLY0123456789abcdefghijkl"
+    redacted = tokenfold.compress(b"fixture: " + secret)
+    assert secret not in redacted.payload
+    assert redacted.report.raw["format"] == "auto"
+
+
 def test_inspect_returns_receipt_not_payload():
     receipt = tokenfold.inspect(b"\x00\xff\x01", format=tokenfold.InputFormat.PLAIN_TEXT)
     assert isinstance(receipt, tokenfold.CompressionReport)

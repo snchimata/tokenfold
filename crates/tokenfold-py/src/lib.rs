@@ -875,7 +875,8 @@ fn run_compress(
         format,
         bytes: bytes.clone(),
     };
-    let out = tokenfold_core::compress(input, &resolved_policy).map_err(map_err)?;
+    let out =
+        tokenfold_core::pipeline::compress_resolved(input, &resolved_policy).map_err(map_err)?;
     check_estimator_budget_gate(
         &out.report,
         resolved_policy.target_tokens,

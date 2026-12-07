@@ -1091,6 +1091,24 @@ fn fenced_patch_keeps_git_diff_format_on_auto_compression() {
 }
 
 #[test]
+fn benchmark_explicit_auto_matches_the_default_format() {
+    let fixture = payload_path();
+    let run = |format: &[&str]| {
+        let output = Command::new(bin())
+            .args(["--json", "benchmark", &fixture])
+            .args(format)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        rows[0]["report"].clone()
+    };
+    let default = run(&[]);
+    assert_eq!(default["format"], "openai_json");
+    assert_eq!(run(&["--format", "auto"]), default);
+}
+
+#[test]
 fn v2_hard_target_suppresses_payload_and_output_file() {
     let path = std::env::temp_dir().join(format!("tokenfold_hard_{}.json", std::process::id()));
     std::fs::remove_file(&path).ok();

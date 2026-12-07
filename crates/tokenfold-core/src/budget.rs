@@ -377,10 +377,22 @@ pub fn protected_floor(
 /// check each one independently — concatenated messages are rarely contiguous in the
 /// original document, so a single substring check across the whole blob would be meaningless.
 pub fn protected_segments(input: &CompressionInput, policy: &CompressionPolicy) -> Vec<Vec<u8>> {
-    match input.format {
-        InputFormat::OpenAiJson => extract_openai_protected(&input.bytes, policy),
-        InputFormat::AnthropicJson => extract_anthropic_protected(&input.bytes, policy),
-        InputFormat::GitDiff => extract_diff_protected(&input.bytes),
+    protected_segments_for_format(
+        &input.bytes,
+        crate::router::resolve_format(input.format, &input.bytes, InputFormat::PlainText),
+        policy,
+    )
+}
+
+pub(crate) fn protected_segments_for_format(
+    bytes: &[u8],
+    format: InputFormat,
+    policy: &CompressionPolicy,
+) -> Vec<Vec<u8>> {
+    match format {
+        InputFormat::OpenAiJson => extract_openai_protected(bytes, policy),
+        InputFormat::AnthropicJson => extract_anthropic_protected(bytes, policy),
+        InputFormat::GitDiff => extract_diff_protected(bytes),
         // Git status bypasses the transform loop, so it needs no per-segment check.
         // Generic Json has no "protected" sub-segment either — json_field_fold's own
         // round-trip safety gate is what guarantees its data is preserved.

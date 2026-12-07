@@ -397,6 +397,8 @@ tokenfold compress payload.json --format json --output payload.compact.json
 
 In 0.7, `tokenfold detect payload.json` prints the detected content kind without
 rewriting or storing the input. Omit the filename to read from stdin.
+`tokenfold benchmark` includes format detection in its elapsed time when the
+format is automatic; pass an explicit `--format` to time compression without detection.
 
 `tokenfold wrap --store-originals -- cargo test` can shorten long logs while
 keeping the head and tail. When a Tokenfold filter truncates, the output includes a

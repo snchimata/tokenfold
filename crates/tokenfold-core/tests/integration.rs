@@ -3,7 +3,74 @@
 //! behavior), these exercise `compress`/`compress_with_estimator` as a whole.
 
 use tokenfold_core::status::Status;
-use tokenfold_core::{CompressionInput, CompressionPolicy, Preset};
+use tokenfold_core::{CompressionInput, CompressionPolicy, InputFormat, Preset};
+
+#[test]
+fn core_auto_matches_the_detected_pipeline() {
+    use tokenfold_core::compress_with_estimator;
+    use tokenfold_core::token_estimator::ByteHeuristicEstimator;
+
+    let policy = CompressionPolicy::builder().build().unwrap();
+    let cases: &[(&[u8], InputFormat)] = &[
+        (br#"{ "items": [1, 2] }"#, InputFormat::Json),
+        (br#"{ "messages": [] }"#, InputFormat::Json),
+        (
+            br#"{ "messages": [{ "role": "user", "content": "Keep the return date." }] }"#,
+            InputFormat::OpenAiJson,
+        ),
+        (
+            br#"{ "system": "Do not guess.", "messages": [{"role":"user","content":"Check the date."}] }"#,
+            InputFormat::AnthropicJson,
+        ),
+        (b"--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n", InputFormat::GitDiff),
+        (b"Meeting notes\nThe release is after the audit.\n", InputFormat::PlainText),
+    ];
+    for (bytes, format) in cases {
+        let input = CompressionInput {
+            format: InputFormat::Auto,
+            bytes: bytes.to_vec(),
+        };
+        let expected = CompressionInput {
+            format: *format,
+            bytes: bytes.to_vec(),
+        };
+        assert_eq!(
+            compress_with_estimator(input.clone(), &policy, &ByteHeuristicEstimator).unwrap(),
+            compress_with_estimator(expected.clone(), &policy, &ByteHeuristicEstimator).unwrap(),
+            "{format:?}"
+        );
+        assert_eq!(
+            tokenfold_core::budget::protected_floor(&input, &policy, &ByteHeuristicEstimator),
+            tokenfold_core::budget::protected_floor(&expected, &policy, &ByteHeuristicEstimator),
+            "{format:?}"
+        );
+    }
+}
+
+#[test]
+fn wrapped_auto_uses_command_output_fallback_without_overriding_explicit_format() {
+    let policy = CompressionPolicy::builder().build().unwrap();
+    for (format, bytes, expected) in [
+        (
+            InputFormat::Auto,
+            b"\x1b[31mcommand failed\x1b[0m".as_slice(),
+            "command_output",
+        ),
+        (InputFormat::Auto, br#"{"exit":1}"#.as_slice(), "json"),
+        (
+            InputFormat::PlainText,
+            br#"{"exit":1}"#.as_slice(),
+            "plain_text",
+        ),
+    ] {
+        let input = CompressionInput {
+            format,
+            bytes: bytes.to_vec(),
+        };
+        let output = tokenfold_core::pipeline::compress_wrapped(input, &policy).unwrap();
+        assert_eq!(output.report.format, expected);
+    }
+}
 
 #[test]
 fn provider_pipeline_applies_only_reversible_json_minification() {

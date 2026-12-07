@@ -15,6 +15,10 @@ let output = compress(input, &policy)?;
 
 Run the complete example with `cargo run -p tokenfold-core --example quickstart`.
 
+`InputFormat::Auto` selects the compression format in core, before token accounting.
+An explicit format always takes precedence. Captured commands use command output
+as the unstructured fallback; other inputs use plain text.
+
 ## Detector checks
 
 Run `cargo test -p tokenfold-core --test detector --locked -j 1 -- --nocapture` for

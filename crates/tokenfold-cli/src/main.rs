@@ -559,29 +559,6 @@ fn build_policy(
     builder.build()
 }
 
-fn resolve_format(
-    effective_format: Option<InputFormat>,
-    bytes: &[u8],
-    from_wrap: bool,
-) -> InputFormat {
-    effective_format.unwrap_or_else(|| match tokenfold_core::router::detect_format(bytes) {
-        InputFormat::PlainText if from_wrap => InputFormat::CommandOutput,
-        detected => detected,
-    })
-}
-
-#[test]
-fn wrap_auto_uses_command_output_only_for_unstructured_text() {
-    assert_eq!(
-        resolve_format(None, b"\x1b[31mcommand failed\x1b[0m", true),
-        InputFormat::CommandOutput
-    );
-    assert_eq!(
-        resolve_format(None, br#"{"exit":1}"#, true),
-        InputFormat::Json
-    );
-}
-
 fn write_payload(output: Option<&std::path::Path>, bytes: &[u8]) -> Result<(), TokenFoldError> {
     if let Some(path) = output {
         std::fs::write(path, bytes)?;
@@ -760,10 +737,9 @@ fn cmd_inspect(
         retrieval_store,
     )?;
     let bytes = read_input(&input, "input")?;
-    let resolved_format = resolve_format(resolved.effective.format, &bytes, false);
     let output = tokenfold_core::compress(
         CompressionInput {
-            format: resolved_format,
+            format: resolved.effective.format.unwrap_or(InputFormat::Auto),
             bytes,
         },
         &policy,
@@ -821,10 +797,9 @@ fn cmd_compress(
     )?;
     maintain_ledger(&resolved.effective);
     let bytes = read_input(&input, "input")?;
-    let resolved_format = resolve_format(resolved.effective.format, &bytes, false);
     let output = tokenfold_core::compress(
         CompressionInput {
-            format: resolved_format,
+            format: resolved.effective.format.unwrap_or(InputFormat::Auto),
             bytes,
         },
         &policy,
@@ -1435,7 +1410,7 @@ fn cmd_wrap(
         };
 
     let preserve_output = preserve_git_status || truncation_attempted;
-    let resolved_format = if preserve_output {
+    let format = if preserve_output {
         // Do not let generic compression lose the retained tail, the retrieval marker, or a fallback's full output.
         policy.disabled.extend(
             tokenfold_core::modes::ALL_ENTRIES
@@ -1447,15 +1422,15 @@ fn cmd_wrap(
         }
         InputFormat::CommandOutput
     } else {
-        resolve_format(resolved.effective.format, &pipeline_input, true)
+        resolved.effective.format.unwrap_or(InputFormat::Auto)
     };
     let compress_input_bytes = pipeline_input.len();
     let compression_input = CompressionInput {
-        format: resolved_format,
+        format,
         bytes: pipeline_input.clone(),
     };
     let compress_start = std::time::Instant::now();
-    let mut output = tokenfold_core::compress(compression_input, &policy)?;
+    let mut output = tokenfold_core::pipeline::compress_wrapped(compression_input, &policy)?;
     let compress_ms = compress_start.elapsed().as_secs_f64() * 1000.0;
 
     let redaction_applied =
@@ -1605,13 +1580,10 @@ fn cmd_benchmark(
     let mut rows = Vec::new();
     for path in &fixtures {
         let bytes = std::fs::read(path)?;
-        let resolved_format = format
-            .map(FormatArg::to_input_format)
-            .unwrap_or_else(|| tokenfold_core::router::detect_format(&bytes));
         let start = std::time::Instant::now();
         let output = tokenfold_core::compress(
             CompressionInput {
-                format: resolved_format,
+                format: format.map_or(InputFormat::Auto, FormatArg::to_input_format),
                 bytes,
             },
             &policy,

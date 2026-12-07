@@ -339,6 +339,32 @@ fn tools_call_compress_returns_messages_array_and_report() {
 }
 
 #[test]
+fn shared_auto_mcp_routes_content_and_preserves_explicit_text() {
+    let content = r#"{ "items": [1, 2] }"#;
+    let mut requests = String::new();
+    for (index, format) in [None, Some("auto"), Some("text")].into_iter().enumerate() {
+        let mut arguments = serde_json::json!({"content": content});
+        if let Some(format) = format {
+            arguments["format"] = serde_json::json!(format);
+        }
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": index + 1, "method": "tools/call",
+            "params": {"name": "tokenfold_compress", "arguments": arguments},
+        });
+        requests.push_str(&format!("{request}\n"));
+    }
+    let responses = run_mcp(&requests);
+    let results: Vec<_> = responses
+        .iter()
+        .map(|response| &response["result"]["structuredContent"])
+        .collect();
+    assert_eq!(results[0], results[1]);
+    assert_eq!(results[0]["report"]["format"], "json");
+    assert_eq!(results[2]["report"]["format"], "plain_text");
+    assert_eq!(results[2]["content"], content);
+}
+
+#[test]
 fn tools_call_inspect_never_returns_a_modified_payload() {
     let request = serde_json::json!({
         "jsonrpc": "2.0",

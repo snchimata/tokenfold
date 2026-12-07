@@ -452,7 +452,7 @@ fn run_compress(
 fn build_input(value: &Value) -> Result<(CompressionInput, bool), String> {
     let content_present = value.get("content").is_some_and(|v| !v.is_null());
     let messages_present = value.get("messages").is_some_and(|v| !v.is_null());
-    let explicit_format = parse_format(value.get("format").and_then(Value::as_str))?;
+    let format = parse_format(value.get("format").and_then(Value::as_str))?;
 
     match (content_present, messages_present) {
         (true, true) => {
@@ -464,13 +464,11 @@ fn build_input(value: &Value) -> Result<(CompressionInput, bool), String> {
                 .as_str()
                 .ok_or("`content` must be a string")?;
             let bytes = text.as_bytes().to_vec();
-            let format =
-                explicit_format.unwrap_or_else(|| tokenfold_core::router::detect_format(&bytes));
             Ok((CompressionInput { format, bytes }, false))
         }
         (false, true) => {
             // Generic folds may replace the messages array with a folded document.
-            if explicit_format == Some(InputFormat::Json) {
+            if format == InputFormat::Json {
                 return Err("format `json` requires `content`, not `messages`".into());
             }
             let messages = value["messages"]
@@ -479,27 +477,25 @@ fn build_input(value: &Value) -> Result<(CompressionInput, bool), String> {
             let bytes =
                 serde_json::to_vec(&json!({"messages": messages})).map_err(|e| e.to_string())?;
             // An empty messages envelope is not a generic JSON compression request.
-            let format = explicit_format.unwrap_or_else(|| {
-                if messages.is_empty() {
-                    InputFormat::PlainText
-                } else {
-                    tokenfold_core::router::detect_format(&bytes)
-                }
-            });
+            let format = if format == InputFormat::Auto && messages.is_empty() {
+                InputFormat::PlainText
+            } else {
+                format
+            };
             Ok((CompressionInput { format, bytes }, true))
         }
     }
 }
 
-fn parse_format(raw: Option<&str>) -> Result<Option<InputFormat>, String> {
+fn parse_format(raw: Option<&str>) -> Result<InputFormat, String> {
     match raw {
-        None | Some("auto") => Ok(None),
-        Some("json") => Ok(Some(InputFormat::Json)),
-        Some("openai_json") | Some("openai") => Ok(Some(InputFormat::OpenAiJson)),
-        Some("anthropic_json") | Some("anthropic") => Ok(Some(InputFormat::AnthropicJson)),
-        Some("plain_text") | Some("text") => Ok(Some(InputFormat::PlainText)),
-        Some("command_output") | Some("command") => Ok(Some(InputFormat::CommandOutput)),
-        Some("git_diff") | Some("diff") => Ok(Some(InputFormat::GitDiff)),
+        None | Some("auto") => Ok(InputFormat::Auto),
+        Some("json") => Ok(InputFormat::Json),
+        Some("openai_json") | Some("openai") => Ok(InputFormat::OpenAiJson),
+        Some("anthropic_json") | Some("anthropic") => Ok(InputFormat::AnthropicJson),
+        Some("plain_text") | Some("text") => Ok(InputFormat::PlainText),
+        Some("command_output") | Some("command") => Ok(InputFormat::CommandOutput),
+        Some("git_diff") | Some("diff") => Ok(InputFormat::GitDiff),
         Some(other) => Err(format!("unknown format: {other}")),
     }
 }

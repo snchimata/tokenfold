@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 
 use serde_json::Value;
 
-use crate::budget::{CompressionPolicy, Preset, TaskScope, protected_segments};
+use crate::budget::{CompressionPolicy, Preset, TaskScope, protected_segments_for_format};
 use crate::errors::TokenFoldError;
 use crate::input::{CompressionInput, CompressionOutput, InputFormat};
 use crate::modes::{self, ModeEntry, TransformId};
@@ -25,6 +25,32 @@ pub fn compress(
     input: CompressionInput,
     policy: &CompressionPolicy,
 ) -> Result<CompressionOutput, TokenFoldError> {
+    compress_configured(input, policy, Some(InputFormat::PlainText))
+}
+
+/// Compress captured command output. Auto still detects structured input, with a
+/// command-output fallback instead of the generic text fallback.
+pub fn compress_wrapped(
+    input: CompressionInput,
+    policy: &CompressionPolicy,
+) -> Result<CompressionOutput, TokenFoldError> {
+    compress_configured(input, policy, Some(InputFormat::CommandOutput))
+}
+
+// The 0.6 Python low-level API uses Auto for redaction-only passthrough.
+#[doc(hidden)]
+pub fn compress_resolved(
+    input: CompressionInput,
+    policy: &CompressionPolicy,
+) -> Result<CompressionOutput, TokenFoldError> {
+    compress_configured(input, policy, None)
+}
+
+fn compress_configured(
+    input: CompressionInput,
+    policy: &CompressionPolicy,
+    auto_fallback: Option<InputFormat>,
+) -> Result<CompressionOutput, TokenFoldError> {
     #[cfg(feature = "tiktoken")]
     {
         static ESTIMATOR: OnceLock<Option<crate::token_estimator::TiktokenEstimator>> =
@@ -32,10 +58,10 @@ pub fn compress(
         if let Some(estimator) =
             ESTIMATOR.get_or_init(|| crate::token_estimator::TiktokenEstimator::o200k_base().ok())
         {
-            return compress_with_estimator(input, policy, estimator);
+            return compress_inner(input, policy, estimator, auto_fallback);
         }
     }
-    compress_with_estimator(input, policy, &ByteHeuristicEstimator)
+    compress_inner(input, policy, &ByteHeuristicEstimator, auto_fallback)
 }
 
 pub fn compress_with_estimator(
@@ -43,11 +69,23 @@ pub fn compress_with_estimator(
     policy: &CompressionPolicy,
     estimator: &dyn TokenEstimator,
 ) -> Result<CompressionOutput, TokenFoldError> {
+    compress_inner(input, policy, estimator, Some(InputFormat::PlainText))
+}
+
+fn compress_inner(
+    mut input: CompressionInput,
+    policy: &CompressionPolicy,
+    estimator: &dyn TokenEstimator,
+    auto_fallback: Option<InputFormat>,
+) -> Result<CompressionOutput, TokenFoldError> {
     // Every `CompressionPolicy` field is `pub`, so a caller can build or mutate one without
     // ever going through `CompressionPolicyBuilder::build` -- re-validate here so a hand-built
     // policy can't silently bypass the same invariants (e.g. lossy-without-durable-retrieval)
     // the builder enforces for free.
     policy.validate()?;
+    if let Some(fallback) = auto_fallback {
+        input.format = crate::router::resolve_format(input.format, &input.bytes, fallback);
+    }
     let estimator_info = if matches!(
         input.format,
         InputFormat::Json | InputFormat::OpenAiJson | InputFormat::AnthropicJson
@@ -266,13 +304,7 @@ fn apply_transforms(
     let protected = if preserve_git_status {
         Vec::new()
     } else {
-        protected_segments(
-            &CompressionInput {
-                format: input.format,
-                bytes: bytes.clone(),
-            },
-            policy,
-        )
+        protected_segments_for_format(&bytes, input.format, policy)
     };
     let floor = if preserve_git_status {
         tokens_after

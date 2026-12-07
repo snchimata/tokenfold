@@ -49,6 +49,20 @@ pub fn detect_format(bytes: &[u8]) -> InputFormat {
     classify(bytes).1
 }
 
+pub(crate) fn resolve_format(
+    format: InputFormat,
+    bytes: &[u8],
+    fallback: InputFormat,
+) -> InputFormat {
+    if format != InputFormat::Auto {
+        return format;
+    }
+    match detect_format(bytes) {
+        InputFormat::PlainText => fallback,
+        detected => detected,
+    }
+}
+
 /// Check only the git-status signature when enforcing text passthrough.
 pub(crate) fn is_git_status_input(input: &CompressionInput) -> bool {
     if !matches!(
