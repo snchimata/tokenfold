@@ -1,8 +1,7 @@
 //! `secret_redaction` (canonical transform id: `"secret_redaction"`): a mandatory safety
 //! preprocessor that scans text for common enterprise secret shapes (JWTs, API keys, AWS
-//! access key IDs, basic-auth-in-URL credentials, and bearer tokens) and replaces each match
-//! with a fixed marker naming which kind of secret was found, without ever echoing the
-//! secret's actual value back into the output.
+//! access key IDs, basic-auth-in-URL credentials, bearer tokens, and PEM private keys) and replaces
+//! each match with a fixed marker without echoing the secret's actual value.
 //!
 //! This module implements only the pure scan-and-replace behavior. The policy wiring that
 //! makes `secret_redaction` non-disableable lives elsewhere (see `CompressionPolicyBuilder`
@@ -34,7 +33,30 @@ fn jwt_pattern() -> &'static Regex {
 fn api_key_pattern() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"sk-[A-Za-z0-9]{20,}").expect("api_key_pattern regex is a fixed valid literal")
+        // Keep matching legacy sk- keys anywhere, but require a boundary for the wider shapes.
+        Regex::new(concat!(
+            r"(?:(?-u:\b)(?:sk-|ghp_|github_pat_)[A-Za-z0-9][A-Za-z0-9_-]{19}",
+            r"|sk-[A-Za-z0-9]{20})[A-Za-z0-9_-]*",
+        ))
+        .expect("api_key_pattern regex is a fixed valid literal")
+    })
+}
+
+fn private_key_matches(text: &str) -> impl Iterator<Item = regex::Match<'_>> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    // Match raw or JSON-escaped lines, but never cross a JSON string boundary.
+    RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"-----BEGIN ((?:[A-Z0-9]+(?:[ -][A-Z0-9]+)* )?PRIVATE KEY)-----[ \t]*(?:\r?\n|\\r\\n|\\n)",
+            r"(?:(?:(?:[A-Za-z0-9+/= \t]|\\[/t])*|(?:Proc-Type|DEK-Info):[A-Za-z0-9, \t-]*)(?:\r?\n|\\r\\n|\\n))*",
+            r"(?:[ \t]|\\t)*-----END ((?:[A-Z0-9]+(?:[ -][A-Z0-9]+)* )?PRIVATE KEY)-----",
+        ))
+        .expect("private key regex is a fixed valid literal")
+    })
+    .captures_iter(text)
+    .filter_map(|capture| {
+        let (_, [begin, end]) = capture.extract();
+        if begin == end { capture.get(0) } else { None }
     })
 }
 
@@ -71,6 +93,7 @@ pub fn contains_secret(input: &[u8]) -> bool {
         || aws_key_pattern().is_match(&text)
         || basic_auth_pattern().is_match(&text)
         || bearer_pattern().is_match(&text)
+        || private_key_matches(&text).next().is_some()
 }
 
 /// Scans `input` (treated as best-effort UTF-8 via lossy conversion) for known secret shapes
@@ -83,6 +106,19 @@ pub fn contains_secret(input: &[u8]) -> bool {
 pub fn redact(input: &[u8]) -> RedactionOutcome {
     let mut text = String::from_utf8_lossy(input).into_owned();
     let mut redacted_count = 0usize;
+
+    let mut masked = String::new();
+    let mut end = 0;
+    for key in private_key_matches(&text) {
+        masked.push_str(&text[end..key.start()]);
+        masked.push_str("[REDACTED:private_key]");
+        end = key.end();
+        redacted_count += 1;
+    }
+    if end > 0 {
+        masked.push_str(&text[end..]);
+        text = masked;
+    }
 
     let re = jwt_pattern();
     redacted_count += re.find_iter(&text).count();
@@ -151,6 +187,87 @@ mod tests {
         assert!(!output.contains(key));
         assert!(output.contains("[REDACTED:api_key]"));
         assert!(outcome.redacted_count > 0);
+    }
+
+    #[test]
+    fn credentials_are_screened_and_fully_redacted() {
+        for key in [
+            "sk-abcdefghijklmnopqrstuv-test",
+            "sk-ant-api03-synthetic_example-ant-key",
+            "sk-proj-synthetic_example-project-key",
+            "ghp_synthetic_example_personal_access_token",
+            "github_pat_synthetic_example_fine_grained_token",
+        ] {
+            let input = format!("key={key}; done");
+            assert!(contains_secret(input.as_bytes()), "missed {key}");
+            let outcome = redact(input.as_bytes());
+            assert_eq!(outcome.bytes, b"key=[REDACTED:api_key]; done", "{key}");
+            assert_eq!(outcome.redacted_count, 1);
+            assert!(!contains_secret(&outcome.bytes));
+        }
+    }
+
+    #[test]
+    fn hyphenated_task_slug_is_not_an_api_key() {
+        let input = b"task-enable-background-indexing";
+        assert!(!contains_secret(input));
+        assert_eq!(redact(input).bytes, input);
+    }
+
+    #[test]
+    fn pem_private_keys_are_screened_and_redacted_without_changing_surrounding_text() {
+        let input =
+            b"before\n-----BEGIN PRIVATE KEY-----\nU1lOVEhFVElD\n-----END PRIVATE KEY-----\n\
+                      -----BEGIN RSA PRIVATE KEY-----\r\nProc-Type: 4,ENCRYPTED\r\n\
+                      DEK-Info: AES-256-CBC,0123456789ABCDEF\r\n\r\n\
+                      U1lOVEhFVElD\r\n-----END RSA PRIVATE KEY-----\r\nafter";
+        assert!(contains_secret(input));
+        let outcome = redact(input);
+        assert_eq!(
+            outcome.bytes,
+            b"before\n[REDACTED:private_key]\n[REDACTED:private_key]\r\nafter"
+        );
+        assert_eq!(outcome.redacted_count, 2);
+        assert!(!contains_secret(&outcome.bytes));
+    }
+
+    #[test]
+    fn pem_screen_preserves_json_string_boundaries() {
+        let input = br#"{"key":"-----BEGIN OPENSSH PRIVATE KEY-----\nU1lO\/EhFVElD\n-----END OPENSSH PRIVATE KEY-----","status":"ok"}"#;
+        assert!(contains_secret(input));
+        let outcome = redact(input);
+        assert_eq!(
+            outcome.bytes,
+            br#"{"key":"[REDACTED:private_key]","status":"ok"}"#
+        );
+        assert_eq!(outcome.redacted_count, 1);
+
+        let separate_fields =
+            br#"{"a":"-----BEGIN PRIVATE KEY-----\n","b":"\n-----END PRIVATE KEY-----"}"#;
+        assert!(!contains_secret(separate_fields));
+        assert_eq!(redact(separate_fields).bytes, separate_fields);
+    }
+
+    #[test]
+    fn indented_pem_private_key_is_screened_and_redacted() {
+        let input = b"key: |\n  -----BEGIN PRIVATE KEY-----\n  U1lOVEhFVElD\n  -----END PRIVATE KEY-----\nstatus: ok";
+        assert!(contains_secret(input));
+        assert_eq!(
+            redact(input).bytes,
+            b"key: |\n  [REDACTED:private_key]\nstatus: ok"
+        );
+    }
+
+    #[test]
+    fn pem_screen_leaves_public_keys_and_mismatched_boundaries_alone() {
+        for input in [
+            "-----BEGIN PUBLIC KEY-----\nU1lOVEhFVElD\n-----END PUBLIC KEY-----",
+            "-----BEGIN RSA PRIVATE KEY-----\nU1lOVEhFVElD\n-----END EC PRIVATE KEY-----",
+            "key=sk-example token=ghp_example note=github_pat_example",
+        ] {
+            assert!(!contains_secret(input.as_bytes()));
+            assert_eq!(redact(input.as_bytes()).bytes, input.as_bytes());
+        }
     }
 
     #[test]

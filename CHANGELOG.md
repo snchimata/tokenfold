@@ -3,6 +3,9 @@
 
 ## [Unreleased]
 
+- Extend best-effort secret redaction and retrieval-store refusal to hyphenated
+  API keys, GitHub personal access tokens, and PEM private keys.
+
 ## [0.6.2] - 2026-12-05
 
 - Fix Linux ARM64 SDK validation by selecting the Rust toolchain installed by CI.

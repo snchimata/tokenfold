@@ -1398,6 +1398,21 @@ mod tests {
     }
 
     #[test]
+    fn filesystem_store_refuses_pem_private_keys_before_writing() {
+        let root = temp_root("pem_gate");
+        let store = RetrievalStore::filesystem(&root);
+        let err = store
+            .store(
+                b"-----BEGIN EC PRIVATE KEY-----\nU1lOVEhFVElD\n-----END EC PRIVATE KEY-----",
+                "default",
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(err, TokenFoldError::SafetyViolation(_)));
+        assert!(!root.join("default").exists());
+    }
+
+    #[test]
     fn filesystem_batch_failure_commits_no_new_entries() {
         let root = temp_root("batch_rollback");
         let store = RetrievalStore::filesystem(&root);
