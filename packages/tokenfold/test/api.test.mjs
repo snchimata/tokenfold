@@ -37,7 +37,18 @@ test("versioned reader retains archived receipts and refuses unsupported shapes"
   for (const key of ["quality", "budget", "retrieval", "pipeline", "pruning", "encoding", "ledger"]) assert.equal(old[key], null);
   const current = JSON.parse(await readFile(path.join(fixtures, "compression_report_v2.json"), "utf8"));
   assert.deepEqual(parseReport(JSON.stringify(current)), current);
-  for (const value of [null, [], {}, { ...current, schema_version: "99.0" }, { ...current, original_tokens: null }]) {
+  for (const [suffix, version, tokens] of [["_1", "2.1", 19], ["_9", "2.9", 27]]) {
+    const report = parseReport(await readFile(path.join(fixtures, `compression_report_v2${suffix}.json`)));
+    assert.deepEqual([report.schema_version, report.compressed_tokens, report.estimator.is_exact], [version, tokens, true]);
+  }
+  const future = parseReport(await readFile(path.join(fixtures, "compression_report_v2_9.json")));
+  assert.equal(future.future_optional, true);
+  assert.equal(future.estimator.future_detail, true);
+  for (const value of [
+    null, [], {}, { ...current, schema_version: "99.0" }, { ...current, schema_version: "2.9\n" },
+    { ...current, original_tokens: null }, { ...future, original_tokens: 1.5 },
+    { ...future, original_tokens: Number.MAX_SAFE_INTEGER + 1 },
+  ]) {
     assert.throws(() => parseReport(JSON.stringify(value)), error => error instanceof TokenFoldProcessError && error.code === "invalid_report");
   }
 });

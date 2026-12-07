@@ -68,3 +68,16 @@ hashed session key), revisions, and states only.
   which requires the schema's property set to equal the fixture's key set and
   the fixture to round-trip through `MeasurementEvent` byte-for-byte.
 
+## Fixture set: measurement events 1.1 and 1.9
+
+`measurement_event_v1_1.json` and its strict writer schema record the additive
+provider cache, reasoning, and HTTP status fields. `measurement_event_v1_9.json`
+is a forward-compatibility reader fixture, not an example of current writer output.
+
+- **Data classification:** `public`. Hand-authored structural data; no payloads.
+- **License/source:** Authored for Tokenfold from the measurement contract.
+- **PII/secret scan result:** None. Only synthetic IDs, counters, and state names.
+- **Retention owner:** Project maintainer.
+- **Approval record:** Added for Alpha 1 review. Core tests check the strict 1.1
+  writer fixture and tolerate unknown additive fields in the 1.9 input.
+

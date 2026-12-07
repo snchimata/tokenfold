@@ -9,9 +9,9 @@ use crate::errors::TokenFoldError;
 use crate::input::{CompressionInput, CompressionOutput, InputFormat};
 use crate::modes::{self, ModeEntry, TransformId};
 use crate::report::{
-    BudgetReport, BudgetStatus, CompressionReport, EncodingReport, PruningReport, QualityReport,
-    RetrievalReport, Severity, SkippedReason, TransformReport, TransformStatus, Warning,
-    WarningCode,
+    BudgetReport, BudgetStatus, CompressionReport, EncodingReport, EstimatorInfo, PruningReport,
+    QualityReport, RetrievalReport, Severity, SkippedReason, TransformReport, TransformStatus,
+    Warning, WarningCode,
 };
 use crate::retrieval_store::{self, RetrievalStore};
 use crate::safety;
@@ -19,8 +19,8 @@ use crate::status::Status;
 use crate::token_estimator::{ByteHeuristicEstimator, TokenEstimator};
 use crate::transforms;
 
-/// Compresses `input` under `policy` using the best available estimator (exact `tiktoken`
-/// when the feature is compiled in and its data is reachable, heuristic otherwise).
+/// Compresses `input` under `policy` with the bundled tokenizer when available, or a
+/// byte-based estimate otherwise. A bundled encoding need not be exact for a provider.
 pub fn compress(
     input: CompressionInput,
     policy: &CompressionPolicy,
@@ -48,22 +48,30 @@ pub fn compress_with_estimator(
     // policy can't silently bypass the same invariants (e.g. lossy-without-durable-retrieval)
     // the builder enforces for free.
     policy.validate()?;
-    if matches!(
+    let estimator_info = if matches!(
         input.format,
         InputFormat::Json | InputFormat::OpenAiJson | InputFormat::AnthropicJson
     ) {
-        serde_json::from_slice::<Value>(&input.bytes)
+        let json = serde_json::from_slice::<Value>(&input.bytes)
             .map_err(|error| TokenFoldError::InvalidInput(format!("invalid JSON: {error}")))?;
-    }
+        crate::token_estimator::for_json_request(estimator.info(), input.format, &json)
+    } else {
+        estimator.info()
+    };
     let original_tokens = estimator.count_bytes(&input.bytes);
-    let target = policy.target_tokens;
     // Whole-payload reversible evidence store, best-effort. Runs against the full pre-transform
     // input regardless of which status path below is taken, so it must be computed up front.
     let retrieval = maybe_store_originals(&input.bytes, input.format, policy);
 
     let format = input.format;
-    let mut output =
-        apply_transforms(input, policy, estimator, original_tokens, target, retrieval)?;
+    let mut output = apply_transforms(
+        input,
+        policy,
+        estimator,
+        estimator_info,
+        original_tokens,
+        retrieval,
+    )?;
     apply_output_encoding(&mut output, format, policy, estimator)?;
     Ok(output)
 }
@@ -211,15 +219,15 @@ fn apply_transforms(
     input: CompressionInput,
     policy: &CompressionPolicy,
     estimator: &dyn TokenEstimator,
+    estimator_info: EstimatorInfo,
     original_tokens: usize,
-    target: Option<usize>,
     retrieval: Option<RetrievalReport>,
 ) -> Result<CompressionOutput, TokenFoldError> {
-    let estimator_info = estimator.info();
+    let target = policy.target_tokens;
     let mut warnings = Vec::new();
     let mut transform_reports = Vec::new();
     if !estimator_info.is_exact {
-        warnings.push(heuristic_budget_warning());
+        warnings.push(estimated_budget_warning(&estimator_info));
     }
 
     // Step 1: secret_redaction — mandatory, always first, cannot be disabled via `disabled`
@@ -1009,6 +1017,11 @@ fn validate_safety(
                 return false;
             }
         }
+        TransformId::JsonMinify
+            if matches!(format, InputFormat::OpenAiJson | InputFormat::AnthropicJson) =>
+        {
+            return safety::chat_minify_preserves_content(before, after);
+        }
         // json_minify / schema_compaction on any JSON-family format: output must stay valid
         // JSON with byte-for-byte key order preserved.
         TransformId::JsonMinify | TransformId::SchemaCompaction => {
@@ -1082,12 +1095,19 @@ fn safety_downgrade_warning(transform_id: &str) -> Warning {
     }
 }
 
-fn heuristic_budget_warning() -> Warning {
+fn estimated_budget_warning(estimator: &EstimatorInfo) -> Warning {
     Warning {
         code: WarningCode::HeuristicBudgetUsed,
         severity: Severity::Info,
         transform: None,
-        message: "token counts are heuristic estimates (~bytes/4), not exact".to_string(),
+        message: match estimator.backend.as_str() {
+            "heuristic" => "token counts are heuristic estimates (~bytes/4), not exact",
+            "tiktoken" => {
+                "local token counts use a different tokenizer and are estimates for this provider"
+            }
+            _ => "token counts are estimates, not exact",
+        }
+        .to_string(),
     }
 }
 

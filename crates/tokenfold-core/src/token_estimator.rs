@@ -1,9 +1,54 @@
+use serde_json::Value;
+
+use crate::input::InputFormat;
 use crate::report::EstimatorInfo;
 
 pub trait TokenEstimator {
     /// Estimator provenance for `CompressionReport.estimator`.
     fn info(&self) -> EstimatorInfo;
     fn count_bytes(&self, bytes: &[u8]) -> usize;
+}
+
+/// A bundled BPE can count the serialized bytes, but is not an exact tokenizer for
+/// Claude or Gemini requests. Leave explicit custom estimator provenance alone.
+pub(crate) fn for_json_request(
+    mut info: EstimatorInfo,
+    format: InputFormat,
+    body: &Value,
+) -> EstimatorInfo {
+    if info.backend != "tiktoken" || !info.is_exact {
+        return info;
+    }
+    let gemini_contents = body
+        .get("contents")
+        .and_then(Value::as_array)
+        .is_some_and(|contents| {
+            contents
+                .iter()
+                .any(|entry| entry.get("parts").is_some_and(Value::is_array))
+        });
+    let chat_envelope = format == InputFormat::OpenAiJson
+        || body.get("messages").is_some_and(Value::is_array)
+        || body
+            .get("input")
+            .is_some_and(|input| input.is_array() || input.is_string());
+    let named_provider = body
+        .get("model")
+        .and_then(Value::as_str)
+        .is_some_and(|model| {
+            model.trim().split(['/', '.']).any(|segment| {
+                ["claude-", "gemini-"].iter().any(|prefix| {
+                    segment
+                        .get(..prefix.len())
+                        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+                })
+            })
+        });
+    if format == InputFormat::AnthropicJson || gemini_contents || (chat_envelope && named_provider)
+    {
+        info.is_exact = false;
+    }
+    info
 }
 
 /// Fast pre-filter ONLY; under-counts dense JSON/code. Never used to claim exact savings.

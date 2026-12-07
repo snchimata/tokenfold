@@ -57,36 +57,71 @@ packages and lockfile, maintained runtime version, and exact Python select extra
 Historical archives/model snapshots are not version-synchronized release packages.
 The optional lightweight `tokenfold-select-runtime` wheel/sdist is published with
 `tokenfold`; model weights remain a separate explicitly approved acquisition.
+For prereleases, Cargo and npm use SemVer (e.g. `0.7.0-alpha.1`); use its
+normalized Python version (e.g. `0.7.0a1`) in the runtime manifest and
+`__version__`, and pin the Python `select` extra to that exact runtime. For
+stable versions, keep the existing same-minor range.
 
 Before release, require the five-platform installed-artifact matrix (Python 3.12/3.13,
 Node 22/24), wheel/sdist and packed addon execution, shared fixtures and lifecycle
 checks. GNU native addons and musl CLI binaries are distinct assets. A local Windows
 pass is not evidence for other targets. See [SDK migration](docs/sdk-migration.md).
+Alpha 1 Rust tests also run on Linux, Windows, and both macOS architectures in
+the existing workspace, Windows smoke, and cross-platform golden CI jobs.
+
+Release publication validates the names and SHA-256 sidecars of the raw CLI
+downloads, paired CLI/proxy archives, AppImages and npm addon tarballs before
+staging the public assets. The two AppImage `.zsync` files are required. One
+`tokenfold-sboms.tar.gz` contains indexed CLI and proxy CycloneDX inventories
+for all five release targets; it does not describe the AppImages or SDKs.
+Each paired archive must contain the CLI and proxy executables, and the archived
+CLI must match the standalone download byte for byte.
+Each AppImage build checks its embedded updater selector. Staging checks that
+the corresponding `.zsync` file points to the same release asset and has the
+right size, digest, and block-table length. Verify the actual download URLs on
+the tagged release separately.
+Use a manual **Release** workflow run to build and verify that inventory without
+creating a release or publishing packages. It skips the advisory release
+benchmark and keeps the npm addon artifacts for one day. This rehearsal does not
+replace tagged-candidate or registry qualification.
+
+Alpha, beta, and RC tags create GitHub prereleases. Their AppImages use the
+exact release tag instead of `latest`; download newer candidates explicitly.
+When registry publication is approved, npm candidates go to `next` without
+moving `latest`. Use the exact version for installs and qualification.
 
 ```sh
+VERSION=0.7.0  # example; substitute the version being released
 git switch main && git pull
-git switch -c release/v0.4.1
+git switch -c "release/v$VERSION"
 # bump: Cargo.toml [workspace.package], inter-crate dep pins, cargo update -w,
 #       packages/tokenfold/package.json + optionalDependencies,
 #       npm install --package-lock-only, test version assertions, CHANGELOG.md
-git push -u origin release/v0.4.1
+git push -u origin "release/v$VERSION"
 gh pr create --fill && gh pr merge --squash --delete-branch
 
 git switch main && git pull
-git tag -a v0.4.1 -m "v0.4.1" && git push origin v0.4.1   # fires release.yml
-# wait for the GitHub Release to exist, then:
-gh workflow run publish-packages.yml -f version=0.4.1
+git tag -a "v$VERSION" -m "v$VERSION" && git push origin "v$VERSION"   # fires release.yml
+# Wait for the GitHub Release and the successful Release run. Copy the npm
+# addon handoff receipt (RUN_ID:ID,ID,ID,ID,ID) from that run's summary.
+read -r NATIVE_ARTIFACTS
+gh workflow run publish-packages.yml --ref "v$VERSION" -f version="$VERSION" \
+  -f native_artifacts="$NATIVE_ARTIFACTS"  # qualification only by default
+# After qualification passes and publication is approved, dispatch the same
+# command with the original receipt and add -f qualification_only=false.
 
-# After the workflow succeeds, verify every registry artifact (replace VERSION).
-VERSION=0.4.1
-for crate in tokenfold-core tokenfold-output tokenfold-learn tokenfold-cli; do
+# After the workflow succeeds, verify the Cargo registry chain.
+for crate in tokenfold-core tokenfold-adapters tokenfold-rag tokenfold-output tokenfold-learn tokenfold-cli tokenfold-proxy; do
   path="${crate:0:2}/${crate:2:2}/$crate"
   curl -sS "https://index.crates.io/$path" | jq -e --arg v "$VERSION" 'select(.vers == $v)' >/dev/null
 done
-curl -sS https://pypi.org/pypi/tokenfold/json | jq -e --arg v "$VERSION" '.releases[$v] | length > 0' >/dev/null
+# For candidates, set PYPI_VERSION to the version in the built wheel metadata.
+curl -sS https://pypi.org/pypi/tokenfold/json | jq -e --arg v "${PYPI_VERSION:-$VERSION}" '.releases[$v] | length > 0' >/dev/null
+npm_tag=latest
+case "${VERSION%%+*}" in *-*) npm_tag=next ;; esac
 for package in tokenfold @tokenfold/cli-darwin-x64 @tokenfold/cli-darwin-arm64 @tokenfold/cli-linux-x64 @tokenfold/cli-linux-arm64 @tokenfold/cli-win32-x64; do
   encoded=${package/\//%2f}
-  test "$(curl -sS "https://registry.npmjs.org/$encoded" | jq -r '.["dist-tags"].latest')" = "$VERSION"
+  test "$(curl -sS "https://registry.npmjs.org/$encoded" | jq -r --arg tag "$npm_tag" '.["dist-tags"][$tag]')" = "$VERSION"
 done
 ```
 
@@ -97,6 +132,13 @@ body to a bare `curl`, which can look like a missing release.
 Release tags are protected against deletion and force-moves: a published tag is
 immutable, because `publish-packages.yml` builds registry artifacts from the
 release it produced.
+
+The npm addon tarballs are copied unchanged from the pinned Release run; keep
+its receipt for retries. The Release workflow retains these Actions artifacts
+for 30 days. An expired or missing artifact is an error, not a reason to rebuild
+or switch to a different set of addons under the same version. Retry the
+package workflow with the original receipt; don't rerun the completed Release
+producer to retry a registry job.
 
 ### One-time npm native 0.6.0 bootstrap
 

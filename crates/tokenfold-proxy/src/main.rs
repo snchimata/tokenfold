@@ -1,4 +1,6 @@
+mod guard;
 mod server;
+mod upstream;
 
 use tokenfold_adapters::observation::ObservationPolicy;
 use tokenfold_adapters::session::SessionLedger;
@@ -13,6 +15,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use tokenfold_core::Preset;
+use tokenfold_core::config::AnalyticsSettings;
 
 /// HTTP proxy that compresses provider-shaped JSON requests before forwarding them upstream.
 /// Deliberately a separate binary rather than a `tokenfold` subcommand, so the HTTP server and
@@ -20,6 +23,9 @@ use tokenfold_core::Preset;
 #[derive(Parser)]
 #[command(name = "tokenfold-proxy", version, about)]
 struct Cli {
+    /// Read analytics settings from this host-managed config file.
+    #[arg(long)]
+    config: Option<PathBuf>,
     /// Upstream base URL (e.g. <https://api.openai.com>). Fixed at process start; no request
     /// header or body field can redirect it (SSRF invariant).
     #[arg(long)]
@@ -33,8 +39,17 @@ struct Cli {
     /// Allow binding a non-loopback address.
     #[arg(long)]
     allow_non_loopback_bind: bool,
-    /// Reject non-streaming request bodies larger than this many bytes.
-    #[arg(long, default_value_t = 10_000_000)]
+    /// Read the remote-client proxy token from a file instead of TOKENFOLD_PROXY_TOKEN.
+    #[arg(long)]
+    token_file: Option<PathBuf>,
+    /// Additional allowed HTTP Host value (repeatable; optional port).
+    #[arg(long = "allowed-host")]
+    allowed_hosts: Vec<String>,
+    /// Permit remote clients without a token (only behind a trusted gateway).
+    #[arg(long, requires = "allow_non_loopback_bind")]
+    allow_unauthenticated_bind: bool,
+    /// Reject request bodies larger than this many bytes.
+    #[arg(long, default_value_t = 100 * 1024 * 1024)]
     max_body_bytes: usize,
     /// Worker count (default: CPU count clamped to 2-16).
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=256))]
@@ -91,10 +106,11 @@ fn main() {
         eprintln!("error: --unsafe-disable-redaction is forbidden in proxy preset");
         std::process::exit(5);
     }
-    if let Err(message) = validate_upstream(&cli.upstream, cli.insecure_upstream) {
-        eprintln!("error: {message}");
-        std::process::exit(5);
-    }
+    let upstream =
+        upstream::Upstream::parse(&cli.upstream, cli.insecure_upstream).unwrap_or_else(|message| {
+            eprintln!("error: {message}");
+            std::process::exit(5);
+        });
     let bind_addr: SocketAddr = match cli.bind.parse() {
         Ok(addr) => addr,
         Err(e) => {
@@ -102,9 +118,25 @@ fn main() {
             std::process::exit(2);
         }
     };
-    if !bind_addr.ip().is_loopback() && !cli.allow_non_loopback_bind {
+    let remote_bind = !bind_addr.ip().to_canonical().is_loopback();
+    if remote_bind && !cli.allow_non_loopback_bind {
         eprintln!(
             "error: refusing to bind non-loopback address {bind_addr} without --allow-non-loopback-bind"
+        );
+        std::process::exit(5);
+    }
+    let admission = guard::Admission::load(
+        &cli.allowed_hosts,
+        cli.token_file.as_deref(),
+        cli.allow_unauthenticated_bind,
+    )
+    .unwrap_or_else(|message| {
+        eprintln!("error: {message}");
+        std::process::exit(5);
+    });
+    if remote_bind && !admission.permits_remote_bind() {
+        eprintln!(
+            "error: non-loopback bind requires --token-file or TOKENFOLD_PROXY_TOKEN (or explicit --allow-unauthenticated-bind)"
         );
         std::process::exit(5);
     }
@@ -118,7 +150,7 @@ fn main() {
         }
     };
 
-    if !bind_addr.ip().is_loopback() {
+    if remote_bind && !admission.authenticate_remote() {
         eprintln!(
             "warning: non-loopback routes have no client authentication; require an authenticated gateway and network isolation (including retrieval routes)"
         );
@@ -140,14 +172,16 @@ fn main() {
         }
         None => SessionLedger::new(session_ttl, cli.observation_max_sessions),
     };
+    let analytics = AnalyticsSettings::load_host(cli.config.as_deref()).unwrap_or_else(|error| {
+        eprintln!("error: {error}");
+        std::process::exit(error.exit_code());
+    });
     let config = server::ProxyConfig {
         workers,
         queue_capacity: cli.queue_capacity.map(usize::from).unwrap_or(workers * 2),
-        upstream_agent: ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(cli.upstream_timeout_secs)))
-            .build()
-            .into(),
-        upstream: cli.upstream.trim_end_matches('/').to_string(),
+        upstream_agent: upstream::agent(Duration::from_secs(cli.upstream_timeout_secs)),
+        upstream,
+        admission,
         max_body_bytes: cli.max_body_bytes,
         compress: !cli.no_compress,
         preset,
@@ -159,6 +193,7 @@ fn main() {
             min_content_tokens: cli.observation_min_content_bytes,
         },
         sessions,
+        analytics,
     };
 
     let http_server = match tiny_http::Server::http(&cli.bind) {
@@ -174,7 +209,7 @@ fn main() {
     eprintln!(
         "tokenfold-proxy listening on {} -> {}",
         http_server.server_addr(),
-        config.upstream
+        config.upstream.display_host()
     );
     let stopping = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&stopping);
@@ -191,23 +226,18 @@ fn main() {
         eprintln!("error: cannot install shutdown handler: {error}");
         std::process::exit(6);
     }
+    let _maintenance = config.analytics.start_maintenance();
     server::run(&config, &http_server, &stopping);
 }
 
-fn validate_upstream(upstream: &str, insecure: bool) -> Result<(), String> {
-    if upstream.starts_with("https://") {
-        Ok(())
-    } else if upstream.starts_with("http://") {
-        if insecure {
-            Ok(())
-        } else {
-            Err(format!(
-                "upstream {upstream} uses http:// without TLS; pass --insecure-upstream to allow this (not recommended)"
-            ))
-        }
-    } else {
-        Err(format!(
-            "upstream must start with https:// (or http:// with --insecure-upstream): {upstream}"
-        ))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_body_limit_defaults_to_100_mib() {
+        let cli = Cli::try_parse_from(["tokenfold-proxy", "--upstream", "https://example.invalid"])
+            .unwrap();
+        assert_eq!(cli.max_body_bytes, 100 * 1024 * 1024);
     }
 }

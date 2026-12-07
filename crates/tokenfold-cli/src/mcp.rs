@@ -7,12 +7,8 @@
 //! (this is the local retrieval store, not a proxy-side one). `tokenfold_read` is still optional
 //! and off-by-default per spec, so it remains deferred.
 //!
-//! Neither new tool reads `tokenfold.toml`: this file has never called
-//! `tokenfold-cli::config::resolve` (see `build_policy` below, which only reads tool
-//! `arguments`), so — for consistency with that existing scope cut — `tokenfold_retrieve`/
-//! `tokenfold_stats` only honor the same-named environment overrides `tokenfold-cli::config`
-//! already documents (`TOKENFOLD_RETRIEVAL_BACKEND`, `TOKENFOLD_RETRIEVAL_STORE_PATH`,
-//! `TOKENFOLD_ANALYTICS_LEDGER_DB`) rather than the full config file.
+//! Analytics uses host config and environment overrides, never discovered project config.
+//! Retrieval settings still come from the host environment.
 //!
 //! Recoverable pruning and retrieval share a host-configured filesystem root and namespace
 //! authorization. Tool-supplied alternate roots are refused. MCP never loads project config.
@@ -24,13 +20,15 @@
 //! of `serde_json` over stdin/stdout.
 
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use tokenfold_core::config::AnalyticsSettings;
+use tokenfold_core::report::CompressionReport;
 use tokenfold_core::retrieval_store::{
     RetrievalOutcome, RetrievalStore, parse_retrieval_reference,
 };
-use tokenfold_core::stats::{self, LedgerStore};
+use tokenfold_core::stats;
 use tokenfold_core::{
     CompressionInput, CompressionPolicy, InputFormat, OutputEncoding, Preset, PruningPolicy,
     TokenFoldError,
@@ -41,7 +39,9 @@ use crate::format::FormatArg;
 
 const PROTOCOL_VERSION: &str = "2025-11-25";
 
-pub fn serve() -> Result<i32, TokenFoldError> {
+pub fn serve(config: Option<&Path>) -> Result<i32, TokenFoldError> {
+    let analytics = AnalyticsSettings::load_host(config)?;
+    let _maintenance = analytics.start_maintenance();
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -64,7 +64,7 @@ pub fn serve() -> Result<i32, TokenFoldError> {
                 continue;
             }
         };
-        if let Some(response) = handle_request(&request) {
+        if let Some(response) = handle_request(&request, &analytics) {
             write_message(&mut stdout, &response)?;
         }
     }
@@ -78,7 +78,7 @@ fn write_message(stdout: &mut impl Write, value: &Value) -> Result<(), TokenFold
 
 /// Returns `None` for notifications (no `id`), which per JSON-RPC 2.0 never get a response —
 /// this is how `notifications/initialized` is handled, with no special-case on method name.
-fn handle_request(request: &Value) -> Option<Value> {
+fn handle_request(request: &Value, analytics: &AnalyticsSettings) -> Option<Value> {
     let id = request.get("id").cloned()?;
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
     let params = request.get("params").cloned().unwrap_or(Value::Null);
@@ -87,7 +87,7 @@ fn handle_request(request: &Value) -> Option<Value> {
         "initialize" => Ok(handle_initialize(&params)),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(handle_tools_list()),
-        "tools/call" => handle_tools_call(&params),
+        "tools/call" => handle_tools_call(&params, analytics),
         _ => Err((-32601, format!("method not found: {method}"))),
     };
 
@@ -210,17 +210,20 @@ fn handle_tools_list() -> Value {
     })
 }
 
-fn handle_tools_call(params: &Value) -> Result<Value, (i32, String)> {
+fn handle_tools_call(
+    params: &Value,
+    analytics: &AnalyticsSettings,
+) -> Result<Value, (i32, String)> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
         .ok_or((-32602, "missing tool name".to_string()))?;
     let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
     match name {
-        "tokenfold_compress" => Ok(call_compress(&arguments, false)),
-        "tokenfold_inspect" => Ok(call_compress(&arguments, true)),
+        "tokenfold_compress" => Ok(call_compress(&arguments, false, analytics)),
+        "tokenfold_inspect" => Ok(call_compress(&arguments, true, analytics)),
         "tokenfold_retrieve" => Ok(call_retrieve(&arguments)),
-        "tokenfold_stats" => Ok(call_stats(&arguments)),
+        "tokenfold_stats" => Ok(call_stats(&arguments, analytics)),
         other => Err((-32602, format!("unknown tool: {other}"))),
     }
 }
@@ -228,28 +231,50 @@ fn handle_tools_call(params: &Value) -> Result<Value, (i32, String)> {
 /// Tool-level failures (bad arguments, compression errors) are reported as a successful
 /// JSON-RPC result with `isError: true`, per MCP convention — only request-shape problems
 /// (missing/unknown tool name, in `handle_tools_call`) are JSON-RPC protocol errors.
-fn call_compress(arguments: &Value, is_inspect: bool) -> Value {
-    match run_compress(arguments, is_inspect) {
-        Ok(value) => tool_success(value),
+fn call_compress(arguments: &Value, is_inspect: bool, analytics: &AnalyticsSettings) -> Value {
+    let attempt = run_compress(arguments, is_inspect);
+    if !is_inspect && let Some(store) = analytics.store() {
+        let request_id = stats::generate_request_id();
+        let timestamp = stats::format_unix_timestamp(stats::now_unix());
+        let mut record = match &attempt {
+            Ok((_, report)) => stats::record_from_report(report, request_id, timestamp, None),
+            // No report exists on failure. Count the attempt without recording the error or
+            // implying any input or output tokens were measured.
+            Err(_) => stats::LedgerRecord {
+                request_id,
+                timestamp,
+                format: "unknown".into(),
+                preset: "unknown".into(),
+                status: "error".into(),
+                ..stats::LedgerRecord::default()
+            },
+        };
+        record.surface = "mcp".into();
+        let _ = store.append(&record);
+    }
+    match attempt {
+        Ok((value, _)) => tool_success(value),
         Err(message) => tool_error(message),
     }
 }
 
-fn run_compress(arguments: &Value, is_inspect: bool) -> Result<Value, String> {
+fn run_compress(arguments: &Value, is_inspect: bool) -> Result<(Value, CompressionReport), String> {
     let (input, from_messages) = build_input(arguments)?;
     let policy = build_policy(arguments, is_inspect)?;
     let output = tokenfold_core::compress(input, &policy).map_err(|e| e.to_string())?;
 
     if is_inspect {
-        Ok(json!({"report": output.report}))
-    } else if from_messages {
+        return Ok((json!({"report": output.report}), output.report));
+    }
+    let result = if from_messages {
         let value: Value = serde_json::from_slice(&output.bytes).map_err(|e| e.to_string())?;
         let messages = value.get("messages").cloned().unwrap_or_else(|| json!([]));
-        Ok(json!({"messages": messages, "report": output.report}))
+        json!({"messages": messages, "report": output.report})
     } else {
         let content = String::from_utf8_lossy(&output.bytes).into_owned();
-        Ok(json!({"content": content, "report": output.report}))
-    }
+        json!({"content": content, "report": output.report})
+    };
+    Ok((result, output.report))
 }
 
 /// Returns the compression input plus whether it came from `messages` (vs `content`), so the
@@ -582,8 +607,8 @@ fn retrieve_outcome_to_value(outcome: RetrievalOutcome) -> Value {
     }
 }
 
-fn call_stats(arguments: &Value) -> Value {
-    match run_stats(arguments) {
+fn call_stats(arguments: &Value, analytics: &AnalyticsSettings) -> Value {
+    match run_stats(arguments, analytics) {
         Ok(value) => tool_success(value),
         Err(message) => tool_error(message),
     }
@@ -592,7 +617,7 @@ fn call_stats(arguments: &Value) -> Value {
 /// Aggregates the local ledger (no ad-hoc report-glob support here — the tool schema is
 /// just `{ scope?, window? }`) through the one shared `tokenfold_core::stats::aggregate` path.
 /// Never touches raw payload bytes: `StatsSummary` structurally carries none.
-fn run_stats(arguments: &Value) -> Result<Value, String> {
+fn run_stats(arguments: &Value, analytics: &AnalyticsSettings) -> Result<Value, String> {
     let scope = match arguments.get("scope").and_then(Value::as_str) {
         Some(s @ ("session" | "project" | "user")) => s.to_string(),
         Some(other) => {
@@ -604,12 +629,10 @@ fn run_stats(arguments: &Value) -> Result<Value, String> {
     };
     let window = arguments.get("window").and_then(Value::as_str);
 
-    let ledger_path = std::env::var_os("TOKENFOLD_ANALYTICS_LEDGER_DB")
-        .map(PathBuf::from)
-        .unwrap_or_else(LedgerStore::default_path);
-    let all = LedgerStore::new(ledger_path)
-        .read_all()
-        .map_err(|e| e.to_string())?;
+    let all = match analytics.store() {
+        Some(store) => store.read_all().map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
 
     let records = match window {
         Some(w) => {

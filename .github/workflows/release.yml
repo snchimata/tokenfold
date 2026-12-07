@@ -12,10 +12,15 @@ name: Release
 # picked; until then the release notes must say "checksummed, not signed."
 #
 # Pushing a `v*.*.*` tag builds and publishes the matching GitHub Release.
+# A manual run validates the same artifact set without publishing it.
 
 on:
   push:
     tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -23,6 +28,8 @@ env:
 jobs:
   sdk-artifacts:
     uses: ./.github/workflows/sdk-artifacts.yml
+    with:
+      native_artifact_retention_days: ${{ github.event_name == 'push' && 30 || 1 }}
 
   lint:
     name: lint
@@ -33,6 +40,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - name: Verify tag matches Cargo version
+        if: github.event_name == 'push'
         run: |
           version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
           test "$GITHUB_REF_NAME" = "v$version"
@@ -75,6 +83,7 @@ jobs:
   # a signal to investigate, not an automatic release blocker, until a dedicated runner exists.
   bench-regression:
     name: bench-regression
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
@@ -91,7 +100,7 @@ jobs:
 
   cross-compile:
     name: cross-compile (${{ matrix.target }})
-    needs: [lint, test, security, golden-cross-platform, bench-regression, fidelity-smoke]
+    needs: [lint, test, security, golden-cross-platform, fidelity-smoke]
     strategy:
       matrix:
         include:
@@ -119,64 +128,110 @@ jobs:
       - if: matrix.cross
         run: cargo install cross --locked
       - if: matrix.cross
-        run: cross build --release --locked --target ${{ matrix.target }} -p tokenfold-cli
+        run: cross build --release --locked --target ${{ matrix.target }} -p tokenfold-cli -p tokenfold-proxy
       - if: ${{ !matrix.cross }}
-        run: cargo build --release --locked --target ${{ matrix.target }} -p tokenfold-cli
+        run: cargo build --release --locked --target ${{ matrix.target }} -p tokenfold-cli -p tokenfold-proxy
       - name: package
         shell: bash
         run: |
           set -euo pipefail
-          bin=tokenfold
+          target="${{ matrix.target }}"
           ext=""
-          if [[ "${{ matrix.target }}" == *windows* ]]; then ext=".exe"; fi
-          out="tokenfold-${{ matrix.target }}${ext}"
-          cp "target/${{ matrix.target }}/release/${bin}${ext}" "$out"
-          sha256sum "$out" > "$out.sha256" 2>/dev/null || shasum -a 256 "$out" > "$out.sha256"
+          if [[ "$target" == *windows* ]]; then ext=".exe"; fi
+          mkdir release-assets
+          build="target/$target/release"
+          # The raw CLI filename is used by existing installers.
+          cp "$build/tokenfold$ext" "release-assets/tokenfold-$target$ext"
+          tar -czf "release-assets/tokenfold-$target.tar.gz" -C "$build" "tokenfold$ext" "tokenfold-proxy$ext"
+          cd release-assets
+          for asset in "tokenfold-$target$ext" "tokenfold-$target.tar.gz"; do
+            if command -v sha256sum >/dev/null; then
+              sha256sum "$asset" > "$asset.sha256"
+            else
+              shasum -a 256 "$asset" > "$asset.sha256"
+            fi
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: tokenfold-${{ matrix.target }}
-          path: |
-            tokenfold-${{ matrix.target }}*
-            !*.d
+          path: release-assets/*
+          if-no-files-found: error
 
   sbom:
     name: sbom
-    needs: [lint, test, security, golden-cross-platform, bench-regression, fidelity-smoke]
+    needs: [lint, test, security, golden-cross-platform, fidelity-smoke]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo install cargo-cyclonedx --locked
-      - name: one SBOM per released binary target
+      - run: cargo install cargo-cyclonedx --version 0.5.9 --locked
+      - name: Bundle CLI and proxy SBOMs by target
         run: bash scripts/sbom-per-target.sh
       - uses: actions/upload-artifact@v7
         with:
           name: sbom
-          path: "**/*.cdx.json"
+          path: target/release-sboms/tokenfold-sboms.tar.gz
+          if-no-files-found: error
 
   appimage:
     name: appimage (anylinux-${{ matrix.arch }})
-    needs: [lint, test, security, golden-cross-platform, bench-regression, fidelity-smoke]
+    needs: [lint, test, security, golden-cross-platform, fidelity-smoke]
     uses: ./.github/workflows/appimage-build.yml
 
-  publish-github-release:
-    name: publish-github-release
+  rehearse-release:
+    if: github.event_name == 'workflow_dispatch'
     needs: [cross-compile, sbom, sdk-artifacts, appimage]
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           path: dist
-      - name: flatten artifacts
+      - name: Verify and stage allowed release assets without publishing
+        shell: bash
         run: |
-          mkdir -p release
-          find dist -type f -exec cp {} release/ \;
-          ls -la release
+          version=$(python3 -c 'import tomllib; print(tomllib.loads(open("Cargo.toml", encoding="utf-8").read())["workspace"]["package"]["version"])')
+          python3 scripts/stage-release-assets.py "$version" dist release
+
+  publish-github-release:
+    name: publish-github-release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [cross-compile, sbom, sdk-artifacts, appimage, bench-regression]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+      - name: Verify and stage allowed release assets
+        run: python3 scripts/stage-release-assets.py "${GITHUB_REF_NAME#v}" dist release
+      - name: Record the npm addon handoff receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" > release-artifacts.json
+          receipt=$(python3 scripts/native-addon-handoff.py pin "$GITHUB_RUN_ID" release-artifacts.json)
+          printf 'npm addon handoff for `%s`: `%s`\n' "$GITHUB_REF_NAME" "$receipt" >> "$GITHUB_STEP_SUMMARY"
+      - name: Detect a prerelease tag
+        id: release-channel
+        shell: bash
+        run: |
+          case "${GITHUB_REF_NAME%%+*}" in
+            *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
+            *)   echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
+          esac
       - uses: softprops/action-gh-release@v3
         with:
           files: release/*
           body: SHA-256 checksummed; not signed.
+          prerelease: ${{ steps.release-channel.outputs.prerelease }}
           generate_release_notes: true
           fail_on_unmatched_files: true

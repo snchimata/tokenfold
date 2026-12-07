@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import test from "node:test";
 
 const workflow = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
@@ -90,6 +92,15 @@ test("required test, platform, binding, safety and fidelity lanes remain", () =>
   assert.match(job("eval-harness"), /python eval\/audit_quality_sample.py --check/);
 });
 
+test("existing CI jobs exercise the Alpha 1 Rust packages on all three operating systems", () => {
+  const alpha = "cargo test -p tokenfold-core -p tokenfold-adapters -p tokenfold-cli -p tokenfold-proxy --locked";
+  assert.match(job("test"), /runs-on: ubuntu-latest[\s\S]*?run: cargo test --workspace --locked/);
+  assert.ok(job("windows-smoke").includes(`run: ${alpha}`));
+  const macAndLinux = job("golden-cross-platform");
+  assert.match(macAndLinux, /os: \[macos-15, macos-15-intel, ubuntu-latest\]/);
+  assert.ok(macAndLinux.includes(`if: runner.os == 'macOS'\n        run: ${alpha}`));
+});
+
 test("Linux SDK wheels use pinned manylinux tooling without the release-archive installer", () => {
   const sdk = readFileSync(new URL("../.github/workflows/sdk-artifacts.yml", import.meta.url), "utf8");
   assert.match(sdk, /if: runner\.os == 'Linux'\s+shell: bash\s+env:[\s\S]*?ghcr\.io\/pyo3\/maturin:v[\d.]+@sha256:[a-f0-9]{64}/);
@@ -127,23 +138,173 @@ test("the release SBOM step runs on PRs and covers every released target", () =>
   assert.ok(releaseTargets.length > 0);
   assert.deepEqual(scriptTargets, releaseTargets);
   assert.match(release, /run: bash scripts\/sbom-per-target\.sh/);
+  assert.match(release, /path: target\/release-sboms\/tokenfold-sboms\.tar\.gz/);
+  assert.doesNotMatch(release, /path: [^\n]*\*\.cdx\.json/);
   const smoke = job("sbom-smoke");
   assert.match(smoke, /^    timeout-minutes: 10$/m);
   assert.match(smoke, /run: bash scripts\/sbom-per-target\.sh/);
+  for (const testScript of ["test_stage_release_assets.py", "test_bundle_release_sboms.py", "test_native_addon_handoff.py"]) {
+    assert.ok(smoke.includes(`run: python3 scripts/${testScript}`));
+  }
 });
 
-test("npm native publication uses OIDC without falling back to the release token", () => {
+test("release publication only sees assets checked by the allowlist", () => {
+  const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
+  const sdk = readFileSync(new URL("../.github/workflows/sdk-artifacts.yml", import.meta.url), "utf8");
+  const catalog = readFileSync(new URL("./stage-release-assets.py", import.meta.url), "utf8");
+  const targets = [...catalog.matchAll(/^    "([^"]+)": "[^"]+",$/gm)].map(match => match[1]).sort();
+  assert.deepEqual(targets, [...release.matchAll(/^\s+- target: (\S+)$/gm)].map(match => match[1]).sort());
+  assert.deepEqual(targets.map(target => target.replace(/-musl$/, "-gnu")).sort(),
+    [...sdk.matchAll(/, target: ([\w-]+)\}/g)].map(match => match[1]).sort());
+  const publish = release.slice(release.indexOf("\n  publish-github-release:"));
+  assert.match(publish, /run: python3 scripts\/stage-release-assets\.py "\$\{GITHUB_REF_NAME#v\}" dist release/);
+  assert.doesNotMatch(publish, /find dist|merge-multiple: true/);
+  assert.ok(publish.indexOf("stage-release-assets.py") < publish.indexOf("uses: softprops/action-gh-release"));
+  assert.match(publish, /files: release\/\*/);
+});
+
+test("manual release staging uses the same build artifacts without GitHub write access", () => {
+  const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  assert.match(release, /^  workflow_dispatch:$/m);
+  assert.match(release, /^permissions:\n  contents: read$/m);
+  assert.equal([...release.matchAll(/^\s+contents: write$/gm)].length, 1);
+  assert.match(release, /bench-regression:\n +name: bench-regression\n +if: github\.event_name == 'push'/);
+  const rehearsal = release.slice(release.indexOf("\n  rehearse-release:"), release.indexOf("\n  publish-github-release:"));
+  const publish = release.slice(release.indexOf("\n  publish-github-release:"));
+  assert.match(rehearsal, /if: github\.event_name == 'workflow_dispatch'/);
+  assert.match(rehearsal, /needs: \[cross-compile, sbom, sdk-artifacts, appimage\]/);
+  assert.match(rehearsal, /permissions:\s+contents: read/);
+  assert.match(rehearsal, /scripts\/stage-release-assets\.py "\$version" dist release/);
+  assert.doesNotMatch(rehearsal, /contents: write|action-gh-release|native-addon-handoff\.py pin/);
+  assert.match(publish, /if: github\.event_name == 'push' && github\.ref_type == 'tag'/);
+  assert.match(publish, /needs: \[cross-compile, sbom, sdk-artifacts, appimage, bench-regression\]/);
+  assert.doesNotMatch(release, /needs: \[lint, test, security, golden-cross-platform, bench-regression/);
+});
+
+test("GitHub prereleases stay off the stable AppImage update channel", () => {
+  const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const publish = release.slice(release.indexOf("\n  publish-github-release:"));
+  assert.match(publish, /prerelease: \$\{\{ steps\.release-channel\.outputs\.prerelease \}\}/);
+  const channel = publish.match(/id: release-channel\n +shell: bash\n +run: \|\n((?: {10}[^\n]*\n)+)/)?.[1];
+  assert.ok(channel, "missing GitHub release channel step");
+  const appimage = readFileSync(new URL("./make-appimage.sh", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const metadataEnd = appimage.indexOf("\nexport OUTPATH=");
+  assert.ok(metadataEnd > 0, "missing AppImage metadata boundary");
+  const metadata = appimage.slice(0, metadataEnd);
+  const bash = process.platform === "win32"
+    ? resolve(execFileSync("git", ["--exec-path"], { encoding: "utf8" }).trim(), "../../../bin/bash.exe")
+    : "bash";
+  const run = (script, ...args) => execFileSync(bash, ["-c", script, "test", ...args], { encoding: "utf8" }).trim();
+  for (const [version, pre] of [
+    ["0.7.0", false],
+    ["0.7.0+build-with-hyphen", false],
+    ["0.7.0-alpha.1", true],
+    ["0.7.0-beta.1+build", true],
+    ["0.7.0-rc.1", true],
+  ]) {
+    assert.equal(run(
+      'set -e; GITHUB_REF_NAME="$1"; GITHUB_OUTPUT=$(mktemp); trap \'rm -f "$GITHUB_OUTPUT"\' EXIT\n' +
+      channel + 'cat "$GITHUB_OUTPUT"', `v${version}`), `prerelease=${pre}`);
+    const info = run(
+      'VERSION="$1"; GITHUB_REPOSITORY=snchimata/tokenfold\n' +
+      metadata.replace(/^set -eux$/m, "set -eu").replace(/^ARCH=.*$/m, "ARCH=x86_64") +
+      '\nprintf "%s\\n" "$UPINFO"', version);
+    assert.equal(info, `gh-releases-zsync|snchimata|tokenfold|${pre ? `v${version}` : "latest"}|*x86_64.AppImage.zsync`);
+  }
+});
+
+test("npm candidates use next without changing stable publication or native OIDC", () => {
   const workflow = readFileSync(new URL("../.github/workflows/publish-packages.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
   const publish = workflow.slice(workflow.indexOf("\n  publish-npm:"));
   assert.match(publish, /id-token: write/);
-  assert.match(publish, /elif \[\[ "\$name" == @tokenfold\/native-\* \]\]; then\n +env -u NODE_AUTH_TOKEN NPM_CONFIG_USERCONFIG=\/dev\/null npm publish "\$package" --access public --provenance\n +else\n +npm publish "\$package" --access public --provenance/);
+  assert.match(publish, /dist_tag=\(\)\n +case "\$\{VERSION%%\+\*\}" in\n +\*-\*\) dist_tag=\(--tag next\) ;;\n +esac/);
+  assert.match(publish, /elif \[\[ "\$name" == @tokenfold\/native-\* \]\]; then\n +env -u NODE_AUTH_TOKEN NPM_CONFIG_USERCONFIG=\/dev\/null npm publish "\$package" --access public --provenance "\$\{dist_tag\[@\]\}"\n +else\n +npm publish "\$package" --access public --provenance "\$\{dist_tag\[@\]\}"/);
 });
 
-test("npm packs the checksummed GitHub release addons without rebuilding them", () => {
+test("npm packaging uses the pinned release-run addons, never the public copies or a rebuild", () => {
   const workflow = readFileSync(new URL("../.github/workflows/publish-packages.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
+  const sdk = readFileSync(new URL("../.github/workflows/sdk-artifacts.yml", import.meta.url), "utf8");
+  const receipt = readFileSync(new URL("./native-addon-handoff.py", import.meta.url), "utf8");
   const pack = workflow.slice(workflow.indexOf("\n  npm-pack:"), workflow.indexOf("\n  npm-smoke:"));
-  assert.doesNotMatch(pack, /sdk-native-/);
-  assert.match(pack, /gh release download "v\$VERSION" .* --dir target\/npm-assets/);
-  assert.match(pack, /cd target\/npm-assets\n +for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-x64; do/);
-  assert.match(pack, /package="tokenfold-native-\$platform-\$VERSION\.tgz"[\s\S]*?sha256sum --check --strict\n +cp "\$package" \.\.\/npm-tarballs\//);
+  assert.doesNotMatch(workflow, /uses: .*sdk-artifacts\.yml|build:native/);
+  assert.match(pack, /ref: \$\{\{ needs\.validate\.outputs\.commit \}\}/);
+  assert.match(pack, /native-addon-handoff\.py select .*\$GITHUB_REPOSITORY.*\$VERSION/);
+  assert.match(pack, /"\$\(git rev-parse HEAD\)"/);
+  assert.match(pack, /artifact-ids: \$\{\{ steps\.release-addons\.outputs\.artifact-ids \}\}/);
+  assert.match(pack, /run-id: \$\{\{ steps\.release-addons\.outputs\.run-id \}\}/);
+  assert.match(pack, /merge-multiple: false\s+path: target\/release-addons/);
+  assert.match(pack, /native-addon-handoff\.py stage "\$VERSION" target\/release-addons target\/npm-tarballs/);
+  assert.match(pack, /gh release download "v\$VERSION" .* --pattern "tokenfold-\*-\*\.tar\.gz\*" --dir target\/npm-assets/);
+  assert.match(release, /native-addon-handoff\.py pin "\$GITHUB_RUN_ID" release-artifacts\.json/);
+  assert.match(release, /native_artifact_retention_days: \$\{\{ github\.event_name == 'push' && 30 \|\| 1 \}\}/);
+  assert.match(sdk, /retention-days: \$\{\{ inputs\.native_artifact_retention_days \}\}/);
+  assert.deepEqual([...receipt.matchAll(/^    "sdk-native-([^"]+)": "[^"]+",$/gm)].map(m => m[1]).sort(),
+    [...sdk.matchAll(/, target: ([\w-]+)\}/g)].map(m => m[1]).sort());
+});
+
+test("registry publishing is opt-in, and qualification still runs the full release-ready gate", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/publish-packages.yml", import.meta.url), "utf8");
+  assert.match(workflow, /qualification_only:\s+description: [^\r\n]+\s+type: boolean\s+default: true/);
+  for (const job of ["publish-crates", "publish-python", "publish-npm"]) {
+    const body = workflow.slice(workflow.indexOf(`\n  ${job}:`)).split(/\n  [a-z][\w-]*:/)[1];
+    assert.match(body, /if: \$\{\{ !inputs\.qualification_only \}\}/);
+  }
+  assert.match(workflow, /release-ready:\s+needs: \[validate, python-wheels, python-sdist, runtime-python, npm-smoke\]/);
+});
+
+test("all registry artifacts use one validated release tag commit", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/publish-packages.yml", import.meta.url), "utf8");
+  assert.equal([...workflow.matchAll(/ref: refs\/tags\/v\$\{\{ inputs\.version \}\}/g)].length, 1);
+  assert.match(workflow, /commit: \$\{\{ steps\.source\.outputs\.commit \}\}/);
+  assert.match(workflow, /"\$GITHUB_REF" != "refs\/tags\/v\$VERSION"/);
+  assert.match(workflow, /git rev-parse "refs\/tags\/v\$VERSION\^\{commit\}"/);
+  assert.match(workflow, /git rev-parse "\$GITHUB_SHA\^\{commit\}"/);
+  for (const job of ["publish-crates", "python-wheels", "python-sdist", "runtime-python", "npm-pack"]) {
+    const body = workflow.slice(workflow.indexOf(`\n  ${job}:`)).split(/\n  [a-z][\w-]*:/)[1];
+    assert.match(body, /needs: .*validate/);
+    assert.match(body, /ref: \$\{\{ needs\.validate\.outputs\.commit \}\}/);
+  }
+});
+
+test("the five release targets build and archive the CLI and proxy together", () => {
+  const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
+  const build = release.slice(release.indexOf("\n  cross-compile:"), release.indexOf("\n  sbom:"));
+  assert.equal([...build.matchAll(/^\s+- target: (\S+)$/gm)].length, 5);
+  for (const cmd of ["cargo", "cross"]) assert.ok(build.includes(`${cmd} build --release --locked --target \${{ matrix.target }} -p tokenfold-cli -p tokenfold-proxy`));
+  assert.match(build, /cp "\$build\/tokenfold\$ext" "release-assets\/tokenfold-\$target\$ext"/);
+  assert.match(build, /tar -czf "release-assets\/tokenfold-\$target\.tar\.gz" -C "\$build" "tokenfold\$ext" "tokenfold-proxy\$ext"/);
+  assert.match(build, /if-no-files-found: error/);
+});
+
+test("registry publishing validates the proxy after its dependencies and smokes the npm command", () => {
+  const publish = readFileSync(new URL("../.github/workflows/publish-packages.yml", import.meta.url), "utf8");
+  assert.match(publish, /For versions before 0\.7, dispatch the workflow from the version tag/);
+  assert.doesNotMatch(publish, /^\s+default: 0\.6\.2/m);
+  assert.match(publish, /cargo package .* -p tokenfold-proxy --locked/);
+  assert.match(publish, /cargo publish -p "\$1" --dry-run --locked/);
+  assert.match(publish, /publish tokenfold-core\s+publish tokenfold-adapters[\s\S]*?publish tokenfold-proxy/);
+  const smoke = publish.slice(publish.indexOf("      - name: Smoke CLI and TypeScript API"), publish.indexOf("        name: Prove Linux executables are static"));
+  assert.match(smoke, /cli_version=\$\(\.\/node_modules\/\.bin\/tokenfold --version\)\s+test "\$cli_version" = "tokenfold \$VERSION"/);
+  assert.match(smoke, /proxy_version=\$\(\.\/node_modules\/\.bin\/tokenfold-proxy --version\)\s+test "\$proxy_version" = "tokenfold-proxy \$VERSION"/);
+  assert.match(smoke, /\["tokenfold", `@tokenfold\/cli-\$\{platform\}`, `@tokenfold\/native-\$\{platform\}`\]/);
+  assert.match(smoke, /assert\.equal\(require\(`\.\/node_modules\/\$\{name\}\/package\.json`\)\.version, process\.env\.VERSION, name\);/);
+});
+
+test("each AppImage keeps the CLI default, smokes the proxy and checks its embedded update selector", () => {
+  const appimage = readFileSync(new URL("../.github/workflows/appimage-build.yml", import.meta.url), "utf8");
+  const script = readFileSync(new URL("./make-appimage.sh", import.meta.url), "utf8");
+  assert.match(appimage, /- arch: x86_64/);
+  assert.match(appimage, /- arch: aarch64/);
+  assert.match(appimage, /run: \/bin\/sh \.\/scripts\/make-appimage\.sh/);
+  assert.match(script, /export MAIN_BIN="\/usr\/bin\/tokenfold"/);
+  assert.match(script, /cargo build --release --locked -p tokenfold-cli -p tokenfold-proxy/);
+  assert.match(script, /install -Dm755 target\/release\/tokenfold-proxy \/usr\/bin\/tokenfold-proxy/);
+  assert.match(script, /quick-sharun "\$MAIN_BIN" \/usr\/bin\/tokenfold-proxy/);
+  assert.match(script, /version_out=\$\("\$APPIMAGE" --version\)/);
+  assert.match(script, /proxy_version=\$\("\$APPIMAGE" tokenfold-proxy --version\)/);
+  assert.match(script, /grep -qxF "tokenfold-proxy \$VERSION"/);
+  assert.match(script, /pacman -Syu --noconfirm --needed .*\bbinutils\b/);
+  assert.match(script, /update_section=\$\(LC_ALL=C readelf --string-dump=\.upd_info "\$APPIMAGE"\)/);
+  assert.match(script, /test "\$\(printf .*"\$update_section".*sed .*\)" = "\$UPINFO"/);
 });

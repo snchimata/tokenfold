@@ -14,6 +14,12 @@ text = result.require_met()
 Advanced compression, decoding, retrieval and historical compression report readers
 are available under `tokenfold.lowlevel`. Fit receipts are a separate schema.
 
+`tokenfold.lowlevel.parse_report(data)` reads archived 1.0 and additive 2.x
+compression receipts. `tokenfold.lowlevel.parse_measurement_event(data)` reads
+the JSON payload of a `tokenfold.measurement` line without the log prefix.
+Both accept bytes; measurement events use the native 1.x reader and ignore
+unknown optional fields.
+
 `fit` never sends a request. Text is opaque and unchanged; `Data(value)` renders
 compact JSON. `Data(value, representation="folded")` explicitly opts into the
 reversible Tokenfold codec: the consumer must understand that syntax (or decode

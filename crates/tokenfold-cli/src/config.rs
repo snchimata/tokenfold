@@ -9,6 +9,9 @@
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use tokenfold_core::config::{
+    AnalyticsSection, env_bool, env_string, load_local_config_with_project_source,
+};
 use tokenfold_core::{InputFormat, Preset, TaskScope, TokenFoldError};
 
 use crate::args::{PresetArg, TaskScopeArg};
@@ -45,12 +48,8 @@ struct OutputSection {
     json: bool,
 }
 
-/// `[retrieval]` — settings for the reversible evidence store. `store_originals`/`namespace`
-/// are threaded into `CompressionPolicy` (see `build_policy`); `ttl_seconds`/`max_store_bytes`
-/// only affect `tokenfold retrieve`'s store construction in this pass — `compress`/`wrap`-time
-/// storage always uses `retrieval_store`'s own default TTL/backend/path (a documented v0.2 scope
-/// cut against the store's planned TTL/max-size/gc lifecycle).
-#[derive(Debug, Default, Deserialize)]
+/// `[retrieval]` — settings for publishing and reading reversible evidence.
+#[derive(Debug, Default, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 struct RetrievalSection {
     store_originals: bool,
@@ -63,18 +62,6 @@ struct RetrievalSection {
     authorized_namespaces: Vec<String>,
     /// EP-05: per-retrieval restored-context byte budget. Absent means unbounded.
     max_restore_bytes: Option<usize>,
-}
-
-/// `[analytics]` — settings for the local stats ledger. `deny_unknown_fields` below makes these
-/// four the complete accepted key set: `enabled`, `ledger_db`, `retention_days`,
-/// `hash_project_paths`.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct AnalyticsSection {
-    enabled: Option<bool>,
-    ledger_db: Option<PathBuf>,
-    retention_days: Option<u64>,
-    hash_project_paths: Option<bool>,
 }
 
 /// `[filters]` — filter-pack discovery and trust settings. `deny_unknown_fields` below makes
@@ -147,13 +134,16 @@ pub struct Effective {
 pub struct Resolved {
     pub effective: Effective,
     pub config_path: Option<PathBuf>,
+    pub project_retrieval_settings: bool,
 }
 
 pub fn resolve(
     overrides: &CliOverrides,
     explicit_config: Option<&Path>,
 ) -> Result<Resolved, TokenFoldError> {
-    let (cfg, config_path) = load(explicit_config)?;
+    let (cfg, config_path, from_project) =
+        load_local_config_with_project_source::<RawConfig>(explicit_config)?;
+    let project_retrieval_settings = from_project && cfg.retrieval != RetrievalSection::default();
 
     let preset = match overrides.preset {
         Some(m) => m.to_core(),
@@ -340,38 +330,7 @@ pub fn resolve(
             cfg.retrieval.max_restore_bytes
         };
 
-    let analytics_enabled = if let Some(v) = env_bool("TOKENFOLD_ANALYTICS_ENABLED").transpose()? {
-        v
-    } else {
-        cfg.analytics.enabled.unwrap_or(true)
-    };
-
-    let analytics_ledger_path = if let Some(raw) = env_string("TOKENFOLD_ANALYTICS_LEDGER_DB") {
-        PathBuf::from(raw)
-    } else {
-        cfg.analytics
-            .ledger_db
-            .clone()
-            .unwrap_or_else(tokenfold_core::stats::LedgerStore::default_path)
-    };
-
-    let analytics_retention_days =
-        if let Some(raw) = env_string("TOKENFOLD_ANALYTICS_RETENTION_DAYS") {
-            raw.trim().parse::<u64>().map_err(|_| {
-                TokenFoldError::ConfigError(format!(
-                    "invalid integer for TOKENFOLD_ANALYTICS_RETENTION_DAYS: {raw:?}"
-                ))
-            })?
-        } else {
-            cfg.analytics.retention_days.unwrap_or(90)
-        };
-
-    let analytics_hash_project_paths =
-        if let Some(v) = env_bool("TOKENFOLD_ANALYTICS_HASH_PROJECT_PATHS").transpose()? {
-            v
-        } else {
-            cfg.analytics.hash_project_paths.unwrap_or(true)
-        };
+    let analytics = cfg.analytics.resolve()?;
 
     let filters_enabled = if let Some(v) = env_bool("TOKENFOLD_FILTERS_ENABLED").transpose()? {
         v
@@ -439,10 +398,10 @@ pub fn resolve(
             retrieval_store_path,
             retrieval_authorized_namespaces,
             retrieval_max_restore_bytes,
-            analytics_enabled,
-            analytics_ledger_path,
-            analytics_retention_days,
-            analytics_hash_project_paths,
+            analytics_enabled: analytics.enabled,
+            analytics_ledger_path: analytics.ledger_path,
+            analytics_retention_days: analytics.retention_days,
+            analytics_hash_project_paths: analytics.hash_project_paths,
             filters_enabled,
             filters_project_filters_path,
             filters_user_filters_path,
@@ -450,62 +409,8 @@ pub fn resolve(
             filters_trust_project_filters,
         },
         config_path,
+        project_retrieval_settings,
     })
-}
-
-fn discover_config_path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("TOKENFOLD_CONFIG") {
-        return Some(PathBuf::from(p));
-    }
-    for candidate in ["tokenfold.toml", ".tokenfoldrc"] {
-        let p = PathBuf::from(candidate);
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| home_dir().map(|h| h.join(".config")));
-    if let Some(dir) = xdg_config_home {
-        let p = dir.join("tokenfold").join("config.toml");
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    if let Some(home) = home_dir() {
-        let p = home.join(".tokenfoldrc");
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    None
-}
-
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-}
-
-fn load(explicit_path: Option<&Path>) -> Result<(RawConfig, Option<PathBuf>), TokenFoldError> {
-    let path = match explicit_path {
-        Some(p) => Some(p.to_path_buf()),
-        None => discover_config_path(),
-    };
-    let Some(path) = path else {
-        return Ok((RawConfig::default(), None));
-    };
-    let text = std::fs::read_to_string(&path).map_err(|e| {
-        TokenFoldError::ConfigError(format!("failed to read {}: {e}", path.display()))
-    })?;
-    let cfg: RawConfig = toml::from_str(&text).map_err(|e| {
-        TokenFoldError::ConfigError(format!("invalid config at {}: {e}", path.display()))
-    })?;
-    Ok((cfg, Some(path)))
-}
-
-fn env_string(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|s| !s.is_empty())
 }
 
 fn env_csv(name: &str) -> Option<Vec<String>> {
@@ -515,10 +420,6 @@ fn env_csv(name: &str) -> Option<Vec<String>> {
             .filter(|s| !s.is_empty())
             .collect()
     })
-}
-
-fn env_bool(name: &str) -> Option<Result<bool, TokenFoldError>> {
-    env_string(name).map(|raw| parse_bool(name, &raw))
 }
 
 /// `flags > env > config` for a boolean setting. The CLI layer only ever contributes `true`
@@ -535,20 +436,11 @@ fn resolve_bool(cli_true: bool, env_name: &str, config_val: bool) -> Result<bool
     Ok(config_val)
 }
 
-fn parse_bool(name: &str, raw: &str) -> Result<bool, TokenFoldError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(true),
-        "0" | "false" | "no" | "off" => Ok(false),
-        _ => Err(TokenFoldError::ConfigError(format!(
-            "invalid boolean for {name}: {raw:?}"
-        ))),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    use tokenfold_core::config::parse_bool;
 
     // Env vars are process-global; serialize every test that touches them (or writes a shared
     // temp config file) so parallel `cargo test` threads don't race each other.

@@ -22,27 +22,41 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 use tokenfold_adapters::ObservationPolicy;
-use tokenfold_adapters::observation::{compress_observations_in_session, format_for_route};
+use tokenfold_adapters::observation::{
+    CHAT_COMPLETIONS_ROUTE, Disposition, compress_observations_in_session, format_for_route,
+};
 use tokenfold_adapters::session::SessionLedger;
 use tokenfold_core::budget::CompressionPolicyBuilder;
+use tokenfold_core::config::AnalyticsSettings;
 use tokenfold_core::measurement::{
-    CompletionState, EventSink, MeasurementEvent, MeasurementReader, MeasurementSpec,
+    AuthKind, CompletionState, EventSink, MeasurementEvent, MeasurementReader, MeasurementSpec,
     UsageDisposition, format_event_line, opaque_id, resolve_model,
 };
 use tokenfold_core::report::{CompressionReport, TransformStatus};
 use tokenfold_core::retrieval_store::{
     RetrievalOutcome, RetrievalStore, parse_retrieval_reference,
 };
+use tokenfold_core::stats::{self, LedgerRecord, LedgerStore};
 use tokenfold_core::status::Status;
+use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TokenEstimator};
+use tokenfold_core::transforms::redaction::contains_secret;
 use tokenfold_core::{CompressionInput, CompressionPolicy, InputFormat, Preset};
+use ureq::http::{Uri, uri::PathAndQuery};
+
+use crate::{guard, upstream::Upstream};
 
 type BodyReader = Box<dyn Read>;
+const MAX_BUFFERED_RESPONSE_BYTES: usize = 1024 * 1024;
+// Raising the accepted body limit must not raise the application's explicit post-refusal drain.
+const MAX_REFUSAL_DRAIN_BYTES: usize = 10_000_000;
 
 pub struct ProxyConfig {
     pub workers: usize,
     pub queue_capacity: usize,
     pub upstream_agent: ureq::Agent,
-    pub upstream: String,
+    pub upstream: Upstream,
+    pub admission: guard::Admission,
+    pub analytics: AnalyticsSettings,
     pub max_body_bytes: usize,
     pub compress: bool,
     pub preset: Preset,
@@ -76,14 +90,19 @@ pub fn run(config: &ProxyConfig, server: &tiny_http::Server, stopping: &AtomicBo
                     };
                     let Ok(request) = request else { break };
                     let start = Instant::now();
-                    let method = request.method().as_str().to_string();
-                    let path = request.url().split('?').next().unwrap_or("").to_string();
+                    let method = match request.method() {
+                        Method::NonStandard(_) => "OTHER",
+                        method => method.as_str(),
+                    }
+                    .to_owned();
+                    let path = request.url().split('?').next().unwrap_or("");
+                    let route = guard::control_route(path).unwrap_or_else(|| provider_route(path));
                     let status = if stopping.load(Ordering::SeqCst) {
                         reject_busy(request, "proxy is shutting down")
                     } else {
                         handle(config, request)
                     };
-                    log_access(&method, &path, status, start.elapsed());
+                    log_access(&method, route, status, start.elapsed());
                 }
             });
         }
@@ -103,6 +122,10 @@ pub fn run(config: &ProxyConfig, server: &tiny_http::Server, stopping: &AtomicBo
                     request.url().split('?').next(),
                     Some("/livez" | "/readyz" | "/health")
                 )
+                && guard::request_target(request.url()).is_some()
+                && header_value(request.headers(), "content-length").is_none_or(|len| len == "0")
+                && header_value(request.headers(), "transfer-encoding").is_none()
+                && check_framing(request.headers()).is_ok()
             {
                 handle(config, request);
                 continue;
@@ -133,58 +156,92 @@ fn reject_busy(request: Request, message: &str) -> u16 {
 fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
     let method = request.method().clone();
     let url = request.url().to_string();
-    let path = url.split('?').next().unwrap_or("").to_string();
     let headers = request.headers().to_vec();
 
-    if let Err(message) = check_framing(&headers) {
-        // Drain before responding. A request we reject unread leaves data in the socket's
-        // receive buffer, and closing on top of that makes the peer reset the connection
-        // instead of reading the 400 we just wrote — the rejection silently becomes a reset.
-        // Bounded, and never allowed to delay the refusal by more than the body limit.
-        discard_body(&mut request, config.max_body_bytes);
-        let (status, resp) = error_response(400, &message);
-        let _ = request.respond(resp);
+    let target = check_framing(&headers).and_then(|()| {
+        guard::request_target(&url).ok_or_else(|| "invalid HTTP request target".to_string())
+    });
+    let target = match target {
+        Ok(target) => target,
+        Err(message) => {
+            // Drain already-sent bodies to avoid a connection reset, but never send 100 Continue
+            // for a rejected request merely to obtain a body we don't need.
+            if !header_value(&headers, "expect")
+                .is_some_and(|value| value.eq_ignore_ascii_case("100-continue"))
+            {
+                discard_body(&mut request, config.max_body_bytes);
+            }
+            let (status, resp) = error_response(400, &message);
+            let _ = request.respond(resp);
+            return status;
+        }
+    };
+
+    if let Err((status, message)) =
+        config
+            .admission
+            .check(&headers, request.remote_addr().copied(), target.path())
+    {
+        // Don't solicit a body for a request rejected by admission policy.
+        // The transport may still drain unread data after sending the response.
+        let (_, response) = error_response(status, message);
+        let _ = request.respond(response);
         return status;
     }
-
-    let (status, resp) = match (method.clone(), path.as_str()) {
+    let path = target.path();
+    let is_control = guard::control_route(path).is_some();
+    let retain_body =
+        !is_control || (method == Method::Post && matches!(path, "/v1/compress" | "/v1/retrieve"));
+    let body = match read_body_or_refuse(&mut request, config.max_body_bytes, retain_body) {
+        Ok(body) => body,
+        Err((status, response)) => {
+            let _ = request.respond(response);
+            return status;
+        }
+    };
+    let mut ledger = None;
+    let (status, resp) = match (method.clone(), path) {
         (Method::Get, "/livez") => text_response(200, "ok"),
-        (Method::Get, "/readyz") => {
-            json_response(200, &json!({"ready": true, "upstream": config.upstream}))
-        }
-        (Method::Get, "/health") => {
-            json_response(200, &json!({"status": "ok", "upstream": config.upstream}))
-        }
-        (Method::Post, "/v1/compress") => {
-            match read_body_or_refuse(&mut request, config.max_body_bytes) {
-                Ok(body) => handle_compress(config, &headers, &body),
-                Err(refusal) => refusal,
-            }
-        }
-        (Method::Post, "/v1/retrieve") => {
-            match read_body_or_refuse(&mut request, config.max_body_bytes) {
-                Ok(body) => handle_retrieve_post(config, &headers, &body),
-                Err(refusal) => refusal,
-            }
-        }
-        (Method::Get, "/v1/retrieve/stats") => handle_retrieve_stats(),
+        (Method::Get, "/readyz") => json_response(
+            200,
+            &json!({"ready": true, "upstream": config.upstream.display_host(), "version": env!("CARGO_PKG_VERSION")}),
+        ),
+        (Method::Get, "/health") => json_response(
+            200,
+            &json!({"status": "ok", "upstream": config.upstream.display_host(), "version": env!("CARGO_PKG_VERSION")}),
+        ),
+        (Method::Post, "/v1/compress") => handle_compress(config, &headers, &body),
+        (Method::Post, "/v1/retrieve") => handle_retrieve_post(config, &headers, &body),
+        (Method::Get, "/v1/retrieve/stats") => handle_retrieve_stats(config),
         (Method::Get, p) if p.starts_with("/v1/retrieve/") => {
             handle_retrieve_get(config, &headers, p)
         }
-        (Method::Get, "/stats") => handle_stats(&url),
-        _ => match read_body_or_refuse(&mut request, config.max_body_bytes) {
-            Ok(body) => handle_passthrough(config, method, &url, &headers, body),
-            Err(refusal) => refusal,
-        },
+        (Method::Get, "/stats") => handle_stats(config, &url),
+        _ if is_control => error_response(404, "unknown control route"),
+        _ => handle_passthrough(config, method, &target, &headers, body, &mut ledger),
     };
     let _ = request.respond(resp);
+    if let Some(ledger) = ledger {
+        ledger.publish();
+    }
     status
 }
 
-fn log_access(method: &str, path: &str, status: u16, elapsed: Duration) {
-    // ponytail: fixed-field access log only, never interpolates header values or query strings —
-    // credential values structurally cannot appear here regardless of what a client sends.
-    eprintln!("{method} {path} -> {status} ({}ms)", elapsed.as_millis());
+fn provider_route(path: &str) -> &'static str {
+    [
+        "/v1/chat/completions",
+        "/v1/messages",
+        "/v1/responses",
+        "/v1/models",
+        "/v1/embeddings",
+    ]
+    .into_iter()
+    .find(|route| *route == path)
+    .unwrap_or("passthrough")
+}
+
+fn log_access(method: &str, route: &str, status: u16, elapsed: Duration) {
+    eprintln!("{method} {route} -> {status} ({}ms)", elapsed.as_millis());
 }
 
 /// Rejects requests with conflicting framing (multiple differing `Content-Length` values, or
@@ -222,7 +279,9 @@ fn check_framing(headers: &[Header]) -> Result<(), String> {
 /// worth reporting — the request is already being refused either way.
 fn discard_body(request: &mut Request, max_bytes: usize) {
     let _ = std::io::copy(
-        &mut request.as_reader().take(max_bytes as u64),
+        &mut request
+            .as_reader()
+            .take(max_bytes.min(MAX_REFUSAL_DRAIN_BYTES) as u64),
         &mut std::io::sink(),
     );
 }
@@ -231,29 +290,50 @@ fn discard_body(request: &mut Request, max_bytes: usize) {
 ///
 /// An oversized body is only partly read before the 413, so the socket still holds unread bytes
 /// when the connection closes; that turns the 413 into a reset on the client, which cannot tell a
-/// refusal from a network fault. Draining what is left lets the refusal actually arrive. Bounded
-/// by the same limit, so an over-large body cannot cost unbounded work.
+/// refusal from a network fault. Draining here can help deliver the refusal. This explicit drain
+/// is bounded independently; tiny_http may separately drain unread data on request drop.
 fn read_body_or_refuse(
     request: &mut Request,
     max_bytes: usize,
+    retain: bool,
 ) -> Result<Vec<u8>, (u16, Response<BodyReader>)> {
-    match read_body(request, max_bytes) {
+    match read_body(request, max_bytes, retain) {
         Ok(body) => Ok(body),
         Err(status) => {
             discard_body(request, max_bytes);
-            Err(error_response(
-                status,
-                "request body exceeds max_body_bytes",
-            ))
+            if status == 413 {
+                let (status, mut response) =
+                    error_response(status, "request body exceeds max_body_bytes");
+                response.add_header(
+                    Header::from_bytes("X-TokenFold-Skip-Reason", "oversized").unwrap(),
+                );
+                Err((status, response))
+            } else {
+                Err(error_response(status, "could not read request body"))
+            }
         }
     }
 }
 
-fn read_body(request: &mut Request, max_bytes: usize) -> Result<Vec<u8>, u16> {
+fn read_body(request: &mut Request, max_bytes: usize, retain: bool) -> Result<Vec<u8>, u16> {
     let mut buf = Vec::new();
-    let mut limited = request.as_reader().take(max_bytes as u64 + 1);
-    limited.read_to_end(&mut buf).map_err(|_| 400u16)?;
-    if buf.len() > max_bytes {
+    if !retain
+        && request.body_length().unwrap_or(0) == 0
+        && header_value(request.headers(), "transfer-encoding").is_none()
+    {
+        return Ok(buf);
+    }
+    let mut limited = request
+        .as_reader()
+        .take((max_bytes as u64).saturating_add(1));
+    let read = if retain {
+        limited.read_to_end(&mut buf).map(|length| length as u64)
+    } else {
+        // Read-only routes still enforce the ceiling without allocating for an unused body.
+        std::io::copy(&mut limited, &mut std::io::sink())
+    }
+    .map_err(|_| 400u16)?;
+    if read > max_bytes as u64 {
         return Err(413);
     }
     Ok(buf)
@@ -264,6 +344,12 @@ fn header_value<'a>(headers: &'a [Header], name: &str) -> Option<&'a str> {
         .iter()
         .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
         .map(|h| h.value.as_str())
+}
+
+fn has_content_coding(value: &str) -> bool {
+    value
+        .split(',')
+        .any(|coding| !coding.trim().eq_ignore_ascii_case("identity"))
 }
 
 // ---- /v1/compress ----
@@ -333,6 +419,10 @@ fn build_input(value: &Value) -> Result<(CompressionInput, bool), String> {
             Ok((CompressionInput { format, bytes }, false))
         }
         (false, true) => {
+            // Generic folds may replace the messages array with a folded document.
+            if explicit_format == Some(InputFormat::Json) {
+                return Err("format `json` requires `content`, not `messages`".into());
+            }
             let messages = value["messages"]
                 .as_array()
                 .ok_or("`messages` must be an array")?;
@@ -347,6 +437,7 @@ fn build_input(value: &Value) -> Result<(CompressionInput, bool), String> {
 fn parse_format(raw: Option<&str>) -> Result<Option<InputFormat>, String> {
     match raw {
         None | Some("auto") => Ok(None),
+        Some("json") => Ok(Some(InputFormat::Json)),
         Some("openai_json") | Some("openai") => Ok(Some(InputFormat::OpenAiJson)),
         Some("anthropic_json") | Some("anthropic") => Ok(Some(InputFormat::AnthropicJson)),
         Some("plain_text") | Some("text") => Ok(Some(InputFormat::PlainText)),
@@ -425,6 +516,7 @@ fn detect_format(bytes: &[u8]) -> InputFormat {
 /// What a forwarded request body tells us before it is sent: the format the local transforms may
 /// apply (`None` for a body this proxy must not touch), and the requested model name for the
 /// measurement event. One parse for both, since the body is read once.
+#[derive(Default)]
 struct RequestShape {
     format: Option<InputFormat>,
     model: Option<String>,
@@ -432,10 +524,7 @@ struct RequestShape {
 
 fn request_shape(bytes: &[u8]) -> RequestShape {
     let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
-        return RequestShape {
-            format: None,
-            model: None,
-        };
+        return RequestShape::default();
     };
     let model = value
         .get("model")
@@ -460,30 +549,43 @@ fn request_shape(bytes: &[u8]) -> RequestShape {
 fn handle_passthrough(
     config: &ProxyConfig,
     method: Method,
-    url: &str,
+    target: &PathAndQuery,
     headers: &[Header],
     body: Vec<u8>,
+    accounting: &mut Option<ProxyLedgerAttempt>,
 ) -> (u16, Response<BodyReader>) {
-    let target = format!("{}{}", config.upstream, url);
+    let Some(uri) = config.upstream.request_uri(target) else {
+        return error_response(400, "invalid HTTP request target");
+    };
     let content_type = header_value(headers, "content-type").unwrap_or("");
+    let encoded = headers.iter().any(|header| {
+        header.field.equiv("Content-Encoding") && has_content_coding(header.value.as_str())
+    });
     let bypassed =
         header_value(headers, "x-tokenfold-bypass").is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    // The route the client actually asked for, with any query string removed. Adapter selection is
-    // made from this and nothing else: sniffing the body to guess a provider shape means rewriting
-    // a request layout nobody validated.
-    let route = url.split('?').next().unwrap_or("");
+    let route = target.path();
+    // A messages array alone doesn't authorize rewriting a generic upstream route.
+    let chat_route = matches!(route, CHAT_COMPLETIONS_ROUTE | "/v1/messages");
 
+    let ledger = config.analytics.store();
+    let estimated_before = ledger
+        .as_ref()
+        .map(|_| ByteHeuristicEstimator.count_bytes(&body));
     let mut forward_body = body;
     let mut report: Option<CompressionReport> = None;
     let mut transform_micros: Option<u64> = None;
     let mut observation: Option<ObservationRun> = None;
-    if config.compress && !bypassed && content_type.to_ascii_lowercase().contains("json") {
+    if config.compress
+        && !encoded
+        && !bypassed
+        && content_type.to_ascii_lowercase().contains("json")
+    {
         let started = Instant::now();
         // The observation path replaces the whole-body path *only* on a route it owns AND only
         // when switched on. Both conditions matter: dropping the second would silently remove the
         // pre-existing chat/completions compression, and dropping the first would let a body-sniffing
         // rewrite of an unvalidated route.
-        let observation_format = if config.observations.enabled {
+        let observation_format = if chat_route && config.observations.enabled {
             format_for_route(route)
         } else {
             None
@@ -521,19 +623,31 @@ fn handle_passthrough(
                     // Every other disposition is a normal, forwarded request. The observation module
                     // already returned the baseline bytes; the reason is logged so a kept baseline is
                     // explainable without re-running it.
-                    Ok(outcome) => {
-                        eprintln!("observation kept baseline: {:?}", outcome.disposition);
-                    }
-                    Err(e) => eprintln!("observation error, forwarding baseline: {e}"),
+                    Ok(outcome) => match outcome.disposition {
+                        Disposition::KeptBaseline { .. } => {
+                            eprintln!("observation kept baseline: candidate rejected");
+                        }
+                        disposition => eprintln!("observation kept baseline: {disposition:?}"),
+                    },
+                    Err(_) => eprintln!("observation error, forwarding baseline"),
                 }
             }
-        } else if let Some(format) = request_shape(&forward_body).format {
-            // Unchanged pre-existing whole-body behavior, still selected by the body heuristic.
+        } else if (chat_route || contains_secret(&forward_body))
+            && let Some(format) = request_shape(&forward_body).format
+        {
             let mut builder = CompressionPolicy::builder().preset(config.preset);
             if let Some(target) = config.target_tokens {
                 builder = builder.target_tokens(target);
             }
-            builder = apply_retrieval_overrides(builder, config, headers);
+            if chat_route {
+                builder = apply_retrieval_overrides(builder, config, headers);
+            } else {
+                // Preserve mandatory redaction for previously eligible bodies, but no other
+                // transform or original storage is justified on a generic route.
+                for entry in tokenfold_core::modes::ALL_ENTRIES {
+                    builder = builder.disable(entry.transform_id.as_str());
+                }
+            }
             if let Ok(policy) = builder.build() {
                 let input = CompressionInput {
                     format,
@@ -549,9 +663,15 @@ fn handle_passthrough(
             }
         }
     }
-    let shape = request_shape(&forward_body);
+    // Provider content codings are opaque, even when the raw bytes happen to parse as JSON.
+    let shape = if encoded {
+        RequestShape::default()
+    } else {
+        request_shape(&forward_body)
+    };
 
-    let request_id = request_id_for(header_value(headers, "x-tokenfold-request-id"));
+    let client_request_id = header_value(headers, "x-tokenfold-request-id");
+    let request_id = request_id_for(client_request_id);
     let spec = measurement_spec(
         &request_id,
         headers,
@@ -560,27 +680,88 @@ fn handle_passthrough(
         transform_micros,
         observation.as_ref(),
     );
-    match send_upstream(
-        &config.upstream_agent,
-        &target,
-        method,
-        headers,
-        &forward_body,
-    ) {
-        Ok(response) => build_upstream_response(response, report.as_ref(), &request_id, spec),
-        Err(e) => {
-            eprintln!("upstream request error: {e}");
-            // An attempt that never reached the provider still gets its terminal event, so the
-            // request is visible in accounting instead of silently missing.
-            if matches!(e, ureq::Error::Timeout(_)) {
-                log_event(&spec.finish(CompletionState::TimedOut, None, UsageDisposition::Absent));
-                error_response(504, "upstream deadline exceeded")
-            } else {
-                log_event(&spec.finish(CompletionState::Failed, None, UsageDisposition::Absent));
-                error_response(502, "upstream request failed")
+    *accounting = ledger.zip(estimated_before).map(|(store, before)| {
+        // Client-supplied values never become raw IDs in persistent telemetry.
+        let id = client_request_id
+            .map_or_else(|| request_id.clone(), |id| format!("tc-{}", opaque_id(id)));
+        let timestamp = stats::format_unix_timestamp(stats::now_unix());
+        let mut record = if let Some(report) = &report {
+            let mut record = stats::record_from_report(report, id, timestamp, None);
+            record.estimator_is_exact = Some(report.estimator.is_exact);
+            record
+        } else {
+            let after = ByteHeuristicEstimator.count_bytes(&forward_body);
+            let saved = before.saturating_sub(after);
+            LedgerRecord {
+                request_id: id,
+                timestamp,
+                format: match shape.format {
+                    Some(InputFormat::OpenAiJson) => "openai_json",
+                    Some(InputFormat::AnthropicJson) => "anthropic_json",
+                    _ => "passthrough",
+                }
+                .into(),
+                preset: match config.preset {
+                    Preset::Conservative => "conservative",
+                    Preset::Balanced => "balanced",
+                    Preset::Aggressive => "aggressive",
+                }
+                .into(),
+                status: if observation.is_some() {
+                    "compressed"
+                } else {
+                    "passthrough"
+                }
+                .into(),
+                original_tokens: before,
+                compressed_tokens: after,
+                saved_tokens: saved,
+                savings_pct: if before == 0 {
+                    0.0
+                } else {
+                    saved as f64 / before as f64 * 100.0
+                },
+                bypass_reason: if encoded {
+                    Some("content_encoding".into())
+                } else {
+                    bypassed.then(|| "client_bypass".into())
+                },
+                estimator_is_exact: Some(false),
+                ..LedgerRecord::default()
             }
+        };
+        record.surface = "proxy".into();
+        record.route = Some(provider_route(route).into());
+        record.model = shape.model.as_deref().and_then(ledger_model);
+        ProxyLedgerAttempt {
+            store,
+            record,
+            event: Arc::default(),
         }
+    });
+    let sink = terminal_sink(accounting.as_ref());
+    let (status, mut response) =
+        match send_upstream(&config.upstream_agent, uri, method, headers, &forward_body) {
+            Ok(response) => {
+                build_upstream_response(response, report.as_ref(), &request_id, spec, sink)
+            }
+            Err(e) => {
+                // An attempt that never reached the provider still gets its terminal event, so the
+                // request is visible in accounting instead of silently missing.
+                if matches!(e, ureq::Error::Timeout(_)) {
+                    sink(spec.finish(CompletionState::TimedOut, None, UsageDisposition::Absent));
+                    error_response(504, "upstream deadline exceeded")
+                } else {
+                    sink(spec.finish(CompletionState::Failed, None, UsageDisposition::Absent));
+                    error_response(502, "upstream request failed")
+                }
+            }
+        };
+    if encoded {
+        response
+            .add_header(Header::from_bytes("X-TokenFold-Skip-Reason", "content_encoding").unwrap());
     }
+    (status, response)
 }
 
 /// Builds the per-attempt measurement for a forwarded request. `local_transform_micros` times the
@@ -603,7 +784,10 @@ fn measurement_spec(
     // The session id is caller-supplied and hashed before it is recorded; the raw value never
     // reaches a log line, and `x-tokenfold-*` headers are never forwarded upstream.
     spec.session_id = header_value(headers, "x-tokenfold-session-id").map(opaque_id);
-    spec.model = model.map(resolve_model);
+    spec.auth_kind = Some(provider_auth_kind(headers));
+    spec.model = model
+        .filter(|model| metadata_is_safe(model))
+        .map(resolve_model);
     spec.estimator = report.map(|report| report.estimator.clone());
     if let Some(run) = observation {
         // Byte counts, not token counts: the observation path runs Core per inner result string, so
@@ -626,6 +810,30 @@ fn measurement_spec(
     }
     spec.local_transform_micros = transform_micros;
     spec
+}
+
+fn provider_auth_kind(headers: &[Header]) -> AuthKind {
+    let mut kinds = headers.iter().filter_map(|header| {
+        if header.field.equiv("Authorization") {
+            let scheme = header.value.as_str().split_ascii_whitespace().next();
+            Some(match scheme {
+                Some(s) if s.eq_ignore_ascii_case("Bearer") => AuthKind::Bearer,
+                Some(s) if s.eq_ignore_ascii_case("Basic") => AuthKind::Basic,
+                _ => AuthKind::Other,
+            })
+        } else if ["X-Api-Key", "Api-Key", "X-Goog-Api-Key"]
+            .iter()
+            .any(|name| header.field.equiv(name))
+        {
+            Some(AuthKind::ApiKey)
+        } else {
+            None
+        }
+    });
+    match (kinds.next(), kinds.next()) {
+        (_, Some(_)) => AuthKind::Multiple,
+        (first, None) => first.unwrap_or(AuthKind::None),
+    }
 }
 
 /// What one observation pass did, kept only long enough to label its measurement event.
@@ -651,8 +859,57 @@ fn log_event(event: &MeasurementEvent) {
     }
 }
 
-fn measurement_sink() -> EventSink {
-    Box::new(|event| log_event(&event))
+fn metadata_is_safe(value: &str) -> bool {
+    value.len() <= 128 && !contains_secret(value.as_bytes())
+}
+
+fn ledger_model(model: &str) -> Option<String> {
+    if !metadata_is_safe(model)
+        || !model
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+    {
+        return None;
+    }
+    Some(match model {
+        "gpt-4o" | "gpt-4o-mini" | "gpt-4.1" | "gpt-4.1-mini" | "gpt-4.1-nano" => model.into(),
+        _ if model.starts_with("claude-") => "claude".into(),
+        _ if model.starts_with("gemini-") => "gemini".into(),
+        _ => format!("model-{}", opaque_id(model)),
+    })
+}
+
+struct ProxyLedgerAttempt {
+    store: LedgerStore,
+    record: LedgerRecord,
+    event: Arc<Mutex<Option<MeasurementEvent>>>,
+}
+
+impl ProxyLedgerAttempt {
+    // Persist after tiny_http has sent the response, so compaction cannot delay this client.
+    fn publish(mut self) {
+        let event = self.event.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(event) = event {
+            if event.completion == CompletionState::Completed {
+                self.record.provider_usage = event.provider_usage;
+            }
+            if self.store.append(&self.record).is_err() {
+                eprintln!("analytics: could not append proxy ledger row");
+            }
+            log_event(&event);
+        }
+    }
+}
+
+fn terminal_sink(ledger: Option<&ProxyLedgerAttempt>) -> EventSink {
+    match ledger {
+        Some(ledger) => {
+            let pending = Arc::clone(&ledger.event);
+            Box::new(move |event| *pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(event))
+        }
+        None => Box::new(|event| log_event(&event)),
+    }
 }
 
 fn should_forward_header(name: &str) -> bool {
@@ -674,7 +931,7 @@ fn should_forward_header(name: &str) -> bool {
 
 fn send_upstream(
     agent: &ureq::Agent,
-    url: &str,
+    url: Uri,
     method: Method,
     headers: &[Header],
     body: &[u8],
@@ -696,7 +953,11 @@ fn with_headers<B>(
 ) -> ureq::RequestBuilder<B> {
     for header in headers {
         let name = header.field.as_str().as_str();
-        if should_forward_header(name) {
+        let lower = name.to_ascii_lowercase();
+        if should_forward_header(name)
+            && !matches!(lower.as_str(), "accept-encoding" | "forwarded")
+            && !lower.starts_with("x-forwarded-")
+        {
             builder = builder.header(name, header.value.as_str());
         }
     }
@@ -708,20 +969,51 @@ fn build_upstream_response(
     report: Option<&CompressionReport>,
     request_id: &str,
     spec: MeasurementSpec,
+    sink: EventSink,
 ) -> (u16, Response<BodyReader>) {
-    let status = response.status().as_u16();
+    let (parts, body) = response.into_parts();
+    let content_length = body
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok());
+    build_response_from_reader(
+        parts,
+        crate::upstream::body_reader(body),
+        content_length,
+        report,
+        request_id,
+        spec,
+        sink,
+    )
+}
+
+fn build_response_from_reader(
+    parts: ureq::http::response::Parts,
+    body: impl Read + 'static,
+    content_length: Option<usize>,
+    report: Option<&CompressionReport>,
+    request_id: &str,
+    mut spec: MeasurementSpec,
+    sink: EventSink,
+) -> (u16, Response<BodyReader>) {
+    let status = parts.status.as_u16();
+    spec.upstream_status = Some(status);
     let is_success = (200..300).contains(&status);
-    let content_type = response
-        .headers()
+    let content_type = parts
+        .headers
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
     let is_streaming = content_type.contains("text/event-stream")
-        || response.headers().get("content-length").is_none();
+        || content_length.is_none_or(|len| len > MAX_BUFFERED_RESPONSE_BYTES);
+    let encoded = parts
+        .headers
+        .get_all("content-encoding")
+        .iter()
+        .any(|value| value.to_str().map_or(true, has_content_coding));
 
-    let mut out_headers: Vec<Header> = response
-        .headers()
+    let mut out_headers: Vec<Header> = parts
+        .headers
         .iter()
         .filter_map(|(name, value)| {
             let name = name.as_str();
@@ -736,18 +1028,25 @@ fn build_upstream_response(
         out_headers.extend(report_headers(report, request_id));
     }
 
-    let body = response.into_body();
     // Every byte below is forwarded exactly as received: the measuring reader observes the stream
     // in passing and emits one terminal event when it ends, errors, or is abandoned.
-    let mut measured: BodyReader = Box::new(MeasurementReader::new(
-        body.into_reader(),
-        spec,
-        measurement_sink(),
-    ));
+    let measured = MeasurementReader::new(body, spec, sink);
+    let mut measured: BodyReader = Box::new(if encoded {
+        measured.without_usage_scan()
+    } else {
+        measured
+    });
     if is_streaming {
         (
             status,
-            Response::new(StatusCode(status), out_headers, measured, None, None),
+            Response::new(
+                StatusCode(status),
+                out_headers,
+                measured,
+                content_length,
+                None,
+            )
+            .with_chunked_threshold(usize::MAX),
         )
     } else {
         let mut buf = Vec::new();
@@ -759,7 +1058,6 @@ fn build_upstream_response(
             };
             return error_response(status, "upstream response body incomplete");
         }
-        out_headers.push(Header::from_bytes("Content-Length", buf.len().to_string()).unwrap());
         let len = buf.len();
         (
             status,
@@ -947,8 +1245,8 @@ fn max_restore_bytes_from_env() -> Option<usize> {
 /// `StatsSummary.retrieval` counters (`markers`/`hits`/`misses`/`expired`) `tokenfold_core::stats`
 /// already tracks, not literal on-disk store totals — consistent with `stats.rs`'s own
 /// zero-when-no-honest-source pattern (`hits`/`misses`/`expired` stay `0` there today).
-fn handle_retrieve_stats() -> (u16, Response<BodyReader>) {
-    let summary = tokenfold_core::stats::aggregate(&ledger_records());
+fn handle_retrieve_stats(config: &ProxyConfig) -> (u16, Response<BodyReader>) {
+    let summary = tokenfold_core::stats::aggregate(&ledger_records(config));
     json_response(
         200,
         &json!({
@@ -960,12 +1258,11 @@ fn handle_retrieve_stats() -> (u16, Response<BodyReader>) {
 
 // ---- /stats ----
 
-fn ledger_records() -> Vec<tokenfold_core::stats::LedgerRecord> {
-    let path = std::env::var_os("TOKENFOLD_ANALYTICS_LEDGER_DB")
-        .map(PathBuf::from)
-        .unwrap_or_else(tokenfold_core::stats::LedgerStore::default_path);
-    tokenfold_core::stats::LedgerStore::new(path)
-        .read_all()
+fn ledger_records(config: &ProxyConfig) -> Vec<tokenfold_core::stats::LedgerRecord> {
+    config
+        .analytics
+        .store()
+        .and_then(|store| store.read_all().ok())
         .unwrap_or_default()
 }
 
@@ -976,12 +1273,12 @@ fn query_param(query: &str, name: &str) -> Option<String> {
     })
 }
 
-fn handle_stats(url: &str) -> (u16, Response<BodyReader>) {
+fn handle_stats(config: &ProxyConfig, url: &str) -> (u16, Response<BodyReader>) {
     let query = url.split_once('?').map(|(_, q)| q).unwrap_or("");
     let scope = query_param(query, "scope");
     let window = query_param(query, "window");
 
-    let all = ledger_records();
+    let all = ledger_records(config);
     let records = match &window {
         Some(w) => match tokenfold_core::stats::parse_duration_secs(w) {
             Ok(secs) => {
@@ -1058,7 +1355,13 @@ fn generate_request_id() -> String {
 
 fn request_id_for(client_supplied: Option<&str>) -> String {
     client_supplied
-        .map(str::to_string)
+        .map(|id| {
+            if metadata_is_safe(id) {
+                id.to_owned()
+            } else {
+                format!("tc-{}", opaque_id(id))
+            }
+        })
         .unwrap_or_else(generate_request_id)
 }
 
@@ -1120,5 +1423,63 @@ fn status_label(status: &Status) -> &'static str {
     match status {
         Status::Compressed => "compressed",
         Status::Passthrough => "passthrough",
+    }
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_buffered_response_keeps_provider_status_only_in_telemetry() {
+        struct EarlyEof;
+        impl Read for EarlyEof {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::UnexpectedEof.into())
+            }
+        }
+        let (parts, ()) = ureq::http::Response::builder()
+            .status(429)
+            .body(())
+            .unwrap()
+            .into_parts();
+        let (send, events) = mpsc::channel();
+        let (status, response) = build_response_from_reader(
+            parts,
+            Cursor::new(b"partial").chain(EarlyEof),
+            Some(9),
+            None,
+            "tc-short-test",
+            MeasurementSpec::new("tc-short-test"),
+            Box::new(move |event| send.send(event).unwrap()),
+        );
+        assert_eq!(status, 502);
+        let error: Value = serde_json::from_reader(response.into_reader()).unwrap();
+        assert_eq!(error["error"], "upstream response body incomplete");
+        let event = events.try_recv().unwrap();
+        assert_eq!(event.upstream_status, Some(429));
+        assert_eq!(event.completion, CompletionState::Cancelled);
+        assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn large_response_reader_preserves_every_byte() {
+        let bytes = vec![b'a'; MAX_BUFFERED_RESPONSE_BYTES + 1];
+        let upstream = ureq::http::Response::builder()
+            .status(429)
+            .body(ureq::Body::builder().data(bytes.clone()))
+            .unwrap();
+        let (status, response) = build_upstream_response(
+            upstream,
+            None,
+            "tc-large-test",
+            MeasurementSpec::new("tc-large-test"),
+            terminal_sink(None),
+        );
+        assert_eq!(status, 429);
+        assert_eq!(response.data_length(), Some(bytes.len()));
+        let mut forwarded = Vec::new();
+        response.into_reader().read_to_end(&mut forwarded).unwrap();
+        assert_eq!(forwarded, bytes);
     }
 }

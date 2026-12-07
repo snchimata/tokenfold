@@ -4,35 +4,69 @@ import json
 from pathlib import Path
 import shutil
 import tempfile
+import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class ReleaseVersions(unittest.TestCase):
-    def test_active_only_and_drift(self):
+    def setUp(self):
         spec = importlib.util.spec_from_file_location("versions", ROOT / "scripts/check-release-versions.py")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            paths = [ROOT / "Cargo.toml", ROOT / "Cargo.lock", *ROOT.glob("crates/*/Cargo.toml"),
-                     *ROOT.glob("crates/tokenfold-node/npm/*/package.json"),
-                     ROOT / "packages/tokenfold/package.json", ROOT / "packages/tokenfold/package-lock.json",
-                     ROOT / "crates/tokenfold-py/pyproject.toml",
-                     ROOT / "packages/tokenfold-select-runtime/pyproject.toml",
-                     ROOT / "packages/tokenfold-select-runtime/src/tokenfold_select_runtime/__init__.py"]
-            for path in paths:
-                dest = root / path.relative_to(ROOT)
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(path, dest)
-            module.check(root)
-            manifest = root / "crates/tokenfold-node/npm/win32-x64/package.json"
-            value = json.loads(manifest.read_text())
-            value["version"] = "0.0.0"
-            manifest.write_text(json.dumps(value))
-            with self.assertRaises(AssertionError):
-                module.check(root)
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        paths = [ROOT / "Cargo.toml", ROOT / "Cargo.lock", *ROOT.glob("crates/*/Cargo.toml"),
+                 *ROOT.glob("crates/tokenfold-node/npm/*/package.json"),
+                 ROOT / "packages/tokenfold/package.json", ROOT / "packages/tokenfold/package-lock.json",
+                 ROOT / "crates/tokenfold-py/pyproject.toml",
+                 ROOT / "packages/tokenfold-select-runtime/pyproject.toml",
+                 ROOT / "packages/tokenfold-select-runtime/src/tokenfold_select_runtime/__init__.py"]
+        self.paths = [path.relative_to(ROOT) for path in paths]
+        for path in self.paths:
+            dest = self.root / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / path, dest)
+        self.version = self.module.check(self.root)
+        runtime = self.root / "packages/tokenfold-select-runtime/pyproject.toml"
+        self.python_version = tomllib.loads(runtime.read_text(encoding="utf8"))["project"]["version"]
+
+    def test_active_only_and_drift(self):
+        proxy = self.root / "crates/tokenfold-proxy/Cargo.toml"
+        original = proxy.read_text()
+        proxy.write_text(original.replace(f', version = "{self.version}"', '', 1))
+        with self.assertRaisesRegex(AssertionError, "tokenfold-proxy"):
+            self.module.check(self.root)
+        proxy.write_text(original)
+        manifest = self.root / "crates/tokenfold-node/npm/win32-x64/package.json"
+        value = json.loads(manifest.read_text())
+        value["version"] = "0.0.0"
+        manifest.write_text(json.dumps(value))
+        with self.assertRaises(AssertionError):
+            self.module.check(self.root)
+
+    def test_prerelease_uses_normalized_python_version_and_exact_runtime_extra(self):
+        python = self.root / "crates/tokenfold-py/pyproject.toml"
+        for semver, pep440 in (("0.7.0-alpha.0", "0.7.0a0"), ("0.7.0-alpha.1", "0.7.0a1"),
+                               ("0.7.0-beta.2", "0.7.0b2"),
+                               ("0.7.0-rc.3", "0.7.0rc3")):
+            with self.subTest(tag=semver):
+                for path in self.paths:
+                    is_runtime = path.parts[:2] == ("packages", "tokenfold-select-runtime")
+                    current, version = (self.python_version, pep440) if is_runtime else (self.version, semver)
+                    text = (ROOT / path).read_text(encoding="utf8")
+                    (self.root / path).write_text(text.replace(f'"{current}"', f'"{version}"'), encoding="utf8")
+                manifest = python.read_text(encoding="utf8")
+                old = next(line for line in manifest.splitlines() if line.startswith("select = "))
+                pinned = f'select = ["tokenfold-select-runtime=={pep440}"]'
+                python.write_text(manifest.replace(old, pinned), encoding="utf8")
+                self.assertEqual(self.module.check(self.root), semver)
+                python.write_text(manifest.replace(old, 'select = ["tokenfold-select-runtime>=0.7.0,<0.8.0"]'),
+                                  encoding="utf8")
+                with self.assertRaisesRegex(AssertionError, "Python select extra"):
+                    self.module.check(self.root)
 
 
 if __name__ == "__main__":

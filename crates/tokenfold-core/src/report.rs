@@ -36,26 +36,29 @@ pub struct CompressionReport {
 }
 
 impl CompressionReport {
-    /// Reads a receipt, refusing any `schema_version` this build does not understand.
+    /// Reads archived 1.0 receipts and the additive 2.x family.
     ///
     /// This is the versioned reader. Plain `serde_json::from_slice` is still available and still
     /// used on paths where the bytes came from this process, but a receipt from disk or from a
-    /// network must go through here: an unrecognized version is a hard error, never a best-effort
-    /// parse that could surface a missing number as a real one.
+    /// network must go through here: other major versions and malformed versions are refused.
     pub fn parse_versioned(bytes: &[u8]) -> Result<Self, ReportParseError> {
         let mut value: serde_json::Value =
             serde_json::from_slice(bytes).map_err(|_| ReportParseError::Malformed)?;
         let version = value
             .get("schema_version")
             .and_then(serde_json::Value::as_str)
-            .ok_or(ReportParseError::Malformed)?
-            .to_string();
-        if !SUPPORTED_SCHEMA_VERSIONS.contains(&version.as_str()) {
-            return Err(ReportParseError::UnsupportedVersion { got: version });
+            .ok_or(ReportParseError::Malformed)?;
+        if version != "1.0"
+            && !version.strip_prefix("2.").is_some_and(|minor| {
+                !minor.is_empty() && minor.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        {
+            return Err(ReportParseError::UnsupportedVersion {
+                got: version.to_owned(),
+            });
         }
         // A known older shape is normalized here rather than refused: refusing a receipt we have
-        // shipped and documented would make every archived receipt unreadable. An *unknown*
-        // version is still refused, because we cannot know what it means.
+        // shipped and documented would make every archived receipt unreadable.
         if version == "1.0" {
             value = upgrade_v1_receipt(value);
         }
@@ -115,12 +118,7 @@ impl CompressionReport {
 /// The schema version this build writes.
 pub const CURRENT_SCHEMA_VERSION: &str = "2.0";
 
-/// Receipt schema versions this build can read.
-///
-/// A reader must know which versions it understands *before* it starts handing numbers to a
-/// caller. Accepting an unknown version and parsing it best-effort is how an unavailable value
-/// quietly turns into a plausible-looking zero: v3 might make `original_tokens` optional, and a
-/// reader that "handled" the absence would report `0` rather than admitting it does not know.
+/// Published receipt schema baselines. The reader also accepts additive 2.x versions.
 pub const SUPPORTED_SCHEMA_VERSIONS: &[&str] = &["1.0", "2.0"];
 
 /// Why a receipt could not be read.
@@ -141,8 +139,7 @@ impl std::fmt::Display for ReportParseError {
             ReportParseError::Malformed => write!(f, "not a valid compression report"),
             ReportParseError::UnsupportedVersion { got } => write!(
                 f,
-                "unsupported compression report schema_version {got:?}; this build reads {:?}",
-                SUPPORTED_SCHEMA_VERSIONS
+                "unsupported compression report schema_version {got:?}; this build reads 1.0 and 2.x"
             ),
         }
     }
@@ -552,6 +549,7 @@ mod tests {
             "../../../tests/fixtures/compression_report_v2.schema.json"
         ))
         .unwrap();
+        assert_eq!(schema["additionalProperties"], false);
         let expected_keys = expected.as_object().unwrap().keys().collect::<Vec<_>>();
         let schema_keys = schema["properties"]
             .as_object()
@@ -712,6 +710,41 @@ mod tests {
                 CompressionReport::parse_versioned(&bytes).is_ok(),
                 "{version:?} is listed as supported but the reader rejected it"
             );
+        }
+    }
+
+    #[test]
+    fn v2_family_receipts_read_fixed_fields_and_ignore_additions() {
+        let fixtures: &[(&[u8], &str, usize)] = &[
+            (
+                include_bytes!("../../../tests/fixtures/compression_report_v2.json"),
+                "2.0",
+                28,
+            ),
+            (
+                include_bytes!("../../../tests/fixtures/compression_report_v2_1.json"),
+                "2.1",
+                19,
+            ),
+            (
+                include_bytes!("../../../tests/fixtures/compression_report_v2_9.json"),
+                "2.9",
+                27,
+            ),
+        ];
+        for &(data, version, tokens) in fixtures {
+            let report = CompressionReport::parse_versioned(data).unwrap();
+            assert_eq!(report.schema_version, version);
+            assert_eq!(report.compressed_tokens, tokens);
+            assert!(report.estimator.is_exact);
+        }
+        let future = include_str!("../../../tests/fixtures/compression_report_v2_9.json");
+        for version in ["1.9", "2.", "2.9.0", "2.9\\n", "3.0"] {
+            let invalid = future.replace("2.9", version);
+            assert!(matches!(
+                CompressionReport::parse_versioned(invalid.as_bytes()),
+                Err(ReportParseError::UnsupportedVersion { .. })
+            ));
         }
     }
 }

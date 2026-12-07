@@ -110,11 +110,18 @@ const { payload, report, text } = await compress(input, {
 Payloads are `Uint8Array`; the `text` convenience getter decodes UTF-8 strictly.
 `inspect` returns only the side-effect-free receipt.
 
-`parseReport(jsonOrBytes)` reads archived v1 and current v2 receipts. It preserves the
+`parseReport(jsonOrBytes)` reads archived 1.0 receipts and additive 2.x receipts. It preserves the
 source schema version, normalizes v1 `mode` to `preset`, and leaves unavailable sections
 as `null`. Unknown versions and invalid required top-level fields raise
 `TokenFoldProcessError` with `code: "invalid_report"`; this is not recursive JSON Schema
-validation. `compress` and `inspect` use the same versioned reader.
+validation. The legacy reader preserves extra JSON properties without interpreting
+them and rejects top-level token counts outside JavaScript's safe integer range.
+`compress` and `inspect` use the same versioned reader.
+
+`parseMeasurementEvent(jsonOrBytes)` from `tokenfold` reads the JSON payload of
+a `tokenfold.measurement` line (without the log prefix). It uses the native
+1.x reader, which ignores unknown optional fields and rejects unknown majors.
+Node rejects measurement integers outside its safe range rather than rounding them.
 
 Recoverable pruning is explicit and generic-JSON-only:
 

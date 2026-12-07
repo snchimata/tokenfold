@@ -21,10 +21,26 @@ pub fn json_key_order_preserved(before: &[u8], after: &[u8]) -> bool {
     ) else {
         return false;
     };
+    key_order_matches(&before_value, &after_value)
+}
+
+/// Chat minification may only change whitespace. Comparing the parsed structure keeps each
+/// message and its role together, even when its text is escaped on the wire.
+pub(crate) fn chat_minify_preserves_content(before: &[u8], after: &[u8]) -> bool {
+    let (Ok(before), Ok(after)) = (
+        serde_json::from_slice::<Value>(before),
+        serde_json::from_slice::<Value>(after),
+    ) else {
+        return false;
+    };
+    before == after && key_order_matches(&before, &after)
+}
+
+fn key_order_matches(before: &Value, after: &Value) -> bool {
     let mut before_keys = Vec::new();
     let mut after_keys = Vec::new();
-    collect_key_order(&before_value, &mut before_keys);
-    collect_key_order(&after_value, &mut after_keys);
+    collect_key_order(before, &mut before_keys);
+    collect_key_order(after, &mut after_keys);
     before_keys == after_keys
 }
 

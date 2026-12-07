@@ -3,6 +3,35 @@
 
 ## [Unreleased]
 
+- Validate proxy request targets before routing and reject invalid upstream base URLs at startup.
+- Return upstream error and redirect responses without following redirects, and record
+  the original HTTP status in measurement events (schema 1.1; readers accept 1.x).
+- Capture nested provider usage and reported cache and reasoning tokens without changing response bytes.
+- Serialize local ledger writers across processes and compact the JSONL file atomically.
+  CLI retention maintenance runs at most daily, outside appends.
+- Share analytics settings across CLI, proxy, and MCP. Expose `mcp serve` in
+  CLI help and count every MCP compression attempt without storing payloads or raw errors.
+- Record proxy attempts in the shared ledger and show reported cache counters in stats.
+- Require allowed Host values and same-origin browser control requests over direct HTTP, and authenticate
+  remote proxy clients independently of provider authorization.
+- Forward content-encoded proxy requests unchanged and explain why compression was skipped.
+- Add provider credential-kind labels to proxy measurement events without logging credential values.
+- Read additive 2.x compression receipts and 1.x measurement events across Rust, Python, and Node without changing the writer schemas.
+- Keep protected chat roles and escaped content intact during JSON minification, accept explicit `json` at `/v1/compress`, and resolve GPT-4.5 telemetry to `o200k_base`.
+- Keep both ends of capped wrap logs and truncate only when the original can be retrieved. Preserve Git status output apart from mandatory redaction.
+- Label local Claude and Gemini token counts as estimates without changing provider-reported usage.
+- Keep upstream paths, raw request routes, and secret-shaped identifiers out of proxy diagnostics.
+- Default the proxy request-body limit to 100 MiB and label oversize refusals with `X-TokenFold-Skip-Reason: oversized`.
+- Keep generic proxy request bodies byte-identical except for existing secret redaction in chat-shaped JSON.
+- Package `tokenfold-proxy` for crates.io. Add the proxy to the five npm CLI
+  platform packages and checksummed GitHub CLI/proxy archives, without changing
+  the standalone CLI download names. Install the matching npm platform package
+  directly to run `npx --no-install tokenfold-proxy`.
+- Include the proxy in both Linux AppImages. Pass `tokenfold-proxy` as the
+  first argument to launch it; the CLI remains the default.
+- Extend best-effort secret redaction and retrieval-store refusal to hyphenated
+  API keys, GitHub personal access tokens, and PEM private keys.
+
 ## [0.6.2] - 2026-12-05
 
 - Fix Linux ARM64 SDK validation by selecting the Rust toolchain installed by CI.

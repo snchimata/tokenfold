@@ -100,6 +100,78 @@ fn no_target_set_runs_pipeline_and_reports_estimator_provenance() {
     );
 }
 
+#[cfg(feature = "tiktoken")]
+#[test]
+fn provider_tokenizer_mismatches_are_reported_as_estimates_without_recounting() {
+    use crate::token_estimator::TiktokenEstimator;
+
+    let cases: &[(InputFormat, &[u8], bool)] = &[
+        (
+            InputFormat::AnthropicJson,
+            br#"{"messages":[{"role":"user","content":"hello"}]}"#,
+            false,
+        ),
+        (
+            InputFormat::OpenAiJson,
+            br#"{"model":"us.anthropic.claude-sonnet-test","messages":[]}"#,
+            false,
+        ),
+        (
+            InputFormat::OpenAiJson,
+            br#"{"model":"Google/Gemini-test","messages":[]}"#,
+            false,
+        ),
+        (
+            InputFormat::Json,
+            br#"{"model":"gemini-test","contents":[{"parts":[{"text":"hello"}]}]}"#,
+            false,
+        ),
+        (
+            InputFormat::Json,
+            br#"{"contents":[{"parts":[{"text":"hello"}]}]}"#,
+            false,
+        ),
+        (
+            InputFormat::OpenAiJson,
+            br#"{"model":"gpt-4.5-preview","messages":[]}"#,
+            true,
+        ),
+        (
+            InputFormat::Json,
+            br#"{"model":"claude-sonnet-test","score":42}"#,
+            true,
+        ),
+    ];
+    let estimator = TiktokenEstimator::o200k_base().unwrap();
+    let policy = CompressionPolicy::builder().build().unwrap();
+    for &(format, bytes, exact) in cases {
+        let input = CompressionInput {
+            format,
+            bytes: bytes.to_vec(),
+        };
+        let output = compress_with_estimator(input, &policy, &estimator).unwrap();
+        assert_eq!(output.report.estimator.backend, "tiktoken");
+        assert_eq!(
+            output.report.estimator.is_exact,
+            exact,
+            "{}",
+            String::from_utf8_lossy(bytes)
+        );
+        assert_eq!(output.report.original_tokens, estimator.count_bytes(bytes));
+        assert_eq!(
+            output.report.compressed_tokens,
+            estimator.count_bytes(&output.bytes)
+        );
+        if !exact {
+            assert!(output.report.warnings.iter().any(|warning| {
+                warning.code == WarningCode::HeuristicBudgetUsed
+                    && warning.message.contains("provider")
+                    && !warning.message.contains("bytes/4")
+            }));
+        }
+    }
+}
+
 #[test]
 fn public_compress_seam_never_panics_on_empty_input() {
     let input = CompressionInput::plain_text(Vec::new());
@@ -125,6 +197,51 @@ fn json_minify_actually_applies_and_reduces_tokens_for_openai_json() {
     assert_eq!(applied.status, TransformStatus::Applied);
     assert!(applied.saved_tokens > 0 || applied.tokens_after <= applied.tokens_before);
     assert!(serde_json::from_slice::<serde_json::Value>(&output.bytes).is_ok());
+}
+
+#[test]
+fn chat_minify_preserves_escaped_content_in_both_provider_formats() {
+    let cases: &[(InputFormat, &[u8], &[u8])] = &[
+        (
+            InputFormat::OpenAiJson,
+            br#"{ "messages" : [ { "role" : "system", "content" : "Line\nwith \"quotes\"" }, { "role" : "user", "content" : "  first\tsecond\u00e9" } ], "temperature" : 1.0 }"#,
+            br#"{"messages":[{"role":"system","content":"Line\nwith \"quotes\""},{"role":"user","content":"  first\tsecond\u00e9"}],"temperature":1.0}"#,
+        ),
+        (
+            InputFormat::AnthropicJson,
+            br#"{ "system" : [ { "type" : "text", "text" : "Line\nwith \"quotes\"" } ], "messages" : [ { "role" : "user", "content" : [ { "type" : "text", "text" : "first\u0020second" } ] } ] }"#,
+            br#"{"system":[{"type":"text","text":"Line\nwith \"quotes\""}],"messages":[{"role":"user","content":[{"type":"text","text":"first\u0020second"}]}]}"#,
+        ),
+    ];
+    let policy = CompressionPolicy::builder().build().unwrap();
+    for &(format, input, expected) in cases {
+        let input = CompressionInput {
+            format,
+            bytes: input.to_vec(),
+        };
+        let output = compress_with_estimator(input, &policy, &ByteHeuristicEstimator).unwrap();
+        assert_eq!(output.bytes, expected, "{format:?}");
+        assert!(
+            output
+                .report
+                .transforms
+                .iter()
+                .any(|t| t.id == "json_minify" && t.status == TransformStatus::Applied)
+        );
+    }
+}
+
+#[test]
+fn chat_minify_safety_rejects_moving_protected_text_under_a_different_role() {
+    let before = br#"{ "messages" : [{ "role":"system", "content":"keep this" }, { "role":"assistant", "content":"other" }] }"#;
+    let after = br#"{"messages":[{"role":"assistant","content":"keep this"},{"role":"system","content":"other"}]}"#;
+    assert!(!validate_safety(
+        TransformId::JsonMinify,
+        InputFormat::OpenAiJson,
+        before,
+        after,
+        &[b"keep this".to_vec()],
+    ));
 }
 
 #[test]

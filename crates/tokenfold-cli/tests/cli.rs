@@ -746,6 +746,239 @@ fn wrap_leaves_filter_pack_id_null_when_no_filter_matches() {
     assert!(report["command"]["filter_pack_id"].is_null());
 }
 
+#[test]
+fn wrap_git_status_stays_byte_identical_for_300_entries() {
+    let root = unique_temp_dir("wrap_git_status_300");
+    std::fs::create_dir(&root).unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(&root)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    for n in 0..300 {
+        std::fs::write(root.join(format!("entry-{n:03}.txt")), b"").unwrap();
+    }
+    let args = [
+        "-c",
+        "color.status=false",
+        "status",
+        "--untracked-files=all",
+    ];
+    let raw = Command::new("git")
+        .current_dir(&root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(raw.status.success());
+    assert!(raw.stderr.is_empty());
+    assert!(raw.stdout.split(|byte| *byte == b'\n').count() > 300);
+    for args in [args.as_slice(), &args[2..]] {
+        let out = Command::new(bin())
+            .current_dir(&root)
+            .env("TOKENFOLD_ANALYTICS_ENABLED", "false")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "color.status")
+            .env("GIT_CONFIG_VALUE_0", "false")
+            .args(["--quiet", "wrap", "--", "git"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(
+            out.stdout == raw.stdout,
+            "wrapped git status changed or lost entries"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn wrap_truncates_only_after_persisting_the_exact_screened_original() {
+    let root = unique_temp_dir("wrap_screened_truncation");
+    std::fs::create_dir(&root).unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(&root)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let pack = root.join("filters.toml");
+    std::fs::write(
+        &pack,
+        r#"
+schema_version = "1.0"
+[pack]
+id = "wrap-truncation-test"
+version = "1.0.0"
+[[filters]]
+id = "test-logs"
+version = "1.0.0"
+match_command = ["git", "cat-file", "blob"]
+[[filters.stages]]
+type = "max_lines"
+limit = 12
+"#,
+    )
+    .unwrap();
+    let store = root.join("store");
+    let config = root.join("tokenfold.toml");
+    let config_text = |path: &std::path::Path| {
+        format!(
+            "[filters]\nproject_filters = {:?}\ntrust_project_filters = true\n[retrieval]\nstore_path = {:?}\nnamespace = \"wrap-test\"\n",
+            pack.to_string_lossy().replace('\\', "/"),
+            path.to_string_lossy().replace('\\', "/"),
+        )
+    };
+    std::fs::write(&config, config_text(&store)).unwrap();
+    let blob = |contents: &[u8]| {
+        std::fs::write(root.join("child-output"), contents).unwrap();
+        let output = Command::new("git")
+            .current_dir(&root)
+            .args(["hash-object", "-w", "--", "child-output"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let wrapped_with_config = |hash: &str, store_originals: bool, explicit: bool| {
+        let mut cmd = Command::new(bin());
+        cmd.current_dir(&root)
+            .env("TOKENFOLD_ANALYTICS_ENABLED", "false")
+            .env_remove("TOKENFOLD_CONFIG")
+            .env_remove("TOKENFOLD_RETRIEVAL_STORE_ORIGINALS")
+            .args(["--quiet", "wrap"]);
+        if explicit {
+            cmd.arg("--config").arg(&config);
+        }
+        if store_originals {
+            cmd.arg("--store-originals");
+        }
+        let out = cmd
+            .args(["--", "git", "cat-file", "blob", hash])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let wrapped = |hash: &str, store_originals| wrapped_with_config(hash, store_originals, true);
+    let head = (0..200)
+        .map(|n| format!("test case_{n:03} ... ok\n"))
+        .collect::<String>();
+    let tail = "test final_case ... FAILED\ntest result: FAILED\n";
+    let clean = format!("{head}{tail}");
+    let clean_hash = blob(clean.as_bytes());
+    assert!(
+        wrapped(&clean_hash, false) == clean,
+        "truncated without opting into storage"
+    );
+    assert!(!store.exists());
+
+    let keys = [
+        "sk-TESTONLY0123456789abcdefghijkl",
+        "sk-ant-api03-synthetic_wrap_never_a_key",
+        "sk-proj-synthetic_wrap_never_a_key",
+        "ghp_synthetic_wrap_never_a_key",
+        "github_pat_synthetic_wrap_never_a_key",
+    ];
+    let pem_body = "VEVTVC1PTkxZLU5PVC1BLVJFQUwtS0VZ";
+    let secrets = format!(
+        "{}\n-----BEGIN PRIVATE KEY-----\n{pem_body}\n-----END PRIVATE KEY-----\n",
+        keys.join("\n")
+    );
+    let secret = format!(
+        "{}{}{}{}",
+        &head[..head.len() / 2],
+        secrets,
+        &head[head.len() / 2..],
+        tail
+    );
+    let secret_output = wrapped(&blob(secret.as_bytes()), true);
+    assert!(secret_output.starts_with("test case_000"));
+    assert!(secret_output.ends_with(tail));
+    assert!(secret_output.contains("test case_100"));
+    for raw in keys.into_iter().chain([pem_body]) {
+        assert!(!secret_output.contains(raw));
+    }
+    assert_eq!(
+        secret_output.matches("[REDACTED:api_key]").count(),
+        keys.len()
+    );
+    assert!(secret_output.contains("[REDACTED:private_key]"));
+    assert!(!secret_output.contains("tokenfold:retrieve"));
+    assert!(!store.exists());
+
+    std::fs::write(
+        &config,
+        format!("{}store_originals = true\n", config_text(&store)),
+    )
+    .unwrap();
+    for flag in [false, true] {
+        assert!(
+            wrapped_with_config(&clean_hash, flag, false) == clean,
+            "auto-discovered config directed a persistence write"
+        );
+        assert!(!store.exists());
+    }
+
+    for restriction in [
+        "backend = \"memory\"",
+        "max_store_bytes = 1",
+        "max_restore_bytes = 1",
+        "authorized_namespaces = [\"different\"]",
+        "ttl_seconds = 0",
+        "ttl_seconds = 1",
+    ] {
+        std::fs::write(&config, format!("{}{restriction}\n", config_text(&store))).unwrap();
+        assert!(
+            wrapped(&clean_hash, true) == clean,
+            "truncated under {restriction}"
+        );
+        assert!(!store.join("wrap-test").exists());
+    }
+    std::fs::write(&config, config_text(&store)).unwrap();
+    let output = wrapped(&clean_hash, true);
+    assert!(output.starts_with("test case_000") && output.contains(tail));
+    assert!(!output.contains("test case_100"));
+    let marker = output
+        .lines()
+        .find(|line| line.starts_with("[tokenfold:retrieve "))
+        .unwrap();
+    let reference = tokenfold_core::retrieval_store::parse_retrieval_reference(marker).unwrap();
+    assert_eq!(reference.namespace.as_deref(), Some("wrap-test"));
+    let restored = Command::new(bin())
+        .current_dir(&root)
+        .args(["retrieve", "--config"])
+        .arg(&config)
+        .arg(&reference.hash)
+        .output()
+        .unwrap();
+    assert!(restored.status.success());
+    assert_eq!(restored.stdout, clean.as_bytes());
+    assert_eq!(
+        std::fs::read_dir(store.join("wrap-test")).unwrap().count(),
+        2
+    );
+
+    let blocked = root.join("not-a-directory");
+    std::fs::write(&blocked, b"keep this file").unwrap();
+    std::fs::write(&config, config_text(&blocked)).unwrap();
+    assert!(
+        wrapped(&clean_hash, true) == clean,
+        "truncated despite a failed filesystem store"
+    );
+    assert_eq!(std::fs::read(&blocked).unwrap(), b"keep this file");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn run_stdin(args: &[&str], input: &[u8]) -> std::process::Output {
     let mut child = Command::new(bin())
         .args(args)

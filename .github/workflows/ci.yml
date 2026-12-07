@@ -89,7 +89,7 @@ jobs:
         with:
           key: ${{ runner.os }}-${{ runner.arch }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - run: cargo test -p tokenfold-cli -p tokenfold-proxy --locked
+      - run: cargo test -p tokenfold-core -p tokenfold-adapters -p tokenfold-cli -p tokenfold-proxy --locked
 
   sdk-artifacts:
     uses: ./.github/workflows/sdk-artifacts.yml
@@ -188,6 +188,9 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo test --workspace --locked -- golden
+      - name: Alpha 1 proxy, ledger and schema tests
+        if: runner.os == 'macOS'
+        run: cargo test -p tokenfold-core -p tokenfold-adapters -p tokenfold-cli -p tokenfold-proxy --locked
 
   # Exercises the release SBOM step on every PR without publishing anything.
   sbom-smoke:
@@ -197,7 +200,10 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo install cargo-cyclonedx --locked
+      - run: python3 scripts/test_stage_release_assets.py
+      - run: python3 scripts/test_bundle_release_sboms.py
+      - run: python3 scripts/test_native_addon_handoff.py
+      - run: cargo install cargo-cyclonedx --version 0.5.9 --locked
       - run: bash scripts/sbom-per-target.sh
 
   # CI gate policy: blocking on pull requests and on push to main.

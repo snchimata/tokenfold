@@ -4,9 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Existing GitHub release version to publish
+        description: Existing GitHub release version with paired CLI/proxy archives
         required: true
-        default: 0.6.2
+      native_artifacts:
+        description: npm addon handoff receipt from the Release run summary (run ID and five artifact IDs)
+        required: true
+      qualification_only:
+        description: Validate release packages without publishing them to registries
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -16,17 +22,14 @@ env:
   VERSION: ${{ inputs.version }}
 
 jobs:
-  sdk-artifacts:
-    uses: ./.github/workflows/sdk-artifacts.yml
-    with:
-      ref: v${{ inputs.version }}
-
   validate:
     runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: v${{ inputs.version }}
+          ref: refs/tags/v${{ inputs.version }}
       - uses: dtolnay/rust-toolchain@1.98
       - uses: actions/setup-node@v6
         with:
@@ -34,31 +37,45 @@ jobs:
           cache: npm
           cache-dependency-path: packages/tokenfold/package-lock.json
       - name: Verify one version across registries
+        id: source
         shell: bash
         run: |
+          if [[ "$GITHUB_REF" != "refs/tags/v$VERSION" ]]; then
+            echo "Dispatch this workflow from the exact release tag (use --ref v$VERSION)." >&2
+            exit 1
+          fi
           cargo_version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
           npm_version=$(node -p "require('./packages/tokenfold/package.json').version")
           test "$VERSION" = "$cargo_version"
           test "$VERSION" = "$npm_version"
+          IFS=. read -r major minor _ <<< "$VERSION"
+          if (( major == 0 && minor < 7 )); then
+            echo "For versions before 0.7, dispatch the workflow from the version tag." >&2
+            exit 1
+          fi
           python3 scripts/check-release-versions.py
-          test "v$VERSION" = "$(git describe --tags --exact-match)"
+          commit=$(git rev-parse HEAD)
+          test "$commit" = "$(git rev-parse "refs/tags/v$VERSION^{commit}")"
+          test "$commit" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
+          printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
       - run: cargo publish -p tokenfold-core --dry-run --locked
       - name: Validate registry packages from the locked source tree
         run: |
           cargo test -p tokenfold-adapters -p tokenfold-rag --locked
-          cargo package -p tokenfold-core -p tokenfold-adapters -p tokenfold-rag -p tokenfold-output -p tokenfold-learn -p tokenfold-cli --locked
+          cargo package -p tokenfold-core -p tokenfold-adapters -p tokenfold-rag -p tokenfold-output -p tokenfold-learn -p tokenfold-cli -p tokenfold-proxy --locked
       - run: npm ci
         working-directory: packages/tokenfold
       - run: npm run build
         working-directory: packages/tokenfold
 
   publish-crates:
-    needs: release-ready
+    needs: [release-ready, validate]
+    if: ${{ !inputs.qualification_only }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: v${{ inputs.version }}
+          ref: ${{ needs.validate.outputs.commit }}
       - uses: dtolnay/rust-toolchain@1.98
       - name: Publish ordered Cargo dependency chain
         env:
@@ -92,6 +109,7 @@ jobs:
           publish tokenfold-output
           publish tokenfold-learn
           publish tokenfold-cli
+          publish tokenfold-proxy
 
   python-wheels:
     needs: validate
@@ -112,7 +130,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: v${{ inputs.version }}
+          ref: ${{ needs.validate.outputs.commit }}
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -145,7 +163,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: v${{ inputs.version }}
+          ref: ${{ needs.validate.outputs.commit }}
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -169,7 +187,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: v${{ inputs.version }}
+          ref: ${{ needs.validate.outputs.commit }}
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -187,6 +205,7 @@ jobs:
 
   publish-python:
     needs: [publish-crates, python-wheels, python-sdist, runtime-python]
+    if: ${{ !inputs.qualification_only }}
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -202,37 +221,57 @@ jobs:
           skip-existing: true
 
   npm-pack:
-    needs: [validate, sdk-artifacts]
+    needs: validate
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: v${{ inputs.version }}
+          ref: ${{ needs.validate.outputs.commit }}
       - uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: packages/tokenfold/package-lock.json
-      - name: Download GitHub release binaries
+      - name: Resolve only the pinned release-run addon artifacts
+        id: release-addons
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern "tokenfold-*" --dir target/npm-assets
+          NATIVE_ARTIFACTS: ${{ inputs.native_artifacts }}
+        shell: bash
+        run: |
+          run_id=${NATIVE_ARTIFACTS%%:*}
+          if ! [[ "$run_id" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Invalid npm addon handoff receipt" >&2
+            exit 1
+          fi
+          mkdir -p target/release-metadata
+          endpoint="repos/$GITHUB_REPOSITORY/actions/runs/$run_id"
+          gh api "$endpoint" > target/release-metadata/run.json
+          gh api --paginate --slurp "$endpoint/artifacts?per_page=100" > target/release-metadata/artifacts.json
+          ids=$(python3 scripts/native-addon-handoff.py select "$NATIVE_ARTIFACTS" "$GITHUB_REPOSITORY" "$VERSION" \
+            "$(git rev-parse HEAD)" target/release-metadata/run.json target/release-metadata/artifacts.json)
+          printf 'run-id=%s\nartifact-ids=%s\n' "$run_id" "$ids" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ steps.release-addons.outputs.artifact-ids }}
+          run-id: ${{ steps.release-addons.outputs.run-id }}
+          github-token: ${{ github.token }}
+          merge-multiple: false
+          path: target/release-addons
+      - run: python3 scripts/native-addon-handoff.py stage "$VERSION" target/release-addons target/npm-tarballs
+      - name: Download GitHub release CLI/proxy archives and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern "tokenfold-*-*.tar.gz*" --dir target/npm-assets
       - run: node scripts/stage-npm-platform-packages.mjs "$VERSION" target/npm-assets target/npm-platforms
       - run: npm ci
         working-directory: packages/tokenfold
       - name: Pack npm packages
         shell: bash
         run: |
-          mkdir -p target/npm-tarballs
-          (
-            cd target/npm-assets
-            for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-x64; do
-              package="tokenfold-native-$platform-$VERSION.tgz"
-              read -r digest _ < "$package.sha256"
-              printf '%s  %s\n' "$digest" "$package" | sha256sum --check --strict
-              cp "$package" ../npm-tarballs/
-            done
-          )
           for package in target/npm-platforms/*; do
             npm pack "$package" --pack-destination target/npm-tarballs
           done
@@ -270,25 +309,40 @@ jobs:
         working-directory: smoke
         shell: bash
         run: |
-          npx --no-install tokenfold --version | grep "tokenfold $VERSION"
+          cli_version=$(./node_modules/.bin/tokenfold --version)
+          test "$cli_version" = "tokenfold $VERSION"
+          proxy_version=$(./node_modules/.bin/tokenfold-proxy --version)
+          test "$proxy_version" = "tokenfold-proxy $VERSION"
+          node --input-type=commonjs <<'JS'
+          const assert = require('node:assert/strict');
+          const platform = `${process.platform}-${process.arch}`;
+          for (const name of ["tokenfold", `@tokenfold/cli-${platform}`, `@tokenfold/native-${platform}`]) {
+            assert.equal(require(`./node_modules/${name}/package.json`).version, process.env.VERSION, name);
+          }
+          JS
           node --input-type=module --eval "import {fit} from 'tokenfold'; if ((await fit('installed native', {targetTokens:32})).requireMet() !== 'installed native') process.exit(1);"
           node --input-type=module --eval "import { compress, inspect } from 'tokenfold/cli'; const input = Uint8Array.from(Buffer.from('[{\"status\":\"ok\"},{\"status\":\"ok\"},{\"status\":\"ok\"},{\"status\":\"ok\"}]')); const a = await compress(input, { format: 'json' }); const b = await inspect(input, { format: 'json' }); if (a.report.schema_version !== '2.0' || b.schema_version !== '2.0' || !a.payload.byteLength) process.exit(1);"
       - if: runner.os == 'Linux'
-        name: Prove Linux binary is static
+        name: Prove Linux executables are static
         shell: bash
         run: |
-          binary=$(find smoke/node_modules/@tokenfold -type f -path '*/bin/tokenfold' | head -1)
-          file "$binary" | grep -q 'static'
-          ! readelf -l "$binary" | grep -q INTERP
+          platform=$(node -p 'process.platform + "-" + process.arch')
+          for name in tokenfold tokenfold-proxy; do
+            binary="smoke/node_modules/@tokenfold/cli-$platform/bin/$name"
+            file "$binary" | grep -q 'static'
+            headers=$(readelf -l "$binary")
+            if grep -q INTERP <<< "$headers"; then exit 1; fi
+          done
 
   release-ready:
-    needs: [validate, sdk-artifacts, python-wheels, python-sdist, runtime-python, npm-smoke]
+    needs: [validate, python-wheels, python-sdist, runtime-python, npm-smoke]
     runs-on: ubuntu-latest
     steps:
       - run: echo "All registry artifacts passed their pre-publication checks."
 
   publish-npm:
     needs: [npm-smoke, publish-python]
+    if: ${{ !inputs.qualification_only }}
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -307,15 +361,19 @@ jobs:
         shell: bash
         run: |
           test -n "$NODE_AUTH_TOKEN"
+          dist_tag=()
+          case "${VERSION%%+*}" in
+            *-*) dist_tag=(--tag next) ;;
+          esac
           publish() {
             local name="$1"
             local package="$2"
             if npm view "$name@$VERSION" version >/dev/null 2>&1; then
               echo "$name@$VERSION already exists; skipping"
             elif [[ "$name" == @tokenfold/native-* ]]; then
-              env -u NODE_AUTH_TOKEN NPM_CONFIG_USERCONFIG=/dev/null npm publish "$package" --access public --provenance
+              env -u NODE_AUTH_TOKEN NPM_CONFIG_USERCONFIG=/dev/null npm publish "$package" --access public --provenance "${dist_tag[@]}"
             else
-              npm publish "$package" --access public --provenance
+              npm publish "$package" --access public --provenance "${dist_tag[@]}"
             fi
           }
           publish @tokenfold/cli-darwin-arm64 "./tarballs/tokenfold-cli-darwin-arm64-$VERSION.tgz"

@@ -97,7 +97,13 @@ impl ProxyProcess {
             "127.0.0.1:0",
             "--insecure-upstream",
         ]);
-        cmd.args(extra_args);
+        cmd.args(extra_args)
+            .env_remove("TOKENFOLD_PROXY_TOKEN")
+            .env_remove("TOKENFOLD_CONFIG")
+            .env_remove("TOKENFOLD_ANALYTICS_LEDGER_DB")
+            .env("XDG_DATA_HOME", unique_temp_path("isolated_data"))
+            .env("TOKENFOLD_ANALYTICS_RETENTION_DAYS", "36500")
+            .env("TOKENFOLD_ANALYTICS_ENABLED", "false");
         for (key, value) in envs {
             cmd.env(key, value);
         }
@@ -130,6 +136,68 @@ impl ProxyProcess {
     fn stderr_snapshot(&self) -> String {
         self.stderr.lock().unwrap().clone()
     }
+}
+
+#[test]
+fn proxy_enforces_host_and_browser_origin_on_control_routes() {
+    let proxy = ProxyProcess::start("https://example.invalid", &[]);
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let assert_error = |response: ureq::http::Response<ureq::Body>, status| {
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        let body: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+        assert_eq!(body.as_object().unwrap().len(), 1);
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|message| !message.is_empty())
+        );
+    };
+    for path in [
+        "/livez",
+        "/stats",
+        "/v1/compress",
+        "/v1/retrieve/item",
+        "/v1/models",
+    ] {
+        let response = client
+            .get(proxy.url(path))
+            .header("Host", "unlisted.invalid")
+            .call()
+            .unwrap();
+        assert_error(response, 421);
+    }
+    for path in ["/stats", "/dashboard", "/admin/unknown"] {
+        let response = client
+            .get(proxy.url(path))
+            .header("Origin", "http://unlisted.invalid")
+            .call()
+            .unwrap();
+        assert_error(response, 403);
+    }
+    let response = client
+        .get(proxy.url("/stats"))
+        .header("Sec-Fetch-Site", "cross-site")
+        .call()
+        .unwrap();
+    assert_error(response, 403);
+    let response = client
+        .get(proxy.url("/stats"))
+        .header("Origin", format!("http://{}", proxy.addr))
+        .call()
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let response = client.get(proxy.url("/admin/unknown")).call().unwrap();
+    assert_error(response, 404);
+
+    let refusal = raw_request(
+        &proxy.addr,
+        "POST /v1/compress HTTP/1.1\r\nHost: unlisted.invalid\r\nExpect: 100-continue\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    assert!(refusal.starts_with("HTTP/1.1 421"), "{refusal}");
 }
 
 impl Drop for ProxyProcess {
@@ -183,6 +251,125 @@ fn refuses_http_upstream_without_insecure_flag() {
 }
 
 #[test]
+fn refuses_upstream_userinfo_query_and_fragment_without_echoing_them() {
+    for (upstream, private) in [
+        ("https://test-user@localhost/api", "test-user"),
+        ("https://localhost/api?region=example", "region=example"),
+        ("https://localhost/api#test-section", "test-section"),
+    ] {
+        // If upstream validation regresses, the invalid bind still prevents server startup.
+        let output = Command::new(bin())
+            .args(["--upstream", upstream, "--bind", "not-a-socket"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(5));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("--upstream"));
+        assert!(!stderr.contains(private));
+    }
+}
+
+#[test]
+fn invalid_startup_arguments_and_unavailable_listener_have_distinct_exit_codes() {
+    let invalid = Command::new(bin())
+        .args(["--upstream", "https://localhost", "--bind", "not-a-socket"])
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid --bind"));
+
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut child = Command::new(bin())
+        .args(["--upstream", "https://localhost", "--bind"])
+        .arg(occupied.local_addr().unwrap().to_string())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("proxy did not exit when the listener was already occupied");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let unavailable = child.wait_with_output().unwrap();
+    assert_eq!(unavailable.status.code(), Some(6));
+    assert!(String::from_utf8_lossy(&unavailable.stderr).contains("failed to bind"));
+}
+
+#[test]
+fn proxy_preserves_the_base_path_and_query_for_valid_requests() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/provider/", upstream.server_addr());
+    let proxy = ProxyProcess::start(&base, &[]);
+    let handled = thread::spawn(move || {
+        let request = upstream
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let target = request.url().to_owned();
+        request.respond(Response::from_string("ok")).unwrap();
+        target
+    });
+    let response = ureq::get(format!(
+        "http://{}/v1/models?format=text%2Fplain",
+        proxy.addr
+    ))
+    .call()
+    .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        handled.join().unwrap(),
+        "/provider/v1/models?format=text%2Fplain"
+    );
+}
+
+#[test]
+fn proxy_rejects_non_origin_and_ambiguous_targets_without_connecting_upstream() {
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let canary = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(
+        &format!("http://{}", upstream.local_addr().unwrap()),
+        &["--upstream-timeout-secs", "1"],
+    );
+    let alternate = canary.local_addr().unwrap();
+    for target in [
+        format!("@{alternate}/v1/x"),
+        format!(".{alternate}/x"),
+        format!("http://{alternate}/x"),
+        "/../x".into(),
+        "/%2e%2e/x".into(),
+        "/docs#section".into(),
+    ] {
+        let response = raw_request(
+            &proxy.addr,
+            &format!("GET {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+        );
+        assert!(response.starts_with("HTTP/1.1 400"), "{target}: {response}");
+    }
+    for listener in [&upstream, &canary] {
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "a rejected request opened an upstream connection"
+        );
+    }
+}
+
+#[test]
+fn proxy_refuses_an_invalid_target_without_requesting_a_body() {
+    let proxy = ProxyProcess::start("http://127.0.0.1:1", &[]);
+    let response = raw_request(
+        &proxy.addr,
+        "GET /docs#section HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+}
+
+#[test]
 fn refuses_non_loopback_bind_without_flag() {
     let status = Command::new(bin())
         .args([
@@ -195,6 +382,69 @@ fn refuses_non_loopback_bind_without_flag() {
         .status()
         .unwrap();
     assert_eq!(status.code(), Some(5));
+}
+
+#[test]
+fn non_loopback_bind_requires_a_token_by_default() {
+    let output = Command::new(bin())
+        .env_remove("TOKENFOLD_PROXY_TOKEN")
+        .args([
+            "--upstream",
+            "https://example.invalid",
+            "--bind",
+            "0.0.0.0:0",
+            "--allow-non-loopback-bind",
+            "--preset",
+            "invalid",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(5));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("non-loopback bind requires")
+    );
+}
+
+#[test]
+fn proxy_strips_its_token_and_forwarded_claims_but_keeps_provider_authorization() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{}", upstream.server_addr()),
+        &[],
+        &[("TOKENFOLD_PROXY_TOKEN", "unit-test-token")],
+    );
+    let handled = thread::spawn(move || {
+        let request = upstream
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let headers = request.headers().to_vec();
+        request.respond(Response::from_string("ok")).unwrap();
+        headers
+    });
+    let response = ureq::get(proxy.url("/v1/models"))
+        .header("Authorization", "Bearer fixture")
+        .header("X-TokenFold-Proxy-Token", "unit-test-token")
+        .header("Forwarded", "for=127.0.0.1")
+        .header("X-Forwarded-For", "127.0.0.1")
+        .call()
+        .unwrap();
+    assert_eq!(body_text(response), "ok");
+    let headers = handled.join().unwrap();
+    let authorization = headers
+        .iter()
+        .find(|header| header.field.equiv("Authorization"))
+        .unwrap();
+    assert_eq!(authorization.value.as_str(), "Bearer fixture");
+    for header in ["Forwarded", "X-Forwarded-For", "X-TokenFold-Proxy-Token"] {
+        assert!(
+            !headers
+                .iter()
+                .any(|item| item.field.as_str().as_str().eq_ignore_ascii_case(header))
+        );
+    }
 }
 
 #[test]
@@ -218,11 +468,27 @@ fn refuses_unsafe_disable_redaction() {
 
 #[test]
 fn livez_and_health_respond_ok() {
-    let proxy = ProxyProcess::start("https://example.invalid", &[]);
+    let proxy = ProxyProcess::start("https://example.invalid/internal-prefix", &[]);
     let livez = ureq::get(proxy.url("/livez")).call().unwrap();
     assert_eq!(livez.status(), 200);
     let health = ureq::get(proxy.url("/health")).call().unwrap();
     assert_eq!(health.status(), 200);
+    let details: serde_json::Value = serde_json::from_str(&body_text(health)).unwrap();
+    assert_eq!(details["upstream"], "example.invalid");
+    assert_eq!(details["version"], env!("CARGO_PKG_VERSION"));
+}
+
+#[test]
+fn health_and_startup_hide_a_secret_shaped_upstream_host() {
+    let key = "sk-proj-synthetic-health-host-not-a-key";
+    let proxy = ProxyProcess::start(&format!("https://{key}.example.invalid/base"), &[]);
+    for path in ["/health", "/readyz"] {
+        let response = ureq::get(proxy.url(path)).call().unwrap();
+        let details: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+        assert_eq!(details["upstream"], "upstream");
+        assert_eq!(details["version"], env!("CARGO_PKG_VERSION"));
+    }
+    assert!(!proxy.stderr_snapshot().contains(key));
 }
 
 // ---- /v1/compress ----
@@ -247,6 +513,57 @@ fn compress_route_shrinks_repetitive_content_and_reports_savings() {
         .unwrap();
     let value: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert!(value.get("report").is_some());
+}
+
+#[test]
+fn compress_route_accepts_explicit_generic_json() {
+    let proxy = ProxyProcess::start("https://example.invalid", &[]);
+    let body = serde_json::json!({"content": "{ \"a\" : [ 1, 2 ] }", "format": "json"});
+    let response = ureq::post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .send(body.to_string().as_bytes())
+        .unwrap();
+    assert_eq!(response.headers()["x-tokenfold-format"], "json");
+    let value: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+    assert_eq!(value["report"]["format"], "json");
+    let content: serde_json::Value =
+        serde_json::from_str(value["content"].as_str().unwrap()).unwrap();
+    assert_eq!(content, serde_json::json!({"a": [1, 2]}));
+}
+
+#[test]
+fn compression_response_only_echoes_safe_request_ids() {
+    let proxy = ProxyProcess::start("https://example.invalid", &[]);
+    let secret = "ghp_synthetic_response_id_not_a_key";
+    let long = "a".repeat(129);
+    for (id, expected) in [
+        ("call-123", "call-123".to_owned()),
+        (secret, format!("tc-{}", opaque_id(secret))),
+        (long.as_str(), format!("tc-{}", opaque_id(&long))),
+    ] {
+        let response = ureq::post(proxy.url("/v1/compress"))
+            .header("Content-Type", "application/json")
+            .header("X-TokenFold-Request-Id", id)
+            .send(br#"{"content":"{\"result\":true}","format":"json"}"#)
+            .unwrap();
+        assert_eq!(
+            response.headers()["x-tokenfold-request-id"]
+                .to_str()
+                .unwrap(),
+            expected
+        );
+        let _ = body_text(response);
+    }
+}
+
+#[test]
+fn compress_route_refuses_generic_json_for_chat_messages() {
+    let proxy = ProxyProcess::start("https://example.invalid", &[]);
+    let body = serde_json::json!({"format": "json", "messages": [{"role": "system", "content": "Keep me"}]});
+    let response = ureq::post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .send(body.to_string().as_bytes());
+    assert!(matches!(response, Err(ureq::Error::StatusCode(422))));
 }
 
 #[test]
@@ -443,6 +760,53 @@ fn an_unactivated_route_never_consults_the_observation_adapter() {
 }
 
 #[test]
+fn unrelated_routes_keep_chat_shaped_json_byte_identical() {
+    let raw = serde_json::to_vec_pretty(&serde_json::json!({
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "hello"}],
+        "unrelated": [1, 2, 3]
+    }))
+    .unwrap();
+    let (upstream_addr, received) = spawn_echo_upstream();
+    let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), &[]);
+
+    let response = ureq::post(proxy.url("/v1/custom-operation"))
+        .header("Content-Type", "application/json")
+        .send(&raw)
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(*received.lock().unwrap(), raw);
+    assert!(!response.headers().contains_key("x-tokenfold-status"));
+}
+
+#[test]
+fn unrelated_routes_can_redact_chat_shaped_json_without_minifying_it() {
+    let key = "sk-proj-synthetic_passthrough_never_a_key";
+    let raw = serde_json::to_string_pretty(&serde_json::json!({
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": key}],
+        "unrelated": [1, 2, 3]
+    }))
+    .unwrap();
+    let (upstream_addr, received) = spawn_echo_upstream();
+    let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), &[]);
+
+    let response = ureq::post(proxy.url("/v1/custom-operation"))
+        .header("Content-Type", "application/json")
+        .send(raw.as_bytes())
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(
+        received.lock().unwrap().as_slice() == raw.replace(key, "[REDACTED:api_key]").as_bytes(),
+        "expected the exact input except for the redaction"
+    );
+    assert_eq!(
+        response.headers()["x-tokenfold-applied"],
+        "secret_redaction"
+    );
+}
+
+#[test]
 fn a_kept_baseline_is_forwarded_and_explained() {
     let (upstream_addr, received) = spawn_echo_upstream();
     let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), &["--observations"]);
@@ -476,9 +840,17 @@ fn spawn_echo_upstream() -> (String, Arc<Mutex<Vec<u8>>>) {
         if let Ok(mut request) = server.recv() {
             let mut body = Vec::new();
             let _ = request.as_reader().read_to_end(&mut body);
-            *captured.lock().unwrap() = body.clone();
+            *captured.lock().unwrap() = body;
             let response_body = serde_json::to_vec(&serde_json::json!({"echo": true})).unwrap();
-            let headers = vec![Header::from_bytes("Content-Type", "application/json").unwrap()];
+            let mut headers = vec![Header::from_bytes("Content-Type", "application/json").unwrap()];
+            for header in request.headers() {
+                if header.field.equiv("Content-Encoding") {
+                    headers.push(
+                        Header::from_bytes("X-Echo-Content-Encoding", header.value.as_str())
+                            .unwrap(),
+                    );
+                }
+            }
             let _ = request.respond(Response::new(
                 StatusCode(200),
                 headers,
@@ -492,6 +864,48 @@ fn spawn_echo_upstream() -> (String, Arc<Mutex<Vec<u8>>>) {
 }
 
 #[test]
+fn content_encoded_requests_are_forwarded_without_inspection() {
+    let (upstream_addr, received) = spawn_echo_upstream();
+    let ledger = unique_temp_path("coded_request").with_extension("db");
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{upstream_addr}"),
+        &[],
+        &[
+            ("TOKENFOLD_ANALYTICS_ENABLED", "true"),
+            ("TOKENFOLD_ANALYTICS_LEDGER_DB", ledger.to_str().unwrap()),
+        ],
+    );
+    // Deliberately parseable under a test coding: inspecting by media type alone would minify it.
+    let raw = br#"{ "model": "gpt-4", "messages": [{ "role": "user", "content": "hello" }] }"#;
+    let response = ureq::post(proxy.url("/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .header("Content-Encoding", "identity, test-coding")
+        .send(raw.as_slice())
+        .unwrap();
+
+    assert_eq!(received.lock().unwrap().as_slice(), raw);
+    assert_eq!(
+        response.headers()["x-echo-content-encoding"],
+        "identity, test-coding"
+    );
+    assert_eq!(
+        response.headers()["x-tokenfold-skip-reason"],
+        "content_encoding"
+    );
+    assert!(!response.headers().contains_key("x-tokenfold-status"));
+    let event = wait_for_events(&proxy, 1).remove(0);
+    assert!(event.model.is_none());
+    assert!(event.local_before_tokens.is_none());
+    let row: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+    assert_eq!(row["bypass_reason"], "content_encoding");
+    assert!(row["model"].is_null());
+    drop(proxy);
+    std::fs::remove_file(&ledger).unwrap();
+    std::fs::remove_file(ledger.with_extension("db.lock")).unwrap();
+}
+
+#[test]
 fn passthrough_compresses_chat_json_before_forwarding_upstream() {
     let (upstream_addr, received) = spawn_echo_upstream();
     // No --target-tokens: an unreachable target short-circuits the pipeline before any
@@ -501,9 +915,9 @@ fn passthrough_compresses_chat_json_before_forwarding_upstream() {
 
     let filler = "restate this exact background context every single turn please. ".repeat(100);
     let payload = serde_json::json!({
-        "model": "gpt-4",
+        "model": "gpt-4.5-preview",
         "messages": [
-            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "system", "content": "You are a helpful assistant.\nKeep the \"quoted\" text."},
             {"role": "user", "content": filler},
         ]
     });
@@ -515,6 +929,7 @@ fn passthrough_compresses_chat_json_before_forwarding_upstream() {
 
     let response = ureq::post(proxy.url("/v1/chat/completions"))
         .header("Content-Type", "application/json")
+        .header("Content-Encoding", "Identity")
         .header("Authorization", "Bearer sk-super-secret-upstream-key")
         .send(&raw_body)
         .unwrap();
@@ -528,6 +943,17 @@ fn passthrough_compresses_chat_json_before_forwarding_upstream() {
         "expected upstream to receive a smaller, compressed body: {} vs original {}",
         forwarded.len(),
         raw_len
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&forwarded).unwrap(),
+        payload
+    );
+    assert_eq!(
+        wait_for_events(&proxy, 1)[0].model,
+        Some(ModelResolution::Known {
+            model: "gpt-4.5-preview".into(),
+            tokenizer: "o200k_base".into(),
+        })
     );
 
     // The Authorization credential must reach upstream (pass-through auth)...
@@ -672,7 +1098,7 @@ fn held_open_sse_does_not_block_health_checks() {
 fn conflicting_content_length_and_transfer_encoding_is_rejected() {
     let proxy = ProxyProcess::start("https://example.invalid", &[]);
     let raw = "POST /v1/chat/completions HTTP/1.1\r\n\
-               Host: x\r\n\
+               Host: localhost\r\n\
                Content-Type: application/json\r\n\
                Content-Length: 4\r\n\
                Transfer-Encoding: chunked\r\n\
@@ -690,7 +1116,7 @@ fn conflicting_content_length_and_transfer_encoding_is_rejected() {
 fn duplicate_conflicting_content_length_headers_are_rejected() {
     let proxy = ProxyProcess::start("https://example.invalid", &[]);
     let raw = "POST /v1/compress HTTP/1.1\r\n\
-               Host: x\r\n\
+               Host: localhost\r\n\
                Content-Type: application/json\r\n\
                Content-Length: 2\r\n\
                Content-Length: 999\r\n\
@@ -713,7 +1139,7 @@ fn a_refused_request_with_a_body_returns_the_refusal_instead_of_resetting() {
     // instead of a refusal, intermittently, and could not tell them apart.
     let proxy = ProxyProcess::start("https://example.invalid", &[]);
     let raw = "POST /v1/chat/completions HTTP/1.1\r\n\
-               Host: x\r\n\
+               Host: localhost\r\n\
                Content-Type: application/json\r\n\
                Content-Length: 4\r\n\
                Transfer-Encoding: chunked\r\n\
@@ -747,15 +1173,74 @@ fn a_refused_request_with_a_body_returns_the_refusal_instead_of_resetting() {
 // ---- request body size limit ----
 
 #[test]
-fn oversized_request_body_is_rejected_with_413() {
+fn oversized_request_bodies_are_rejected_with_a_reason_before_forwarding() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(
+        &format!("http://{}", upstream.server_addr()),
+        &["--max-body-bytes", "10"],
+    );
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(3)))
+        .build()
+        .into();
+    for (path, chunked) in [
+        ("/v1/compress", false),
+        ("/v1/retrieve", false),
+        ("/v1/messages", false),
+        ("/v1/messages", true),
+    ] {
+        let request = client
+            .post(proxy.url(path))
+            .header("Content-Type", "application/octet-stream");
+        let response = if chunked {
+            request.send(ureq::SendBody::from_reader(&mut b"elevenbytes".as_slice()))
+        } else {
+            request.send(b"elevenbytes")
+        }
+        .unwrap();
+        assert_eq!(response.status(), 413);
+        assert_eq!(response.headers()["x-tokenfold-skip-reason"], "oversized");
+        assert_eq!(
+            body_text(response),
+            r#"{"error":"request body exceeds max_body_bytes"}"#
+        );
+    }
+    assert!(upstream.try_recv().unwrap().is_none());
+}
+
+#[test]
+fn request_at_the_body_limit_is_forwarded_unchanged() {
+    let (upstream_addr, received) = spawn_echo_upstream();
+    let proxy = ProxyProcess::start(
+        &format!("http://{upstream_addr}"),
+        &["--max-body-bytes", "10"],
+    );
+    let response = ureq::post(proxy.url("/v1/messages"))
+        .header("Content-Type", "application/octet-stream")
+        .send(b"0123456789")
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(received.lock().unwrap().as_slice(), b"0123456789");
+    assert!(!response.headers().contains_key("x-tokenfold-skip-reason"));
+}
+
+#[test]
+fn body_limit_applies_to_read_only_control_routes() {
     let proxy = ProxyProcess::start("https://example.invalid", &["--max-body-bytes", "10"]);
-    let result = ureq::post(proxy.url("/v1/compress"))
-        .header("Content-Type", "application/json")
-        .send(b"{\"content\": \"this body is well over ten bytes\"}");
-    let err = result.unwrap_err();
-    match err {
-        ureq::Error::StatusCode(413) => {}
-        other => panic!("expected 413, got {other:?}"),
+    for path in ["/health", "/stats"] {
+        let response = raw_request(
+            &proxy.addr,
+            &format!(
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 11\r\nConnection: close\r\n\r\nelevenbytes"
+            ),
+        );
+        assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+        assert!(
+            response
+                .to_ascii_lowercase()
+                .contains("x-tokenfold-skip-reason: oversized\r\n")
+        );
     }
 }
 
@@ -844,8 +1329,9 @@ fn retrieve_missing_hash_returns_a_clear_structured_404() {
     );
 
     let missing_hash = "0".repeat(64);
-    let raw =
-        format!("GET /v1/retrieve/{missing_hash} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    let raw = format!(
+        "GET /v1/retrieve/{missing_hash} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    );
     let response = raw_request(&proxy.addr, &raw);
     assert!(
         response.starts_with("HTTP/1.1 404"),
@@ -878,7 +1364,7 @@ fn retrieve_refuses_a_namespace_outside_the_authorized_set_with_403() {
     );
 
     let raw = format!(
-        "GET /v1/retrieve/{} HTTP/1.1\r\nHost: x\r\nX-TokenFold-Retrieve-Store: other\r\nConnection: close\r\n\r\n",
+        "GET /v1/retrieve/{} HTTP/1.1\r\nHost: localhost\r\nX-TokenFold-Retrieve-Store: other\r\nConnection: close\r\n\r\n",
         stored.hash
     );
     let response = raw_request(&proxy.addr, &raw);
@@ -913,7 +1399,7 @@ fn retrieve_refuses_an_oversized_restore_with_413_and_no_partial_content() {
     );
 
     let raw = format!(
-        "GET /v1/retrieve/{} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        "GET /v1/retrieve/{} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         stored.hash
     );
     let response = raw_request(&proxy.addr, &raw);
@@ -959,6 +1445,7 @@ fn sample_ledger_record() -> tokenfold_core::stats::LedgerRecord {
         savings_pct: 40.0,
         bypass_reason: None,
         project_hash: None,
+        ..Default::default()
     }
 }
 
@@ -968,12 +1455,20 @@ fn stats_route_returns_a_valid_stats_summary_from_the_ledger() {
     tokenfold_core::stats::LedgerStore::new(&ledger_path)
         .append(&sample_ledger_record())
         .unwrap();
-    let ledger_path_str = ledger_path.to_string_lossy().to_string();
+    let config_path = ledger_path.with_extension("toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "[analytics]\nenabled = true\nledger_db = '{}'\n",
+            ledger_path.display()
+        ),
+    )
+    .unwrap();
 
     let proxy = ProxyProcess::start_with_env(
         "https://example.invalid",
-        &[],
-        &[("TOKENFOLD_ANALYTICS_LEDGER_DB", &ledger_path_str)],
+        &["--config", config_path.to_str().unwrap()],
+        &[("TOKENFOLD_ANALYTICS_ENABLED", "")],
     );
 
     let mut response = ureq::get(proxy.url("/stats?scope=project")).call().unwrap();
@@ -994,6 +1489,8 @@ fn stats_route_returns_a_valid_stats_summary_from_the_ledger() {
     assert!(!text.contains("hello world"));
 
     std::fs::remove_file(&ledger_path).ok();
+    std::fs::remove_file(ledger_path.with_extension("db.lock")).ok();
+    std::fs::remove_file(config_path).ok();
 }
 
 #[test]
@@ -1007,7 +1504,10 @@ fn retrieve_stats_route_returns_retrieval_counters_without_raw_originals() {
     let proxy = ProxyProcess::start_with_env(
         "https://example.invalid",
         &[],
-        &[("TOKENFOLD_ANALYTICS_LEDGER_DB", &ledger_path_str)],
+        &[
+            ("TOKENFOLD_ANALYTICS_LEDGER_DB", &ledger_path_str),
+            ("TOKENFOLD_ANALYTICS_ENABLED", "true"),
+        ],
     );
 
     let mut response = ureq::get(proxy.url("/v1/retrieve/stats")).call().unwrap();
@@ -1024,6 +1524,7 @@ fn retrieve_stats_route_returns_retrieval_counters_without_raw_originals() {
     assert!(value["retrieval"].get("markers").is_some());
 
     std::fs::remove_file(&ledger_path).ok();
+    std::fs::remove_file(ledger_path.with_extension("db.lock")).ok();
 }
 
 // ---- measurement events: exactly one terminal event per provider attempt ----
@@ -1056,6 +1557,288 @@ fn body_text(mut response: ureq::http::Response<ureq::Body>) -> String {
     text
 }
 
+#[test]
+fn provider_attempt_events_record_credential_kind_without_values() {
+    type Case = (&'static str, &'static [(&'static str, &'static str)]);
+    const CASES: &[Case] = &[
+        ("none", &[]),
+        ("bearer", &[("Authorization", "bEaReR sample-bearer-value")]),
+        ("basic", &[("Authorization", "Basic dXNlcjpwYXNz")]),
+        ("api_key", &[("X-Api-Key", "sample-x-api-key-value")]),
+        ("api_key", &[("Api-Key", "sample-api-key-value")]),
+        ("api_key", &[("X-Goog-Api-Key", "sample-google-key-value")]),
+        (
+            "other",
+            &[("Authorization", "SamplePrivateScheme sample-opaque-value")],
+        ),
+        (
+            "multiple",
+            &[
+                ("Authorization", "Bearer sample-multi-bearer"),
+                ("X-Api-Key", "sample-multi-key"),
+            ],
+        ),
+    ];
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{}", upstream.server_addr()),
+        &[],
+        &[("TOKENFOLD_PROXY_TOKEN", "sample-proxy-only-value")],
+    );
+    let provider = thread::spawn(move || {
+        for (_, credentials) in CASES {
+            let request = upstream
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            for &(name, expected) in *credentials {
+                let header = request
+                    .headers()
+                    .iter()
+                    .find(|header| header.field.as_str().as_str().eq_ignore_ascii_case(name));
+                assert_eq!(header.map(|h| h.value.as_str()), Some(expected));
+            }
+            request.respond(Response::from_string("ok")).unwrap();
+        }
+    });
+    for (_, credentials) in CASES {
+        let mut request = ureq::get(proxy.url("/v1/models"))
+            .header("X-TokenFold-Proxy-Token", "sample-proxy-only-value");
+        for &(name, value) in *credentials {
+            request = request.header(name, value);
+        }
+        assert_eq!(body_text(request.call().unwrap()), "ok");
+    }
+    provider.join().unwrap();
+    let events = wait_for_events(&proxy, CASES.len());
+    assert_eq!(events.len(), CASES.len());
+    for (event, (expected, _)) in events.into_iter().zip(CASES) {
+        assert_eq!(serde_json::to_value(event).unwrap()["auth_kind"], *expected);
+    }
+    let stderr = proxy.stderr_snapshot();
+    for forbidden in ["sample-", "dXNlcjpwYXNz", "SamplePrivateScheme"] {
+        assert!(
+            !stderr.contains(forbidden),
+            "credential text reached stderr"
+        );
+    }
+}
+
+#[test]
+fn upstream_http_errors_preserve_status_body_and_retry_after() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(&format!("http://{}", upstream.server_addr()), &[]);
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .build()
+        .into();
+    let statuses = [302, 400, 401, 429, 500, 529];
+    let bodies: [(&str, &[u8], bool); 2] = [
+        (
+            "application/json",
+            b"{\"error\": \"provider error\"}\n",
+            true,
+        ),
+        (
+            "text/event-stream",
+            b"event: error\r\ndata: provider error\r\n\r\n",
+            false,
+        ),
+    ];
+    let handled = thread::spawn(move || {
+        for status in statuses {
+            for (content_type, body, buffered) in bodies {
+                let request = upstream
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                let mut headers = vec![
+                    Header::from_bytes("Content-Type", content_type).unwrap(),
+                    Header::from_bytes("Retry-After", "Wed, 09 Dec 2026 00:00:00 GMT").unwrap(),
+                ];
+                if status == 302 {
+                    headers.push(Header::from_bytes("Location", "/landing").unwrap());
+                }
+                request
+                    .respond(Response::new(
+                        StatusCode(status),
+                        headers,
+                        body,
+                        buffered.then_some(body.len()),
+                        None,
+                    ))
+                    .unwrap();
+            }
+        }
+    });
+    for status in statuses {
+        for (content_type, expected, _) in bodies {
+            let mut response = client.get(proxy.url("/v1/models")).call().unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(
+                response.headers()["retry-after"],
+                "Wed, 09 Dec 2026 00:00:00 GMT"
+            );
+            assert_eq!(response.headers()["content-type"], content_type);
+            let mut bytes = Vec::new();
+            response
+                .body_mut()
+                .as_reader()
+                .read_to_end(&mut bytes)
+                .unwrap();
+            assert_eq!(bytes, expected);
+        }
+    }
+    handled.join().unwrap();
+    let events = wait_for_events(&proxy, statuses.len() * bodies.len());
+    assert_eq!(events.len(), statuses.len() * bodies.len());
+    for status in statuses {
+        let matching = events.iter().filter(|event| {
+            event.upstream_status == Some(status) && event.completion == CompletionState::Completed
+        });
+        assert_eq!(
+            matching.count(),
+            bodies.len(),
+            "measurement status {status}"
+        );
+    }
+}
+
+#[test]
+fn large_upstream_response_streams_before_the_body_is_complete() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(&format!("http://{}", listener.local_addr().unwrap()), &[]);
+    let (release, wait) = std::sync::mpsc::channel();
+    let (close, wait_for_tail) = std::sync::mpsc::channel();
+    let handled = thread::spawn(move || {
+        let mut stream = receive_fixture_request(&listener);
+        stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 1048577\r\nRetry-After: 7\r\nConnection: close\r\n\r\n").unwrap();
+        stream.write_all(&[b'a'; 16 * 1024]).unwrap();
+        if wait.recv_timeout(Duration::from_secs(5)).is_ok() {
+            stream.write_all(&[b'b'; 8 * 1024]).unwrap();
+            let _ = wait_for_tail.recv_timeout(Duration::from_secs(5));
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+    });
+    let mut client = TcpStream::connect(&proxy.addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    client
+        .write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut reader = BufReader::new(client);
+    let mut headers = String::new();
+    loop {
+        let mut line = String::new();
+        assert!(
+            reader
+                .read_line(&mut line)
+                .expect("response headers before the rest of the body is sent")
+                > 0
+        );
+        if line == "\r\n" {
+            break;
+        }
+        headers.push_str(&line);
+    }
+    assert!(headers.starts_with("HTTP/1.1 429"), "{headers}");
+    assert!(headers.to_ascii_lowercase().contains("retry-after: 7\r\n"));
+    let mut prefix = [0; 16 * 1024];
+    reader.read_exact(&mut prefix).unwrap();
+    assert_eq!(prefix, [b'a'; 16 * 1024]);
+    release.send(()).unwrap();
+    let mut tail = [0; 8 * 1024];
+    reader.read_exact(&mut tail).unwrap();
+    assert_eq!(tail, [b'b'; 8 * 1024]);
+    close.send(()).unwrap();
+    handled.join().unwrap();
+    let events = wait_for_events(&proxy, 1);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].upstream_status, Some(429));
+    assert_ne!(events[0].completion, CompletionState::Completed);
+}
+
+#[test]
+fn a_buffered_body_timeout_returns_504_and_records_the_upstream_status() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        &["--upstream-timeout-secs", "1"],
+    );
+    let (release, wait) = std::sync::mpsc::channel();
+    let handled = thread::spawn(move || {
+        let mut stream = receive_fixture_request(&listener);
+        stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 9\r\nConnection: close\r\n\r\npartial").unwrap();
+        let _ = wait.recv_timeout(Duration::from_secs(4));
+    });
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    let response = client.get(proxy.url("/v1/models")).call().unwrap();
+    assert_eq!(response.status(), 504);
+    let events = wait_for_events(&proxy, 1);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].upstream_status, Some(429));
+    assert_eq!(events[0].completion, CompletionState::TimedOut);
+    release.send(()).unwrap();
+    handled.join().unwrap();
+}
+
+fn receive_fixture_request(listener: &TcpListener) -> TcpStream {
+    let (mut stream, _) = listener.accept().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = BufReader::new(&mut stream);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        if line == "\r\n" {
+            break;
+        }
+    }
+    stream
+}
+
+#[test]
+fn upstream_redirect_is_returned_without_following_it() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(&format!("http://{}", upstream.server_addr()), &[]);
+    let handled = thread::spawn(move || {
+        let request = upstream
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        request
+            .respond(
+                Response::from_string("redirect body")
+                    .with_status_code(302)
+                    .with_header(Header::from_bytes("Location", "/landing").unwrap()),
+            )
+            .unwrap();
+        if let Some(next) = upstream.recv_timeout(Duration::from_secs(1)).unwrap() {
+            next.respond(Response::from_string("redirect followed"))
+                .unwrap();
+            return true;
+        }
+        false
+    });
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .build()
+        .into();
+    let response = client.get(proxy.url("/v1/models")).call().unwrap();
+    assert_eq!(response.status(), 302);
+    assert_eq!(response.headers()["location"], "/landing");
+    assert_eq!(body_text(response), "redirect body");
+    assert!(!handled.join().unwrap());
+}
+
 /// Serves one request with a complete JSON body (explicit Content-Length, so the proxy buffers it
 /// instead of streaming it).
 fn spawn_json_upstream(body: &'static str, content_type: &'static str) -> String {
@@ -1083,6 +1866,163 @@ fn chat_request(model: &str, stream: bool) -> Vec<u8> {
         "stream": stream
     }))
     .unwrap()
+}
+
+#[test]
+fn proxy_omits_accept_encoding_and_measures_nested_stream_usage() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(&format!("http://{}", upstream.server_addr()), &[]);
+    let stream = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11,\"cache_read_input_tokens\":9,\"cache_creation_input_tokens\":3}}}\n\n";
+    let handled = thread::spawn(move || {
+        let request = upstream
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let encoding = request
+            .headers()
+            .iter()
+            .find(|header| header.field.equiv("Accept-Encoding"))
+            .map(|header| header.value.as_str().to_owned());
+        request
+            .respond(
+                Response::from_string(stream)
+                    .with_header(Header::from_bytes("Content-Type", "text/event-stream").unwrap()),
+            )
+            .unwrap();
+        encoding
+    });
+    let response = ureq::get(proxy.url("/v1/messages"))
+        .header("Accept-Encoding", "gzip, br")
+        .call()
+        .unwrap();
+    assert_eq!(body_text(response), stream);
+    assert_eq!(handled.join().unwrap(), None);
+    let events = wait_for_events(&proxy, 1);
+    assert_eq!(events.len(), 1);
+    let usage = serde_json::to_value(events[0].provider_usage.unwrap()).unwrap();
+    assert_eq!(usage["cache_read_tokens"], 9);
+    assert_eq!(usage["cache_write_tokens"], 3);
+}
+
+#[test]
+fn proxy_writes_one_private_ledger_row_per_forward_and_sums_cache_usage() {
+    let ledger = unique_temp_path("proxy_writes").with_extension("db");
+    let lock = std::fs::OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(ledger.with_extension("db.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let mut held_lock = Some(lock);
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{}", upstream.server_addr()),
+        &[],
+        &[
+            ("TOKENFOLD_ANALYTICS_ENABLED", "true"),
+            ("TOKENFOLD_ANALYTICS_LEDGER_DB", ledger.to_str().unwrap()),
+        ],
+    );
+    let handled = thread::spawn(move || {
+        for status in [200, 429, 200, 200] {
+            let request = upstream
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            request.respond(Response::from_string(r#"{"usage":{"input_tokens":11,"output_tokens":3,"cache_read_input_tokens":7,"cache_creation_input_tokens":2,"cache_creation":{"ephemeral_1h_input_tokens":1}}}"#)
+                .with_status_code(status).with_header(Header::from_bytes("Content-Type", "application/json").unwrap())).unwrap();
+        }
+    });
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(3)))
+        .build()
+        .into();
+    for (path, model, status) in [
+        ("/v1/messages?tag=excluded-query", "claude-test", 200),
+        ("/v1/messages", "ghp_synthetic_test_only_credential", 429),
+        ("/excluded-request-path", "claude-test", 200),
+        ("/v1/messages", "excluded-private-tenant-model", 200),
+    ] {
+        let request = serde_json::json!({"model":model,"messages":[{"role":"user","content":"excluded prompt"}]});
+        let response = client
+            .post(proxy.url(path))
+            .header("Content-Type", "application/json")
+            .header("X-TokenFold-Request-Id", "excluded-request-id")
+            .send(request.to_string().as_bytes())
+            .unwrap();
+        assert_eq!(response.status(), status);
+        let _ = body_text(response);
+        drop(held_lock.take());
+    }
+    handled.join().unwrap();
+    assert_eq!(wait_for_events(&proxy, 4).len(), 4);
+    let summary = body_text(client.get(proxy.url("/stats")).call().unwrap());
+    let stats: serde_json::Value = serde_json::from_str(&summary).unwrap();
+    assert_eq!(stats["requests"], 4);
+    assert_eq!(stats["cache"]["cache_read_tokens"], 28);
+    assert_eq!(stats["cache"]["cache_write_tokens"], 8);
+    assert_eq!(stats["cache"]["cache_write_1h_tokens"], 4);
+    let rows = stats["recent_requests"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .all(|row| row["surface"] == "proxy" && row["original_tokens"].as_u64().unwrap() > 0)
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["route"] == "/v1/messages")
+            .count(),
+        3
+    );
+    assert_eq!(
+        rows.iter().filter(|row| row["model"] == "claude").count(),
+        2
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["model"]
+                .as_str()
+                .is_some_and(|model| model.starts_with("model-")))
+            .count(),
+        1
+    );
+    let persisted = std::fs::read_to_string(&ledger).unwrap();
+    assert_eq!(persisted.lines().count(), 4);
+    for private in ["excluded", "ghp_synthetic_test_only_credential"] {
+        assert!(!persisted.contains(private));
+    }
+    std::fs::remove_file(ledger.with_extension("db.lock")).unwrap();
+    std::fs::remove_file(ledger).unwrap();
+}
+
+#[test]
+fn proxy_does_not_scan_a_content_encoded_response_for_usage() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(&format!("http://{}", upstream.server_addr()), &[]);
+    // Even bytes that resemble JSON must not be interpreted under an unknown coding.
+    let body = r#"{"usage":{"total_tokens":37}}"#;
+    let handled = thread::spawn(move || {
+        let request = upstream
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        request
+            .respond(
+                Response::from_string(body)
+                    .with_header(Header::from_bytes("Content-Encoding", "test-coding").unwrap()),
+            )
+            .unwrap();
+    });
+    let response = ureq::get(proxy.url("/v1/models")).call().unwrap();
+    assert_eq!(response.headers()["content-encoding"], "test-coding");
+    assert_eq!(body_text(response), body);
+    handled.join().unwrap();
+    let events = wait_for_events(&proxy, 1);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].completion, CompletionState::Completed);
+    assert_eq!(events[0].usage_disposition, UsageDisposition::Absent);
+    assert_eq!(events[0].provider_usage, None);
 }
 
 #[test]
@@ -1148,6 +2088,55 @@ fn streamed_sse_usage_emits_exactly_one_measurement_event() {
 }
 
 #[test]
+fn proxy_does_not_log_secret_shaped_request_metadata_or_upstream_paths() {
+    let (upstream_addr, received) = spawn_echo_upstream();
+    let base = "sk-proj-synthetic_log_base_not_a_key";
+    let path = "ghp_synthetic_log_path_not_a_key";
+    let query = "ghp_synthetic_log_query_not_a_key";
+    let model = "github_pat_synthetic_log_model_not_a_key";
+    let id = "sk-ant-api03-synthetic_log_id_not_a_key";
+    let payload = chat_request(model, false);
+    let proxy = ProxyProcess::start(
+        &format!("http://{upstream_addr}/{base}"),
+        &["--no-compress"],
+    );
+
+    let response = ureq::post(proxy.url(&format!("/private/{path}?query={query}")))
+        .header("Content-Type", "application/json")
+        .header("X-TokenFold-Request-Id", id)
+        .send(&payload)
+        .unwrap();
+    assert_eq!(body_text(response), r#"{"echo":true}"#);
+    assert_eq!(*received.lock().unwrap(), payload);
+
+    let events = wait_for_events(&proxy, 1);
+    assert_eq!(events.len(), 1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let stderr = loop {
+        let stderr = proxy.stderr_snapshot();
+        if stderr
+            .lines()
+            .any(|line| line.starts_with("POST ") && line.contains(" -> 200 ("))
+        {
+            break stderr;
+        }
+        assert!(std::time::Instant::now() < deadline, "missing access log");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let leaks: Vec<_> = [base, path, query, model, id]
+        .into_iter()
+        .map(|sample| stderr.contains(sample))
+        .collect();
+    assert_eq!(
+        leaks, [false; 5],
+        "leaks: base, path, query, model, request ID"
+    );
+    assert!(stderr.contains("POST passthrough -> 200 ("));
+    assert_eq!(events[0].model, None);
+    assert_eq!(events[0].request_id, format!("tc-{}", opaque_id(id)));
+}
+
+#[test]
 fn non_streaming_json_usage_is_measured_with_local_counts_and_a_signed_delta() {
     let upstream_addr = spawn_json_upstream(
         "{\"id\":\"cmpl-1\",\"choices\":[{\"message\":{\"content\":\"hi\"}}],\
@@ -1166,9 +2155,58 @@ fn non_streaming_json_usage_is_measured_with_local_counts_and_a_signed_delta() {
     let event = &events[0];
     assert_eq!(event.usage_disposition, UsageDisposition::Reported);
     assert_eq!(event.provider_usage.unwrap().prompt_tokens, Some(12));
+    assert!(event.estimator.as_ref().unwrap().is_exact);
     let local_after = event.local_after_tokens.unwrap();
     assert_eq!(event.provider_delta_tokens, Some(12 - local_after as i64));
     assert!(event.local_transform_micros.is_some());
+}
+
+#[test]
+fn claude_and_gemini_local_usage_is_estimated_but_provider_usage_is_untouched() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(&format!("http://{}", upstream.server_addr()), &[]);
+    let provider = thread::spawn(move || {
+        for _ in 0..2 {
+            let mut request = upstream
+                .recv_timeout(Duration::from_secs(6))
+                .unwrap()
+                .unwrap();
+            std::io::copy(request.as_reader(), &mut std::io::sink()).unwrap();
+            request
+                .respond(
+                    Response::from_string(
+                        r#"{"usage":{"prompt_tokens":12,"completion_tokens":3}}"#,
+                    )
+                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap()),
+                )
+                .unwrap();
+        }
+    });
+    let cases = [
+        ("/v1/messages", "claude-sonnet-test"),
+        ("/v1/chat/completions", "gemini-test"),
+    ];
+    for (path, model) in cases {
+        let response = ureq::post(proxy.url(path))
+            .header("Content-Type", "application/json")
+            .send(&chat_request(model, false))
+            .unwrap();
+        assert!(body_text(response).contains("prompt_tokens"));
+    }
+    provider.join().unwrap();
+    let events = wait_for_events(&proxy, cases.len());
+    assert_eq!(events.len(), cases.len());
+    for (event, (_, model)) in events.into_iter().zip(cases) {
+        assert_eq!(
+            event.model,
+            Some(ModelResolution::Unknown {
+                requested: model.into()
+            })
+        );
+        assert!(!event.estimator.unwrap().is_exact, "{model}");
+        assert!(event.local_before_tokens.is_some());
+        assert_eq!(event.provider_usage.unwrap().prompt_tokens, Some(12));
+    }
 }
 
 #[test]
@@ -1208,6 +2246,7 @@ fn an_upstream_connect_failure_still_emits_one_terminal_event() {
     let events = wait_for_events(&proxy, 1);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].completion, CompletionState::Failed);
+    assert_eq!(events[0].upstream_status, None);
     assert_eq!(events[0].usage_disposition, UsageDisposition::Absent);
     assert_eq!(events[0].provider_usage, None);
     // The local stage still ran, so a failed round trip is still accounted for.

@@ -85,7 +85,7 @@ fn evidence_search_requires_host_publication_and_honors_total_restore_budget() {
     std::fs::remove_file(manifest_path).unwrap();
 }
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 fn bin() -> &'static str {
@@ -96,8 +96,24 @@ fn bin() -> &'static str {
 /// process's own environment), writes `requests` (already newline-delimited) to stdin, closes
 /// stdin, and parses each non-empty stdout line as a JSON-RPC message.
 fn run_mcp_with_env(requests: &str, envs: &[(&str, &str)]) -> Vec<serde_json::Value> {
+    run_mcp_in_dir(requests, envs, None)
+}
+
+fn run_mcp_in_dir(
+    requests: &str,
+    envs: &[(&str, &str)],
+    dir: Option<&Path>,
+) -> Vec<serde_json::Value> {
     let mut cmd = Command::new(bin());
-    cmd.args(["mcp", "serve"]);
+    if let Some(dir) = dir {
+        cmd.current_dir(dir);
+    }
+    cmd.args(["mcp", "serve"])
+        .env_remove("TOKENFOLD_CONFIG")
+        .env_remove("TOKENFOLD_ANALYTICS_LEDGER_DB")
+        .env("XDG_DATA_HOME", unique_temp_path("isolated_data"))
+        .env("TOKENFOLD_ANALYTICS_RETENTION_DAYS", "36500")
+        .env("TOKENFOLD_ANALYTICS_ENABLED", "false");
     for (key, value) in envs {
         cmd.env(key, value);
     }
@@ -616,6 +632,7 @@ fn tools_call_stats_aggregates_the_local_ledger_and_carries_no_raw_payload() {
         savings_pct: 40.0,
         bypass_reason: None,
         project_hash: None,
+        ..Default::default()
     };
     tokenfold_core::stats::LedgerStore::new(&ledger_path)
         .append(&record)
@@ -629,10 +646,13 @@ fn tools_call_stats_aggregates_the_local_ledger_and_carries_no_raw_payload() {
     });
     let responses = run_mcp_with_env(
         &format!("{request}\n"),
-        &[(
-            "TOKENFOLD_ANALYTICS_LEDGER_DB",
-            ledger_path.to_str().unwrap(),
-        )],
+        &[
+            ("TOKENFOLD_ANALYTICS_ENABLED", "true"),
+            (
+                "TOKENFOLD_ANALYTICS_LEDGER_DB",
+                ledger_path.to_str().unwrap(),
+            ),
+        ],
     );
 
     let structured = &responses[0]["result"]["structuredContent"];
@@ -656,4 +676,94 @@ fn tools_call_stats_rejects_unknown_scope() {
     });
     let responses = run_mcp(&format!("{request}\n"));
     assert_eq!(responses[0]["result"]["isError"], true);
+}
+
+#[test]
+fn mcp_uses_host_analytics_config_and_counts_each_compress_call_not_inspect() {
+    let config = unique_temp_path("analytics_config").with_extension("toml");
+    let ledger = config.with_extension("db");
+    let project = unique_temp_path("analytics_project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "[analytics]\nenabled = true\nledger_db = '{}'\n",
+            ledger.file_name().unwrap().to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let requests = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"tokenfold_compress\",\"arguments\":{\"content\":\"sample text\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"tokenfold_inspect\",\"arguments\":{\"content\":\"preview only\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"tokenfold_compress\",\"arguments\":{\"content\":\"private rejected input\",\"encoding\":\"private-unknown-encoding\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"tokenfold_inspect\",\"arguments\":{}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"tokenfold_stats\",\"arguments\":{}}}\n",
+    );
+    let response = run_mcp_in_dir(
+        requests,
+        &[
+            ("TOKENFOLD_CONFIG", config.to_str().unwrap()),
+            ("TOKENFOLD_ANALYTICS_ENABLED", ""),
+        ],
+        Some(&project),
+    );
+    assert_eq!(response[2]["result"]["isError"], true);
+    assert_eq!(response[3]["result"]["isError"], true);
+    let stats = &response[4]["result"]["structuredContent"];
+    assert_eq!(stats["requests"], 2);
+    let rows = stats["recent_requests"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row["surface"] == "mcp"));
+    let error = rows.iter().find(|row| row["status"] == "error").unwrap();
+    assert_eq!(error["original_tokens"], 0);
+    assert_eq!(error["compressed_tokens"], 0);
+    assert_eq!(error["saved_tokens"], 0);
+    assert!(error.get("estimator_is_exact").is_none());
+    let disabled = run_mcp_with_env(requests, &[("TOKENFOLD_CONFIG", config.to_str().unwrap())]);
+    assert_eq!(disabled[4]["result"]["structuredContent"]["requests"], 0);
+    let persisted = std::fs::read_to_string(&ledger).unwrap();
+    assert_eq!(persisted.lines().count(), 2);
+    for private in [
+        "sample text",
+        "preview only",
+        "private rejected input",
+        "private-unknown-encoding",
+    ] {
+        assert!(!persisted.contains(private));
+    }
+    assert!(!project.join(ledger.file_name().unwrap()).exists());
+
+    for path in [config, ledger.with_extension("db.lock"), ledger] {
+        let _ = std::fs::remove_file(path);
+    }
+    std::fs::remove_dir(project).unwrap();
+}
+
+#[test]
+fn mcp_does_not_discover_worktree_local_ledger_config() {
+    let root = unique_temp_path("project_analytics");
+    std::fs::create_dir(&root).unwrap();
+    let config = root.join("tokenfold.toml");
+    std::fs::write(&config, "[analytics]\nledger_db = 'untrusted.db'\n").unwrap();
+    let dir = root.to_str().unwrap();
+    let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"tokenfold_compress\",\"arguments\":{\"content\":\"sample\"}}}\n";
+    let responses = run_mcp_in_dir(
+        request,
+        &[
+            ("TOKENFOLD_ANALYTICS_ENABLED", "true"),
+            ("HOME", dir),
+            ("XDG_CONFIG_HOME", dir),
+            ("XDG_DATA_HOME", dir),
+        ],
+        Some(&root),
+    );
+    assert_eq!(responses[0]["result"]["isError"], false);
+    assert!(!root.join("untrusted.db").exists());
+    let ledger = root.join("tokenfold/ledger.db");
+    assert_eq!(std::fs::read_to_string(&ledger).unwrap().lines().count(), 1);
+    for path in [config, ledger.with_extension("db.lock"), ledger] {
+        std::fs::remove_file(path).unwrap();
+    }
+    std::fs::remove_dir(root.join("tokenfold")).unwrap();
+    std::fs::remove_dir(root).unwrap();
 }

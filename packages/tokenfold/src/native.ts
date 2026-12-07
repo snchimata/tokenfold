@@ -21,6 +21,7 @@ interface Addon {
   NativeCancellation: new () => NativeCancellation;
   NativeClient: new (config: string | undefined, capacity: number, timeout: number) => NativeClient;
   receiptJson(source: string): string;
+  measurementEventJson(source: string): string;
   count(kind: string, value: string, source: string): Promise<string>;
 }
 let addon: Addon | undefined;

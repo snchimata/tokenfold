@@ -5,17 +5,20 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+description = "Token-aware HTTP proxy for LLM API requests."
 
 [[bin]]
 name = "tokenfold-proxy"
 path = "src/main.rs"
 
 [dependencies]
-tokenfold-core = { path = "../tokenfold-core" }
-tokenfold-adapters = { path = "../tokenfold-adapters" }
+tokenfold-core = { path = "../tokenfold-core", version = "0.6.2" }
+tokenfold-adapters = { path = "../tokenfold-adapters", version = "0.6.2" }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+subtle = "2.6"
 tiny_http = "0.12"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
