@@ -4,6 +4,10 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tomllib
+
+from packaging.requirements import Requirement
+from packaging.version import Version
 
 
 def test_installed_offline_base_operation(tmp_path):
@@ -56,17 +60,17 @@ def test_installed_precise_typing_fixtures(tmp_path):
     assert diagnostics["summary"]["warningCount"] == 0
 
 
-def test_lightweight_select_extra_allows_compatible_patches_and_no_ml_dependencies():
+def test_installed_version_and_select_extra_match_release_metadata():
     distribution = importlib.metadata.distribution("tokenfold")
-    requires = distribution.requires or []
-    assert len(requires) == 1
-    requirement, marker = requires[0].split(";")
-    from packaging.requirements import Requirement
-    parsed = Requirement(requirement.strip())
-    assert parsed.name == "tokenfold-select-runtime"
-    assert all(v in parsed.specifier for v in ("0.6.0", "0.6.1", "0.6.99"))
-    assert all(v not in parsed.specifier for v in ("0.5.9", "0.7.0"))
-    assert marker.replace("'", '"').strip() == 'extra == "select"'
+    root = Path(__file__).resolve().parents[1]
+    with (root / "Cargo.toml").open("rb") as manifest:
+        version = tomllib.load(manifest)["workspace"]["package"]["version"]
+    assert distribution.version == str(Version(version))
+    with (root / "crates/tokenfold-py/pyproject.toml").open("rb") as manifest:
+        (select,) = tomllib.load(manifest)["project"]["optional-dependencies"]["select"]
+    assert [Requirement(item) for item in distribution.requires or []] == [
+        Requirement(f'{select}; extra == "select"')
+    ]
 
 
 def test_installed_examples(tmp_path):

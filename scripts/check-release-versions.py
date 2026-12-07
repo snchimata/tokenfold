@@ -2,6 +2,7 @@
 import ast
 import json
 from pathlib import Path
+import re
 import tomllib
 
 
@@ -11,6 +12,12 @@ def check(root: Path) -> str:
     def js(path):
         return json.loads((root / path).read_bytes())
     version = toml("Cargo.toml")["workspace"]["package"]["version"]
+    release = re.fullmatch(r"([0-9]+\.[0-9]+\.[0-9]+)(?:-(alpha|beta|rc)\.(0|[1-9][0-9]*))?", version)
+    assert release, f"unsupported release version: {version}"
+    base, phase, number = release.groups()
+    python_version = base
+    if phase:
+        python_version += {"alpha": "a", "beta": "b", "rc": "rc"}[phase] + number
     proxy = toml("crates/tokenfold-proxy/Cargo.toml")["dependencies"]
     for name in ("tokenfold-core", "tokenfold-adapters"):
         assert proxy[name].get("version") == version, f"tokenfold-proxy must pin {name}"
@@ -36,16 +43,18 @@ def check(root: Path) -> str:
     assert {m["name"] for m in natives} == {n for n in optional if n.startswith("@tokenfold/native-")}
     assert all(m["version"] == version for m in natives)
     runtime = toml("packages/tokenfold-select-runtime/pyproject.toml")["project"]
-    assert runtime["version"] == version
+    assert runtime["version"] == python_version, f"Python runtime version must be {python_version}"
     source = root / "packages/tokenfold-select-runtime/src/tokenfold_select_runtime/__init__.py"
     module = ast.parse(source.read_text(encoding="utf8"))
     assert next(ast.literal_eval(n.value) for n in module.body if isinstance(n, ast.Assign)
-                and any(isinstance(t, ast.Name) and t.id == "__version__" for t in n.targets)) == version
+                and any(isinstance(t, ast.Name) and t.id == "__version__" for t in n.targets)) == python_version
     python = toml("crates/tokenfold-py/pyproject.toml")["project"]
     assert python["dynamic"] == ["version"]
-    major, minor, _ = version.split(".")
-    assert python["optional-dependencies"]["select"] == [
-        f"tokenfold-select-runtime>={major}.{minor}.0,<{major}.{int(minor) + 1}.0"]
+    major, minor, _ = base.split(".")
+    spec = f"=={python_version}" if phase else f">={major}.{minor}.0,<{major}.{int(minor) + 1}.0"
+    assert python["optional-dependencies"]["select"] == [f"tokenfold-select-runtime{spec}"], (
+        f"Python select extra must use {spec}"
+    )
     return version
 
 

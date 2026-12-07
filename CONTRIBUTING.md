@@ -57,6 +57,10 @@ packages and lockfile, maintained runtime version, and exact Python select extra
 Historical archives/model snapshots are not version-synchronized release packages.
 The optional lightweight `tokenfold-select-runtime` wheel/sdist is published with
 `tokenfold`; model weights remain a separate explicitly approved acquisition.
+For prereleases, Cargo and npm use SemVer (e.g. `0.7.0-alpha.1`); use its
+normalized Python version (e.g. `0.7.0a1`) in the runtime manifest and
+`__version__`, and pin the Python `select` extra to that exact runtime. For
+stable versions, keep the existing same-minor range.
 
 Before release, require the five-platform installed-artifact matrix (Python 3.12/3.13,
 Node 22/24), wheel/sdist and packed addon execution, shared fixtures and lifecycle
