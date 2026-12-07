@@ -3,6 +3,9 @@
 
 ## [Unreleased]
 
+- Serialize local ledger writers across processes and compact the JSONL file atomically.
+  CLI retention maintenance runs at most daily, outside appends.
+
 ## [0.6.2] - 2026-12-05
 
 - Fix Linux ARM64 SDK validation by selecting the Rust toolchain installed by CI.

@@ -317,6 +317,12 @@ tokenfold inspect payload.json --format json
 tokenfold compress payload.json --format json --output payload.compact.json
 ```
 
+CLI analytics use a local JSONL ledger. `compress` and `wrap` check its
+`[analytics].retention_days` at startup and compact at most once a day.
+The ledger reserves adjacent `.lock` and `.gc.tmp` paths for coordination and
+staging. Don't reuse them for other files. On Unix, new and compacted ledgers
+use owner-only mode bits; run the processes that share a ledger under the same account.
+
 For provider-shaped JSON, use the low-level Python API from `tokenfold.lowlevel`:
 
 ```python

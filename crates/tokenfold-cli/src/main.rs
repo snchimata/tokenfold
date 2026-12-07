@@ -792,6 +792,7 @@ fn cmd_compress(
         encoding,
         retrieval_store,
     )?;
+    maintain_ledger(&resolved.effective);
     let bytes = read_input(&input, "input")?;
     let resolved_format = resolve_format(resolved.effective.format, &bytes, false);
     let output = tokenfold_core::compress(
@@ -1228,6 +1229,7 @@ fn cmd_wrap(
     let resolved = config::resolve(&overrides, global.config.as_deref())?;
     validate_enable_requires_experimental(&resolved.effective)?;
     let policy = build_policy(&resolved.effective, false, None, &[], false, None, None)?;
+    maintain_ledger(&resolved.effective);
 
     // --- Stage 1: acquire command output, RTK-composed or direct. ---
     // RTK preflight runs *before* the child. If RTK is missing/incompatible we fail open
@@ -1785,6 +1787,14 @@ fn cmd_retrieve(
     }
 }
 
+fn maintain_ledger(effective: &config::Effective) {
+    if effective.analytics_enabled {
+        let store =
+            tokenfold_core::stats::LedgerStore::new(effective.analytics_ledger_path.clone());
+        let _ = store.gc_if_due(effective.analytics_retention_days);
+    }
+}
+
 /// Appends redacted ledger metadata for one successful compress/wrap run when
 /// `[analytics].enabled` is true. Best-effort â€” a ledger write failure must never fail the
 /// command it's recording, so errors are silently dropped here (the compression itself already
@@ -1808,11 +1818,7 @@ fn record_to_ledger(
     let record =
         tokenfold_core::stats::record_from_report(report, request_id, timestamp, project_hash);
     let store = tokenfold_core::stats::LedgerStore::new(effective.analytics_ledger_path.clone());
-    if store.append(&record).is_ok() {
-        // Opportunistic retention cleanup: cheap at local-CLI ledger sizes, and means
-        // `[analytics].retention_days` takes effect without a separate maintenance command.
-        let _ = store.gc(effective.analytics_retention_days);
-    }
+    let _ = store.append(&record);
 }
 
 /// Hashes a project/path attribution rather than storing it raw when `hash_project_paths` is
