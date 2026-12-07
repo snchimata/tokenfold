@@ -155,6 +155,10 @@ exact model IDs, put a `models.toml` containing
 `[models."<model-id>"]` tables in `$TOKENFOLD_CONFIG_DIR` or the normal user
 configuration directory. Use the same fields as the bundled table without
 its top-level date. Model overrides are read once per process when needed.
+For a matched provider request, the selected local encoding also drives
+compression and unit counts, even when the reserve is off. Approximate
+models and overrides with `is_exact = false` are reported as estimates.
+These counts describe the serialized input, not provider framing or billing.
 
 ## Compressor controls
 

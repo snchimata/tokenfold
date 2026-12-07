@@ -1,7 +1,5 @@
 use std::cell::Cell;
 use std::collections::HashMap;
-#[cfg(feature = "tiktoken")]
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -18,7 +16,8 @@ use crate::report::{
 use crate::retrieval_store::{self, RetrievalStore};
 use crate::safety;
 use crate::status::Status;
-use crate::token_estimator::{ByteHeuristicEstimator, TokenEstimator};
+use crate::token_estimator::TokenEstimator;
+pub use crate::token_estimator::configured_estimator;
 use crate::transforms;
 
 /// Compresses `input` under `policy` with the bundled tokenizer when available, or a
@@ -229,22 +228,22 @@ fn compress_configured(
     policy: &CompressionPolicy,
     path: CompressionPath,
 ) -> Result<CompressionOutput, TokenFoldError> {
-    compress_inner(input, policy, configured_estimator(), path)
+    compress_inner(input, policy, None, path)
 }
 
-/// Counts used by the default compression entrypoints and provider unit selection.
-pub fn configured_estimator() -> &'static dyn TokenEstimator {
-    #[cfg(feature = "tiktoken")]
-    {
-        static ESTIMATOR: OnceLock<Option<crate::token_estimator::TiktokenEstimator>> =
-            OnceLock::new();
-        if let Some(estimator) =
-            ESTIMATOR.get_or_init(|| crate::token_estimator::TiktokenEstimator::o200k_base().ok())
-        {
-            return estimator;
-        }
-    }
-    &ByteHeuristicEstimator
+/// Compress an inner unit with the owning request's estimator and deadline origin.
+pub fn compress_since_with_estimator(
+    input: CompressionInput,
+    policy: &CompressionPolicy,
+    start: Instant,
+    estimator: &dyn TokenEstimator,
+) -> Result<CompressionOutput, TokenFoldError> {
+    compress_inner(
+        input,
+        policy,
+        Some(estimator),
+        CompressionPath::Detect(InputFormat::PlainText, Some(start)),
+    )
 }
 
 pub fn compress_with_estimator(
@@ -255,7 +254,7 @@ pub fn compress_with_estimator(
     compress_inner(
         input,
         policy,
-        estimator,
+        Some(estimator),
         CompressionPath::Detect(InputFormat::PlainText, None),
     )
 }
@@ -263,7 +262,7 @@ pub fn compress_with_estimator(
 fn compress_inner(
     mut input: CompressionInput,
     policy: &CompressionPolicy,
-    estimator: &dyn TokenEstimator,
+    estimator: Option<&dyn TokenEstimator>,
     path: CompressionPath,
 ) -> Result<CompressionOutput, TokenFoldError> {
     // Every `CompressionPolicy` field is `pub`, so a caller can build or mutate one without
@@ -298,13 +297,26 @@ fn compress_inner(
     } else {
         None
     };
+    let model = if json.is_some() && (estimator.is_none() || policy.reserve_output_tokens != 0) {
+        crate::models::model_for_request(input.format, &input.bytes)?
+    } else {
+        None
+    };
+    let selected;
+    let estimator = match estimator {
+        Some(estimator) => estimator,
+        None => {
+            selected = crate::token_estimator::for_model(model);
+            &selected
+        }
+    };
     let estimator_info = match &json {
         Some(json) => {
             crate::token_estimator::for_json_request(estimator.info(), input.format, json)
         }
         None => estimator.info(),
     };
-    let reserved_target = crate::models::reserved_input_target(input.format, &input.bytes, policy)?;
+    let reserved_target = model.and_then(|model| model.reserved_input_target(policy));
     let adjusted = reserved_target
         .filter(|target| Some(*target) != policy.target_tokens)
         .map(|target| {

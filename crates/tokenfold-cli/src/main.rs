@@ -12,8 +12,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use tokenfold_core::report::{
-    CommandReport, EstimatorInfo, PipelineReport, PipelineStageReport, RetrievalReport,
-    TransformStatus,
+    CommandReport, PipelineReport, PipelineStageReport, RetrievalReport, TransformStatus,
 };
 use tokenfold_core::retrieval_store::{RetrievalMarker, RetrievalStore};
 use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TiktokenEstimator, TokenEstimator};
@@ -1068,18 +1067,6 @@ fn apply_mode_change(
     Ok(())
 }
 
-/// Builds a token estimator matching `info`, so per-stage token counts use the same backend as
-/// `compress()` (a precondition for reporting `total_saved_tokens`).
-fn estimator_for(info: &EstimatorInfo) -> Box<dyn TokenEstimator> {
-    if info.backend != "tiktoken" {
-        return Box::new(ByteHeuristicEstimator);
-    }
-    match TiktokenEstimator::o200k_base() {
-        Ok(e) => Box::new(e),
-        Err(_) => Box::new(ByteHeuristicEstimator),
-    }
-}
-
 /// `(combined_output, exit_code, duration_ms, stdout_bytes, stderr_bytes)` from a wrapped child.
 type ChildRun = (Vec<u8>, Option<i32>, u64, usize, usize);
 
@@ -1559,8 +1546,10 @@ fn cmd_wrap(
         if cap.completeness == "complete" {
             raw_input_bytes = Some(cap.bytes.len());
             if !deadline_elapsed() {
-                let est = estimator_for(&output.report.estimator);
-                raw_input_tokens = Some(est.count_bytes(&cap.bytes));
+                raw_input_tokens =
+                    tokenfold_core::token_estimator::matching_estimator(&output.report.estimator)
+                        .map(|estimator| estimator.count_bytes(&cap.bytes))
+                        .filter(|_| !deadline_elapsed());
             }
         }
         if invalid_json {

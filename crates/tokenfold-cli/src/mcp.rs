@@ -320,8 +320,12 @@ fn run_compress(
 ) -> Result<(Value, CompressionReport), String> {
     let (input, from_messages) = build_input(arguments)?;
     let policy = build_policy(arguments, is_inspect, compression)?;
-    let output = tokenfold_adapters::observation::compress_local(input, &policy, "mcp")
-        .map_err(|e| e.to_string())?;
+    let output = tokenfold_adapters::observation::compress_local(input, &policy, "mcp").map_err(
+        |error| match error {
+            TokenFoldError::ConfigError(_) => "compression configuration unavailable".into(),
+            error => error.to_string(),
+        },
+    )?;
 
     if is_inspect {
         return Ok((json!({"report": output.report}), output.report));

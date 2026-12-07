@@ -984,18 +984,8 @@ pub fn guide_estimator() -> Result<&'static dyn TokenEstimator, FitError> {
 fn bundled_encoding(
     encoding: &str,
 ) -> Result<&'static crate::token_estimator::TiktokenEstimator, FitError> {
-    use crate::token_estimator::TiktokenEstimator;
-    use std::sync::OnceLock;
-    static O200K: OnceLock<Result<TiktokenEstimator, ()>> = OnceLock::new();
-    static CL100K: OnceLock<Result<TiktokenEstimator, ()>> = OnceLock::new();
-    let encoder = match encoding {
-        "o200k_base" => O200K.get_or_init(|| TiktokenEstimator::o200k_base().map_err(|_| ())),
-        "cl100k_base" => CL100K.get_or_init(|| TiktokenEstimator::cl100k_base().map_err(|_| ())),
-        _ => return Err(FitError::Config("unsupported encoding".into())),
-    };
-    encoder
-        .as_ref()
-        .map_err(|_| FitError::Accounting("bundled encoding unavailable".into()))
+    crate::token_estimator::bundled_encoding(encoding)
+        .ok_or_else(|| FitError::Accounting("bundled encoding unavailable".into()))
 }
 
 #[cfg(all(test, feature = "tiktoken"))]
@@ -1008,6 +998,10 @@ mod selection_cache_tests {
             let second = EncodingCounter::new(encoding).unwrap();
             assert!(std::ptr::eq(first.estimator, second.estimator));
             if encoding == "o200k_base" {
+                assert!(std::ptr::addr_eq(
+                    guide_estimator().unwrap(),
+                    crate::pipeline::configured_estimator()
+                ));
                 assert_eq!(
                     first.estimator as *const _ as *const (),
                     guide_estimator().unwrap() as *const _ as *const ()

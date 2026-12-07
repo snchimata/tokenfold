@@ -459,6 +459,30 @@ fn mcp_reserved_output_tokens_apply_to_a_complete_provider_envelope() {
 }
 
 #[test]
+fn model_registry_errors_do_not_expose_host_configuration_to_mcp_clients() {
+    let dir = unique_temp_path("mcp_model_registry");
+    std::fs::create_dir(&dir).unwrap();
+    let models = dir.join("models.toml");
+    std::fs::write(&models, "[PRIVATE_TEST_FRAME\n").unwrap();
+    let body = serde_json::json!({"model":"gpt-4o","messages":[{"role":"user","content":"hello"}]})
+        .to_string();
+    let request = serde_json::json!({
+        "jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tokenfold_inspect","arguments":{"content":body}}
+    });
+    let responses = run_mcp_with_env(
+        &format!("{request}\n"),
+        &[("TOKENFOLD_CONFIG_DIR", dir.to_str().unwrap())],
+    );
+    std::fs::remove_file(models).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    assert_eq!(responses[0]["result"]["isError"], true);
+    assert_eq!(
+        responses[0]["result"]["content"][0]["text"],
+        "compression configuration unavailable"
+    );
+}
+
+#[test]
 fn mcp_compressor_controls_cannot_widen_host_policy() {
     let config = unique_temp_path("mcp_compressor_policy").with_extension("toml");
     std::fs::write(

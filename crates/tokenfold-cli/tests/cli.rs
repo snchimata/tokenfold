@@ -438,6 +438,8 @@ fn local_provider_units_require_trusted_config_for_cli_inspect_opt_in() {
 
 #[test]
 fn provider_output_reserve_uses_the_host_model_context_and_keeps_narrower_targets() {
+    use tokenfold_core::token_estimator::{TiktokenEstimator, TokenEstimator};
+
     let root = unique_temp_dir("model-reserve");
     std::fs::create_dir(&root).unwrap();
     let config = root.join("tokenfold.toml");
@@ -449,13 +451,14 @@ fn provider_output_reserve_uses_the_host_model_context_and_keeps_narrower_target
         r#"
 [models."local-chat"]
 provider = "openai"
-tokenizer = "o200k_base"
+tokenizer = "cl100k_base"
 is_exact = false
 context_tokens = 60
 max_output_tokens = 32
 "#,
     )
     .unwrap();
+    let counter = TiktokenEstimator::cl100k_base().unwrap();
     for (model, explicit, expected, status) in [
         ("local-chat", Some(80), Some(6), "unreachable"),
         ("local-chat", Some(4), Some(4), "unreachable"),
@@ -480,12 +483,76 @@ max_output_tokens = 32
             String::from_utf8_lossy(&out.stderr)
         );
         let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        if model == "local-chat" {
+            let bytes = std::fs::read(&input).unwrap();
+            let expected = counter.count_bytes(&bytes);
+            assert_ne!(
+                expected,
+                tokenfold_core::pipeline::configured_estimator().count_bytes(&bytes)
+            );
+            assert_eq!(report["estimator"]["model"], "cl100k_base");
+            assert_eq!(report["estimator"]["is_exact"], false);
+            assert_eq!(report["original_tokens"], expected);
+            assert_eq!(report["budget"]["achieved_tokens"], expected);
+        }
         assert_eq!(
             report["budget"]["target_tokens"],
             serde_json::json!(expected)
         );
         assert_eq!(report["budget"]["status"], status);
     }
+    let unit = serde_json::json!({"rows":(0..24).map(|id|
+        serde_json::json!({"id":id,"hint":"こんにちは世界、保留中。 error status and details"})
+    ).collect::<Vec<_>>()})
+    .to_string();
+    let minimum = counter.count_bytes(unit.as_bytes());
+    assert!(
+        tokenfold_core::pipeline::configured_estimator().count_bytes(unit.as_bytes()) < minimum
+    );
+    std::fs::write(
+        &config,
+        format!("[policy]\ncompress_system = true\nmin_unit_tokens = {minimum}\n"),
+    )
+    .unwrap();
+    let payload =
+        serde_json::json!({"model":"local-chat","messages":[{"role":"system","content":unit}]})
+            .to_string();
+    std::fs::write(&input, &payload).unwrap();
+    let out = Command::new(bin())
+        .env("TOKENFOLD_CONFIG_DIR", &root)
+        .env_remove("TOKENFOLD_COMPRESSION_TARGET_TOKENS")
+        .args(["--json", "compress", "--config"])
+        .arg(&config)
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let wire = serde_json::to_vec(&body["messages"][0]["content"]).unwrap();
+    assert!(body["messages"][0]["content"].as_str().unwrap().len() < unit.len());
+    assert_eq!(report["estimator"]["model"], "cl100k_base");
+    assert_eq!(report["estimator"]["is_exact"], false);
+    assert_eq!(
+        report["original_tokens"],
+        counter.count_bytes(payload.as_bytes())
+    );
+    assert_eq!(
+        report["compressed_tokens"],
+        counter.count_bytes(&out.stdout)
+    );
+    assert_eq!(
+        report["units"][0]["tokens_after"],
+        counter.count_bytes(&wire)
+    );
+    assert_eq!(
+        report["units"][0]["tokens_before"],
+        counter.count_bytes(&serde_json::to_vec(&unit).unwrap())
+    );
     for path in [config, model_file, input] {
         std::fs::remove_file(path).unwrap();
     }

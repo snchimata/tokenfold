@@ -34,6 +34,22 @@ pub struct ModelSpec {
     pub max_output_tokens: usize,
 }
 
+impl ModelSpec {
+    pub fn reserved_input_target(&self, policy: &CompressionPolicy) -> Option<usize> {
+        if policy.reserve_output_tokens == 0 {
+            return None;
+        }
+        let available = self
+            .context_tokens
+            .saturating_sub(policy.reserve_output_tokens);
+        Some(
+            policy
+                .target_tokens
+                .map_or(available, |target| target.min(available)),
+        )
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelRegistry {
@@ -102,11 +118,22 @@ pub fn reserved_input_target(
     if policy.reserve_output_tokens == 0 {
         return Ok(None);
     }
+    Ok(model_for_request(format, body)?.and_then(|model| model.reserved_input_target(policy)))
+}
+
+/// Match only an unambiguous model ID for the declared provider protocol.
+pub fn model_for_request(
+    format: InputFormat,
+    body: &[u8],
+) -> Result<Option<&'static ModelSpec>, TokenFoldError> {
     let provider = match format {
         InputFormat::OpenAiJson => ModelProvider::OpenAi,
         InputFormat::AnthropicJson => ModelProvider::Anthropic,
         _ => return Ok(None),
     };
+    if !body.trim_ascii_start().starts_with(b"{") {
+        return Ok(None);
+    }
     // A typed root field rejects duplicate model keys instead of assuming which one wins.
     #[derive(Deserialize)]
     struct NamedModel<'a> {
@@ -130,15 +157,7 @@ pub fn reserved_input_target(
         .map_err(|message| TokenFoldError::ConfigError(message.clone()))?;
     Ok(registry
         .get(&name)
-        .filter(|model| model.provider == provider)
-        .map(|model| {
-            let available = model
-                .context_tokens
-                .saturating_sub(policy.reserve_output_tokens);
-            policy
-                .target_tokens
-                .map_or(available, |target| target.min(available))
-        }))
+        .filter(|model| model.provider == provider))
 }
 
 #[cfg(test)]

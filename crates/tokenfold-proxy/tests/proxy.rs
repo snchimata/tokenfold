@@ -1227,7 +1227,7 @@ fn invalid_model_override_never_forwards_the_unredacted_provider_request() {
     std::fs::create_dir(&root).unwrap();
     let config = root.join("tokenfold.toml");
     let models = root.join("models.toml");
-    std::fs::write(&config, "[policy]\nreserve_output_tokens = 10\n").unwrap();
+    std::fs::write(&config, "[policy]\nreserve_output_tokens = 0\n").unwrap();
     std::fs::write(&models, "[broken-model-table\n").unwrap();
     let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let address = upstream.server_addr().to_string();

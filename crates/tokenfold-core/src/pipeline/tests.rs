@@ -1,5 +1,6 @@
 use super::*;
 use crate::budget::{CompressionPolicy, SizeThresholds};
+use crate::token_estimator::ByteHeuristicEstimator;
 
 #[test]
 fn size_thresholds_gate_the_uncompressed_unit_inclusively() {
@@ -219,11 +220,18 @@ impl TokenEstimator for MockEstimator {
 
 #[test]
 fn compress_with_estimator_accepts_a_mock_backend() {
-    let input = CompressionInput::plain_text(b"hello".to_vec());
     let policy = CompressionPolicy::builder().build().unwrap();
-    let output = compress_with_estimator(input, &policy, &MockEstimator(42)).unwrap();
-    assert_eq!(output.report.original_tokens, 42);
-    assert_eq!(output.report.estimator.backend, "mock");
+    for input in [
+        CompressionInput::plain_text(b"hello".to_vec()),
+        CompressionInput {
+            format: InputFormat::OpenAiJson,
+            bytes: br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hello"}]}"#.to_vec(),
+        },
+    ] {
+        let output = compress_with_estimator(input, &policy, &MockEstimator(42)).unwrap();
+        assert_eq!(output.report.original_tokens, 42);
+        assert_eq!(output.report.estimator.backend, "mock");
+    }
 }
 
 #[test]

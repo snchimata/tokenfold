@@ -236,6 +236,67 @@ fn ccr_complete_capture_persists_and_reports_full() {
 }
 
 #[test]
+fn rtk_uses_the_model_encoding_to_count_both_stages() {
+    use tokenfold_core::token_estimator::{TiktokenEstimator, TokenEstimator};
+    let dir = unique_dir("ccr_model_accounting");
+    let rtk = fake_rtk(&dir);
+    std::fs::write(
+        dir.join("models.toml"),
+        r#"
+[models."local-chat"]
+provider = "openai"
+tokenizer = "cl100k_base"
+is_exact = true
+context_tokens = 10000
+max_output_tokens = 1000
+"#,
+    )
+    .unwrap();
+    let raw = r#"{"model":"local-chat","messages":[{"role":"system","content":"These words stay protected even when a target is too small for them."}]}"#;
+    let filtered = r#"{"model":"local-chat","messages":[{"role":"user","content":"hello"}]}"#;
+    let out = tf(&dir)
+        .env("TOKENFOLD_RTK_BIN", &rtk)
+        .env("TOKENFOLD_CONFIG_DIR", &dir)
+        .env("FAKE_RTK_TEE", raw)
+        .env("FAKE_RTK_STDOUT", filtered)
+        .args([
+            "wrap",
+            "--rtk",
+            "--rtk-capture-raw",
+            "--json",
+            "--",
+            "git",
+            "--version",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = report_from_stderr(&out.stderr);
+    assert_eq!(report["estimator"]["model"], "cl100k_base");
+    let captured = if cfg!(windows) {
+        format!("{raw}\r\n")
+    } else {
+        raw.to_string()
+    };
+    let expected = TiktokenEstimator::cl100k_base()
+        .unwrap()
+        .count_bytes(captured.as_bytes());
+    assert_ne!(
+        expected,
+        tokenfold_core::pipeline::configured_estimator().count_bytes(captured.as_bytes())
+    );
+    assert_eq!(report["pipeline"]["raw_input_tokens"], expected);
+    assert_eq!(
+        report["pipeline"]["stages"][0]["output_tokens"],
+        report["original_tokens"]
+    );
+}
+
+#[test]
 fn ccr_deadline_does_not_persist_the_complete_raw_capture() {
     let dir = unique_dir("ccr_deadline");
     let rtk = fake_rtk(&dir);

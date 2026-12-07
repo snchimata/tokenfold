@@ -45,11 +45,11 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use tokenfold_core::codec::{DecodeFormat, OutputEncoding};
-use tokenfold_core::pipeline::{self, configured_estimator};
+use tokenfold_core::pipeline;
 use tokenfold_core::report::{BudgetStatus, UnitReport};
 use tokenfold_core::retrieval_store::hex_sha256;
 use tokenfold_core::safety::parse_unambiguous_json;
-use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TokenEstimator};
+use tokenfold_core::token_estimator::{self, ByteHeuristicEstimator, TokenEstimator};
 use tokenfold_core::transforms::json::minify_json;
 use tokenfold_core::{
     CompressionInput, CompressionOutput, CompressionPolicy, InputFormat, TokenFoldError,
@@ -168,14 +168,15 @@ impl UnitReceipts {
         after: &[u8],
         result: &Result<Option<&'static str>, String>,
         elapsed: Duration,
+        estimator: &dyn TokenEstimator,
     ) {
         let Some(route) = self.route else { return };
         let before = unit.wire.as_bytes();
         let proof = result.as_ref().ok().copied().flatten();
-        let tokens_before = configured_estimator().count_bytes(before);
+        let tokens_before = estimator.count_bytes(before);
         let sha256_before = hex_sha256(before);
         let (tokens_after, sha256_after) = if proof.is_some() {
-            (configured_estimator().count_bytes(after), hex_sha256(after))
+            (estimator.count_bytes(after), hex_sha256(after))
         } else {
             (tokens_before, sha256_before.clone())
         };
@@ -258,6 +259,11 @@ pub fn compress_local(
         _ => return tokenfold_core::compress(input, compression),
     };
     input.format = input_format;
+    // Use the original model choice even if mandatory redaction changed its wire spelling.
+    let estimator = token_estimator::for_model(tokenfold_core::models::model_for_request(
+        input_format,
+        &input.bytes,
+    )?);
     let mut output = pipeline::provider_baseline(input, compression, start)?;
     if output.report.bypass.is_some()
         || output.report.budget.as_ref().is_some_and(|budget| {
@@ -283,11 +289,14 @@ pub fn compress_local(
         },
         &unit_policy,
         None,
-        start,
-        &mut receipts,
+        ObservationScope {
+            start,
+            receipts: &mut receipts,
+            estimator: Some(&estimator),
+        },
     )?;
     if observation.disposition.is_compressed() {
-        let tokens = configured_estimator().count_bytes(&observation.bytes);
+        let tokens = estimator.count_bytes(&observation.bytes);
         if deadline_elapsed(compression, start) {
             receipts.revert();
             pipeline::note_deadline(&mut output.report);
@@ -402,8 +411,11 @@ pub fn compress_observations_in_session(
         policy,
         compression,
         session,
-        Instant::now(),
-        &mut UnitReceipts::default(),
+        ObservationScope {
+            start: Instant::now(),
+            receipts: &mut UnitReceipts::default(),
+            estimator: None,
+        },
     )
 }
 
@@ -437,8 +449,11 @@ pub fn compress_observations_with_receipts(
         policy,
         compression,
         session,
-        Instant::now(),
-        &mut receipts,
+        ObservationScope {
+            start: Instant::now(),
+            receipts: &mut receipts,
+            estimator: None,
+        },
     )?;
     if !outcome.disposition.is_compressed() {
         receipts.revert();
@@ -450,14 +465,23 @@ pub fn compress_observations_with_receipts(
     })
 }
 
+struct ObservationScope<'a> {
+    start: Instant,
+    receipts: &'a mut UnitReceipts,
+    estimator: Option<&'a dyn TokenEstimator>,
+}
+
 fn observe_since(
     format: AdapterFormat,
     payload: &[u8],
     policy: &ObservationPolicy,
     compression: &CompressionPolicy,
     session: Option<(&SessionLedger, Option<&str>)>,
-    start: Instant,
-    receipts: &mut UnitReceipts,
+    ObservationScope {
+        start,
+        receipts,
+        estimator,
+    }: ObservationScope<'_>,
 ) -> Result<ObservationOutcome, TokenFoldError> {
     let expired = || deadline_elapsed(compression, start);
     let original_bytes = payload.len();
@@ -493,15 +517,21 @@ fn observe_since(
         AdapterFormat::AnthropicMessages => InputFormat::AnthropicJson,
         _ => InputFormat::Json,
     };
-    let reserved_target =
-        tokenfold_core::models::reserved_input_target(model_format, payload, compression)?;
+    let model = if estimator.is_none() {
+        tokenfold_core::models::model_for_request(model_format, payload)?
+    } else {
+        None
+    };
+    let selected = token_estimator::for_model(model);
+    let estimator = estimator.unwrap_or(&selected);
+    let reserved_target = model.and_then(|model| model.reserved_input_target(compression));
+    if reserved_target == Some(0) {
+        return Ok(keep(Disposition::KeptBaseline {
+            reason: "output reserve leaves no input budget".into(),
+        }));
+    }
     let reserved_before = if let Some(target) = reserved_target {
-        if target == 0 {
-            return Ok(keep(Disposition::KeptBaseline {
-                reason: "output reserve leaves no input budget".into(),
-            }));
-        }
-        let tokens = configured_estimator().count_bytes(payload);
+        let tokens = estimator.count_bytes(payload);
         if expired() {
             return Ok(keep(Disposition::Deadline));
         }
@@ -516,9 +546,7 @@ fn observe_since(
     };
     let minimum = compression.thresholds.min_unit_tokens;
     let skip = |content: &str| {
-        (minimum != 0
-            && tokenfold_core::pipeline::configured_estimator().count_bytes(content.as_bytes())
-                < minimum)
+        (minimum != 0 && estimator.count_bytes(content.as_bytes()) < minimum)
             || match session {
                 Some((ledger, Some(id))) => ledger.is_committed(Some(id), content, Instant::now()),
                 _ => false,
@@ -591,7 +619,7 @@ fn observe_since(
     lossless.store_originals = false;
     lossless.pruning = None;
     lossless.lossy = None;
-    if reserved_before.is_some() {
+    if reserved_target.is_some() {
         lossless.target_tokens = None;
         lossless.reserve_output_tokens = 0;
     }
@@ -624,7 +652,7 @@ fn observe_since(
         (&lossless, role_policy.as_ref()),
         start,
         expired,
-        receipts,
+        (estimator, receipts),
     );
     // Preserve tool-batch atomicity without suppressing independent, opted-in
     // role text when a tool candidate loses. Reuse the same deadline.
@@ -644,7 +672,7 @@ fn observe_since(
             (&lossless, role_policy.as_ref()),
             start,
             expired,
-            receipts,
+            (estimator, receipts),
         );
     }
     match candidate {
@@ -658,8 +686,12 @@ fn observe_since(
                     ),
                 }));
             }
-            if let Some(before) = reserved_before {
-                let after = configured_estimator().count_bytes(&candidate_bytes);
+            if model.is_some() {
+                let before = reserved_before.unwrap_or_else(|| estimator.count_bytes(payload));
+                if expired() {
+                    return Ok(keep(Disposition::Deadline));
+                }
+                let after = estimator.count_bytes(&candidate_bytes);
                 if expired() {
                     return Ok(keep(Disposition::Deadline));
                 }
@@ -735,14 +767,16 @@ fn compress_result(
     format: InputFormat,
     compression: &CompressionPolicy,
     start: Instant,
+    estimator: &dyn TokenEstimator,
 ) -> Result<Option<String>, &'static str> {
-    let Ok(output) = tokenfold_core::pipeline::compress_since(
+    let Ok(output) = pipeline::compress_since_with_estimator(
         CompressionInput {
             format,
             bytes: content.as_bytes().to_vec(),
         },
         compression,
         start,
+        estimator,
     ) else {
         return Ok(None);
     };
@@ -1012,7 +1046,7 @@ fn build_candidate(
     policies: (&CompressionPolicy, Option<&CompressionPolicy>),
     start: Instant,
     expired: impl Fn() -> bool,
-    receipts: &mut UnitReceipts,
+    (estimator, receipts): (&dyn TokenEstimator, &mut UnitReceipts),
 ) -> Result<(Vec<u8>, Vec<String>), String> {
     let mut candidate = Vec::with_capacity(payload.len());
     let mut role_replacements = Vec::new();
@@ -1048,6 +1082,7 @@ fn build_candidate(
             &expired,
             &mut candidate,
             &mut role_replacements,
+            estimator,
         );
         if let Some(unit_start) = unit_start
             && !result.as_ref().is_err_and(|reason| reason == "deadline")
@@ -1058,6 +1093,7 @@ fn build_candidate(
                 &candidate[candidate_start..],
                 &result,
                 unit_start.elapsed(),
+                estimator,
             );
         }
         result?;
@@ -1088,12 +1124,18 @@ fn splice_unit(
     expired: impl Fn() -> bool,
     candidate: &mut Vec<u8>,
     role_replacements: &mut Vec<String>,
+    estimator: &dyn TokenEstimator,
 ) -> Result<Option<&'static str>, String> {
     let (compression, role_policy) = policies;
     let wire = item.wire.as_bytes();
     if item.object {
-        let Some(replacement) =
-            compress_result(item.content, InputFormat::Json, compression, start)?
+        let Some(replacement) = compress_result(
+            item.content,
+            InputFormat::Json,
+            compression,
+            start,
+            estimator,
+        )?
         else {
             return Err("selected observation object did not compress".into());
         };
@@ -1118,6 +1160,7 @@ fn splice_unit(
             .filter(|_| item.role_format.is_some())
             .unwrap_or(compression),
         start,
+        estimator,
     )?
     .filter(|replacement| proves_role_replacement(item.content, replacement, format)) else {
         if item.role_format.is_none() {
@@ -1157,6 +1200,7 @@ mod tests {
     use crate::session::SessionLedger;
     use serde_json::json;
     use std::time::Duration;
+    use tokenfold_core::pipeline::configured_estimator;
 
     fn compression_policy() -> CompressionPolicy {
         CompressionPolicy::builder().build().unwrap()

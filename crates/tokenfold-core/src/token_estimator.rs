@@ -1,12 +1,92 @@
 use serde_json::Value;
+#[cfg(feature = "tiktoken")]
+use std::sync::OnceLock;
 
 use crate::input::InputFormat;
+use crate::models::ModelSpec;
+#[cfg(feature = "tiktoken")]
+use crate::models::ModelTokenizer;
 use crate::report::EstimatorInfo;
 
 pub trait TokenEstimator {
     /// Estimator provenance for `CompressionReport.estimator`.
     fn info(&self) -> EstimatorInfo;
     fn count_bytes(&self, bytes: &[u8]) -> usize;
+}
+
+/// Default encoding for text and requests without a registered model.
+pub fn configured_estimator() -> &'static dyn TokenEstimator {
+    #[cfg(feature = "tiktoken")]
+    if let Some(estimator) = bundled_encoding("o200k_base") {
+        return estimator;
+    }
+    &ByteHeuristicEstimator
+}
+
+/// Recover the same counting basis for a previously reported stage, without substituting
+/// a different encoder when that basis is unavailable.
+pub fn matching_estimator(info: &EstimatorInfo) -> Option<&'static dyn TokenEstimator> {
+    match (info.backend.as_str(), info.model.as_deref()) {
+        ("heuristic", None) => Some(&ByteHeuristicEstimator),
+        #[cfg(feature = "tiktoken")]
+        ("tiktoken", Some(name)) => {
+            bundled_encoding(name).map(|encoder| encoder as &dyn TokenEstimator)
+        }
+        _ => None,
+    }
+}
+
+/// The registry chooses the tokenizer for all local counts on a provider request.
+/// Estimated models keep the default encoding as a labelled approximation.
+pub fn for_model(model: Option<&ModelSpec>) -> impl TokenEstimator + use<> {
+    struct Selected {
+        #[cfg(feature = "tiktoken")]
+        tokenizer: ModelTokenizer,
+        approximate: bool,
+    }
+    impl Selected {
+        fn encoder(&self) -> &'static dyn TokenEstimator {
+            #[cfg(feature = "tiktoken")]
+            if self.tokenizer == ModelTokenizer::Cl100kBase {
+                return bundled_encoding("cl100k_base")
+                    .map_or(&ByteHeuristicEstimator as &dyn TokenEstimator, |encoder| {
+                        encoder
+                    });
+            }
+            configured_estimator()
+        }
+    }
+    impl TokenEstimator for Selected {
+        fn info(&self) -> EstimatorInfo {
+            let mut info = self.encoder().info();
+            info.is_exact &= !self.approximate;
+            info
+        }
+
+        fn count_bytes(&self, bytes: &[u8]) -> usize {
+            self.encoder().count_bytes(bytes)
+        }
+    }
+    Selected {
+        #[cfg(feature = "tiktoken")]
+        tokenizer: model.map_or(ModelTokenizer::O200kBase, |model| model.tokenizer),
+        approximate: model.is_some_and(|model| !model.is_exact),
+    }
+}
+
+#[cfg(feature = "tiktoken")]
+pub(crate) fn bundled_encoding(encoding: &str) -> Option<&'static TiktokenEstimator> {
+    static O200K: OnceLock<Option<TiktokenEstimator>> = OnceLock::new();
+    static CL100K: OnceLock<Option<TiktokenEstimator>> = OnceLock::new();
+    match encoding {
+        "o200k_base" => O200K
+            .get_or_init(|| TiktokenEstimator::o200k_base().ok())
+            .as_ref(),
+        "cl100k_base" => CL100K
+            .get_or_init(|| TiktokenEstimator::cl100k_base().ok())
+            .as_ref(),
+        _ => None,
+    }
 }
 
 /// A bundled BPE can count the serialized bytes, but is not an exact tokenizer for
