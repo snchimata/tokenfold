@@ -665,9 +665,17 @@ fn spawn_echo_upstream() -> (String, Arc<Mutex<Vec<u8>>>) {
         if let Ok(mut request) = server.recv() {
             let mut body = Vec::new();
             let _ = request.as_reader().read_to_end(&mut body);
-            *captured.lock().unwrap() = body.clone();
+            *captured.lock().unwrap() = body;
             let response_body = serde_json::to_vec(&serde_json::json!({"echo": true})).unwrap();
-            let headers = vec![Header::from_bytes("Content-Type", "application/json").unwrap()];
+            let mut headers = vec![Header::from_bytes("Content-Type", "application/json").unwrap()];
+            for header in request.headers() {
+                if header.field.equiv("Content-Encoding") {
+                    headers.push(
+                        Header::from_bytes("X-Echo-Content-Encoding", header.value.as_str())
+                            .unwrap(),
+                    );
+                }
+            }
             let _ = request.respond(Response::new(
                 StatusCode(200),
                 headers,
@@ -678,6 +686,48 @@ fn spawn_echo_upstream() -> (String, Arc<Mutex<Vec<u8>>>) {
         }
     });
     (addr, received)
+}
+
+#[test]
+fn content_encoded_requests_are_forwarded_without_inspection() {
+    let (upstream_addr, received) = spawn_echo_upstream();
+    let ledger = unique_temp_path("coded_request").with_extension("db");
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{upstream_addr}"),
+        &[],
+        &[
+            ("TOKENFOLD_ANALYTICS_ENABLED", "true"),
+            ("TOKENFOLD_ANALYTICS_LEDGER_DB", ledger.to_str().unwrap()),
+        ],
+    );
+    // Deliberately parseable under a test coding: inspecting by media type alone would minify it.
+    let raw = br#"{ "model": "gpt-4", "messages": [{ "role": "user", "content": "hello" }] }"#;
+    let response = ureq::post(proxy.url("/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .header("Content-Encoding", "identity, test-coding")
+        .send(raw.as_slice())
+        .unwrap();
+
+    assert_eq!(received.lock().unwrap().as_slice(), raw);
+    assert_eq!(
+        response.headers()["x-echo-content-encoding"],
+        "identity, test-coding"
+    );
+    assert_eq!(
+        response.headers()["x-tokenfold-skip-reason"],
+        "content_encoding"
+    );
+    assert!(!response.headers().contains_key("x-tokenfold-status"));
+    let event = wait_for_events(&proxy, 1).remove(0);
+    assert!(event.model.is_none());
+    assert!(event.local_before_tokens.is_none());
+    let row: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+    assert_eq!(row["bypass_reason"], "content_encoding");
+    assert!(row["model"].is_null());
+    drop(proxy);
+    std::fs::remove_file(&ledger).unwrap();
+    std::fs::remove_file(ledger.with_extension("db.lock")).unwrap();
 }
 
 #[test]
@@ -704,6 +754,7 @@ fn passthrough_compresses_chat_json_before_forwarding_upstream() {
 
     let response = ureq::post(proxy.url("/v1/chat/completions"))
         .header("Content-Type", "application/json")
+        .header("Content-Encoding", "Identity")
         .header("Authorization", "Bearer sk-super-secret-upstream-key")
         .send(&raw_body)
         .unwrap();

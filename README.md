@@ -286,6 +286,9 @@ passthrough path; anything else forwards untouched. Requests outside the local
 control routes forward upstream with the incoming path appended to `--upstream`, so
 point OpenAI-shaped clients at `<bind>/v1`. `--upstream` accepts an HTTP(S) base
 URL with an optional path prefix, not credentials, a query, or a fragment.
+Provider requests with a non-identity `Content-Encoding` are forwarded unchanged
+without body inspection, with `X-TokenFold-Skip-Reason: content_encoding` on the
+response.
 Requests must use a slash-prefixed path and an optional query; ambiguous paths
 return HTTP 400. Prebuilt, checksummed release
 binaries are published for the CLI only; the proxy has no prebuilt binary.

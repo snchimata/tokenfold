@@ -14,6 +14,7 @@
 - Record proxy attempts in the shared ledger and show reported cache counters in stats.
 - Require allowed Host values and same-origin browser control requests over direct HTTP, and authenticate
   remote proxy clients independently of provider authorization.
+- Forward content-encoded proxy requests unchanged and explain why compression was skipped.
 - Extend best-effort secret redaction and retrieval-store refusal to hyphenated
   API keys, GitHub personal access tokens, and PEM private keys.
 

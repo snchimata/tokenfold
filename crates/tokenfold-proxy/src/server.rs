@@ -304,6 +304,12 @@ fn header_value<'a>(headers: &'a [Header], name: &str) -> Option<&'a str> {
         .map(|h| h.value.as_str())
 }
 
+fn has_content_coding(value: &str) -> bool {
+    value
+        .split(',')
+        .any(|coding| !coding.trim().eq_ignore_ascii_case("identity"))
+}
+
 // ---- /v1/compress ----
 
 fn handle_compress(
@@ -463,6 +469,7 @@ fn detect_format(bytes: &[u8]) -> InputFormat {
 /// What a forwarded request body tells us before it is sent: the format the local transforms may
 /// apply (`None` for a body this proxy must not touch), and the requested model name for the
 /// measurement event. One parse for both, since the body is read once.
+#[derive(Default)]
 struct RequestShape {
     format: Option<InputFormat>,
     model: Option<String>,
@@ -470,10 +477,7 @@ struct RequestShape {
 
 fn request_shape(bytes: &[u8]) -> RequestShape {
     let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
-        return RequestShape {
-            format: None,
-            model: None,
-        };
+        return RequestShape::default();
     };
     let model = value
         .get("model")
@@ -507,6 +511,9 @@ fn handle_passthrough(
         return error_response(400, "invalid HTTP request target");
     };
     let content_type = header_value(headers, "content-type").unwrap_or("");
+    let encoded = headers.iter().any(|header| {
+        header.field.equiv("Content-Encoding") && has_content_coding(header.value.as_str())
+    });
     let bypassed =
         header_value(headers, "x-tokenfold-bypass").is_some_and(|v| v.eq_ignore_ascii_case("true"));
     // The route the client actually asked for, with any query string removed. Adapter selection is
@@ -522,7 +529,11 @@ fn handle_passthrough(
     let mut report: Option<CompressionReport> = None;
     let mut transform_micros: Option<u64> = None;
     let mut observation: Option<ObservationRun> = None;
-    if config.compress && !bypassed && content_type.to_ascii_lowercase().contains("json") {
+    if config.compress
+        && !encoded
+        && !bypassed
+        && content_type.to_ascii_lowercase().contains("json")
+    {
         let started = Instant::now();
         // The observation path replaces the whole-body path *only* on a route it owns AND only
         // when switched on. Both conditions matter: dropping the second would silently remove the
@@ -594,7 +605,12 @@ fn handle_passthrough(
             }
         }
     }
-    let shape = request_shape(&forward_body);
+    // Provider content codings are opaque, even when the raw bytes happen to parse as JSON.
+    let shape = if encoded {
+        RequestShape::default()
+    } else {
+        request_shape(&forward_body)
+    };
 
     let client_request_id = header_value(headers, "x-tokenfold-request-id");
     let request_id = request_id_for(client_request_id);
@@ -647,7 +663,11 @@ fn handle_passthrough(
                 } else {
                     saved as f64 / before as f64 * 100.0
                 },
-                bypass_reason: bypassed.then(|| "client_bypass".into()),
+                bypass_reason: if encoded {
+                    Some("content_encoding".into())
+                } else {
+                    bypassed.then(|| "client_bypass".into())
+                },
                 estimator_is_exact: Some(false),
                 ..LedgerRecord::default()
             }
@@ -672,21 +692,29 @@ fn handle_passthrough(
         }
     });
     let sink = terminal_sink(accounting.as_ref());
-    match send_upstream(&config.upstream_agent, uri, method, headers, &forward_body) {
-        Ok(response) => build_upstream_response(response, report.as_ref(), &request_id, spec, sink),
-        Err(e) => {
-            eprintln!("upstream request error: {e}");
-            // An attempt that never reached the provider still gets its terminal event, so the
-            // request is visible in accounting instead of silently missing.
-            if matches!(e, ureq::Error::Timeout(_)) {
-                sink(spec.finish(CompletionState::TimedOut, None, UsageDisposition::Absent));
-                error_response(504, "upstream deadline exceeded")
-            } else {
-                sink(spec.finish(CompletionState::Failed, None, UsageDisposition::Absent));
-                error_response(502, "upstream request failed")
+    let (status, mut response) =
+        match send_upstream(&config.upstream_agent, uri, method, headers, &forward_body) {
+            Ok(response) => {
+                build_upstream_response(response, report.as_ref(), &request_id, spec, sink)
             }
-        }
+            Err(e) => {
+                eprintln!("upstream request error: {e}");
+                // An attempt that never reached the provider still gets its terminal event, so the
+                // request is visible in accounting instead of silently missing.
+                if matches!(e, ureq::Error::Timeout(_)) {
+                    sink(spec.finish(CompletionState::TimedOut, None, UsageDisposition::Absent));
+                    error_response(504, "upstream deadline exceeded")
+                } else {
+                    sink(spec.finish(CompletionState::Failed, None, UsageDisposition::Absent));
+                    error_response(502, "upstream request failed")
+                }
+            }
+        };
+    if encoded {
+        response
+            .add_header(Header::from_bytes("X-TokenFold-Skip-Reason", "content_encoding").unwrap());
     }
+    (status, response)
 }
 
 /// Builds the per-attempt measurement for a forwarded request. `local_transform_micros` times the
@@ -885,13 +913,7 @@ fn build_upstream_response(
         .headers()
         .get_all("content-encoding")
         .iter()
-        .any(|value| {
-            value.to_str().map_or(true, |value| {
-                value
-                    .split(',')
-                    .any(|encoding| !encoding.trim().eq_ignore_ascii_case("identity"))
-            })
-        });
+        .any(|value| value.to_str().map_or(true, has_content_coding));
 
     let mut out_headers: Vec<Header> = response
         .headers()
