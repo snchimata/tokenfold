@@ -1,0 +1,126 @@
+import asyncio
+from threading import get_ident
+from types import SimpleNamespace
+import unittest
+
+from tokenfold import _native
+from tokenfold._sdk import InputError, Tokenfold, UnavailableError
+
+
+ORIGINAL = '{ "rows" : [ 1, 2, 3, 4, 5 ] }'
+PATCHED = '{"rows":[1,2,3,4,5]}'
+
+
+def chat_args(text=ORIGINAL):
+    return {"model": "gpt-4o", "messages": [
+        {"role": "user", "content": object(), "cache_control": object()},
+        {"role": "assistant", "content": object(), "tool_calls": [{"id": "one", "type": "function",
+            "function": {"name": "lookup", "arguments": object()}}]},
+        {"role": "tool", "tool_call_id": "one", "content": text},
+    ], "extra_headers": object()}
+
+
+class SyncChat:
+    def __init__(self, sent=None):
+        self.sent = [] if sent is None else sent
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.send))
+
+    def copy(self):
+        return type(self)(self.sent)
+
+    def send(self, **kwargs):
+        self.sent.append(kwargs)
+        return kwargs
+
+
+class AsyncChat(SyncChat):
+    async def send(self, **kwargs):
+        return super().send(**kwargs)
+
+
+class TestProviderWrappers(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        _native.count("encoding", "o200k_base", "text", "rendered_text", '"prewarm"')
+
+    def test_sync_wrap_shares_unchanged_objects_and_does_not_patch_source(self):
+        source, tf = SyncChat(), Tokenfold()
+        wrapped = tf.wrap(source)
+        self.assertIs(type(wrapped), type(source))
+        args = chat_args()
+        edited = wrapped.copy().chat.completions.create(**args)
+        self.assertEqual(edited["messages"][2]["content"], PATCHED)
+        self.assertIs(edited["messages"][0], args["messages"][0])
+        self.assertIs(edited["messages"][1], args["messages"][1])
+        self.assertIs(edited["extra_headers"], args["extra_headers"])
+        self.assertEqual(source.chat.completions.create(**args)["messages"][2]["content"], ORIGINAL)
+        self.assertEqual(tf.stats().calls, 1)
+
+    def test_sync_over_cap_passes_original_and_records_skip(self):
+        source, tf = SyncChat(), Tokenfold()
+        args = chat_args("x" * (33 * 1024))
+        result = tf.wrap(source).chat.completions.create(**args)
+        self.assertIs(result["messages"], args["messages"])
+        self.assertEqual(tf.stats().skips["inline_cap"], 1)
+        self.assertEqual(len(source.sent), 1)
+
+    def test_rewrap_uses_the_new_client_once_and_local_fault_passes_through(self):
+        first, second, source = Tokenfold(), Tokenfold(), SyncChat()
+        args = chat_args()
+        wrapped = second.wrap(first.wrap(source))
+        self.assertEqual(wrapped.chat.completions.create(**args)["messages"][2]["content"], PATCHED)
+        self.assertEqual((first.stats().calls, second.stats().calls), (0, 1))
+        second.close()
+        kept = wrapped.chat.completions.create(**args)
+        self.assertIs(kept["messages"], args["messages"])
+        self.assertEqual(len(source.sent), 2)
+
+    def test_rejects_bad_options_and_unsafe_copies_before_send(self):
+        tf, source = Tokenfold(), SyncChat()
+        with self.assertRaises(InputError) as exc:
+            tf.wrap(source, target_tokens=1)
+        self.assertEqual(exc.exception.code, "bad_option")
+        with self.assertRaises(UnavailableError):
+            tf.wrap(source, fidelity="reversible")
+        with self.assertRaises(InputError) as exc:
+            tf.wrap(object())
+        self.assertEqual(exc.exception.code, "unknown_client")
+
+        shared = SyncChat()
+        shallow = SyncChat()
+        shallow.chat = shared.chat
+        shared.copy = lambda: shallow
+        with self.assertRaises(InputError):
+            tf.wrap(shared)
+        self.assertFalse(source.sent)
+
+    def test_async_over_cap_runs_preparation_off_the_calling_thread(self):
+        tf, source = Tokenfold(), AsyncChat()
+        native = tf._client
+        threads = []
+
+        class Spy:
+            def __getattr__(self, name):
+                return getattr(native, name)
+
+            def prepare_wrapper_json(self, wire):
+                threads.append(get_ident())
+                return native.prepare_wrapper_json(wire)
+
+        tf._client = Spy()
+        wrapped = tf.wrap(source, protocol="openai_chat")
+        args = chat_args("x" * (33 * 1024))
+
+        async def run():
+            loop_thread = get_ident()
+            pending = asyncio.create_task(wrapped.chat.completions.create(**args))
+            pending.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await pending
+            self.assertEqual((threads, source.sent), ([], []))
+            result = await wrapped.chat.completions.create(**args)
+            self.assertIs(result["messages"], args["messages"])
+            self.assertEqual(len(threads), 1)
+            self.assertNotEqual(threads[0], loop_thread)
+
+        asyncio.run(run())

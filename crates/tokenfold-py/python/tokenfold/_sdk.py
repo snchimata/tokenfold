@@ -39,6 +39,15 @@ class PrepareOptions(RequestOptions, total=False):
     format: Literal["auto", "json", "text"]
 
 
+class WrapOptions(TypedDict, total=False):
+    mode: Mode
+    fidelity: Fidelity
+    representation: Literal["json", "folded"]
+    compressors: list[str]
+    disable: list[str]
+    policy: Policy
+
+
 class TokenfoldError(Exception):
     def __init__(self, code: str, message: str, retryable: bool = False,
                  receipt: dict[str, JsonValue] | None = None) -> None:
@@ -152,6 +161,8 @@ class Tokenfold:
             if str(error) == "needs_store":  # The native constructor returns a code, not prose.
                 raise UnavailableError("needs_store", "this operation needs a store") from None
             raise InputError("bad_option", "invalid SDK client options") from None
+        self._wrap_skips: dict[str, int] = {}
+        self._wrap_lock = Lock()
 
     def prepare(self, value: JsonValue, **options: Unpack[PrepareOptions]) -> Decision[str]:
         source = _wire({"kind": "text", "text": value} if isinstance(value, str)
@@ -175,8 +186,24 @@ class Tokenfold:
     def retrieve_tool(protocol: Protocol) -> dict[str, JsonValue]:
         return retrieve_tool(protocol)
 
+    def wrap(self, client: T, *, protocol: Protocol | None = None, **options: Unpack[WrapOptions]) -> T:
+        from ._provider_wrap import wrap_client
+
+        wire = _wire(options, "bad_option")
+        _reply(self._client.validate_wrapper_options_json(f'{{"options":{wire}}}'))
+        return cast(T, wrap_client(client, protocol, wire, self._client, self._count_wrap_skip))
+
+    def _count_wrap_skip(self, reason: str) -> None:
+        with self._wrap_lock:
+            self._wrap_skips[reason] = self._wrap_skips.get(reason, 0) + 1
+
     def stats(self) -> Stats:
-        return Stats(**_reply(self._client.stats_json()))
+        stats = _reply(self._client.stats_json())
+        with self._wrap_lock:
+            stats["calls"] += sum(self._wrap_skips.values())
+            for reason, count in self._wrap_skips.items():
+                stats["skips"][reason] = stats["skips"].get(reason, 0) + count
+        return Stats(**stats)
 
     def close(self) -> None:
         self._client.close()
@@ -222,3 +249,7 @@ def retrieve_tool(protocol: Protocol) -> dict[str, JsonValue]:
 
 def stats() -> Stats:
     return _default_client().stats()
+
+
+def wrap(client: T, *, protocol: Protocol | None = None, **options: Unpack[WrapOptions]) -> T:
+    return _default_client().wrap(client, protocol=protocol, **options)

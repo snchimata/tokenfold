@@ -1,0 +1,277 @@
+"""Provider-native copy and path edits; neither the SDK transport nor policy lives here."""
+
+from asyncio import to_thread
+from functools import wraps
+from inspect import getattr_static, iscoroutinefunction, unwrap
+import json
+
+from ._sdk import InputError, _reply, _wire
+
+
+_INLINE_BYTES = 32 * 1024
+_ROUTES = {
+    "openai_chat": (("chat", "completions"), ("create",)),
+    "openai_responses": (("responses",), ("create",)),
+    "anthropic_messages": (("messages",), ("create", "stream")),
+}
+_COPY = "_tokenfold_original_copy"
+
+
+class _InlineCap(Exception):
+    pass
+
+
+class _Projection:
+    """Only keep Rust selector fields. Keep positional placeholders for opaque values."""
+
+    def __init__(self, cap):
+        self.remaining = cap
+
+    def spend(self, size):
+        if self.remaining is not None:
+            self.remaining -= size
+            if self.remaining < 0:
+                raise _InlineCap
+
+    def scalar(self, value):
+        if type(value) is str:
+            self.spend(len(value))
+            return value
+        return value if type(value) in (bool, int) else None
+
+    def fields(self, obj, *keys):
+        self.spend(len(keys) + 2)
+        return {key: self.scalar(obj[key]) for key in keys if key in obj} if type(obj) is dict else {}
+
+    def sequence(self, obj, project):
+        if type(obj) not in (list, tuple):
+            return None
+        self.spend(len(obj) + 2)
+        return [project(item) if type(item) is dict else None for item in obj]
+
+    def text_parts(self, value, kind):
+        if type(value) is str:
+            return self.scalar(value)
+
+        def project(part):
+            out = self.fields(part, "type")
+            if out.get("type") == kind and "text" in part:
+                out["text"] = self.scalar(part["text"])
+            return out
+
+        return self.sequence(value, project)
+
+    def chat(self, message):
+        out = self.fields(message, "role", "tool_call_id")
+        if out.get("role") == "tool":
+            out["content"] = self.scalar(message.get("content"))
+        if out.get("role") == "assistant" and "tool_calls" in message:
+            out["tool_calls"] = self.sequence(message["tool_calls"], lambda call: {
+                **self.fields(call, "id"), "function": self.fields(call.get("function"), "name"),
+            })
+        return out
+
+    def anthropic(self, message):
+        out = self.fields(message, "role")
+
+        def block(item):
+            fields = self.fields(item, "type", "id", "name", "tool_use_id", "is_error")
+            if out.get("role") == "user" and fields.get("type") == "tool_result":
+                fields["content"] = self.text_parts(item.get("content"), "text")
+            if "cache_control" in item:
+                fields["cache_control"] = self.fields(item["cache_control"], "type")
+            return fields
+
+        if "content" in message:
+            out["content"] = self.sequence(message["content"], block)
+        return out
+
+    def response(self, item):
+        out = self.fields(item, "type", "role", "call_id", "name", "namespace", "status")
+        if out.get("type") == "function_call_output":
+            out["output"] = self.text_parts(item.get("output"), "input_text")
+        return out
+
+    def tool(self, tool, nested=False):
+        out = self.fields(tool, "type", "name", "namespace")
+        if "function" in tool:
+            value = tool["function"]
+            out["function"] = self.fields(value, "name")
+            if type(value) is dict and "parameters" in value:
+                out["function"]["parameters"] = self.schema(value["parameters"])
+        for key in ("parameters", "input_schema"):
+            if key in tool:
+                out[key] = self.schema(tool[key])
+        if not nested and out.get("type") == "namespace" and "tools" in tool:
+            out["tools"] = self.sequence(tool["tools"], lambda item: self.tool(item, True))
+        return out
+
+    def schema(self, value):
+        out = self.fields(value, "type")
+        props = value.get("properties") if type(value) is dict else None
+        if type(props) is dict and "ref" in props:
+            out["properties"] = {"ref": self.fields(props["ref"], "type")}
+        return out
+
+    def request(self, protocol, kwargs):
+        out = self.fields(kwargs, "model", "previous_response_id")
+        if "conversation" in kwargs:
+            convo = kwargs["conversation"]
+            out["conversation"] = self.fields(convo, "id") if type(convo) is dict else self.scalar(convo)
+        if "tools" in kwargs:
+            out["tools"] = self.sequence(kwargs["tools"], self.tool)
+        if "tool_choice" in kwargs:
+            choice = kwargs["tool_choice"]
+            out["tool_choice"] = self.scalar(choice)
+            if type(choice) is dict:
+                out["tool_choice"] = self.fields(choice, "type", "name")
+                if "function" in choice:
+                    out["tool_choice"]["function"] = self.fields(choice["function"], "name")
+        if protocol == "openai_responses":
+            out["input"] = self.sequence(kwargs.get("input"), self.response)
+        else:
+            item = self.anthropic if protocol == "anthropic_messages" else self.chat
+            out["messages"] = self.sequence(kwargs.get("messages"), item)
+        return out
+
+
+def _apply(original, baseline, patches):
+    # Build the path tree once so every changed container is copied at most once.
+    edits = {}
+    for patch in patches:
+        path = patch["path"]
+        if not path.startswith("/"):
+            raise ValueError("invalid wrapper patch path")
+        node = edits
+        for part in path[1:].split("/"):
+            node = node.setdefault(part, {})
+        node[None] = patch["text"]
+
+    def copy(value, source, tree):
+        if None in tree:
+            if len(tree) != 1 or type(value) is not str or value != source:
+                raise ValueError("wrapper request changed before patch")
+            return tree[None]
+        if type(value) is dict and type(source) is dict:
+            result = value.copy()
+            for part, child in tree.items():
+                result[part] = copy(value[part], source[part], child)
+        elif type(value) in (list, tuple) and type(source) is list:
+            result = list(value)
+            for part, child in tree.items():
+                index = int(part)
+                if index < 0 or str(index) != part:
+                    raise ValueError("invalid wrapper patch index")
+                result[index] = copy(value[index], source[index], child)
+            if type(value) is tuple:
+                return tuple(result)
+        else:
+            raise ValueError("invalid wrapper patch path")
+        return result
+
+    return copy(original, baseline, edits) if edits else original
+
+
+def _method(method, protocol, options, native, skip):
+    def prepare(kwargs, cap):
+        try:
+            baseline = _Projection(cap).request(protocol, kwargs)
+            source = _wire(baseline)
+            if cap is not None and len(source.encode("utf-8")) > cap:
+                raise _InlineCap
+            wire = f'{{"protocol":"{protocol}","request":{json.dumps(source, ensure_ascii=False)},"options":{options}}}'
+        except _InlineCap:
+            raise
+        except Exception:
+            skip("unsupported_shape")
+            return kwargs
+        try:
+            patches = _reply(native.prepare_wrapper_json(wire))["patches"]
+            return _apply(kwargs, baseline, patches)
+        except Exception:
+            return kwargs
+
+    if iscoroutinefunction(unwrap(method)):
+        @wraps(method)
+        async def call(*args, **kwargs):
+            try:
+                prepared = prepare(kwargs, _INLINE_BYTES) if not args else kwargs
+            except _InlineCap:
+                prepared = await to_thread(prepare, kwargs, None)
+            return await method(*args, **prepared)
+    else:
+        @wraps(method)
+        def call(*args, **kwargs):
+            try:
+                prepared = prepare(kwargs, _INLINE_BYTES) if not args else kwargs
+            except _InlineCap:
+                skip("inline_cap")
+                prepared = kwargs
+            return method(*args, **prepared)
+    return call
+
+
+def _resource(client, path, get):
+    for part in path:
+        client = get(client, part, None)
+    return client
+
+
+def _unknown():
+    return InputError("unknown_client", "cannot safely copy a supported OpenAI or Anthropic client; use prepare_request")
+
+
+def wrap_client(source, protocol, options, native, skip):
+    if protocol is not None and (type(protocol) is not str or protocol not in _ROUTES):
+        raise InputError("bad_option", "unsupported wrapper protocol")
+    known = next((cls.__module__.split(".")[0] for cls in type(source).__mro__
+                  if cls.__module__.split(".")[0] in ("openai", "anthropic")), None)
+
+    def install(client, origin):
+        if type(client) is not type(origin) or client is origin:
+            raise _unknown()
+        edits = []
+        families = set()
+        for route, (path, methods) in _ROUTES.items():
+            family = route.split("_")[0]
+            if (known and family != known) or (protocol and route != protocol):
+                continue
+            item = _resource(client, path, getattr)
+            if not callable(getattr(item, "create", None)):
+                continue
+            old = _resource(origin, path, getattr_static)
+            if old is item or (not known and not callable(getattr_static(old, "create", None))):
+                raise _unknown()
+            families.add(family)
+            for attr in methods:
+                method = getattr(item, attr, None)
+                if callable(method):
+                    edits.append((item, attr, _method(method, route, options, native, skip)))
+        if len(families) != 1:
+            raise _unknown()
+        original_copy = getattr(client, "copy", None)
+        if not callable(original_copy):
+            raise _unknown()
+        for target, attr, method in edits:
+            setattr(target, attr, method)
+        setattr(client, _COPY, original_copy)
+
+        def copying(method):
+            @wraps(method)
+            def copied(*args, **kwargs):
+                return install(method(*args, **kwargs), client)
+            return copied
+
+        for name in ("copy", "with_options"):
+            method = getattr(client, name, None)
+            if callable(method):
+                setattr(client, name, copying(method))
+        return client
+
+    try:
+        copy = getattr(source, _COPY, None) or getattr(source, "copy", None)
+        if not callable(copy):
+            raise _unknown()
+        return install(copy(), source)
+    except Exception:
+        raise _unknown() from None
