@@ -978,8 +978,15 @@ fn handle_passthrough(
                     return error_response(500, "compression safety fallback failed");
                 }
             }
-            let builder =
+            let mut builder =
                 compression_builder(config, preset, target_tokens).preview(config.observe);
+            let namespace = retrieval_namespace_header(headers);
+            let allowed = authorized_namespaces_from_env();
+            if allowed.is_empty() || allowed.contains(&namespace) {
+                builder = builder
+                    .retrieval_namespace(namespace)
+                    .retrieval_store_handle(Arc::clone(&config.retrieval_store));
+            }
             if skip_reason.is_none()
                 && let Ok(policy) = builder.build()
             {

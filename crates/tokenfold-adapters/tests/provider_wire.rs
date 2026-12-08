@@ -308,6 +308,40 @@ fn retrieval_tool_results_stay_byte_exact() {
 }
 
 #[test]
+fn ordinary_sdk_tool_results_that_match_stored_originals_stay_byte_exact() {
+    use tokenfold_core::retrieval_store::RetrievalStore;
+
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold-provider-stored-guard-{}",
+        std::process::id()
+    ));
+    let content = serde_json::to_string_pretty(&reversible_rows()).unwrap();
+    let store = RetrievalStore::filesystem(root.join("retrieve"));
+    store.store(content.as_bytes(), "sdk", None).unwrap();
+    let fixture = &FIXTURES[0];
+    let protocol = "openai_chat";
+    let body = catalog_prefix(
+        &fixture.render("queue-1", "queue-1", &fixture.wire(&content)),
+        &retrieve_catalog(protocol),
+    );
+    let decision = native_wire(&reversible_wire(
+        protocol,
+        &body,
+        &json!({"namespace":"sdk","data_dir":root}),
+    ));
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(
+        decision["output"].as_str() == Some(&body),
+        "a stored result was rewritten"
+    );
+    assert_eq!(
+        decision["receipt"]["units"][0]["skip_reason"],
+        "stored_original"
+    );
+    assert!(decision["receipt"]["retrieval"].is_null());
+}
+
+#[test]
 fn unresolved_responses_output_stays_inline_with_a_retrieval_tool() {
     let root = std::env::temp_dir().join(format!(
         "tokenfold-sdk-unknown-retrieve-reply-{}",

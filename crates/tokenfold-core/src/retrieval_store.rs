@@ -34,6 +34,8 @@ pub use restore::{MarkerKind, ResolvedMarkers, resolve_markers};
 pub const DEFAULT_TTL_SECONDS: u64 = 604_800;
 /// How long GC keeps only a hash/namespace and an expiry timestamp after deleting the original.
 pub const EXPIRY_RECORD_TTL_SECONDS: u64 = 604_800;
+const STORE_LOCK: &str = ".tokenfold.lock";
+const PROBE_META_LIMIT: u64 = 64 * 1024;
 
 /// One retrieval marker's worth of metadata, in the documented marker grammar:
 /// `[tokenfold:retrieve hash=<hex> alg=sha256 namespace=<ns> bytes=<n> ttl=<seconds>]`.
@@ -536,6 +538,90 @@ impl RetrievalStore {
     pub fn retrieve(&self, hash: &str, namespace: &str) -> RetrievalOutcome {
         self.retrieve_original(hash, namespace, None, false)
             .map(|entry| entry.bytes)
+    }
+
+    /// Check an exact content match in a trusted namespace, without reading any original bytes.
+    /// `None` means the result was inconclusive; the caller should leave the candidate inline.
+    pub(crate) fn contains_live_original(
+        &self,
+        namespace: &str,
+        bytes: &[u8],
+        mut expired: impl FnMut() -> bool,
+    ) -> Option<bool> {
+        if !is_safe_path_component(namespace) || expired() {
+            return None;
+        }
+        let mut hash = || {
+            let mut digest = Sha256::new();
+            for chunk in bytes.chunks(16 * 1024) {
+                if expired() {
+                    return None;
+                }
+                digest.update(chunk);
+            }
+            Some(format!("{:x}", digest.finalize()))
+        };
+        match self {
+            Self::Memory(map) => {
+                let guard = map.try_lock().ok()?;
+                if guard.is_empty() {
+                    return Some(false);
+                }
+                let key = (namespace.to_owned(), hash()?);
+                Some(guard.get(&key).is_some_and(|entry| {
+                    entry.meta.expired_removed_at.is_none()
+                        && !is_removable(&entry.meta, now_unix())
+                        && entry.bytes.len() == bytes.len()
+                }))
+            }
+            Self::Filesystem { root } => {
+                let dir = root.join(namespace);
+                if !probe_metadata(&dir).ok()?.is_some_and(|meta| meta.is_dir()) {
+                    return Some(false);
+                }
+                let hash = hash()?;
+                let meta_path = dir.join(format!("{hash}.meta.json"));
+                let Some(metadata) = probe_metadata(&meta_path).ok()? else {
+                    return Some(false);
+                };
+                if !has_exact_namespace_entry(root, namespace) {
+                    return Some(false);
+                }
+                if !metadata.is_file() || metadata.len() > PROBE_META_LIMIT {
+                    return None;
+                }
+                let _lock = match File::open(root.join(STORE_LOCK)) {
+                    Ok(lock) => {
+                        lock.try_lock_shared().ok()?;
+                        Some(lock)
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(_) => return None,
+                };
+                if expired() {
+                    return None;
+                }
+                let mut encoded = Vec::new();
+                File::open(meta_path)
+                    .ok()?
+                    .take(PROBE_META_LIMIT + 1)
+                    .read_to_end(&mut encoded)
+                    .ok()?;
+                if encoded.len() as u64 > PROBE_META_LIMIT {
+                    return None;
+                }
+                let meta: EntryMeta = serde_json::from_slice(&encoded).ok()?;
+                if meta.expired_removed_at.is_some() || is_removable(&meta, now_unix()) {
+                    return Some(false);
+                }
+                let data = probe_metadata(&dir.join(format!("{hash}.bin"))).ok()?;
+                Some(
+                    meta.bytes == bytes.len()
+                        && data
+                            .is_some_and(|file| file.is_file() && file.len() == bytes.len() as u64),
+                )
+            }
+        }
     }
 
     fn retrieve_original(
@@ -1084,7 +1170,22 @@ fn open_store_lock(root: &Path) -> Result<File, TokenFoldError> {
         .write(true)
         .create(true)
         .truncate(false)
-        .open(root.join(".tokenfold.lock"))?)
+        .open(root.join(STORE_LOCK))?)
+}
+
+fn probe_metadata(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1396,6 +1497,61 @@ pub fn default_store_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn original_probe_checks_exact_bytes_namespace_expiry_and_leases() {
+        let root = temp_root("original_probe");
+        for store in [RetrievalStore::memory(), RetrievalStore::filesystem(&root)] {
+            let original = b"row with exact trailing space ";
+            let marker = store.store(original, "sdk", Some(0)).unwrap();
+            let probe = |namespace, bytes| store.contains_live_original(namespace, bytes, || false);
+            assert_eq!(probe("sdk", original), Some(false));
+            store
+                .acquire_lease(&marker.hash, "sdk", "test", 60)
+                .unwrap();
+            assert_eq!(probe("sdk", original), Some(true));
+            assert_eq!(probe("other", original), Some(false));
+            assert_eq!(probe("SDK", original), Some(false));
+            assert_eq!(probe("sdk", b"row with exact trailing space"), Some(false));
+            assert_eq!(store.contains_live_original("sdk", original, || true), None);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn filesystem_original_probe_handles_contention_and_never_creates_a_lock() {
+        let root = temp_root("original_probe_readonly");
+        let store = RetrievalStore::filesystem(&root);
+        let bytes = b"recover this exact original";
+        let probe = || store.contains_live_original("sdk", bytes, || false);
+        assert_eq!(probe(), Some(false));
+        assert!(!root.exists());
+
+        let marker = store.store(bytes, "sdk", None).unwrap();
+        let lock = lock_store(&root).unwrap();
+        assert_eq!(probe(), None);
+        drop(lock);
+        assert_eq!(probe(), Some(true));
+
+        let legacy = root.join("sdk").join(format!("{}.meta.json", marker.hash));
+        std::fs::write(
+            &legacy,
+            serde_json::json!({
+                "stored_at_unix": now_unix(), "ttl_seconds": null, "bytes": bytes.len()
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let lock = root.join(STORE_LOCK);
+        std::fs::remove_file(&lock).unwrap();
+        assert_eq!(probe(), Some(true));
+        assert!(!lock.exists());
+
+        std::fs::write(legacy, b"bad metadata").unwrap();
+        assert_eq!(probe(), None);
+        assert!(!lock.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn json_marker(hash: &str, namespace: &str) -> serde_json::Value {
         serde_json::json!({"$tf_ref":{"hash":hash,"alg":"sha256","namespace":namespace}})

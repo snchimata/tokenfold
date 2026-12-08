@@ -1492,6 +1492,15 @@ fn splice_unit(
         candidate.extend_from_slice(wire);
         return Ok(UnitEdit::Inline("retrieve_loop_guard"));
     }
+    if item.role == "tool"
+        && let Some(reason) = compression.original_rewrite_guard(item.content.as_bytes(), &expired)
+    {
+        if expired() {
+            return Err("deadline".into());
+        }
+        candidate.extend_from_slice(wire);
+        return Ok(UnitEdit::Inline(reason));
+    }
     if item.object {
         let Some(replacement) = compress_result(
             item.content,

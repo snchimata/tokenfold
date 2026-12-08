@@ -233,6 +233,23 @@ pub enum TaskScope {
 }
 
 impl CompressionPolicy {
+    /// Optional C43 guard: only an explicitly supplied, authorized store handle may be probed.
+    pub fn original_rewrite_guard(
+        &self,
+        bytes: &[u8],
+        expired: impl FnMut() -> bool,
+    ) -> Option<&'static str> {
+        let store = self.retrieval_store_handle.as_ref()?;
+        match store
+            .0
+            .contains_live_original(&self.retrieval_namespace, bytes, expired)
+        {
+            Some(true) => Some("stored_original"),
+            Some(false) => None,
+            None => Some("retrieval_probe_unavailable"),
+        }
+    }
+
     pub(crate) fn open_retrieval_store(&self) -> Result<Arc<RetrievalStore>, TokenFoldError> {
         if let Some(store) = &self.retrieval_store_handle {
             return Ok(Arc::clone(&store.0));

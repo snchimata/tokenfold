@@ -211,6 +211,40 @@ fn reversible_sdk_publishes_only_markers_that_restore() {
 }
 
 #[test]
+fn sdk_keeps_exact_bytes_already_in_the_clients_store() {
+    use serde_json::json;
+    use tokenfold_core::retrieval_store::RetrievalStore;
+
+    let root =
+        std::env::temp_dir().join(format!("tokenfold-sdk-stored-guard-{}", std::process::id()));
+    let text = serde_json::to_string_pretty(&reversible_fixture()).unwrap();
+    let store = RetrievalStore::filesystem(root.join("retrieve"));
+    store.store(text.as_bytes(), "sdk", None).unwrap();
+    let call = json!({"input":{"kind":"text","text":text},
+        "store":{"namespace":"sdk","data_dir":root},
+        "options":{"fidelity":"reversible","policy":{"keep_ratio":0.4}}});
+    let kept = prepare_wire(&call);
+    let mut other = call.clone();
+    other["store"]["namespace"] = json!("other");
+    other["options"]["mode"] = json!("observe");
+    let preview = prepare_wire(&other);
+    let mut hard = call;
+    hard["options"]["target_tokens"] = json!(1);
+    hard["options"]["require_target"] = json!(true);
+    let refused = prepare_wire(&hard);
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(
+        kept["output"].as_str() == Some(&text),
+        "a stored original was rewritten"
+    );
+    assert_eq!(kept["reason"], "stored_original");
+    assert!(kept["receipt"]["retrieval"].is_null());
+    assert!(preview["would_save"].as_u64().unwrap() > 0);
+    assert_eq!(refused["error"]["code"], "unmet");
+    assert!(refused.get("output").is_none());
+}
+
+#[test]
 fn reversible_sdk_does_not_open_the_store_on_preview_refusal_or_secret() {
     use serde_json::json;
 

@@ -124,3 +124,9 @@ def test_private_reversible_prepare_publishes_restorable_markers(tmp_path):
     follow_up = json.loads(_native._sdk_prepare_request_json(json.dumps(provider_call)))
     assert follow_up["output"] == provider_call["request"]
     assert follow_up["receipt"]["units"][-1]["skip_reason"] == "retrieve_loop_guard"
+
+    body["messages"][-2]["tool_calls"][0]["function"]["name"] = "queue"
+    provider_call["request"] = json.dumps(body)
+    by_hash = json.loads(_native._sdk_prepare_request_json(json.dumps(provider_call)))
+    assert by_hash["output"] == provider_call["request"]
+    assert by_hash["receipt"]["units"][-1]["skip_reason"] == "stored_original"

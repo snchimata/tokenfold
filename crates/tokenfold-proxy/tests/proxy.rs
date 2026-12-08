@@ -1510,6 +1510,49 @@ fn enabling_observations_shrinks_only_the_tool_result() {
 }
 
 #[test]
+fn observation_guard_only_probes_an_authorized_store_namespace() {
+    let root = unique_temp_path("observation_stored_guard");
+    let store = tokenfold_core::retrieval_store::RetrievalStore::filesystem(&root);
+    let body = chat_with_one_tool_result();
+    let content = body["messages"][2]["content"].as_str().unwrap();
+    for namespace in ["mine", "other"] {
+        store.store(content.as_bytes(), namespace, None).unwrap();
+    }
+    let raw = body.to_string();
+    let mut outputs = Vec::new();
+    for namespace in ["mine", "other"] {
+        let (upstream, received) = spawn_echo_upstream();
+        let proxy = ProxyProcess::start_with_env(
+            &format!("http://{upstream}"),
+            &[
+                "--observations",
+                "--representation",
+                "folded",
+                "--retrieval-store-path",
+                root.to_str().unwrap(),
+            ],
+            &[("TOKENFOLD_RETRIEVAL_AUTHORIZED_NAMESPACES", "mine")],
+        );
+        let response = ureq::post(proxy.url("/v1/chat/completions"))
+            .header("Content-Type", "application/json")
+            .header("X-TokenFold-Retrieve-Store", namespace)
+            .send(raw.as_bytes())
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        outputs.push(received.lock().unwrap().clone());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(
+        outputs[0] == raw.as_bytes(),
+        "authorized stored result was rewritten"
+    );
+    assert!(
+        outputs[1].len() < raw.len(),
+        "unauthorized lookup affected compression"
+    );
+}
+
+#[test]
 fn observations_keep_compact_json_tool_results_readable_by_default() {
     let (upstream, received) = spawn_echo_upstream();
     let proxy = ProxyProcess::start(&format!("http://{upstream}"), &["--observations"]);

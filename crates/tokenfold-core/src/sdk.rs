@@ -1,5 +1,6 @@
 //! Internal native wire contract for 0.7 bindings. The Fit API remains independent.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -191,11 +192,11 @@ fn effective_mode(requested: SupportMode) -> (SupportMode, bool) {
 fn prepare_policy(
     options: &PrepareOptions,
     mode: SupportMode,
-    namespace: Option<&str>,
+    store: Option<&(String, Arc<RetrievalStore>)>,
 ) -> Result<CompressionPolicy, ErrorData> {
     let bad_option = |_| ErrorData::new(Code::BadOption);
     match options.fidelity {
-        Fidelity::Reversible if namespace.is_none() => {
+        Fidelity::Reversible if store.is_none() => {
             return Err(ErrorData::new(Code::NeedsStore));
         }
         Fidelity::Lossy => return Err(ErrorData::new(Code::BadOption)),
@@ -215,18 +216,20 @@ fn prepare_policy(
     if let Some(deadline) = options.policy.deadline_ms {
         builder = builder.deadline_ms(deadline);
     }
+    if let Some((namespace, store)) = store {
+        builder = builder
+            .retrieval_namespace(namespace)
+            .retrieval_store_handle(Arc::clone(store));
+    }
     if options.fidelity == Fidelity::Reversible
-        && let Some(namespace) = namespace
+        && (options.target_tokens.is_some() || options.policy.keep_ratio.is_some())
     {
-        builder = builder.retrieval_namespace(namespace);
-        if options.target_tokens.is_some() || options.policy.keep_ratio.is_some() {
-            builder = builder.pruning(PruningPolicy {
-                keep_ratio: options.policy.keep_ratio,
-                retrieval_namespace: None,
-                preserve_paths: Vec::new(),
-                retrieval_store: None,
-            });
-        }
+        builder = builder.pruning(PruningPolicy {
+            keep_ratio: options.policy.keep_ratio,
+            retrieval_namespace: None,
+            preserve_paths: Vec::new(),
+            retrieval_store: None,
+        });
     }
     if let Some(allowed) = &options.compressors {
         builder = builder.restrict_compressors(allowed).map_err(bad_option)?;
@@ -250,7 +253,7 @@ struct Draft {
 
 struct Publication {
     originals: Vec<json_prune::DroppedItem>,
-    store: RetrievalStore,
+    store: Arc<RetrievalStore>,
     start: Instant,
 }
 
@@ -314,12 +317,9 @@ fn prepare(call: PrepareCall, stepped: bool) -> Result<Draft, ErrorData> {
     let store = store
         .map(restore::StoreOptions::resolve)
         .transpose()
-        .map_err(ErrorData::new)?;
-    let policy = prepare_policy(
-        &options,
-        mode,
-        store.as_ref().map(|(namespace, _)| namespace.as_str()),
-    )?;
+        .map_err(ErrorData::new)?
+        .map(|(namespace, store)| (namespace, Arc::new(store)));
+    let policy = prepare_policy(&options, mode, store.as_ref())?;
     let (text, typed) = match input {
         PrepareInput::Text { text } => (text, false),
         PrepareInput::Json { value } => {
@@ -354,8 +354,26 @@ fn prepare(call: PrepareCall, stepped: bool) -> Result<Draft, ErrorData> {
         } else {
             None
         };
+    let skip = reversible_skip.or_else(|| {
+        if mode == SupportMode::Passthrough {
+            return None;
+        }
+        let expired = || {
+            policy
+                .deadline_ms
+                .is_some_and(|ms| start.elapsed() >= Duration::from_millis(ms))
+        };
+        let reason = policy.original_rewrite_guard(text.as_bytes(), expired)?;
+        // Non-reversible SDK preparation still owns its existing mandatory redaction.
+        if options.fidelity != Fidelity::Reversible
+            && crate::transforms::redaction::contains_secret(text.as_bytes())
+        {
+            return None;
+        }
+        Some(if expired() { "deadline" } else { reason })
+    });
     let mut originals = Vec::new();
-    let (rendered, report) = if mode == SupportMode::Passthrough || reversible_skip.is_some() {
+    let (rendered, report) = if mode == SupportMode::Passthrough || skip.is_some() {
         let estimator = crate::token_estimator::configured_estimator();
         let bytes = text.as_bytes();
         let mut info = estimator.info();
@@ -365,7 +383,7 @@ fn prepare(call: PrepareCall, stepped: bool) -> Result<Draft, ErrorData> {
         {
             info = crate::token_estimator::for_json_request(info, format, &json);
         }
-        let reason = reversible_skip.unwrap_or(if off { "env_off" } else { "passthrough" });
+        let reason = skip.unwrap_or(if off { "env_off" } else { "passthrough" });
         (
             None,
             baseline_receipt(
@@ -684,12 +702,9 @@ fn plan_provider(
     let store = store
         .map(restore::StoreOptions::resolve)
         .transpose()
-        .map_err(ErrorData::new)?;
-    let policy = prepare_policy(
-        &options,
-        mode,
-        store.as_ref().map(|(namespace, _)| namespace.as_str()),
-    )?;
+        .map_err(ErrorData::new)?
+        .map(|(namespace, store)| (namespace, Arc::new(store)));
+    let policy = prepare_policy(&options, mode, store.as_ref())?;
     let preparation =
         adapter(&protocol, request.as_bytes(), &policy, mode, stepped).map_err(|error| {
             ErrorData::new(match error {

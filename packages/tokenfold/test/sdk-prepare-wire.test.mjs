@@ -148,6 +148,15 @@ test('private reversible prepare publishes restorable markers', async () => {
     })));
     assert.equal(guarded.output, followUp);
     assert.equal(guarded.receipt.units.at(-1).skip_reason, 'retrieve_loop_guard');
+
+    body.messages.at(-2).tool_calls[0].function.name = 'queue';
+    const unnamedReplay = JSON.stringify(body);
+    const byHash = JSON.parse(await native()._sdkPrepareRequestJson(JSON.stringify({
+      protocol: 'openai_chat', request: unnamedReplay, store: requestStore,
+      options: {fidelity: 'reversible', policy: {keep_ratio: 0.4}},
+    })));
+    assert.equal(byHash.output, unnamedReplay);
+    assert.equal(byHash.receipt.units.at(-1).skip_reason, 'stored_original');
   } finally {
     rmSync(dataDir, {recursive: true});
   }
