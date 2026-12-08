@@ -72,7 +72,8 @@ pub fn parse_json_checked(
     read_json_checked(input, expired)
 }
 
-pub(crate) fn read_json_checked<T: serde::de::DeserializeOwned>(
+#[doc(hidden)]
+pub fn read_json_checked<T: serde::de::DeserializeOwned>(
     input: &[u8],
     mut expired: impl FnMut() -> bool,
 ) -> serde_json::Result<Option<T>> {
@@ -102,18 +103,31 @@ pub(crate) fn read_json_checked<T: serde::de::DeserializeOwned>(
 
 pub(crate) fn write_json_checked(
     value: &serde_json::Value,
+    expired: impl FnMut() -> bool,
+) -> serde_json::Result<Option<Vec<u8>>> {
+    write_json_limited_checked(value, usize::MAX, expired)
+}
+
+/// Serialize without retaining bytes past the size or time limit.
+pub(crate) fn write_json_limited_checked(
+    value: &impl serde::Serialize,
+    max_bytes: usize,
     mut expired: impl FnMut() -> bool,
 ) -> serde_json::Result<Option<Vec<u8>>> {
     let mut writer = CheckedWriter {
         bytes: Vec::new(),
         until_poll: 0,
+        limit: max_bytes,
         expired: &mut expired,
     };
     let result = serde_json::to_writer(&mut writer, value);
     if (writer.expired)()
-        || result
-            .as_ref()
-            .is_err_and(|error| error.io_error_kind() == Some(io::ErrorKind::TimedOut))
+        || result.as_ref().is_err_and(|error| {
+            matches!(
+                error.io_error_kind(),
+                Some(io::ErrorKind::TimedOut | io::ErrorKind::FileTooLarge)
+            )
+        })
     {
         return Ok(None);
     }
@@ -125,33 +139,7 @@ pub(crate) fn write_json_limited(
     value: &impl serde::Serialize,
     max_bytes: usize,
 ) -> serde_json::Result<Option<Vec<u8>>> {
-    struct LimitedWriter {
-        bytes: Vec<u8>,
-        limit: usize,
-    }
-
-    impl Write for LimitedWriter {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            if buf.len() > self.limit - self.bytes.len() {
-                return Err(io::ErrorKind::FileTooLarge.into());
-            }
-            self.bytes.write(buf)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let mut writer = LimitedWriter {
-        bytes: Vec::new(),
-        limit: max_bytes,
-    };
-    match serde_json::to_writer(&mut writer, value) {
-        Ok(()) => Ok(Some(writer.bytes)),
-        Err(error) if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) => Ok(None),
-        Err(error) => Err(error),
-    }
+    write_json_limited_checked(value, max_bytes, || false)
 }
 
 struct CheckedReader<'a, F> {
@@ -178,11 +166,15 @@ impl<F: FnMut() -> bool> Read for CheckedReader<'_, F> {
 struct CheckedWriter<F> {
     bytes: Vec<u8>,
     until_poll: usize,
+    limit: usize,
     expired: F,
 }
 
 impl<F: FnMut() -> bool> Write for CheckedWriter<F> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > self.limit - self.bytes.len() {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
         if self.until_poll == 0 {
             if (self.expired)() {
                 return Err(io::ErrorKind::TimedOut.into());
@@ -255,6 +247,7 @@ mod tests {
         let mut writer = CheckedWriter {
             bytes: Vec::new(),
             until_poll: 0,
+            limit: usize::MAX,
             expired: || {
                 polls += 1;
                 polls > 1

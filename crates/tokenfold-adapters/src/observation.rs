@@ -1585,18 +1585,47 @@ fn splice_unit(
         else {
             return Err("selected observation object did not compress".into());
         };
-        let expected = minify_json(wire).map_err(|_| "observation object is invalid JSON")?;
-        if expected != replacement.as_bytes() {
+        let proven = if compression.deadline_ms.is_some() {
+            tokenfold_core::safety::json_matches_minified_checked(
+                wire,
+                replacement.as_bytes(),
+                &expired,
+            )
+        } else {
+            minify_json(wire).map_err(|_| "observation object is invalid JSON")?
+                == replacement.as_bytes()
+        };
+        if expired() {
+            return Err("deadline".into());
+        }
+        if !proven {
             return Err("observation object changed beyond whitespace".into());
         }
         candidate.extend_from_slice(replacement.as_bytes());
         return Ok(UnitEdit::Lossless("json_whitespace_only"));
     }
-    if serde_json::from_slice::<String>(wire).ok().as_deref() != Some(item.content) {
-        return Err("selected observation does not match its wire value".into());
-    }
+    let decoded = if compression.deadline_ms.is_some() {
+        tokenfold_core::transforms::json::read_json_checked::<String>(wire, &expired)
+    } else {
+        serde_json::from_slice::<String>(wire).map(Some)
+    };
+    let same = decoded.ok().flatten().is_some_and(|value| {
+        if compression.deadline_ms.is_some() {
+            value.len() == item.content.len()
+                && value
+                    .as_bytes()
+                    .chunks(4096)
+                    .zip(item.content.as_bytes().chunks(4096))
+                    .all(|(a, b)| !expired() && a == b)
+        } else {
+            value == item.content
+        }
+    });
     if expired() {
         return Err("deadline".into());
+    }
+    if !same {
+        return Err("selected observation does not match its wire value".into());
     }
     let sdk_tool = sdk.is_some() && item.role_format.is_none();
     if let Some(sdk) = sdk.filter(|_| sdk_tool) {
@@ -1627,11 +1656,20 @@ fn splice_unit(
     let policy = role_policy
         .filter(|_| item.role_format.is_some())
         .unwrap_or(compression);
-    let Some(replacement) = compress_result(item.content, format, policy, start, estimator)?
-        .filter(|replacement| {
-            proves_role_replacement(item.content, replacement, format, policy.representation)
-        })
-    else {
+    let replacement =
+        compress_result(item.content, format, policy, start, estimator)?.filter(|replacement| {
+            proves_role_replacement(
+                item.content,
+                replacement,
+                format,
+                policy.representation,
+                policy.deadline_ms.map(|_| &expired as &dyn Fn() -> bool),
+            )
+        });
+    if expired() {
+        return Err("deadline".into());
+    }
+    let Some(replacement) = replacement else {
         if item.role_format.is_none() && !sdk_tool {
             return Err("selected tool result did not compress or round-trip".into());
         }
@@ -1693,8 +1731,24 @@ fn proves_role_replacement(
     replacement: &str,
     format: InputFormat,
     representation: Option<Representation>,
+    expired: Option<&dyn Fn() -> bool>,
 ) -> bool {
     if format == InputFormat::Json {
+        if let Some(check) = expired {
+            return if representation == Some(Representation::Json) {
+                tokenfold_core::safety::json_matches_minified_checked(
+                    original.as_bytes(),
+                    replacement.as_bytes(),
+                    check,
+                )
+            } else {
+                tokenfold_core::codec::json_roundtrip_checked(
+                    original.as_bytes(),
+                    replacement.as_bytes(),
+                    check,
+                )
+            };
+        }
         if representation == Some(Representation::Json) {
             return minify_json(original.as_bytes())
                 .is_ok_and(|expected| expected == replacement.as_bytes());
@@ -1713,6 +1767,45 @@ fn proves_role_replacement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_object_splice_is_not_written_when_its_unit_proof_expires() {
+        let body = format!(
+            "{{ \"rows\" : [ {} ] }}",
+            format!("{}, ", r#"{ "state" : "ready", "id" : 9 }"#).repeat(4096)
+                + r#"{ "state" : "ready", "id" : 10 }"#
+        );
+        let item = Eligible {
+            wire: &body,
+            content: &body,
+            object: true,
+            role_format: None,
+            path: "/contents/0/parts/0/functionResponse/response".into(),
+            role: "tool",
+            tool: Some("fixture"),
+        };
+        let policy = CompressionPolicy::builder()
+            .representation(Representation::Json)
+            .deadline_ms(5000)
+            .build()
+            .unwrap();
+        let checks = std::cell::Cell::new(0);
+        let mut output = Vec::new();
+        let result = splice_unit(
+            &item,
+            (&policy, None, None),
+            Instant::now(),
+            || {
+                checks.set(checks.get() + 1);
+                checks.get() >= 10
+            },
+            &mut output,
+            &mut Vec::new(),
+            &ByteHeuristicEstimator,
+        );
+        assert_eq!(result.err().as_deref(), Some("deadline"));
+        assert!(output.is_empty());
+    }
 
     #[test]
     fn candidate_is_not_released_when_final_envelope_verification_expires() {
@@ -1746,6 +1839,8 @@ mod tests {
                 tool: (role == "tool").then_some("lookup"),
             }];
             let checks = Cell::new(0);
+            // Let the small unit proof finish; expire while reading the large envelope.
+            let cutoff = 30;
             let result = build_candidate(
                 AdapterFormat::OpenAiChat,
                 body.as_bytes(),
@@ -1754,12 +1849,12 @@ mod tests {
                 Instant::now(),
                 || {
                     checks.set(checks.get() + 1);
-                    checks.get() >= 12
+                    checks.get() >= cutoff
                 },
                 (&ByteHeuristicEstimator, &mut UnitReceipts::default(), None),
             );
             assert_eq!(result.err().as_deref(), Some("deadline"), "{role}");
-            assert!((12..=15).contains(&checks.get()), "{role}");
+            assert!((cutoff..=cutoff + 3).contains(&checks.get()), "{role}");
         }
     }
 

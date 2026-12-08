@@ -84,11 +84,21 @@ pub(crate) fn undict_json_limited(
     value: &Value,
     max_bytes: usize,
 ) -> serde_json::Result<Option<Vec<u8>>> {
+    undict_json_limited_checked(value, max_bytes, || false)
+}
+
+pub(crate) fn undict_json_limited_checked(
+    value: &Value,
+    max_bytes: usize,
+    expired: impl FnMut() -> bool,
+) -> serde_json::Result<Option<Vec<u8>>> {
+    use super::json::write_json_limited_checked;
+
     match as_wrapper(value) {
         Some((dict, data)) => {
-            super::json::write_json_limited(&Expanded { value: data, dict }, max_bytes)
+            write_json_limited_checked(&Expanded { value: data, dict }, max_bytes, expired)
         }
-        None => super::json::write_json_limited(value, max_bytes),
+        None => write_json_limited_checked(value, max_bytes, expired),
     }
 }
 

@@ -144,6 +144,41 @@ fn decode_json(input: &[u8]) -> Result<Vec<u8>, TokenFoldError> {
         .map_err(|e| TokenFoldError::InvalidInput(format!("invalid Tokenfold JSON frame: {e}")))
 }
 
+/// Prove the JSON wire inverse without expanding past the supplied original or deadline.
+#[doc(hidden)]
+pub fn json_roundtrip_checked(
+    original: &[u8],
+    replacement: &[u8],
+    mut expired: impl FnMut() -> bool,
+) -> bool {
+    if replacement.len() > original.len() {
+        return false;
+    }
+    let Ok(Some(value)) = crate::safety::parse_unambiguous_json_checked(replacement, &mut expired)
+    else {
+        return false;
+    };
+    let decoded = match contains_folded_frame_checked(&value, &mut expired) {
+        Some(false) => crate::transforms::json::strip_whitespace(replacement, &mut expired),
+        Some(true) => {
+            // The public decoder removes dictionary framing before unfolding columns.
+            let Ok(Some(undicted)) =
+                json_dict::undict_json_limited_checked(&value, original.len(), &mut expired)
+            else {
+                return false;
+            };
+            drop(value);
+            json_fold::unfold_json_limited_checked(&undicted, original.len(), &mut expired)
+                .ok()
+                .flatten()
+        }
+        None => return false,
+    };
+    decoded.is_some_and(|bytes| {
+        crate::safety::json_matches_minified_checked(original, &bytes, expired)
+    })
+}
+
 /// Detect input that already uses our framing before trying to verify a new fold.
 pub(crate) fn contains_folded_frame(value: &Value) -> bool {
     contains_folded_frame_checked(value, &mut || false).expect("unbounded scan cannot expire")
@@ -215,6 +250,56 @@ fn detect_decode_format(input: &[u8]) -> Result<DecodeFormat, TokenFoldError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_json_inverse_matches_public_decode_for_composed_frames() {
+        let rows = (0..30)
+            .map(|i| {
+                serde_json::json!({
+                    "record_identifier": u64::MAX - i,
+                    "repeated_context_field": "protected field contents keep digits and case".repeat(4)
+                })
+            })
+            .collect::<Vec<_>>();
+        let original = serde_json::to_vec_pretty(&rows).unwrap();
+        let expected = serde_json::to_vec(&rows).unwrap();
+        let folded = json_fold::fold_json(&original).unwrap();
+        let composed = json_dict::dict_json(&folded).unwrap();
+        assert!(folded.windows(11).any(|part| part == b"__tf_cols__"));
+        assert!(composed.windows(11).any(|part| part == b"__tf_dict__"));
+        for candidate in [&expected, &folded, &composed] {
+            assert_eq!(decode(candidate, DecodeFormat::Json).unwrap(), expected);
+            assert!(json_roundtrip_checked(&original, candidate, || false));
+            assert!(!json_roundtrip_checked(b"[]", candidate, || false));
+        }
+        let mut checks = 0;
+        assert!(!json_roundtrip_checked(&original, &composed, || {
+            checks += 1;
+            checks >= 50
+        }));
+        assert!(checks >= 50);
+    }
+
+    #[test]
+    fn bounded_json_inverse_never_relabels_changed_literals_as_lossless() {
+        assert!(json_roundtrip_checked(
+            br#"{ "s" : "\u0061", "n": 1e+03 }"#,
+            br#"{"s":"\u0061","n":1e+03}"#,
+            || false
+        ));
+        for modified in [
+            br#"{"s":"a","n":1e+03}"#.as_slice(),
+            br#"{"s":"\u0061","n":1000}"#,
+            br#"{"s":"\u0061","n":1e+03,"n":1e+03}"#,
+            br#"{"s":"\u0061","n":1e+03"#,
+        ] {
+            assert!(!json_roundtrip_checked(
+                br#"{ "s" : "\u0061", "n": 1e+03 }"#,
+                modified,
+                || false
+            ));
+        }
+    }
 
     #[test]
     fn growing_toon_is_refused_without_starting_decode() {

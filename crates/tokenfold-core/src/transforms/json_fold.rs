@@ -90,53 +90,85 @@ pub(crate) fn unfold_json_limited(
     max_bytes: usize,
 ) -> serde_json::Result<Option<Vec<u8>>> {
     let value = serde_json::from_slice(input)?;
-    super::json::write_json_limited(&Unfolded(&value), max_bytes)
+    super::json::write_json_limited(&Unfolded(&value, &|| false), max_bytes)
 }
 
-struct Unfolded<'a>(&'a Value);
+pub(crate) fn unfold_json_limited_checked(
+    input: &[u8],
+    max_bytes: usize,
+    mut expired: impl FnMut() -> bool,
+) -> serde_json::Result<Option<Vec<u8>>> {
+    let Some(value) = super::json::parse_json_checked(input, &mut expired)? else {
+        return Ok(None);
+    };
+    let clock = std::cell::RefCell::new(expired);
+    let check = || (clock.borrow_mut())();
+    super::json::write_json_limited_checked(&Unfolded(&value, &check), max_bytes, &check)
+}
+
+struct Unfolded<'a>(&'a Value, &'a dyn Fn() -> bool);
 
 impl Serialize for Unfolded<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error as _;
+
+        let expired = self.1;
+        if expired() {
+            return Err(S::Error::custom("column decode deadline"));
+        }
         match self.0 {
             Value::Object(fields) => {
                 if let Some((cols, rows)) = frame_parts(fields)
-                    && rows
+                    && rows.iter().all(|row| {
+                        !expired() && row.as_array().is_some_and(|v| v.len() == cols.len())
+                    })
+                    && let Some(names) = cols
                         .iter()
-                        .all(|row| row.as_array().is_some_and(|v| v.len() == cols.len()))
-                    && let Some(names) = cols.iter().map(Value::as_str).collect::<Option<Vec<_>>>()
+                        .map(|col| (!expired()).then(|| col.as_str()).flatten())
+                        .collect::<Option<Vec<_>>>()
                 {
                     // Legacy JSON objects keep the first key position and the last cell.
                     let mut indices = HashMap::new();
                     let mut order = Vec::new();
                     for (i, name) in names.into_iter().enumerate() {
+                        if expired() {
+                            return Err(S::Error::custom("column decode deadline"));
+                        }
                         if !indices.contains_key(name) {
                             order.push(name);
                         }
                         indices.insert(name, i);
                     }
-                    let columns: Vec<_> = order
-                        .into_iter()
-                        .map(|name| (name, indices[name]))
-                        .collect();
+                    let mut columns = Vec::with_capacity(order.len());
+                    for name in order {
+                        if expired() {
+                            return Err(S::Error::custom("column decode deadline"));
+                        }
+                        columns.push((name, indices[name]));
+                    }
                     let mut seq = serializer.serialize_seq(Some(rows.len()))?;
                     for row in rows {
                         seq.serialize_element(&UnfoldedRow {
                             columns: &columns,
                             row: row.as_array().expect("validated row"),
+                            expired,
                         })?;
                     }
                     return seq.end();
                 }
+                if expired() {
+                    return Err(S::Error::custom("column decode deadline"));
+                }
                 let mut map = serializer.serialize_map(Some(fields.len()))?;
                 for (key, value) in fields {
-                    map.serialize_entry(key, &Unfolded(value))?;
+                    map.serialize_entry(key, &Unfolded(value, expired))?;
                 }
                 map.end()
             }
             Value::Array(items) => {
                 let mut seq = serializer.serialize_seq(Some(items.len()))?;
                 for value in items {
-                    seq.serialize_element(&Unfolded(value))?;
+                    seq.serialize_element(&Unfolded(value, expired))?;
                 }
                 seq.end()
             }
@@ -148,13 +180,14 @@ impl Serialize for Unfolded<'_> {
 struct UnfoldedRow<'a> {
     columns: &'a [(&'a str, usize)],
     row: &'a [Value],
+    expired: &'a dyn Fn() -> bool,
 }
 
 impl Serialize for UnfoldedRow<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(Some(self.columns.len()))?;
         for &(name, i) in self.columns {
-            map.serialize_entry(name, &Unfolded(&self.row[i]))?;
+            map.serialize_entry(name, &Unfolded(&self.row[i], self.expired))?;
         }
         map.end()
     }

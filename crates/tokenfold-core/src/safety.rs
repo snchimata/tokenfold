@@ -117,6 +117,19 @@ pub(crate) fn json_key_order_preserved_checked(
     key_order_matches(&before, &after, &mut expired)
 }
 
+/// Check the source grammar and prove that only insignificant whitespace was removed.
+#[doc(hidden)]
+pub fn json_matches_minified_checked(
+    before: &[u8],
+    after: &[u8],
+    mut expired: impl FnMut() -> bool,
+) -> bool {
+    (before.is_empty()
+        || crate::router::validate_json_checked(before, &mut expired)
+            .is_ok_and(|parsed| parsed.is_some()))
+        && validated_json_matches_minified(before, after, expired)
+}
+
 /// Verify that minification of already validated JSON removed only whitespace outside strings.
 /// Comparing wire bytes also proves literal spelling, duplicate keys and provider role binding.
 pub(crate) fn validated_json_matches_minified(
