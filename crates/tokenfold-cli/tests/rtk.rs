@@ -409,6 +409,43 @@ fn ccr_malformed_capture_replaces_the_filtered_result_without_persisting() {
 }
 
 #[test]
+fn ccr_protected_workflow_capture_replaces_the_filtered_result_without_persisting() {
+    let dir = unique_dir("ccr_workflow");
+    let rtk = fake_rtk(&dir);
+    let store = dir.join("store");
+    let raw =
+        r#"{ "report" : "\u003cworkflow-build\u003eKeep  all  bytes\u003c/workflow-build\u003e" }"#;
+    let out = tf(&dir)
+        .env("TOKENFOLD_RTK_BIN", &rtk)
+        .env("FAKE_RTK_TEE", raw)
+        .env("TOKENFOLD_RETRIEVAL_STORE_PATH", &store)
+        .args([
+            "wrap",
+            "--rtk",
+            "--rtk-capture-raw",
+            "--json",
+            "--",
+            "git",
+            "--version",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let expected = if cfg!(windows) {
+        format!("{raw}\r\n")
+    } else {
+        raw.to_owned()
+    };
+    assert_eq!(out.stdout, expected.as_bytes());
+    let report = report_from_stderr(&out.stderr);
+    assert_eq!(report["bypass"]["reason"], "workflow_tag");
+    assert_eq!(report["pipeline"]["raw_capture"], "complete");
+    assert_eq!(report["pipeline"]["stages"][0]["status"], "rolled_back");
+    assert!(report["pipeline"]["stages"][0]["evidence_ref"].is_null());
+    assert!(stored_bins(&store).is_empty());
+}
+
+#[test]
 fn ccr_absent_capture_reports_unrecoverable() {
     let dir = unique_dir("ccr_absent");
     let rtk = fake_rtk(&dir); // FAKE_RTK_TEE unset -> RTK writes no tee file.

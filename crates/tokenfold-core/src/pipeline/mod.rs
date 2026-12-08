@@ -361,6 +361,14 @@ fn compress_inner(
     } else {
         None
     };
+    let protect_workflow = !redact_only
+        && !matches!(path, CompressionPath::ProviderBaseline(_))
+        && crate::router::has_literals_or_decoded_workflow_tags(&input.bytes, json.as_ref());
+    if protect_workflow && policy.encoding == crate::codec::OutputEncoding::Toon {
+        return Err(TokenFoldError::InvalidInput(
+            "TOON cannot preserve the wire bytes of workflow-tagged content".into(),
+        ));
+    }
     if input.format == InputFormat::Json
         && policy.representation == Some(Representation::Folded)
         && json
@@ -400,7 +408,8 @@ fn compress_inner(
         });
     let policy = adjusted.as_ref().unwrap_or(policy);
     let original_tokens = estimator.count_bytes(&input.bytes);
-    let implicit_store = policy.fidelity.is_none()
+    let implicit_store = !protect_workflow
+        && policy.fidelity.is_none()
         && policy.pruning_enabled()
         && input.format == InputFormat::Json
         && original_tokens >= policy.thresholds.min_unit_tokens
@@ -440,6 +449,7 @@ fn compress_inner(
         path,
         &deadline,
         reserved_target == Some(0),
+        protect_workflow,
     )?;
     if !redact_only {
         apply_output_encoding(&mut output, format, policy, estimator)?;
@@ -463,6 +473,12 @@ fn compress_inner(
         output.report.schema_version = crate::report::FIDELITY_SCHEMA_VERSION.into();
     }
     output.report.feature_digest = Some(crate::features::snapshot(requested_policy).feature_digest);
+    if protect_workflow {
+        output.report.bypass = Some(BypassReport {
+            reason: "workflow_tag".into(),
+            source: "pipeline".into(),
+        });
+    }
     if deadline.reached.get() {
         note_deadline(&mut output.report);
     }
@@ -635,6 +651,7 @@ fn apply_transforms(
     path: CompressionPath,
     deadline: &Deadline,
     reserve_exhausts_context: bool,
+    protect_workflow: bool,
 ) -> Result<CompressionOutput, TokenFoldError> {
     let target = policy.target_tokens;
     let mut warnings = Vec::new();
@@ -687,8 +704,9 @@ fn apply_transforms(
         warnings: Vec::new(),
     });
     let mut bytes = outcome.bytes;
-    // Once detected, status listings bypass compressors, not mandatory redaction.
+    // Status listings and workflow units bypass compressors, not mandatory redaction.
     let preserve_output = matches!(path, CompressionPath::RedactOnly { .. })
+        || protect_workflow
         || crate::router::is_git_status_input(&input);
     // Protected content is computed against the POST-redaction view: redaction may
     // legitimately alter protected content that itself contained a secret, so later

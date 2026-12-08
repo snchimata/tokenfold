@@ -96,6 +96,14 @@ An unverified rewrite is not sent or recorded in the session ledger.
 MCP, and proxy otherwise have no compression deadline unless configured.
 MCP and proxy use only host configuration and environment, not project discovery.
 
+Workflow tags (`workflow`, `workflow-*`, `system-reminder`, and
+`task-notification`) keep the containing unit byte-exact apart from mandatory
+secret redaction, including when a tag is escaped in JSON. They do not grant
+authority or change the detector's content classes. `wrap` skips its own
+filters for tagged captures. With RTK, it can recover hidden tags only when
+`--rtk-capture-raw` produces a complete original capture. Explicit TOON output
+is refused for these protected units because it would change the bytes.
+
 A timeout records `deadline` in the receipt and the proxy's
 `X-TokenFold-Skip-Reason`. The deadline does not replace the upstream HTTP
 timeout or change an explicitly requested output codec. It does not interrupt

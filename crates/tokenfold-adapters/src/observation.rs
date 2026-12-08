@@ -2189,6 +2189,31 @@ mod tests {
     }
 
     #[test]
+    fn escaped_workflow_tool_result_keeps_its_parallel_group_uncommitted() {
+        let tagged = r#"{ "instructions" : "\u003csystem-reminder\u003eKeep  exact bytes\u003c/system-reminder\u003e", "numbers" : [1, 2, 3] }"#;
+        let body = serde_json::to_vec(&chat_with_results(vec![tagged.into(), shrinkable_result()]))
+            .unwrap();
+        let ledger = SessionLedger::new(Duration::from_secs(300), 8);
+        let output = compress_observations_with_receipts(
+            AdapterFormat::OpenAiChat,
+            &body,
+            &enabled(),
+            &compression_policy(),
+            Some((&ledger, Some("protected-workflow"))),
+        )
+        .unwrap();
+        assert!(!output.outcome.disposition.is_compressed());
+        assert_eq!(output.outcome.bytes, body);
+        assert!(
+            output
+                .units
+                .iter()
+                .all(|unit| unit.lossless_proof.is_none())
+        );
+        assert!(ledger.is_empty());
+    }
+
+    #[test]
     fn observation_uses_the_reserved_provider_budget_on_the_complete_envelope() {
         let mut body = chat_with_results(vec![shrinkable_result()]);
         body["model"] = json!("gpt-4o-2024-08-06");

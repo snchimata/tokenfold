@@ -89,6 +89,82 @@ pub fn json_is_invalid(format: InputFormat, bytes: &[u8]) -> bool {
     is_candidate && serde_json::from_slice::<JsonShape>(bytes).is_err()
 }
 
+/// Protect workflow markers without classifying ordinary HTML or XML as workflow content.
+pub fn has_workflow_tags(bytes: &[u8]) -> bool {
+    has_literals_or_decoded_workflow_tags(bytes, None)
+}
+
+pub(crate) fn has_literals_or_decoded_workflow_tags(
+    bytes: &[u8],
+    parsed: Option<&serde_json::Value>,
+) -> bool {
+    if has_literal_workflow_tag(bytes) {
+        return true;
+    }
+    let may_decode_tag = bytes.contains(&b'\\')
+        && (bytes.contains(&b'<') || bytes.windows(6).any(|w| w.eq_ignore_ascii_case(b"\\u003c")));
+    if !may_decode_tag {
+        return false;
+    }
+    if let Some(value) = parsed {
+        return has_workflow_tag_in_value(value);
+    }
+    matches!(bytes.trim_ascii_start().first(), Some(b'{' | b'[' | b'"'))
+        && serde_json::from_slice::<serde_json::Value>(bytes)
+            .is_ok_and(|value| has_workflow_tag_in_value(&value))
+}
+
+fn has_workflow_tag_in_value(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(text) => has_literal_workflow_tag(text.as_bytes()),
+        serde_json::Value::Array(items) => items.iter().any(has_workflow_tag_in_value),
+        serde_json::Value::Object(entries) => entries.iter().any(|(key, value)| {
+            has_literal_workflow_tag(key.as_bytes()) || has_workflow_tag_in_value(value)
+        }),
+        _ => false,
+    }
+}
+
+fn has_literal_workflow_tag(bytes: &[u8]) -> bool {
+    if !bytes.contains(&b'<') {
+        return false;
+    }
+    let mut after = bytes;
+    while let Some(offset) = after.iter().position(|&byte| byte == b'<') {
+        after = &after[offset + 1..];
+        let tag = after.strip_prefix(b"/").unwrap_or(after);
+        if ![
+            b"workflow".as_slice(),
+            b"system-reminder",
+            b"task-notification",
+        ]
+        .iter()
+        .any(|prefix| tag.starts_with(prefix))
+        {
+            continue;
+        }
+        let length = tag
+            .iter()
+            .take_while(|&&byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            .count();
+        let (name, rest) = tag.split_at(length);
+        let reserved = matches!(
+            name,
+            b"workflow" | b"system-reminder" | b"task-notification"
+        ) || name
+            .strip_prefix(b"workflow-")
+            .is_some_and(|suffix| !suffix.is_empty());
+        if reserved
+            && rest
+                .first()
+                .is_none_or(|byte| byte.is_ascii_whitespace() || matches!(byte, b'>' | b'/'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Check only the git-status signature when enforcing text passthrough.
 pub(crate) fn is_git_status_input(input: &CompressionInput) -> bool {
     if !matches!(

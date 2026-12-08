@@ -3,6 +3,48 @@ use crate::budget::{CompressionPolicy, SizeThresholds};
 use crate::token_estimator::ByteHeuristicEstimator;
 
 #[test]
+fn workflow_tags_keep_the_admitted_unit_byte_exact() {
+    let policy = CompressionPolicy::builder().build().unwrap();
+    for (raw, expected) in [
+        (br#"{ "flow" : "<workflow id='x'>keep  spaces</workflow>", "numbers" : [1, 2] }"#.as_slice(), None),
+        (br#"{ "flow" : "\u003cwork\u0066low-build\u003eNotes\u003c/workflow-build\u003e", "numbers" : [1, 2] }"#, None),
+        (br#"{ "flow" : "<system-reminder>Bearer x</system-reminder>", "numbers" : [1, 2] }"#,
+            Some(br#"{ "flow" : "<system-reminder>Bearer *</system-reminder>", "numbers" : [1, 2] }"#.as_slice())),
+        (br#"{ "flow" : "<task-notification>closed later", "numbers" : [1, 2] }"#, None),
+    ] {
+        let output = compress_with_estimator(CompressionInput::json(raw), &policy, &ByteHeuristicEstimator).unwrap();
+        assert_eq!(output.bytes, expected.unwrap_or(raw));
+        assert_eq!(output.report.bypass.unwrap().reason, "workflow_tag");
+        assert_eq!(output.report.transforms.len(), 1);
+    }
+    let ordinary =
+        br#"{ "flow" : "<workflowish>x</workflowish><div>text</div>", "numbers" : [1, 2] }"#;
+    let output = compress_with_estimator(
+        CompressionInput::json(ordinary),
+        &policy,
+        &ByteHeuristicEstimator,
+    )
+    .unwrap();
+    assert_ne!(output.bytes, ordinary);
+    assert!(output.report.bypass.is_none());
+}
+
+#[test]
+fn explicit_toon_never_rewrites_workflow_tagged_content() {
+    let policy = CompressionPolicy::builder()
+        .encoding(crate::OutputEncoding::Toon)
+        .build()
+        .unwrap();
+    assert!(matches!(
+        compress(
+            CompressionInput::json(br#"{"text":"<workflow>x</workflow>"}"#),
+            &policy
+        ),
+        Err(TokenFoldError::InvalidInput(_))
+    ));
+}
+
+#[test]
 fn payload_redaction_masks_short_credentials_without_growing() {
     let estimator = configured_estimator();
     for (raw, expected) in [

@@ -1597,6 +1597,18 @@ fn cmd_wrap(
     let budget_start = std::time::Instant::now();
     let remaining = || wrap_limit.saturating_sub(budget_start.elapsed());
     let requested_format = resolved.effective.format.unwrap_or(InputFormat::Auto);
+    let protected_capture = rtk_raw_capture.as_ref().filter(|capture| {
+        capture.completeness == "complete"
+            && tokenfold_core::router::has_workflow_tags(&capture.bytes)
+    });
+    if let Some(capture) = protected_capture {
+        raw.clone_from(&capture.bytes);
+        stdout_bytes = raw.len();
+        rtk_stage_status = "rolled_back".into();
+        rtk_bypass_reason = Some("workflow tag in complete RTK raw capture".into());
+    }
+    let protect_workflow =
+        protected_capture.is_some() || tokenfold_core::router::has_workflow_tags(&raw);
     let invalid_capture = rtk_raw_capture.as_ref().filter(|capture| {
         capture.completeness == "complete"
             && tokenfold_core::router::json_is_invalid(requested_format, &capture.bytes)
@@ -1628,83 +1640,87 @@ fn cmd_wrap(
     let mut truncation_attempted = false;
     let mut wrap_marker = None;
     let thresholds = policy.thresholds;
-    let (pipeline_input, filter_pack_id, filter_version, filter_never_worse_reverted) =
-        if rtk_ran || preserve_git_status || invalid_json || remaining().is_zero() {
-            (raw.clone(), None, None, false)
-        } else {
-            let mut raw_tokens = None;
-            let mut enough_tokens = |minimum: usize| {
-                minimum == 0
-                    || *raw_tokens.get_or_insert_with(|| {
-                        tokenfold_core::pipeline::configured_estimator().count_bytes(&raw)
-                    }) >= minimum
-            };
-            let filter_match = tokenfold_core::filters::resolve_matching_filter(
-                &tokenfold_core::filters::FilterLookup {
-                    argv: &argv,
-                    raw_output: &raw,
-                    enabled: resolved.effective.filters_enabled,
-                    project_filters_path: Some(&resolved.effective.filters_project_filters_path),
-                    user_filters_path: Some(&resolved.effective.filters_user_filters_path),
-                    trust_store_path: &resolved.effective.filters_trust_store_path,
-                    trust_project_filters: resolved.effective.filters_trust_project_filters,
-                },
-            );
-            match &filter_match {
-                Some(matched)
-                    if !remaining().is_zero()
-                        && enough_tokens(thresholds.min_unit_tokens)
-                        && (!matched.filter.stages.iter().any(|stage| {
-                            use tokenfold_core::filters::Stage;
-                            matches!(
-                                stage,
-                                Stage::MaxLines { .. }
-                                    | Stage::Truncate { .. }
-                                    | Stage::Head { .. }
-                                    | Stage::Tail { .. }
-                            )
-                        }) || (enough_tokens(thresholds.min_lossy_tokens)
-                            && thresholds.shell_size_allowed(&raw)))
-                        && !remaining().is_zero() =>
-                {
-                    let (filtered, truncated) = matched
-                        .filter
-                        .apply_with_truncation_until(&raw, || remaining().is_zero())?
-                        .unwrap_or_else(|| (raw.clone(), false));
-                    truncation_attempted = truncated;
-                    let (bytes, reverted) = if truncated {
-                        let stored = if policy.store_originals && !remaining().is_zero() {
-                            stored_wrap_truncation(&raw, filtered, &resolved.effective, || {
-                                remaining().is_zero()
-                            })
-                        } else {
-                            None
-                        };
-                        match stored {
-                            Some((bytes, marker)) => {
-                                wrap_marker = Some(marker);
-                                (bytes, false)
-                            }
-                            None => (raw.clone(), false),
-                        }
-                    } else {
-                        let guarded = tokenfold_core::filters::never_worse(&raw, &filtered);
-                        if remaining().is_zero() {
-                            (raw.clone(), true)
-                        } else {
-                            (guarded.bytes, !guarded.used_filtered)
-                        }
-                    };
-                    (
-                        bytes,
-                        Some(matched.pack_id.clone()),
-                        Some(matched.filter.version.clone()),
-                        reverted,
-                    )
-                }
-                _ => (raw.clone(), None, None, false),
-            }
+    let (pipeline_input, filter_pack_id, filter_version, filter_never_worse_reverted) = if rtk_ran
+        || preserve_git_status
+        || protect_workflow
+        || invalid_json
+        || remaining().is_zero()
+    {
+        (raw.clone(), None, None, false)
+    } else {
+        let mut raw_tokens = None;
+        let mut enough_tokens = |minimum: usize| {
+            minimum == 0
+                || *raw_tokens.get_or_insert_with(|| {
+                    tokenfold_core::pipeline::configured_estimator().count_bytes(&raw)
+                }) >= minimum
         };
+        let filter_match = tokenfold_core::filters::resolve_matching_filter(
+            &tokenfold_core::filters::FilterLookup {
+                argv: &argv,
+                raw_output: &raw,
+                enabled: resolved.effective.filters_enabled,
+                project_filters_path: Some(&resolved.effective.filters_project_filters_path),
+                user_filters_path: Some(&resolved.effective.filters_user_filters_path),
+                trust_store_path: &resolved.effective.filters_trust_store_path,
+                trust_project_filters: resolved.effective.filters_trust_project_filters,
+            },
+        );
+        match &filter_match {
+            Some(matched)
+                if !remaining().is_zero()
+                    && enough_tokens(thresholds.min_unit_tokens)
+                    && (!matched.filter.stages.iter().any(|stage| {
+                        use tokenfold_core::filters::Stage;
+                        matches!(
+                            stage,
+                            Stage::MaxLines { .. }
+                                | Stage::Truncate { .. }
+                                | Stage::Head { .. }
+                                | Stage::Tail { .. }
+                        )
+                    }) || (enough_tokens(thresholds.min_lossy_tokens)
+                        && thresholds.shell_size_allowed(&raw)))
+                    && !remaining().is_zero() =>
+            {
+                let (filtered, truncated) = matched
+                    .filter
+                    .apply_with_truncation_until(&raw, || remaining().is_zero())?
+                    .unwrap_or_else(|| (raw.clone(), false));
+                truncation_attempted = truncated;
+                let (bytes, reverted) = if truncated {
+                    let stored = if policy.store_originals && !remaining().is_zero() {
+                        stored_wrap_truncation(&raw, filtered, &resolved.effective, || {
+                            remaining().is_zero()
+                        })
+                    } else {
+                        None
+                    };
+                    match stored {
+                        Some((bytes, marker)) => {
+                            wrap_marker = Some(marker);
+                            (bytes, false)
+                        }
+                        None => (raw.clone(), false),
+                    }
+                } else {
+                    let guarded = tokenfold_core::filters::never_worse(&raw, &filtered);
+                    if remaining().is_zero() {
+                        (raw.clone(), true)
+                    } else {
+                        (guarded.bytes, !guarded.used_filtered)
+                    }
+                };
+                (
+                    bytes,
+                    Some(matched.pack_id.clone()),
+                    Some(matched.filter.version.clone()),
+                    reverted,
+                )
+            }
+            _ => (raw.clone(), None, None, false),
+        }
+    };
 
     let preserve_output = preserve_git_status || truncation_attempted || invalid_json;
     let format = if invalid_json {
@@ -1784,6 +1800,8 @@ fn cmd_wrap(
         if invalid_json {
             rtk_bypass_reason
                 .get_or_insert_with(|| "raw capture not persisted after invalid JSON".into());
+        } else if protected_capture.is_some() {
+            // The complete capture is already being returned; no retrieval copy is needed.
         } else if deadline_elapsed()
             || output
                 .report

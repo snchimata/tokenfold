@@ -1565,6 +1565,82 @@ fn filters_trust_then_wrap_applies_a_trusted_project_filter() {
 }
 
 #[test]
+fn wrap_workflow_tags_bypass_trusted_filters_before_rewriting() {
+    let project = unique_temp_dir("workflow_filter").with_extension("toml");
+    let trust = unique_temp_dir("workflow_trust").with_extension("json");
+    let capture = unique_temp_dir("workflow_capture").with_extension("gitconfig");
+    let original = "PROTECTED-WORKFLOW-CONTENT";
+    write_test_filter_pack(&project, "workflow-filter", original, "x");
+    let text = std::fs::read_to_string(&project)
+        .unwrap()
+        .replace("\"--version\"", "\"config\"");
+    std::fs::write(&project, text).unwrap();
+    let config = filters_config(&format!(
+        "[filters]\nproject_filters = {:?}\ntrust_store = {:?}\n",
+        project.to_string_lossy().replace('\\', "/"),
+        trust.to_string_lossy().replace('\\', "/"),
+    ));
+    assert!(
+        Command::new(bin())
+            .args(["filters", "trust", "--config"])
+            .arg(&config)
+            .arg(&project)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    for (payload, protected) in [
+        (original.to_owned(), false),
+        (format!("<workflow>{original}</workflow>"), true),
+    ] {
+        assert!(
+            Command::new("git")
+                .args(["config", "--file"])
+                .arg(&capture)
+                .args(["test.capture", &payload])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let raw = Command::new("git")
+            .args(["config", "--file"])
+            .arg(&capture)
+            .args(["--get", "test.capture"])
+            .output()
+            .unwrap()
+            .stdout;
+        let output = Command::new(bin())
+            .env("TOKENFOLD_POLICY_DEADLINE_MS", "5000")
+            .args(["--json", "wrap", "--config"])
+            .arg(&config)
+            .args(["--", "git", "config", "--file"])
+            .arg(&capture)
+            .args(["--get", "test.capture"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        if protected {
+            assert_eq!(output.stdout, raw);
+            assert_eq!(report["bypass"]["reason"], "workflow_tag");
+            assert!(report["command"]["filter_pack_id"].is_null());
+        } else {
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "x");
+            assert_eq!(report["command"]["filter_pack_id"], "workflow-filter");
+        }
+    }
+    for path in [project, trust, capture, config] {
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
 fn wrap_leaves_filter_pack_id_null_when_no_filter_matches() {
     // `git --version` doesn't match any built-in filter's `match_command`.
     let out = Command::new(bin())
