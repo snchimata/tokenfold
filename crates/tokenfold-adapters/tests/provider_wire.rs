@@ -1,0 +1,278 @@
+//! Independent wire expectations: only the template's UNIT may differ.
+use serde_json::{Value, json};
+use tokenfold_adapters::{
+    AdapterFormat,
+    observation::{Disposition, ObservationPolicy, compress_observations_with_receipts},
+};
+use tokenfold_core::retrieval_store::hex_sha256;
+use tokenfold_core::{CompressionPolicy, Representation};
+
+struct Fixture {
+    format: AdapterFormat,
+    template: &'static str,
+    unit_path: &'static str,
+    route: &'static str,
+    object: bool,
+}
+
+const FIXTURES: [Fixture; 4] = [
+    Fixture {
+        format: AdapterFormat::OpenAiChat,
+        template: r#"{
+          "messages":[{"role":"user","content":"Keep  this"},
+            {"role":"assistant","content":null,"reasoning_content":"think\/\u0061",
+             "tool_calls":[{"id":"CALL_ID","type":"function",
+               "function":{"name":"queue","arguments":"{ \"z\": 1e+02 }"}}]},
+            {"role":"tool","tool_call_id":"RESULT_ID","content":UNIT}],
+          "model":"fixture", "metadata":{ "sequence": [3, 2, 1] }
+        }"#,
+        unit_path: "/messages/2/content",
+        route: "/v1/chat/completions",
+        object: false,
+    },
+    Fixture {
+        format: AdapterFormat::AnthropicMessages,
+        template: r#"{
+          "model":"fixture","max_tokens":256,
+          "system":[{"type":"text","text":"Keep  this","cache_control":{ "type": "ephemeral" }}],
+          "messages":[{"role":"user","content":"Check the queue."},
+            {"role":"assistant","content":[
+              {"type":"thinking","thinking":"think\/\u0061","signature":"sig\/\u0062"},
+              {"type":"redacted_thinking","data":"opaque\/\u0063"},
+              {"type":"tool_use","id":"CALL_ID","name":"queue","input":{ "z": 1e+02 }}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"RESULT_ID","content":[
+              {"type":"text","text":UNIT}],"cache_control":{ "type": "ephemeral" }},
+              {"type":"text","text":"Keep  this"}]}]
+        }"#,
+        unit_path: "/messages/2/content/0/content/0/text",
+        route: "/v1/messages",
+        object: false,
+    },
+    Fixture {
+        format: AdapterFormat::OpenAiResponses,
+        template: r#"{
+          "model":"fixture", "instructions":"Keep  this", "input":[
+            {"type":"reasoning","id":"rs_opaque","encrypted_content":"keep\/\u0061"},
+            {"type":"function_call","call_id":"CALL_ID","name":"queue","arguments":"{ \"z\": 1e+02 }"},
+            {"type":"function_call_output","call_id":"RESULT_ID","output":[
+              {"type":"input_text","text":UNIT},
+              {"type":"input_file","file_id":"file_opaque"}]},
+            {"type":"message","role":"user","content":"Keep  this"}
+          ]
+        }"#,
+        unit_path: "/input/2/output/0/text",
+        route: "/v1/responses",
+        object: false,
+    },
+    Fixture {
+        format: AdapterFormat::GeminiGenerateContent,
+        template: r#"{
+          "contents":[{"role":"user","parts":[{"text":"Check the queue."}]},
+            {"role":"model","parts":[{"text":"think\/\u0061","thought":true},
+              {"functionCall":{"id":"CALL_ID","name":"queue","args":{ "z": 1e+02 }},
+               "thoughtSignature":"sig\/\u0062"}]},
+            {"role":"user","parts":[{"functionResponse":{
+              "id":"RESULT_ID","name":"queue","response":UNIT}},
+              {"text":"Keep  this"}]}],
+          "cachedContent":"cachedContents\/opaque"
+        }"#,
+        unit_path: "/contents/2/parts/0/functionResponse/response",
+        route: "/v1beta/models/{model}:generateContent",
+        object: true,
+    },
+];
+
+fn enabled() -> ObservationPolicy {
+    ObservationPolicy {
+        enabled: true,
+        min_content_tokens: 0,
+    }
+}
+
+fn lossless() -> CompressionPolicy {
+    CompressionPolicy::builder()
+        .representation(Representation::Json)
+        .build()
+        .unwrap()
+}
+
+impl Fixture {
+    fn wire(&self, text: &str) -> String {
+        if self.object {
+            text.into()
+        } else {
+            serde_json::to_string(text).unwrap()
+        }
+    }
+
+    fn render(&self, call: &str, result: &str, unit: &str) -> String {
+        self.template
+            .replace("CALL_ID", call)
+            .replace("RESULT_ID", result)
+            .replace("UNIT", unit)
+    }
+}
+
+#[test]
+fn golden_and_seeded_provider_requests_change_only_the_receipted_unit_span() {
+    let policy = lossless();
+    for fixture in FIXTURES {
+        // The first iteration is the fixed golden; the rest vary syntax, identifiers,
+        // progress numbers and whitespace while preserving independent expected wire bytes.
+        let mut state = 0u64;
+        for case in 0..32 {
+            let ws = [" ", "\t", "\r\n    ", "          "][(state & 3) as usize];
+            let id = format!("call_{state:016x}");
+            let wire_id = if case % 2 == 0 {
+                id.clone()
+            } else {
+                format!(r"\u0063all_{state:016x}")
+            };
+            let before = fixture.wire(&format!(
+                r#"{{{ws}"rows":{ws}[1,{ws}{state}, {ws}3],{ws}"amount": {ws}1.000000000000000001, "detail":{ws}"\u0061\/b  雪"{ws}}}"#
+            ));
+            let after = fixture.wire(&format!(
+                r#"{{"rows":[1,{state},3],"amount":1.000000000000000001,"detail":"\u0061\/b  雪"}}"#
+            ));
+            let body = fixture.render(&wire_id, &id, &before);
+            let expected = fixture.render(&wire_id, &id, &after);
+            let report = compress_observations_with_receipts(
+                fixture.format,
+                body.as_bytes(),
+                &enabled(),
+                &policy,
+                None,
+            )
+            .unwrap();
+            let context = format!("{:?} case {case}, seed {state}", fixture.format);
+            assert_eq!(
+                report.outcome.disposition,
+                Disposition::Compressed,
+                "{context}"
+            );
+            assert_eq!(report.outcome.bytes, expected.as_bytes(), "{context}");
+            assert!(
+                serde_json::from_slice::<Value>(&report.outcome.bytes).is_ok(),
+                "{context}"
+            );
+            assert_eq!(report.outcome.compressed_results, 1, "{context}");
+            assert_eq!(report.outcome.original_bytes, body.len(), "{context}");
+            assert_eq!(report.outcome.compressed_bytes, expected.len(), "{context}");
+            assert_eq!(report.reverted_units, 0, "{context}");
+            let [unit] = report.units.as_slice() else {
+                panic!("{context}: expected a single unit receipt");
+            };
+            assert_eq!(unit.path, fixture.unit_path, "{context}");
+            assert_eq!(unit.route, fixture.route, "{context}");
+            assert_eq!(unit.role, "tool", "{context}");
+            assert_eq!(
+                unit.lossless_proof.as_deref(),
+                Some("json_whitespace_only"),
+                "{context}"
+            );
+            assert_eq!(
+                unit.sha256_before,
+                hex_sha256(before.as_bytes()),
+                "{context}"
+            );
+            assert_eq!(unit.sha256_after, hex_sha256(after.as_bytes()), "{context}");
+            assert!(unit.tokens_after < unit.tokens_before, "{context}");
+            assert!(unit.skip_reason.is_none(), "{context}");
+
+            // Broken linkage must not be repaired by the adapter, and a truncated
+            // prefix must not be rewritten into a plausible-looking request.
+            let unlinked = fixture.render(&wire_id, "not_the_call", &before);
+            let call_key = if fixture.format == AdapterFormat::OpenAiResponses {
+                "call_id"
+            } else {
+                "id"
+            };
+            let call = format!(r#""{call_key}":"{wire_id}""#);
+            assert!(body.contains(&call), "{context}: fixture missing call ID");
+            let duplicate = body.replacen(&call, &format!(r#""{call_key}":"shadowed",{call}"#), 1);
+            let prefix = &body.as_bytes()[..(state as usize % body.len())];
+            for rejected in [unlinked.as_bytes(), duplicate.as_bytes(), prefix] {
+                let report = compress_observations_with_receipts(
+                    fixture.format,
+                    rejected,
+                    &enabled(),
+                    &policy,
+                    None,
+                )
+                .unwrap();
+                assert!(!report.outcome.disposition.is_compressed(), "{context}");
+                assert_eq!(report.outcome.bytes, rejected, "{context}");
+                assert!(report.units.is_empty(), "{context}");
+            }
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        }
+    }
+}
+
+#[test]
+fn chat_does_not_rewrite_orphaned_or_ambiguous_tool_results() {
+    let content = r#"{ "rows": [ "a", "b", "c" ],  "state": "pending" }"#;
+    let call = |id: Value| {
+        json!({
+            "id":id, "type":"function", "function":{"name":"queue","arguments":"{}"}
+        })
+    };
+    let result = |id: Value| json!({"role":"tool","tool_call_id":id,"content":content});
+    for (label, messages) in [
+        ("no assistant", vec![result(json!("call_a"))]),
+        (
+            "no tool calls",
+            vec![
+                json!({"role":"assistant","content":"text only"}),
+                result(json!("call_a")),
+            ],
+        ),
+        (
+            "missing call id in a parallel group",
+            vec![
+                json!({"role":"assistant","tool_calls":[call(json!("call_a")), call(Value::Null)]}),
+                result(json!("call_a")),
+            ],
+        ),
+        (
+            "empty call and response id",
+            vec![
+                json!({"role":"assistant","tool_calls":[call(json!(""))]}),
+                result(json!("")),
+            ],
+        ),
+        (
+            "matching plus unidentified result",
+            vec![
+                json!({"role":"assistant","tool_calls":[call(json!("call_a"))]}),
+                result(json!("call_a")),
+                result(Value::Null),
+            ],
+        ),
+        (
+            "duplicate parallel id",
+            vec![
+                json!({"role":"assistant","tool_calls":[call(json!("call_a")), call(json!("call_a"))]}),
+                result(json!("call_a")),
+                result(json!("call_a")),
+            ],
+        ),
+    ] {
+        let body = serde_json::to_vec(&json!({"model":"fixture","messages":messages})).unwrap();
+        let report = compress_observations_with_receipts(
+            AdapterFormat::OpenAiChat,
+            &body,
+            &enabled(),
+            &lossless(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            report.outcome.disposition,
+            Disposition::NoEligibleResult,
+            "{label}"
+        );
+        assert_eq!(report.outcome.bytes, body, "{label}");
+        assert!(report.units.is_empty(), "{label}");
+    }
+}

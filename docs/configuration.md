@@ -136,6 +136,10 @@ instructions. Assistant text, reasoning, media, and tool metadata are not
 eligible as role text. The newest user text remains protected unless the caller
 explicitly clears the adapter's latest-user protection.
 
+In Chat Completions, tool results must match the preceding assistant's call
+IDs exactly and in order. An incomplete batch, duplicate ID, or result with
+no matching call is left unchanged by the observation adapter.
+
 The flags apply to explicitly selected Rust provider adapters, the existing
 proxy Chat Completions route with `--observations` enabled, and local Chat
 Completions and Anthropic Messages compression through CLI `compress` and

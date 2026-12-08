@@ -41,7 +41,7 @@
 
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use tokenfold_core::codec::{DecodeFormat, OutputEncoding};
@@ -834,23 +834,29 @@ fn eligible_results<'a>(
             index += 1;
             continue;
         }
-        let requested = preceding_call_ids(messages, index);
         let (group, next) = result_group(messages, index);
-        let answered: Vec<&str> = group
-            .iter()
-            .filter_map(|m| m.get("tool_call_id").and_then(Value::as_str))
-            .collect();
-
-        // Complete groups only: every requested call answered, and nothing unexpected alongside. A
-        // partial group is a malformed transcript, and rewriting part of it would hide that.
-        if !requested.is_empty() && requested != answered {
+        // Compare every position. Filtering out absent IDs would turn a malformed or
+        // orphaned exchange into an apparently complete batch.
+        let Some(calls) = preceding_tool_calls(messages, index).filter(|calls| {
+            let mut ids = HashSet::new();
+            calls.len() == group.len()
+                && calls.iter().zip(group).all(|(call, result)| {
+                    !expired()
+                        && call["id"].as_str().is_some_and(|id| {
+                            !id.is_empty()
+                                && ids.insert(id)
+                                && result["tool_call_id"].as_str() == Some(id)
+                        })
+                })
+        }) else {
             index = next;
             continue;
-        }
+        };
         let units: Option<Vec<_>> = group
-            .into_iter()
+            .iter()
+            .zip(calls)
             .enumerate()
-            .map(|(offset, message)| {
+            .map(|(offset, (message, call))| {
                 let content = message["content"].as_str()?;
                 let wire = raw.messages.get(index + offset)?.content?.get();
                 (!expired() && !skip(content) && is_eligible(content, policy)).then(|| Eligible {
@@ -860,13 +866,7 @@ fn eligible_results<'a>(
                     role_format: None,
                     path: format!("/messages/{}/content", index + offset),
                     role: "tool",
-                    tool: index
-                        .checked_sub(1)
-                        .and_then(|previous| messages[previous]["tool_calls"].get(offset))
-                        .filter(|call| {
-                            call["id"].is_string() && call["id"] == message["tool_call_id"]
-                        })
-                        .and_then(|call| call["function"]["name"].as_str()),
+                    tool: call["function"]["name"].as_str(),
                 })
             })
             .collect();
@@ -1010,35 +1010,23 @@ fn result_text_parts<'a>(
         )
 }
 
-/// The `id`s of the tool calls in the assistant turn immediately before `result_start`.
-fn preceding_call_ids(messages: &[Value], result_start: usize) -> Vec<&str> {
-    let Some(previous) = result_start.checked_sub(1).and_then(|i| messages.get(i)) else {
-        return Vec::new();
-    };
-    if previous.get("role").and_then(Value::as_str) != Some("assistant") {
-        return Vec::new();
+fn preceding_tool_calls(messages: &[Value], result_start: usize) -> Option<&[Value]> {
+    let previous = messages.get(result_start.checked_sub(1)?)?;
+    if previous["role"] != "assistant" {
+        return None;
     }
-    previous
-        .get("tool_calls")
-        .and_then(Value::as_array)
-        .map(|calls| {
-            calls
-                .iter()
-                .filter_map(|c| c.get("id").and_then(Value::as_str))
-                .collect()
-        })
-        .unwrap_or_default()
+    previous["tool_calls"].as_array().map(Vec::as_slice)
 }
 
 /// The maximal run of consecutive `role: "tool"` messages starting at `start`, and the index just
 /// past it.
-fn result_group(messages: &[Value], start: usize) -> (Vec<&Value>, usize) {
+fn result_group(messages: &[Value], start: usize) -> (&[Value], usize) {
     let mut end = start;
     while end < messages.len() && messages[end].get("role").and_then(Value::as_str) == Some("tool")
     {
         end += 1;
     }
-    (messages[start..end].iter().collect(), end)
+    (&messages[start..end], end)
 }
 
 /// Every eligibility rule for one result message.
