@@ -30,6 +30,7 @@ interface Addon {
   _SdkClient: new (options: string) => NativeSdkClient;
   _sdkRetrieveToolJson(protocol: string): string | null | undefined;
   receiptJson(source: string): string;
+  compressionReportJson(source: string): string;
   measurementEventJson(source: string): string;
   detect(payload: Buffer): string;
   count(kind: string, value: string, source: string): Promise<string>;

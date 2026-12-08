@@ -54,6 +54,13 @@ pub fn receipt_json(source: String) -> Result<String> {
 }
 
 #[napi]
+pub fn compression_report_json(source: String) -> Result<String> {
+    let report = tokenfold_core::report::CompressionReport::parse_versioned(source.as_bytes())
+        .map_err(|_| error("InvalidInputError"))?;
+    serde_json::to_string(&report).map_err(|_| error("InternalError"))
+}
+
+#[napi]
 pub fn measurement_event_json(source: String) -> Result<String> {
     let event = tokenfold_core::measurement::parse_event(&source)
         .map_err(|_| error("InvalidInputError"))?;

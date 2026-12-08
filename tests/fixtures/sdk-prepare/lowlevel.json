@@ -1,0 +1,7 @@
+[
+  {"text":"","kind":"prose","o200k_base":0,"cl100k_base":0},
+  {"text":"Tokenfold\n","kind":"prose","o200k_base":3,"cl100k_base":3},
+  {"text":"中文测试こんにちは👋🏽","kind":"prose","o200k_base":7,"cl100k_base":10},
+  {"text":"## main\n M file.rs\n","kind":"git_status","o200k_base":7,"cl100k_base":7},
+  {"text":"{\"items\":[1,2]}","kind":"json","o200k_base":7,"cl100k_base":7}
+]
