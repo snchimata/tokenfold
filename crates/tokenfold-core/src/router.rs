@@ -130,34 +130,40 @@ pub fn has_workflow_tags(bytes: &[u8]) -> bool {
         .expect("unbounded workflow screening cannot expire")
 }
 
+const WORKFLOW_SCAN_BYTES: usize = 4096;
+
 pub(crate) fn has_literals_or_decoded_workflow_tags(
     bytes: &[u8],
     parsed: Option<&serde_json::Value>,
     mut expired: Option<&mut dyn FnMut() -> bool>,
 ) -> Option<bool> {
-    if expired.as_mut().is_some_and(|check| check()) {
-        return None;
-    }
-    if has_literal_workflow_tag(bytes) {
+    let timed = expired.is_some();
+    let mut check = || expired.as_mut().is_some_and(|check| check());
+    if has_literal_workflow_tag(bytes, &mut check)? {
         return Some(true);
     }
-    let may_decode_tag = bytes.contains(&b'\\')
-        && (bytes.contains(&b'<') || bytes.windows(6).any(|w| w.eq_ignore_ascii_case(b"\\u003c")));
-    if expired.as_mut().is_some_and(|check| check()) {
-        return None;
-    }
-    if !may_decode_tag {
+    if !may_decode_workflow_tag(bytes, &mut check)? {
         return Some(false);
     }
     let owned;
     let value = if let Some(value) = parsed {
         value
     } else {
-        if !matches!(bytes.trim_ascii_start().first(), Some(b'{' | b'[' | b'"')) {
+        let mut json_start = false;
+        for chunk in bytes.chunks(WORKFLOW_SCAN_BYTES) {
+            if check() {
+                return None;
+            }
+            if let Some(first) = chunk.trim_ascii_start().first() {
+                json_start = matches!(first, b'{' | b'[' | b'"');
+                break;
+            }
+        }
+        if !json_start {
             return Some(false);
         }
-        owned = if let Some(check) = &mut expired {
-            crate::transforms::json::parse_json_checked(bytes, check)
+        owned = if timed {
+            crate::transforms::json::parse_json_checked(bytes, &mut check)
                 .ok()
                 .flatten()?
         } else {
@@ -168,9 +174,34 @@ pub(crate) fn has_literals_or_decoded_workflow_tags(
         };
         &owned
     };
-    let mut check = || expired.as_mut().is_some_and(|check| check());
     let tagged = has_workflow_tag_in_value(value, &mut check)?;
     (!check()).then_some(tagged)
+}
+
+fn may_decode_workflow_tag(bytes: &[u8], expired: &mut impl FnMut() -> bool) -> Option<bool> {
+    let mut escape = false;
+    let mut opener = false;
+    for (block, chunk) in bytes.chunks(WORKFLOW_SCAN_BYTES).enumerate() {
+        if expired() {
+            return None;
+        }
+        opener |= chunk.contains(&b'<');
+        if chunk.contains(&b'\\') {
+            escape = true;
+            if !opener {
+                opener = chunk.iter().enumerate().any(|(offset, &byte)| {
+                    byte == b'\\'
+                        && bytes[block * WORKFLOW_SCAN_BYTES + offset..]
+                            .get(..6)
+                            .is_some_and(|code| code.eq_ignore_ascii_case(b"\\u003c"))
+                });
+            }
+        }
+        if escape && opener {
+            return (!expired()).then_some(true);
+        }
+    }
+    (!expired()).then_some(false)
 }
 
 fn has_workflow_tag_in_value(
@@ -181,7 +212,9 @@ fn has_workflow_tag_in_value(
         return None;
     }
     match value {
-        serde_json::Value::String(text) => return Some(has_literal_workflow_tag(text.as_bytes())),
+        serde_json::Value::String(text) => {
+            return has_literal_workflow_tag(text.as_bytes(), expired);
+        }
         serde_json::Value::Array(items) => {
             for value in items {
                 if has_workflow_tag_in_value(value, expired)? {
@@ -191,7 +224,7 @@ fn has_workflow_tag_in_value(
         }
         serde_json::Value::Object(entries) => {
             for (key, value) in entries {
-                if has_literal_workflow_tag(key.as_bytes())
+                if has_literal_workflow_tag(key.as_bytes(), expired)?
                     || has_workflow_tag_in_value(value, expired)?
                 {
                     return Some(true);
@@ -203,12 +236,18 @@ fn has_workflow_tag_in_value(
     Some(false)
 }
 
-fn has_literal_workflow_tag(bytes: &[u8]) -> bool {
-    if !bytes.contains(&b'<') {
-        return false;
-    }
+fn has_literal_workflow_tag(bytes: &[u8], expired: &mut impl FnMut() -> bool) -> Option<bool> {
     let mut after = bytes;
-    while let Some(offset) = after.iter().position(|&byte| byte == b'<') {
+    while !after.is_empty() {
+        if expired() {
+            return None;
+        }
+        let chunk = &after[..after.len().min(WORKFLOW_SCAN_BYTES)];
+        if !chunk.contains(&b'<') {
+            after = &after[chunk.len()..];
+            continue;
+        }
+        let offset = chunk.iter().position(|&byte| byte == b'<').unwrap();
         after = &after[offset + 1..];
         let tag = after.strip_prefix(b"/").unwrap_or(after);
         if ![
@@ -221,10 +260,20 @@ fn has_literal_workflow_tag(bytes: &[u8]) -> bool {
         {
             continue;
         }
-        let length = tag
-            .iter()
-            .take_while(|&&byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-            .count();
+        let mut length = 0;
+        for chunk in tag.chunks(WORKFLOW_SCAN_BYTES) {
+            if expired() {
+                return None;
+            }
+            let name_bytes = chunk
+                .iter()
+                .take_while(|&&byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                .count();
+            length += name_bytes;
+            if name_bytes != chunk.len() {
+                break;
+            }
+        }
         let (name, rest) = tag.split_at(length);
         let reserved = matches!(
             name,
@@ -237,10 +286,10 @@ fn has_literal_workflow_tag(bytes: &[u8]) -> bool {
                 .first()
                 .is_none_or(|byte| byte.is_ascii_whitespace() || matches!(byte, b'>' | b'/'))
         {
-            return true;
+            return (!expired()).then_some(true);
         }
     }
-    false
+    (!expired()).then_some(false)
 }
 
 /// Check only the git-status signature when enforcing text passthrough.
@@ -895,6 +944,84 @@ fn config_start<'a>(first: &str, mut rest: impl Iterator<Item = &'a str>) -> boo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn checked_workflow_screening_polls_inside_raw_bytes_and_tag_names() {
+        let mut late = vec![b'x'; 128 * 1024];
+        late.extend_from_slice(b"<workflow>");
+        let mut long_name = b"<workflow-".to_vec();
+        long_name.extend(std::iter::repeat_n(b'x', 128 * 1024));
+        long_name.push(b'>');
+        let mut escaped = br#"["\n"#.to_vec();
+        escaped.extend(std::iter::repeat_n(b'x', 128 * 1024));
+        escaped.extend_from_slice(br#""]"#);
+
+        for (bytes, expected) in [(&late, true), (&long_name, true), (&escaped, false)] {
+            assert_eq!(has_workflow_tags(bytes), expected);
+            let mut polls = 0;
+            assert_eq!(
+                has_literals_or_decoded_workflow_tags(
+                    bytes,
+                    None,
+                    Some(&mut || {
+                        polls += 1;
+                        polls >= 4
+                    }),
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn checked_workflow_screening_recognizes_opener_across_a_chunk_boundary() {
+        let padding = "x".repeat(WORKFLOW_SCAN_BYTES - 4);
+        for opening in [r"\u003Cworkflow-review/>", "<workflow-review/>"] {
+            let bytes = format!(r#"["{padding}{opening}"]"#);
+            assert_eq!(
+                has_literals_or_decoded_workflow_tags(bytes.as_bytes(), None, Some(&mut || false),),
+                Some(true)
+            );
+        }
+    }
+
+    #[test]
+    fn checked_workflow_screening_polls_inside_decoded_strings_and_keys() {
+        let tagged = format!("{}<workflow>", "x".repeat(128 * 1024));
+        let string = serde_json::Value::String(tagged.clone());
+        let object =
+            serde_json::Value::Object([(tagged, serde_json::Value::Null)].into_iter().collect());
+        for value in [&string, &object] {
+            assert_eq!(has_workflow_tag_in_value(value, &mut || false), Some(true));
+            let mut polls = 0;
+            assert_eq!(
+                has_workflow_tag_in_value(value, &mut || {
+                    polls += 1;
+                    polls >= 4
+                }),
+                None
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "manual optimized timing of the workflow screening stage"]
+    fn workflow_raw_screen_deadline_probe() {
+        let mut bytes = vec![b'x'; 16 * 1024 * 1024];
+        bytes.extend_from_slice(b"<workflow>");
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            let found = has_literals_or_decoded_workflow_tags(
+                &bytes,
+                None,
+                Some(&mut || started.elapsed() >= std::time::Duration::from_millis(1)),
+            );
+            println!(
+                "late literal: found={found:?}, us={}",
+                started.elapsed().as_micros()
+            );
+        }
+    }
+
     #[test]
     fn checked_workflow_screening_preserves_decoded_tags_and_duplicates() {
         use super::{has_literals_or_decoded_workflow_tags, has_workflow_tags};
