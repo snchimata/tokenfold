@@ -35,7 +35,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokenfold_core::retrieval_store::hex_sha256;
+use tokenfold_core::retrieval_store::{hex_sha256, hex_sha256_checked};
 
 const MAX_COMMITMENTS: usize = 256;
 const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
@@ -141,41 +141,115 @@ impl SessionLedger {
             .is_some_and(|set| set.contains(&hex_sha256(content.as_bytes())))
     }
 
+    // A missed deadline or busy ledger is not proof that a previous body was uncommitted.
+    pub(crate) fn is_committed_until(
+        &self,
+        session_id: Option<&str>,
+        content: &str,
+        now: Instant,
+        expired: &dyn Fn() -> bool,
+    ) -> Option<bool> {
+        if expired() {
+            return None;
+        }
+        let Some(id) = session_key(session_id) else {
+            return Some(false);
+        };
+        let state = self.state.try_lock().ok()?;
+        let Some(digests) = self.live_digests(&state, &id, now) else {
+            return (!expired()).then_some(false);
+        };
+        Some(digests.contains(&hex_sha256_checked(content.as_bytes(), expired)?))
+    }
+
     /// Record the observation bodies this session has just been sent.
     ///
     /// Call this only with content the proxy itself emitted and verified. A session
     /// that has never been seen is created here; that is what makes the *next*
     /// request `Trusted`.
     pub fn commit(&self, session_id: Option<&str>, emitted: &[String], now: Instant) {
-        let Some(id) = session_key(session_id) else {
-            return;
-        };
-        let mut state = self.state.lock().expect("session ledger mutex poisoned");
-        self.sweep(&mut state, now);
-        if state.persistence_failed || emitted.is_empty() || self.max_sessions == 0 {
-            return;
+        self.commit_inner(session_id, emitted, now, None);
+    }
+
+    // Checks the deadline before publication. Opted-in disk flush is still synchronous.
+    pub(crate) fn commit_until(
+        &self,
+        session_id: Option<&str>,
+        emitted: &[String],
+        now: Instant,
+        expired: &dyn Fn() -> bool,
+    ) -> bool {
+        self.commit_inner(session_id, emitted, now, Some(expired))
+    }
+
+    fn commit_inner(
+        &self,
+        session_id: Option<&str>,
+        emitted: &[String],
+        now: Instant,
+        deadline: Option<&dyn Fn() -> bool>,
+    ) -> bool {
+        let expired = || deadline.is_some_and(|check| check());
+        if expired() {
+            return false;
         }
-        if state.committed.len() >= self.max_sessions && !state.committed.contains_key(&id) {
-            // Fail closed rather than evicting an arbitrary live session: forgetting one
-            // costs a lost idempotence guarantee, which is recoverable, while trusting a
-            // stale commitment is not.
-            let oldest = state
-                .last_seen
-                .iter()
-                .min_by_key(|(_, at)| **at)
-                .map(|(id, _)| id.clone());
-            if let Some(oldest) = oldest {
-                state.committed.remove(&oldest);
-                state.last_seen.remove(&oldest);
+        let Some(id) = session_key(session_id) else {
+            return true;
+        };
+        let mut state = if deadline.is_some() {
+            let Ok(state) = self.state.try_lock() else {
+                return false;
+            };
+            state
+        } else {
+            self.state.lock().expect("session ledger mutex poisoned")
+        };
+        let mut stale = Vec::new();
+        let mut oldest: Option<(&String, Instant)> = None;
+        for (key, &time) in &state.last_seen {
+            if expired() {
+                return false;
+            }
+            if now.saturating_duration_since(time) > self.ttl {
+                stale.push(key.clone());
+            } else if oldest.is_none_or(|(_, oldest)| time < oldest) {
+                oldest = Some((key, time));
             }
         }
-        let entry = state.committed.entry(id.clone()).or_default();
+        if state.persistence_failed || emitted.is_empty() || self.max_sessions == 0 {
+            if expired() {
+                return false;
+            }
+            Self::forget(&mut state, stale);
+            return true;
+        }
+        let existing = self.live_digests(&state, &id, now);
+        let mut digests = existing.cloned().unwrap_or_default();
+        if existing.is_none()
+            && state.committed.len().saturating_sub(stale.len()) >= self.max_sessions
+            && let Some((oldest, _)) = oldest
+        {
+            stale.push(oldest.clone());
+        }
         for content in emitted {
-            if entry.len() >= MAX_COMMITMENTS {
+            if digests.len() >= MAX_COMMITMENTS {
                 break;
             }
-            entry.insert(hex_sha256(content.as_bytes()));
+            let hash = if let Some(check) = deadline {
+                let Some(hash) = hex_sha256_checked(content.as_bytes(), check) else {
+                    return false;
+                };
+                hash
+            } else {
+                hex_sha256(content.as_bytes())
+            };
+            digests.insert(hash);
         }
+        if expired() {
+            return false;
+        }
+        Self::forget(&mut state, stale);
+        state.committed.insert(id.clone(), digests);
         state.last_seen.insert(id, now);
         if let Some(persistence) = &self.persistence
             && persistence.save(&state, self.ttl, now).is_err()
@@ -184,6 +258,20 @@ impl SessionLedger {
             state.last_seen.clear();
             state.persistence_failed = true;
         }
+        true
+    }
+
+    fn live_digests<'a>(
+        &self,
+        state: &'a State,
+        id: &str,
+        now: Instant,
+    ) -> Option<&'a BTreeSet<String>> {
+        let last = *state.last_seen.get(id)?;
+        if now.saturating_duration_since(last) > self.ttl {
+            return None;
+        }
+        state.committed.get(id)
     }
 
     /// Drops sessions idle for longer than the TTL, and drops a session's contents
@@ -196,7 +284,11 @@ impl SessionLedger {
             .filter(|(_, at)| now.saturating_duration_since(**at) > ttl)
             .map(|(id, _)| id.clone())
             .collect();
-        for id in expired {
+        Self::forget(state, expired);
+    }
+
+    fn forget(state: &mut State, ids: Vec<String>) {
+        for id in ids {
             state.committed.remove(&id);
             state.last_seen.remove(&id);
         }
@@ -441,11 +533,12 @@ mod tests {
         let path = root.join("session.json");
         let ttl = Duration::from_secs(60);
         let ledger = SessionLedger::open_persistent(&path, ttl, 8).unwrap();
-        ledger.commit(
+        assert!(ledger.commit_until(
             Some("private-host-session"),
             &["private-tool-body".into()],
             Instant::now(),
-        );
+            &|| false,
+        ));
         ledger.commit(
             Some("private-host-session"),
             &["second-body".into()],
@@ -453,6 +546,13 @@ mod tests {
         );
         assert!(SessionLedger::open_persistent(&path, ttl, 8).is_err());
         let bytes = std::fs::read_to_string(&path).unwrap();
+        assert!(!ledger.commit_until(
+            Some("late-session"),
+            &["unpublished-body".into()],
+            Instant::now(),
+            &|| true,
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
         assert!(!bytes.contains("private-host-session"));
         assert!(!bytes.contains("private-tool-body"));
         drop(ledger);
@@ -544,6 +644,98 @@ mod tests {
         assert!(!ledger.is_committed(Some("s1"), "{\"a\":1}", now()));
         // And a different session never sees another session's commitments.
         assert!(!ledger.is_committed(Some("s2"), &emitted[0], now()));
+    }
+
+    #[test]
+    fn timed_commitment_lookup_does_not_wait_on_a_busy_ledger() {
+        let ledger = SessionLedger::new(Duration::from_secs(60), 8);
+        ledger.commit(Some("s"), &["sent".into()], now());
+        let held = ledger.state.lock().unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let lookup = ledger.is_committed_until(Some("s"), "sent", now(), &|| false);
+                let publication = ledger.commit_until(Some("s"), &["new".into()], now(), &|| false);
+                send.send((lookup, publication)).unwrap();
+            });
+            let result = receive.recv_timeout(Duration::from_secs(1));
+            drop(held);
+            assert_eq!(
+                result,
+                Ok((None, false)),
+                "busy is unknown, and must not publish"
+            );
+        });
+        assert_eq!(
+            ledger.is_committed_until(Some("s"), "sent", now(), &|| false),
+            Some(true)
+        );
+        assert!(!ledger.is_committed(Some("s"), "new", now()));
+    }
+
+    #[test]
+    fn timed_observation_keeps_the_baseline_when_session_trust_is_unavailable() {
+        use crate::AdapterFormat;
+        use crate::observation::{
+            Disposition, ObservationPolicy, compress_observations_in_session,
+        };
+        use tokenfold_core::CompressionPolicy;
+
+        let ledger = SessionLedger::new(Duration::from_secs(60), 8);
+        let input = br#"{"model":"gpt-4o","messages":[{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"test","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"{ \"a\" : [ 1, 2, 3 ] }"}]}"#;
+        let policy = CompressionPolicy::builder()
+            .deadline_ms(5000)
+            .build()
+            .unwrap();
+        let active = ObservationPolicy {
+            enabled: true,
+            min_content_tokens: 0,
+        };
+        let held = ledger.state.lock().unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let outcome = compress_observations_in_session(
+                    AdapterFormat::OpenAiChat,
+                    input,
+                    &active,
+                    &policy,
+                    Some((&ledger, Some("s"))),
+                )
+                .unwrap();
+                send.send(outcome).unwrap();
+            });
+            let result = receive.recv_timeout(Duration::from_secs(1));
+            drop(held);
+            let outcome = result.expect("observation waited for a busy session ledger");
+            assert!(matches!(
+                outcome.disposition,
+                Disposition::KeptBaseline { .. }
+            ));
+            assert_eq!(outcome.bytes, input);
+        });
+        assert!(ledger.is_empty());
+    }
+
+    #[test]
+    fn interrupted_commitment_hashing_does_not_publish_or_evict() {
+        let ledger = SessionLedger::new(Duration::from_secs(60), 1);
+        let start = now();
+        ledger.commit(Some("live"), &["sent".into()], start);
+        let body = "x".repeat(128 * 1024);
+        let polls = std::cell::Cell::new(0);
+        assert!(
+            !ledger.commit_until(Some("new"), std::slice::from_ref(&body), start, &|| {
+                polls.set(polls.get() + 1);
+                polls.get() >= 8
+            })
+        );
+        assert_eq!(polls.get(), 8);
+        assert!(ledger.is_committed(Some("live"), "sent", start));
+        assert_eq!(ledger.trust(Some("new"), start), SessionTrust::Untrusted);
+        assert!(ledger.commit_until(Some("new"), std::slice::from_ref(&body), start, &|| false));
+        assert!(ledger.is_committed(Some("new"), &body, start));
+        assert_eq!(ledger.trust(Some("live"), start), SessionTrust::Untrusted);
     }
 
     #[test]

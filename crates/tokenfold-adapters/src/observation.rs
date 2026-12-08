@@ -997,12 +997,33 @@ fn observe_since(
     } else {
         None
     };
+    let ledger_unavailable = std::cell::Cell::new(false);
+    let timed = compression.deadline_ms.is_some();
     let skip = |content: &str| {
-        (minimum != 0 && count(content.as_bytes()).is_none_or(|tokens| tokens < minimum))
-            || match session {
-                Some((ledger, Some(id))) => ledger.is_committed(Some(id), content, Instant::now()),
-                _ => false,
+        if ledger_unavailable.get()
+            || (minimum != 0 && count(content.as_bytes()).is_none_or(|tokens| tokens < minimum))
+        {
+            return true;
+        }
+        match session {
+            Some((ledger, Some(id))) if timed => ledger
+                .is_committed_until(Some(id), content, Instant::now(), &expired)
+                .unwrap_or_else(|| {
+                    ledger_unavailable.set(true);
+                    true
+                }),
+            Some((ledger, Some(id))) => ledger.is_committed(Some(id), content, Instant::now()),
+            _ => false,
+        }
+    };
+    let unverified_session = || {
+        keep(if expired() {
+            Disposition::Deadline
+        } else {
+            Disposition::KeptBaseline {
+                reason: "session commitments unavailable before publication".into(),
             }
+        })
     };
     let role_units =
         compression.role_policy.compress_system || compression.role_policy.compress_user_messages;
@@ -1071,6 +1092,9 @@ fn observe_since(
     }
     if expired() {
         return Ok(keep(Disposition::Deadline));
+    }
+    if ledger_unavailable.get() {
+        return Ok(unverified_session());
     }
     if eligible.is_empty() {
         return Ok(keep(Disposition::NoEligibleResult));
@@ -1179,7 +1203,13 @@ fn observe_since(
                 if expired() {
                     return Ok(keep(Disposition::Deadline));
                 }
-                ledger.commit(Some(id), &contents, Instant::now());
+                if timed {
+                    if !ledger.commit_until(Some(id), &contents, Instant::now(), &expired) {
+                        return Ok(unverified_session());
+                    }
+                } else {
+                    ledger.commit(Some(id), &contents, Instant::now());
+                }
             }
             Ok((
                 ObservationOutcome {

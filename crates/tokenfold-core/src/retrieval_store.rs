@@ -1482,8 +1482,23 @@ fn now_unix() -> u64 {
 
 /// Lowercase hex SHA-256 of `bytes`.
 pub fn hex_sha256(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(digest.len() * 2);
+    hex_digest(Sha256::digest(bytes))
+}
+
+#[doc(hidden)]
+pub fn hex_sha256_checked(bytes: &[u8], mut expired: impl FnMut() -> bool) -> Option<String> {
+    let mut digest = Sha256::new();
+    for chunk in bytes.chunks(4096) {
+        if expired() {
+            return None;
+        }
+        digest.update(chunk);
+    }
+    (!expired()).then(|| hex_digest(digest.finalize()))
+}
+
+fn hex_digest(digest: impl IntoIterator<Item = u8>) -> String {
+    let mut hex = String::with_capacity(64);
     for byte in digest {
         use std::fmt::Write;
         let _ = write!(hex, "{byte:02x}");

@@ -779,6 +779,9 @@ TTLs are applied to original commitment age. Corruption, incompatible versions o
 wall-clock metadata refuse startup. A failed write clears trust and stops new commitments
 until restart. With a regressed wall clock, operators must not restore an older snapshot as
 an authoritative current ledger. This does not promise provider cache hits or compact history.
+With a positive compression deadline, a busy session ledger or unfinished fingerprinting
+keeps the verified baseline. If you opt into persistence, an accepted commitment still
+flushes its snapshot synchronously; that disk operation can add latency.
 
 ### Explicit context selection (experimental)
 
