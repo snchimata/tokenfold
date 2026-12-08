@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::{Code, ErrorData, effective_mode, serialize_reply};
 use crate::codec::contains_folded_frame;
 use crate::report::SupportMode;
-use crate::retrieval_store::{RetrievalOutcome, RetrievalStore, resolve_markers};
+use crate::retrieval_store::{RetrievalOutcome, RetrievalQuery, RetrievalStore, resolve_markers};
 use crate::transforms::{json_dict, json_fold, log_fold};
 
 // Bound compressed input, cumulative store reads, and each representation on restore.
@@ -16,6 +16,7 @@ pub const MAX_RESTORE_BYTES: usize = 8 * 1024 * 1024;
 struct Call {
     text: String,
     store: Option<StoreOptions>,
+    query: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -57,13 +58,18 @@ pub fn restore_json(wire: &str) -> serde_json::Result<String> {
     )
 }
 
-fn restore(Call { text, store }: Call) -> Result<Restored, Code> {
+fn restore(Call { text, store, query }: Call) -> Result<Restored, Code> {
     if effective_mode(SupportMode::Optimize).1 {
         return Ok(Restored { output: text });
     }
     if text.len() > MAX_RESTORE_BYTES {
         return Err(Code::TooLarge);
     }
+    let query = query
+        .as_deref()
+        .map(RetrievalQuery::new)
+        .transpose()
+        .map_err(|_| Code::BadOption)?;
     let (namespace, store) = match store {
         Some(config) => {
             let (namespace, store) = config.resolve()?;
@@ -92,9 +98,11 @@ fn restore(Call { text, store }: Call) -> Result<Restored, Code> {
         RetrievalOutcome::Unauthorized => return Err(Code::NamespaceDenied),
         RetrievalOutcome::OverBudget { .. } => return Err(Code::TooLarge),
     };
-    String::from_utf8(bytes)
-        .map(|output| Restored { output })
-        .map_err(|_| Code::NotJson)
+    let output = String::from_utf8(bytes).map_err(|_| Code::NotJson)?;
+    if query.is_some_and(|query| !query.matches_text(&output)) {
+        return Err(Code::NotFound);
+    }
+    Ok(Restored { output })
 }
 
 fn restore_inline(bytes: Vec<u8>) -> Result<Vec<u8>, Code> {

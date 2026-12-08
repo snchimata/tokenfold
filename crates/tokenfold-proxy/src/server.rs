@@ -40,7 +40,8 @@ use tokenfold_core::measurement::{
 };
 use tokenfold_core::report::{CompressionReport, TransformStatus};
 use tokenfold_core::retrieval_store::{
-    RetrievalOutcome, RetrievalStore, RetrievedOriginal, hex_sha256, parse_retrieval_reference,
+    RetrievalOutcome, RetrievalQuery, RetrievalStore, RetrievedOriginal, hex_sha256,
+    parse_retrieval_reference,
 };
 use tokenfold_core::stats::{self, LedgerRecord, LedgerStore};
 use tokenfold_core::status::Status;
@@ -308,7 +309,7 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
         (Method::Post, "/v1/retrieve") => handle_retrieve_post(config, &headers, &body),
         (Method::Get, "/v1/retrieve/stats") => handle_retrieve_stats(config),
         (Method::Get, p) if p.starts_with("/v1/retrieve/") => {
-            handle_retrieve_get(config, &headers, p)
+            handle_retrieve_get(config, &headers, p, &url)
         }
         (Method::Get, "/stats") => handle_stats(config, &url),
         _ if is_control => error_response(404, "unknown control route"),
@@ -1669,18 +1670,32 @@ fn handle_retrieve_post(
         Ok(pair) => pair,
         Err(message) => return error_response(400, &message),
     };
-    retrieve_response(config.retrieval_store.retrieve_with_metadata_authorized(
-        &hash,
-        &namespace,
-        &authorized_namespaces_from_env(),
-        max_restore_bytes_from_env(),
-    ))
+    let query = match value.get("query") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(query)) => match RetrievalQuery::new(query) {
+            Ok(query) => Some(query),
+            Err(error) => return error_response(400, &error.to_string()),
+        },
+        Some(_) => return error_response(400, "invalid retrieval query"),
+    };
+    retrieve_response(
+        config
+            .retrieval_store
+            .retrieve_with_metadata_authorized(
+                &hash,
+                &namespace,
+                &authorized_namespaces_from_env(),
+                max_restore_bytes_from_env(),
+            )
+            .filtered_by(query.as_ref()),
+    )
 }
 
 fn handle_retrieve_get(
     config: &ProxyConfig,
     headers: &[Header],
     path: &str,
+    url: &str,
 ) -> (u16, Response<BodyReader>) {
     let hash = path.trim_start_matches("/v1/retrieve/");
     let hash = match parse_retrieval_reference(hash) {
@@ -1688,12 +1703,57 @@ fn handle_retrieve_get(
         Err(error) => return error_response(400, &error.to_string()),
     };
     let namespace = retrieval_namespace_header(headers);
-    retrieve_response(config.retrieval_store.retrieve_with_metadata_authorized(
-        &hash,
-        &namespace,
-        &authorized_namespaces_from_env(),
-        max_restore_bytes_from_env(),
-    ))
+    let query = match retrieval_url_query(url) {
+        Ok(value) => value,
+        Err(error) => return error_response(400, &error),
+    };
+    retrieve_response(
+        config
+            .retrieval_store
+            .retrieve_with_metadata_authorized(
+                &hash,
+                &namespace,
+                &authorized_namespaces_from_env(),
+                max_restore_bytes_from_env(),
+            )
+            .filtered_by(query.as_ref()),
+    )
+}
+
+fn retrieval_url_query(url: &str) -> Result<Option<RetrievalQuery>, String> {
+    let mut query = None;
+    if let Some((_, params)) = url.split_once('?') {
+        for pair in params.split('&') {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let key = decode_query_component(key).ok_or("invalid retrieval query parameter")?;
+            if key != "query" {
+                continue;
+            }
+            if query.is_some() {
+                return Err("retrieval query may only be supplied once".into());
+            }
+            let value = decode_query_component(value).ok_or("invalid retrieval query encoding")?;
+            query = Some(RetrievalQuery::new(&value).map_err(|error| error.to_string())?);
+        }
+    }
+    Ok(query)
+}
+
+fn decode_query_component(input: &str) -> Option<String> {
+    let mut bytes = input.bytes();
+    let mut decoded = Vec::with_capacity(input.len());
+    while let Some(byte) = bytes.next() {
+        decoded.push(match byte {
+            b'+' => b' ',
+            b'%' => {
+                let high = char::from(bytes.next()?).to_digit(16)?;
+                let low = char::from(bytes.next()?).to_digit(16)?;
+                ((high << 4) | low) as u8
+            }
+            _ => byte,
+        });
+    }
+    String::from_utf8(decoded).ok()
 }
 
 /// The namespaces this proxy may retrieve from, from

@@ -131,9 +131,9 @@ test('private reversible prepare publishes restorable markers', async () => {
       JSON.stringify({text: marked, store: requestStore}))), {output: text});
     const markedRows = JSON.parse(marked).rows;
     const index = markedRows.findIndex(row => '$tf_ref' in row);
-    const args = {ref: JSON.stringify(markedRows[index].$tf_ref)};
+    const args = {ref: JSON.stringify(markedRows[index].$tf_ref), query: 'record'};
     const retrieved = JSON.parse(await native()._sdkRestoreJson(
-      JSON.stringify({text: args.ref, store: requestStore}))).output;
+      JSON.stringify({text: args.ref, query: args.query, store: requestStore}))).output;
     assert.equal(retrieved, rows[index]);
     const body = JSON.parse(prepared.output);
     body.messages.push(

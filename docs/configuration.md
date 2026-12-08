@@ -713,9 +713,23 @@ Background GC runs outside request handlers every hour by default. Set
 waiting for its lock. Failed cleanup leaves the proxy serving requests and
 is retried at the next interval.
 
+### Filter a referenced original
+
+Use `tokenfold retrieve <hash-or-marker> --query "parser EOF"`,
+`GET /v1/retrieve/<hash>?query=parser+EOF`, or a `query` string in the JSON
+body of `POST /v1/retrieve`. The MCP `tokenfold_retrieve` tool accepts the
+same filter alongside a `hash` or `marker`.
+
+A case-insensitive whole-word match on any query term returns the complete
+original; a nonmatch returns the usual missing result, with no content.
+Queries must contain a word and fit in 4096 UTF-8 bytes. Authorization,
+expiry and restore-size checks still apply before matching. This filter
+never searches other entries or returns snippets.
+
 ### Host-published MCP evidence search
 
-`tokenfold_retrieve` also accepts `query`, `namespace` and `top_k` (default 5, maximum 20).
+Without a hash or marker, `tokenfold_retrieve` accepts `query`,
+`namespace` and `top_k` (default 5, maximum 20) for ranked search.
 Search is opt-in: set `TOKENFOLD_RETRIEVAL_SEARCH_MANIFEST` to a host-owned JSON file:
 
 ```json

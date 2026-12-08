@@ -971,6 +971,39 @@ fn retrieve_missing_hash_is_a_clear_nonzero_exit() {
 }
 
 #[test]
+fn retrieve_query_returns_the_exact_original_or_no_output() {
+    use tokenfold_core::retrieval_store::RetrievalStore;
+
+    let root = unique_temp_dir("retrieve_query");
+    let original = b" parser stopped at EOF\r\n preserve the rest \r\n";
+    let marker = RetrievalStore::filesystem(&root)
+        .store(original, "default", None)
+        .unwrap();
+    let retrieve = |text| {
+        Command::new(bin())
+            .args([
+                "retrieve",
+                &marker.hash,
+                "--retrieval-store",
+                root.to_str().unwrap(),
+                "--query",
+                text,
+            ])
+            .env("TOKENFOLD_RETRIEVAL_AUTHORIZED_NAMESPACES", "default")
+            .output()
+            .unwrap()
+    };
+    let matched = retrieve("PARSER");
+    let missing = retrieve("query-canary");
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(matched.status.success());
+    assert_eq!(matched.stdout, original);
+    assert_eq!(missing.status.code(), Some(8));
+    assert!(missing.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&missing.stderr).contains("query-canary"));
+}
+
+#[test]
 fn retrieve_on_a_report_file_says_no_storable_hash_rather_than_guessing() {
     let report_path = unique_temp_dir("retrieve_report").with_extension("json");
     let out = Command::new(bin())

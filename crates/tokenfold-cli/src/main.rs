@@ -15,7 +15,9 @@ use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
 use tokenfold_core::report::{
     CommandReport, PipelineReport, PipelineStageReport, RetrievalReport, TransformStatus,
 };
-use tokenfold_core::retrieval_store::{RetrievalMarker, RetrievalStore, RetrievalStrategy};
+use tokenfold_core::retrieval_store::{
+    RetrievalMarker, RetrievalQuery, RetrievalStore, RetrievalStrategy,
+};
 use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TiktokenEstimator, TokenEstimator};
 use tokenfold_core::{
     CompressionInput, CompressionPolicy, Fidelity, InputFormat, Representation, TokenFoldError,
@@ -241,6 +243,9 @@ enum Command {
         retrieval_namespace: Option<String>,
         #[arg(long = "retrieval-store")]
         retrieval_store: Option<PathBuf>,
+        /// Require a case-insensitive whole-word match without truncating the original.
+        #[arg(long)]
+        query: Option<String>,
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
@@ -527,12 +532,14 @@ fn main() {
             reference,
             retrieval_namespace,
             retrieval_store,
+            query,
             output,
         } => cmd_retrieve(
             &global,
             reference,
             retrieval_namespace,
             retrieval_store,
+            query,
             output,
         ),
         Command::Config {
@@ -2288,6 +2295,7 @@ fn cmd_retrieve(
     reference: String,
     namespace_flag: Option<String>,
     retrieval_store: Option<PathBuf>,
+    query: Option<String>,
     output: Option<PathBuf>,
 ) -> Result<i32, TokenFoldError> {
     let overrides = overrides_for(global, None, None, None, false, None);
@@ -2302,6 +2310,11 @@ fn cmd_retrieve(
         )
     };
     if reference == "gc" {
+        if query.is_some() {
+            return Err(TokenFoldError::InvalidInput(
+                "retrieve gc does not accept --query".into(),
+            ));
+        }
         if namespace_flag.is_some() {
             return Err(TokenFoldError::InvalidInput(
                 "retrieve gc operates on the whole store, not one namespace".into(),
@@ -2357,15 +2370,19 @@ fn cmd_retrieve(
         .or(parsed.namespace)
         .unwrap_or_else(|| resolved.effective.retrieval_namespace.clone());
     let hash = parsed.hash;
+    let query = query.as_deref().map(RetrievalQuery::new).transpose()?;
 
     let store = open_store()?;
 
-    match store.retrieve_with_metadata_authorized(
-        &hash,
-        &namespace,
-        &resolved.effective.retrieval_authorized_namespaces,
-        resolved.effective.retrieval_max_restore_bytes,
-    ) {
+    match store
+        .retrieve_with_metadata_authorized(
+            &hash,
+            &namespace,
+            &resolved.effective.retrieval_authorized_namespaces,
+            resolved.effective.retrieval_max_restore_bytes,
+        )
+        .filtered_by(query.as_ref())
+    {
         tokenfold_core::retrieval_store::RetrievalOutcome::Found(entry) => {
             write_payload(output.as_deref(), &entry.bytes)?;
             if global.json {

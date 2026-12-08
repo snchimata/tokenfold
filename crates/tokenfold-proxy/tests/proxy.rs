@@ -3788,6 +3788,80 @@ fn retrieve_refuses_a_namespace_outside_the_authorized_set_with_403() {
 }
 
 #[test]
+fn retrieval_query_preserves_exact_bytes_and_security_statuses() {
+    use tokenfold_core::retrieval_store::RetrievalStore;
+
+    let root = unique_temp_path("retrieve_query");
+    let store = RetrievalStore::filesystem(&root);
+    let original = "  Résumé parser failed.\r\nKeep the entire original.\r\n";
+    let entry = store.store(original.as_bytes(), "mine", None).unwrap();
+    let expired = store.store(b"expired parser", "mine", Some(0)).unwrap();
+    let oversized = store.store(&[b'x'; 129], "mine", None).unwrap();
+    let proxy = ProxyProcess::start_with_env(
+        "https://example.invalid",
+        &["--retrieval-store-path", root.to_str().unwrap()],
+        &[
+            ("TOKENFOLD_RETRIEVAL_AUTHORIZED_NAMESPACES", "mine"),
+            ("TOKENFOLD_RETRIEVAL_MAX_RESTORE_BYTES", "128"),
+        ],
+    );
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let get = |hash, query, namespace| {
+        client
+            .get(proxy.url(&format!("/v1/retrieve/{hash}?{query}")))
+            .header("X-TokenFold-Retrieve-Store", namespace)
+            .call()
+            .unwrap()
+    };
+    let found = get(&entry.hash, "qu%65ry=R%C3%89SUM%C3%89+irrelevant", "mine");
+    assert_eq!(found.status(), 200);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body_text(found)).unwrap()["content"],
+        original
+    );
+    for (hash, query, namespace, status) in [
+        (&entry.hash, "query=querycanary", "mine", 404),
+        (&entry.hash, "query=parser", "other", 403),
+        (&expired.hash, "query=unmatched", "mine", 410),
+        (&oversized.hash, "query=unmatched", "mine", 413),
+        (&entry.hash, "query=parser&qu%65ry=nomatch", "mine", 400),
+        (&entry.hash, "query=%FF", "mine", 400),
+        (&entry.hash, "query=---", "mine", 400),
+    ] {
+        let response = get(hash, query, namespace);
+        assert_eq!(response.status(), status);
+        let body = body_text(response);
+        assert!(!body.contains("querycanary"));
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&body)
+                .unwrap()
+                .get("content")
+                .is_none()
+        );
+    }
+    let post = client
+        .post(proxy.url("/v1/retrieve"))
+        .header("X-TokenFold-Retrieve-Store", "mine")
+        .header("Content-Type", "application/json")
+        .send(
+            serde_json::json!({"hash":entry.hash,"query":"parser"})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    assert_eq!(post.status(), 200);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body_text(post)).unwrap()["content"],
+        original
+    );
+    drop(proxy);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 #[ignore = "manual transport gate: this Windows loopback environment loses half-close responses"]
 fn retrieval_refusal_delivers_the_full_body_after_client_half_close() {
     let store_dir = unique_temp_path("retrieve_half_close");

@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use tokenfold_core::config::{AnalyticsSettings, CompressorControls, PolicySection};
 use tokenfold_core::report::CompressionReport;
 use tokenfold_core::retrieval_store::{
-    RetrievalOutcome, RetrievalStore, RetrievedOriginal, parse_retrieval_reference,
+    RetrievalOutcome, RetrievalQuery, RetrievalStore, RetrievedOriginal, parse_retrieval_reference,
 };
 use tokenfold_core::stats;
 use tokenfold_core::{
@@ -210,7 +210,7 @@ fn retrieve_input_schema() -> Value {
                 "type": "string",
                 "description": "Reserved; not resolvable in this pass (RetrievalReport carries no per-entry content hash yet).",
             },
-            "query": {"type":"string", "description":"Search host-approved evidence instead of exact lookup. Requires TOKENFOLD_RETRIEVAL_SEARCH_MANIFEST."},
+            "query": {"type":"string", "description":"Filter an explicit hash or marker without truncation. Without one, rank host-approved evidence from TOKENFOLD_RETRIEVAL_SEARCH_MANIFEST."},
             "top_k": {"type":"integer", "minimum":1, "maximum":20},
         },
     })
@@ -578,9 +578,19 @@ fn call_retrieve(arguments: &Value) -> Value {
 /// its own namespace), then `hash` (looked up under the `"default"` namespace — the tool schema
 /// has no namespace field of its own), then `report_ref`.
 fn run_retrieve(arguments: &Value) -> Result<Value, String> {
-    if arguments.get("query").is_some() {
+    if arguments.get("query").is_some()
+        && arguments.get("hash").is_none()
+        && arguments.get("marker").is_none()
+    {
         return run_evidence_search(arguments);
     }
+    let query = arguments
+        .get("query")
+        .map(|value| {
+            let query = value.as_str().ok_or("invalid retrieval query")?;
+            RetrievalQuery::new(query).map_err(|error| error.to_string())
+        })
+        .transpose()?;
     let marker = arguments.get("marker").and_then(Value::as_str);
     let hash_arg = arguments.get("hash").and_then(Value::as_str);
     let report_ref = arguments.get("report_ref").and_then(Value::as_str);
@@ -610,12 +620,14 @@ fn run_retrieve(arguments: &Value) -> Result<Value, String> {
 
     let store = retrieval_store_from_env()?;
     Ok(retrieve_outcome_to_value(
-        store.retrieve_with_metadata_authorized(
-            &reference.hash,
-            &namespace,
-            &authorized_namespaces_from_env(),
-            max_restore_bytes_from_env()?,
-        ),
+        store
+            .retrieve_with_metadata_authorized(
+                &reference.hash,
+                &namespace,
+                &authorized_namespaces_from_env(),
+                max_restore_bytes_from_env()?,
+            )
+            .filtered_by(query.as_ref()),
     ))
 }
 

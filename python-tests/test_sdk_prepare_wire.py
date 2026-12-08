@@ -109,9 +109,9 @@ def test_private_reversible_prepare_publishes_restorable_markers(tmp_path):
         dict(text=marked, store=store)))) == {"output": original}
     marked_rows = json.loads(marked)["rows"]
     index, row = next((i, row) for i, row in enumerate(marked_rows) if "$tf_ref" in row)
-    call = dict(ref=json.dumps(row["$tf_ref"]))
+    call = dict(ref=json.dumps(row["$tf_ref"]), query="record")
     retrieved = json.loads(_native._sdk_restore_json(json.dumps(
-        dict(text=call["ref"], store=store))))["output"]
+        dict(text=call["ref"], query=call["query"], store=store))))["output"]
     assert retrieved == json.dumps(json.loads(original)["rows"][index], separators=(",", ":"))
     body = json.loads(provider_decision["output"])
     tool = body["tools"][0]["function"]["name"]

@@ -5,6 +5,21 @@
     "expected": {"output": "  plain text\n"}
   },
   {
+    "name": "query returns the entire matching text",
+    "call": {"text": "  Résumé parser\r\nkeep this line\n", "query": "RÉSUMÉ"},
+    "expected": {"output": "  Résumé parser\r\nkeep this line\n"}
+  },
+  {
+    "name": "query miss has no partial output",
+    "call": {"text": "parser finished\n", "query": "parse"},
+    "expected": {"error": {"code": "not_found", "class": "missing_error", "message": "the stored original was not found", "retryable": false}}
+  },
+  {
+    "name": "nullable query is equivalent to omission",
+    "call": {"text": "unchanged", "query": null},
+    "expected": {"output": "unchanged"}
+  },
+  {
     "name": "plain JSON keeps exact literals and key order",
     "call": {"text": "{ \"z\":1.0, \"y\":-0.0, \"x\":1e3, \"id\":18446744073709551615 }"},
     "expected": {"output": "{ \"z\":1.0, \"y\":-0.0, \"x\":1e3, \"id\":18446744073709551615 }"}

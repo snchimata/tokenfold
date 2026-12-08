@@ -26,7 +26,9 @@ use sha2::{Digest, Sha256};
 use crate::errors::TokenFoldError;
 use crate::transforms::redaction;
 
+mod query;
 mod restore;
+pub use query::RetrievalQuery;
 pub(crate) use restore::contains_json_marker;
 pub use restore::{MarkerKind, ResolvedMarkers, resolve_markers};
 

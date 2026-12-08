@@ -17,6 +17,39 @@ fn private_restore_wire_fixtures() {
     }
 }
 
+#[test]
+fn private_restore_query_filters_only_a_complete_authorized_original() {
+    use serde_json::json;
+    use tokenfold_core::retrieval_store::RetrievalStore;
+
+    let root = std::env::temp_dir().join(format!("tokenfold-sdk-query-{}", std::process::id()));
+    let store = RetrievalStore::filesystem(root.join("retrieve"));
+    let original = "  Résumé parser failed at EOF.\r\nKeep this exact tail.\r\n";
+    let entry = store.store(original.as_bytes(), "sdk", None).unwrap();
+    let expired = store.store(b"expired parser", "sdk", Some(0)).unwrap();
+    let lookup = |text: &str, query: serde_json::Value| {
+        restore_wire(json!({"text":text,
+        "query":query,"store":{"namespace":"sdk","data_dir":root}}))
+    };
+    let matches = lookup(&entry.hash, json!("RÉSUMÉ"));
+    let missing = lookup(&entry.hash, json!("parse")); // whole words, not substrings
+    let empty = lookup(&entry.hash, json!("---"));
+    let stale = lookup(&expired.hash, json!("parser"));
+    let foreign = json!({"hash":entry.hash,"alg":"sha256","namespace":"other"}).to_string();
+    let denied = lookup(&foreign, json!("parser"));
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(matches, json!({"output":original}));
+    for (response, code) in [
+        (missing, "not_found"),
+        (empty, "bad_option"),
+        (stale, "expired"),
+        (denied, "namespace_denied"),
+    ] {
+        assert_eq!(response["error"]["code"], code);
+        assert!(response.get("output").is_none());
+    }
+}
+
 const RESTORE_LIMIT: usize = 8 * 1024 * 1024;
 
 fn restore_wire(call: serde_json::Value) -> serde_json::Value {
@@ -46,7 +79,9 @@ fn private_restore_bounds_plain_utf8_in_bytes() {
 
     let text = "é".repeat(RESTORE_LIMIT / 2);
     assert_eq!(restore_wire(json!({"text": text}))["output"], text);
-    assert_restore_too_large(restore_wire(json!({"text": text + "!"})));
+    assert_restore_too_large(restore_wire(
+        json!({"text": text + "!", "query": "unmatched"}),
+    ));
 }
 
 #[test]

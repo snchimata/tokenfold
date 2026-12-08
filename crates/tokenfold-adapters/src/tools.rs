@@ -32,10 +32,18 @@ pub const RETRIEVE_TOOL_NAME: &str = "tokenfold_retrieve";
 
 /// Build a tool definition, not an invocation or an instruction to modify a request.
 pub fn retrieve_tool(format: AdapterFormat) -> Option<Value> {
+    let required = if format == AdapterFormat::AnthropicMessages {
+        json!(["ref"])
+    } else {
+        json!(["ref", "query"])
+    };
     let schema = json!({
         "type": "object",
-        "properties": {"ref": {"type": "string", "description": "The marker JSON or SHA-256 hash, as text."}},
-        "required": ["ref"],
+        "properties": {
+            "ref": {"type": "string", "description": "The marker JSON or SHA-256 hash, as text."},
+            "query": {"type": ["string", "null"], "description": "Optional whole-word filter. Use null to retrieve without filtering."}
+        },
+        "required": required,
         "additionalProperties": false
     });
     let description = "Retrieve the exact original for a Tokenfold reference.";

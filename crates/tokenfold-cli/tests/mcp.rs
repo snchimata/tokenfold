@@ -5,6 +5,52 @@
 use serde_json::json;
 
 #[test]
+fn retrieval_query_with_hash_filters_the_named_original_not_the_manifest() {
+    use tokenfold_core::retrieval_store::RetrievalStore;
+
+    let root = unique_temp_path("query_by_hash");
+    let original = "Résumé parser source\r\nKeep exact bytes.";
+    let marker = RetrievalStore::filesystem(&root)
+        .store(original.as_bytes(), "host", None)
+        .unwrap();
+    let requests: String = ["PARSER", "querycanary"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, query)| {
+            json!({"jsonrpc":"2.0", "id": i+1, "method":"tools/call", "params":{
+                "name":"tokenfold_retrieve", "arguments":{
+                    "hash":marker.hash, "namespace":"host", "query":query
+                }
+            }})
+            .to_string()
+                + "\n"
+        })
+        .collect();
+    let replies = run_mcp_with_env(
+        &requests,
+        &[
+            ("TOKENFOLD_RETRIEVAL_STORE_PATH", root.to_str().unwrap()),
+            ("TOKENFOLD_RETRIEVAL_AUTHORIZED_NAMESPACES", "host"),
+        ],
+    );
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(
+        replies[0]["result"]["structuredContent"]["content"],
+        original
+    );
+    assert_eq!(
+        replies[1]["result"]["structuredContent"]["status"],
+        "missing"
+    );
+    assert!(
+        replies[1]["result"]["structuredContent"]
+            .get("content")
+            .is_none()
+    );
+    assert!(!replies[1].to_string().contains("querycanary"));
+}
+
+#[test]
 fn evidence_search_requires_host_publication_and_honors_total_restore_budget() {
     let root = unique_temp_path("search");
     let manifest_path = unique_temp_path("search_manifest");

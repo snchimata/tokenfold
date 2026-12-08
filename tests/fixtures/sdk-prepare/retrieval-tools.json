@@ -8,8 +8,11 @@
         "description": "Retrieve the exact original for a Tokenfold reference.",
         "parameters": {
           "type": "object",
-          "properties": {"ref": {"type": "string", "description": "The marker JSON or SHA-256 hash, as text."}},
-          "required": ["ref"],
+          "properties": {
+            "ref": {"type": "string", "description": "The marker JSON or SHA-256 hash, as text."},
+            "query": {"type": ["string", "null"], "description": "Optional whole-word filter. Use null to retrieve without filtering."}
+          },
+          "required": ["ref", "query"],
           "additionalProperties": false
         },
         "strict": true
@@ -24,8 +27,11 @@
       "description": "Retrieve the exact original for a Tokenfold reference.",
       "parameters": {
         "type": "object",
-        "properties": {"ref": {"type": "string", "description": "The marker JSON or SHA-256 hash, as text."}},
-        "required": ["ref"],
+        "properties": {
+          "ref": {"type": "string", "description": "The marker JSON or SHA-256 hash, as text."},
+          "query": {"type": ["string", "null"], "description": "Optional whole-word filter. Use null to retrieve without filtering."}
+        },
+        "required": ["ref", "query"],
         "additionalProperties": false
       },
       "strict": true
@@ -38,7 +44,10 @@
       "description": "Retrieve the exact original for a Tokenfold reference.",
       "input_schema": {
         "type": "object",
-        "properties": {"ref": {"type": "string", "description": "The marker JSON or SHA-256 hash, as text."}},
+        "properties": {
+          "ref": {"type": "string", "description": "The marker JSON or SHA-256 hash, as text."},
+          "query": {"type": ["string", "null"], "description": "Optional whole-word filter. Use null to retrieve without filtering."}
+        },
         "required": ["ref"],
         "additionalProperties": false
       }
