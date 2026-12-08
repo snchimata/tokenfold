@@ -228,12 +228,11 @@ pub static ALL_ENTRIES: &[ModeEntry] = &[
     // log_field_fold (v0.4): reversible columnar fold of TEMPLATED log lines — the log-line
     // analogue of json_field_fold (emit each shared line skeleton once + per-line captured fields).
     // Lossless (round-trip gated in the pipeline), so max_ratio is unrestricted (1.0), but like
-    // log_compaction it restructures what the model sees, so it stays out of Conservative and ships
-    // behind --experimental until its fidelity gate is green (the same path json_field_fold and
-    // log_compaction took). Runs before the lossy log_compaction (lossless-before-lossy ordering).
+    // log_compaction it restructures what the model sees, so it stays out of Conservative.
+    // Aggressive also considers two-line inputs; Balanced keeps the three-line minimum.
     ModeEntry {
         transform_id: TransformId::LogFieldFold,
-        version: "1.0.0",
+        version: crate::transforms::log_fold::TRANSFORM_VERSION,
         conservative_enabled: false,
         balanced_enabled: true,
         aggressive_enabled: true,

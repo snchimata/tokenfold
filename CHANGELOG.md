@@ -32,6 +32,8 @@
 - Optionally count SmolLM2-135M-Instruct with its pinned tokenizer using the
   `hf-tokenizer` Rust feature. The default build reports approximate counts for this model.
 - Improve the default SmolLM2 estimate for digit-heavy inputs without marking it exact.
+- Let Aggressive try lossless folding on eligible two-line logs. Balanced keeps its
+  three-line minimum; neither preset enables lossy compression by default.
 - Report the producing strategy and version on successful retrieval of reversible pruning
   and wrap originals, without changing marker syntax or the CLI's restored bytes.
 - Restore complete JSON payloads and legacy wrap captures with the Rust marker resolver.

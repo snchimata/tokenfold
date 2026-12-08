@@ -3043,6 +3043,31 @@ fn builtin_presets_differ_on_lossless_folding_and_opted_in_savings_caps() {
         templated
     );
 
+    let line = "INFO replication worker synchronized the complete remote index and rechecked every pending manifest before publishing checkpoint number";
+    let two = format!("{line} 1\n{line} 2\n");
+    let (baseline, _) = run("balanced", &two, &[]);
+    assert_eq!(baseline, two.as_bytes());
+    let (aggressive_fold, report) = run("aggressive", &two, &[]);
+    assert!(aggressive_fold.len() < baseline.len());
+    assert_eq!(
+        tokenfold_core::transforms::log_fold::unfold_log(
+            std::str::from_utf8(&aggressive_fold).unwrap()
+        ),
+        two
+    );
+    assert_eq!(report["fidelity"], "lossless");
+    assert!(report["retrieval"].is_null());
+    assert!(
+        report["compressed_tokens"].as_u64().unwrap() < report["original_tokens"].as_u64().unwrap()
+    );
+    let timestamped = templated.split_inclusive('\n').take(2).collect::<String>();
+    for oversized_frame in ["x=1\nx=2\n", &timestamped] {
+        assert_eq!(
+            run("aggressive", oversized_frame, &[]).0,
+            oversized_frame.as_bytes()
+        );
+    }
+
     let mut repeated =
         "Connecting to database using the configured pool and waiting for available sessions\n"
             .repeat(20);

@@ -66,11 +66,11 @@ applicable_formats = ["openai_json", "anthropic_json"]
 
 [[transforms]]
 id = "log_field_fold"
-version = "1.0.0"
+version = "1.1.0"
 # v0.4: reversible columnar fold of templated log lines (log-line analogue of json_field_fold —
 # emit each shared line skeleton once + per-line captured fields). Lossless (round-trip gated), so
-# max_ratio is unrestricted; out of Conservative; ships behind --experimental until its fidelity
-# gate is green; runs before the lossy log_compaction on plaintext/command-output logs.
+# max_ratio is unrestricted; out of Conservative; runs before lossy log_compaction.
+# Aggressive tries two-line inputs; Balanced keeps the three-line minimum.
 conservative_enabled = false
 balanced_enabled = true
 aggressive_enabled = true

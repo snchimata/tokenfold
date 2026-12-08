@@ -596,8 +596,8 @@ selection is explicitly enabled.
 | Preset | Behavior |
 | --- | --- |
 | `conservative` | Minification only; no restructuring of what the model sees. |
-| `balanced` (default) | Minifies JSON. Eligible JSON rows fold only with `--representation folded`. Reversible log folding is selected separately by the input format. |
-| `aggressive` | Same default transform set as `balanced`. Higher savings caps for certain opt-in transforms: explicitly enabled `log_compaction` accepts up to 75% savings versus 65% at `balanced`, and still requires lossy fidelity and consent. |
+| `balanced` (default) | Minifies JSON. Eligible JSON rows fold only with `--representation folded`. Tries lossless folding on eligible logs with at least three lines. |
+| `aggressive` | Also tries lossless folding on eligible two-line logs, but accepts it only if it round-trips byte for byte without increasing bytes or locally counted tokens. Higher savings caps for certain opt-in transforms: explicitly enabled `log_compaction` accepts up to 75% savings versus 65% at `balanced`, and still requires lossy fidelity and consent. |
 
 Provider message formats (`openai_json`, `anthropic_json`) use minification
 only; explicit column folding applies to generic JSON (`--format json`). The default

@@ -1,4 +1,4 @@
-//! `log_field_fold` transform (canonical id `"log_field_fold"`, v1.0.0).
+//! `log_field_fold` transform (canonical id `"log_field_fold"`, v1.1.0).
 //!
 //! Content-aware, **losslessly reversible** structural compression for line-oriented text
 //! (`InputFormat::PlainText` / `CommandOutput`). It is the log-line analogue of
@@ -28,7 +28,7 @@
 pub const TRANSFORM_ID: &str = "log_field_fold";
 
 /// Semantic version of this transform's output behavior.
-pub const TRANSFORM_VERSION: &str = "1.0.0";
+pub const TRANSFORM_VERSION: &str = "1.1.0";
 
 /// First line of the folded blob. Collision-unlikely in real logs; any actual collision is caught
 /// by the pipeline's round-trip safety gate, so it never corrupts data.
@@ -37,10 +37,8 @@ const HEADER: &str = "__tf_logfold1__";
 /// Placeholder standing in for a captured variable token inside a template.
 const PH: char = '\u{0}';
 
-/// Minimum number of lines worth folding, and the maximum distinct-template fraction below which a
-/// fold can pay off. Both are cheap early-outs; the pipeline also rolls back any net token
-/// regression, so these are heuristics, not the correctness boundary.
-const MIN_LINES: usize = 3;
+/// Keep the public transform's existing three-line minimum.
+pub(crate) const MIN_LINES: usize = 3;
 
 use regex::Regex;
 use std::sync::OnceLock;
@@ -81,11 +79,15 @@ fn templatize<'a>(
 /// unchanged when folding cannot help (too few lines, no shared templates, or a line contains the
 /// placeholder char). Never panics.
 pub fn fold_log(input: &str) -> String {
-    fold_log_checked(input, || false).expect("unlimited log fold cannot expire")
+    fold_log_checked(input, MIN_LINES, || false).expect("unlimited log fold cannot expire")
 }
 
 /// Returns no candidate if the budget expires during a line or row checkpoint.
-pub(crate) fn fold_log_checked(input: &str, mut expired: impl FnMut() -> bool) -> Option<String> {
+pub(crate) fn fold_log_checked(
+    input: &str,
+    min_lines: usize,
+    mut expired: impl FnMut() -> bool,
+) -> Option<String> {
     if expired() {
         return None;
     }
@@ -95,7 +97,7 @@ pub(crate) fn fold_log_checked(input: &str, mut expired: impl FnMut() -> bool) -
     // split_inclusive keeps each line's trailing '\n' as part of the segment, so reassembly is
     // byte-exact (CRLF, blank lines, and a missing final newline are all preserved).
     let segments = input.split_inclusive('\n');
-    if segments.clone().take(MIN_LINES).count() < MIN_LINES {
+    if segments.clone().take(min_lines).count() < min_lines {
         return Some(input.to_string());
     }
 
@@ -211,7 +213,7 @@ mod tests {
     fn a_checkpoint_cancels_folding_without_a_partial_frame() {
         let mut checks = 0;
         let input = "task=42 outcome=ready\n".repeat(20);
-        let result = fold_log_checked(&input, || {
+        let result = fold_log_checked(&input, MIN_LINES, || {
             checks += 1;
             checks == 5
         });
@@ -226,7 +228,7 @@ mod tests {
         let input = "task=42 outcome=ready\n".repeat(2_000);
         let budget = Duration::from_millis(500);
         let start = Instant::now();
-        let result = fold_log_checked(&input, || {
+        let result = fold_log_checked(&input, MIN_LINES, || {
             // Model a slow cooperative step without using CPU or leaving work running.
             std::thread::sleep(Duration::from_millis(2));
             start.elapsed() >= budget
@@ -281,6 +283,25 @@ mod tests {
         assert_lossless("a=1\r\na=2\r\na=3\r\n");
         assert_lossless("x=1\n\nx=2\n\nx=3\n");
         assert_lossless("x=1\nx=2\nx=3"); // no trailing newline
+    }
+
+    #[test]
+    fn two_line_folds_preserve_windows_line_endings_and_refuse_nonshared_templates() {
+        let line = "WARN retry has been scheduled in the deployment controller after reaching the regional health check threshold, attempt";
+        let input = format!("{line} 14\r\n{line} 15\r\n");
+        assert_eq!(fold_log(&input), input);
+        let folded = fold_log_checked(&input, 2, || false).unwrap();
+        assert!(folded.len() < input.len());
+        assert_eq!(unfold_log(&folded), input);
+        for different in [
+            format!("{line} 14\r\n{line} 15"),
+            format!("{line} 14\r\nrecord contains a NUL\0\r\n"),
+        ] {
+            assert_eq!(
+                fold_log_checked(&different, 2, || false).as_deref(),
+                Some(different.as_str())
+            );
+        }
     }
 
     #[test]
