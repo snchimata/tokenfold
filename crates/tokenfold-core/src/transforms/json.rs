@@ -108,31 +108,36 @@ pub(crate) fn write_json_checked(
     write_json_limited_checked(value, usize::MAX, expired)
 }
 
-/// Serialize without retaining bytes past the size or time limit.
-#[doc(hidden)]
-pub fn write_json_limited_checked(
+pub(crate) fn write_json_limited_checked(
     value: &impl serde::Serialize,
     max_bytes: usize,
-    mut expired: impl FnMut() -> bool,
+    expired: impl FnMut() -> bool,
 ) -> serde_json::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    write_json_to_limited_checked(value, max_bytes, &mut bytes, expired)
+        .map(|complete| complete.then_some(bytes))
+}
+
+/// Return false at the size or time limit. The caller must discard partial output.
+#[doc(hidden)]
+pub fn write_json_to_limited_checked(
+    value: &impl serde::Serialize,
+    max_bytes: usize,
+    output: impl Write,
+    mut expired: impl FnMut() -> bool,
+) -> serde_json::Result<bool> {
     let mut writer = CheckedWriter {
-        bytes: Vec::new(),
+        output,
         until_poll: 0,
-        limit: max_bytes,
+        remaining: max_bytes,
+        stopped: false,
         expired: &mut expired,
     };
     let result = serde_json::to_writer(&mut writer, value);
-    if (writer.expired)()
-        || result.as_ref().is_err_and(|error| {
-            matches!(
-                error.io_error_kind(),
-                Some(io::ErrorKind::TimedOut | io::ErrorKind::FileTooLarge)
-            )
-        })
-    {
-        return Ok(None);
+    if writer.stopped {
+        return Ok(false);
     }
-    result.map(|()| Some(writer.bytes))
+    result.map(|()| !(writer.expired)())
 }
 
 /// Serialize without retaining data past the byte limit.
@@ -164,32 +169,35 @@ impl<F: FnMut() -> bool> Read for CheckedReader<'_, F> {
     }
 }
 
-struct CheckedWriter<F> {
-    bytes: Vec<u8>,
+struct CheckedWriter<W, F> {
+    output: W,
     until_poll: usize,
-    limit: usize,
+    remaining: usize,
+    stopped: bool,
     expired: F,
 }
 
-impl<F: FnMut() -> bool> Write for CheckedWriter<F> {
+impl<W: Write, F: FnMut() -> bool> Write for CheckedWriter<W, F> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.len() > self.limit - self.bytes.len() {
+        if buf.len() > self.remaining {
+            self.stopped = true;
             return Err(io::ErrorKind::FileTooLarge.into());
         }
         if self.until_poll == 0 {
             if (self.expired)() {
+                self.stopped = true;
                 return Err(io::ErrorKind::TimedOut.into());
             }
             self.until_poll = SCAN_CHUNK_BYTES;
         }
-        let count = buf.len().min(self.until_poll);
-        self.bytes.extend_from_slice(&buf[..count]);
+        let count = self.output.write(&buf[..buf.len().min(self.until_poll)])?;
         self.until_poll -= count;
+        self.remaining -= count;
         Ok(count)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        self.output.flush()
     }
 }
 
@@ -242,13 +250,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn checked_json_sink_bounds_staged_data_and_propagates_storage_errors() {
+        let value = "x".repeat(3 * SCAN_CHUNK_BYTES);
+        let exact = serde_json::to_vec(&value).unwrap();
+        let mut output = Vec::new();
+        assert!(write_json_to_limited_checked(&value, exact.len(), &mut output, || false).unwrap());
+        assert_eq!(output, exact);
+
+        output.clear();
+        let mut polls = 0;
+        assert!(
+            !write_json_to_limited_checked(&value, exact.len(), &mut output, || {
+                polls += 1;
+                polls > 1
+            })
+            .unwrap()
+        );
+        assert_eq!(output, exact[..SCAN_CHUNK_BYTES]);
+
+        output.clear();
+        assert!(
+            !write_json_to_limited_checked(&value, exact.len() - 1, &mut output, || false).unwrap()
+        );
+        assert!(output.len() < exact.len());
+
+        struct FailingDisk;
+        impl Write for FailingDisk {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::TimedOut.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        assert_eq!(
+            write_json_to_limited_checked(&value, exact.len(), FailingDisk, || false)
+                .unwrap_err()
+                .io_error_kind(),
+            Some(io::ErrorKind::TimedOut)
+        );
+    }
+
+    #[test]
     fn checked_writer_does_not_finish_a_single_large_literal_after_cancellation() {
         let long = vec![b'x'; 3 * SCAN_CHUNK_BYTES];
         let mut polls = 0;
         let mut writer = CheckedWriter {
-            bytes: Vec::new(),
+            output: Vec::new(),
             until_poll: 0,
-            limit: usize::MAX,
+            remaining: usize::MAX,
+            stopped: false,
             expired: || {
                 polls += 1;
                 polls > 1
@@ -256,7 +307,7 @@ mod tests {
         };
         let result = writer.write_all(&long);
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
-        assert_eq!(writer.bytes, long[..SCAN_CHUNK_BYTES]);
+        assert_eq!(writer.output, long[..SCAN_CHUNK_BYTES]);
     }
 
     #[test]

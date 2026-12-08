@@ -30,13 +30,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokenfold_core::retrieval_store::{hex_sha256, hex_sha256_checked};
-use tokenfold_core::transforms::json::write_json_limited_checked;
+use tokenfold_core::transforms::json::write_json_to_limited_checked;
 
 const MAX_COMMITMENTS: usize = 256;
 const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
@@ -502,50 +502,57 @@ impl Persistence {
             written_at_ms: wall,
             sessions,
         };
-        let Some(bytes) =
-            write_json_limited_checked(&snapshot, MAX_SNAPSHOT_BYTES as usize, expired)
-                .map_err(|e| e.to_string())?
-        else {
-            if expired() {
-                return Ok(false);
-            }
-            return Err("observation snapshot too large".into());
-        };
+        if expired() {
+            return Ok(false);
+        }
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let temporary = self.path.with_extension(format!(
             "ledger-next-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temporary)
             .map_err(|e| e.to_string())?;
-        let written = (|| {
-            for chunk in bytes.chunks(64 * 1024) {
+        let mut staged = BufWriter::with_capacity(64 * 1024, file);
+        let written = (|| -> Result<bool, String> {
+            if !write_json_to_limited_checked(
+                &snapshot,
+                MAX_SNAPSHOT_BYTES as usize,
+                &mut staged,
+                expired,
+            )
+            .map_err(|e| e.to_string())?
+            {
                 if expired() {
                     return Ok(false);
                 }
-                file.write_all(chunk)?;
+                return Err("observation snapshot too large".into());
             }
+            staged.flush().map_err(|e| e.to_string())?;
             if expired() {
                 return Ok(false);
             }
-            file.sync_all()?;
-            Ok::<_, std::io::Error>(!expired())
+            staged.get_ref().sync_all().map_err(|e| e.to_string())?;
+            Ok(!expired())
         })();
+        // Don't flush pending bytes from Drop if the deadline or size limit refused them.
+        let (file, _) = staged.into_parts();
         drop(file);
         let result = written.and_then(|ready| {
             if !ready || expired() {
                 return Ok(false);
             }
-            std::fs::rename(&temporary, &self.path).map(|()| true)
+            std::fs::rename(&temporary, &self.path)
+                .map(|()| true)
+                .map_err(|e| e.to_string())
         });
         if !matches!(result, Ok(true)) {
             let _ = std::fs::remove_file(&temporary);
         }
-        result.map_err(|e| e.to_string())
+        result
     }
 }
 
@@ -636,27 +643,31 @@ mod tests {
         let ledger = SessionLedger::open_persistent(&path, Duration::from_secs(60), 1).unwrap();
         ledger.commit(Some("prior"), &["sent".into()], Instant::now());
         let original = std::fs::read(&path).unwrap();
-        let staging_exists = || {
-            std::fs::read_dir(&root).unwrap().flatten().any(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .contains(".ledger-next-")
-            })
+        let staging_len = || {
+            std::fs::read_dir(&root)
+                .unwrap()
+                .flatten()
+                .find(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".ledger-next-")
+                })
+                .map(|entry| entry.metadata().unwrap().len())
         };
         let disk_polls = std::cell::Cell::new(0);
         let accepted =
             ledger.commit_until(Some("next"), &["not sent".into()], Instant::now(), &|| {
-                if !staging_exists() {
+                if !staging_len().is_some_and(|len| len > 0) {
                     return false;
                 }
                 disk_polls.set(disk_polls.get() + 1);
-                // This fixture has one write chunk. Expire after writing and flushing it.
-                disk_polls.get() >= 3
+                // Expire after the second checkpoint: the buffer and file have both flushed.
+                disk_polls.get() >= 2
             });
         let same_snapshot = std::fs::read(&path).unwrap() == original;
         let still_trusted = ledger.is_committed(Some("prior"), "sent", Instant::now());
-        let stage_cleaned = !staging_exists();
+        let stage_cleaned = staging_len().is_none();
         assert!(
             ledger.commit_until(Some("next"), &["now sent".into()], Instant::now(), &|| {
                 false
@@ -675,7 +686,7 @@ mod tests {
             "a staged disk write cannot authorize expired output"
         );
         assert!(
-            disk_polls.get() >= 3,
+            disk_polls.get() >= 2,
             "did not reach the disk-flush checkpoint"
         );
         assert!(same_snapshot && still_trusted && stage_cleaned);

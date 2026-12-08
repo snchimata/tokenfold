@@ -780,9 +780,10 @@ wall-clock metadata refuse startup. A failed write clears trust and stops new co
 until restart. With a regressed wall clock, operators must not restore an older snapshot as
 an authoritative current ledger. This does not promise provider cache hits or compact history.
 With a positive compression deadline, a busy ledger or unfinished fingerprinting keeps
-the verified baseline. Persistent snapshots are staged and checked again after flushing,
-before replacing the previous snapshot. Individual disk operations are synchronous and can
-still add latency; the compression deadline does not bound filesystem or network I/O.
+the verified baseline. Persistent snapshots stream into a temporary file and are checked
+again after flushing, before replacing the previous snapshot. A canceled write leaves the
+previous snapshot intact. Individual disk operations are synchronous and can still add
+latency; the compression deadline does not bound filesystem or network I/O.
 
 ### Explicit context selection (experimental)
 
