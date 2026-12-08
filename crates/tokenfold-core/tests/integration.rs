@@ -97,6 +97,36 @@ fn deadline_does_not_substitute_json_for_an_explicit_toon_encoding() {
 }
 
 #[test]
+fn toon_compression_legacy_policy_cannot_commit_pruning_before_encoding() {
+    use tokenfold_core::budget::LossyPath;
+    let result = CompressionPolicy::builder()
+        .lossy(LossyPath::Heuristic)
+        .encoding(tokenfold_core::OutputEncoding::Toon)
+        .build();
+    assert!(
+        matches!(result, Err(tokenfold_core::TokenFoldError::ConfigError(message))
+        if message.contains("pruning cannot be combined with TOON"))
+    );
+}
+
+#[test]
+fn toon_compression_legacy_refusal_never_creates_the_original_store() {
+    let store = std::env::temp_dir().join(format!("tokenfold-toon-refused-{}", std::process::id()));
+    let policy = CompressionPolicy::builder()
+        .encoding(tokenfold_core::OutputEncoding::Toon)
+        .store_originals(true)
+        .retrieval_store_path(Some(store.clone()))
+        .build()
+        .unwrap();
+    let result = tokenfold_core::compress(CompressionInput::json(b"[]"), &policy);
+    assert!(
+        matches!(result, Err(tokenfold_core::TokenFoldError::InvalidInput(message))
+        if message.contains("byte size"))
+    );
+    assert!(!store.exists());
+}
+
+#[test]
 fn candidate_that_finishes_late_keeps_the_last_verified_transform() {
     use std::{
         cell::Cell,

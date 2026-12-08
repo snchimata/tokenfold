@@ -444,9 +444,9 @@ fn compress_inner(
                 )
             }));
     drop(json);
-    // A hard miss or a failed typed codec must not leave an original for an unreleased payload.
-    let defer_storage = policy.require_target
-        || (policy.fidelity.is_some() && policy.encoding == crate::codec::OutputEncoding::Toon);
+    // A hard miss or a refused codec must not leave an original for an unreleased payload.
+    let defer_storage =
+        policy.require_target || policy.encoding == crate::codec::OutputEncoding::Toon;
     let deferred_original = (defer_storage
         && !redact_only
         && !policy.preview
@@ -459,6 +459,7 @@ fn compress_inner(
     };
 
     let format = input.format;
+    let original_bytes = input.bytes.len();
     let mut output = apply_transforms(
         input,
         policy,
@@ -472,7 +473,7 @@ fn compress_inner(
         protect_workflow,
     )?;
     if !redact_only {
-        apply_output_encoding(&mut output, format, policy, estimator)?;
+        apply_output_encoding(&mut output, format, policy, estimator, original_bytes)?;
     }
     if let Some(original) = deferred_original
         && (!policy.require_target || output.report.meets_exact_target())
@@ -526,6 +527,7 @@ fn apply_output_encoding(
     format: InputFormat,
     policy: &CompressionPolicy,
     estimator: &dyn TokenEstimator,
+    original_bytes: usize,
 ) -> Result<(), TokenFoldError> {
     use crate::codec::OutputEncoding;
     if policy.encoding == OutputEncoding::Toon {
@@ -537,6 +539,11 @@ fn apply_output_encoding(
         // Explicit encoding is part of the output contract, not an optional transform.
         let tokens_before = output.report.compressed_tokens;
         let encoded = crate::codec::encode_toon(&output.bytes)?;
+        if encoded.len() > original_bytes {
+            return Err(TokenFoldError::InvalidInput(
+                "TOON output would increase byte size over the input; use JSON".into(),
+            ));
+        }
         if policy.fidelity.is_some() {
             let decoded = crate::decode(&encoded, crate::DecodeFormat::Toon)?;
             if !transforms::json::minify_json(&output.bytes).is_ok_and(|json| json == decoded) {
@@ -546,6 +553,11 @@ fn apply_output_encoding(
             }
         }
         let tokens_after = estimator.count_bytes(&encoded);
+        if tokens_after > output.report.original_tokens {
+            return Err(TokenFoldError::InvalidInput(
+                "TOON output would increase token count over the input; use JSON".into(),
+            ));
+        }
         let token_delta = tokens_after as i64 - tokens_before as i64;
         let mut encoding_warnings = Vec::new();
         if token_delta > 0 {

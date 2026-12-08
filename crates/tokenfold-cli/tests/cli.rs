@@ -2198,6 +2198,90 @@ fn v2_toon_compress_decodes_to_original_json_value() {
 }
 
 #[test]
+fn toon_compression_refuses_independent_byte_and_token_growth_before_publication() {
+    let estimator = tokenfold_core::pipeline::configured_estimator();
+    let fixtures = [
+        (br#"{"x":[1,2]}"#.as_slice(), false, true, "token count"),
+        (
+            br#"{"e":{"d":{"c":{"b":{"a":"hello"}}}}}"#.as_slice(),
+            true,
+            false,
+            "byte size",
+        ),
+    ];
+    let store = unique_temp_dir("toon_growth_store");
+    let file = unique_temp_dir("toon_growth_output").with_extension("toon");
+    let config = unique_temp_dir("toon_growth_config").with_extension("toml");
+    std::fs::write(
+        &config,
+        "[analytics]\nenabled = false\n[retrieval]\nstore_originals = true\n",
+    )
+    .unwrap();
+    for (raw, more_bytes, more_tokens, reason) in fixtures {
+        let encoded = tokenfold_core::encode_toon(raw).unwrap();
+        assert_eq!(encoded.len() > raw.len(), more_bytes);
+        assert_eq!(
+            estimator.count_bytes(&encoded) > estimator.count_bytes(raw),
+            more_tokens
+        );
+        let out = run_stdin(
+            &[
+                "--config",
+                config.to_str().unwrap(),
+                "compress",
+                "--format",
+                "json",
+                "--encoding",
+                "toon",
+                "--retrieval-store",
+                store.to_str().unwrap(),
+                "--output",
+                file.to_str().unwrap(),
+            ],
+            raw,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains(reason));
+        assert!(out.stdout.is_empty());
+        assert!(!store.exists() && !file.exists());
+    }
+    std::fs::remove_file(config).unwrap();
+}
+
+#[test]
+fn toon_compression_may_trade_intermediate_savings_without_growing_the_input() {
+    let raw = br#"{
+        "x": [
+            1,
+            2
+        ]
+    }"#;
+    let out = run_stdin(&["compress", "--format", "json", "--encoding", "toon"], raw);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(report["output_encoding"], "toon");
+    assert!(report["encoding"]["token_delta"].as_i64().unwrap() > 0);
+    assert!(
+        report["compressed_tokens"].as_u64().unwrap()
+            <= report["original_tokens"].as_u64().unwrap()
+    );
+    assert!(out.stdout.len() < raw.len());
+    assert_eq!(
+        tokenfold_core::decode(&out.stdout, tokenfold_core::DecodeFormat::Toon).unwrap(),
+        br#"{"x":[1,2]}"#
+    );
+}
+
+#[test]
 fn toon_metrics_example_round_trips() {
     let input = include_bytes!("../../../examples/toon_metrics.json");
     let compressed = run_stdin(

@@ -300,12 +300,9 @@ impl CompressionPolicy {
                 "folded representation cannot be combined with TOON encoding".into(),
             ));
         }
-        if (self.fidelity.is_some() || self.require_target)
-            && self.pruning_enabled()
-            && self.encoding == OutputEncoding::Toon
-        {
+        if self.pruning_enabled() && self.encoding == OutputEncoding::Toon {
             return Err(TokenFoldError::ConfigError(
-                "fidelity pruning cannot be combined with TOON encoding".into(),
+                "pruning cannot be combined with TOON encoding".into(),
             ));
         }
         if let Some(pruning) = &self.pruning {

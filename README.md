@@ -994,9 +994,11 @@ tokenfold decode payload.toon --from toon --output payload.json
 ```
 
 TOON is available only for generic JSON without pruning and never activates
-implicitly. Tokenfold refuses encodings that would change JSON literals. The
-receipt reports the exact encoding delta and warns when TOON is larger than the
-already-compressed JSON representation.
+implicitly. Tokenfold refuses encodings that would change JSON literals or
+exceed the original input's byte size or local token count. A refused encode
+does not emit JSON instead or store the original. When TOON meets the input
+limits but costs more tokens than the intermediate compact JSON, the receipt
+still reports that difference.
 
 
 <br />

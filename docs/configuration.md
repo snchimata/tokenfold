@@ -201,7 +201,7 @@ byte size or the local token count. An unsafe mask is refused rather than
 releasing the original credential.
 Optional compression candidates must not increase payload byte size, even if
 they save tokens. Byte-growing prune candidates are refused before publishing
-per-item retrieval evidence. Explicit output encodings remain a separate contract.
+per-item retrieval evidence.
 
 | CLI mode | What can leave the payload |
 | --- | --- |
@@ -220,8 +220,10 @@ permission, and lossless requests ignore them.
 Provider request envelopes are not pruned. `--require-target` exits 7 if the
 target cannot be verified with an exact count; it writes the receipt but
 publishes neither the payload nor pruning evidence or a whole-input backup.
-TOON cannot be combined with typed pruning. Explicit TOON output is refused if
-its round trip changes JSON literals, including a decimal it would round.
+TOON cannot be combined with pruning. Explicit TOON compression refuses output
+that would exceed the original input's byte size or local token count, or whose
+round trip changes JSON literals, including a decimal it would round. Refusal
+writes neither a payload nor a retrieval entry.
 
 MCP accepts `lossless` and `reversible` only and uses the host-configured
 retrieval store. The local proxy also refuses irreversible requests, and

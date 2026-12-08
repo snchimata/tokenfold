@@ -501,6 +501,26 @@ keep_ratio = 0.6
 }
 
 #[test]
+fn toon_compression_mcp_rejects_growth_without_a_payload() {
+    let request = serde_json::json!({
+        "jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"tokenfold_compress","arguments":{
+            "content":r#"{"x":[1,2]}"#,"format":"json","encoding":"toon"
+        }},
+    });
+    let replies = run_mcp(&format!("{request}\n"));
+    let result = &replies[0]["result"];
+    assert_eq!(result["isError"], true);
+    assert!(result["structuredContent"].is_null());
+    assert!(
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("token count")
+    );
+}
+
+#[test]
 fn size_thresholds_apply_to_mcp_host_configuration() {
     let config = unique_temp_path("mcp_size_thresholds").with_extension("toml");
     std::fs::write(&config, "[policy]\nmin_unit_tokens = 10000\n").unwrap();

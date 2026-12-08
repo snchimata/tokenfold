@@ -59,6 +59,15 @@ def test_toon_round_trip():
     assert json.loads(tokenfold.decode(result.payload, from_format="toon")) == value
 
 
+@pytest.mark.parametrize(
+    ("raw", "reason"),
+    [('{"x":[1,2]}', "token count"), ('{"e":{"d":{"c":{"b":{"a":"hello"}}}}}', "byte size")],
+)
+def test_toon_compression_rejects_growth(raw, reason):
+    with pytest.raises(tokenfold.InvalidInputError, match=reason):
+        tokenfold.compress(raw, format=tokenfold.InputFormat.JSON, encoding=tokenfold.Encoding.TOON)
+
+
 def test_pruning_policy_validation():
     policy = tokenfold.PruningPolicy(keep_ratio=0.5, preserve_paths=["events"])
     assert policy.keep_ratio == 0.5
