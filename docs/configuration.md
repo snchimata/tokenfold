@@ -806,6 +806,17 @@ Set the same options with `cache_mode` and `envelope_minify` in trusted
 `[proxy]` settings, or use `TOKENFOLD_PROXY_CACHE_MODE` and
 `TOKENFOLD_PROXY_ENVELOPE_MINIFY`.
 
+### Anthropic cache layout diagnostics
+
+The proxy checks [Anthropic Messages cache markers](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
+on eligible JSON generation and count requests. It reports the first definite
+layout issue to stderr: an invalid marker, unsupported placement, too many
+breakpoints, out-of-order TTLs, or a conflicting automatic TTL. The check runs
+after the proxy chooses the outgoing bytes, uses only spare inspection time,
+and skips ambiguous JSON or uncertain automatic targets. It never moves or
+inserts a marker, retries a provider call, or rejects the request. No warning
+does not prove provider acceptance or a cache hit.
+
 ### Freeze the provider prefix
 
 Set `frozen_prefix_messages` under `[policy]` to leave the first N entries in

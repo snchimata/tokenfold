@@ -2580,6 +2580,93 @@ fn anthropic_reversible_count_reuses_only_already_published_originals() {
 }
 
 #[test]
+fn anthropic_cache_layout_warnings_never_change_forwarding() {
+    const WARNING: &str = "warning: invalid Anthropic cache_control layout: ";
+    let good = r#"{
+        "tools": [{"name":"lookup","input_schema":{"type":"object","cache_control":{"type":"test data"}},"cache_control":{"type":"ephemeral","ttl":"1h"}}],
+        "system": [{"type":"text","text":"keep \/ intact","cache_control":{"type":"ephemeral","ttl":"5m"}}],
+        "messages": [{"role":"user","content":"hello"}]
+    }"#;
+    let invalid_order = good
+        .replace("\"1h\"", "\"swap\"")
+        .replace("\"5m\"", "\"1h\"")
+        .replace("\"swap\"", "\"5m\"");
+    let invalid_marker = good.replace("\"1h\"", "\"private-layout-check-canary\"");
+    let ambiguous_marker = good.replace(
+        "\"ttl\":\"1h\"",
+        "\"ttl\":\"1h\",\"ttl\":\"private-layout-check-canary\"",
+    );
+    let cases = [
+        ("/v1/messages", good, None),
+        ("/v1/messages", invalid_order.as_str(), Some("ttl_order")),
+        (
+            "/mounted/v1/messages/count_tokens",
+            invalid_marker.as_str(),
+            Some("invalid_marker"),
+        ),
+        ("/custom", invalid_order.as_str(), None),
+        ("/v1/messages", ambiguous_marker.as_str(), None),
+    ];
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{}", upstream.server_addr()),
+        &[],
+        &[("TOKENFOLD_POLICY_DEADLINE_MS", "1000")],
+    );
+    let attempts = cases.len();
+    let upstream_task = thread::spawn(move || {
+        let mut seen = Vec::new();
+        for _ in 0..attempts {
+            let mut request = upstream
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .expect("one provider call per request");
+            let mut wire = String::new();
+            request.as_reader().read_to_string(&mut wire).unwrap();
+            seen.push((request.url().to_owned(), wire));
+            request
+                .respond(Response::from_string("provider fixture").with_status_code(422))
+                .unwrap();
+        }
+        assert!(
+            upstream
+                .recv_timeout(Duration::from_millis(100))
+                .unwrap()
+                .is_none()
+        );
+        seen
+    });
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut warnings = Vec::new();
+    for (index, (path, request, expected_warning)) in cases.into_iter().enumerate() {
+        let response = client
+            .post(proxy.url(path))
+            .header("Content-Type", "application/json")
+            .send(request.as_bytes())
+            .unwrap();
+        assert_eq!(response.status(), 422);
+        assert_eq!(body_text(response), "provider fixture");
+        assert_eq!(wait_for_events(&proxy, index + 1).len(), index + 1);
+        warnings.extend(expected_warning);
+        let stderr = proxy.stderr_snapshot();
+        assert_eq!(
+            stderr
+                .lines()
+                .filter_map(|line| line.strip_prefix(WARNING))
+                .collect::<Vec<_>>(),
+            warnings,
+            "{path} should only report its own invalid layout"
+        );
+        assert!(!stderr.contains("private-layout-check-canary"));
+    }
+    let expected = cases.map(|(path, request, _)| (path.to_owned(), request.to_owned()));
+    assert_eq!(upstream_task.join().unwrap(), expected);
+}
+
+#[test]
 fn anthropic_count_tokens_uses_generation_policy_without_publishing() {
     let fixtures: Vec<serde_json::Value> = serde_json::from_str(include_str!(
         "../../../tests/fixtures/sdk-prepare/requests.json"

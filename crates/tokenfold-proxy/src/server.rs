@@ -56,7 +56,7 @@ use tokenfold_core::{
 use ureq::http::{Uri, uri::PathAndQuery};
 
 use crate::{
-    guard,
+    cache_layout, guard,
     routes::{Routes, count_generation_path, provider_adapter},
 };
 
@@ -1050,6 +1050,8 @@ struct RequestMetadata {
     has_responses_input: bool,
     model: Option<String>,
     anchor: Option<(&'static str, String)>,
+    // Retain the admitted document and whether lineage parsing proved it unambiguous.
+    cache_document: Option<(Value, bool)>,
 }
 
 impl RequestMetadata {
@@ -1066,16 +1068,18 @@ fn request_metadata(
     bytes: &[u8],
     expired: Option<&dyn Fn() -> bool>,
 ) -> Result<Option<RequestMetadata>, serde_json::Error> {
-    request_metadata_with_lineage(bytes, expired, None)
+    inspect_request_metadata(bytes, expired, None, false)
 }
 
-fn request_metadata_with_lineage(
+fn inspect_request_metadata(
     bytes: &[u8],
     expired: Option<&dyn Fn() -> bool>,
     format: Option<AdapterFormat>,
+    mut check_cache_layout: bool,
 ) -> Result<Option<RequestMetadata>, serde_json::Error> {
     let allow = expired.unwrap_or(&|| false);
     let mut anchor = None;
+    let mut unambiguous = false;
     let ordinary = || match expired {
         Some(expired) => tokenfold_core::transforms::json::parse_json_checked(bytes, expired),
         None => serde_json::from_slice(bytes).map(Some),
@@ -1083,14 +1087,18 @@ fn request_metadata_with_lineage(
     let value: Option<Value> = if let Some(format) = format {
         match tokenfold_core::safety::parse_unambiguous_json_checked(bytes, allow) {
             Ok(value) => {
+                unambiguous = true;
                 anchor = value
                     .as_ref()
                     .and_then(|value| provider_lineage_anchor(format, value, allow))
                     .map(|(kind, value)| (kind, value.to_owned()));
                 value
             }
-            // Keep normal forwarding admission separate from the stricter identity proof.
-            Err(_) => ordinary()?,
+            // Neither diagnostics nor identity proof can change forwarding admission.
+            Err(_) => {
+                check_cache_layout = false;
+                ordinary()?
+            }
         }
     } else {
         ordinary()?
@@ -1109,6 +1117,7 @@ fn request_metadata_with_lineage(
         has_responses_input: value["input"].is_array() || value["input"].is_string(),
         model,
         anchor,
+        cache_document: check_cache_layout.then_some((value, unambiguous)),
     }))
 }
 
@@ -1224,14 +1233,12 @@ fn handle_passthrough(
     // Both opaque and large bodies skip even the metadata parse. The compression cap does not
     // reject an already admitted body, and the forwarded bytes must stay untouched.
     let oversized = body.len() > config.max_compress_bytes;
+    let can_compress_json =
+        config.compress && !encoded && !bypassed && !oversized && content_type.contains("json");
     let explicit_session = header_value(headers, "x-tokenfold-session-id");
     let credential_scope = if config.stable_cache
-        && config.compress
+        && can_compress_json
         && !config.observe
-        && !encoded
-        && !oversized
-        && !bypassed
-        && content_type.contains("json")
         && observation_route.is_some()
         && explicit_session.is_none()
     {
@@ -1239,13 +1246,14 @@ fn handle_passthrough(
     } else {
         None
     };
-    let original_metadata = if encoded || oversized {
+    let mut original_metadata = if encoded || oversized {
         Ok(None)
     } else {
-        request_metadata_with_lineage(
+        inspect_request_metadata(
             &body,
             inspection_clock,
             credential_scope.and(observation_route),
+            can_compress_json && adapter == Some(AdapterFormat::AnthropicMessages),
         )
     };
     let inferred_session = credential_scope.and_then(|credentials| {
@@ -1265,8 +1273,6 @@ fn handle_passthrough(
         .ok()
         .and_then(Option::as_ref)
         .is_some_and(|metadata| metadata.has_body_for(adapter));
-    let can_compress_json =
-        config.compress && !encoded && !bypassed && !oversized && content_type.contains("json");
     let media_type = content_type.split(';').next().unwrap_or("").trim();
     let single_json = media_type == "application/json"
         || media_type
@@ -1555,6 +1561,11 @@ fn handle_passthrough(
         }
         forward_body = original;
     }
+    let cache_document = original_metadata
+        .as_mut()
+        .ok()
+        .and_then(Option::as_mut)
+        .and_then(|metadata| metadata.cache_document.take());
     let metadata = if !config.observe
         && (report.is_some()
             || observation.is_some()
@@ -1679,6 +1690,20 @@ fn handle_passthrough(
     } else {
         ResponseMode::Standard
     };
+    // Diagnostics only use spare inspection time, once forwarding is already decided.
+    if let Some((value, unambiguous)) = cache_document
+        && let Some(warning) = cache_layout::warning(&value, &inspection_expired)
+        && (unambiguous
+            || matches!(
+                tokenfold_core::safety::parse_unambiguous_json_checked(
+                    &forward_body,
+                    inspection_expired,
+                ),
+                Ok(Some(_))
+            ))
+    {
+        eprintln!("warning: invalid Anthropic cache_control layout: {warning}");
+    }
     let (status, mut response) =
         match send_upstream(&config.upstream_agent, uri, method, headers, &forward_body) {
             Ok(response) => {
@@ -2464,10 +2489,32 @@ mod response_tests {
     use super::*;
 
     #[test]
+    fn cache_diagnostics_do_not_change_the_admission_parse() {
+        let body = format!(
+            r#"{{"messages":[{{"role":"user","content":"{}","cache_control":null,"cache_control":{{"type":"invalid"}}}}]}}"#,
+            "text".repeat(4096),
+        );
+        let polls = Cell::new(0);
+        let clock = || {
+            polls.set(polls.get() + 1);
+            false
+        };
+        let ordinary = inspect_request_metadata(body.as_bytes(), Some(&clock), None, false)
+            .unwrap()
+            .unwrap();
+        let admission_polls = polls.replace(0);
+        let inspected = inspect_request_metadata(body.as_bytes(), Some(&clock), None, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ordinary.has_messages, inspected.has_messages);
+        assert_eq!(polls.get(), admission_polls, "diagnostics reran admission");
+    }
+
+    #[test]
     fn automatic_lineage_scopes_count_peer_and_rejects_ambiguous_identifiers() {
         let body = br#"{"model":"fixture","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"toolu_0123456789abcdef"}]}]}"#;
         let format = Some(AdapterFormat::AnthropicMessages);
-        let metadata = request_metadata_with_lineage(body, None, format)
+        let metadata = inspect_request_metadata(body, None, format, false)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -2481,7 +2528,7 @@ mod response_tests {
             r#""model":"fixture""#,
             r#""model":"other","model":"fixture""#,
         );
-        let ambiguous = request_metadata_with_lineage(duplicate.as_bytes(), None, format)
+        let ambiguous = inspect_request_metadata(duplicate.as_bytes(), None, format, false)
             .unwrap()
             .unwrap();
         assert!(ambiguous.anchor.is_none() && ambiguous.has_messages);
