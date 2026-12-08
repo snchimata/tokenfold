@@ -1562,6 +1562,62 @@ fn enabling_observations_shrinks_only_the_tool_result() {
 }
 
 #[test]
+fn provider_forwarding_matches_the_chat_golden_and_keeps_inactive_responses_exact() {
+    let (addr, captured) = spawn_echo_upstream_for(2);
+    let proxy = ProxyProcess::start(
+        &format!("http://{addr}"),
+        &[
+            "--observations",
+            "--observation-min-content-bytes",
+            "0",
+            "--representation",
+            "json",
+            "--workers",
+            "1",
+        ],
+    );
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    let fixtures: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/sdk-prepare/requests.json"
+    ))
+    .unwrap();
+    for (protocol, route, active) in [
+        ("openai_chat", "/v1/chat/completions", true),
+        ("openai_responses", "/v1/responses", false),
+    ] {
+        let fixture = fixtures
+            .iter()
+            .find(|item| item["call"]["protocol"] == protocol)
+            .unwrap();
+        let input = fixture["call"]["request"].as_str().unwrap();
+        let expected = if active {
+            fixture["expected"]["output"].as_str().unwrap()
+        } else {
+            input
+        };
+        let response = client
+            .post(proxy.url(route))
+            .header("Content-Type", "application/json")
+            .send(input.as_bytes())
+            .unwrap();
+        assert_eq!(response.status(), 200, "{protocol}");
+        let digest = response.headers()["x-tokenfold-feature-digest"]
+            .to_str()
+            .unwrap();
+        assert_eq!(digest.len(), 64, "{protocol}");
+        assert!(
+            digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "{protocol}"
+        );
+        assert_eq!(*captured.lock().unwrap(), expected.as_bytes(), "{protocol}");
+        body_text(response);
+    }
+}
+
+#[test]
 fn observation_guard_only_probes_an_authorized_store_namespace() {
     let root = unique_temp_path("observation_stored_guard");
     let store = tokenfold_core::retrieval_store::RetrievalStore::filesystem(&root);

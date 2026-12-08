@@ -591,6 +591,8 @@ fn finish(draft: Draft) -> Result<Decision, ErrorData> {
             Some(reason),
             None,
         );
+        // A refused write changes the outcome, not the policy or provider that was evaluated.
+        fallback.feature_digest = report.feature_digest;
         fallback.sdk_accounting = report.sdk_accounting.map(|mut counts| {
             counts.output = counts.original;
             counts

@@ -259,6 +259,50 @@ fn reversible_request_restores_tool_results_without_rewriting_the_envelope() {
 }
 
 #[test]
+fn reversible_provider_publication_failure_keeps_its_policy_fingerprint() {
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold-sdk-provider-store-failure-{}",
+        std::process::id()
+    ));
+    let blocked = root.join("not-a-directory");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(&blocked, b"do not replace").unwrap();
+    let ready_store = json!({"data_dir":root,"namespace":"sdk"});
+    let blocked_store = json!({"data_dir":blocked,"namespace":"sdk"});
+    let original = reversible_rows().to_string();
+    for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
+        .into_iter()
+        .zip(&FIXTURES)
+    {
+        let body = catalog_prefix(
+            &fixture.render("queue-1", "queue-1", &fixture.wire(&original)),
+            &retrieve_catalog(protocol),
+        );
+        let published = native_wire(&reversible_wire(protocol, &body, &ready_store));
+        assert!(
+            published["receipt"]["retrieval"]["marker_count"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        let fallback = native_wire(&reversible_wire(protocol, &body, &blocked_store));
+        assert_eq!(fallback["output"], body, "{protocol}");
+        assert_eq!(fallback["reason"], "store_unavailable", "{protocol}");
+        assert_eq!(
+            fallback["tokens_before"], fallback["tokens_after"],
+            "{protocol}"
+        );
+        assert!(fallback["receipt"]["retrieval"].is_null(), "{protocol}");
+        assert!(fallback["receipt"]["units"].is_null(), "{protocol}");
+        let digest = &published["receipt"]["feature_digest"];
+        assert_eq!(digest.as_str().unwrap().len(), 64, "{protocol}");
+        assert_eq!(&fallback["receipt"]["feature_digest"], digest, "{protocol}");
+    }
+    assert_eq!(std::fs::read(blocked).unwrap(), b"do not replace");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn retrieval_tool_results_stay_byte_exact() {
     let root = std::env::temp_dir().join(format!(
         "tokenfold-sdk-retrieve-reply-{}",
@@ -533,6 +577,57 @@ fn native_prepare_request_changes_only_the_explicit_tool_span_and_replays() {
         assert_eq!(observe["would_save"], reply["saved"]);
         assert_eq!(observe["saved"], 0);
         assert!(observe["receipt"].get("units").is_none());
+    }
+}
+
+#[test]
+fn shared_provider_goldens_match_the_direct_adapter_and_native_receipt_units() {
+    use tokenfold_core::report::UnitReport;
+
+    let fixtures: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/sdk-prepare/requests.json"
+    ))
+    .unwrap();
+    for item in fixtures {
+        let call = &item["call"];
+        let label = item["name"].as_str().unwrap();
+        let body = call["request"].as_str().unwrap().as_bytes();
+        let format = match call["protocol"].as_str().unwrap() {
+            "openai_chat" => AdapterFormat::OpenAiChat,
+            "anthropic_messages" => AdapterFormat::AnthropicMessages,
+            "openai_responses" => AdapterFormat::OpenAiResponses,
+            protocol => panic!("missing direct adapter for {protocol}"),
+        };
+        let direct =
+            compress_observations_with_receipts(format, body, &enabled(), &lossless(), None)
+                .unwrap();
+        let prepared = native_wire(call);
+        for (key, value) in item["expected"].as_object().unwrap() {
+            assert_eq!(&prepared[key], value, "{label}: {key}");
+        }
+        assert_eq!(
+            direct.outcome.disposition,
+            Disposition::Compressed,
+            "{label}"
+        );
+        assert_eq!(
+            direct.outcome.bytes,
+            prepared["output"].as_str().unwrap().as_bytes(),
+            "{label}"
+        );
+        let mut native_units: Vec<UnitReport> =
+            serde_json::from_value(prepared["receipt"]["units"].clone()).unwrap();
+        assert_eq!(native_units.len(), 1, "{label}");
+        let mut direct_units = direct.units;
+        for unit in native_units.iter_mut().chain(&mut direct_units) {
+            unit.elapsed_micros = 0;
+        }
+        assert_eq!(native_units, direct_units, "{label}");
+        assert_eq!(
+            native_units[0].lossless_proof.as_deref(),
+            Some("json_whitespace_only"),
+            "{label}"
+        );
     }
 }
 
