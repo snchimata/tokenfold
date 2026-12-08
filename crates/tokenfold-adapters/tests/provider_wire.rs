@@ -285,6 +285,106 @@ fn proxy_retrieval_tool_is_part_of_the_admitted_reversible_wire_candidate() {
 }
 
 #[test]
+fn proxy_reversible_replay_preserves_marked_history_and_retrieval_results() {
+    use std::time::Instant;
+    use tokenfold_adapters::{observation::plan_reversible_forwarding, tools::retrieve_tool};
+    use tokenfold_core::{Fidelity, budget::PruningPolicy};
+
+    let format = AdapterFormat::OpenAiChat;
+    let policy = CompressionPolicy::builder()
+        .fidelity(Fidelity::Reversible)
+        .representation(Representation::Json)
+        .pruning(PruningPolicy {
+            keep_ratio: Some(0.4),
+            preserve_paths: Vec::new(),
+            retrieval_store: None,
+            retrieval_namespace: None,
+        })
+        .build()
+        .unwrap();
+    let history = format!(
+        r#"{{ "rows" : [ {{ "\u0024tf_ref" : {{ "hash" : "{}", "namespace": "default" }} }} ] }}"#,
+        "a".repeat(64)
+    );
+    let restored = r#"{ "restored" : [1,  2,  3] }"#;
+    let latest = reversible_rows().to_string();
+    let wire = json!({
+        "model":"gpt-4o","tools":[retrieve_tool(format).unwrap()],
+        "messages":[
+            {"role":"assistant","tool_calls":[{"id":"old","type":"function","function":{"name":"queue","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"old","content":history},
+            {"role":"assistant","tool_calls":[{"id":"lookup","type":"function","function":{"name":"mcp__tokenfold__tokenfold_retrieve","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"lookup","content":restored},
+            {"role":"assistant","tool_calls":[{"id":"fresh","type":"function","function":{"name":"queue","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"fresh","content":latest}
+        ]
+    });
+    let body = wire.to_string();
+    let plan = plan_reversible_forwarding(format, body.as_bytes(), &policy, Instant::now())
+        .unwrap_or_else(|_| panic!("failed to plan replay"));
+    assert!(
+        !plan.originals.is_empty(),
+        "fresh result did not produce markers"
+    );
+    let (bytes, _) = plan.candidate.unwrap();
+    let sent: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        sent["messages"][1]["content"], history,
+        "replayed marker content changed"
+    );
+    assert_eq!(
+        sent["messages"][3]["content"], restored,
+        "retrieval response changed"
+    );
+    assert_eq!(sent["tools"], wire["tools"]);
+    let remainder = sent["messages"][5]["content"].as_str().unwrap();
+    assert!(remainder.contains("$tf_ref"));
+    let raw_history = serde_json::to_string(&history).unwrap();
+    assert!(std::str::from_utf8(&bytes).unwrap().contains(&raw_history));
+}
+
+#[test]
+fn proxy_rejects_unusable_client_retrieval_schema_without_adding_another_tool() {
+    use std::time::Instant;
+    use tokenfold_adapters::{observation::plan_reversible_forwarding, tools::retrieve_tool};
+    use tokenfold_core::{Fidelity, budget::PruningPolicy};
+
+    let fixture = &FIXTURES[0];
+    let policy = CompressionPolicy::builder()
+        .fidelity(Fidelity::Reversible)
+        .representation(Representation::Json)
+        .pruning(PruningPolicy {
+            keep_ratio: Some(0.4),
+            preserve_paths: Vec::new(),
+            retrieval_store: None,
+            retrieval_namespace: None,
+        })
+        .build()
+        .unwrap();
+    let mut tool = retrieve_tool(fixture.format).unwrap();
+    tool["function"]["parameters"]["required"] = json!(["account_pin"]);
+    tool["function"]["parameters"]["properties"]["account_pin"] = json!({"type":"integer"});
+    let wire = catalog_prefix(
+        &fixture.render(
+            "queue-1",
+            "queue-1",
+            &fixture.wire(&reversible_rows().to_string()),
+        ),
+        &json!([tool]).to_string(),
+    );
+    let plan = plan_reversible_forwarding(fixture.format, wire.as_bytes(), &policy, Instant::now())
+        .unwrap_or_else(|_| panic!("failed to plan with client catalog"));
+    assert!(
+        plan.originals.is_empty(),
+        "an unusable tool admitted new references"
+    );
+    assert!(
+        plan.candidate.is_none(),
+        "catalog or result was unexpectedly rewritten"
+    );
+}
+
+#[test]
 fn reversible_request_requires_an_available_app_tool() {
     let root = std::env::temp_dir().join(format!(
         "tokenfold-sdk-no-retrieve-tool-{}",

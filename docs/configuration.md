@@ -806,6 +806,13 @@ the byte and token savings check. It is not executed on the response path by
 this setting. The proxy does not store records from a request it had to mask,
 and bypassed, observe-only, and count-only calls cannot publish new references.
 
+A client-provided retrieval declaration is left unchanged. Only the known
+Tokenfold argument schema can authorize new references through a direct
+declaration. A recognized MCP alias suppresses duplicate injection; the name
+alone does not prove that the client can execute it or access the same store.
+Replayed tool results containing retrieval references, and results answering
+the retrieval tool itself, are kept byte-for-byte by the observation adapter.
+
 ### Restart-safe observation commitments
 
 `tokenfold-proxy --observations --observation-ledger-path <host-owned-file>` opts into

@@ -1584,7 +1584,9 @@ fn reversible_forwarding_stores_exact_rows_before_sending_markers_and_tool() {
                     })
                 })
                 .collect();
-            request.respond(Response::from_string("{}")).unwrap();
+            request
+                .respond(Response::from_string(body.clone()))
+                .unwrap();
             assert!(body.len() < input.len(), "{route}");
             assert_eq!(forwarded["tools"].as_array().unwrap().len(), 1, "{route}");
             assert_eq!(
@@ -1604,6 +1606,17 @@ fn reversible_forwarding_stores_exact_rows_before_sending_markers_and_tool() {
                         )],
                     })
                 );
+            }
+            for expected in [&body, &with_client_retrieve_alias(route, &body)] {
+                let mut replay = server
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap()
+                    .unwrap();
+                let mut wire = String::new();
+                replay.as_reader().read_to_string(&mut wire).unwrap();
+                assert_eq!(replay.url(), route);
+                replay.respond(Response::from_string("{}")).unwrap();
+                assert_eq!(&wire, expected, "retrievable replay changed on {route}");
             }
         }
     });
@@ -1625,21 +1638,44 @@ fn reversible_forwarding_stores_exact_rows_before_sending_markers_and_tool() {
         )],
     );
     for (i, (route, _, _, input)) in inputs.into_iter().enumerate() {
-        let response = ureq::post(proxy.url(route))
-            .header("Content-Type", "application/json")
-            .header("X-TokenFold-Store-Originals", "true")
-            .header("X-TokenFold-Retrieve-Store", format!("mine-{i}"))
-            .send(input.as_bytes())
-            .unwrap();
+        let send = |input: &str| {
+            ureq::post(proxy.url(route))
+                .header("Content-Type", "application/json")
+                .header("X-TokenFold-Store-Originals", "true")
+                .header("X-TokenFold-Retrieve-Store", format!("mine-{i}"))
+                .send(input.as_bytes())
+                .unwrap()
+        };
+        let response = send(&input);
         assert_eq!(
             response.headers()["x-tokenfold-status"],
             "compressed",
             "{route}"
         );
+        let sent = body_text(response);
+        for wire in [&sent, &with_client_retrieve_alias(route, &sent)] {
+            assert!(
+                !send(wire).headers().contains_key("x-tokenfold-status"),
+                "{route}"
+            );
+        }
     }
     upstream_task.join().unwrap();
     drop(proxy);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+fn with_client_retrieve_alias(route: &str, body: &str) -> String {
+    if route == "/v1/responses" {
+        let mut replay: serde_json::Value = serde_json::from_str(body).unwrap();
+        replay["tools"] = serde_json::json!([{"type":"namespace","name":"mcp__tokenfold","tools":replay["tools"]}]);
+        replay.to_string()
+    } else {
+        body.replace(
+            "\"name\":\"tokenfold_retrieve\"",
+            "\"name\":\"mcp__tokenfold__tokenfold_retrieve\"",
+        )
+    }
 }
 
 #[test]

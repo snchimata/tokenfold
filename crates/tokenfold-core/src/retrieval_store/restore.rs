@@ -75,7 +75,7 @@ pub fn resolve_markers(
             }
             // Reject ambiguous markers, not ordinary text or plain JSON.
             Err(_)
-                if contains_marker_key(trimmed)
+                if contains_marker_key(trimmed, || false) == Some(true)
                     || serde_json::from_slice::<Value>(trimmed)
                         .is_ok_and(|value| is_inner_reference(&value)) =>
             {
@@ -107,28 +107,63 @@ pub(crate) fn contains_json_marker(value: &Value) -> bool {
     }
 }
 
+/// Recognize inline retrieval data without looking it up or changing its wire representation.
+/// A reserved marker key is protected even if its value is malformed or unresolvable.
+#[doc(hidden)]
+pub fn contains_inline_marker_checked(
+    input: &[u8],
+    mut expired: impl FnMut() -> bool,
+) -> Option<bool> {
+    if expired() {
+        return None;
+    }
+    let input = input.trim_ascii();
+    if matches!(input.first(), Some(b'[' | b'{'))
+        && (input.contains(&b'$') || input.contains(&b'\\'))
+        && contains_marker_key(input, &mut expired)?
+    {
+        return Some(true);
+    }
+    let last = input
+        .rsplit(|&byte| byte == b'\n')
+        .next()
+        .unwrap_or_default();
+    (!expired()).then(|| last.starts_with(b"[tokenfold:retrieve "))
+}
+
 // Don't use last-key-wins parsing to decide whether a duplicate object hid a marker.
-fn contains_marker_key(input: &[u8]) -> bool {
-    let mut iter = input.iter().copied().enumerate();
-    while let Some((start, _)) = iter.find(|&(_, byte)| byte == b'"') {
-        let mut escaped = false;
-        for (end, byte) in iter.by_ref() {
+fn contains_marker_key(input: &[u8], mut expired: impl FnMut() -> bool) -> Option<bool> {
+    let mut start = None;
+    let mut escaped = false;
+    for (end, &byte) in input.iter().enumerate() {
+        if end % 4096 == 0 && expired() {
+            return None;
+        }
+        if let Some(open) = start {
             if escaped {
                 escaped = false;
             } else if byte == b'\\' {
                 escaped = true;
             } else if byte == b'"' {
-                if input[end + 1..].trim_ascii_start().starts_with(b":")
-                    && serde_json::from_slice::<String>(&input[start..=end])
-                        .is_ok_and(|key| key == "$tf_ref")
-                {
-                    return true;
+                start = None;
+                // A seven-character key with every character escaped cannot exceed 44 bytes.
+                if end - open < 44 {
+                    let key = &input[open..=end];
+                    if (key == br#""$tf_ref""#
+                        || (key.contains(&b'\\')
+                            && serde_json::from_slice::<String>(key)
+                                .is_ok_and(|key| key == "$tf_ref")))
+                        && input[end + 1..].trim_ascii_start().starts_with(b":")
+                    {
+                        return (!expired()).then_some(true);
+                    }
                 }
-                break;
             }
+        } else if byte == b'"' {
+            start = Some(end);
         }
     }
-    false
+    (!expired()).then_some(false)
 }
 
 struct Resolver<'a> {

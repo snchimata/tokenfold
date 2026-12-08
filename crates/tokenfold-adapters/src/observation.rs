@@ -747,7 +747,8 @@ fn prepare_provider_request(
         && wire.get("tools").is_none_or(Value::is_array)
         && !catalog_declares_retrieve(&wire)
         && retrieve_choice_allows(format, &wire);
-    let retrieve = reversible && (inject_tool || sdk_retrieve_tool(format, &wire));
+    let retrieve =
+        reversible && (inject_tool || sdk_retrieve_tool(format, &wire, forwarding.is_some()));
     let last_assistant = if reversible && policy.target_tokens.is_some() {
         let items = if format == AdapterFormat::OpenAiResponses {
             &wire["input"]
@@ -937,7 +938,7 @@ fn append_retrieve_tool(
     (!expired()).then_some(())
 }
 
-fn sdk_retrieve_tool(format: AdapterFormat, wire: &Value) -> bool {
+fn sdk_retrieve_tool(format: AdapterFormat, wire: &Value, proxy: bool) -> bool {
     let Some(tools) = wire["tools"].as_array() else {
         return false;
     };
@@ -967,6 +968,19 @@ fn sdk_retrieve_tool(format: AdapterFormat, wire: &Value) -> bool {
         || tool[schema]["properties"]["ref"]["type"] != "string"
     {
         return false;
+    }
+    if proxy {
+        let Some(expected) = retrieve_tool(format) else {
+            return false;
+        };
+        let expected = if format == AdapterFormat::OpenAiChat {
+            &expected["function"]
+        } else {
+            &expected
+        };
+        if tool[schema] != expected[schema] {
+            return false;
+        }
     }
     retrieve_choice_allows(format, wire)
 }
@@ -1815,6 +1829,19 @@ fn splice_unit(
     if item.role == "tool" && item.tool.is_some_and(is_retrieve_name) {
         candidate.extend_from_slice(wire);
         return Ok(UnitEdit::Inline("retrieve_loop_guard"));
+    }
+    if item.role == "tool" {
+        match tokenfold_core::retrieval_store::contains_inline_marker_checked(
+            item.content.as_bytes(),
+            &expired,
+        ) {
+            Some(true) => {
+                candidate.extend_from_slice(wire);
+                return Ok(UnitEdit::Inline("retrieval_replay"));
+            }
+            Some(false) => {}
+            None => return Err("deadline".into()),
+        }
     }
     if item.role == "tool"
         && let Some(reason) = compression.original_rewrite_guard(item.content.as_bytes(), &expired)

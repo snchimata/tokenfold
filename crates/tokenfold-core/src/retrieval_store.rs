@@ -30,7 +30,7 @@ mod query;
 mod restore;
 pub use query::RetrievalQuery;
 pub(crate) use restore::contains_json_marker;
-pub use restore::{MarkerKind, ResolvedMarkers, resolve_markers};
+pub use restore::{MarkerKind, ResolvedMarkers, contains_inline_marker_checked, resolve_markers};
 
 /// `tokenfold.toml`'s documented `[retrieval].ttl_seconds` default (7 days).
 pub const DEFAULT_TTL_SECONDS: u64 = 604_800;
@@ -1572,6 +1572,29 @@ mod tests {
 
     fn json_marker(hash: &str, namespace: &str) -> serde_json::Value {
         serde_json::json!({"$tf_ref":{"hash":hash,"alg":"sha256","namespace":namespace}})
+    }
+
+    #[test]
+    fn inline_marker_scan_handles_escaped_keys_without_treating_text_as_a_reference() {
+        for bytes in [
+            br#"{ "\u0024\u0074\u0066\u005f\u0072\u0065\u0066" : null }"#.as_slice(),
+            b"tail\n[tokenfold:retrieve hash=preview]",
+        ] {
+            assert_eq!(contains_inline_marker_checked(bytes, || false), Some(true));
+        }
+        assert_eq!(
+            contains_inline_marker_checked(br#"{"log":"\"$tf_ref\": literal"}"#, || false),
+            Some(false)
+        );
+        let input = format!("[\"{}\", {{\"$tf_ref\":null}}]", "x".repeat(20_000));
+        let mut polls = 0;
+        assert_eq!(
+            contains_inline_marker_checked(input.as_bytes(), || {
+                polls += 1;
+                polls >= 3
+            }),
+            None
+        );
     }
 
     #[test]
