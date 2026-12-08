@@ -16,6 +16,15 @@ use std::fmt;
 pub fn parse_unambiguous_json(bytes: &[u8]) -> serde_json::Result<Value> {
     serde_json::from_slice::<UniqueValue>(bytes).map(|parsed| parsed.0)
 }
+
+pub(crate) fn parse_unambiguous_json_checked(
+    bytes: &[u8],
+    expired: impl FnMut() -> bool,
+) -> serde_json::Result<Option<Value>> {
+    crate::transforms::json::read_json_checked::<UniqueValue>(bytes, expired)
+        .map(|value| value.map(|v| v.0))
+}
+
 // serde_json::Value silently keeps the last duplicate key; which is not an unambiguous observation.
 struct UniqueValue(Value);
 impl<'de> Deserialize<'de> for UniqueValue {

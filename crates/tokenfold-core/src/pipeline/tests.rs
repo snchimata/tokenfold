@@ -824,6 +824,75 @@ fn json_minify_proof_rejects_deleting_duplicate_literals_and_rewriting_escapes()
 }
 
 #[test]
+fn expired_column_fold_proof_does_not_authorize_a_valid_frame() {
+    let before = br#"[{"id":1},{"id":2}]"#;
+    let after = transforms::json_fold::fold_json(before).unwrap();
+    for representation in [None, Some(Representation::Folded)] {
+        for limit in [None, Some(1000)] {
+            assert!(validate_safety(
+                TransformId::JsonFieldFold,
+                InputFormat::Json,
+                before,
+                &after,
+                &[],
+                &Deadline::new(limit, None),
+                representation,
+            ));
+        }
+        assert!(!validate_safety(
+            TransformId::JsonFieldFold,
+            InputFormat::Json,
+            before,
+            &after,
+            &[],
+            &Deadline::new(Some(0), None),
+            representation,
+        ));
+    }
+}
+
+#[test]
+#[ignore = "wall-clock qualification; run serially on a quiet host"]
+fn running_json_column_fold_proof_stays_within_deadline_tolerance() {
+    let row = r#"{"inventory_item_identifier":12345,"processing_state":"ready","attempt":1}"#;
+    let repeated = format!("{row},").repeat(90_000);
+    let before = format!("[{repeated}{row}]");
+    let after = transforms::json_fold::fold_json(before.as_bytes()).unwrap();
+    let mut measurements = Vec::new();
+    for representation in [None, Some(Representation::Folded)] {
+        for _ in 0..3 {
+            let start = Instant::now();
+            let deadline = Deadline::new(Some(25), Some(start));
+            let safe = validate_safety(
+                TransformId::JsonFieldFold,
+                InputFormat::Json,
+                before.as_bytes(),
+                &after,
+                &[],
+                &deadline,
+                representation,
+            );
+            let elapsed = start.elapsed();
+            let expired = deadline.expired();
+            eprintln!(
+                "column-fold proof {representation:?}: {elapsed:?}, expired={expired}, approved={safe}"
+            );
+            measurements.push((representation, elapsed, expired, safe));
+        }
+    }
+    for (representation, elapsed, expired, safe) in measurements {
+        assert!(
+            elapsed <= Duration::from_micros(27_500),
+            "{representation:?} proof exceeded 25 ms +10%: {elapsed:?}"
+        );
+        assert!(
+            !expired || !safe,
+            "expired {representation:?} proof authorized a frame"
+        );
+    }
+}
+
+#[test]
 #[ignore = "wall-clock qualification; run serially on a quiet host"]
 fn running_json_candidate_proof_stays_within_deadline_tolerance() {
     let value = "x".repeat(8_000_000);

@@ -232,6 +232,21 @@ impl Deadline {
         };
         tokens.filter(|_| !self.expired())
     }
+
+    fn json_tree_expired(&self) -> impl FnMut() -> bool + '_ {
+        let stage_start = Instant::now();
+        let work = self.clock.map(|(start, limit)| {
+            let remaining = limit.saturating_sub(stage_start.saturating_duration_since(start));
+            // Leave time to drop partially allocated JSON trees on cancellation.
+            remaining - remaining / 3
+        });
+        move || {
+            if work.is_some_and(|work| stage_start.elapsed() >= work) {
+                self.reached.set(true);
+            }
+            self.reached.get()
+        }
+    }
 }
 
 /// Keep the original bytes outside mandatory masks. Do not forward a JSON
@@ -1297,19 +1312,10 @@ fn apply_single_transform(
         }
         TransformId::JsonMinify => transforms::json::minify_json(bytes).map_err(|e| e.to_string()),
         TransformId::JsonFieldFold => {
-            if let Some((start, limit)) = deadline.clock {
-                let stage_start = Instant::now();
-                let remaining = limit.saturating_sub(stage_start.saturating_duration_since(start));
-                // Leave time to drop a partially allocated JSON tree on cancellation.
-                let work = remaining - remaining / 3;
-                transforms::json_fold::fold_json_checked(bytes, || {
-                    if stage_start.elapsed() >= work {
-                        deadline.reached.set(true);
-                    }
-                    deadline.reached.get()
-                })
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "compression deadline reached".into())
+            if deadline.clock.is_some() {
+                transforms::json_fold::fold_json_checked(bytes, deadline.json_tree_expired())
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "compression deadline reached".into())
             } else {
                 transforms::json_fold::fold_json(bytes).map_err(|e| e.to_string())
             }
@@ -1827,6 +1833,16 @@ fn validate_safety(
         // json_field_fold intentionally restructures JSON (arrays of objects -> columnar
         // form), so key-order preservation does NOT apply. Its safety invariant is instead
         // exact reversibility: unfolding the output must reproduce the input's data.
+        TransformId::JsonFieldFold if deadline.clock.is_some() => {
+            if !transforms::json_fold::round_trips_checked(
+                before,
+                after,
+                representation == Some(Representation::Folded),
+                deadline.json_tree_expired(),
+            ) {
+                return false;
+            }
+        }
         TransformId::JsonFieldFold => {
             if !safety::json_still_valid(after) {
                 return false;

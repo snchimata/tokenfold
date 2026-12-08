@@ -46,6 +46,8 @@
   a system prompt.
 - Cancel unfinished JSON column folds before their deadline, leaving time to
   discard the candidate and retain the last verified bytes.
+- Reject column folds whose round-trip checks run out of time, preserving the
+  last verified bytes instead of adopting an unverified frame.
 - Reuse exact counting fragments before JSON backslash escapes in varied provider requests.
 - Report the producing strategy and version on successful retrieval of reversible pruning
   and wrap originals, without changing marker syntax or the CLI's restored bytes.

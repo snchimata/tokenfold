@@ -92,7 +92,8 @@ For optional lossless candidates and pruning, the bundled tokenizer only splits
 work at boundaries that preserve its exact token count. If an input cannot be
 split safely, the pipeline keeps the last verified bytes rather than estimating
 or storing original items for an unverified prune.
-Column folding can stop early to leave time to discard an unfinished JSON tree.
+Column folding and its round-trip check can stop early to leave time to discard
+unfinished JSON trees. A canceled check cannot approve the folded output.
 On provider forwarding, one compression clock covers request-shape inspection
 and the observation adapter's envelope and requested receipt counts. Expiry
 still permits mandatory redaction. An unverified rewrite is not sent or

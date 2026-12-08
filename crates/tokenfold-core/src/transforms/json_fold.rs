@@ -19,6 +19,7 @@
 //! (`round_trips`), so a fold that would ever lose data is rolled back rather than emitted.
 
 use serde_json::{Map, Value};
+use std::collections::HashSet;
 
 /// Canonical transform id, as registered with the pipeline.
 pub const TRANSFORM_ID: &str = "json_field_fold";
@@ -92,6 +93,149 @@ pub fn round_trips(before: &[u8], after: &[u8]) -> bool {
         return false;
     };
     unfold_value(&after_v) == before_v
+}
+
+/// Verify the inverse without building a third (expanded) JSON tree.
+pub(crate) fn round_trips_checked(
+    before: &[u8],
+    after: &[u8],
+    literal: bool,
+    mut expired: impl FnMut() -> bool,
+) -> bool {
+    use super::json::{parse_json_checked, strip_whitespace, write_json_checked};
+    use crate::codec::contains_folded_frame_checked;
+    use crate::safety::{parse_unambiguous_json_checked, validated_json_matches_minified};
+
+    let original = if literal {
+        parse_unambiguous_json_checked(before, &mut expired)
+    } else {
+        parse_json_checked(before, &mut expired)
+    };
+    let Ok(Some(original)) = original else {
+        return false;
+    };
+    if literal && contains_folded_frame_checked(&original, &mut expired) != Some(false) {
+        return false;
+    }
+    let Ok(Some(candidate)) = parse_json_checked(after, &mut expired) else {
+        return false;
+    };
+    if literal {
+        match contains_folded_frame_checked(&candidate, &mut expired) {
+            None => return false,
+            Some(false) => {
+                // A document without framing is decoded by minifying its wire bytes.
+                return strip_whitespace(after, &mut expired).is_some_and(|decoded| {
+                    validated_json_matches_minified(before, &decoded, expired)
+                });
+            }
+            Some(true) => {}
+        }
+    }
+    if !matches_unfolded(&original, &candidate, literal, &mut expired) {
+        return false;
+    }
+    drop(candidate);
+    // Strict matching also compared object order and numeric spelling of the two trees.
+    // Check the source wire against that canonical serialization to catch literal changes.
+    !expired()
+        && (!literal
+            || write_json_checked(&original, &mut expired).is_ok_and(|written| {
+                written.is_some_and(|decoded| {
+                    validated_json_matches_minified(before, &decoded, expired)
+                })
+            }))
+}
+
+fn matches_unfolded(
+    original: &Value,
+    candidate: &Value,
+    literal: bool,
+    expired: &mut impl FnMut() -> bool,
+) -> bool {
+    if expired() {
+        return false;
+    }
+    if let Some((cols, rows)) = candidate.as_object().and_then(frame_parts)
+        && cols.iter().all(|col| !expired() && col.is_string())
+        && rows
+            .iter()
+            .all(|row| !expired() && row.as_array().is_some_and(|row| row.len() == cols.len()))
+    {
+        let Some(source_rows) = original
+            .as_array()
+            .filter(|source| source.len() == rows.len())
+        else {
+            return false;
+        };
+        let mut seen = HashSet::with_capacity(cols.len());
+        if !cols
+            .iter()
+            .all(|col| !expired() && seen.insert(col.as_str().expect("column checked")))
+        {
+            return false;
+        }
+        return source_rows.iter().zip(rows).all(|(source, row)| {
+            if expired() {
+                return false;
+            }
+            let Some(source) = source.as_object().filter(|obj| obj.len() == cols.len()) else {
+                return false;
+            };
+            let mut ordered = source.iter();
+            cols.iter()
+                .zip(row.as_array().expect("width checked"))
+                .all(|(col, cell)| {
+                    let key = col.as_str().expect("column checked");
+                    let value = if literal {
+                        ordered
+                            .next()
+                            .filter(|(actual, _)| *actual == key)
+                            .map(|(_, value)| value)
+                    } else {
+                        source.get(key)
+                    };
+                    value.is_some_and(|value| matches_unfolded(value, cell, literal, expired))
+                })
+        });
+    }
+    match (original, candidate) {
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(a, b)| matches_unfolded(a, b, literal, expired))
+        }
+        (Value::Object(left), Value::Object(right)) if literal => {
+            left.len() == right.len()
+                && left.iter().zip(right).all(|((key, a), (other, b))| {
+                    key == other && matches_unfolded(a, b, literal, expired)
+                })
+        }
+        (Value::Object(left), Value::Object(right)) => {
+            left.len() == right.len()
+                && left.iter().all(|(key, a)| {
+                    right
+                        .get(key)
+                        .is_some_and(|b| matches_unfolded(a, b, literal, expired))
+                })
+        }
+        (Value::String(left), Value::String(right)) => {
+            left.len() == right.len()
+                && left
+                    .as_bytes()
+                    .chunks(4096)
+                    .zip(right.as_bytes().chunks(4096))
+                    .all(|(a, b)| !expired() && a == b)
+        }
+        (Value::Number(left), Value::Number(right)) if literal => {
+            // The public decoder reserializes once before unfolding the columns.
+            serde_json::from_str::<serde_json::Number>(&right.to_string())
+                .is_ok_and(|decoded| decoded.to_string() == left.to_string())
+        }
+        _ => original == candidate,
+    }
 }
 
 fn fold_value(value: Value, expired: &mut impl FnMut() -> bool) -> Option<Value> {
@@ -188,12 +332,17 @@ fn unfold_value(v: &Value) -> Value {
 /// Expands one `{__tf_cols__, __tf_rows__}` node back to an array of objects, or `None` if
 /// `map` isn't a well-formed folded node (wrong keys, wrong types, or a row whose width
 /// doesn't match the column count — all of which mean it's real data, not our framing).
-fn try_unfold_node(map: &Map<String, Value>) -> Option<Value> {
+fn frame_parts(map: &Map<String, Value>) -> Option<(&[Value], &[Value])> {
     if map.len() != 2 {
         return None;
     }
     let cols = map.get(COLS)?.as_array()?;
     let rows = map.get(ROWS)?.as_array()?;
+    Some((cols, rows))
+}
+
+fn try_unfold_node(map: &Map<String, Value>) -> Option<Value> {
+    let (cols, rows) = frame_parts(map)?;
     let col_names: Vec<&str> = cols.iter().map(|c| c.as_str()).collect::<Option<_>>()?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
@@ -216,6 +365,89 @@ mod tests {
 
     fn parse(b: &[u8]) -> Value {
         serde_json::from_slice(b).unwrap()
+    }
+
+    #[test]
+    fn checked_unfold_proof_preserves_literal_and_legacy_requirements() {
+        let nested = br#"[ {"id":1,"data":[{"n":1},{"n":2}]}, {"id":2,"data":[{"n":3},{"n":4}]} ]"#;
+        let nested_frame = fold_json(nested).unwrap();
+        for (before, after, legacy, literal) in [
+            (nested.as_slice(), nested_frame.as_slice(), true, true),
+            (
+                br#"[{"a":1,"b":2},{"b":3,"a":4}]"#,
+                br#"{"__tf_cols__":["a","b"],"__tf_rows__":[[1,2],[4,3]]}"#,
+                true,
+                false,
+            ),
+            (
+                br#"[{"n":-0.0},{"n":1}]"#,
+                br#"{"__tf_cols__":["n"],"__tf_rows__":[[0.0],[1]]}"#,
+                true,
+                false,
+            ),
+            (
+                br#"[{"n":1e0},{"n":2}]"#,
+                br#"{"__tf_cols__":["n"],"__tf_rows__":[[1.0],[2]]}"#,
+                true,
+                false,
+            ),
+            (
+                br#"[{"text":"\u0061"},{"text":"b"}]"#,
+                br#"{"__tf_cols__":["text"],"__tf_rows__":[["a"],["b"]]}"#,
+                true,
+                false,
+            ),
+            (
+                br#"[{"n":0,"n":1},{"n":2}]"#,
+                br#"{"__tf_cols__":["n"],"__tf_rows__":[[1],[2]]}"#,
+                true,
+                false,
+            ),
+            (
+                br#"[{"a":1,"b":2}]"#,
+                br#"{"__tf_cols__":["a","a"],"__tf_rows__":[[1,1]]}"#,
+                false,
+                false,
+            ),
+            (
+                br#"[{"a":1,"b":2}]"#,
+                br#"{"__tf_cols__":["a","b"],"__tf_rows__":[[1]]}"#,
+                false,
+                false,
+            ),
+            (br#"{ "n":1e0 }"#, br#"{"n":1e0}"#, true, true),
+            (br#"{"n": 1 2}"#, br#"{"n":12}"#, false, false),
+            (
+                br#"{"__tf_data__":[1],"__tf_dict__":[]}"#,
+                br#"{"__tf_data__":[1],"__tf_dict__":[]}"#,
+                true,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                round_trips_checked(before, after, false, || false),
+                legacy,
+                "{before:?}"
+            );
+            assert_eq!(
+                round_trips_checked(before, after, true, || false),
+                literal,
+                "{before:?}"
+            );
+        }
+
+        let mut polls = 0usize;
+        assert!(round_trips_checked(nested, &nested_frame, true, || {
+            polls += 1;
+            false
+        }));
+        for cutoff in [1, polls / 2, polls] {
+            let mut remaining = cutoff;
+            assert!(!round_trips_checked(nested, &nested_frame, true, || {
+                remaining = remaining.saturating_sub(1);
+                remaining == 0
+            }));
+        }
     }
 
     #[test]

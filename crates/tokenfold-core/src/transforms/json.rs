@@ -70,8 +70,15 @@ const SCAN_CHUNK_BYTES: usize = 4096;
 
 pub(crate) fn parse_json_checked(
     input: &[u8],
-    mut expired: impl FnMut() -> bool,
+    expired: impl FnMut() -> bool,
 ) -> serde_json::Result<Option<serde_json::Value>> {
+    read_json_checked(input, expired)
+}
+
+pub(crate) fn read_json_checked<T: serde::de::DeserializeOwned>(
+    input: &[u8],
+    mut expired: impl FnMut() -> bool,
+) -> serde_json::Result<Option<T>> {
     if expired() {
         return Ok(None);
     }
@@ -162,7 +169,7 @@ impl<F: FnMut() -> bool> Write for CheckedWriter<F> {
     }
 }
 
-fn strip_whitespace(input: &[u8], mut expired: impl FnMut() -> bool) -> Option<Vec<u8>> {
+pub(crate) fn strip_whitespace(input: &[u8], mut expired: impl FnMut() -> bool) -> Option<Vec<u8>> {
     if expired() {
         return None;
     }

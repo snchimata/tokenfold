@@ -85,6 +85,16 @@ fn decode_json(input: &[u8]) -> Result<Vec<u8>, TokenFoldError> {
 
 /// Detect input that already uses our framing before trying to verify a new fold.
 pub(crate) fn contains_folded_frame(value: &Value) -> bool {
+    contains_folded_frame_checked(value, &mut || false).expect("unbounded scan cannot expire")
+}
+
+pub(crate) fn contains_folded_frame_checked(
+    value: &Value,
+    expired: &mut impl FnMut() -> bool,
+) -> Option<bool> {
+    if expired() {
+        return None;
+    }
     match value {
         Value::Object(map) => {
             let dictionary = map.len() == 2
@@ -96,14 +106,28 @@ pub(crate) fn contains_folded_frame(value: &Value) -> bool {
                     .get("__tf_cols__")
                     .and_then(Value::as_array)
                     .is_some_and(|cols| {
-                        cols.iter().all(Value::is_string)
+                        cols.iter().all(|col| !expired() && col.is_string())
                             && map.get("__tf_rows__").is_some_and(Value::is_array)
                     });
-            dictionary || columns || map.values().any(contains_folded_frame)
+            if dictionary || columns {
+                return Some(true);
+            }
+            for child in map.values() {
+                if contains_folded_frame_checked(child, expired)? {
+                    return Some(true);
+                }
+            }
         }
-        Value::Array(items) => items.iter().any(contains_folded_frame),
-        _ => false,
+        Value::Array(items) => {
+            for child in items {
+                if contains_folded_frame_checked(child, expired)? {
+                    return Some(true);
+                }
+            }
+        }
+        _ => {}
     }
+    (!expired()).then_some(false)
 }
 
 fn detect_decode_format(input: &[u8]) -> Result<DecodeFormat, TokenFoldError> {
