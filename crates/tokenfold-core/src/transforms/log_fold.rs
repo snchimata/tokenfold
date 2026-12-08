@@ -155,7 +155,7 @@ pub fn unfold_log(input: &str) -> String {
 
 fn try_unfold(input: &str, expired: &mut impl FnMut() -> bool) -> Option<String> {
     let mut out = String::new();
-    write_unfolded(input, expired, |part| {
+    write_unfolded(input, expired, |part, _| {
         out.push_str(part);
         Some(())
     })?;
@@ -168,7 +168,7 @@ pub(crate) fn unfold_log_limited(input: &str, max_bytes: usize) -> Option<String
     }
     let mut out = String::new();
     let mut overflow = false;
-    let result = write_unfolded(input, &mut || false, |part| {
+    let result = write_unfolded(input, &mut || false, |part, _| {
         if part.len() > max_bytes - out.len() {
             overflow = true;
             return None;
@@ -183,40 +183,76 @@ pub(crate) fn unfold_log_limited(input: &str, max_bytes: usize) -> Option<String
     }
 }
 
-fn write_unfolded(
-    input: &str,
+const INVERSE_CHUNK_BYTES: usize = 4096;
+
+/// Like splitting on one ASCII delimiter, including an empty final part.
+fn next_part<'a>(
+    remaining: &mut Option<&'a str>,
+    delimiter: u8,
     expired: &mut impl FnMut() -> bool,
-    mut append: impl FnMut(&str) -> Option<()>,
-) -> Option<()> {
-    let mut lines = input.split('\n');
-    if lines.next()? != HEADER {
-        return None;
-    }
-    let templates: Vec<String> = serde_json::from_str(lines.next()?).ok()?;
-    for row in lines {
+) -> Option<&'a str> {
+    let text = remaining.take()?;
+    for (index, chunk) in text.as_bytes().chunks(INVERSE_CHUNK_BYTES).enumerate() {
         if expired() {
             return None;
         }
-        let mut fields = row.split(' ');
-        let id: usize = fields.next()?.parse().ok()?;
-        let template = templates.get(id)?;
-        let mut caps = fields;
-        // Interleave the template's constant segments with the captured values. The number of
-        // placeholders must equal the number of captures, else this isn't our framing.
-        let mut parts = template.split(PH);
-        append(parts.next()?)?;
-        for (index, part) in parts.enumerate() {
-            if index % 64 == 0 && expired() {
+        if let Some(at) = chunk.iter().position(|&byte| byte == delimiter) {
+            let at = index * INVERSE_CHUNK_BYTES + at;
+            *remaining = Some(&text[at + 1..]);
+            return Some(&text[..at]);
+        }
+    }
+    Some(text)
+}
+
+fn row_id(value: &str, expired: &mut impl FnMut() -> bool) -> Option<usize> {
+    // Accept the same unsigned decimal syntax as usize::from_str.
+    let digits = value.strip_prefix('+').unwrap_or(value);
+    if digits.is_empty() {
+        return None;
+    }
+    let mut id = 0usize;
+    for chunk in digits.as_bytes().chunks(INVERSE_CHUNK_BYTES) {
+        if expired() {
+            return None;
+        }
+        for &byte in chunk {
+            let digit = byte.wrapping_sub(b'0');
+            if digit > 9 {
                 return None;
             }
-            append(caps.next()?)?;
-            append(part)?;
+            id = id.checked_mul(10)?.checked_add(usize::from(digit))?;
         }
-        if caps.next().is_some() {
+    }
+    Some(id)
+}
+
+fn write_unfolded<F: FnMut() -> bool>(
+    input: &str,
+    expired: &mut F,
+    mut append: impl FnMut(&str, &mut F) -> Option<()>,
+) -> Option<()> {
+    let mut lines = Some(input.strip_prefix(HEADER)?.strip_prefix('\n')?);
+    let header = next_part(&mut lines, b'\n', expired)?;
+    let templates: Vec<String> =
+        super::json::read_json_checked(header.as_bytes(), &mut *expired).ok()??;
+    while lines.is_some() {
+        let mut caps = Some(next_part(&mut lines, b'\n', expired)?);
+        let id = row_id(next_part(&mut caps, b' ', expired)?, expired)?;
+        let mut parts = Some(templates.get(id)?.as_str());
+        // Interleave the template's constant segments with the captured values. The number of
+        // placeholders must equal the number of captures, else this isn't our framing.
+        while parts.is_some() {
+            append(next_part(&mut parts, PH as u8, expired)?, expired)?;
+            if parts.is_some() {
+                append(next_part(&mut caps, b' ', expired)?, expired)?;
+            }
+        }
+        if caps.is_some() {
             return None; // more captures than placeholders → malformed
         }
     }
-    Some(())
+    (!expired()).then_some(())
 }
 
 /// True iff unfolding `after` reproduces `before` exactly. The pipeline's safety gate for this
@@ -230,17 +266,125 @@ pub(crate) fn round_trips_checked(
     after: &[u8],
     mut expired: impl FnMut() -> bool,
 ) -> bool {
-    let (Ok(before_s), Ok(after_s)) = (std::str::from_utf8(before), std::str::from_utf8(after))
-    else {
+    if expired() {
+        return false;
+    }
+    let Ok(after_s) = std::str::from_utf8(after) else {
         return false;
     };
-    let result = try_unfold(after_s, &mut expired);
-    !expired() && result.as_deref().unwrap_or(after_s) == before_s
+    round_trips_text_checked(before, after_s, expired)
+}
+
+/// Stream the inverse proof when the candidate is already known to be UTF-8.
+#[doc(hidden)]
+pub fn round_trips_text_checked(
+    before: &[u8],
+    after: &str,
+    mut expired: impl FnMut() -> bool,
+) -> bool {
+    // A cancelled scan must not be reinterpreted as malformed literal input.
+    let mut cancelled = false;
+    let mut check = || {
+        cancelled = cancelled || expired();
+        cancelled
+    };
+    let mut remaining = before;
+    let mut matches = true;
+    let result = write_unfolded(after, &mut check, |part, check| {
+        if matches {
+            matches = remaining
+                .split_at_checked(part.len())
+                .is_some_and(|(prefix, rest)| {
+                    remaining = rest;
+                    bytes_match(prefix, part.as_bytes(), check)
+                });
+        }
+        // Even after a mismatch, finish checking the grammar: a genuinely malformed frame
+        // decodes as literal text, whereas a well-formed frame never does.
+        (!check()).then_some(())
+    });
+    !check()
+        && match result {
+            Some(()) => matches && remaining.is_empty(),
+            None => bytes_match(before, after.as_bytes(), &mut check),
+        }
+}
+
+fn bytes_match(a: &[u8], b: &[u8], expired: &mut impl FnMut() -> bool) -> bool {
+    a.len() == b.len()
+        && a.chunks(INVERSE_CHUNK_BYTES)
+            .zip(b.chunks(INVERSE_CHUNK_BYTES))
+            .all(|(a, b)| !expired() && a == b)
+        && !expired()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_inverse_can_expire_while_reading_one_large_template() {
+        let source = "constant".repeat(32_768);
+        let frame = format!(
+            "{HEADER}\n{}\n0",
+            serde_json::to_string(&[&source]).unwrap()
+        );
+        assert_eq!(unfold_log(&frame), source);
+        let mut checks = 0;
+        assert!(!round_trips_checked(
+            source.as_bytes(),
+            frame.as_bytes(),
+            || {
+                checks += 1;
+                checks >= 6
+            }
+        ));
+        assert!(checks >= 6);
+    }
+
+    #[test]
+    fn streaming_log_proof_preserves_valid_and_malformed_legacy_grammar() {
+        let templates = serde_json::to_string(&["前\0後\r\n", "last"]).unwrap();
+        let valid = format!("{HEADER}\n{templates}\n+0000 λ\n0 \n1");
+        let expected = "前λ後\r\n前後\r\nlast";
+        assert_eq!(unfold_log(&valid), expected);
+        assert!(round_trips(expected.as_bytes(), valid.as_bytes()));
+        assert!(!round_trips(valid.as_bytes(), valid.as_bytes()));
+        assert!(!round_trips(
+            expected.trim_end_matches("last").as_bytes(),
+            valid.as_bytes()
+        ));
+        for row in [
+            "-0 value",
+            "+ value",
+            "2 value",
+            "0",
+            "0 value extra",
+            "",
+            "99999999999999999999999999999 v",
+        ] {
+            let malformed = format!("{valid}\n{row}");
+            assert_eq!(unfold_log(&malformed), malformed);
+            // Even if early rows differ, the late framing failure makes this literal text.
+            assert!(round_trips(malformed.as_bytes(), malformed.as_bytes()));
+            assert!(!round_trips(expected.as_bytes(), malformed.as_bytes()));
+        }
+        assert!(!round_trips(&[0xff], &[0xff]));
+    }
+
+    #[test]
+    fn expired_log_inverse_cannot_be_mistaken_for_literal_fallback() {
+        let unfinished = format!("{HEADER}\n[\"{}", "long unfinished template ".repeat(4096));
+        let mut polls = 0;
+        assert!(!round_trips_text_checked(
+            unfinished.as_bytes(),
+            &unfinished,
+            || {
+                polls += 1;
+                polls == 3
+            }
+        ));
+    }
 
     #[test]
     fn a_checkpoint_cancels_folding_without_a_partial_frame() {

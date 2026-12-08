@@ -1758,6 +1758,12 @@ fn proves_role_replacement(
                 .ok()
                 .zip(minify_json(original.as_bytes()).ok())
                 .is_some_and(|(decoded, expected)| decoded == expected)
+    } else if let Some(check) = expired {
+        tokenfold_core::transforms::log_fold::round_trips_text_checked(
+            original.as_bytes(),
+            replacement,
+            check,
+        )
     } else {
         tokenfold_core::decode(replacement.as_bytes(), DecodeFormat::Text)
             .is_ok_and(|decoded| decoded == original.as_bytes())
@@ -1767,6 +1773,34 @@ fn proves_role_replacement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_log_unit_proof_does_not_accept_a_decode_after_expiry() {
+        let template = "keep these literal bytes ".repeat(4096);
+        let replacement = format!(
+            "__tf_logfold1__\n[{}]\n0",
+            serde_json::to_string(&template).unwrap()
+        );
+        let checks = std::cell::Cell::new(0);
+        assert!(proves_role_replacement(
+            &template,
+            &replacement,
+            InputFormat::CommandOutput,
+            Some(Representation::Json),
+            None,
+        ));
+        assert!(!proves_role_replacement(
+            &template,
+            &replacement,
+            InputFormat::CommandOutput,
+            Some(Representation::Json),
+            Some(&|| {
+                checks.set(checks.get() + 1);
+                checks.get() >= 6
+            }),
+        ));
+        assert!(checks.get() >= 6);
+    }
 
     #[test]
     fn json_object_splice_is_not_written_when_its_unit_proof_expires() {
@@ -2219,6 +2253,7 @@ mod tests {
         let body = json!({"messages":[{"role":"system","content":log}]}).to_string();
         let policy = CompressionPolicy::builder()
             .enable("log_compaction")
+            .deadline_ms(5000)
             .role_policy(tokenfold_core::budget::RolePolicy {
                 compress_system: true,
                 compress_user_messages: false,
