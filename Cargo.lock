@@ -2048,6 +2048,7 @@ dependencies = [
 name = "tokenfold-proxy"
 version = "0.6.2"
 dependencies = [
+ "chunked_transfer",
  "ctrlc",
  "rcgen",
  "rustls",

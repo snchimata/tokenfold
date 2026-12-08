@@ -14,7 +14,7 @@
 //! each materially more scope than compressing, forwarding, and reporting honestly requires.
 
 use std::cell::Cell;
-use std::io::{Cursor, Read};
+use std::io::{self, Cursor, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 #[cfg(test)]
 use std::path::PathBuf;
@@ -407,11 +407,56 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
         _ if is_control => error_response(404, "unknown control route"),
         _ => handle_passthrough(config, method, &target, &headers, body, &mut ledger),
     };
-    let _ = request.respond(resp);
+    let _ = respond(request, resp);
     if let Some(ledger) = ledger {
         ledger.publish();
     }
     status
+}
+
+fn respond(request: Request, response: Response<BodyReader>) -> io::Result<()> {
+    let status = response.status_code();
+    if *request.http_version() != (1, 1)
+        || *request.method() == Method::Head
+        || matches!(status.0, 100..=199 | 204 | 304)
+        || !header_value(response.headers(), "content-type").is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+        })
+    {
+        return request.respond(response);
+    }
+
+    // tiny_http's usual writer waits for an 8 KiB chunk and then buffers the
+    // socket. Flush headers and each available SSE chunk without changing payload bytes.
+    let version = request.http_version().clone();
+    let mut writer = request.into_writer();
+    Response::new(status, response.headers().to_vec(), io::empty(), None, None).raw_print(
+        &mut writer,
+        version,
+        &[],
+        true,
+        None,
+    )?;
+    writer.flush()?;
+
+    let mut body = response.into_reader();
+    let copied = (|| {
+        let mut chunks = chunked_transfer::Encoder::with_flush_after_write(&mut writer);
+        let mut buffer = [0; 8192];
+        loop {
+            let len = body.read(&mut buffer)?;
+            if len == 0 {
+                return Ok(());
+            }
+            chunks.write_all(&buffer[..len])?;
+            chunks.get_mut().flush()?;
+        }
+    })();
+    // The existing chunk framing ends when the encoder drops; do not synthesize SSE events.
+    copied.and(writer.flush())
 }
 
 fn provider_route(path: &str) -> &'static str {

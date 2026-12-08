@@ -12,6 +12,7 @@ name = "tokenfold-proxy"
 path = "src/main.rs"
 
 [dependencies]
+chunked_transfer = "1.5"
 tokenfold-core = { path = "../tokenfold-core", version = "0.6.2", features = ["proxy-config"] }
 tokenfold-adapters = { path = "../tokenfold-adapters", version = "0.6.2" }
 serde = { workspace = true }

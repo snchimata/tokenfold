@@ -5259,6 +5259,69 @@ fn sse_response_passes_through_with_event_stream_content_type() {
 }
 
 #[test]
+fn small_chunked_anthropic_sse_arrives_before_the_upstream_finishes() {
+    const FIRST: &[u8] = b"event: ping\ndata: {\"type\":\"ping\"}\n\n";
+    const LAST: &[u8] = b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    let origin = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(
+        &format!("http://{}", origin.server_addr()),
+        &["--stateless", "--workers", "1"],
+    );
+    let (release, hold) = std::sync::mpsc::channel();
+    let upstream = thread::spawn(move || {
+        let mut request = origin
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.url(), "/v1/messages");
+        std::io::copy(request.as_reader(), &mut std::io::sink()).unwrap();
+        let mut stream = request.into_writer();
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        for chunk in [FIRST, LAST] {
+            write!(stream, "{:x}\r\n", chunk.len()).unwrap();
+            stream.write_all(chunk).unwrap();
+            stream.write_all(b"\r\n").unwrap();
+            stream.flush().unwrap();
+            if chunk == FIRST && hold.recv_timeout(Duration::from_secs(6)).is_err() {
+                return;
+            }
+        }
+        stream.write_all(b"0\r\n\r\n").unwrap();
+        stream.flush().unwrap();
+    });
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(3)))
+        .build()
+        .into();
+    let mut response = client.post(proxy.url("/v1/messages"))
+        .header("Content-Type", "application/json")
+        .send(br#"{"model":"claude-sonnet-4-6","max_tokens":32,"stream":true,"messages":[{"role":"user","content":"loopback"}]}"#)
+        .expect("response headers must arrive while the upstream holds the terminal event");
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    assert_eq!(
+        response
+            .headers()
+            .get_all("transfer-encoding")
+            .iter()
+            .count(),
+        1
+    );
+    assert!(!response.headers().contains_key("content-length"));
+    let mut body = response.body_mut().as_reader();
+    let mut first = vec![0; FIRST.len()];
+    body.read_exact(&mut first)
+        .expect("the small initial event must not wait for the terminal event");
+    assert_eq!(first, FIRST);
+    release.send(()).unwrap();
+    let mut tail = Vec::new();
+    body.read_to_end(&mut tail).unwrap();
+    assert_eq!(tail, LAST);
+    upstream.join().unwrap();
+}
+
+#[test]
 fn held_open_sse_does_not_block_health_checks() {
     struct SlowBody(bool);
     impl Read for SlowBody {
