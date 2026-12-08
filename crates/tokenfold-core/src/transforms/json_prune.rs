@@ -125,33 +125,37 @@ pub fn prune(
     prune_with_min_items(input, options, estimator, 0)
 }
 
-pub(crate) fn prune_with_min_items(
+fn prune_with_min_items(
     input: &[u8],
     options: &LossyOptions,
     estimator: &dyn TokenEstimator,
     min_items: usize,
 ) -> Result<Option<PruneOutcome>, JsonPruneError> {
-    prune_with_layout(input, options, estimator, min_items, false)
+    Ok(
+        match prune_with_counts(input, options, min_items, false, |bytes| {
+            Some(estimator.count_bytes(bytes))
+        })? {
+            PruneAttempt::Selected(outcome) => Some(outcome),
+            PruneAttempt::Unchanged | PruneAttempt::Uncounted => None,
+        },
+    )
 }
 
-pub(crate) fn prune_irreversible(
-    input: &[u8],
-    options: &LossyOptions,
-    estimator: &dyn TokenEstimator,
-    min_items: usize,
-) -> Result<Option<PruneOutcome>, JsonPruneError> {
-    prune_with_layout(input, options, estimator, min_items, true)
+pub(crate) enum PruneAttempt {
+    Selected(PruneOutcome),
+    Unchanged,
+    Uncounted,
 }
 
-fn prune_with_layout(
+pub(crate) fn prune_with_counts(
     input: &[u8],
     options: &LossyOptions,
-    estimator: &dyn TokenEstimator,
     min_items: usize,
     remove: bool,
-) -> Result<Option<PruneOutcome>, JsonPruneError> {
+    mut count: impl FnMut(&[u8]) -> Option<usize>,
+) -> Result<PruneAttempt, JsonPruneError> {
     if input.is_empty() || options.ratio >= 1.0 {
-        return Ok(None);
+        return Ok(PruneAttempt::Unchanged);
     }
     let value: Value = serde_json::from_slice(input)?;
     let min_items = min_items.max(MIN_ARRAY_LEN);
@@ -159,7 +163,7 @@ fn prune_with_layout(
     let mut arrays = Vec::new();
     collect_eligible_arrays(&value, String::new(), String::new(), &mut arrays, min_items);
     if arrays.is_empty() {
-        return Ok(None);
+        return Ok(PruneAttempt::Unchanged);
     }
 
     let preserved_array: Vec<bool> = arrays
@@ -229,7 +233,7 @@ fn prune_with_layout(
     }
 
     if candidates.is_empty() {
-        return Ok(None);
+        return Ok(PruneAttempt::Unchanged);
     }
 
     // Tier 2's running totals must use the SAME estimator as the exact tier 3 and the ceiling
@@ -239,25 +243,31 @@ fn prune_with_layout(
     // tokenizing each unit INDEPENDENTLY once (fast: no growing joint string), not from a
     // different, less accurate estimator — the real estimator is used throughout, just applied
     // per-item instead of to a joint re-tokenize until tier 3.
-    let marker_tokens_cache: Vec<Vec<i64>> = marker_bytes_cache
+    let Some(marker_tokens_cache): Option<Vec<Vec<i64>>> = marker_bytes_cache
         .iter()
         .map(|per_array| {
             per_array
                 .iter()
                 .map(|m| {
                     if m.is_empty() {
-                        0
+                        Some(0)
                     } else {
-                        estimator.count_bytes(m) as i64
+                        count(m).map(|n| n as i64)
                     }
                 })
                 .collect()
         })
-        .collect();
-    let real_tokens_cache: Vec<i64> = candidates
+        .collect()
+    else {
+        return Ok(PruneAttempt::Uncounted);
+    };
+    let Some(real_tokens_cache): Option<Vec<i64>> = candidates
         .iter()
-        .map(|c| estimator.count_bytes(&c.bytes) as i64)
-        .collect();
+        .map(|c| count(&c.bytes).map(|n| n as i64))
+        .collect()
+    else {
+        return Ok(PruneAttempt::Uncounted);
+    };
 
     let mut kept_mask: Vec<Vec<bool>> = arrays.iter().map(|a| vec![false; a.items.len()]).collect();
 
@@ -354,9 +364,13 @@ fn prune_with_layout(
             || (exact_calls_used[c.array_idx] < MAX_EXACT_TIER_CALLS_PER_ARRAY && {
                 exact_calls_used[c.array_idx] += 1;
                 kept_mask[c.array_idx][c.item_idx] = true;
-                let with = estimator.count_bytes(&assemble(&arrays[c.array_idx], &kept_mask[c.array_idx], &markers[c.array_idx]));
+                let Some(with) = count(&assemble(&arrays[c.array_idx], &kept_mask[c.array_idx], &markers[c.array_idx])) else {
+                    return Ok(PruneAttempt::Uncounted);
+                };
                 kept_mask[c.array_idx][c.item_idx] = false;
-                let without = estimator.count_bytes(&assemble(&arrays[c.array_idx], &kept_mask[c.array_idx], &markers[c.array_idx]));
+                let Some(without) = count(&assemble(&arrays[c.array_idx], &kept_mask[c.array_idx], &markers[c.array_idx])) else {
+                    return Ok(PruneAttempt::Uncounted);
+                };
                 let delta = with as i64 - without as i64;
                 exact_delta = Some(delta);
                 pool_tokens + delta <= budget_tokens
@@ -411,10 +425,10 @@ fn prune_with_layout(
     }
 
     if dropped_candidates == 0 {
-        return Ok(None);
+        return Ok(PruneAttempt::Unchanged);
     }
 
-    Ok(Some(PruneOutcome {
+    Ok(PruneAttempt::Selected(PruneOutcome {
         json: pruned,
         dropped,
         report: PruneReport {

@@ -86,9 +86,10 @@ deadline_ms = 250
 
 The budget stops optional compression at checkpoints and keeps the last verified
 output. Zero runs no optional transforms; mandatory redaction still applies.
-For optional lossless candidates, the bundled tokenizer only splits work at
-boundaries that preserve its exact token count. If an input cannot be split
-safely, the pipeline keeps the last verified bytes rather than estimating.
+For optional lossless candidates and pruning, the bundled tokenizer only splits
+work at boundaries that preserve its exact token count. If an input cannot be
+split safely, the pipeline keeps the last verified bytes rather than estimating
+or storing original items for an unverified prune.
 `wrap` defaults to 250 ms for local work after the child returns. The CLI,
 MCP, and proxy otherwise have no compression deadline unless configured.
 MCP and proxy use only host configuration and environment, not project discovery.

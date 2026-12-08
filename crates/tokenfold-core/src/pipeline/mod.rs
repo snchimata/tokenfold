@@ -203,6 +203,15 @@ impl Deadline {
         }
         self.reached.get()
     }
+
+    fn count_candidate(&self, estimator: &dyn TokenEstimator, bytes: &[u8]) -> Option<usize> {
+        let tokens = if self.clock.is_some() {
+            estimator.count_bytes_until(bytes, &mut || self.expired())
+        } else {
+            Some(estimator.count_bytes(bytes))
+        };
+        tokens.filter(|_| !self.expired())
+    }
 }
 
 /// Keep the original bytes outside mandatory masks. Do not forward a JSON
@@ -1081,21 +1090,10 @@ fn run_transform_entry(
         }
     };
 
-    let candidate_tokens = if deadline.clock.is_some() {
-        estimator.count_bytes_until(&candidate, &mut || deadline.expired())
-    } else {
-        Some(estimator.count_bytes(&candidate))
-    };
-    let Some(tokens_after_candidate) = candidate_tokens.filter(|_| !deadline.expired()) else {
+    let Some(tokens_after_candidate) = deadline.count_candidate(estimator, &candidate) else {
         transform_reports.push(rolled_back(entry, tokens_before));
         if !deadline.expired() {
-            warnings.push(Warning {
-                code: WarningCode::SafetyDowngrade,
-                severity: Severity::Warn,
-                transform: Some(entry.transform_id.as_str().into()),
-                message: "could not verify candidate token count within the bounded work policy"
-                    .into(),
-            });
+            warnings.push(uncounted_candidate_warning(entry.transform_id.as_str()));
         }
         return;
     };
@@ -1236,6 +1234,8 @@ fn apply_lossy_reduction(
     target: Option<usize>,
     deadline: &Deadline,
 ) -> Result<(Vec<u8>, usize, TransformReport), TokenFoldError> {
+    use transforms::json_prune::{PruneAttempt, prune_with_counts};
+
     let noop = |status, reason| TransformReport {
         id: transforms::json_prune::TRANSFORM_ID.to_string(),
         version: transforms::json_prune::TRANSFORM_VERSION.to_string(),
@@ -1255,6 +1255,18 @@ fn apply_lossy_reduction(
             noop(TransformStatus::Skipped, None),
         )
     };
+    let uncounted = || {
+        if deadline.expired() {
+            deadline_hit()
+        } else {
+            let mut report = noop(TransformStatus::RolledBack, None);
+            report.warnings.push(uncounted_candidate_warning(
+                transforms::json_prune::TRANSFORM_ID,
+            ));
+            (Vec::new(), tokens_before, report)
+        }
+    };
+    let count = |bytes: &[u8]| deadline.count_candidate(estimator, bytes);
 
     // json_prune has no concept of message roles: it treats a `messages`/`system` array the
     // same as any other JSON array, so on OpenAI/Anthropic payloads it can nominate a protected
@@ -1289,53 +1301,59 @@ fn apply_lossy_reduction(
     }
 
     let irreversible = policy.fidelity == Some(Fidelity::Lossy);
-    let select = if irreversible {
-        transforms::json_prune::prune_irreversible
-    } else {
-        transforms::json_prune::prune_with_min_items
-    };
     let mut options = transforms::json_prune::LossyOptions {
         preserve_paths: policy.lossy_preserve.clone(),
         ratio: policy.lossy_ratio,
         namespace: policy.retrieval_namespace.clone(),
     };
     let min_items = policy.thresholds.min_items;
-    let mut selected = select(bytes, &options, estimator, min_items);
+    let select = |options: &transforms::json_prune::LossyOptions| {
+        prune_with_counts(bytes, options, min_items, irreversible, count)
+    };
+    let mut selected = select(&options);
     if deadline.expired() {
         return Ok(deadline_hit());
     }
-    if let Some(target) = target
-        && let Ok(Some(minimum)) = &selected
-        && estimator.count_bytes(&serde_json::to_vec(&minimum.json).unwrap_or_default()) <= target
-    {
-        let mut low = policy.lossy_ratio;
-        let mut high = 1.0;
-        for _ in 0..12 {
-            if deadline.expired() {
-                return Ok(deadline_hit());
-            }
-            let ratio = (low + high) / 2.0;
-            options.ratio = ratio;
-            let candidate = select(bytes, &options, estimator, min_items);
-            let meets = candidate
-                .as_ref()
-                .ok()
-                .and_then(Option::as_ref)
-                .is_some_and(|outcome| {
-                    estimator.count_bytes(&serde_json::to_vec(&outcome.json).unwrap_or_default())
-                        <= target
-                });
-            if meets {
-                low = ratio;
-                selected = candidate;
-            } else {
-                high = ratio;
+    if let (Some(target), Ok(PruneAttempt::Selected(minimum))) = (target, &selected) {
+        let Some(minimum_tokens) = count(&serde_json::to_vec(&minimum.json).unwrap_or_default())
+        else {
+            return Ok(uncounted());
+        };
+        if minimum_tokens <= target {
+            let mut low = policy.lossy_ratio;
+            let mut high = 1.0;
+            for _ in 0..12 {
+                if deadline.expired() {
+                    return Ok(deadline_hit());
+                }
+                let ratio = (low + high) / 2.0;
+                options.ratio = ratio;
+                let candidate = select(&options);
+                let meets = match &candidate {
+                    Ok(PruneAttempt::Selected(outcome)) => {
+                        let Some(tokens) =
+                            count(&serde_json::to_vec(&outcome.json).unwrap_or_default())
+                        else {
+                            return Ok(uncounted());
+                        };
+                        tokens <= target
+                    }
+                    Ok(PruneAttempt::Uncounted) => return Ok(uncounted()),
+                    _ => false,
+                };
+                if meets {
+                    low = ratio;
+                    selected = candidate;
+                } else {
+                    high = ratio;
+                }
             }
         }
     }
     let outcome = match selected {
-        Ok(Some(outcome)) => outcome,
-        Ok(None) => {
+        Ok(PruneAttempt::Selected(outcome)) => outcome,
+        Ok(PruneAttempt::Uncounted) => return Ok(uncounted()),
+        Ok(PruneAttempt::Unchanged) => {
             return Ok((
                 bytes.to_vec(),
                 tokens_before,
@@ -1372,7 +1390,9 @@ fn apply_lossy_reduction(
     let best_case_bytes = serde_json::to_vec(&outcome.json).map_err(|e| {
         TokenFoldError::InternalError(format!("failed to serialize pruned json: {e}"))
     })?;
-    let best_case_tokens = estimator.count_bytes(&best_case_bytes);
+    let Some(best_case_tokens) = count(&best_case_bytes) else {
+        return Ok(uncounted());
+    };
     let best_case_safe = safety::protected_segments_present(protected, &best_case_bytes);
     if deadline.expired() {
         return Ok(deadline_hit());
@@ -1535,7 +1555,9 @@ fn apply_lossy_reduction(
         let final_bytes = serde_json::to_vec(&final_json).map_err(|e| {
             TokenFoldError::InternalError(format!("failed to serialize pruned json: {e}"))
         })?;
-        let tokens = estimator.count_bytes(&final_bytes);
+        let Some(tokens) = count(&final_bytes) else {
+            return Ok(uncounted());
+        };
         let violates = !safety::protected_segments_present(protected, &final_bytes);
         if deadline.expired() {
             return Ok(deadline_hit());
@@ -1762,6 +1784,15 @@ fn safety_downgrade_warning(transform_id: &str) -> Warning {
         message: format!(
             "{transform_id} was rolled back: a safety invariant would have been violated"
         ),
+    }
+}
+
+fn uncounted_candidate_warning(transform_id: &str) -> Warning {
+    Warning {
+        code: WarningCode::SafetyDowngrade,
+        severity: Severity::Warn,
+        transform: Some(transform_id.into()),
+        message: "could not verify candidate token count within the bounded work policy".into(),
     }
 }
 

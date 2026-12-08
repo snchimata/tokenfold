@@ -2,6 +2,113 @@ use super::*;
 use crate::budget::{CompressionPolicy, SizeThresholds};
 use crate::token_estimator::ByteHeuristicEstimator;
 
+#[test]
+fn reversible_prune_does_not_publish_without_verified_item_and_candidate_counts() {
+    struct RefuseCount(&'static [u8]);
+    impl TokenEstimator for RefuseCount {
+        fn info(&self) -> EstimatorInfo {
+            EstimatorInfo {
+                backend: "test-bytes".into(),
+                model: None,
+                is_exact: true,
+            }
+        }
+
+        fn count_bytes(&self, bytes: &[u8]) -> usize {
+            bytes.len()
+        }
+
+        fn count_bytes_until(
+            &self,
+            bytes: &[u8],
+            expired: &mut dyn FnMut() -> bool,
+        ) -> Option<usize> {
+            (!expired() && !bytes.starts_with(self.0)).then_some(bytes.len())
+        }
+    }
+
+    let bytes = serde_json::to_vec(&serde_json::json!({"items": (0..6)
+        .map(|id| serde_json::json!({"id":id,"description":"fixture row ".repeat(35)}))
+        .collect::<Vec<_>>() }))
+    .unwrap();
+    let temp = std::env::temp_dir().canonicalize().unwrap();
+    for (name, prefix) in [
+        ("item", b"{\"id\":".as_slice()),
+        ("candidate", b"{\"items\":[".as_slice()),
+    ] {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = temp.join(format!(
+            "tokenfold-prune-count-{name}-{}-{nonce}",
+            std::process::id()
+        ));
+        let mut policy = CompressionPolicy::builder()
+            .disable("json_minify")
+            .disable("json_field_fold")
+            .disable("json_value_dict")
+            .fidelity(Fidelity::Reversible)
+            .lossy(crate::budget::LossyPath::Heuristic)
+            .lossy_ratio(0.0)
+            .retrieval_store_path(Some(root.clone()))
+            .deadline_ms(1000)
+            .build()
+            .unwrap();
+        let result = compress_with_estimator(
+            CompressionInput::json(bytes.clone()),
+            &policy,
+            &RefuseCount(prefix),
+        )
+        .unwrap();
+        let opened = root.exists();
+        if opened {
+            assert_eq!(root.canonicalize().unwrap().parent(), Some(temp.as_path()));
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+        assert!(
+            !opened,
+            "{name} pricing failure opened or wrote a retrieval store"
+        );
+        assert_eq!(result.bytes, bytes, "{name}");
+        assert_eq!(result.report.compressed_tokens, bytes.len());
+        assert!(result.report.retrieval.is_none());
+        assert!(result.report.quality.is_none());
+        let prune = result
+            .report
+            .transforms
+            .iter()
+            .find(|report| report.id == "json_prune")
+            .unwrap();
+        assert_eq!(prune.status, TransformStatus::RolledBack);
+        assert!(
+            prune
+                .warnings
+                .iter()
+                .any(|warning| warning.code == WarningCode::SafetyDowngrade)
+        );
+        assert!(
+            result.report.bypass.is_none(),
+            "unavailable work is not elapsed time"
+        );
+
+        policy.preview = true;
+        policy.deadline_ms = None;
+        let control = compress_with_estimator(
+            CompressionInput::json(bytes.clone()),
+            &policy,
+            &RefuseCount(prefix),
+        )
+        .unwrap();
+        assert!(
+            control.report.pruning.unwrap().applied,
+            "positive pruning control, {name}"
+        );
+        assert!(control.bytes.windows(7).any(|window| window == b"$tf_ref"));
+        assert!(!root.exists());
+    }
+}
+
 #[cfg(feature = "tiktoken")]
 #[test]
 fn lossless_candidate_without_bounded_exact_count_keeps_verified_bytes_and_receipt() {
