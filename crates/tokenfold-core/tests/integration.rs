@@ -197,6 +197,82 @@ fn invalid_json_fallback_counts_and_preserves_the_exact_bytes_it_returns() {
 }
 
 #[test]
+fn generic_json_admission_preserves_strict_validation_and_workflow_bytes() {
+    let policy = CompressionPolicy::builder()
+        .representation(tokenfold_core::Representation::Json)
+        .deadline_ms(0)
+        .build()
+        .unwrap();
+    let excessive_depth = format!("{}0{}", "[".repeat(130), "]".repeat(130));
+    for invalid in [
+        br#"{"value":1e400}"#.as_slice(),
+        br#"{"value":"\ud800"}"#.as_slice(),
+        b"{\"key\":\"\xff\"}".as_slice(),
+        br#"{"value":1}null"#.as_slice(),
+        excessive_depth.as_bytes(),
+    ] {
+        assert!(matches!(
+            tokenfold_core::compress(CompressionInput::json(invalid), &policy),
+            Err(tokenfold_core::TokenFoldError::InvalidInput(_))
+        ));
+    }
+    for valid in [
+        br#"{ "n" : 1e+00, "n" : -0.0 }"#.as_slice(),
+        br#"{ "tag" : "\u003cworkflow> keep  literal whitespace </workflow>" }"#.as_slice(),
+        br#""\u003csystem-reminder> keep  literal whitespace </system-reminder>""#.as_slice(),
+    ] {
+        let output = tokenfold_core::compress(CompressionInput::json(valid), &policy).unwrap();
+        assert_eq!(output.bytes, valid);
+    }
+    let tagged = br#"{ "tag" : "\u003cworkflow> keep  literal whitespace </workflow>" }"#;
+    let untimed = CompressionPolicy::builder()
+        .representation(tokenfold_core::Representation::Json)
+        .build()
+        .unwrap();
+    let output = tokenfold_core::compress(CompressionInput::json(tagged), &untimed).unwrap();
+    assert_eq!(output.bytes, tagged);
+    assert_eq!(output.report.bypass.unwrap().reason, "workflow_tag");
+}
+
+#[cfg(feature = "tiktoken")]
+#[test]
+fn generic_json_admission_keeps_provider_estimates_even_with_escaped_hints() {
+    let policy = CompressionPolicy::builder()
+        .representation(tokenfold_core::Representation::Json)
+        .target_tokens(100)
+        .require_target(true)
+        .build()
+        .unwrap();
+    for (raw, exact) in [
+        (br#"{"model":"gpt-4o","input":"hello"}"#.as_slice(), true),
+        (
+            br#"{"model":"Claude-sonnet-test","info":"not an envelope"}"#.as_slice(),
+            true,
+        ),
+        (
+            br#"{"model":"bedrock.Anthropic.CLAUDE-sonnet-test","input":"hello"}"#.as_slice(),
+            false,
+        ),
+        (
+            br#"{"model":"\u0067emini-test","in\u0070ut":"hello"}"#.as_slice(),
+            false,
+        ),
+        (
+            br#"{"conte\u006ets":[{"parts":[{"text":"hello"}]}]}"#.as_slice(),
+            false,
+        ),
+        (
+            br#"{"contents":[{"parts":[{"text":"hello"}]}]}"#.as_slice(),
+            false,
+        ),
+    ] {
+        let output = tokenfold_core::compress(CompressionInput::json(raw), &policy).unwrap();
+        assert_eq!(output.report.estimator.is_exact, exact, "{raw:?}");
+        assert_eq!(output.report.meets_exact_target(), exact, "{raw:?}");
+    }
+}
+
+#[test]
 fn core_auto_matches_the_detected_pipeline() {
     use tokenfold_core::compress_with_estimator;
     use tokenfold_core::token_estimator::ByteHeuristicEstimator;

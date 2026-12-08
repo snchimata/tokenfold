@@ -149,6 +149,18 @@ pub(crate) fn for_json_request(
     info
 }
 
+/// Conservative prefilter for the generic-JSON cases in `for_json_request`.
+/// Unicode escapes may spell a field name or model prefix, so keep the parsed fallback for them.
+pub(crate) fn may_need_json_estimator_metadata(bytes: &[u8]) -> bool {
+    static HINTS: std::sync::OnceLock<regex::bytes::Regex> = std::sync::OnceLock::new();
+    HINTS
+        .get_or_init(|| {
+            regex::bytes::Regex::new(r#""contents"|\\u|(?i:claude-|gemini-)"#)
+                .expect("fixed JSON accounting hints")
+        })
+        .is_match(bytes)
+}
+
 /// Fast pre-filter ONLY; under-counts dense JSON/code. Never used to claim exact savings.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ByteHeuristicEstimator;

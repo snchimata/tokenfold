@@ -86,7 +86,11 @@ pub fn json_is_invalid(format: InputFormat, bytes: &[u8]) -> bool {
         },
         _ => false,
     };
-    is_candidate && serde_json::from_slice::<JsonShape>(bytes).is_err()
+    is_candidate && validate_json(bytes).is_err()
+}
+
+pub(crate) fn validate_json(bytes: &[u8]) -> Result<(), serde_json::Error> {
+    serde_json::from_slice::<JsonShape>(bytes).map(drop)
 }
 
 /// Protect workflow markers without classifying ordinary HTML or XML as workflow content.

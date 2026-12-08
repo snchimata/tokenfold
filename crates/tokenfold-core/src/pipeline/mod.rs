@@ -373,16 +373,22 @@ fn compress_inner(
         }
         _ => input.format,
     };
-    let json = if matches!(
-        input.format,
-        InputFormat::Json | InputFormat::OpenAiJson | InputFormat::AnthropicJson
-    ) {
-        Some(
-            serde_json::from_slice::<Value>(&input.bytes)
-                .map_err(|error| TokenFoldError::InvalidInput(format!("invalid JSON: {error}")))?,
-        )
-    } else {
-        None
+    let invalid_json = |error| TokenFoldError::InvalidInput(format!("invalid JSON: {error}"));
+    let needs_prunable_array =
+        policy.fidelity.is_none() && policy.thresholds.min_items != 0 && policy.pruning_enabled();
+    let json = match input.format {
+        InputFormat::Json
+            if policy.representation != Some(Representation::Folded)
+                && !needs_prunable_array
+                && !crate::token_estimator::may_need_json_estimator_metadata(&input.bytes) =>
+        {
+            crate::router::validate_json(&input.bytes).map_err(invalid_json)?;
+            None
+        }
+        InputFormat::Json | InputFormat::OpenAiJson | InputFormat::AnthropicJson => {
+            Some(serde_json::from_slice::<Value>(&input.bytes).map_err(invalid_json)?)
+        }
+        _ => None,
     };
     let protect_workflow = !redact_only
         && !matches!(path, CompressionPath::ProviderBaseline(_))

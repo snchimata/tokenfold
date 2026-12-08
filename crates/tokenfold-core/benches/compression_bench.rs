@@ -170,13 +170,16 @@ fn measure_memory(input_bytes: &[u8], format_ctor: impl Fn(Vec<u8>) -> Compressi
         .preset(Preset::Balanced)
         .build()
         .expect("valid policy");
-    let input = format_ctor(input_bytes.to_vec());
+    measure_memory_for_policy(format_ctor(input_bytes.to_vec()), &policy)
+}
+
+fn measure_memory_for_policy(input: CompressionInput, policy: &CompressionPolicy) -> Memory {
     let estimator = configured_estimator();
     BYTES_ALLOCATED.store(0, Ordering::Relaxed);
     LIVE_CHANGE.store(0, Ordering::Relaxed);
     PEAK_LIVE_CHANGE.store(0, Ordering::Relaxed);
     RECORD_MEMORY.store(true, Ordering::Relaxed);
-    let output = compress_with_estimator(input, &policy, estimator).expect("compress succeeds");
+    let output = compress_with_estimator(input, policy, estimator).expect("compress succeeds");
     RECORD_MEMORY.store(false, Ordering::Relaxed);
     std::hint::black_box(output);
     Memory {
@@ -302,7 +305,19 @@ fn run_deadline_probe() {
                 })
             })
             .collect();
-        cases.push(json!({"input_bytes": bytes.len(), "input_sha256": hex_sha256(&bytes), "samples": samples}));
+        let count_start = Instant::now();
+        let exact_input_tokens = estimator.count_bytes(&bytes);
+        let input_count_ms = count_start.elapsed().as_secs_f64() * 1000.0;
+        let memory = measure_memory_for_policy(CompressionInput::json(bytes.clone()), &policy);
+        cases.push(json!({
+            "input_bytes": bytes.len(),
+            "input_sha256": hex_sha256(&bytes),
+            "input_count_ms": input_count_ms,
+            "exact_input_tokens": exact_input_tokens,
+            "allocated_bytes": memory.allocated_bytes,
+            "peak_additional_live_bytes": memory.peak_additional_live_bytes,
+            "samples": samples,
+        }));
     }
     println!(
         "{}",
