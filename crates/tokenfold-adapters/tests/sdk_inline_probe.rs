@@ -77,11 +77,14 @@ fn checked_reply(output: &str, original: &str) -> Value {
     if reply["changed"] == false {
         assert_eq!(rendered, original);
     }
+    if reply["reason"] == "deadline" {
+        assert_eq!(reply["changed"], false, "deadline released a candidate");
+    }
     reply
 }
 
-fn sample(name: &str, protocol: &str, body: String) {
-    let wire = request(protocol, &body, 250);
+fn sample(name: &str, protocol: &str, body: String, deadline_ms: u64) {
+    let wire = request(protocol, &body, deadline_ms);
     let deadline = prepare_request_json(&request(protocol, &body, 0)).unwrap();
     let refused = checked_reply(&deadline, &body);
     assert_eq!(refused["reason"], "deadline", "{name}");
@@ -108,24 +111,36 @@ fn sample(name: &str, protocol: &str, body: String) {
     );
 }
 
-#[test]
-#[ignore = "manual Alpha 2 W8 latency spike; run in release mode with one test thread"]
-fn sdk_native_inline_probe() {
+fn fixture_bodies() -> (Value, Value) {
     let fixtures: Vec<Value> = serde_json::from_str(include_str!(
         "../../../tests/fixtures/sdk-prepare/requests.json"
     ))
     .unwrap();
-    let chat: Value =
-        serde_json::from_str(fixtures[0]["call"]["request"].as_str().unwrap()).unwrap();
-    let anthropic: Value =
-        serde_json::from_str(fixtures[1]["call"]["request"].as_str().unwrap()).unwrap();
-    let first = sized_input(chat.clone(), "/messages/2/content", 8 * 1024, json_rows);
-    let wire = request("openai_chat", &first, 250);
+    let body = |index: usize| {
+        serde_json::from_str(fixtures[index]["call"]["request"].as_str().unwrap()).unwrap()
+    };
+    (body(0), body(1))
+}
+
+fn first_chat(chat: Value) -> String {
+    sized_input(chat, "/messages/2/content", 8 * 1024, json_rows)
+}
+
+fn first_sample(body: &str, deadline_ms: u64) {
+    let wire = request("openai_chat", body, deadline_ms);
     let start = Instant::now();
     let reply = prepare_request_json(&wire).unwrap();
-    let cold_us = start.elapsed().as_micros();
-    checked_reply(&reply, &first);
-    println!("first_chat_call_us={cold_us}");
+    let elapsed = start.elapsed().as_micros();
+    let reply = checked_reply(&reply, body);
+    println!(
+        "deadline_ms={deadline_ms},first_chat_call_us={elapsed},reason={},changed={}",
+        reply["reason"], reply["changed"]
+    );
+}
+
+fn probe(deadline_ms: u64) {
+    let (chat, anthropic) = fixture_bodies();
+    first_sample(&first_chat(chat.clone()), deadline_ms);
     println!("case,body_bytes,p50_us,p95_us,max_us,changed,deadline");
     for kib in SIZES_KIB {
         let size = kib * 1024;
@@ -167,7 +182,34 @@ fn sdk_native_inline_probe() {
             ),
         ];
         for (name, protocol, body) in fixtures {
-            sample(name, protocol, body);
+            sample(name, protocol, body, deadline_ms);
         }
     }
+}
+
+#[test]
+#[ignore = "manual Alpha 2 W8 latency spike; run in release mode with one test thread"]
+fn sdk_native_inline_probe() {
+    probe(250);
+}
+
+#[test]
+#[ignore = "manual C7 whole-native deadline probe; run this alone in release mode"]
+fn sdk_native_deadline_probe() {
+    probe(25);
+}
+
+#[test]
+#[ignore = "run alone in a fresh release test process to measure tokenizer startup"]
+fn sdk_native_preinitialized_deadline_probe() {
+    let body = first_chat(fixture_bodies().0);
+    let start = Instant::now();
+    let info = tokenfold_core::token_estimator::configured_estimator().info();
+    println!(
+        "encoder={},initialization_us={}",
+        info.backend,
+        start.elapsed().as_micros()
+    );
+    assert_eq!(info.model.as_deref(), Some("o200k_base"));
+    first_sample(&body, 25);
 }
