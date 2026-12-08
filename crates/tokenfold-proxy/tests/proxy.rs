@@ -3666,19 +3666,19 @@ fn retrieve_missing_hash_returns_a_clear_structured_404() {
     );
 
     let missing_hash = "0".repeat(64);
-    let raw = format!(
-        "GET /v1/retrieve/{missing_hash} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let response = client
+        .get(proxy.url(&format!("/v1/retrieve/{missing_hash}")))
+        .call()
+        .unwrap();
+    assert_eq!(response.status(), 404);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body_text(response)).unwrap(),
+        serde_json::json!({"status":"missing","source":"proxy_store"})
     );
-    let response = raw_request(&proxy.addr, &raw);
-    assert!(
-        response.starts_with("HTTP/1.1 404"),
-        "response was: {response}"
-    );
-    assert!(
-        response.contains("\"status\":\"missing\""),
-        "response was: {response}"
-    );
-    assert!(response.contains("\"source\":\"proxy_store\""));
 
     std::fs::remove_dir_all(&store_dir).ok();
 }
@@ -3774,21 +3774,80 @@ fn retrieve_refuses_an_oversized_restore_with_413_and_no_partial_content() {
         &[("TOKENFOLD_RETRIEVAL_MAX_RESTORE_BYTES", "8")],
     );
 
-    let raw = format!(
-        "GET /v1/retrieve/{} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        stored.hash
-    );
-    let response = raw_request(&proxy.addr, &raw);
-    assert!(
-        response.starts_with("HTTP/1.1 413"),
-        "response was: {response}"
-    );
-    assert!(response.contains("\"status\":\"over_budget\""));
-    assert!(
-        !response.contains("aaaaaaaa"),
-        "an over-budget retrieval leaked partial content: {response}"
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let response = client
+        .get(proxy.url(&format!("/v1/retrieve/{}", stored.hash)))
+        .call()
+        .unwrap();
+    assert_eq!(response.status(), 413);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body_text(response)).unwrap(),
+        serde_json::json!({
+            "status":"over_budget","source":"proxy_store","bytes":payload.len(),"limit_bytes":8
+        })
     );
 
+    std::fs::remove_dir_all(&store_dir).ok();
+}
+
+#[test]
+#[ignore = "manual transport gate for body-free retrieval with raw Connection: close"]
+fn retrieval_errors_deliver_full_bodies_on_raw_connection_close() {
+    let store_dir = unique_temp_path("retrieve_close");
+    let store = tokenfold_core::retrieval_store::RetrievalStore::filesystem(&store_dir);
+    let payload = b"opaque restored content";
+    let stored = store.store(payload, "default", None).unwrap();
+    let proxy = ProxyProcess::start_with_env(
+        "https://example.invalid",
+        &["--retrieval-store-path", store_dir.to_str().unwrap()],
+        &[("TOKENFOLD_RETRIEVAL_MAX_RESTORE_BYTES", "8")],
+    );
+    for (hash, code, expected) in [
+        (
+            "0".repeat(64),
+            404,
+            serde_json::json!({"status":"missing","source":"proxy_store"}),
+        ),
+        (
+            stored.hash,
+            413,
+            serde_json::json!({
+                "status":"over_budget","source":"proxy_store","bytes":payload.len(),"limit_bytes":8
+            }),
+        ),
+    ] {
+        let mut client = TcpStream::connect(&proxy.addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(
+            client,
+            "GET /v1/retrieve/{hash} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        let read = client.read_to_string(&mut response);
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {code} ")),
+            "expected {code}; read={read:?}, response={response:?}"
+        );
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap_or_else(|| {
+            panic!("expected a complete {code}; read={read:?}, response={response:?}")
+        });
+        let length = headers.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case("Content-Length")
+                .then(|| value.trim().parse::<usize>().unwrap())
+        });
+        assert_eq!(length, Some(body.len()), "read={read:?}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(body).unwrap(),
+            expected
+        );
+    }
     std::fs::remove_dir_all(&store_dir).ok();
 }
 
