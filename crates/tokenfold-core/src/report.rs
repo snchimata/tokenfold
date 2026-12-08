@@ -37,6 +37,12 @@ pub struct CompressionReport {
     /// Portable fingerprint of the requested feature policy, independent of applied transforms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feature_digest: Option<String>,
+    /// Explicit non-optimizing SDK result. Absent on unchanged 0.6 receipt paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<SupportMode>,
+    /// Candidate savings, separate from the accounting of bytes actually returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub would_save: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub units: Vec<UnitReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -130,12 +136,23 @@ impl CompressionReport {
             ledger: None,
             fidelity: None,
             feature_digest: None,
+            mode: None,
+            would_save: None,
             units: Vec::new(),
             reverted_units: None,
             transforms,
             warnings,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportMode {
+    #[default]
+    Optimize,
+    Observe,
+    Passthrough,
 }
 
 /// A selected provider JSON span. Counts and hashes describe its encoded wire value.
@@ -214,8 +231,9 @@ fn upgrade_v1_receipt(mut value: serde_json::Value) -> serde_json::Value {
     let Some(object) = value.as_object_mut() else {
         return value;
     };
+    let legacy_mode = object.remove("mode");
     if !object.contains_key("preset")
-        && let Some(mode) = object.remove("mode")
+        && let Some(mode) = legacy_mode
     {
         object.insert("preset".to_string(), mode);
     }
@@ -678,9 +696,29 @@ mod tests {
         let props = schema["properties"].as_object().unwrap();
         assert_eq!(props["schema_version"]["const"], FIDELITY_SCHEMA_VERSION);
         assert_eq!(
-            props.keys().collect::<Vec<_>>(),
+            props
+                .keys()
+                .filter(|key| !matches!(key.as_str(), "mode" | "would_save"))
+                .collect::<Vec<_>>(),
             expected.as_object().unwrap().keys().collect::<Vec<_>>(),
         );
+        assert_eq!(
+            props["mode"]["enum"],
+            serde_json::json!(["optimize", "observe", "passthrough"])
+        );
+        assert_eq!(
+            schema["dependentRequired"]["would_save"],
+            serde_json::json!(["mode"])
+        );
+        let mut mode_fixture = expected.clone();
+        mode_fixture["mode"] = "observe".into();
+        mode_fixture["would_save"] = 0.into();
+        let observed =
+            CompressionReport::parse_versioned(&serde_json::to_vec(&mode_fixture).unwrap())
+                .unwrap();
+        assert_eq!(observed.mode, Some(SupportMode::Observe));
+        assert_eq!(observed.would_save, Some(0));
+        assert_eq!(serde_json::to_value(observed).unwrap(), mode_fixture);
         for field in ["units", "reverted_units"] {
             expected.as_object_mut().unwrap().shift_remove(field);
         }
@@ -704,6 +742,19 @@ mod tests {
         let serialized = [Fidelity::Lossless, Fidelity::Reversible, Fidelity::Lossy]
             .map(|mode| serde_json::to_value(mode).unwrap());
         assert_eq!(props["fidelity"]["enum"].as_array().unwrap(), &serialized);
+    }
+
+    #[test]
+    fn archived_v1_mode_is_not_read_as_a_current_support_level() {
+        let mut fixture: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../tests/fixtures/compression_report_v1.json"
+        ))
+        .unwrap();
+        fixture["preset"] = "aggressive".into();
+        let report =
+            CompressionReport::parse_versioned(&serde_json::to_vec(&fixture).unwrap()).unwrap();
+        assert_eq!(report.preset, "aggressive");
+        assert_eq!(report.mode, None);
     }
 
     // --- EP-02: the versioned reader, old receipts, and unavailable values --------
