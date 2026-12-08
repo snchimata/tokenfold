@@ -109,7 +109,8 @@ pub(crate) fn write_json_checked(
 }
 
 /// Serialize without retaining bytes past the size or time limit.
-pub(crate) fn write_json_limited_checked(
+#[doc(hidden)]
+pub fn write_json_limited_checked(
     value: &impl serde::Serialize,
     max_bytes: usize,
     mut expired: impl FnMut() -> bool,

@@ -36,6 +36,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokenfold_core::retrieval_store::{hex_sha256, hex_sha256_checked};
+use tokenfold_core::transforms::json::write_json_limited_checked;
 
 const MAX_COMMITMENTS: usize = 256;
 const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
@@ -171,7 +172,7 @@ impl SessionLedger {
         self.commit_inner(session_id, emitted, now, None);
     }
 
-    // Checks the deadline before publication. Opted-in disk flush is still synchronous.
+    // Checks the deadline before publication. Individual filesystem calls are synchronous.
     pub(crate) fn commit_until(
         &self,
         session_id: Option<&str>,
@@ -225,12 +226,13 @@ impl SessionLedger {
         }
         let existing = self.live_digests(&state, &id, now);
         let mut digests = existing.cloned().unwrap_or_default();
-        if existing.is_none()
+        let evicted = if existing.is_none()
             && state.committed.len().saturating_sub(stale.len()) >= self.max_sessions
-            && let Some((oldest, _)) = oldest
         {
-            stale.push(oldest.clone());
-        }
+            oldest.map(|(key, _)| key.clone())
+        } else {
+            None
+        };
         for content in emitted {
             if digests.len() >= MAX_COMMITMENTS {
                 break;
@@ -248,16 +250,29 @@ impl SessionLedger {
         if expired() {
             return false;
         }
+        if let Some(persistence) = &self.persistence {
+            let update = SnapshotUpdate {
+                id: &id,
+                digests: &digests,
+                evicted: evicted.as_deref(),
+            };
+            match persistence.save(&state, self.ttl, now, Some(update), &expired) {
+                Ok(true) => {}
+                Ok(false) => return false,
+                Err(_) => {
+                    state.committed.clear();
+                    state.last_seen.clear();
+                    state.persistence_failed = true;
+                    return !expired();
+                }
+            }
+        }
+        if let Some(evicted) = evicted {
+            stale.push(evicted);
+        }
         Self::forget(&mut state, stale);
         state.committed.insert(id.clone(), digests);
         state.last_seen.insert(id, now);
-        if let Some(persistence) = &self.persistence
-            && persistence.save(&state, self.ttl, now).is_err()
-        {
-            state.committed.clear();
-            state.last_seen.clear();
-            state.persistence_failed = true;
-        }
         true
     }
 
@@ -331,18 +346,39 @@ impl Drop for Persistence {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Snapshot {
+struct Snapshot<D = BTreeSet<String>> {
     schema_version: u32,
     written_at_ms: u64,
-    sessions: BTreeMap<String, PersistedSession>,
+    sessions: BTreeMap<String, PersistedSession<D>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PersistedSession {
+struct PersistedSession<D> {
     committed_at_ms: u64,
     expires_at_ms: u64,
-    digests: BTreeSet<String>,
+    digests: D,
+}
+
+#[derive(Clone, Copy)]
+struct SnapshotUpdate<'a> {
+    id: &'a str,
+    digests: &'a BTreeSet<String>,
+    evicted: Option<&'a str>,
+}
+
+fn snapshot_session(
+    digests: &BTreeSet<String>,
+    ttl: Duration,
+    age: Duration,
+    wall: u64,
+) -> PersistedSession<&BTreeSet<String>> {
+    PersistedSession {
+        committed_at_ms: wall.saturating_sub(age.as_millis().min(u64::MAX as u128) as u64),
+        expires_at_ms: wall
+            .saturating_add(ttl.saturating_sub(age).as_millis().min(u64::MAX as u128) as u64),
+        digests,
+    }
 }
 
 fn unix_ms() -> Result<u64, String> {
@@ -433,39 +469,48 @@ impl Persistence {
         Ok(state)
     }
 
-    // ponytail: bounded full snapshots; use a journal only if measured commit I/O warrants it.
-    fn save(&self, state: &State, ttl: Duration, now: Instant) -> Result<(), String> {
+    // Prepare the prospective snapshot without changing either authoritative state.
+    fn save(
+        &self,
+        state: &State,
+        ttl: Duration,
+        now: Instant,
+        update: Option<SnapshotUpdate<'_>>,
+        expired: &dyn Fn() -> bool,
+    ) -> Result<bool, String> {
         let wall = unix_ms()?;
-        let sessions = state
-            .committed
-            .iter()
-            .map(|(id, digests)| {
-                let remaining =
-                    ttl.saturating_sub(now.saturating_duration_since(state.last_seen[id]));
-                (
-                    id.clone(),
-                    PersistedSession {
-                        committed_at_ms: wall.saturating_sub(
-                            now.saturating_duration_since(state.last_seen[id])
-                                .as_millis()
-                                .min(u64::MAX as u128) as u64,
-                        ),
-                        expires_at_ms: wall
-                            .saturating_add(remaining.as_millis().min(u64::MAX as u128) as u64),
-                        digests: digests.clone(),
-                    },
-                )
-            })
-            .collect();
-        let bytes = serde_json::to_vec(&Snapshot {
+        let mut sessions = BTreeMap::new();
+        for (id, digests) in &state.committed {
+            if expired() {
+                return Ok(false);
+            }
+            let age = now.saturating_duration_since(state.last_seen[id]);
+            if age <= ttl
+                && !update.is_some_and(|new| new.id == id || new.evicted == Some(id.as_str()))
+            {
+                sessions.insert(id.clone(), snapshot_session(digests, ttl, age, wall));
+            }
+        }
+        if let Some(new) = update {
+            sessions.insert(
+                new.id.into(),
+                snapshot_session(new.digests, ttl, Duration::ZERO, wall),
+            );
+        }
+        let snapshot = Snapshot {
             schema_version: 1,
             written_at_ms: wall,
             sessions,
-        })
-        .map_err(|e| e.to_string())?;
-        if bytes.len() as u64 > MAX_SNAPSHOT_BYTES {
+        };
+        let Some(bytes) =
+            write_json_limited_checked(&snapshot, MAX_SNAPSHOT_BYTES as usize, expired)
+                .map_err(|e| e.to_string())?
+        else {
+            if expired() {
+                return Ok(false);
+            }
             return Err("observation snapshot too large".into());
-        }
+        };
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let temporary = self.path.with_extension(format!(
             "ledger-next-{}-{}",
@@ -477,23 +522,164 @@ impl Persistence {
             .create_new(true)
             .open(&temporary)
             .map_err(|e| e.to_string())?;
-        let written = file.write_all(&bytes).and_then(|_| file.sync_all());
+        let written = (|| {
+            for chunk in bytes.chunks(64 * 1024) {
+                if expired() {
+                    return Ok(false);
+                }
+                file.write_all(chunk)?;
+            }
+            if expired() {
+                return Ok(false);
+            }
+            file.sync_all()?;
+            Ok::<_, std::io::Error>(!expired())
+        })();
         drop(file);
-        if let Err(error) = written {
+        let result = written.and_then(|ready| {
+            if !ready || expired() {
+                return Ok(false);
+            }
+            std::fs::rename(&temporary, &self.path).map(|()| true)
+        });
+        if !matches!(result, Ok(true)) {
             let _ = std::fs::remove_file(&temporary);
-            return Err(error.to_string());
         }
-        let result = std::fs::rename(&temporary, &self.path).map_err(|e| e.to_string());
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        }
-        result
+        result.map_err(|e| e.to_string())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "manual snapshot and disk latency probe; run alone in release mode"]
+    fn persistent_commit_deadline_probe() {
+        let root = std::env::temp_dir().join(format!(
+            "tf-ledger-timing-{}-{}",
+            std::process::id(),
+            unix_ms().unwrap()
+        ));
+        let path = root.join("session.json");
+        let scratch = root.join("disk-probe.json");
+        let ttl = Duration::from_secs(60);
+        for (sessions, per_session) in [(8, 8), (128, 32), (512, 64), (1024, 64), (1024, 256)] {
+            let ledger = SessionLedger::open_persistent(&path, ttl, sessions + 1).unwrap();
+            let now = Instant::now();
+            {
+                let mut state = ledger.state.lock().unwrap();
+                state.committed.clear();
+                state.last_seen.clear();
+                for i in 0..sessions {
+                    let id = hex_sha256(format!("synthetic-{i}").as_bytes());
+                    let digests = (0..per_session)
+                        .map(|j| format!("{:064x}", i * per_session + j))
+                        .collect();
+                    state.committed.insert(id.clone(), digests);
+                    state.last_seen.insert(id, now);
+                }
+                assert!(
+                    ledger
+                        .persistence
+                        .as_ref()
+                        .unwrap()
+                        .save(&state, ttl, now, None, &|| false)
+                        .unwrap()
+                );
+            }
+            let mut elapsed_us = [0; 3];
+            let mut accepted = 0;
+            for elapsed in &mut elapsed_us {
+                let started = Instant::now();
+                accepted += usize::from(ledger.commit_until(
+                    Some("probe"),
+                    &["synthetic outgoing text".into()],
+                    started,
+                    &|| started.elapsed() >= Duration::from_millis(25),
+                ));
+                *elapsed = started.elapsed().as_micros();
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            let file = File::create(&scratch).unwrap();
+            (&file).write_all(&bytes).unwrap();
+            let started = Instant::now();
+            file.sync_all().unwrap();
+            let sync_us = started.elapsed().as_micros();
+            drop(file);
+            drop(ledger);
+            let reopened = SessionLedger::open_persistent(&path, ttl, sessions + 1).unwrap();
+            assert_eq!(
+                reopened.is_committed(Some("probe"), "synthetic outgoing text", Instant::now()),
+                accepted > 0
+            );
+            println!(
+                "sessions={sessions}, fingerprints_per_session={per_session}, snapshot_bytes={}, commit_us={elapsed_us:?}, accepted={accepted}/3, independent_sync_us={sync_us}",
+                bytes.len()
+            );
+            drop(reopened);
+        }
+        std::fs::remove_file(scratch).unwrap();
+        std::fs::remove_file(path.with_extension("ledger-lock")).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn expired_disk_stage_does_not_publish_a_snapshot_or_evict() {
+        let root = std::env::temp_dir().join(format!(
+            "tf-ledger-cancel-{}-{}",
+            std::process::id(),
+            unix_ms().unwrap()
+        ));
+        let path = root.join("session.json");
+        let ledger = SessionLedger::open_persistent(&path, Duration::from_secs(60), 1).unwrap();
+        ledger.commit(Some("prior"), &["sent".into()], Instant::now());
+        let original = std::fs::read(&path).unwrap();
+        let staging_exists = || {
+            std::fs::read_dir(&root).unwrap().flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".ledger-next-")
+            })
+        };
+        let disk_polls = std::cell::Cell::new(0);
+        let accepted =
+            ledger.commit_until(Some("next"), &["not sent".into()], Instant::now(), &|| {
+                if !staging_exists() {
+                    return false;
+                }
+                disk_polls.set(disk_polls.get() + 1);
+                // This fixture has one write chunk. Expire after writing and flushing it.
+                disk_polls.get() >= 3
+            });
+        let same_snapshot = std::fs::read(&path).unwrap() == original;
+        let still_trusted = ledger.is_committed(Some("prior"), "sent", Instant::now());
+        let stage_cleaned = !staging_exists();
+        assert!(
+            ledger.commit_until(Some("next"), &["now sent".into()], Instant::now(), &|| {
+                false
+            })
+        );
+        drop(ledger);
+        let reopened = SessionLedger::open_persistent(&path, Duration::from_secs(60), 1).unwrap();
+        assert!(!reopened.is_committed(Some("prior"), "sent", Instant::now()));
+        assert!(reopened.is_committed(Some("next"), "now sent", Instant::now()));
+        drop(reopened);
+        std::fs::remove_file(path.with_extension("ledger-lock")).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+        assert!(
+            !accepted,
+            "a staged disk write cannot authorize expired output"
+        );
+        assert!(
+            disk_polls.get() >= 3,
+            "did not reach the disk-flush checkpoint"
+        );
+        assert!(same_snapshot && still_trusted && stage_cleaned);
+    }
 
     #[cfg(unix)]
     #[test]
