@@ -16,10 +16,19 @@ export interface NativeClient {
   close(): Promise<void>;
   warmup(callback: (error: Error | null) => void): void;
 }
+export interface NativeSdkClient {
+  prepareJson(wire: string): Promise<string>;
+  prepareRequestJson(wire: string): Promise<string>;
+  restoreJson(wire: string): Promise<string>;
+  statsJson(): string;
+  close(): void;
+}
 interface Addon {
   version(): string;
   NativeCancellation: new () => NativeCancellation;
   NativeClient: new (config: string | undefined, capacity: number, timeout: number) => NativeClient;
+  _SdkClient: new (options: string) => NativeSdkClient;
+  _sdkRetrieveToolJson(protocol: string): string | null | undefined;
   receiptJson(source: string): string;
   measurementEventJson(source: string): string;
   detect(payload: Buffer): string;
