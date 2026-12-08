@@ -40,6 +40,7 @@ use tokenfold_core::transforms::json::write_json_to_limited_checked;
 
 const MAX_COMMITMENTS: usize = 256;
 const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
+const SNAPSHOT_SYNC_HEADROOM: Duration = Duration::from_millis(10);
 
 /// FNV-1a 64. A stable, dependency-free content fingerprint.
 ///
@@ -178,9 +179,9 @@ impl SessionLedger {
         session_id: Option<&str>,
         emitted: &[String],
         now: Instant,
-        expired: &dyn Fn() -> bool,
+        expires_with_headroom: &dyn Fn(Duration) -> bool,
     ) -> bool {
-        self.commit_inner(session_id, emitted, now, Some(expired))
+        self.commit_inner(session_id, emitted, now, Some(expires_with_headroom))
     }
 
     fn commit_inner(
@@ -188,9 +189,10 @@ impl SessionLedger {
         session_id: Option<&str>,
         emitted: &[String],
         now: Instant,
-        deadline: Option<&dyn Fn() -> bool>,
+        deadline: Option<&dyn Fn(Duration) -> bool>,
     ) -> bool {
-        let expired = || deadline.is_some_and(|check| check());
+        let expires_with_headroom = |headroom| deadline.is_some_and(|check| check(headroom));
+        let expired = || expires_with_headroom(Duration::ZERO);
         if expired() {
             return false;
         }
@@ -237,8 +239,8 @@ impl SessionLedger {
             if digests.len() >= MAX_COMMITMENTS {
                 break;
             }
-            let hash = if let Some(check) = deadline {
-                let Some(hash) = hex_sha256_checked(content.as_bytes(), check) else {
+            let hash = if deadline.is_some() {
+                let Some(hash) = hex_sha256_checked(content.as_bytes(), &expired) else {
                     return false;
                 };
                 hash
@@ -256,7 +258,7 @@ impl SessionLedger {
                 digests: &digests,
                 evicted: evicted.as_deref(),
             };
-            match persistence.save(&state, self.ttl, now, Some(update), &expired) {
+            match persistence.save(&state, self.ttl, now, Some(update), &expires_with_headroom) {
                 Ok(true) => {}
                 Ok(false) => return false,
                 Err(_) => {
@@ -476,12 +478,15 @@ impl Persistence {
         ttl: Duration,
         now: Instant,
         update: Option<SnapshotUpdate<'_>>,
-        expired: &dyn Fn() -> bool,
+        expires_with_headroom: &dyn Fn(Duration) -> bool,
     ) -> Result<bool, String> {
+        // Budget for blocking sync; this is not a filesystem latency guarantee.
+        let staging_expired = || expires_with_headroom(SNAPSHOT_SYNC_HEADROOM);
+        let expired = || expires_with_headroom(Duration::ZERO);
         let wall = unix_ms()?;
         let mut sessions = BTreeMap::new();
         for (id, digests) in &state.committed {
-            if expired() {
+            if staging_expired() {
                 return Ok(false);
             }
             let age = now.saturating_duration_since(state.last_seen[id]);
@@ -502,7 +507,7 @@ impl Persistence {
             written_at_ms: wall,
             sessions,
         };
-        if expired() {
+        if staging_expired() {
             return Ok(false);
         }
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -522,17 +527,17 @@ impl Persistence {
                 &snapshot,
                 MAX_SNAPSHOT_BYTES as usize,
                 &mut staged,
-                expired,
+                staging_expired,
             )
             .map_err(|e| e.to_string())?
             {
-                if expired() {
+                if staging_expired() {
                     return Ok(false);
                 }
                 return Err("observation snapshot too large".into());
             }
             staged.flush().map_err(|e| e.to_string())?;
-            if expired() {
+            if staging_expired() {
                 return Ok(false);
             }
             staged.get_ref().sync_all().map_err(|e| e.to_string())?;
@@ -591,7 +596,7 @@ mod tests {
                         .persistence
                         .as_ref()
                         .unwrap()
-                        .save(&state, ttl, now, None, &|| false)
+                        .save(&state, ttl, now, None, &|_| false)
                         .unwrap()
                 );
             }
@@ -603,7 +608,7 @@ mod tests {
                     Some("probe"),
                     &["synthetic outgoing text".into()],
                     started,
-                    &|| started.elapsed() >= Duration::from_millis(25),
+                    &|headroom| started.elapsed() >= Duration::from_millis(25) - headroom,
                 ));
                 *elapsed = started.elapsed().as_micros();
             }
@@ -633,6 +638,31 @@ mod tests {
     }
 
     #[test]
+    fn persistent_commit_refuses_insufficient_sync_headroom_without_losing_trust() {
+        let root = std::env::temp_dir().join(format!(
+            "tf-ledger-headroom-{}-{}",
+            std::process::id(),
+            unix_ms().unwrap()
+        ));
+        let path = root.join("session.json");
+        let ttl = Duration::from_secs(60);
+        let ledger = SessionLedger::open_persistent(&path, ttl, 1).unwrap();
+        ledger.commit(Some("prior"), &["sent".into()], now());
+        let prior = std::fs::read(&path).unwrap();
+        let accepted = ledger.commit_until(Some("next"), &["not sent".into()], now(), &|margin| {
+            // The request's hard deadline is still live, but the file has no sync budget.
+            !margin.is_zero()
+        });
+        let same_snapshot = std::fs::read(&path).unwrap() == prior;
+        let prior_trusted = ledger.is_committed(Some("prior"), "sent", now());
+        let staging_clean = std::fs::read_dir(&root).unwrap().count() == 2;
+        drop(ledger);
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(!accepted);
+        assert!(same_snapshot && prior_trusted && staging_clean);
+    }
+
+    #[test]
     fn expired_disk_stage_does_not_publish_a_snapshot_or_evict() {
         let root = std::env::temp_dir().join(format!(
             "tf-ledger-cancel-{}-{}",
@@ -657,7 +687,7 @@ mod tests {
         };
         let disk_polls = std::cell::Cell::new(0);
         let accepted =
-            ledger.commit_until(Some("next"), &["not sent".into()], Instant::now(), &|| {
+            ledger.commit_until(Some("next"), &["not sent".into()], Instant::now(), &|_| {
                 if !staging_len().is_some_and(|len| len > 0) {
                     return false;
                 }
@@ -669,7 +699,7 @@ mod tests {
         let still_trusted = ledger.is_committed(Some("prior"), "sent", Instant::now());
         let stage_cleaned = staging_len().is_none();
         assert!(
-            ledger.commit_until(Some("next"), &["now sent".into()], Instant::now(), &|| {
+            ledger.commit_until(Some("next"), &["now sent".into()], Instant::now(), &|_| {
                 false
             })
         );
@@ -734,7 +764,7 @@ mod tests {
             Some("private-host-session"),
             &["private-tool-body".into()],
             Instant::now(),
-            &|| false,
+            &|_| false,
         ));
         ledger.commit(
             Some("private-host-session"),
@@ -747,7 +777,7 @@ mod tests {
             Some("late-session"),
             &["unpublished-body".into()],
             Instant::now(),
-            &|| true,
+            &|_| true,
         ));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
         assert!(!bytes.contains("private-host-session"));
@@ -852,7 +882,8 @@ mod tests {
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 let lookup = ledger.is_committed_until(Some("s"), "sent", now(), &|| false);
-                let publication = ledger.commit_until(Some("s"), &["new".into()], now(), &|| false);
+                let publication =
+                    ledger.commit_until(Some("s"), &["new".into()], now(), &|_| false);
                 send.send((lookup, publication)).unwrap();
             });
             let result = receive.recv_timeout(Duration::from_secs(1));
@@ -922,7 +953,7 @@ mod tests {
         let body = "x".repeat(128 * 1024);
         let polls = std::cell::Cell::new(0);
         assert!(
-            !ledger.commit_until(Some("new"), std::slice::from_ref(&body), start, &|| {
+            !ledger.commit_until(Some("new"), std::slice::from_ref(&body), start, &|_| {
                 polls.set(polls.get() + 1);
                 polls.get() >= 8
             })
@@ -930,7 +961,7 @@ mod tests {
         assert_eq!(polls.get(), 8);
         assert!(ledger.is_committed(Some("live"), "sent", start));
         assert_eq!(ledger.trust(Some("new"), start), SessionTrust::Untrusted);
-        assert!(ledger.commit_until(Some("new"), std::slice::from_ref(&body), start, &|| false));
+        assert!(ledger.commit_until(Some("new"), std::slice::from_ref(&body), start, &|_| false));
         assert!(ledger.is_committed(Some("new"), &body, start));
         assert_eq!(ledger.trust(Some("live"), start), SessionTrust::Untrusted);
     }

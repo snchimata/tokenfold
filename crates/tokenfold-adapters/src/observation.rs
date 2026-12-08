@@ -345,9 +345,18 @@ pub fn compress_local(
 }
 
 fn deadline_elapsed(policy: &CompressionPolicy, start: Instant) -> bool {
-    policy
-        .deadline_ms
-        .is_some_and(|ms| start.elapsed() >= Duration::from_millis(ms))
+    deadline_elapsed_with_headroom(policy, start, Duration::ZERO)
+}
+
+fn deadline_elapsed_with_headroom(
+    policy: &CompressionPolicy,
+    start: Instant,
+    max_headroom: Duration,
+) -> bool {
+    policy.deadline_ms.is_some_and(|ms| {
+        let budget = Duration::from_millis(ms);
+        start.elapsed() >= budget - max_headroom.min(budget / 2)
+    })
 }
 
 fn candidate_count(
@@ -1204,7 +1213,9 @@ fn observe_since(
                     return Ok(keep(Disposition::Deadline));
                 }
                 if timed {
-                    if !ledger.commit_until(Some(id), &contents, Instant::now(), &expired) {
+                    if !ledger.commit_until(Some(id), &contents, Instant::now(), &|headroom| {
+                        deadline_elapsed_with_headroom(compression, start, headroom)
+                    }) {
                         return Ok(unverified_session());
                     }
                 } else {
