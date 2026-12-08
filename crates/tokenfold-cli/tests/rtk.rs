@@ -30,6 +30,10 @@ if [ "$1" = "--version" ]; then
   echo "${FAKE_RTK_VERSION:-rtk 0.4.1}"
   exit 0
 fi
+if [ -n "$FAKE_RTK_ARCHIVE" ]; then
+  if [ "$FAKE_RTK_LEGACY" = 1 ]; then archive="$RTK_TEE"; else archive="$RTK_RECALL"; fi
+  if [ "$archive" != 0 ]; then printf '%s' 'unredacted test archive' > "$FAKE_RTK_ARCHIVE"; fi
+fi
 if [ -n "$RTK_TEE_DIR" ] && [ -n "$FAKE_RTK_TEE" ]; then
   printf '%s' "$FAKE_RTK_TEE" > "$RTK_TEE_DIR/raw.log"
   if [ -n "$FAKE_RTK_TEE_TRUNCATED_AT" ]; then
@@ -44,6 +48,13 @@ const FAKE_RTK_CMD: &str = "@echo off\r\n\
 if \"%~1\"==\"--version\" (\r\n\
   if defined FAKE_RTK_VERSION (echo %FAKE_RTK_VERSION%) else (echo rtk 0.4.1)\r\n\
   exit /b 0\r\n\
+)\r\n\
+if defined FAKE_RTK_ARCHIVE (\r\n\
+  if \"%FAKE_RTK_LEGACY%\"==\"1\" (\r\n\
+    if not \"%RTK_TEE%\"==\"0\" >\"%FAKE_RTK_ARCHIVE%\" echo unredacted test archive\r\n\
+  ) else (\r\n\
+    if not \"%RTK_RECALL%\"==\"0\" >\"%FAKE_RTK_ARCHIVE%\" echo unredacted test archive\r\n\
+  )\r\n\
 )\r\n\
 if defined RTK_TEE_DIR if defined FAKE_RTK_TEE >\"%RTK_TEE_DIR%\\raw.log\" echo %FAKE_RTK_TEE%\r\n\
 if defined RTK_TEE_DIR if defined FAKE_RTK_TEE_TRUNCATED_AT (\r\n\
@@ -205,6 +216,37 @@ fn rtk_nonzero_child_exit_is_propagated_and_output_preserved() {
         .unwrap();
     assert_eq!(out.status.code(), Some(3));
     assert!(!out.stdout.is_empty());
+}
+
+#[test]
+fn rtk_does_not_archive_without_raw_capture_consent() {
+    let dir = unique_dir("rtk_archive_consent");
+    let rtk = fake_rtk(&dir);
+    let mut implicit_archives = Vec::new();
+    for legacy in ["0", "1"] {
+        let archive = dir.join(format!("archive-{legacy}"));
+        let out = tf(&dir)
+            .env("TOKENFOLD_RTK_BIN", &rtk)
+            .env("FAKE_RTK_LEGACY", legacy)
+            .env("FAKE_RTK_ARCHIVE", &archive)
+            .env("FAKE_RTK_EXIT", "17")
+            .env("RTK_RECALL", "1")
+            .env("RTK_TEE", "1")
+            .args(["wrap", "--rtk", "--json", "--", "git", "--version"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(17));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "FILTERED");
+        let report = report_from_stderr(&out.stderr);
+        assert_eq!(report["pipeline"]["raw_capture"], "not_applicable");
+        if archive.exists() {
+            implicit_archives.push(legacy);
+        }
+    }
+    assert!(
+        implicit_archives.is_empty(),
+        "implicit RTK archives: {implicit_archives:?}"
+    );
 }
 
 #[test]

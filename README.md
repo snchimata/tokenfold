@@ -456,7 +456,9 @@ redaction. Use a private filesystem store and a retention window of at least
 one day. Auto-discovered worktree retrieval settings cannot authorize wrap
 storage; use an explicit `--config` for trusted project settings. Git status
 bypasses truncation altogether. Explicit `--rtk` uses RTK's separate filtering
-behavior for other commands.
+behavior for other commands. Without `--rtk-capture-raw`, Tokenfold disables RTK
+recall and legacy tee archives for that invocation only, without editing RTK's
+configuration.
 
 If captured command output is malformed JSON, `wrap` skips filters and retrieval,
 keeps the bytes apart from mandatory secret redaction, and records `invalid_json`.

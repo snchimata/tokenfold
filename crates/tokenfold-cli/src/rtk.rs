@@ -272,6 +272,8 @@ pub fn run(
         cmd.env(RTK_TEE_DIR_ENV, &dir);
         Some(dir)
     } else {
+        // Filtering alone does not opt into archiving raw output outside Tokenfold's screen.
+        cmd.env("RTK_RECALL", "0").env("RTK_TEE", "0");
         None
     };
     let _capture_dir = capture_dir.as_ref().map(|d| CaptureDir(d.clone()));
