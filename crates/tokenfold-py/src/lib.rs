@@ -581,7 +581,13 @@ fn parse_measurement_event(py: Python<'_>, bytes: &[u8]) -> PyResult<Py<PyAny>> 
 
 #[pyfunction(name = "_sdk_prepare_json")]
 fn sdk_prepare_json(py: Python<'_>, wire: String) -> PyResult<String> {
-    py.detach(move || tokenfold_core::sdk::prepare_json(&wire))
+    py.detach(move || tokenfold_adapters::sdk::prepare_json(&wire))
+        .map_err(|_| InternalError::new_err("native preparation failed"))
+}
+
+#[pyfunction(name = "_sdk_prepare_request_json")]
+fn sdk_prepare_request_json(py: Python<'_>, wire: String) -> PyResult<String> {
+    py.detach(move || tokenfold_adapters::sdk::prepare_request_json(&wire))
         .map_err(|_| InternalError::new_err("native preparation failed"))
 }
 
@@ -1171,6 +1177,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(parse_report, m)?)?;
     m.add_function(wrap_pyfunction!(parse_measurement_event, m)?)?;
     m.add_function(wrap_pyfunction!(sdk_prepare_json, m)?)?;
+    m.add_function(wrap_pyfunction!(sdk_prepare_request_json, m)?)?;
     m.add_function(wrap_pyfunction!(detect, m)?)?;
     m.add_function(wrap_pyfunction!(decode, m)?)?;
     m.add_function(wrap_pyfunction!(retrieve, m)?)?;

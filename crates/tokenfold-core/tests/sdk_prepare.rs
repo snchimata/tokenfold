@@ -106,6 +106,9 @@ fn strict_options_and_hard_target_fail_without_receipt_payload_leaks() {
     );
     assert_eq!(wrong["error"]["code"], "bad_option");
     assert!(!wrong.to_string().contains("private-"));
+    let null_format =
+        run(r#"{"input":{"kind":"text","text":"private-source"},"options":{"format":null}}"#);
+    assert_eq!(null_format["error"]["code"], "bad_option");
     let huge = run(r#"{"input":{"kind":"json","value":{"id":9007199254740992}}}"#);
     assert_eq!(huge["error"]["code"], "not_json");
     let unmet = run(

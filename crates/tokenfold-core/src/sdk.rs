@@ -4,8 +4,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::report::{
     BudgetReport, BudgetStatus, BypassReport, CompressionReport, EstimatorInfo, SupportMode,
+    UnitReport,
 };
-use crate::{CompressionInput, CompressionPolicy, Fidelity, InputFormat, Representation};
+use crate::{
+    CompressionInput, CompressionOutput, CompressionPolicy, Fidelity, InputFormat, Representation,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,7 +44,8 @@ struct PreparePolicy {
 #[serde(default, deny_unknown_fields)]
 struct PrepareOptions {
     mode: SupportMode,
-    format: Format,
+    #[serde(deserialize_with = "present_format")]
+    format: Option<Format>,
     fidelity: Fidelity,
     representation: Representation,
     target_tokens: Option<usize>,
@@ -49,6 +53,10 @@ struct PrepareOptions {
     compressors: Option<Vec<String>>,
     disable: Vec<String>,
     policy: PreparePolicy,
+}
+
+fn present_format<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Format>, D::Error> {
+    Format::deserialize(value).map(Some)
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -122,27 +130,40 @@ struct Decision {
 
 /// One-shot lossless preparation and dry runs with the built-in counter.
 pub fn prepare_json(wire: &str) -> serde_json::Result<String> {
+    serialize_reply(
+        serde_json::from_str(wire)
+            .map_err(|_| ErrorData::new(Code::BadOption))
+            .and_then(prepare),
+    )
+}
+
+fn serialize_reply(result: Result<Decision, ErrorData>) -> serde_json::Result<String> {
     #[derive(Serialize)]
     struct Refusal {
         error: ErrorData,
     }
-    match serde_json::from_str(wire)
-        .map_err(|_| ErrorData::new(Code::BadOption))
-        .and_then(prepare)
-    {
+    match result {
         Ok(decision) => serde_json::to_string(&decision),
         Err(error) => serde_json::to_string(&Refusal { error }),
     }
 }
 
-fn prepare(call: PrepareCall) -> Result<Decision, ErrorData> {
-    let PrepareCall { input, options } = call;
+fn effective_mode(requested: SupportMode) -> (SupportMode, bool) {
     let off = std::env::var_os("TOKENFOLD_SDK_OFF").is_some_and(|value| value == "1");
-    let mode = if off {
-        SupportMode::Passthrough
-    } else {
-        options.mode
-    };
+    (
+        if off {
+            SupportMode::Passthrough
+        } else {
+            requested
+        },
+        off,
+    )
+}
+
+fn prepare_policy(
+    options: &PrepareOptions,
+    mode: SupportMode,
+) -> Result<CompressionPolicy, ErrorData> {
     let bad_option = |_| ErrorData::new(Code::BadOption);
     match options.fidelity {
         Fidelity::Lossless => {}
@@ -166,11 +187,16 @@ fn prepare(call: PrepareCall) -> Result<Decision, ErrorData> {
     if let Some(allowed) = &options.compressors {
         builder = builder.restrict_compressors(allowed).map_err(bad_option)?;
     }
-    for id in options.disable {
-        builder = builder.disable(id);
+    for id in &options.disable {
+        builder = builder.disable(id.as_str());
     }
-    let policy = builder.build().map_err(bad_option)?;
+    builder.build().map_err(bad_option)
+}
 
+fn prepare(call: PrepareCall) -> Result<Decision, ErrorData> {
+    let PrepareCall { input, options } = call;
+    let (mode, off) = effective_mode(options.mode);
+    let policy = prepare_policy(&options, mode)?;
     let (text, typed) = match input {
         PrepareInput::Text { text } => (text, false),
         PrepareInput::Json { value } => {
@@ -182,7 +208,7 @@ fn prepare(call: PrepareCall) -> Result<Decision, ErrorData> {
             )
         }
     };
-    let (kind, format) = match options.format {
+    let (kind, format) = match options.format.unwrap_or_default() {
         Format::Text => ("text".into(), InputFormat::PlainText),
         Format::Json => ("json".into(), InputFormat::Json),
         Format::Auto if typed => ("json".into(), InputFormat::Json),
@@ -212,7 +238,7 @@ fn prepare(call: PrepareCall) -> Result<Decision, ErrorData> {
                 estimator.count_bytes(bytes),
                 info,
                 mode,
-                reason,
+                Some(reason),
                 None,
             ),
         )
@@ -247,7 +273,7 @@ fn prepare(call: PrepareCall) -> Result<Decision, ErrorData> {
                     report.original_tokens,
                     report.estimator,
                     mode,
-                    reason,
+                    Some(reason),
                     projected,
                 ),
             )
@@ -257,8 +283,19 @@ fn prepare(call: PrepareCall) -> Result<Decision, ErrorData> {
             (Some(rendered), report)
         }
     };
+    finish(text, rendered, kind, mode, &policy, report)
+}
+
+fn finish(
+    text: String,
+    rendered: Option<String>,
+    kind: String,
+    mode: SupportMode,
+    policy: &CompressionPolicy,
+    report: CompressionReport,
+) -> Result<Decision, ErrorData> {
     let exact = report.estimator.is_exact;
-    let budget_status = options.target_tokens.map(|_| {
+    let budget_status = policy.target_tokens.map(|_| {
         if !exact {
             Budget::Unknown
         } else if report.meets_exact_target() {
@@ -267,7 +304,7 @@ fn prepare(call: PrepareCall) -> Result<Decision, ErrorData> {
             Budget::Unmet
         }
     });
-    if options.require_target && !report.meets_exact_target() {
+    if policy.require_target && !report.meets_exact_target() {
         let mut error = ErrorData::new(if exact { Code::Unmet } else { Code::Unknown });
         error.receipt = Some(Box::new(report));
         return Err(error);
@@ -279,7 +316,7 @@ fn prepare(call: PrepareCall) -> Result<Decision, ErrorData> {
         .map(|bypass| bypass.reason.clone())
         .or_else(|| {
             (!changed).then(|| {
-                if format == InputFormat::Json
+                if report.format == "json"
                     && crate::safety::validated_json_matches_minified(
                         text.as_bytes(),
                         text.as_bytes(),
@@ -297,7 +334,9 @@ fn prepare(call: PrepareCall) -> Result<Decision, ErrorData> {
         output: rendered.unwrap_or(text),
         kind,
         mode,
-        fidelity: options.fidelity,
+        fidelity: policy
+            .fidelity
+            .expect("native SDK policy specifies fidelity"),
         changed,
         reason,
         tokens_before: report.original_tokens,
@@ -310,13 +349,129 @@ fn prepare(call: PrepareCall) -> Result<Decision, ErrorData> {
     })
 }
 
+/// Verified output from a provider adapter. Core owns the wire decision and hard admission.
+#[doc(hidden)]
+pub struct ProviderPreparation {
+    pub format: InputFormat,
+    pub original_tokens: usize,
+    pub estimator: EstimatorInfo,
+    pub candidate: Option<(Vec<u8>, usize)>,
+    pub reason: Option<&'static str>,
+    pub units: Vec<UnitReport>,
+    pub reverted_units: usize,
+}
+
+#[doc(hidden)]
+pub enum ProviderError {
+    BadOption,
+    NotJson,
+    Internal,
+}
+
+/// Provider wire dispatch is injected by `tokenfold-adapters` to avoid a Core dependency on it.
+#[doc(hidden)]
+pub fn prepare_provider_json(
+    wire: &str,
+    adapter: impl FnOnce(
+        &str,
+        &[u8],
+        &CompressionPolicy,
+        SupportMode,
+    ) -> Result<ProviderPreparation, ProviderError>,
+) -> serde_json::Result<String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Call {
+        protocol: String,
+        request: String,
+        #[serde(default)]
+        options: PrepareOptions,
+    }
+
+    let result = (|| {
+        let Call {
+            protocol,
+            request,
+            options,
+        } = serde_json::from_str(wire).map_err(|_| ErrorData::new(Code::BadOption))?;
+        if options.format.is_some() {
+            return Err(ErrorData::new(Code::BadOption));
+        }
+        let (mode, off) = effective_mode(options.mode);
+        let policy = prepare_policy(&options, mode)?;
+        let preparation =
+            adapter(&protocol, request.as_bytes(), &policy, mode).map_err(|error| {
+                ErrorData::new(match error {
+                    ProviderError::BadOption => Code::BadOption,
+                    ProviderError::NotJson => Code::NotJson,
+                    ProviderError::Internal => Code::Internal,
+                })
+            })?;
+        let reason = match mode {
+            SupportMode::Passthrough => Some(if off { "env_off" } else { "passthrough" }),
+            SupportMode::Observe => preparation.reason.or(Some("observed")),
+            SupportMode::Optimize => preparation.reason,
+        };
+        let projected = (mode == SupportMode::Observe
+            && reason != Some("deadline")
+            && reason != Some("unsupported_protocol"))
+        .then(|| {
+            preparation.candidate.as_ref().map_or(0, |(_, after)| {
+                preparation.original_tokens.saturating_sub(*after)
+            })
+        });
+        let mut report = baseline_receipt(
+            preparation.format,
+            &policy,
+            preparation.original_tokens,
+            preparation.estimator,
+            mode,
+            reason,
+            projected,
+        );
+        let digest = serde_json::to_vec(&(
+            "sdk-provider-feature-policy:1",
+            &protocol,
+            &report.feature_digest,
+        ))
+        .expect("provider fingerprint is JSON-compatible");
+        report.feature_digest = Some(crate::retrieval_store::hex_sha256(&digest));
+        let mut output = CompressionOutput {
+            bytes: Vec::new(),
+            report,
+        };
+        let mut rendered = None;
+        if mode == SupportMode::Optimize {
+            if !preparation.units.is_empty() {
+                output.report.units = preparation.units;
+                output.report.reverted_units = Some(preparation.reverted_units);
+            }
+            if let Some((bytes, tokens)) = preparation.candidate {
+                crate::pipeline::commit_provider_candidate(&mut output, bytes, tokens);
+                rendered = Some(
+                    String::from_utf8(output.bytes).map_err(|_| ErrorData::new(Code::Internal))?,
+                );
+            }
+        }
+        finish(
+            request,
+            rendered,
+            "json_messages".into(),
+            mode,
+            &policy,
+            output.report,
+        )
+    })();
+    serialize_reply(result)
+}
+
 fn baseline_receipt(
     format: InputFormat,
     policy: &CompressionPolicy,
     tokens: usize,
     estimator: EstimatorInfo,
     mode: SupportMode,
-    reason: &str,
+    reason: Option<&str>,
     would_save: Option<usize>,
 ) -> CompressionReport {
     use crate::pipeline::{format_label, mode_label, task_scope_label};
@@ -342,18 +497,26 @@ fn baseline_receipt(
     report.feature_digest = Some(crate::features::snapshot(policy).feature_digest);
     report.mode = Some(mode);
     report.would_save = would_save;
-    report.bypass = Some(BypassReport {
+    report.bypass = reason.map(|reason| BypassReport {
         reason: reason.into(),
         source: "sdk".into(),
     });
     report.budget = Some(BudgetReport {
         status: match policy.target_tokens {
+            Some(target) if target < tokens && mode == SupportMode::Optimize => {
+                BudgetStatus::BestEffort
+            }
             Some(target) if target < tokens => BudgetStatus::Unreachable,
             Some(_) => BudgetStatus::Met,
             None => BudgetStatus::NotRequested,
         },
         target_tokens: policy.target_tokens,
-        protected_floor: tokens,
+        // Providers may rewrite tool spans; zero is a conservative lower bound in optimize.
+        protected_floor: if mode == SupportMode::Optimize {
+            0
+        } else {
+            tokens
+        },
         achieved_tokens: tokens,
     });
     report

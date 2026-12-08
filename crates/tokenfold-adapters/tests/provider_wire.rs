@@ -100,6 +100,133 @@ fn lossless() -> CompressionPolicy {
         .unwrap()
 }
 
+fn native_request(protocol: &str, request: &str, options: Value) -> Value {
+    let wire = json!({"protocol":protocol,"request":request,"options":options});
+    serde_json::from_str(&tokenfold_adapters::sdk::prepare_request_json(&wire.to_string()).unwrap())
+        .unwrap()
+}
+
+#[test]
+fn native_prepare_request_changes_only_the_explicit_tool_span_and_replays() {
+    for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
+        .into_iter()
+        .zip(&FIXTURES)
+    {
+        let body = fixture.render(
+            "queue-1",
+            "queue-1",
+            &fixture.wire(r#"{ "rows" : [ 1, 2, 3, 4, 5 ] }"#),
+        );
+        let expected = fixture.render(
+            "queue-1",
+            "queue-1",
+            &fixture.wire(r#"{"rows":[1,2,3,4,5]}"#),
+        );
+        let reply = native_request(protocol, &body, json!({}));
+        assert_eq!(reply["output"], expected, "{protocol}");
+        assert_eq!(reply["receipt"]["units"][0]["path"], fixture.unit_path);
+        assert_eq!(reply["receipt"]["units"][0]["route"], fixture.route);
+        assert!(reply["receipt"]["feature_digest"].is_string());
+        assert_eq!(reply["receipt"]["original_tokens"], reply["tokens_before"]);
+        assert_eq!(reply["receipt"]["compressed_tokens"], reply["tokens_after"]);
+        let repeat = native_request(protocol, &expected, json!({}));
+        assert_eq!(repeat["output"], expected);
+        assert_eq!(repeat["changed"], false);
+        let observe = native_request(protocol, &body, json!({"mode":"observe"}));
+        assert_eq!(observe["output"], body);
+        assert_eq!(observe["would_save"], reply["saved"]);
+        assert_eq!(observe["saved"], 0);
+        assert!(observe["receipt"].get("units").is_none());
+    }
+}
+
+#[test]
+fn native_prepare_request_validates_shape_and_admits_only_exact_required_budgets() {
+    let body = FIXTURES[0]
+        .render(
+            "queue-1",
+            "queue-1",
+            &FIXTURES[0].wire(r#"{ "rows" : [ 1, 2, 3, 4, 5 ] }"#),
+        )
+        .replace("\"fixture\"", "\"gpt-4o-2024-08-06\"");
+    let reply = native_request("openai_chat", &body, json!({}));
+    let target = reply["tokens_after"].as_u64().unwrap();
+    assert!(reply["saved"].as_u64().unwrap() > 0);
+    assert_eq!(reply["exact"], true);
+    assert_eq!(
+        native_request(
+            "openai_chat",
+            &body,
+            json!({"require_target":true,"target_tokens":target})
+        )["budget_status"],
+        "met"
+    );
+    for mode in ["passthrough", "observe"] {
+        let refused = native_request(
+            "openai_chat",
+            &body,
+            json!({"require_target":true,"target_tokens":target,"mode":mode}),
+        );
+        assert_eq!(refused["error"]["code"], "unmet");
+        assert!(refused.get("output").is_none());
+    }
+    let anthropic = FIXTURES[1].render(
+        "queue-1",
+        "queue-1",
+        &FIXTURES[1].wire(r#"{ "rows" : [ 1, 2, 3 ] }"#),
+    );
+    let estimate = native_request(
+        "anthropic_messages",
+        &anthropic,
+        json!({"require_target":true,"target_tokens":10000}),
+    );
+    assert_eq!(estimate["error"]["code"], "unknown");
+    assert!(estimate.get("output").is_none());
+    assert_eq!(
+        native_request("openai_chat", "{\"unknown\":1}", json!({}))["error"]["code"],
+        "not_json"
+    );
+    assert_eq!(
+        native_request("provider_guess", &body, json!({}))["error"]["code"],
+        "bad_option"
+    );
+    assert_eq!(
+        native_request("openai_chat", &body, json!({"format":"auto"}))["error"]["code"],
+        "bad_option"
+    );
+    assert_eq!(
+        native_request("openai_chat", &body, json!({"format":null}))["error"]["code"],
+        "bad_option"
+    );
+}
+
+#[test]
+fn native_prepare_request_keeps_secret_bearing_units_and_unactivated_gemini_inline() {
+    let secret = "sk-TESTONLY0123456789abcdefghijkl";
+    let content = format!(r#"{{ "secret": "{secret}", "rows": [1, 2, 3] }}"#);
+    let fixture = &FIXTURES[0];
+    let body = fixture.render("queue-1", "queue-1", &fixture.wire(&content));
+    let reply = native_request("openai_chat", &body, json!({}));
+    assert_eq!(reply["output"], body);
+    assert_eq!(reply["changed"], false);
+    assert!(!reply["receipt"].to_string().contains(secret));
+
+    let fixture = &FIXTURES[3];
+    let body = fixture.render("queue-1", "queue-1", r#"{ "rows" : [ 1, 2, 3 ] }"#);
+    let reply = native_request("gemini_generate", &body, json!({}));
+    assert_eq!(reply["output"], body);
+    assert_eq!(reply["reason"], "unsupported_protocol");
+    assert_eq!(reply["exact"], false);
+    let expired = native_request(
+        "openai_chat",
+        r#"{"messages":[]}"#,
+        json!({"mode":"observe","policy":{"deadline_ms":0}}),
+    );
+    assert_eq!(expired["output"], r#"{"messages":[]}"#);
+    assert_eq!(expired["reason"], "deadline");
+    assert!(expired["would_save"].is_null());
+}
+
 #[test]
 fn gemini_reserve_uses_the_named_route_model_without_changing_the_wire() {
     let fixture = &FIXTURES[3];

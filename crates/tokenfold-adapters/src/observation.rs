@@ -550,6 +550,116 @@ fn observe_with_receipts(
     })
 }
 
+pub(crate) fn prepare_sdk_request(
+    protocol: &str,
+    payload: &[u8],
+    policy: &CompressionPolicy,
+    mode: tokenfold_core::report::SupportMode,
+) -> Result<tokenfold_core::sdk::ProviderPreparation, tokenfold_core::sdk::ProviderError> {
+    use tokenfold_core::report::SupportMode;
+    use tokenfold_core::sdk::{ProviderError, ProviderPreparation};
+
+    let start = Instant::now();
+    let (format, model_format, route) = match protocol {
+        "openai_chat" => (
+            AdapterFormat::OpenAiChat,
+            InputFormat::OpenAiJson,
+            CHAT_COMPLETIONS_ROUTE,
+        ),
+        "openai_responses" => (
+            AdapterFormat::OpenAiResponses,
+            InputFormat::OpenAiJson,
+            "/v1/responses",
+        ),
+        "anthropic_messages" => (
+            AdapterFormat::AnthropicMessages,
+            InputFormat::AnthropicJson,
+            "/v1/messages",
+        ),
+        "gemini_generate" => (
+            AdapterFormat::GeminiGenerateContent,
+            InputFormat::Json,
+            "/v1beta/models/{model}:generateContent",
+        ),
+        _ => return Err(ProviderError::BadOption),
+    };
+    let wire: Value = serde_json::from_slice(payload).map_err(|_| ProviderError::NotJson)?;
+    let valid = match format {
+        AdapterFormat::OpenAiResponses => wire["input"].is_array() || wire["input"].is_string(),
+        AdapterFormat::GeminiGenerateContent => wire["contents"].is_array(),
+        _ => wire["messages"].is_array(),
+    };
+    if !valid {
+        return Err(ProviderError::NotJson);
+    }
+    drop(wire);
+    let model =
+        models::model_for_request(model_format, payload).map_err(|_| ProviderError::Internal)?;
+    let estimator = token_estimator::for_model(model);
+    let mut info = estimator.info();
+    // Without an identified provider model, a local count cannot certify its tokenizer basis.
+    info.is_exact &= model.is_some_and(|m| m.is_exact);
+    let original_tokens = estimator.count_bytes(payload);
+    let mut prepared = ProviderPreparation {
+        format: model_format,
+        original_tokens,
+        estimator: info,
+        candidate: None,
+        reason: None,
+        units: Vec::new(),
+        reverted_units: 0,
+    };
+    if mode == SupportMode::Passthrough {
+        return Ok(prepared);
+    }
+    if format == AdapterFormat::GeminiGenerateContent {
+        prepared.reason = Some("unsupported_protocol");
+        return Ok(prepared);
+    }
+
+    // An envelope-level target must not suppress or fit individual tool spans.
+    let mut unit_policy = policy.clone();
+    unit_policy.target_tokens = None;
+    unit_policy.require_target = false;
+    let mut receipts = UnitReceipts {
+        route: Some(route),
+        ..Default::default()
+    };
+    let (outcome, tokens) = observe_since(
+        format,
+        payload,
+        &ObservationPolicy {
+            enabled: true,
+            min_content_tokens: 0,
+        },
+        &unit_policy,
+        None,
+        ObservationScope {
+            start,
+            receipts: &mut receipts,
+            known_baseline: Some((&estimator, original_tokens)),
+            gemini_model: None,
+        },
+    )
+    .map_err(|_| ProviderError::Internal)?;
+    if deadline_elapsed(policy, start) || outcome.disposition == Disposition::Deadline {
+        receipts.revert();
+        prepared.reason = Some("deadline");
+    } else if let Some(tokens) = tokens {
+        prepared.candidate = Some((outcome.bytes, tokens));
+    } else {
+        receipts.revert();
+        prepared.reason = Some(match outcome.disposition {
+            Disposition::NoEligibleResult => "no_eligible_result",
+            Disposition::NotAChatRequest => "no_supported_units",
+            _ => "no_verified_savings",
+        });
+    }
+    prepared.reverted_units = receipts.reverted_count();
+    prepared.units = receipts.units;
+    Ok(prepared)
+}
+
 struct ObservationScope<'a> {
     start: Instant,
     receipts: &'a mut UnitReceipts,

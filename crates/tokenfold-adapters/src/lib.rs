@@ -27,6 +27,8 @@ pub mod dedup;
 pub mod fit_request;
 pub mod manifest;
 pub mod observation;
+#[doc(hidden)]
+pub mod sdk;
 pub mod select;
 pub mod select_runtime;
 pub mod semantic;

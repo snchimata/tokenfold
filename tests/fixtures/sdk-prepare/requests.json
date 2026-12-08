@@ -1,0 +1,44 @@
+[
+  {
+    "name": "openai-chat-only-tool-result",
+    "call": {
+      "protocol": "openai_chat",
+      "request": "{ \"messages\":[{\"role\":\"user\",\"content\":\"Keep  this\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call-1\",\"content\":\"{ \\\"rows\\\" : [ 1, 2, 3, 4, 5 ] }\"}], \"model\":\"gpt-4o\", \"metadata\":{\"sequence\":[3,2,1]} }"
+    },
+    "expected": {
+      "output": "{ \"messages\":[{\"role\":\"user\",\"content\":\"Keep  this\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call-1\",\"content\":\"{\\\"rows\\\":[1,2,3,4,5]}\"}], \"model\":\"gpt-4o\", \"metadata\":{\"sequence\":[3,2,1]} }",
+      "kind": "json_messages",
+      "mode": "optimize",
+      "fidelity": "lossless",
+      "changed": true
+    }
+  },
+  {
+    "name": "anthropic-messages-only-tool-result",
+    "call": {
+      "protocol": "anthropic_messages",
+      "request": "{ \"model\":\"claude-sonnet-4-6\",\"max_tokens\":256,\"system\":[{\"type\":\"text\",\"text\":\"Keep  this\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"keep\\/\\u0061\",\"signature\":\"sig\\/\\u0062\"},{\"type\":\"tool_use\",\"id\":\"call-1\",\"name\":\"lookup\",\"input\":{ \"z\":1e+02 }}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call-1\",\"content\":[{\"type\":\"text\",\"text\":\"{ \\\"rows\\\" : [ 1, 2, 3, 4, 5 ] }\"}]},{\"type\":\"text\",\"text\":\"Keep  this\"}]}] }"
+    },
+    "expected": {
+      "output": "{ \"model\":\"claude-sonnet-4-6\",\"max_tokens\":256,\"system\":[{\"type\":\"text\",\"text\":\"Keep  this\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"keep\\/\\u0061\",\"signature\":\"sig\\/\\u0062\"},{\"type\":\"tool_use\",\"id\":\"call-1\",\"name\":\"lookup\",\"input\":{ \"z\":1e+02 }}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call-1\",\"content\":[{\"type\":\"text\",\"text\":\"{\\\"rows\\\":[1,2,3,4,5]}\"}]},{\"type\":\"text\",\"text\":\"Keep  this\"}]}] }",
+      "kind": "json_messages",
+      "mode": "optimize",
+      "fidelity": "lossless",
+      "changed": true
+    }
+  },
+  {
+    "name": "openai-responses-only-tool-result",
+    "call": {
+      "protocol": "openai_responses",
+      "request": "{ \"model\":\"gpt-4o\",\"input\":[{\"type\":\"reasoning\",\"id\":\"rs_opaque\",\"encrypted_content\":\"keep\\/\\u0061\"},{\"type\":\"function_call\",\"call_id\":\"call-1\",\"name\":\"lookup\",\"arguments\":\"{}\"},{\"type\":\"function_call_output\",\"call_id\":\"call-1\",\"output\":[{\"type\":\"input_text\",\"text\":\"{ \\\"rows\\\" : [ 1, 2, 3, 4, 5 ] }\"},{\"type\":\"input_file\",\"file_id\":\"file_opaque\"}]}] }"
+    },
+    "expected": {
+      "output": "{ \"model\":\"gpt-4o\",\"input\":[{\"type\":\"reasoning\",\"id\":\"rs_opaque\",\"encrypted_content\":\"keep\\/\\u0061\"},{\"type\":\"function_call\",\"call_id\":\"call-1\",\"name\":\"lookup\",\"arguments\":\"{}\"},{\"type\":\"function_call_output\",\"call_id\":\"call-1\",\"output\":[{\"type\":\"input_text\",\"text\":\"{\\\"rows\\\":[1,2,3,4,5]}\"},{\"type\":\"input_file\",\"file_id\":\"file_opaque\"}]}] }",
+      "kind": "json_messages",
+      "mode": "optimize",
+      "fidelity": "lossless",
+      "changed": true
+    }
+  }
+]

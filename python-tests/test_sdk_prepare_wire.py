@@ -10,12 +10,14 @@ from tokenfold import _native
 def test_private_prepare_uses_the_shared_wire_fixtures():
     path = Path(__file__).resolve().parents[1] / "tests/fixtures/sdk-prepare"
     assert not hasattr(tokenfold, "prepare")
-    fixtures = json.loads((path / "lossless.json").read_text(encoding="utf-8"))
-    fixtures += json.loads((path / "modes.json").read_text(encoding="utf-8"))
+    assert not hasattr(tokenfold, "prepare_request")
+    fixtures = [fixture for name in ("lossless.json", "modes.json", "requests.json")
+                for fixture in json.loads((path / name).read_text(encoding="utf-8"))]
     for fixture in fixtures:
         wire = json.dumps(fixture["call"])
-        raw = _native._sdk_prepare_json(wire)
-        reply = json.loads(raw)
+        is_request = "protocol" in fixture["call"]
+        prepare = _native._sdk_prepare_request_json if is_request else _native._sdk_prepare_json
+        reply = json.loads(prepare(wire))
         for key, expected in fixture["expected"].items():
             assert reply[key] == expected, (fixture["name"], key)
         assert reply["receipt"]["schema_version"] == "2.2"
@@ -23,4 +25,12 @@ def test_private_prepare_uses_the_shared_wire_fixtures():
         if reply["mode"] != "optimize":
             assert reply["receipt"]["mode"] == reply["mode"]
             assert reply["receipt"].get("would_save") == reply["would_save"]
-        assert _native._sdk_prepare_json(wire) == raw
+        if is_request:
+            assert len(reply["receipt"]["units"]) == 1
+        assert _without_unit_timing(json.loads(prepare(wire))) == _without_unit_timing(reply)
+
+
+def _without_unit_timing(reply):
+    for unit in reply["receipt"].get("units", []):
+        assert isinstance(unit.pop("elapsed_micros"), int)
+    return reply

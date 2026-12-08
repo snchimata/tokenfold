@@ -7,20 +7,32 @@ import { native } from '../dist/native.js';
 
 const fixtureRoot = new URL('../../../tests/fixtures/sdk-prepare/', import.meta.url);
 
+function withoutUnitTiming(reply) {
+  for (const unit of reply.receipt.units ?? []) {
+    assert.ok(Number.isSafeInteger(unit.elapsed_micros));
+    delete unit.elapsed_micros;
+  }
+  return reply;
+}
+
 test('private prepare matches the shared wire fixtures and optional installed Python', async () => {
-  const fixtures = ['lossless.json', 'modes.json'].flatMap(name =>
+  const fixtures = ['lossless.json', 'modes.json', 'requests.json'].flatMap(name =>
     JSON.parse(readFileSync(new URL(name, fixtureRoot), 'utf8')));
+  const callInputs = fixtures.map(({ call }) => [Object.hasOwn(call, 'protocol'), JSON.stringify(call)]);
   const python = process.env.TOKENFOLD_TEST_PARITY_PYTHON;
   const fromPython = python ? JSON.parse(execFileSync(python, ['-I', '-c', `
 import json, sys
 from tokenfold import _native
-print(json.dumps([json.loads(_native._sdk_prepare_json(wire)) for wire in json.load(sys.stdin)]))
-`], { input: JSON.stringify(fixtures.map(fixture => JSON.stringify(fixture.call))), encoding: 'utf8' })) : undefined;
+print(json.dumps([json.loads((_native._sdk_prepare_request_json if is_request else _native._sdk_prepare_json)(wire))
+                  for is_request, wire in json.load(sys.stdin)]))
+`], { input: JSON.stringify(callInputs), encoding: 'utf8' })) : undefined;
   assert.equal('prepare' in tf, false);
+  assert.equal('prepareRequest' in tf, false);
+  const addon = native();
   for (const [index, fixture] of fixtures.entries()) {
-    const wire = JSON.stringify(fixture.call);
-    const raw = await native()._sdkPrepareJson(wire);
-    const reply = JSON.parse(raw);
+    const [isRequest, wire] = callInputs[index];
+    const prepare = isRequest ? addon._sdkPrepareRequestJson : addon._sdkPrepareJson;
+    const reply = JSON.parse(await prepare(wire));
     for (const [key, expected] of Object.entries(fixture.expected)) {
       assert.deepEqual(reply[key], expected, `${fixture.name}: ${key}`);
     }
@@ -30,7 +42,9 @@ print(json.dumps([json.loads(_native._sdk_prepare_json(wire)) for wire in json.l
       assert.equal(reply.receipt.mode, reply.mode);
       assert.equal(reply.receipt.would_save ?? null, reply.would_save);
     }
-    assert.equal(await native()._sdkPrepareJson(wire), raw);
-    if (fromPython) assert.deepEqual(fromPython[index], reply, fixture.name);
+    if (isRequest) assert.equal(reply.receipt.units.length, 1);
+    withoutUnitTiming(reply);
+    assert.deepEqual(withoutUnitTiming(JSON.parse(await prepare(wire))), reply);
+    if (fromPython) assert.deepEqual(withoutUnitTiming(fromPython[index]), reply, fixture.name);
   }
 });
