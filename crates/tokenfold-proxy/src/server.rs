@@ -28,7 +28,7 @@ use tokenfold_adapters::observation::{
     Disposition, OBSERVATION_POLICY_REVISION, compress_observations_in_session_since,
     plan_reversible_forwarding_in_session,
 };
-use tokenfold_adapters::session::SessionLedger;
+use tokenfold_adapters::session::{SessionLedger, provider_lineage_anchor};
 use tokenfold_adapters::{AdapterFormat, ObservationPolicy};
 use tokenfold_core::budget::CompressionPolicyBuilder;
 use tokenfold_core::config::{
@@ -1030,6 +1030,7 @@ struct RequestMetadata {
     has_messages: bool,
     has_responses_input: bool,
     model: Option<String>,
+    anchor: Option<(&'static str, String)>,
 }
 
 impl RequestMetadata {
@@ -1046,11 +1047,36 @@ fn request_metadata(
     bytes: &[u8],
     expired: Option<&dyn Fn() -> bool>,
 ) -> Result<Option<RequestMetadata>, serde_json::Error> {
-    let Some(value): Option<Value> = (match expired {
+    request_metadata_with_lineage(bytes, expired, None)
+}
+
+fn request_metadata_with_lineage(
+    bytes: &[u8],
+    expired: Option<&dyn Fn() -> bool>,
+    format: Option<AdapterFormat>,
+) -> Result<Option<RequestMetadata>, serde_json::Error> {
+    let allow = expired.unwrap_or(&|| false);
+    let mut anchor = None;
+    let ordinary = || match expired {
         Some(expired) => tokenfold_core::transforms::json::parse_json_checked(bytes, expired),
         None => serde_json::from_slice(bytes).map(Some),
-    })?
-    else {
+    };
+    let value: Option<Value> = if let Some(format) = format {
+        match tokenfold_core::safety::parse_unambiguous_json_checked(bytes, allow) {
+            Ok(value) => {
+                anchor = value
+                    .as_ref()
+                    .and_then(|value| provider_lineage_anchor(format, value, allow))
+                    .map(|(kind, value)| (kind, value.to_owned()));
+                value
+            }
+            // Keep normal forwarding admission separate from the stricter identity proof.
+            Err(_) => ordinary()?,
+        }
+    } else {
+        ordinary()?
+    };
+    let Some(value) = value else {
         return Ok(None);
     };
     let model = value
@@ -1063,7 +1089,72 @@ fn request_metadata(
             .is_some_and(|items| !items.is_empty()),
         has_responses_input: value["input"].is_array() || value["input"].is_string(),
         model,
+        anchor,
     }))
+}
+
+const LINEAGE_SCOPE_HEADERS: [&str; 10] = [
+    "Authorization",
+    "X-Api-Key",
+    "Api-Key",
+    "X-Goog-Api-Key",
+    "OpenAI-Organization",
+    "OpenAI-Project",
+    "ChatGPT-Account-Id",
+    "Anthropic-Version",
+    "Anthropic-Beta",
+    "Cookie",
+];
+
+fn lineage_credential_scope(
+    headers: &[Header],
+) -> Option<[Option<&str>; LINEAGE_SCOPE_HEADERS.len()]> {
+    if !matches!(
+        provider_auth_kind(headers),
+        AuthKind::Bearer | AuthKind::ApiKey
+    ) {
+        return None;
+    }
+    let mut values = [None; LINEAGE_SCOPE_HEADERS.len()];
+    for (slot, name) in values.iter_mut().zip(LINEAGE_SCOPE_HEADERS) {
+        *slot = single_policy_header(headers, name).ok()?;
+    }
+    // A bare "Bearer", or an empty key, does not partition credentialed sessions.
+    let credential = values[0]
+        .and_then(|authorization| authorization.split_ascii_whitespace().nth(1))
+        .or_else(|| values[1..4].iter().copied().flatten().next())?;
+    (!credential.trim().is_empty()).then_some(values)
+}
+
+fn automatic_lineage(
+    metadata: &RequestMetadata,
+    uri: &Uri,
+    count_only: bool,
+    credentials: [Option<&str>; LINEAGE_SCOPE_HEADERS.len()],
+) -> Option<String> {
+    let model = metadata
+        .model
+        .as_deref()
+        .filter(|model| !model.is_empty() && model.len() <= 192)?;
+    let anchor = metadata.anchor.as_ref()?;
+    let path = if count_only {
+        uri.path().strip_suffix("/count_tokens")?
+    } else {
+        uri.path()
+    };
+    let scope = serde_json::to_vec(&(
+        "provider-lineage:1",
+        uri.scheme_str(),
+        uri.authority()?.as_str(),
+        path,
+        uri.query(),
+        model,
+        anchor,
+        credentials,
+    ))
+    .ok()?;
+    // Internal domain separator cannot be supplied as an explicit session ID.
+    Some(format!("\0lineage:{}", hex_sha256(&scope)))
 }
 
 // ---- provider passthrough ----
@@ -1114,11 +1205,40 @@ fn handle_passthrough(
     // Both opaque and large bodies skip even the metadata parse. The compression cap does not
     // reject an already admitted body, and the forwarded bytes must stay untouched.
     let oversized = body.len() > config.max_compress_bytes;
+    let explicit_session = header_value(headers, "x-tokenfold-session-id");
+    let credential_scope = if config.compress
+        && !config.observe
+        && !encoded
+        && !oversized
+        && !bypassed
+        && content_type.contains("json")
+        && observation_route.is_some()
+        && explicit_session.is_none()
+    {
+        lineage_credential_scope(headers)
+    } else {
+        None
+    };
     let original_metadata = if encoded || oversized {
         Ok(None)
     } else {
-        request_metadata(&body, inspection_clock)
+        request_metadata_with_lineage(
+            &body,
+            inspection_clock,
+            credential_scope.and(observation_route),
+        )
     };
+    let inferred_session = credential_scope.and_then(|credentials| {
+        automatic_lineage(
+            original_metadata.as_ref().ok()?.as_ref()?,
+            &uri,
+            count_only,
+            credentials,
+        )
+    });
+    let session_id = explicit_session
+        .filter(|id| !id.chars().any(char::is_control))
+        .or(inferred_session.as_deref());
     let has_provider_body = original_metadata
         .as_ref()
         .ok()
@@ -1239,7 +1359,7 @@ fn handle_passthrough(
                             format,
                             &forward_body,
                             &policy,
-                            header_value(headers, "x-tokenfold-session-id"),
+                            session_id,
                             started,
                             count_only,
                         )
@@ -1264,7 +1384,6 @@ fn handle_passthrough(
                 // only ever an opaque key: the ledger hashes content, and the id itself is
                 // never logged. With no id the ledger is neither consulted nor written, so a
                 // caller that does not opt in keeps byte-identical stateless behaviour.
-                let session_id = header_value(headers, "x-tokenfold-session-id");
                 let session = session_id
                     .filter(|_| !config.observe)
                     .map(|id| (&config.sessions, Some(id)));
@@ -2305,6 +2424,67 @@ fn status_label(status: &Status) -> &'static str {
 #[cfg(test)]
 mod response_tests {
     use super::*;
+
+    #[test]
+    fn automatic_lineage_scopes_count_peer_and_rejects_ambiguous_identifiers() {
+        let body = br#"{"model":"fixture","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"toolu_0123456789abcdef"}]}]}"#;
+        let format = Some(AdapterFormat::AnthropicMessages);
+        let metadata = request_metadata_with_lineage(body, None, format)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            metadata
+                .anchor
+                .as_ref()
+                .map(|(kind, id)| (*kind, id.as_str())),
+            Some(("call", "toolu_0123456789abcdef"))
+        );
+        let duplicate = std::str::from_utf8(body).unwrap().replace(
+            r#""model":"fixture""#,
+            r#""model":"other","model":"fixture""#,
+        );
+        let ambiguous = request_metadata_with_lineage(duplicate.as_bytes(), None, format)
+            .unwrap()
+            .unwrap();
+        assert!(ambiguous.anchor.is_none() && ambiguous.has_messages);
+        let auth = Header::from_bytes("X-Api-Key", "fixture-api-principal").unwrap();
+        let scope_headers = [auth.clone()];
+        let scope = lineage_credential_scope(&scope_headers).unwrap();
+        let generation = "https://example.invalid/mounted/v1/messages"
+            .parse()
+            .unwrap();
+        let count = "https://example.invalid/mounted/v1/messages/count_tokens"
+            .parse()
+            .unwrap();
+        let route = "https://second.invalid/mounted/v1/messages"
+            .parse()
+            .unwrap();
+        let project = [
+            auth.clone(),
+            Header::from_bytes("ChatGPT-Account-Id", "fixture-account").unwrap(),
+        ];
+        let lineage = automatic_lineage(&metadata, &generation, false, scope).unwrap();
+        assert_eq!(
+            automatic_lineage(&metadata, &count, true, scope).as_deref(),
+            Some(lineage.as_str())
+        );
+        assert_ne!(
+            automatic_lineage(&metadata, &route, false, scope).as_deref(),
+            Some(lineage.as_str())
+        );
+        assert_ne!(
+            automatic_lineage(
+                &metadata,
+                &generation,
+                false,
+                lineage_credential_scope(&project).unwrap()
+            )
+            .as_deref(),
+            Some(lineage.as_str())
+        );
+        assert!(lineage_credential_scope(&[auth.clone(), auth]).is_none());
+        assert!(lineage.starts_with("\0lineage:") && !lineage.contains("fixture"));
+    }
 
     #[test]
     fn request_metadata_polls_inside_opaque_fields() {

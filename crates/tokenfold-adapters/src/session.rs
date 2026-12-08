@@ -38,9 +38,79 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokenfold_core::retrieval_store::{hex_sha256, hex_sha256_checked};
 use tokenfold_core::transforms::json::write_json_to_limited_checked;
 
+use crate::AdapterFormat;
+use serde_json::Value;
+
 const MAX_COMMITMENTS: usize = 256;
 const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
 const SNAPSHOT_SYNC_HEADROOM: Duration = Duration::from_millis(10);
+
+/// Only use a provider conversation ID or the first visible tool call, never display text
+/// or a previous-response ID (which changes from one turn to the next).
+#[doc(hidden)]
+pub fn provider_lineage_anchor<'a>(
+    format: AdapterFormat,
+    request: &'a Value,
+    expired: &dyn Fn() -> bool,
+) -> Option<(&'static str, &'a str)> {
+    let usable = |id: &'a Value| {
+        id.as_str().filter(|id| {
+            (16..=256).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+    };
+    if expired() {
+        return None;
+    }
+    if format == AdapterFormat::OpenAiResponses
+        && let Some(conversation) = request.get("conversation")
+    {
+        let id = if conversation.is_object() {
+            &conversation["id"]
+        } else {
+            conversation
+        };
+        return usable(id).map(|id| ("conversation", id));
+    }
+    let items = match format {
+        AdapterFormat::OpenAiResponses => request["input"].as_array()?,
+        AdapterFormat::OpenAiChat | AdapterFormat::AnthropicMessages => {
+            request["messages"].as_array()?
+        }
+        _ => return None,
+    };
+    for item in items {
+        if expired() {
+            return None;
+        }
+        if format == AdapterFormat::OpenAiResponses {
+            if item["type"] == "function_call" {
+                return usable(&item["call_id"]).map(|id| ("call", id));
+            }
+        } else if item["role"] == "assistant" {
+            if format == AdapterFormat::OpenAiChat {
+                if let Some(call) = item["tool_calls"]
+                    .as_array()
+                    .and_then(|calls| calls.first())
+                {
+                    return usable(&call["id"]).map(|id| ("call", id));
+                }
+            } else if let Some(parts) = item["content"].as_array() {
+                for part in parts {
+                    if expired() {
+                        return None;
+                    }
+                    if part["type"] == "tool_use" {
+                        return usable(&part["id"]).map(|id| ("call", id));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
 
 /// FNV-1a 64. A stable, dependency-free content fingerprint.
 ///
@@ -560,6 +630,53 @@ impl Persistence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_lineage_uses_conversation_or_the_first_visible_tool_call() {
+        use serde_json::json;
+
+        let anchor = "tool_0123456789abcdef";
+        let later = "tool_fedcba9876543210";
+        for (format, value) in [
+            (
+                AdapterFormat::OpenAiChat,
+                json!({"messages":[
+                {"role":"user","content":anchor},
+                {"role":"assistant","tool_calls":[{"id":anchor}]},
+                {"role":"assistant","tool_calls":[{"id":later}]}]}),
+            ),
+            (
+                AdapterFormat::AnthropicMessages,
+                json!({"messages":[
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":later}]},
+                {"role":"assistant","content":[{"type":"tool_use","id":anchor}]}]}),
+            ),
+            (
+                AdapterFormat::OpenAiResponses,
+                json!({"previous_response_id":later,"input":[
+                {"type":"function_call","call_id":anchor},{"type":"function_call","call_id":later}]}),
+            ),
+        ] {
+            assert_eq!(
+                provider_lineage_anchor(format, &value, &|| false),
+                Some(("call", anchor))
+            );
+            assert!(provider_lineage_anchor(format, &value, &|| true).is_none());
+        }
+        let responses =
+            json!({"conversation":{"id":anchor},"previous_response_id":later,"input":[]});
+        assert_eq!(
+            provider_lineage_anchor(AdapterFormat::OpenAiResponses, &responses, &|| false),
+            Some(("conversation", anchor))
+        );
+        let previous =
+            json!({"previous_response_id":anchor,"input":[{"role":"user","content":anchor}]});
+        assert!(
+            provider_lineage_anchor(AdapterFormat::OpenAiResponses, &previous, &|| false).is_none()
+        );
+        let short = json!({"messages":[{"role":"assistant","tool_calls":[{"id":"call_1"}]}]});
+        assert!(provider_lineage_anchor(AdapterFormat::OpenAiChat, &short, &|| false).is_none());
+    }
 
     #[test]
     #[ignore = "manual snapshot and disk latency probe; run alone in release mode"]

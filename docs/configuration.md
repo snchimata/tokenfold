@@ -877,6 +877,15 @@ synchronous disk flush and replacement. The deadline is checked again before rep
 previous snapshot; a canceled write leaves that snapshot intact. Individual disk operations
 can still add latency; the compression deadline does not bound filesystem or network I/O.
 
+For enabled upstream observations, the proxy can also recognize replay without an
+explicit session ID. It requires a supported bearer/API-key credential, the same
+upstream route and model, and a usable provider conversation ID or first visible
+assistant tool-call ID. A changing `previous_response_id` alone is not a lineage.
+Ambiguous envelopes, anonymous requests, and unsupported credentials do not gain
+inferred session state. Scope includes the outbound credential and account
+headers, but the ledger stores only fingerprints. This does not pin a policy or
+verify provider cache hits. Count and observe calls never publish commitments.
+
 ### Explicit context selection (experimental)
 
 ```sh

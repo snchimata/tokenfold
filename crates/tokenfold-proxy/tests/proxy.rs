@@ -1462,6 +1462,89 @@ fn chat_with_one_tool_result() -> serde_json::Value {
 }
 
 #[test]
+fn anchored_provider_replay_keeps_automatic_lineage_across_restart() {
+    use serde_json::Value;
+
+    let root = unique_temp_path("automatic-provider-lineage");
+    let path = root.join("ledger.json");
+    let (upstream, received) = spawn_echo_upstream_for(5);
+    let mut input = chat_with_one_tool_result();
+    input["model"] = "gpt-4o".into();
+    let first_call = "call_0123456789abcdef012345";
+    let other_call = "call_abcdef0123456789abcdef";
+    input["messages"][1]["tool_calls"][0]["id"] = first_call.into();
+    input["messages"][2]["tool_call_id"] = first_call.into();
+    let unit: Value =
+        serde_json::from_str(input["messages"][2]["content"].as_str().unwrap()).unwrap();
+    input["messages"][2]["content"] = serde_json::to_string_pretty(&unit).unwrap().into();
+    let raw = input.to_string();
+    let auth = "Bearer synthetic-principal-one";
+    let submit = |proxy: &ProxyProcess, raw: &str, principal: Option<&str>| {
+        let mut request = ureq::post(proxy.url("/v1/chat/completions"))
+            .header("Content-Type", "application/json");
+        if let Some(value) = principal {
+            request = request.header("Authorization", value);
+        }
+        assert_eq!(request.send(raw.as_bytes()).unwrap().status(), 200);
+        String::from_utf8(received.lock().unwrap().clone()).unwrap()
+    };
+    let boot = |representation| {
+        ProxyProcess::start(
+            &format!("http://{upstream}"),
+            &[
+                "--workers",
+                "1",
+                "--observations",
+                "--representation",
+                representation,
+                "--observation-ledger-path",
+                path.to_str().unwrap(),
+            ],
+        )
+    };
+    let first = boot("json");
+    let committed = submit(&first, &raw, Some(auth));
+    assert_ne!(committed, raw, "first request must exercise optional work");
+    let snapshot = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !snapshot.contains(auth)
+            && !snapshot.contains(first_call)
+            && !snapshot.contains("queue.status")
+    );
+    drop(first);
+
+    let second = boot("folded");
+    assert_eq!(
+        submit(&second, &committed, Some(auth)),
+        committed,
+        "same conversation refolded its committed result"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), snapshot);
+    assert_ne!(
+        submit(&second, &committed, Some("Bearer synthetic-principal-two")),
+        committed,
+        "different credential borrowed a commitment"
+    );
+    let other = committed.replace(first_call, other_call);
+    assert_ne!(
+        submit(&second, &other, Some(auth)),
+        other,
+        "different tool anchor borrowed a commitment"
+    );
+    assert_ne!(
+        submit(&second, &committed, None),
+        committed,
+        "anonymous request borrowed a commitment"
+    );
+    drop(second);
+    assert_eq!(
+        root.canonicalize().unwrap().parent(),
+        Some(std::env::temp_dir().canonicalize().unwrap().as_path())
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn observation_commitments_survive_proxy_restart() {
     let root = unique_temp_path("durable-observations");
     let path = root.join("ledger.json");
