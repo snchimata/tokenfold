@@ -125,8 +125,10 @@ A timeout records `deadline` in the receipt and the proxy's
 `X-TokenFold-Skip-Reason`. The deadline does not replace the upstream HTTP
 timeout. A positive deadline that expires before an explicitly requested TOON
 output is verified refuses the call; it does not return JSON or write a
-retrieval entry. A deadline of zero still disables optional transforms without
-skipping the requested codec. The deadline cannot interrupt the TOON library's
+retrieval entry. With automatic input format, classifying and validating
+generic JSON containers uses that same deadline. A deadline of zero still
+disables optional transforms without skipping the requested codec. The
+deadline cannot interrupt the TOON library's
 encode/decode calls or an already-running atomic storage operation.
 If an already-verified retrieval candidate commits just after the deadline, its
 markers are retained rather than orphaning the stored originals.

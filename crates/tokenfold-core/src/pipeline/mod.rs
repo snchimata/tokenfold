@@ -379,7 +379,23 @@ fn compress_inner(
     };
     let deadline = Deadline::new(policy.deadline_ms, start);
     let redact_only = matches!(path, CompressionPath::RedactOnly { .. });
+    let timed_toon_requested = !redact_only
+        && policy.encoding == crate::codec::OutputEncoding::Toon
+        && policy.deadline_ms.is_some_and(|ms| ms != 0);
+    let validate_in_route = timed_toon_requested
+        && input.format == InputFormat::Auto
+        && matches!(path, CompressionPath::Detect(..));
     input.format = match path {
+        CompressionPath::Detect(..) if validate_in_route => {
+            let generic = crate::router::is_generic_json_container_checked(&input.bytes, || {
+                deadline.expired()
+            })
+            .ok_or_else(toon_deadline_error)?;
+            if !generic {
+                return Err(toon_format_error());
+            }
+            InputFormat::Json
+        }
         CompressionPath::Detect(fallback, _) => {
             crate::router::resolve_format(input.format, &input.bytes, fallback)
         }
@@ -388,10 +404,7 @@ fn compress_inner(
         }
         _ => input.format,
     };
-    let timed_toon = !redact_only
-        && input.format == InputFormat::Json
-        && policy.encoding == crate::codec::OutputEncoding::Toon
-        && policy.deadline_ms.is_some_and(|ms| ms != 0);
+    let timed_toon = timed_toon_requested && input.format == InputFormat::Json;
     if timed_toon && deadline.expired() {
         return Err(toon_deadline_error());
     }
@@ -404,12 +417,14 @@ fn compress_inner(
                 && !needs_prunable_array
                 && !crate::token_estimator::may_need_json_estimator_metadata(&input.bytes) =>
         {
-            if timed_toon {
-                crate::router::validate_json_checked(&input.bytes, || deadline.expired())
-                    .map_err(invalid_json)?
-                    .ok_or_else(toon_deadline_error)?;
-            } else {
-                crate::router::validate_json(&input.bytes).map_err(invalid_json)?;
+            if !validate_in_route {
+                if timed_toon {
+                    crate::router::validate_json_checked(&input.bytes, || deadline.expired())
+                        .map_err(invalid_json)?
+                        .ok_or_else(toon_deadline_error)?;
+                } else {
+                    crate::router::validate_json(&input.bytes).map_err(invalid_json)?;
+                }
             }
             None
         }
@@ -598,6 +613,10 @@ fn toon_deadline_error() -> TokenFoldError {
     )
 }
 
+fn toon_format_error() -> TokenFoldError {
+    TokenFoldError::InvalidInput("TOON encoding is only valid for generic JSON input".into())
+}
+
 fn apply_output_encoding(
     output: &mut CompressionOutput,
     format: InputFormat,
@@ -609,9 +628,7 @@ fn apply_output_encoding(
     use crate::codec::OutputEncoding;
     if policy.encoding == OutputEncoding::Toon {
         if format != InputFormat::Json {
-            return Err(TokenFoldError::InvalidInput(
-                "TOON encoding is only valid for generic JSON input".to_string(),
-            ));
+            return Err(toon_format_error());
         }
         // Zero disables optional transforms, but still honors a mandatory codec.
         let timed = policy.deadline_ms.is_some_and(|ms| ms != 0);

@@ -146,6 +146,65 @@ fn timed_toon_checks_the_clock_before_json_validation() {
 }
 
 #[test]
+fn timed_toon_auto_routing_honors_the_same_deadline_and_format_rules() {
+    use std::time::{Duration, Instant};
+    use tokenfold_core::token_estimator::ByteHeuristicEstimator;
+    use tokenfold_core::{Fidelity, OutputEncoding, Representation, TokenFoldError};
+
+    let policy = CompressionPolicy::builder()
+        .deadline_ms(1000)
+        .fidelity(Fidelity::Lossless)
+        .representation(Representation::Json)
+        .encoding(OutputEncoding::Toon)
+        .build()
+        .unwrap();
+    let run = |format, raw: &[u8], start| {
+        tokenfold_core::pipeline::compress_since_with_estimator(
+            CompressionInput {
+                format,
+                bytes: raw.to_vec(),
+            },
+            &policy,
+            start,
+            &ByteHeuristicEstimator,
+        )
+    };
+    let chat = br#"{"messages":[{"role":"user","content":"hello"}]}"#;
+    assert!(matches!(
+        run(InputFormat::Auto, chat, Instant::now() - Duration::from_secs(2)),
+        Err(TokenFoldError::InvalidInput(message)) if message.contains("TOON") && message.contains("deadline")
+    ));
+    let padded_provider = format!(
+        "{}{}",
+        " ".repeat(4097),
+        r#"{"system":"keep","mess\u0061ges":[{"role":"user","content":"hello"}]}"#
+    );
+    for rejected in [
+        chat.as_slice(),
+        padded_provider.as_bytes(),
+        br#"{"data":[1,]}"#,
+        b"{\"data\":\"\xff\"}",
+        b"42",
+        b"diff --git a/a b/a\n",
+    ] {
+        assert!(matches!(
+            run(InputFormat::Auto, rejected, Instant::now()),
+            Err(TokenFoldError::InvalidInput(message)) if message.contains("only valid for generic JSON")
+        ));
+    }
+    let data = br#" { "items": [{"id":1},{"id":2}] } "#;
+    let auto = run(InputFormat::Auto, data, Instant::now()).unwrap();
+    let explicit = run(InputFormat::Json, data, Instant::now()).unwrap();
+    assert_eq!(auto.bytes, explicit.bytes);
+    assert_eq!(auto.report.output_encoding, "toon");
+    assert_eq!(auto.report.original_tokens, explicit.report.original_tokens);
+    assert_eq!(
+        auto.report.compressed_tokens,
+        explicit.report.compressed_tokens
+    );
+}
+
+#[test]
 #[ignore = "manual release timing of explicit JSON admission with a positive TOON deadline"]
 fn timed_toon_json_admission_probe() {
     use std::time::{Duration, Instant};
@@ -162,10 +221,25 @@ fn timed_toon_json_admission_probe() {
     let row = r#"{"id":123,"kind":"work","values":[1,2,3],"active":false}"#;
     let rows = format!("{row}{}", format!(",{row}").repeat(131_071));
     let mut worst = Duration::ZERO;
-    for key in ["data", "contents"] {
-        let source = format!(r#"{{"{key}":[{rows}]}}"#);
+    for (format, key, copies) in [
+        (InputFormat::Json, "data", 1),
+        (InputFormat::Json, "contents", 1),
+        (InputFormat::Auto, "data", 3),
+    ] {
+        let mut source = format!(r#"{{"{key}":["#);
+        source.reserve((rows.len() + 1) * copies + 2);
+        for i in 0..copies {
+            if i != 0 {
+                source.push(',');
+            }
+            source.push_str(&rows);
+        }
+        source.push_str("]}");
         for _ in 0..3 {
-            let input = CompressionInput::json(source.as_bytes());
+            let input = CompressionInput {
+                format,
+                bytes: source.as_bytes().to_vec(),
+            };
             let start = Instant::now();
             let result = tokenfold_core::pipeline::compress_since_with_estimator(
                 input,
@@ -179,7 +253,7 @@ fn timed_toon_json_admission_probe() {
                 Err(TokenFoldError::InvalidInput(message)) if message.contains("TOON") && message.contains("deadline")
             ));
             println!(
-                "{key} bytes={} refused_us={}",
+                "{format:?} {key} bytes={} refused_us={}",
                 source.len(),
                 elapsed.as_micros()
             );

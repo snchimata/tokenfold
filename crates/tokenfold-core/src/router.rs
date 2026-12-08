@@ -63,6 +63,29 @@ pub(crate) fn resolve_format(
     }
 }
 
+/// Timed automatic TOON only needs to admit strict generic JSON containers.
+/// Provider envelopes and all other formats are ineligible, not fallback data.
+pub(crate) fn is_generic_json_container_checked(
+    bytes: &[u8],
+    mut expired: impl FnMut() -> bool,
+) -> Option<bool> {
+    for chunk in bytes.chunks(4096) {
+        if expired() {
+            return None;
+        }
+        if let Some(first) = chunk.iter().find(|byte| !byte.is_ascii_whitespace()) {
+            if !matches!(first, b'{' | b'[') {
+                return Some(false);
+            }
+            return match crate::transforms::json::read_json_checked::<JsonShape>(bytes, expired) {
+                Ok(shape) => shape.map(|shape| !matches!(shape, JsonShape::Chat { .. })),
+                Err(_) => Some(false),
+            };
+        }
+    }
+    (!expired()).then_some(false)
+}
+
 /// Preflight supplied content or captured output before any optional transform.
 /// Explicit JSON is always checked. Auto only checks plausible JSON containers;
 /// bracketed progress or severity prefixes are ordinary command output.
