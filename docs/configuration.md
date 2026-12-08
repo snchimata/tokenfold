@@ -94,6 +94,8 @@ split safely, the pipeline keeps the last verified bytes rather than estimating
 or storing original items for an unverified prune.
 Column folding and its round-trip check can stop early to leave time to discard
 unfinished JSON trees. A canceled check cannot approve the folded output.
+The legacy JSON dictionary encoder and verifier also stop on the same deadline
+when an older caller enables them.
 On provider forwarding, one compression clock covers request-shape inspection
 and the observation adapter's envelope and requested receipt counts. Expiry
 still permits mandatory redaction. An unverified rewrite is not sent or

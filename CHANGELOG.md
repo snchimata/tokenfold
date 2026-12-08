@@ -48,6 +48,8 @@
   discard the candidate and retain the last verified bytes.
 - Reject column folds whose round-trip checks run out of time, preserving the
   last verified bytes instead of adopting an unverified frame.
+- Stop legacy JSON dictionary generation and verification at the optional work
+  deadline, without changing the stored dictionary format.
 - Reuse exact counting fragments before JSON backslash escapes in varied provider requests.
 - Report the producing strategy and version on successful retrieval of reversible pruning
   and wrap originals, without changing marker syntax or the CLI's restored bytes.

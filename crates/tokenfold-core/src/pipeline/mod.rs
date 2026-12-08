@@ -1320,6 +1320,11 @@ fn apply_single_transform(
                 transforms::json_fold::fold_json(bytes).map_err(|e| e.to_string())
             }
         }
+        TransformId::JsonValueDict if deadline.clock.is_some() => {
+            transforms::json_dict::dict_json_checked(bytes, deadline.json_tree_expired())
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "compression deadline reached".into())
+        }
         TransformId::JsonValueDict => {
             transforms::json_dict::dict_json(bytes).map_err(|e| e.to_string())
         }
@@ -1867,6 +1872,15 @@ fn validate_safety(
         }
         // json_value_dict replaces repeated values with dictionary references — also a
         // reversible restructure, gated on exact round-trip reconstruction.
+        TransformId::JsonValueDict if deadline.clock.is_some() => {
+            if !transforms::json_dict::round_trips_checked(
+                before,
+                after,
+                deadline.json_tree_expired(),
+            ) {
+                return false;
+            }
+        }
         TransformId::JsonValueDict => {
             if !safety::json_still_valid(after) {
                 return false;

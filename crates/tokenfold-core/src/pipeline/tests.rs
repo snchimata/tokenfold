@@ -824,6 +824,69 @@ fn json_minify_proof_rejects_deleting_duplicate_literals_and_rewriting_escapes()
 }
 
 #[test]
+fn expired_dictionary_proof_does_not_authorize_a_valid_frame() {
+    let before = br#"["a repeated string that fits in the legacy dictionary","a repeated string that fits in the legacy dictionary"]"#;
+    let after = transforms::json_dict::dict_json(before).unwrap();
+    assert_ne!(after, before);
+    for (limit, expected) in [(None, true), (Some(1000), true), (Some(0), false)] {
+        assert_eq!(
+            validate_safety(
+                TransformId::JsonValueDict,
+                InputFormat::Json,
+                before,
+                &after,
+                &[],
+                &Deadline::new(limit, None),
+                None,
+            ),
+            expected
+        );
+    }
+}
+
+#[test]
+#[ignore = "wall-clock qualification; run serially on a quiet host"]
+fn running_json_dictionary_deadline_bounds_generation_and_proof() {
+    let row = r#"{"inventory_item_identifier":12345,"record":{"status":"ready","description":"the scheduler completed the current inventory job"}}"#;
+    let repeated = format!("{row},").repeat(40_000);
+    let input = format!("[{repeated}{row}]");
+    let after = transforms::json_dict::dict_json(input.as_bytes()).unwrap();
+    let mut proof = Vec::new();
+    for _ in 0..3 {
+        let start = Instant::now();
+        let deadline = Deadline::new(Some(25), Some(start));
+        let safe = validate_safety(
+            TransformId::JsonValueDict,
+            InputFormat::Json,
+            input.as_bytes(),
+            &after,
+            &[],
+            &deadline,
+            None,
+        );
+        let elapsed = start.elapsed();
+        let expired = deadline.expired();
+        eprintln!("dictionary proof: {elapsed:?}, expired={expired}, approved={safe}");
+        proof.push((elapsed, expired, safe));
+    }
+    assert_stage_deadline(
+        input.as_bytes(),
+        InputFormat::Json,
+        &[TransformId::JsonValueDict],
+    );
+    for (elapsed, expired, safe) in proof {
+        assert!(
+            elapsed <= Duration::from_micros(27_500),
+            "dictionary proof exceeded 25 ms +10%: {elapsed:?}"
+        );
+        assert!(
+            !expired || !safe,
+            "expired dictionary proof authorized a frame"
+        );
+    }
+}
+
+#[test]
 fn expired_column_fold_proof_does_not_authorize_a_valid_frame() {
     let before = br#"[{"id":1},{"id":2}]"#;
     let after = transforms::json_fold::fold_json(before).unwrap();
