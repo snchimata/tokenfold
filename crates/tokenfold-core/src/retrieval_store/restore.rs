@@ -302,7 +302,7 @@ fn json_reference(marker: &Value) -> Result<RetrievalReference, TokenFoldError> 
     )
 }
 
-fn legacy_reference(
+pub(super) fn legacy_reference(
     line: &[u8],
     capture: bool,
 ) -> Result<(RetrievalReference, Option<usize>), TokenFoldError> {

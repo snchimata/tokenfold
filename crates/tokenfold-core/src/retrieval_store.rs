@@ -80,6 +80,10 @@ pub fn parse_retrieval_reference(reference: &str) -> Result<RetrievalReference, 
             .map(str::to_string);
         return validate_reference(hash, alg, namespace);
     }
+    if reference.starts_with("[tokenfold:retrieve ") && reference.ends_with(']') {
+        // The producer's namespace may contain spaces or field-like text.
+        return restore::legacy_reference(reference.as_bytes(), false).map(|(parsed, _)| parsed);
+    }
     if reference.contains("tokenfold:retrieve") {
         let hash = extract_marker_field(reference, "hash").ok_or_else(|| {
             TokenFoldError::InvalidInput("retrieval marker has no hash=<hex> field".into())
@@ -1526,6 +1530,88 @@ mod tests {
                 kind: Some(MarkerKind::Hash),
             })
         );
+    }
+
+    #[test]
+    fn restores_the_real_alpha1_wrap_capture_from_its_legacy_filesystem_entry() {
+        const CAPTURE: &[u8] = include_bytes!("../tests/fixtures/alpha1-wrap/capture.bin");
+        const ORIGINAL: &[u8] = include_bytes!("../tests/fixtures/alpha1-wrap/original.bin");
+        const ENTRY: &[u8] = include_bytes!("../tests/fixtures/alpha1-wrap/entry.json");
+        const NAMESPACE: &str = "team alpha bytes=draft";
+        let marker = CAPTURE
+            .trim_ascii_end()
+            .rsplit(|&b| b == b'\n')
+            .next()
+            .unwrap();
+        let hash = hex_sha256(ORIGINAL);
+        let root = temp_root("genuine_alpha1_wrap");
+        let entry_dir = root.join(NAMESPACE);
+        std::fs::create_dir_all(&entry_dir).unwrap();
+        let original_path = entry_dir.join(format!("{hash}.bin"));
+        let metadata_path = entry_dir.join(format!("{hash}.meta.json"));
+        std::fs::write(&original_path, ORIGINAL).unwrap();
+        let mut metadata: serde_json::Value = serde_json::from_slice(ENTRY).unwrap();
+        assert_eq!(metadata["version"], 1);
+        assert_eq!(metadata["ttl_seconds"], 86_400);
+        assert_eq!(metadata["bytes"], ORIGINAL.len());
+        // Replay the archived entry at creation time, without waiting for its recorded TTL or
+        // using today's writer. Only the storage clock is mutable in this scratch directory.
+        metadata["stored_at_unix"] = serde_json::json!(now_unix());
+        std::fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+        let store = RetrievalStore::filesystem(&root);
+        let allowed = [NAMESPACE.to_string()];
+        let restore = |input, namespaces: &[String], limit| {
+            resolve_markers(input, Some(&store), "wrong-default", namespaces, limit)
+        };
+        let expected = RetrievalOutcome::Found(ResolvedMarkers {
+            bytes: ORIGINAL.to_vec(),
+            marker_count: 1,
+            kind: Some(MarkerKind::LegacyText),
+        });
+        for input in [CAPTURE, marker] {
+            assert_eq!(
+                restore(input, &allowed, Some(ORIGINAL.len())).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            parse_retrieval_reference(std::str::from_utf8(marker).unwrap()).unwrap(),
+            RetrievalReference {
+                hash,
+                namespace: Some(NAMESPACE.into())
+            },
+        );
+        let unsafe_marker = std::str::from_utf8(marker)
+            .unwrap()
+            .replace(NAMESPACE, "team alpha/invalid");
+        assert!(parse_retrieval_reference(&unsafe_marker).is_err());
+        assert_eq!(
+            restore(CAPTURE, &["another-tenant".into()], None).unwrap(),
+            RetrievalOutcome::Unauthorized
+        );
+        let limit = ORIGINAL.len() - 1;
+        assert_eq!(
+            restore(CAPTURE, &allowed, Some(limit)).unwrap(),
+            RetrievalOutcome::OverBudget {
+                bytes: ORIGINAL.len(),
+                limit_bytes: limit
+            }
+        );
+        let mut corrupt = ORIGINAL.to_vec();
+        corrupt[0] ^= 1;
+        std::fs::write(&original_path, corrupt).unwrap();
+        assert!(matches!(
+            restore(CAPTURE, &allowed, None),
+            Err(TokenFoldError::SafetyViolation(_))
+        ));
+        std::fs::write(original_path, ORIGINAL).unwrap();
+        metadata["stored_at_unix"] = serde_json::json!(now_unix().saturating_sub(86_400));
+        std::fs::write(metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+        assert_eq!(
+            restore(CAPTURE, &allowed, None).unwrap(),
+            RetrievalOutcome::Expired
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

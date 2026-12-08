@@ -14,6 +14,8 @@
   and wrap originals, without changing marker syntax or the CLI's restored bytes.
 - Restore complete JSON payloads and legacy wrap captures with the Rust marker resolver.
   It checks every original before returning a payload and reports the marker kind and count.
+- Preserve spaces in namespaces when looking up complete legacy wrap markers.
+  This compatibility check uses a capture and store entry written by Alpha 1.
 - Add the CLI `--retrieval-ttl-secs` override and `tokenfold retrieve gc`.
   GC removes expired bytes while retaining a bounded, metadata-only expiry record.
 - Use a shared retrieval store across proxy requests, with host-controlled TTL, quota,
