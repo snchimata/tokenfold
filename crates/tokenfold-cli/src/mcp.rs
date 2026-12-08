@@ -44,6 +44,7 @@ const PROTOCOL_VERSION: &str = "2025-11-25";
 struct CompressionSettings {
     default_target: Option<usize>,
     default_keep_ratio: Option<f64>,
+    retrieval_ttl_flag: Option<u64>,
     deadline_ms: Option<u64>,
     thresholds: tokenfold_core::budget::SizeThresholds,
     reserve_output_tokens: usize,
@@ -64,6 +65,7 @@ pub fn serve(
     let compression = CompressionSettings {
         default_target: profile.as_ref().and_then(|p| p.target_tokens),
         default_keep_ratio: host_policy.default_keep_ratio(profile.as_ref())?,
+        retrieval_ttl_flag: overrides.retrieval_ttl_seconds,
         deadline_ms: host_policy.deadline_ms()?,
         thresholds: host_policy.thresholds,
         reserve_output_tokens: host_policy.reserve_output_tokens,
@@ -544,12 +546,19 @@ fn build_policy(
             .map(|value| value.as_f64().ok_or("keep_ratio must be a number"))
             .transpose()?
             .or(compression.default_keep_ratio);
-        builder = builder.retrieval_backend(backend).pruning(PruningPolicy {
-            keep_ratio,
-            preserve_paths,
-            retrieval_store: Some(trusted_store),
-            retrieval_namespace: Some(namespace.to_owned()),
-        });
+        let ttl = match compression.retrieval_ttl_flag {
+            Some(ttl) => Some(ttl),
+            None => env_u64("TOKENFOLD_RETRIEVAL_TTL_SECONDS")?,
+        };
+        builder = builder
+            .retrieval_backend(backend)
+            .retrieval_ttl_seconds(ttl)
+            .pruning(PruningPolicy {
+                keep_ratio,
+                preserve_paths,
+                retrieval_store: Some(trusted_store),
+                retrieval_namespace: Some(namespace.to_owned()),
+            });
     }
     builder.build().map_err(|e| e.to_string())
 }

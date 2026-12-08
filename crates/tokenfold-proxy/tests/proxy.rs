@@ -2600,10 +2600,18 @@ fn proxy_retrieval_gc_can_be_disabled_and_failure_stays_off_request_path() {
 
 #[test]
 fn reversible_proxy_fidelity_only_publishes_retrievable_markers_with_consent() {
-    let store = unique_temp_path("proxy_reversible_fidelity");
+    let root = unique_temp_path("proxy_reversible_fidelity");
+    let store = root.join("retrieve");
     let proxy = ProxyProcess::start_with_env(
         "http://127.0.0.1:1",
-        &["--retrieval-store-path", store.to_str().unwrap()],
+        &[
+            "--retrieval-store-path",
+            store.to_str().unwrap(),
+            "--retrieval-ttl-secs",
+            "86400",
+            "--retrieval-gc-interval-secs",
+            "0",
+        ],
         &[("TOKENFOLD_RETRIEVAL_AUTHORIZED_NAMESPACES", "default")],
     );
     let original = serde_json::json!({"rows":(0..12).map(|id|
@@ -2614,6 +2622,7 @@ fn reversible_proxy_fidelity_only_publishes_retrievable_markers_with_consent() {
     });
     let client: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(5)))
         .build()
         .into();
     for setting in [None, Some("false")] {
@@ -2626,6 +2635,7 @@ fn reversible_proxy_fidelity_only_publishes_retrievable_markers_with_consent() {
         };
         let refused = request.send(body.to_string().as_bytes()).unwrap();
         assert_eq!(refused.status(), 422);
+        body_text(refused);
         assert!(!store.exists(), "no storage without a positive opt-in");
     }
     let unauthorized = client
@@ -2636,17 +2646,20 @@ fn reversible_proxy_fidelity_only_publishes_retrievable_markers_with_consent() {
         .send(body.to_string().as_bytes())
         .unwrap();
     assert_eq!(unauthorized.status(), 422);
+    body_text(unauthorized);
     assert!(
         !store.exists(),
         "do not emit markers the caller cannot retrieve"
     );
-    let response = ureq::post(proxy.url("/v1/compress"))
+    let response = client
+        .post(proxy.url("/v1/compress"))
         .header("Content-Type", "application/json")
         .header("X-TokenFold-Store-Originals", "true")
         .send(body.to_string().as_bytes())
         .unwrap();
     let report: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
     assert_eq!(report["report"]["fidelity"], "reversible");
+    assert_eq!(report["report"]["retrieval"]["ttl_seconds"], 86_400);
     let output: serde_json::Value =
         serde_json::from_str(report["content"].as_str().unwrap()).unwrap();
     let (index, hash) = output["rows"]
@@ -2656,15 +2669,48 @@ fn reversible_proxy_fidelity_only_publishes_retrievable_markers_with_consent() {
         .enumerate()
         .find_map(|(index, row)| row["$tf_ref"]["hash"].as_str().map(|hash| (index, hash)))
         .unwrap();
-    let response = ureq::get(proxy.url(&format!("/v1/retrieve/{hash}")))
-        .call()
-        .unwrap();
+    let retrieve = || {
+        client
+            .get(proxy.url(&format!("/v1/retrieve/{hash}")))
+            .call()
+            .unwrap()
+    };
+    let response = retrieve();
+    assert_eq!(response.status(), 200);
     let body: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
     assert_eq!(body["content"], original["rows"][index].to_string());
     assert_eq!(
         body["strategies"],
         serde_json::json!([{"id":"json_prune","version":"1.0.0"}])
     );
+    let wire = serde_json::json!({"text":report["content"],"store":{"data_dir":root}}).to_string();
+    let restore = || -> serde_json::Value {
+        serde_json::from_str(&tokenfold_core::sdk::restore_json(&wire).unwrap()).unwrap()
+    };
+    assert_eq!(
+        restore(),
+        serde_json::json!({"output":original.to_string()})
+    );
+
+    // Expire a real published marker without waiting for the minimum recoverable lifetime.
+    let path = store.join("default").join(format!("{hash}.meta.json"));
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(metadata["ttl_seconds"], 86_400);
+    metadata["stored_at_unix"] = serde_json::json!(0);
+    std::fs::write(path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+
+    let expired = retrieve();
+    assert_eq!(expired.status(), 410);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body_text(expired)).unwrap(),
+        serde_json::json!({"status":"expired","source":"proxy_store"})
+    );
+    let reply = restore();
+    assert_eq!(reply["error"]["code"], "expired");
+    assert!(reply.get("output").is_none());
+    drop(proxy);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

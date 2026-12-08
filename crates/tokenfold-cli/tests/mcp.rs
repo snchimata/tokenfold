@@ -215,19 +215,21 @@ fn bin() -> &'static str {
 /// process's own environment), writes `requests` (already newline-delimited) to stdin, closes
 /// stdin, and parses each non-empty stdout line as a JSON-RPC message.
 fn run_mcp_with_env(requests: &str, envs: &[(&str, &str)]) -> Vec<serde_json::Value> {
-    run_mcp_in_dir(requests, envs, None)
+    run_mcp_in_dir(requests, envs, None, &[])
 }
 
 fn run_mcp_in_dir(
     requests: &str,
     envs: &[(&str, &str)],
     dir: Option<&Path>,
+    args: &[&str],
 ) -> Vec<serde_json::Value> {
     let mut cmd = Command::new(bin());
     if let Some(dir) = dir {
         cmd.current_dir(dir);
     }
     cmd.args(["mcp", "serve"])
+        .args(args)
         .env_remove("TOKENFOLD_CONFIG")
         .env_remove("TOKENFOLD_ANALYTICS_LEDGER_DB")
         .env("XDG_DATA_HOME", unique_temp_path("isolated_data"))
@@ -393,7 +395,8 @@ fn mcp_shared_roots_supply_host_configuration_and_retrieval() {
 
 #[test]
 fn pruning_and_retrieval_share_the_host_configured_store_after_restart() {
-    let store_path = unique_temp_path("pruning_host_store");
+    let root = unique_temp_path("pruning_host_store");
+    let store_path = root.join("retrieve");
     let content = include_str!("../../../examples/incident_feed.json");
     let request = json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{
         "name":"tokenfold_compress", "arguments":{
@@ -407,10 +410,12 @@ fn pruning_and_retrieval_share_the_host_configured_store_after_restart() {
             store_path.to_str().unwrap(),
         ),
         ("TOKENFOLD_RETRIEVAL_AUTHORIZED_NAMESPACES", "host"),
+        ("TOKENFOLD_RETRIEVAL_TTL_SECONDS", "86400"),
     ];
     let responses = run_mcp_with_env(&format!("{request}\n"), &envs);
     let result = &responses[0]["result"]["structuredContent"];
     assert_eq!(result["report"]["fidelity"], "reversible");
+    assert_eq!(result["report"]["retrieval"]["ttl_seconds"], 86_400);
     let compressed: serde_json::Value =
         serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
     fn find_ref(value: &serde_json::Value) -> Option<serde_json::Value> {
@@ -430,10 +435,110 @@ fn pruning_and_retrieval_share_the_host_configured_store_after_restart() {
     let responses = run_mcp_with_env(&format!("{request}\n"), &envs);
     let restored = &responses[0]["result"]["structuredContent"];
     assert_eq!(restored["status"], "found");
+    assert_eq!(
+        restored["strategies"],
+        json!([{"id":"json_prune","version":"1.0.0"}])
+    );
     let row: serde_json::Value =
         serde_json::from_str(restored["content"].as_str().unwrap()).unwrap();
     let original: serde_json::Value = serde_json::from_str(content).unwrap();
     assert!(original["events"].as_array().unwrap().contains(&row));
+
+    let restore_wire = json!({
+        "text": result["content"],
+        "store": {"data_dir":root,"namespace":"host"}
+    })
+    .to_string();
+    let sdk_restore = || -> serde_json::Value {
+        serde_json::from_str(&tokenfold_core::sdk::restore_json(&restore_wire).unwrap()).unwrap()
+    };
+    assert_eq!(sdk_restore(), json!({"output":original.to_string()}));
+
+    // Advance one persisted marker past its TTL without sleeping or changing a process clock.
+    let hash = marker["$tf_ref"]["hash"].as_str().unwrap();
+    let path = store_path.join("host").join(format!("{hash}.meta.json"));
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(metadata["ttl_seconds"], 86_400);
+    metadata["stored_at_unix"] = json!(0);
+    std::fs::write(path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+
+    let responses = run_mcp_with_env(&format!("{request}\n"), &envs);
+    assert_eq!(
+        responses[0]["result"]["structuredContent"],
+        json!({"status":"expired","source":"local_mcp"})
+    );
+    let cli = Command::new(bin())
+        .args(["retrieve", "--retrieval-namespace", "host", hash])
+        .envs(envs)
+        .env_remove("TOKENFOLD_CONFIG")
+        .env("TOKENFOLD_CONFIG_DIR", root.join("config"))
+        .output()
+        .unwrap();
+    assert_eq!(cli.status.code(), Some(8));
+    assert!(cli.stdout.is_empty());
+    assert!(
+        String::from_utf8(cli.stderr)
+            .unwrap()
+            .contains("has expired")
+    );
+    let reply = sdk_restore();
+    assert_eq!(reply["error"]["code"], "expired");
+    assert!(reply.get("output").is_none());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn mcp_refuses_invalid_or_too_short_host_retention_before_publishing() {
+    let store_path = unique_temp_path("pruning_bad_ttl");
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+        "name":"tokenfold_compress","arguments":{
+            "content":include_str!("../../../examples/incident_feed.json"),
+            "pruning":{"keep_ratio":0.05}
+        }
+    }});
+    for value in ["86399", "not-a-duration"] {
+        let responses = run_mcp_with_env(
+            &format!("{request}\n"),
+            &[
+                (
+                    "TOKENFOLD_RETRIEVAL_STORE_PATH",
+                    store_path.to_str().unwrap(),
+                ),
+                ("TOKENFOLD_RETRIEVAL_TTL_SECONDS", value),
+            ],
+        );
+        assert_eq!(responses[0]["result"]["isError"], true, "{value}");
+        assert!(responses[0]["result"]["structuredContent"].is_null());
+        assert!(!store_path.exists());
+    }
+}
+
+#[test]
+fn mcp_ttl_flag_overrides_invalid_host_environment() {
+    let store_path = unique_temp_path("pruning_flag_ttl");
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+        "name":"tokenfold_compress","arguments":{
+            "content":include_str!("../../../examples/incident_feed.json"),
+            "pruning":{"keep_ratio":0.05,"ttl_seconds":0}
+        }
+    }});
+    let replies = run_mcp_in_dir(
+        &format!("{request}\n"),
+        &[
+            (
+                "TOKENFOLD_RETRIEVAL_STORE_PATH",
+                store_path.to_str().unwrap(),
+            ),
+            ("TOKENFOLD_RETRIEVAL_TTL_SECONDS", "not-a-duration"),
+        ],
+        None,
+        &["--retrieval-ttl-secs", "172800"],
+    );
+    assert_eq!(
+        replies[0]["result"]["structuredContent"]["report"]["retrieval"]["ttl_seconds"],
+        172_800
+    );
     std::fs::remove_dir_all(store_path).unwrap();
 }
 
@@ -1433,6 +1538,7 @@ fn mcp_uses_host_analytics_config_and_counts_each_compress_call_not_inspect() {
             ("TOKENFOLD_ANALYTICS_ENABLED", ""),
         ],
         Some(&project),
+        &[],
     );
     assert_eq!(response[2]["result"]["isError"], true);
     assert_eq!(response[3]["result"]["isError"], true);
@@ -1483,6 +1589,7 @@ fn mcp_does_not_discover_worktree_local_ledger_config() {
             ("XDG_DATA_HOME", dir),
         ],
         Some(&root),
+        &[],
     );
     assert_eq!(responses[0]["result"]["isError"], false);
     assert!(!root.join("untrusted.db").exists());

@@ -75,6 +75,10 @@ after restart. A tool argument cannot select another root. Without an override, 
 the default persistent store. Enabled pruning requires the `filesystem` backend, and configured
 `TOKENFOLD_RETRIEVAL_AUTHORIZED_NAMESPACES` restricts writes as well as reads. A request
 for another root or an unauthorized namespace returns a tool error before any write.
+Set the lifetime of MCP pruning originals with the host's `--retrieval-ttl-secs`
+flag or `TOKENFOLD_RETRIEVAL_TTL_SECONDS` environment variable. The flag wins.
+The default is seven days; pruning refuses a lifetime below one day. Tool
+arguments cannot override this setting.
 This is explicit payload/retrieval integration, not automatic history mutation or tool replay.
 
 ## Compression deadline
