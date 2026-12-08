@@ -16,6 +16,8 @@
   a named profile, but not over a request's explicit ratio.
 - Count only this run's committed pruning references in receipts, not markers already
   present in the input. Previews report proposed drops without claiming evidence.
+- Reject byte- or token-growing wrap rewrites before Core compression, including RTK
+  rewrites when a complete original capture is available.
 - Report the producing strategy and version on successful retrieval of reversible pruning
   and wrap originals, without changing marker syntax or the CLI's restored bytes.
 - Restore complete JSON payloads and legacy wrap captures with the Rust marker resolver.

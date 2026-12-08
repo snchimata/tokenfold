@@ -2,6 +2,26 @@ use super::*;
 use crate::budget::{CompressionPolicy, SizeThresholds};
 use crate::token_estimator::ByteHeuristicEstimator;
 
+#[cfg(feature = "tiktoken")]
+#[test]
+fn wrap_candidate_proof_requires_both_size_and_token_safety_before_the_deadline() {
+    let high_tokens = b"a1b2c3d4e5f6g7h8i9j0";
+    let low_tokens = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let estimator = configured_estimator();
+    assert!(high_tokens.len() < low_tokens.len());
+    assert!(estimator.count_bytes(high_tokens) > estimator.count_bytes(low_tokens));
+    let proof = |raw: &[u8], candidate: &[u8], late| {
+        wrap_candidate_baseline_tokens(raw, candidate, InputFormat::CommandOutput, || late)
+    };
+    assert_eq!(proof(high_tokens, low_tokens, false), None);
+    assert_eq!(proof(low_tokens, high_tokens, false), None);
+    assert_eq!(proof(low_tokens, b"ok", true), None);
+    assert_eq!(
+        proof(low_tokens, b"ok", false),
+        Some(estimator.count_bytes(low_tokens))
+    );
+}
+
 #[test]
 fn budget_receipt_never_counts_inherited_refs_as_new_pruning_evidence() {
     let rows: Vec<_> = (0..20)

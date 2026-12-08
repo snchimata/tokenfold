@@ -1565,6 +1565,71 @@ fn filters_trust_then_wrap_applies_a_trusted_project_filter() {
 }
 
 #[test]
+fn wrap_no_growth_rejects_a_shorter_filter_with_higher_bpe_cost() {
+    let raw = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let filtered = "a1b2c3d4e5f6g7h8i9j0";
+    let estimator = tokenfold_core::pipeline::configured_estimator();
+    assert!(filtered.len() < raw.len());
+    assert!(estimator.count_bytes(filtered.as_bytes()) > estimator.count_bytes(raw.as_bytes()));
+    let project = unique_temp_dir("filter_token_growth").with_extension("toml");
+    let trust = unique_temp_dir("filter_token_growth_trust").with_extension("json");
+    let capture = unique_temp_dir("filter_token_growth_capture").with_extension("gitconfig");
+    write_test_filter_pack(&project, "costlier-shorter", raw, filtered);
+    let pack = std::fs::read_to_string(&project)
+        .unwrap()
+        .replace("\"--version\"", "\"config\"");
+    std::fs::write(&project, pack).unwrap();
+    let config = filters_config(&format!(
+        "[analytics]\nenabled = false\n[filters]\nproject_filters = {:?}\ntrust_store = {:?}\n",
+        project.to_string_lossy().replace('\\', "/"),
+        trust.to_string_lossy().replace('\\', "/"),
+    ));
+    std::fs::write(&capture, format!("[test]\n\tcapture = {raw}\n")).unwrap();
+    assert!(
+        Command::new(bin())
+            .args(["filters", "trust", "--config"])
+            .arg(&config)
+            .arg(&project)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let child_output = Command::new("git")
+        .args(["config", "--file"])
+        .arg(&capture)
+        .args(["--get", "test.capture"])
+        .output()
+        .unwrap();
+    assert!(child_output.status.success());
+    let out = Command::new(bin())
+        .env("TOKENFOLD_POLICY_DEADLINE_MS", "5000")
+        .args(["--json", "wrap", "--config"])
+        .arg(&config)
+        .args(["--", "git", "config", "--file"])
+        .arg(&capture)
+        .args(["--get", "test.capture"])
+        .output()
+        .unwrap();
+    for path in [project, trust, capture, config] {
+        std::fs::remove_file(path).unwrap();
+    }
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, child_output.stdout);
+    let report: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(report["command"]["never_worse_applied"], true);
+    assert_eq!(report["command"]["filter_pack_id"], "costlier-shorter");
+    assert_eq!(
+        report["original_tokens"],
+        estimator.count_bytes(&child_output.stdout)
+    );
+}
+
+#[test]
 fn wrap_workflow_tags_bypass_trusted_filters_before_rewriting() {
     let project = unique_temp_dir("workflow_filter").with_extension("toml");
     let trust = unique_temp_dir("workflow_trust").with_extension("json");

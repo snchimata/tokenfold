@@ -1369,7 +1369,15 @@ fn stored_wrap_truncation(
         candidate.push(b'\n');
     }
     candidate.extend_from_slice(marker.as_bytes());
-    if !tokenfold_core::filters::never_worse(raw, &candidate).used_filtered || expired() {
+    if tokenfold_core::pipeline::wrap_candidate_baseline_tokens(
+        raw,
+        &candidate,
+        InputFormat::CommandOutput,
+        &expired,
+    )
+    .is_none()
+        || expired()
+    {
         return None;
     }
     let store = RetrievalStore::filesystem(
@@ -1598,39 +1606,55 @@ fn cmd_wrap(
             run_child(program, args)?
         };
 
+    let requested_format = resolved.effective.format.unwrap_or(InputFormat::Auto);
+    if !matches!(
+        requested_format,
+        InputFormat::Auto | InputFormat::OpenAiJson | InputFormat::AnthropicJson
+    ) || !raw.trim_ascii_start().starts_with(b"{")
+    {
+        // Core needs the default counter even on fallback; first load is not optional work.
+        tokenfold_core::pipeline::configured_estimator();
+    }
     let budget_start = std::time::Instant::now();
     let remaining = || wrap_limit.saturating_sub(budget_start.elapsed());
-    let requested_format = resolved.effective.format.unwrap_or(InputFormat::Auto);
-    let protected_capture = rtk_raw_capture.as_ref().filter(|capture| {
-        capture.completeness == "complete"
-            && tokenfold_core::router::has_workflow_tags(&capture.bytes)
-    });
-    if let Some(capture) = protected_capture {
-        raw.clone_from(&capture.bytes);
-        stdout_bytes = raw.len();
-        rtk_stage_status = "rolled_back".into();
-        rtk_bypass_reason = Some("workflow tag in complete RTK raw capture".into());
+    let mut rtk_baseline_tokens = None;
+    let mut rtk_never_worse_reverted = false;
+    if let Some(capture) = rtk_raw_capture
+        .as_ref()
+        .filter(|capture| capture.completeness == "complete")
+    {
+        let reason = if tokenfold_core::router::json_is_invalid(requested_format, &capture.bytes) {
+            Some("invalid JSON in complete RTK raw capture")
+        } else if tokenfold_core::router::has_workflow_tags(&capture.bytes) {
+            Some("workflow tag in complete RTK raw capture")
+        } else if capture.bytes != raw {
+            rtk_baseline_tokens = tokenfold_core::pipeline::wrap_candidate_baseline_tokens(
+                &capture.bytes,
+                &raw,
+                requested_format,
+                || remaining().is_zero(),
+            );
+            rtk_never_worse_reverted = rtk_baseline_tokens.is_none() || remaining().is_zero();
+            rtk_never_worse_reverted
+                .then_some("RTK rewrite grew or could not be verified within budget")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            raw.clone_from(&capture.bytes);
+            stdout_bytes = raw.len();
+            rtk_stage_status = "rolled_back".into();
+            rtk_bypass_reason = Some(reason.into());
+        }
     }
-    let protect_workflow =
-        protected_capture.is_some() || tokenfold_core::router::has_workflow_tags(&raw);
-    let invalid_capture = rtk_raw_capture.as_ref().filter(|capture| {
-        capture.completeness == "complete"
-            && tokenfold_core::router::json_is_invalid(requested_format, &capture.bytes)
-    });
-    let invalid_json = if let Some(capture) = invalid_capture {
-        raw.clone_from(&capture.bytes);
-        stdout_bytes = raw.len();
-        rtk_stage_status = "rolled_back".into();
-        rtk_bypass_reason = Some("invalid JSON in complete RTK raw capture".into());
-        true
-    } else {
-        !preserve_git_status && tokenfold_core::router::json_is_invalid(requested_format, &raw)
-    };
+    let protect_workflow = tokenfold_core::router::has_workflow_tags(&raw);
+    let invalid_json =
+        !preserve_git_status && tokenfold_core::router::json_is_invalid(requested_format, &raw);
 
     // Check for a trusted filter pack matching the invoked argv *before* the generic
     // compress() pipeline runs. Composition choice (a command filter may run either before
     // or alongside generic log_compaction): the filter stage-pipeline runs first, its own
-    // never_worse guard ensures it never hands compress() anything worse than the true raw
+    // candidate guard ensures it never hands compress() growth over the true raw
     // bytes, and its (possibly reduced) output is simply what compress() then sees as its
     // input â€” no special bypass path in `pipeline.rs`. One side effect of this choice:
     // `CompressionReport.original_tokens`/`saved_tokens` reflect the post-filter input to
@@ -1655,9 +1679,12 @@ fn cmd_wrap(
         let mut raw_tokens = None;
         let mut enough_tokens = |minimum: usize| {
             minimum == 0
-                || *raw_tokens.get_or_insert_with(|| {
-                    tokenfold_core::pipeline::configured_estimator().count_bytes(&raw)
-                }) >= minimum
+                || raw_tokens
+                    .get_or_insert_with(|| {
+                        tokenfold_core::pipeline::configured_estimator()
+                            .count_bytes_until(&raw, &mut || remaining().is_zero())
+                    })
+                    .is_some_and(|tokens| tokens >= minimum)
         };
         let filter_match = tokenfold_core::filters::resolve_matching_filter(
             &tokenfold_core::filters::FilterLookup {
@@ -1708,11 +1735,18 @@ fn cmd_wrap(
                         None => (raw.clone(), false),
                     }
                 } else {
-                    let guarded = tokenfold_core::filters::never_worse(&raw, &filtered);
-                    if remaining().is_zero() {
-                        (raw.clone(), true)
+                    let verified = raw != filtered
+                        && tokenfold_core::pipeline::wrap_candidate_baseline_tokens(
+                            &raw,
+                            &filtered,
+                            requested_format,
+                            || remaining().is_zero(),
+                        )
+                        .is_some();
+                    if verified && !remaining().is_zero() {
+                        (filtered, false)
                     } else {
-                        (guarded.bytes, !guarded.used_filtered)
+                        (raw.clone(), true)
                     }
                 };
                 (
@@ -1780,7 +1814,8 @@ fn cmd_wrap(
             skipped_original_bytes: 0,
         });
     }
-    let never_worse_applied = filter_never_worse_reverted || compress_never_worse;
+    let never_worse_applied =
+        filter_never_worse_reverted || compress_never_worse || rtk_never_worse_reverted;
 
     // --- Stage 2 accounting: CCR raw-capture ingestion. ---
     // The transient tee file was already deleted by rtk::run's RAII guard once its bytes were
@@ -1794,18 +1829,17 @@ fn cmd_wrap(
     if let Some(cap) = &rtk_raw_capture {
         if cap.completeness == "complete" {
             raw_input_bytes = Some(cap.bytes.len());
-            if !deadline_elapsed() {
-                raw_input_tokens =
-                    tokenfold_core::token_estimator::matching_estimator(&output.report.estimator)
-                        .map(|estimator| estimator.count_bytes(&cap.bytes))
-                        .filter(|_| !deadline_elapsed());
-            }
+            raw_input_tokens = if cap.bytes == raw {
+                Some(output.report.original_tokens)
+            } else {
+                rtk_baseline_tokens
+            };
         }
         if invalid_json {
             rtk_bypass_reason
                 .get_or_insert_with(|| "raw capture not persisted after invalid JSON".into());
-        } else if protected_capture.is_some() {
-            // The complete capture is already being returned; no retrieval copy is needed.
+        } else if rtk_stage_status == "rolled_back" {
+            // The complete capture is already the Core input; no duplicate RTK evidence is needed.
         } else if deadline_elapsed()
             || output
                 .report

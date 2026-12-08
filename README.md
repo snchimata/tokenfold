@@ -462,6 +462,11 @@ keeps the bytes apart from mandatory secret redaction, and records `invalid_json
 `tokenfold compress --format json` still exits 2 for malformed JSON.
 When `--rtk` rewrites output, Tokenfold can restore the original malformed output
 only if a complete raw capture is available.
+Wrap also rejects a trusted filter or captured RTK rewrite that grows the bytes or
+token count, or cannot be verified within the compression deadline. On RTK rollback
+it uses the complete raw capture and keeps the original command exit status; it
+never reruns the command. Without a complete RTK capture, there is no original
+against which to verify a rewrite.
 
 CLI analytics use a local JSONL ledger. `compress` and `wrap` check its
 `[analytics].retention_days` at startup and compact at most once a day.

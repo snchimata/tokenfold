@@ -236,6 +236,91 @@ fn ccr_complete_capture_persists_and_reports_full() {
 }
 
 #[test]
+fn wrap_no_growth_rejects_a_shorter_rtk_candidate_with_higher_bpe_cost() {
+    let dir = unique_dir("ccr_token_growth");
+    let rtk = fake_rtk(&dir);
+    let store = dir.join("store");
+    let raw = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let filtered = "a1b2c3d4e5f6g7h8i9j0";
+    let estimator = tokenfold_core::pipeline::configured_estimator();
+    assert!(filtered.len() < raw.len());
+    assert!(estimator.count_bytes(filtered.as_bytes()) > estimator.count_bytes(raw.as_bytes()));
+    let out = tf(&dir)
+        .env("TOKENFOLD_RTK_BIN", &rtk)
+        .env("FAKE_RTK_TEE", raw)
+        .env("FAKE_RTK_STDOUT", filtered)
+        .env("FAKE_RTK_EXIT", "3")
+        .env("TOKENFOLD_RETRIEVAL_STORE_PATH", &store)
+        .args([
+            "wrap",
+            "--rtk",
+            "--rtk-capture-raw",
+            "--json",
+            "--",
+            "git",
+            "--version",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    let captured = if cfg!(windows) {
+        format!("{raw}\r\n")
+    } else {
+        raw.to_string()
+    };
+    assert_eq!(out.stdout, captured.as_bytes());
+    let report = report_from_stderr(&out.stderr);
+    assert_eq!(report["command"]["never_worse_applied"], true);
+    let pipe = &report["pipeline"];
+    assert_eq!(pipe["raw_capture"], "complete");
+    assert_eq!(pipe["stages"][0]["status"], "rolled_back");
+    assert_eq!(
+        pipe["raw_input_tokens"],
+        estimator.count_bytes(captured.as_bytes())
+    );
+    assert_eq!(pipe["raw_input_tokens"], pipe["final_output_tokens"]);
+    assert_eq!(pipe["total_saved_tokens"], 0);
+    assert!(pipe["stages"][0]["evidence_ref"].is_null());
+    assert!(stored_bins(&store).is_empty());
+}
+
+#[test]
+fn wrap_no_growth_keeps_valid_raw_json_when_the_rtk_candidate_is_truncated() {
+    let dir = unique_dir("ccr_invalid_candidate");
+    let rtk = fake_rtk(&dir);
+    let store = dir.join("store");
+    let raw = r#"{"result":"the original JSON must remain valid"}"#;
+    let out = tf(&dir)
+        .env("TOKENFOLD_RTK_BIN", &rtk)
+        .env("FAKE_RTK_TEE", raw)
+        .env("FAKE_RTK_STDOUT", r#"{"result":"#)
+        .env("TOKENFOLD_RETRIEVAL_STORE_PATH", &store)
+        .args([
+            "wrap",
+            "--rtk",
+            "--rtk-capture-raw",
+            "--json",
+            "--",
+            "git",
+            "--version",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let actual = serde_json::from_slice::<Value>(&out.stdout);
+    assert_eq!(actual.unwrap(), serde_json::from_str::<Value>(raw).unwrap());
+    let report = report_from_stderr(&out.stderr);
+    assert!(report["bypass"].is_null());
+    assert!(report["command"]["bypass_reason"].is_null());
+    assert_eq!(report["pipeline"]["stages"][0]["status"], "rolled_back");
+    assert!(stored_bins(&store).is_empty());
+}
+
+#[test]
 fn rtk_uses_the_model_encoding_to_count_both_stages() {
     use tokenfold_core::token_estimator::{TiktokenEstimator, TokenEstimator};
     let dir = unique_dir("ccr_model_accounting");
@@ -512,12 +597,12 @@ fn failopen_filter_reduction_is_not_credited_to_tokenfold_stage() {
     let trust = dir.join("trust.json");
     let config = dir.join("cfg.toml");
     // A trusted project filter matching `git --version` that replaces "git version" (11 bytes)
-    // with "GITVER" (6 bytes): a deterministic 5-byte reduction regardless of the version number.
+    // with "git" (3 bytes), which reduces the byte and local token counts.
     std::fs::write(
         &project,
         "schema_version = \"1.0\"\n\n[pack]\nid = \"failopen-pack\"\nversion = \"1.0.0\"\n\n\
          [[filters]]\nid = \"gv\"\nversion = \"1.0.0\"\nmatch_command = [\"git\", \"--version\"]\n\n\
-         [[filters.stages]]\ntype = \"replace\"\npattern = \"git version\"\nreplacement = \"GITVER\"\n",
+         [[filters.stages]]\ntype = \"replace\"\npattern = \"git version\"\nreplacement = \"git\"\n",
     )
     .unwrap();
     std::fs::write(
@@ -563,10 +648,10 @@ fn failopen_filter_reduction_is_not_credited_to_tokenfold_stage() {
     assert_eq!(tf_stage["id"], "tokenfold");
     let tf_in = tf_stage["input_bytes"].as_u64().unwrap();
     let tf_out = tf_stage["output_bytes"].as_u64().unwrap();
-    // The tokenfold stage saw the post-filter input (5 bytes smaller than raw), not the raw output.
+    // The tokenfold stage saw the post-filter input (8 bytes smaller than raw), not the raw output.
     assert_eq!(
         tf_in,
-        raw_bytes - 5,
+        raw_bytes - 8,
         "tokenfold stage must measure the post-filter compress input, not raw command output"
     );
     // Its byte savings therefore reflect only tokenfold's own work (input - output), never the

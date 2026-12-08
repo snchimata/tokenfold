@@ -62,6 +62,26 @@ pub fn compress_wrapped(
     )
 }
 
+/// Verify a pre-Core wrap rewrite on the same counting basis its input will use.
+/// Returns the verified pre-rewrite token count for stage accounting.
+pub fn wrap_candidate_baseline_tokens(
+    raw: &[u8],
+    candidate: &[u8],
+    format: InputFormat,
+    mut expired: impl FnMut() -> bool,
+) -> Option<usize> {
+    if candidate.len() > raw.len() || expired() || crate::router::json_is_invalid(format, candidate)
+    {
+        return None;
+    }
+    let format = crate::router::resolve_format(format, candidate, InputFormat::CommandOutput);
+    let model = crate::models::model_for_request(format, candidate).ok()?;
+    let estimator = crate::token_estimator::for_model(model);
+    let before = estimator.count_bytes_until(raw, &mut expired)?;
+    let after = estimator.count_bytes_until(candidate, &mut expired)?;
+    (after <= before).then_some(before)
+}
+
 /// After a surface identifies malformed JSON, run only mandatory redaction and
 /// report why optional transforms and retrieval were skipped.
 pub fn compress_invalid_json(
