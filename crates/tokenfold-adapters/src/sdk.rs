@@ -13,6 +13,18 @@ pub fn prepare_request_json(wire: &str) -> serde_json::Result<String> {
     tokenfold_core::sdk::prepare_provider_json(wire, crate::observation::prepare_sdk_request)
 }
 
+/// Serialize the app-owned tool definition; unsupported SDK protocols return no definition.
+pub fn retrieve_tool_json(protocol: &str) -> Option<String> {
+    use crate::AdapterFormat;
+    let format = match protocol {
+        "openai_chat" => AdapterFormat::OpenAiChat,
+        "openai_responses" => AdapterFormat::OpenAiResponses,
+        "anthropic_messages" => AdapterFormat::AnthropicMessages,
+        _ => return None,
+    };
+    crate::tools::retrieve_tool(format).map(|tool| tool.to_string())
+}
+
 pub fn begin_prepare(
     wire: &str,
     counter_id: &str,

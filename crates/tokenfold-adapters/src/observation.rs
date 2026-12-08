@@ -58,6 +58,7 @@ use tokenfold_core::{
 };
 
 use crate::session::SessionLedger;
+use crate::tools::RETRIEVE_TOOL_NAME;
 use crate::{AdapterFormat, verify_shape_parity};
 
 mod provider;
@@ -719,8 +720,6 @@ pub(crate) fn prepare_sdk_request(
     Ok(prepared)
 }
 
-const RETRIEVE_TOOL: &str = "tokenfold_retrieve";
-
 fn sdk_retrieve_tool(format: AdapterFormat, wire: &Value) -> bool {
     let Some(tools) = wire["tools"].as_array() else {
         return false;
@@ -737,7 +736,7 @@ fn sdk_retrieve_tool(format: AdapterFormat, wire: &Value) -> bool {
             }
             _ => None,
         })
-        .filter(|tool| tool["name"] == RETRIEVE_TOOL);
+        .filter(|tool| tool["name"] == RETRIEVE_TOOL_NAME);
     let Some(tool) = found.next() else {
         return false;
     };
@@ -758,15 +757,16 @@ fn sdk_retrieve_tool(format: AdapterFormat, wire: &Value) -> bool {
     match format {
         AdapterFormat::OpenAiChat => {
             matches!(choice.as_str(), Some("auto" | "required"))
-                || (choice["type"] == "function" && choice["function"]["name"] == RETRIEVE_TOOL)
+                || (choice["type"] == "function"
+                    && choice["function"]["name"] == RETRIEVE_TOOL_NAME)
         }
         AdapterFormat::OpenAiResponses => {
             matches!(choice.as_str(), Some("auto" | "required"))
-                || (choice["type"] == "function" && choice["name"] == RETRIEVE_TOOL)
+                || (choice["type"] == "function" && choice["name"] == RETRIEVE_TOOL_NAME)
         }
         AdapterFormat::AnthropicMessages => {
             matches!(choice["type"].as_str(), Some("auto" | "any"))
-                || (choice["type"] == "tool" && choice["name"] == RETRIEVE_TOOL)
+                || (choice["type"] == "tool" && choice["name"] == RETRIEVE_TOOL_NAME)
         }
         _ => false,
     }
@@ -1488,6 +1488,10 @@ fn splice_unit(
     estimator: &dyn TokenEstimator,
 ) -> Result<UnitEdit, String> {
     let wire = item.wire.as_bytes();
+    if item.role == "tool" && item.tool == Some(RETRIEVE_TOOL_NAME) {
+        candidate.extend_from_slice(wire);
+        return Ok(UnitEdit::Inline("retrieve_loop_guard"));
+    }
     if item.object {
         let Some(replacement) = compress_result(
             item.content,

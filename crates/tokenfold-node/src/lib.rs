@@ -106,6 +106,11 @@ pub fn sdk_restore_json(wire: String) -> AsyncTask<SdkPrepare> {
     })
 }
 
+#[napi(js_name = "_sdkRetrieveToolJson")]
+pub fn sdk_retrieve_tool_json(protocol: String) -> Option<String> {
+    tokenfold_adapters::sdk::retrieve_tool_json(&protocol)
+}
+
 #[napi(js_name = "_SdkPreparation")]
 pub struct SdkPreparation(Arc<Mutex<tokenfold_adapters::sdk::PrepareSession>>);
 

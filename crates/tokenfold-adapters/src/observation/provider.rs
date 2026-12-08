@@ -67,6 +67,7 @@ pub(super) fn responses_units<'a>(
     .into_iter()
     .flatten()
     .any(|id| !id.is_empty());
+    let protect_unresolved = server_context && crate::tools::catalog_declares_retrieve(baseline);
     let mut calls = HashMap::new();
     let mut batch_sizes = Vec::<usize>::new();
     let mut in_call_batch = false;
@@ -119,6 +120,8 @@ pub(super) fn responses_units<'a>(
             *group_counts.entry(batch).or_default() += 1;
             name
         } else if server_context {
+            // A continuation can omit its initiating call. Do not infer its tool from caller text.
+            eligible_group &= !protect_unresolved;
             item["name"].as_str()
         } else {
             return Vec::new();

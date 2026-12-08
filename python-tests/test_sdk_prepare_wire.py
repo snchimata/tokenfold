@@ -69,6 +69,14 @@ def test_private_restore_refuses_oversized_expansion_without_output():
     assert actual["error"]["class"] == "refused_error"
 
 
+def test_private_retrieval_tool_definitions_match_wire_fixtures():
+    path = Path(__file__).resolve().parents[1] / "tests/fixtures/sdk-prepare/retrieval-tools.json"
+    assert not hasattr(tokenfold, "retrieve_tool")
+    for fixture in json.loads(path.read_text(encoding="utf-8")):
+        definition = _native._sdk_retrieve_tool_json(fixture["protocol"])
+        assert (json.loads(definition) if definition is not None else None) == fixture["expected"]
+
+
 def test_private_reversible_prepare_publishes_restorable_markers(tmp_path):
     original = json.dumps({"rows": [{"id": (1 << 64) - 1 - i,
                                     "detail": "Keep the entire original record. " * 24}
@@ -81,7 +89,6 @@ def test_private_reversible_prepare_publishes_restorable_markers(tmp_path):
     assert json.loads(_native._sdk_restore_json(json.dumps(
         dict(text=decision["output"], store=store)))) == {"output": original}
 
-    schema = {"type": "object", "properties": {"ref": {"type": "string"}}}
     request = json.dumps({
         "model": "gpt-4o-2024-08-06",
         "messages": [
@@ -89,8 +96,7 @@ def test_private_reversible_prepare_publishes_restorable_markers(tmp_path):
                                                 "function": {"name": "queue", "arguments": "{}"}}]},
             {"role": "tool", "tool_call_id": "result-1", "content": original},
         ],
-        "tools": [{"type": "function", "function": {"name": "tokenfold_retrieve",
-                                                   "parameters": schema}}],
+        "tools": [json.loads(_native._sdk_retrieve_tool_json("openai_chat"))],
     })
     store = dict(store, data_dir=str(tmp_path / "request"))
     provider_call = dict(protocol="openai_chat", request=request, store=store,
@@ -101,3 +107,20 @@ def test_private_reversible_prepare_publishes_restorable_markers(tmp_path):
     assert provider_decision["output"] == request.replace(json.dumps(original), json.dumps(marked), 1)
     assert json.loads(_native._sdk_restore_json(json.dumps(
         dict(text=marked, store=store)))) == {"output": original}
+    marked_rows = json.loads(marked)["rows"]
+    index, row = next((i, row) for i, row in enumerate(marked_rows) if "$tf_ref" in row)
+    call = dict(ref=json.dumps(row["$tf_ref"]))
+    retrieved = json.loads(_native._sdk_restore_json(json.dumps(
+        dict(text=call["ref"], store=store))))["output"]
+    assert retrieved == json.dumps(json.loads(original)["rows"][index], separators=(",", ":"))
+    body = json.loads(provider_decision["output"])
+    tool = body["tools"][0]["function"]["name"]
+    body["messages"] += [
+        {"role": "assistant", "tool_calls": [{"id": "retrieve-1", "type": "function",
+                                            "function": {"name": tool, "arguments": json.dumps(call)}}]},
+        {"role": "tool", "tool_call_id": "retrieve-1", "content": retrieved},
+    ]
+    provider_call["request"] = json.dumps(body)
+    follow_up = json.loads(_native._sdk_prepare_request_json(json.dumps(provider_call)))
+    assert follow_up["output"] == provider_call["request"]
+    assert follow_up["receipt"]["units"][-1]["skip_reason"] == "retrieve_loop_guard"

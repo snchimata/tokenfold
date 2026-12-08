@@ -107,17 +107,30 @@ fn native_request(protocol: &str, request: &str, options: Value) -> Value {
 }
 
 fn retrieve_catalog(protocol: &str) -> String {
-    let schema = json!({"type":"object","properties":{"ref":{"type":"string"}},"required":["ref"]});
-    let tool = match protocol {
-        "openai_chat" => {
-            json!({"type":"function","function":{"name":"tokenfold_retrieve","parameters":schema}})
-        }
-        "openai_responses" => {
-            json!({"type":"function","name":"tokenfold_retrieve","parameters":schema})
-        }
-        _ => json!({"name":"tokenfold_retrieve","input_schema":schema}),
-    };
+    let tool = tokenfold_adapters::sdk::retrieve_tool_json(protocol).unwrap();
     format!(r#"[ {tool} ]"#)
+}
+
+#[test]
+fn native_retrieval_tool_definitions_match_shared_fixtures() {
+    let fixtures: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/sdk-prepare/retrieval-tools.json"
+    ))
+    .unwrap();
+    for fixture in fixtures {
+        let protocol = fixture["protocol"].as_str().unwrap();
+        let definition = tokenfold_adapters::sdk::retrieve_tool_json(protocol);
+        let value = definition
+            .as_deref()
+            .map(serde_json::from_str::<Value>)
+            .transpose()
+            .unwrap();
+        assert_eq!(
+            value.unwrap_or(Value::Null),
+            fixture["expected"],
+            "{protocol}"
+        );
+    }
 }
 
 fn catalog_prefix(body: &str, catalog: &str) -> String {
@@ -220,12 +233,108 @@ fn reversible_request_restores_tool_results_without_rewriting_the_envelope() {
             serde_json::from_str::<Value>(&restored).unwrap()["output"],
             original
         );
+        let marked_rows: Value = serde_json::from_str(marked).unwrap();
+        let (index, row) = marked_rows["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .find(|(_, row)| row.get("$tf_ref").is_some())
+            .unwrap();
+        let argument = json!({"ref":row["$tf_ref"].to_string()});
+        let restored_row = tokenfold_core::sdk::restore_json(
+            &json!({"text":argument["ref"],"store":store}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&restored_row).unwrap()["output"],
+            reversible_rows()["rows"][index].to_string()
+        );
 
         let replay = native_wire(&reversible_wire(protocol, output, &store));
         assert_eq!(replay["output"], output);
         assert!(replay["receipt"]["retrieval"].is_null());
     }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn retrieval_tool_results_stay_byte_exact() {
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold-sdk-retrieve-reply-{}",
+        std::process::id()
+    ));
+    let store = json!({"data_dir":root});
+    for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
+        .into_iter()
+        .zip(&FIXTURES)
+    {
+        let body = catalog_prefix(
+            &fixture.render(
+                "retrieve-1",
+                "retrieve-1",
+                &fixture.wire(&serde_json::to_string_pretty(&reversible_rows()).unwrap()),
+            ),
+            &retrieve_catalog(protocol),
+        )
+        .replace("\"queue\"", "\"tokenfold_retrieve\"");
+        let reply = native_wire(&reversible_wire(protocol, &body, &store));
+        let wrote = root.exists();
+        if wrote {
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+        assert!(!wrote, "{protocol} persisted a retrieval reply");
+        assert!(
+            reply["output"].as_str() == Some(&body),
+            "{protocol} rewrote a retrieval reply"
+        );
+        assert_eq!(
+            reply["receipt"]["units"][0]["skip_reason"],
+            "retrieve_loop_guard"
+        );
+        let proxy = compress_observations_with_receipts(
+            fixture.format,
+            body.as_bytes(),
+            &enabled(),
+            &lossless(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            proxy.outcome.bytes == body.as_bytes(),
+            "{protocol} proxy rewrote a retrieval reply"
+        );
+    }
+}
+
+#[test]
+fn unresolved_responses_output_stays_inline_with_a_retrieval_tool() {
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold-sdk-unknown-retrieve-reply-{}",
+        std::process::id()
+    ));
+    let store = json!({"data_dir":root});
+    let protocol = "openai_responses";
+    let body = catalog_prefix(
+        &json!({
+            "model": "fixture", "previous_response_id": "resp_fixture",
+            "input": [{"type":"function_call_output", "call_id":"unknown",
+                "output":serde_json::to_string_pretty(&reversible_rows()).unwrap()}]
+        })
+        .to_string(),
+        &retrieve_catalog(protocol),
+    );
+    let reply = native_wire(&reversible_wire(protocol, &body, &store));
+    let wrote = root.exists();
+    if wrote {
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    assert!(!wrote, "an unresolved result was persisted");
+    assert!(
+        reply["output"].as_str() == Some(&body),
+        "an unresolved result was rewritten"
+    );
+    assert_eq!(reply["reason"], "no_eligible_result");
 }
 
 #[test]

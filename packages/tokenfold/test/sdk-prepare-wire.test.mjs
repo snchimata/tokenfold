@@ -88,6 +88,14 @@ test('private restore refuses oversized expansion without output', async () => {
   assert.equal(reply.error.class, 'refused_error');
 });
 
+test('private retrieval tool definitions match shared wire fixtures', () => {
+  assert.equal('retrieveTool' in tf, false);
+  for (const {protocol, expected} of JSON.parse(readFileSync(new URL('retrieval-tools.json', fixtureRoot), 'utf8'))) {
+    const definition = native()._sdkRetrieveToolJson(protocol);
+    assert.deepEqual(definition == null ? null : JSON.parse(definition), expected, protocol);
+  }
+});
+
 test('private reversible prepare publishes restorable markers', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'tokenfold-native-reversible-'));
   try {
@@ -109,8 +117,7 @@ test('private reversible prepare publishes restorable markers', async () => {
         {role: 'assistant', tool_calls: [{id: 'result-1', type: 'function', function: {name: 'queue', arguments: '{}'}}]},
         {role: 'tool', tool_call_id: 'result-1', content: text},
       ],
-      tools: [{type: 'function', function: {name: 'tokenfold_retrieve',
-        parameters: {type: 'object', properties: {ref: {type: 'string'}}}}}],
+      tools: [JSON.parse(native()._sdkRetrieveToolJson('openai_chat'))],
     });
     const requestStore = {...store, data_dir: join(dataDir, 'request')};
     const prepared = JSON.parse(await native()._sdkPrepareRequestJson(JSON.stringify({
@@ -122,6 +129,25 @@ test('private reversible prepare publishes restorable markers', async () => {
     assert.equal(prepared.output, request.replace(JSON.stringify(text), JSON.stringify(marked)));
     assert.deepEqual(JSON.parse(await native()._sdkRestoreJson(
       JSON.stringify({text: marked, store: requestStore}))), {output: text});
+    const markedRows = JSON.parse(marked).rows;
+    const index = markedRows.findIndex(row => '$tf_ref' in row);
+    const args = {ref: JSON.stringify(markedRows[index].$tf_ref)};
+    const retrieved = JSON.parse(await native()._sdkRestoreJson(
+      JSON.stringify({text: args.ref, store: requestStore}))).output;
+    assert.equal(retrieved, rows[index]);
+    const body = JSON.parse(prepared.output);
+    body.messages.push(
+      {role: 'assistant', tool_calls: [{id: 'retrieve-1', type: 'function',
+        function: {name: body.tools[0].function.name, arguments: JSON.stringify(args)}}]},
+      {role: 'tool', tool_call_id: 'retrieve-1', content: retrieved},
+    );
+    const followUp = JSON.stringify(body);
+    const guarded = JSON.parse(await native()._sdkPrepareRequestJson(JSON.stringify({
+      protocol: 'openai_chat', request: followUp, store: requestStore,
+      options: {fidelity: 'reversible', policy: {keep_ratio: 0.4}},
+    })));
+    assert.equal(guarded.output, followUp);
+    assert.equal(guarded.receipt.units.at(-1).skip_reason, 'retrieve_loop_guard');
   } finally {
     rmSync(dataDir, {recursive: true});
   }
