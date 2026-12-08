@@ -84,17 +84,29 @@ pub(crate) fn toon_literal_json(
     let Some(framed) = framed else {
         return Ok(None);
     };
+    if framed && let Some(check) = &mut expired {
+        // Match the public decoder's order without restarting verification on an unchecked clock.
+        let invalid_frame =
+            |e| TokenFoldError::InvalidInput(format!("invalid Tokenfold JSON frame: {e}"));
+        let Some(undicted) =
+            json_dict::undict_json_limited_checked(value, usize::MAX, &mut **check)
+                .map_err(invalid_frame)?
+        else {
+            return Ok(None);
+        };
+        let result = json_fold::unfold_json_limited_checked(&undicted, usize::MAX, &mut **check);
+        if check() {
+            return Ok(None);
+        }
+        return result.map_err(invalid_frame);
+    }
     let bytes = match &mut expired {
         Some(check) => crate::transforms::json::write_json_checked(value, check),
         None => serde_json::to_vec(value).map(Some),
     }
     .map_err(|e| TokenFoldError::InternalError(format!("failed to serialize decoded TOON: {e}")))?;
     if framed && let Some(bytes) = &bytes {
-        let result = decode_json(bytes);
-        if expired.as_mut().is_some_and(|check| check()) {
-            return Ok(None);
-        }
-        return result.map(Some);
+        return decode_json(bytes).map(Some);
     }
     Ok(bytes)
 }
@@ -359,6 +371,65 @@ mod tests {
             assert_eq!(
                 toon_literal_json(&value, None).unwrap().unwrap(),
                 decode(&encoded, DecodeFormat::Toon).unwrap()
+            );
+        }
+    }
+
+    fn repeated_toon_dictionary(references: usize) -> Value {
+        serde_json::json!({
+            "__tf_dict__": ["x".repeat(1024)],
+            "__tf_data__": (0..references).map(|_| serde_json::json!({"__tf_ref__": 0})).collect::<Vec<_>>()
+        })
+    }
+
+    #[test]
+    fn timed_toon_proof_polls_during_frame_expansion() {
+        let value = repeated_toon_dictionary(2048);
+        let mut polls = 0;
+        let decoded = toon_literal_json(
+            &value,
+            Some(&mut || {
+                polls += 1;
+                polls >= 64
+            }),
+        )
+        .unwrap();
+        assert!(decoded.is_none(), "expansion did not honor cancellation");
+        assert!(polls >= 64);
+    }
+
+    #[test]
+    fn timed_toon_frame_proof_preserves_legacy_decoding() {
+        for frame in [
+            br#"{"__tf_dict__":[{"__tf_ref__":1},"other"],"__tf_data__":[{"__tf_ref__":0},{"__tf_ref__":9}]}"#.as_slice(),
+            br#"{"__tf_cols__":["id","name","id"],"__tf_rows__":[[1,"Ada",2]]}"#,
+            br#"{"__tf_cols__":["id"],"__tf_rows__":[[1],[]]}"#,
+            br#"{"outer":{"__tf_cols__":["id"],"__tf_rows__":[[18446744073709551615]]}}"#,
+            br#"{"__tf_dict__":["Ada"],"__tf_data__":{"__tf_cols__":["name"],"__tf_rows__":[[{"__tf_ref__":0}]]}}"#,
+        ] {
+            let value = serde_json::from_slice(frame).unwrap();
+            assert_eq!(
+                toon_literal_json(&value, Some(&mut || false)).unwrap().unwrap(),
+                decode(frame, DecodeFormat::Json).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "manual optimized timing of TOON framed proof after the codec"]
+    fn timed_toon_frame_proof_probe() {
+        let value = repeated_toon_dictionary(16_384);
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            let decoded = toon_literal_json(
+                &value,
+                Some(&mut || started.elapsed() >= std::time::Duration::from_millis(2)),
+            )
+            .unwrap();
+            println!(
+                "frame proof: decoded={}, us={}",
+                decoded.is_some(),
+                started.elapsed().as_micros()
             );
         }
     }
