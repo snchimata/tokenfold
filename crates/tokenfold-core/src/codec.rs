@@ -23,13 +23,14 @@ pub enum DecodeFormat {
 }
 
 pub fn encode_toon(input: &[u8]) -> Result<Vec<u8>, TokenFoldError> {
-    Ok(encode_toon_verified(input, None)?
+    Ok(encode_toon_verified(input, None, None)?
         .expect("unbounded TOON verification cannot expire")
         .0)
 }
 
 pub(crate) fn encode_toon_verified(
     input: &[u8],
+    max_bytes: Option<usize>,
     mut expired: Option<&mut dyn FnMut() -> bool>,
 ) -> Result<Option<(Vec<u8>, Value)>, TokenFoldError> {
     let parsed = if let Some(check) = &mut expired {
@@ -49,6 +50,11 @@ pub(crate) fn encode_toon_verified(
     }
     let encoded =
         encoded.map_err(|e| TokenFoldError::InternalError(format!("TOON encoding failed: {e}")))?;
+    if max_bytes.is_some_and(|max| encoded.len() > max) {
+        return Err(TokenFoldError::InvalidInput(
+            "TOON output would increase byte size over the input; use JSON".into(),
+        ));
+    }
     let decoded: Result<Value, _> = toon_format::decode_default(&encoded);
     if expired.as_mut().is_some_and(|check| check()) {
         return Ok(None);
@@ -211,13 +217,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn growing_toon_is_refused_without_starting_decode() {
+        let mut polls = 0;
+        let mut expired = || {
+            polls += 1;
+            polls > 3 // A check after decoding would already have spent the budget.
+        };
+        assert!(matches!(
+            encode_toon_verified(b"[]", Some(2), Some(&mut expired)),
+            Err(TokenFoldError::InvalidInput(message)) if message.contains("byte size")
+        ));
+        assert_eq!(polls, 3);
+    }
+
+    #[test]
+    #[ignore = "manual release probe for the mandatory TOON byte-growth refusal"]
+    fn growing_toon_refusal_cost() {
+        use std::time::Instant;
+
+        for (name, row) in [
+            ("heterogeneous", "[[],{}]"),
+            ("nested", r#"{"a":{"b":{"c":{"d":[]}}}}"#),
+        ] {
+            let text = format!("[{row}{}]", format!(",{row}").repeat(16_383));
+            let raw = text.as_bytes();
+            for _ in 0..3 {
+                let start = Instant::now();
+                let encoded = encode_toon(raw).unwrap();
+                let verified = start.elapsed();
+                assert!(encoded.len() > raw.len());
+                let start = Instant::now();
+                let refusal = encode_toon_verified(raw, Some(raw.len()), None);
+                let refused = start.elapsed();
+                assert!(matches!(
+                    refusal, Err(TokenFoldError::InvalidInput(message)) if message.contains("byte size")
+                ));
+                println!(
+                    "{name} input_bytes={} encoded_bytes={} verify_us={} refuse_us={}",
+                    raw.len(),
+                    encoded.len(),
+                    verified.as_micros(),
+                    refused.as_micros()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn shared_toon_proof_matches_public_decode() {
         for source in [
             br#"{ "outer": [{"id":1,"name":"Ada"},{"id":2,"name":"Lin"}] }"#.as_slice(),
             br#"{"escaped":"quoted \"value\"","id":18446744073709551615}"#,
             br#"{"__tf_cols__":["id"],"__tf_rows__":[[1],[2]]}"#,
         ] {
-            let (encoded, value) = encode_toon_verified(source, None).unwrap().unwrap();
+            let (encoded, value) = encode_toon_verified(source, None, None).unwrap().unwrap();
             assert_eq!(
                 toon_literal_json(&value, None).unwrap().unwrap(),
                 decode(&encoded, DecodeFormat::Toon).unwrap()

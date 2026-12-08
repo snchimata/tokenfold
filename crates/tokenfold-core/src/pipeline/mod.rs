@@ -577,14 +577,12 @@ fn apply_output_encoding(
         };
         let mut expired = || timed && deadline.expired();
         let tokens_before = output.report.compressed_tokens;
-        let (encoded, decoded) =
-            crate::codec::encode_toon_verified(&output.bytes, timed.then_some(&mut expired))?
-                .ok_or_else(deadline_error)?;
-        if encoded.len() > original_bytes {
-            return Err(TokenFoldError::InvalidInput(
-                "TOON output would increase byte size over the input; use JSON".into(),
-            ));
-        }
+        let (encoded, decoded) = crate::codec::encode_toon_verified(
+            &output.bytes,
+            Some(original_bytes),
+            timed.then_some(&mut expired),
+        )?
+        .ok_or_else(deadline_error)?;
         if policy.fidelity.is_some() {
             let decoded = crate::codec::toon_literal_json(&decoded, timed.then_some(&mut expired))?
                 .ok_or_else(deadline_error)?;
