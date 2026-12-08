@@ -24,7 +24,9 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use tokenfold_core::config::{AnalyticsSettings, CompressorControls, PolicySection};
+use tokenfold_core::config::{
+    AnalyticsSettings, CompressorControls, PolicySection, SavingsDefaults,
+};
 use tokenfold_core::report::CompressionReport;
 use tokenfold_core::retrieval_store::{
     RetrievalOutcome, RetrievalStore, RetrievedOriginal, parse_retrieval_reference,
@@ -42,6 +44,7 @@ use crate::format::FormatArg;
 const PROTOCOL_VERSION: &str = "2025-11-25";
 
 struct CompressionSettings {
+    savings_profile: Option<SavingsDefaults>,
     deadline_ms: Option<u64>,
     thresholds: tokenfold_core::budget::SizeThresholds,
     reserve_output_tokens: usize,
@@ -59,6 +62,7 @@ pub fn serve(
     let analytics = AnalyticsSettings::load_host(config)?;
     let host_policy = PolicySection::load_host(config)?;
     let compression = CompressionSettings {
+        savings_profile: host_policy.savings_defaults()?,
         deadline_ms: host_policy.deadline_ms()?,
         thresholds: host_policy.thresholds,
         reserve_output_tokens: host_policy.reserve_output_tokens,
@@ -463,9 +467,19 @@ fn build_policy(
     {
         builder = builder.disable(id);
     }
-    let target = arguments.get("target_tokens").and_then(Value::as_u64);
+    let profile = compression.savings_profile.as_ref();
+    let target = arguments
+        .get("target_tokens")
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|t| usize::try_from(t).ok())
+                .ok_or("target_tokens must be a positive integer")
+        })
+        .transpose()?
+        .or_else(|| profile.and_then(|p| p.target_tokens));
     if let Some(t) = target {
-        builder = builder.target_tokens(t as usize);
+        builder = builder.target_tokens(t);
     }
     if let Some(encoding) = arguments.get("encoding").and_then(Value::as_str) {
         builder = builder.encoding(match encoding {
@@ -475,8 +489,10 @@ fn build_policy(
         });
     }
     let default_pruning = json!({});
+    let profile_keep_ratio = profile.and_then(|p| p.keep_ratio);
     let pruning = arguments.get("pruning").or_else(|| {
-        (fidelity == Fidelity::Reversible && target.is_some()).then_some(&default_pruning)
+        (fidelity == Fidelity::Reversible && (target.is_some() || profile_keep_ratio.is_some()))
+            .then_some(&default_pruning)
     });
     if let Some(pruning) = pruning {
         if !pruning.is_object() {
@@ -517,7 +533,8 @@ fn build_policy(
         let keep_ratio = pruning
             .get("keep_ratio")
             .map(|value| value.as_f64().ok_or("keep_ratio must be a number"))
-            .transpose()?;
+            .transpose()?
+            .or(profile_keep_ratio);
         builder = builder.retrieval_backend(backend).pruning(PruningPolicy {
             keep_ratio,
             preserve_paths,

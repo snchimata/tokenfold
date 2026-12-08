@@ -8,7 +8,7 @@ use tokenfold_core::config::proxy::{
     resolve_proxy_args,
 };
 use tokenfold_core::config::{
-    AnalyticsSection, PolicySection, env_string, load_host_config,
+    AnalyticsSection, SavingsDefaults, env_string, load_host_config,
     load_local_config_with_project_source,
 };
 use tokenfold_core::pipeline::{format_label, mode_label, task_scope_label};
@@ -77,7 +77,8 @@ pub fn run(global: &GlobalFlags, args: ShowArgs) -> Result<i32, TokenFoldError> 
         "config": {"configured": resolved.config_path.is_some(), "source": file_source, "project": project},
         "compression": compression_view(&file, &resolved.effective, &overrides, global),
         "policy": policy_view(&file, resolved.effective.deadline_ms, resolved.effective.thresholds,
-            resolved.effective.reserve_output_tokens, resolved.effective.role_policy, project),
+            resolved.effective.reserve_output_tokens, resolved.effective.role_policy, project,
+            resolved.effective.savings_profile.as_ref()),
         "output": output_view(&file, &resolved.effective, &overrides, global.no_truncate),
         "retrieval": retrieval_view(&file, &resolved.effective, &overrides),
         "analytics": analytics_view(&file, resolved.effective.analytics_enabled,
@@ -136,7 +137,6 @@ fn proxy_sections(proxy: &ResolvedProxyArgs) -> Result<(Value, Value), TokenFold
     #[derive(Default, Deserialize)]
     #[serde(default)]
     struct Sections {
-        policy: PolicySection,
         analytics: AnalyticsSection,
     }
     let invalid = |_| {
@@ -146,7 +146,7 @@ fn proxy_sections(proxy: &ResolvedProxyArgs) -> Result<(Value, Value), TokenFold
     let sections: Sections = toml::Value::Table(file.clone()).try_into().map_err(|_| {
         TokenFoldError::ConfigError("could not inspect trusted proxy policy or analytics".into())
     })?;
-    let p = sections.policy;
+    let p = &proxy.policy;
     let a = sections.analytics.resolve().map_err(invalid)?;
     Ok((
         Value::Object(policy_view(
@@ -156,6 +156,7 @@ fn proxy_sections(proxy: &ResolvedProxyArgs) -> Result<(Value, Value), TokenFold
             p.reserve_output_tokens,
             p.role_policy,
             false,
+            proxy.savings_profile.as_ref(),
         )),
         Value::Object(analytics_view(
             &file,
@@ -244,12 +245,17 @@ fn compression_view(
         "TOKENFOLD_COMPRESSION_PRESET",
         o.preset.is_some(),
     );
-    view.value(
-        "target_tokens",
-        e.target_tokens,
-        "TOKENFOLD_COMPRESSION_TARGET_TOKENS",
+    let target_source = source(
         o.target_tokens.is_some(),
+        env_string("TOKENFOLD_COMPRESSION_TARGET_TOKENS").is_some(),
+        view.has("target_tokens"),
     );
+    let target_source = if target_source == DEFAULT && e.target_tokens.is_some() {
+        "savings_profile"
+    } else {
+        target_source
+    };
+    view.insert("target_tokens", field(e.target_tokens, target_source));
     view.value(
         "format",
         e.format.map_or("auto", format_label),
@@ -314,6 +320,7 @@ fn policy_view(
     reserve: usize,
     roles: tokenfold_core::budget::RolePolicy,
     project: bool,
+    profile: Option<&SavingsDefaults>,
 ) -> Map<String, Value> {
     let mut view = Section::new(file, "policy");
     view.value(
@@ -342,6 +349,12 @@ fn policy_view(
             key,
             field(value, source(false, false, !project && view.has(key))),
         );
+    }
+    if let Some(profile) = profile {
+        view.insert("savings_profile", field(&profile.name, FILE));
+        if let Some(ratio) = profile.keep_ratio {
+            view.insert("keep_ratio", field(ratio, "savings_profile"));
+        }
     }
     view.out
 }

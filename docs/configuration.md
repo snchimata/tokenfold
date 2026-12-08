@@ -228,6 +228,38 @@ the permission requested, not proof that pruning ran; check `pruning.applied`
 and `pruning.evidence_refs` for the result. In `wrap`, the field describes
 Tokenfold's core compression stage, not an external filter or command capture.
 
+### Named savings profiles
+
+To reuse a measured and approved set of savings defaults, select exactly one
+profile in trusted config (an explicit `--config`, an environment-selected config,
+or the user-global config). For example, with illustrative measurements:
+
+```toml
+[policy]
+savings_profile = "reviewed-feed"
+
+[policy.savings_profiles.reviewed-feed]
+quality_score = 0.98
+cost = 0.01
+approved_by = "compression-reviewer"
+keep_ratio = 0.70
+target_tokens = 1024
+```
+
+The selected profile needs a named approver, measured quality of at least
+`0.95` on a 0–1 scale, a finite nonnegative measured cost, and at least one
+of the two savings settings. Unselected profiles are inactive. Removing
+`savings_profile` restores the previous defaults; it does not change the
+`conservative`, `balanced`, or `aggressive` preset.
+
+Existing explicit targets and keep ratios take precedence in the CLI, MCP
+and local proxy. The keep ratio is only used when a request separately opts
+in to pruning, with all existing retrieval and fidelity requirements still
+enforced. The proxy's provider forwarding path does not prune.
+`tokenfold config show` reports the selected name and effective sources
+without showing the approval identity or measurements. A config found
+automatically in a project directory cannot select a profile.
+
 ## Model output reserve
 
 ```toml

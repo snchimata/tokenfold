@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use tokenfold_core::config::{
-    AnalyticsSection, CompressorControls, PolicySection, env_bool, env_csv, env_string,
-    load_host_config, load_local_config_with_project_source,
+    AnalyticsSection, CompressorControls, PolicySection, SavingsDefaults, env_bool, env_csv,
+    env_string, load_host_config, load_local_config_with_project_source,
 };
 use tokenfold_core::{InputFormat, Preset, TaskScope, TokenFoldError};
 
@@ -107,6 +107,7 @@ pub struct CliOverrides {
 pub struct Effective {
     pub preset: Preset,
     pub target_tokens: Option<usize>,
+    pub savings_profile: Option<SavingsDefaults>,
     pub deadline_ms: Option<u64>,
     pub thresholds: tokenfold_core::budget::SizeThresholds,
     pub reserve_output_tokens: usize,
@@ -247,6 +248,11 @@ fn resolve_loaded(
     from_project: bool,
 ) -> Result<Resolved, TokenFoldError> {
     let project_retrieval_settings = from_project && cfg.retrieval != RetrievalSection::default();
+    let savings_profile = if from_project {
+        None
+    } else {
+        cfg.policy.savings_defaults()?
+    };
 
     let preset = match overrides.preset {
         Some(m) => m.to_core(),
@@ -272,7 +278,12 @@ fn resolve_loaded(
         })?)
     } else {
         cfg.compression.target_tokens
-    };
+    }
+    .or_else(|| {
+        savings_profile
+            .as_ref()
+            .and_then(|profile| profile.target_tokens)
+    });
 
     let format = if let Some(f) = overrides.format {
         Some(f.to_input_format())
@@ -469,6 +480,7 @@ fn resolve_loaded(
         effective: Effective {
             preset,
             target_tokens,
+            savings_profile,
             deadline_ms: cfg.policy.deadline_ms()?,
             thresholds: cfg.policy.thresholds,
             reserve_output_tokens: if from_project {

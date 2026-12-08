@@ -2731,6 +2731,106 @@ fn config_show_reports_only_trusted_route_count_and_source() {
 }
 
 #[test]
+fn named_savings_profile_is_a_trusted_default_not_pruning_consent() {
+    let dir = unique_temp_dir("named_savings_profile");
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("tokenfold.toml");
+    let profile = r#"
+[policy]
+savings_profile = "reviewed"
+[policy.savings_profiles.reviewed]
+quality_score = 0.98
+cost = 0.01
+approved_by = "private-approver"
+target_tokens = 47
+keep_ratio = 0.6
+"#;
+    std::fs::write(&config, profile).unwrap();
+    let run = |trusted: bool, args: &[&str]| {
+        let mut cmd = Command::new(bin());
+        cmd.current_dir(&dir)
+            .env_remove("TOKENFOLD_CONFIG")
+            .env_remove("TOKENFOLD_COMPRESSION_TARGET_TOKENS")
+            .env_remove("TOKENFOLD_PROXY_TARGET_TOKENS");
+        if trusted {
+            cmd.arg("--config").arg(&config);
+        }
+        cmd.args(args).output().unwrap()
+    };
+    let snapshot = |trusted, settings: &[&str]| {
+        let mut args = vec!["features", "status", "--json"];
+        args.extend(settings);
+        let out = run(trusted, &args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let lossless = snapshot(true, &[]);
+    assert_eq!(lossless["target_tokens"], 47);
+    assert_eq!(lossless["fidelity"], "lossless");
+    assert!(lossless["keep_ratio"].is_null());
+    assert_eq!(snapshot(true, &["--prune"])["keep_ratio"], 0.6);
+    let explicit = snapshot(
+        true,
+        &["--prune", "--keep-ratio", "0.8", "--target-tokens", "81"],
+    );
+    assert_eq!(explicit["keep_ratio"], 0.8);
+    assert_eq!(explicit["target_tokens"], 81);
+    assert!(snapshot(false, &[])["target_tokens"].is_null());
+
+    let view = run(true, &["config", "show"]);
+    assert!(
+        view.status.success(),
+        "{}",
+        String::from_utf8_lossy(&view.stderr)
+    );
+    let raw = String::from_utf8(view.stdout).unwrap();
+    assert!(!raw.contains("private-approver"));
+    let view: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    for target in [
+        &view["local"]["compression"]["target_tokens"],
+        &view["proxy"]["target_tokens"],
+        &view["proxy_request"]["target_tokens"],
+    ] {
+        assert_eq!(
+            target,
+            &serde_json::json!({"value":47,"source":"savings_profile"})
+        );
+    }
+    assert_eq!(
+        view["local"]["policy"]["savings_profile"]["value"],
+        "reviewed"
+    );
+    assert_eq!(
+        view["proxy"]["policy"]["savings_profile"]["value"],
+        "reviewed"
+    );
+
+    let ratio_only = profile.replace("target_tokens = 47\n", "");
+    std::fs::write(&config, ratio_only).unwrap();
+    let reversible = snapshot(true, &["--prune"]);
+    assert!(reversible["target_tokens"].is_null());
+    assert_eq!(reversible["keep_ratio"], 0.6);
+
+    for rejected in [
+        profile.replace("0.98", "0.94"),
+        profile.replace("\"private-approver\"", "\"  \""),
+        profile.replace("= \"reviewed\"", "= \"missing\""),
+        profile.replace("keep_ratio = 0.6", "keep_ratio = 0.0"),
+    ] {
+        std::fs::write(&config, rejected).unwrap();
+        let out = run(true, &["features", "status", "--json"]);
+        assert_eq!(out.status.code(), Some(5));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("private-approver"));
+    }
+    std::fs::remove_file(config).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn config_show_reports_effective_local_policy_and_previews_proxy_headers() {
     let config = unique_temp_dir("config_view_private_path").with_extension("toml");
     std::fs::write(

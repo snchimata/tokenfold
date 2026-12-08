@@ -16,9 +16,7 @@ use tokenfold_core::config::proxy::{
     ProxyArgsError, ProxySource, ResolvedProxyArgs, proxy_bind_address, proxy_preset,
     resolve_proxy_args,
 };
-use tokenfold_core::config::{
-    AnalyticsSettings, CompressorControls, PolicySection, RetrievalRetention,
-};
+use tokenfold_core::config::{AnalyticsSettings, CompressorControls, RetrievalRetention};
 use tokenfold_core::retrieval_store::RetrievalStore;
 
 fn invalid_proxy_args(error: ProxyArgsError) -> ! {
@@ -32,9 +30,13 @@ fn invalid_proxy_args(error: ProxyArgsError) -> ! {
 }
 
 fn main() {
-    let ResolvedProxyArgs { args: cli, sources } =
-        resolve_proxy_args(std::env::args_os().collect())
-            .unwrap_or_else(|error| invalid_proxy_args(error));
+    let ResolvedProxyArgs {
+        args: cli,
+        sources,
+        policy: host_policy,
+        savings_profile,
+    } = resolve_proxy_args(std::env::args_os().collect())
+        .unwrap_or_else(|error| invalid_proxy_args(error));
     for (allow, disable, source) in [
         (cli.compressors.as_slice(), &[][..], sources["compressors"]),
         (&[][..], cli.disable.as_slice(), sources["disable"]),
@@ -127,10 +129,6 @@ fn main() {
         eprintln!("error: invalid trusted [analytics] settings");
         std::process::exit(error.exit_code());
     });
-    let host_policy = PolicySection::load_host(cli.config.as_deref()).unwrap_or_else(|error| {
-        eprintln!("error: invalid trusted [policy] settings");
-        std::process::exit(error.exit_code());
-    });
     let deadline_ms = host_policy.deadline_ms().unwrap_or_else(|error| {
         eprintln!("error: invalid proxy compression deadline");
         std::process::exit(error.exit_code());
@@ -169,6 +167,7 @@ fn main() {
         observe: cli.observe,
         preset,
         target_tokens: cli.target_tokens,
+        profile_keep_ratio: savings_profile.and_then(|profile| profile.keep_ratio),
         deadline_ms,
         thresholds: host_policy.thresholds,
         reserve_output_tokens: host_policy.reserve_output_tokens,

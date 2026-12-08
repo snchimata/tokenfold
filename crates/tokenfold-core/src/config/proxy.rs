@@ -130,12 +130,15 @@ pub enum ProxySource {
     Flag,
     Environment,
     ConfigFile,
+    SavingsProfile,
     Default,
 }
 
 pub struct ResolvedProxyArgs {
     pub args: ProxyArgs,
     pub sources: BTreeMap<String, ProxySource>,
+    pub policy: super::PolicySection,
+    pub savings_profile: Option<super::SavingsDefaults>,
 }
 
 impl ProxyArgs {
@@ -326,6 +329,7 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
     struct Config {
         proxy: toml::Table,
         retrieval: toml::Table,
+        policy: super::PolicySection,
     }
 
     let schema = ProxyArgs::command();
@@ -414,6 +418,18 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
         ProxyArgsError::config("invalid proxy option from [proxy] or TOKENFOLD_PROXY_*; see --help")
     })?;
     args.config = loaded;
+    let savings_profile = file
+        .policy
+        .savings_defaults()
+        .map_err(ProxyArgsError::Config)?;
+    if args.target_tokens.is_none()
+        && let Some(target) = savings_profile
+            .as_ref()
+            .and_then(|profile| profile.target_tokens)
+    {
+        args.target_tokens = Some(target);
+        sources.insert("target_tokens".into(), ProxySource::SavingsProfile);
+    }
     for (invalid, id, message) in [
         (
             args.observe && args.no_compress,
@@ -442,7 +458,12 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
             });
         }
     }
-    Ok(ResolvedProxyArgs { args, sources })
+    Ok(ResolvedProxyArgs {
+        args,
+        sources,
+        policy: file.policy,
+        savings_profile,
+    })
 }
 
 fn nonempty_env(key: &str) -> Option<OsString> {

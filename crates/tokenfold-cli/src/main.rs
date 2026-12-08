@@ -757,6 +757,14 @@ fn build_policy(
             "keep-ratio and preserve require a pruning fidelity".into(),
         ));
     }
+    let keep_ratio = keep_ratio.or_else(|| {
+        effective
+            .savings_profile
+            .as_ref()
+            .filter(|_| fidelity != Fidelity::Lossless)
+            .and_then(|profile| profile.keep_ratio)
+    });
+    validate_compression_request(effective.target_tokens, require_target, prune, keep_ratio)?;
     let prune = prune
         || (fidelity != Fidelity::Lossless
             && (keep_ratio.is_some() || effective.target_tokens.is_some() || !preserve.is_empty()));
@@ -846,12 +854,12 @@ fn validate_compression_request(
     }
     if require_target && target_tokens.is_none() {
         return Err(TokenFoldError::ConfigError(
-            "--require-target requires --target-tokens".to_string(),
+            "--require-target requires a target token budget".to_string(),
         ));
     }
     if prune && target_tokens.is_none() && keep_ratio.is_none() {
         return Err(TokenFoldError::ConfigError(
-            "--prune requires --target-tokens or --keep-ratio".to_string(),
+            "--prune requires a target token budget or keep ratio".to_string(),
         ));
     }
     if let Some(ratio) = keep_ratio
@@ -942,7 +950,6 @@ fn cmd_inspect(
         }
         return Ok(0);
     }
-    validate_compression_request(target_tokens, require_target, prune, keep_ratio)?;
     let overrides = overrides_for(
         global,
         preset,
@@ -1005,7 +1012,6 @@ fn cmd_compress(
     receipt_file: Option<PathBuf>,
     receipt_format: ReceiptFormatArg,
 ) -> Result<i32, TokenFoldError> {
-    validate_compression_request(target_tokens, require_target, prune, keep_ratio)?;
     let overrides = overrides_for(
         global,
         preset,
@@ -2205,7 +2211,6 @@ fn cmd_features(global: &GlobalFlags, action: FeaturesAction) -> Result<i32, Tok
         encoding,
         retrieval_namespace,
     } = action;
-    validate_compression_request(target_tokens, require_target, prune, keep_ratio)?;
     let overrides = overrides_for(
         global,
         preset,

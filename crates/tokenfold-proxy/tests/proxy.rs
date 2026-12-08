@@ -1108,6 +1108,52 @@ fn compress_route_auto_keeps_empty_messages_and_honors_explicit_format() {
 }
 
 #[test]
+fn named_savings_profile_defaults_proxy_target_but_requires_pruning_consent() {
+    let config = unique_temp_path("proxy_savings_profile").with_extension("toml");
+    std::fs::write(
+        &config,
+        r#"
+[policy]
+savings_profile = "reviewed"
+[policy.savings_profiles.reviewed]
+quality_score = 0.97
+cost = 0.1
+approved_by = "reviewer"
+target_tokens = 47
+keep_ratio = 0.6
+"#,
+    )
+    .unwrap();
+    let proxy = ProxyProcess::start(
+        "https://example.invalid",
+        &["--config", config.to_str().unwrap()],
+    );
+    std::fs::remove_file(config).unwrap();
+    let send = |body: serde_json::Value| {
+        ureq::post(proxy.url("/v1/compress"))
+            .header("Content-Type", "application/json")
+            .send(body.to_string().as_bytes())
+    };
+    for (body, target) in [
+        (serde_json::json!({"content":"ordinary text"}), 47),
+        (
+            serde_json::json!({"content":"ordinary text","target_tokens":81}),
+            81,
+        ),
+    ] {
+        let value: serde_json::Value =
+            serde_json::from_str(&body_text(send(body).unwrap())).unwrap();
+        assert_eq!(value["report"]["budget"]["target_tokens"], target);
+        assert_eq!(value["report"]["fidelity"], "lossless");
+        assert!(value["report"]["pruning"].is_null());
+    }
+    assert!(matches!(
+        send(serde_json::json!({"content":"ordinary text","fidelity":"reversible"})),
+        Err(ureq::Error::StatusCode(422))
+    ));
+}
+
+#[test]
 fn request_policy_headers_supply_compress_defaults_without_overriding_json() {
     let proxy = ProxyProcess::start(
         "https://example.invalid",

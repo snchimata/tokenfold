@@ -437,6 +437,69 @@ fn mcp_deadline_from_host_environment_keeps_the_last_safe_output() {
 }
 
 #[test]
+fn named_savings_profile_defaults_mcp_target_without_pruning_lossless_calls() {
+    let config = unique_temp_path("mcp_savings_profile").with_extension("toml");
+    std::fs::write(
+        &config,
+        r#"
+[policy]
+savings_profile = "reviewed"
+[policy.savings_profiles.reviewed]
+quality_score = 0.97
+cost = 0.1
+approved_by = "reviewer"
+target_tokens = 47
+keep_ratio = 0.6
+"#,
+    )
+    .unwrap();
+    let request = |id, arguments| {
+        serde_json::json!({
+            "jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":"tokenfold_compress","arguments":arguments},
+        })
+    };
+    let default = request(1, serde_json::json!({"content": r#"{"items":[1,2]}"#}));
+    let explicit = request(
+        2,
+        serde_json::json!({"content": "ordinary text", "target_tokens":81}),
+    );
+    let reversible = |id, pruning| {
+        let mut message = request(
+            id,
+            serde_json::json!({"content":r#"{"items":[1,2]}"#,"fidelity":"reversible","pruning":pruning}),
+        );
+        message["params"]["name"] = "tokenfold_inspect".into();
+        message
+    };
+    let default_ratio = reversible(3, serde_json::json!({}));
+    let same_ratio = reversible(4, serde_json::json!({"keep_ratio":0.6}));
+    let explicit_ratio = reversible(5, serde_json::json!({"keep_ratio":0.8}));
+    let replies = run_mcp_with_env(
+        &format!("{default}\n{explicit}\n{default_ratio}\n{same_ratio}\n{explicit_ratio}\n"),
+        &[
+            ("TOKENFOLD_CONFIG", config.to_str().unwrap()),
+            ("TOKENFOLD_RETRIEVAL_AUTHORIZED_NAMESPACES", "default"),
+            ("TOKENFOLD_RETRIEVAL_BACKEND", "filesystem"),
+        ],
+    );
+    std::fs::remove_file(config).unwrap();
+    for (reply, expected) in replies.iter().zip([47, 81]) {
+        let report = &reply["result"]["structuredContent"]["report"];
+        assert_eq!(report["budget"]["target_tokens"], expected, "{reply}");
+        assert_eq!(report["fidelity"], "lossless");
+        assert!(report["pruning"].is_null());
+    }
+    let digest = |idx: usize| {
+        let report = &replies[idx]["result"]["structuredContent"]["report"];
+        assert_eq!(report["fidelity"], "reversible", "{}", replies[idx]);
+        report["feature_digest"].as_str().unwrap()
+    };
+    assert_eq!(digest(2), digest(3));
+    assert_ne!(digest(2), digest(4));
+}
+
+#[test]
 fn size_thresholds_apply_to_mcp_host_configuration() {
     let config = unique_temp_path("mcp_size_thresholds").with_extension("toml");
     std::fs::write(&config, "[policy]\nmin_unit_tokens = 10000\n").unwrap();

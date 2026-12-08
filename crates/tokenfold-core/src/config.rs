@@ -1,6 +1,9 @@
 //! Config discovery and settings shared by the CLI and host services.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, de::DeserializeOwned};
 
@@ -41,6 +44,9 @@ pub struct AnalyticsSettings {
 #[derive(Debug, Default, Deserialize)]
 pub struct PolicySection {
     pub deadline_ms: Option<u64>,
+    savings_profile: Option<String>,
+    #[serde(default)]
+    savings_profiles: BTreeMap<String, toml::Value>,
     #[serde(default)]
     pub reserve_output_tokens: usize,
     #[serde(flatten)]
@@ -49,7 +55,95 @@ pub struct PolicySection {
     pub role_policy: RolePolicy,
 }
 
+#[derive(Debug, Clone)]
+pub struct SavingsDefaults {
+    pub name: String,
+    pub target_tokens: Option<usize>,
+    pub keep_ratio: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavingsCandidate {
+    quality_score: f64,
+    cost: f64,
+    approved_by: String,
+    target_tokens: Option<usize>,
+    keep_ratio: Option<f64>,
+}
+
 impl PolicySection {
+    /// Only a trusted config may opt in; unselected candidates never affect compression.
+    pub fn savings_defaults(&self) -> Result<Option<SavingsDefaults>, TokenFoldError> {
+        use crate::profiles::{Profile, QualityFloor, Rejection, approve};
+
+        let Some(name) = &self.savings_profile else {
+            return Ok(None);
+        };
+        let invalid = |message: &str| {
+            TokenFoldError::ConfigError(format!("invalid [policy] savings profile: {message}"))
+        };
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || ["conservative", "balanced", "aggressive"]
+                .iter()
+                .any(|preset| name.eq_ignore_ascii_case(preset))
+        {
+            return Err(invalid(
+                "use a distinct name of 1–64 letters, digits, underscores or hyphens",
+            ));
+        }
+        let candidate: SavingsCandidate = self
+            .savings_profiles
+            .get(name)
+            .ok_or_else(|| invalid("selected profile is not defined"))?
+            .clone()
+            .try_into()
+            .map_err(|_| invalid("malformed profile definition"))?;
+        let SavingsCandidate {
+            quality_score,
+            cost,
+            approved_by,
+            target_tokens,
+            keep_ratio,
+        } = candidate;
+        if !(0.0..=1.0).contains(&quality_score) || !cost.is_finite() || cost < 0.0 {
+            return Err(invalid(
+                "quality_score must be in [0, 1] and cost must be finite and non-negative",
+            ));
+        }
+        if target_tokens == Some(0)
+            || keep_ratio.is_some_and(|ratio| !(0.0 < ratio && ratio <= 1.0))
+            || (target_tokens.is_none() && keep_ratio.is_none())
+        {
+            return Err(invalid(
+                "set a positive target_tokens or a keep_ratio in (0, 1]",
+            ));
+        }
+        let mut proposed = Profile::new(name).measured(quality_score, cost);
+        if let Some(target) = target_tokens {
+            proposed = proposed.knob("target_tokens", target.to_string());
+        }
+        if let Some(ratio) = keep_ratio {
+            proposed = proposed.knob("lossy_ratio", ratio.to_string());
+        }
+        approve(&proposed, QualityFloor::default(), &approved_by).map_err(|reason| {
+            invalid(match reason {
+                Rejection::BelowQualityFloor { .. } => "quality_score is below the required floor",
+                Rejection::Unmeasured => "approval identity is required",
+                _ => "malformed profile definition",
+            })
+        })?;
+        Ok(Some(SavingsDefaults {
+            name: name.clone(),
+            target_tokens,
+            keep_ratio,
+        }))
+    }
+
     pub fn deadline_ms(&self) -> Result<Option<u64>, TokenFoldError> {
         if let Some(raw) = env_string("TOKENFOLD_POLICY_DEADLINE_MS") {
             return raw.trim().parse().map(Some).map_err(|_| {

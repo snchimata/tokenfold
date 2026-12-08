@@ -10,6 +10,8 @@
   pruning. Unrecoverable pruning needs separate CLI consent and is refused by MCP and the proxy.
   Hard targets suppress output and evidence unless met with an exact count. Native receipts
   add the authorized fidelity in schema 2.2.
+- Select a reviewed savings profile from trusted configuration in the CLI, MCP and proxy.
+  Profile defaults do not override explicit settings or grant permission to prune.
 - Report the producing strategy and version on successful retrieval of reversible pruning
   and wrap originals, without changing marker syntax or the CLI's restored bytes.
 - Restore complete JSON payloads and legacy wrap captures with the Rust marker resolver.
