@@ -59,7 +59,7 @@ use tokenfold_core::{
 
 use crate::session::SessionLedger;
 use crate::tools::RETRIEVE_TOOL_NAME;
-use crate::{AdapterFormat, verify_shape_parity};
+use crate::{AdapterFormat, verify_shape_parity_until};
 
 mod provider;
 mod roles;
@@ -1516,13 +1516,28 @@ fn build_candidate(
     }
     candidate.extend_from_slice(&payload[cursor..]);
     if role_replacements.is_empty() {
-        verify_shape_parity(format, payload, &candidate)
-            .map_err(|e| format!("envelope parity failed: {e}"))?;
+        let check = policies
+            .0
+            .deadline_ms
+            .map(|_| &expired as &dyn Fn() -> bool);
+        verify_shape_parity_until(format, payload, &candidate, check).map_err(|reason| {
+            if reason == "deadline" {
+                reason
+            } else {
+                format!("envelope parity failed: {reason}")
+            }
+        })?;
     } else {
         // Legacy parity treats role text as fixed. Here checked, disjoint spans
         // prove that exactly the approved strings changed; confirm valid JSON.
-        serde_json::from_slice::<Value>(&candidate)
-            .map_err(|_| "role splice produced invalid provider JSON")?;
+        if policies.0.deadline_ms.is_some() {
+            tokenfold_core::transforms::json::parse_json_checked(&candidate, &expired)
+                .map_err(|_| "role splice produced invalid provider JSON")?
+                .ok_or("deadline")?;
+        } else {
+            serde_json::from_slice::<Value>(&candidate)
+                .map_err(|_| "role splice produced invalid provider JSON")?;
+        }
     }
     let estimator = ByteHeuristicEstimator;
     if estimator.count_bytes(&candidate) >= estimator.count_bytes(payload) {
@@ -1698,6 +1713,55 @@ fn proves_role_replacement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_is_not_released_when_final_envelope_verification_expires() {
+        use std::cell::Cell;
+
+        let content = r#"{ "rows" : [ 1 , 2 , 3 , 4 , 5 ] }"#;
+        let wire = serde_json::to_string(content).unwrap();
+        let policy = CompressionPolicy::builder()
+            .deadline_ms(5000)
+            .representation(Representation::Json)
+            .build()
+            .unwrap();
+        for role in ["tool", "system"] {
+            let prefix = if role == "tool" {
+                r#"{"role":"assistant","tool_calls":[{"id":"call-1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"#
+            } else {
+                ""
+            };
+            let body = format!(
+                r#"{{"metadata":"{}","messages":[{prefix}{{"role":"{role}","tool_call_id":"call-1","content":{wire}}}]}}"#,
+                "x".repeat(128 * 1024)
+            );
+            let offset = body.rfind(&wire).unwrap();
+            let selected = [Eligible {
+                wire: &body[offset..offset + wire.len()],
+                content,
+                object: false,
+                role_format: (role == "system").then_some(InputFormat::Json),
+                path: format!("/messages/{}/content", usize::from(role == "tool")),
+                role,
+                tool: (role == "tool").then_some("lookup"),
+            }];
+            let checks = Cell::new(0);
+            let result = build_candidate(
+                AdapterFormat::OpenAiChat,
+                body.as_bytes(),
+                &selected,
+                (&policy, None),
+                Instant::now(),
+                || {
+                    checks.set(checks.get() + 1);
+                    checks.get() >= 12
+                },
+                (&ByteHeuristicEstimator, &mut UnitReceipts::default(), None),
+            );
+            assert_eq!(result.err().as_deref(), Some("deadline"), "{role}");
+            assert!((12..=15).contains(&checks.get()), "{role}");
+        }
+    }
 
     #[test]
     fn timed_provider_admission_uses_the_clock_before_parsing() {
@@ -2402,7 +2466,7 @@ mod tests {
                         .unwrap()
                         .contains(&opaque)
                 );
-                verify_shape_parity(format, payload.as_bytes(), &output.bytes).unwrap();
+                crate::verify_shape_parity(format, payload.as_bytes(), &output.bytes).unwrap();
 
                 let truncated = &payload.as_bytes()[..(seed as usize % payload.len())];
                 assert_eq!(run(truncated).bytes, truncated);
