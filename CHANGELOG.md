@@ -40,6 +40,8 @@
   rewrites, retaining the verified baseline and local timing on expiry.
 - Reuse exact token counts for repeated fragments in provider JSON that mixes
   physical newlines with escaped tool content.
+- Initialize the default tokenizer before a deadline-enabled forwarding proxy
+  starts listening, avoiding its one-time cost on the first request.
 - Report the producing strategy and version on successful retrieval of reversible pruning
   and wrap originals, without changing marker syntax or the CLI's restored bytes.
 - Restore complete JSON payloads and legacy wrap captures with the Rust marker resolver.

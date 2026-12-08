@@ -1758,18 +1758,37 @@ fn compression_deadline_forwards_a_redacted_baseline_on_both_provider_paths() {
 #[test]
 #[ignore = "warm release loopback timing; run on a controlled machine"]
 fn warm_forwarding_compression_deadline_probe() {
+    forwarding_compression_deadline_probe(false);
+}
+
+#[test]
+#[ignore = "cold first-request release timing; run on a controlled machine"]
+fn cold_forwarding_compression_deadline_probe() {
+    let start = Instant::now();
+    let estimator = tokenfold_core::pipeline::configured_estimator();
+    eprintln!(
+        "default estimator startup: {:?} ({})",
+        start.elapsed(),
+        estimator.info().backend
+    );
+    forwarding_compression_deadline_probe(true);
+}
+
+fn forwarding_compression_deadline_probe(first_request_only: bool) {
     const SECRET: &str = "sk-TESTONLY0123456789abcdefghijkl";
-    const SAMPLES: usize = 4; // The first sample of each case warms the path.
     const CEILING_MICROS: u64 = 27_500;
+    let samples = if first_request_only { 1 } else { 4 };
     let mut over = Vec::new();
     for flags in [&[][..], &["--observations"][..]] {
-        let (upstream, received) = spawn_echo_upstream_for(SAMPLES * 2);
-        let proxy = ProxyProcess::start_with_env(
-            &format!("http://{upstream}"),
-            flags,
-            &[("TOKENFOLD_POLICY_DEADLINE_MS", "25")],
-        );
         for (case, count) in [128, 1400].into_iter().enumerate() {
+            let (upstream, received) = spawn_echo_upstream_for(samples);
+            let start = Instant::now();
+            let proxy = ProxyProcess::start_with_env(
+                &format!("http://{upstream}"),
+                flags,
+                &[("TOKENFOLD_POLICY_DEADLINE_MS", "25")],
+            );
+            let startup = start.elapsed();
             let row = serde_json::json!({
                 "id": 501,
                 "status": "ready",
@@ -1783,7 +1802,7 @@ fn warm_forwarding_compression_deadline_probe() {
             let raw = serde_json::to_string_pretty(&request).unwrap();
             assert!(raw.len() < 256 * 1024);
             let baseline = raw.replace(SECRET, "[REDACTED:api_key]");
-            if flags.is_empty() && case == 1 {
+            if !first_request_only && flags.is_empty() && case == 1 {
                 let estimator = tokenfold_core::pipeline::configured_estimator();
                 estimator.count_bytes(raw.as_bytes());
                 let t = Instant::now();
@@ -1806,7 +1825,7 @@ fn warm_forwarding_compression_deadline_probe() {
                 );
             }
             let mut measured = Vec::new();
-            for sample in 0..SAMPLES {
+            for sample in 0..samples {
                 let response = ureq::post(proxy.url("/v1/chat/completions"))
                     .header("Content-Type", "application/json")
                     .send(raw.as_bytes())
@@ -1823,17 +1842,20 @@ fn warm_forwarding_compression_deadline_probe() {
                 if deadline {
                     assert_eq!(sent, baseline);
                 }
-                let event_count = case * SAMPLES + sample + 1;
+                let event_count = sample + 1;
                 let events = wait_for_events(&proxy, event_count);
                 let micros = events[event_count - 1].local_transform_micros.unwrap();
-                if sample != 0 {
+                if first_request_only || sample != 0 {
                     measured.push(micros);
                     if micros > CEILING_MICROS {
                         over.push((flags, raw.len(), micros));
                     }
                 }
             }
-            eprintln!("{flags:?}, {} bytes, local micros: {measured:?}", raw.len());
+            eprintln!(
+                "{flags:?}, {} bytes, startup {startup:?}, local micros: {measured:?}",
+                raw.len()
+            );
         }
     }
     assert!(over.is_empty(), "exceeded 25 ms + 10%: {over:?}");

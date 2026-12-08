@@ -96,6 +96,10 @@ On provider forwarding, one compression clock covers request-shape inspection
 and the observation adapter's envelope and requested receipt counts. Expiry
 still permits mandatory redaction. An unverified rewrite is not sent or
 recorded in the session ledger.
+When forwarding compression has a configured deadline, the proxy initializes
+its default tokenizer before listening. This adds startup work once rather
+than making the first request pay for tokenizer initialization. Other local
+tokenizer backends are still lazy.
 `wrap` defaults to 250 ms for local work after the child returns. The CLI,
 MCP, and proxy otherwise have no compression deadline unless configured.
 MCP and proxy use only host configuration and environment, not project discovery.

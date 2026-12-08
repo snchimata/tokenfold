@@ -187,6 +187,12 @@ fn main() {
         panic_next_compression: AtomicBool::new(false),
     };
 
+    // Budgeted forwarding needs the default counter for mandatory redaction
+    // or accounting even when no optional rewrite can run.
+    if config.compress && config.deadline_ms.is_some() {
+        tokenfold_core::token_estimator::configured_estimator();
+    }
+
     let http_server = match tiny_http::Server::http(bind_addr) {
         Ok(s) => s,
         Err(e) => {
