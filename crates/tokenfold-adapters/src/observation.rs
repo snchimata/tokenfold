@@ -172,15 +172,17 @@ impl UnitReceipts {
         after: &[u8],
         result: &Result<Option<&'static str>, String>,
         elapsed: Duration,
-        estimator: &dyn TokenEstimator,
-    ) {
-        let Some(route) = self.route else { return };
+        count: impl Fn(&[u8]) -> Option<usize>,
+    ) -> Option<()> {
+        let Some(route) = self.route else {
+            return Some(());
+        };
         let before = unit.wire.as_bytes();
         let proof = result.as_ref().ok().copied().flatten();
-        let tokens_before = estimator.count_bytes(before);
+        let tokens_before = count(before)?;
         let sha256_before = hex_sha256(before);
         let (tokens_after, sha256_after) = if proof.is_some() {
-            (estimator.count_bytes(after), hex_sha256(after))
+            (count(after)?, hex_sha256(after))
         } else {
             (tokens_before, sha256_before.clone())
         };
@@ -217,6 +219,7 @@ impl UnitReceipts {
             },
             elapsed_micros: elapsed.as_micros().min(u64::MAX as u128) as u64,
         });
+        Some(())
     }
 
     fn revert(&mut self) {
@@ -285,7 +288,7 @@ pub fn compress_local(
     unit_policy.target_tokens = None;
     unit_policy.require_target = false;
     unit_policy.reserve_output_tokens = 0;
-    let observation = observe_since(
+    let (observation, candidate_tokens) = observe_since(
         format,
         &output.bytes,
         &ObservationPolicy {
@@ -297,22 +300,16 @@ pub fn compress_local(
         ObservationScope {
             start,
             receipts: &mut receipts,
-            estimator: Some(&estimator),
+            known_baseline: Some((&estimator, output.report.compressed_tokens)),
         },
     )?;
-    if observation.disposition.is_compressed() {
-        let tokens = estimator.count_bytes(&observation.bytes);
-        if deadline_elapsed(compression, start) {
-            receipts.revert();
-            pipeline::note_deadline(&mut output.report);
-        } else if tokens < output.report.compressed_tokens {
-            pipeline::commit_provider_candidate(&mut output, observation.bytes, tokens);
-        } else {
-            receipts.revert();
-        }
+    if let Some(tokens) = candidate_tokens.filter(|_| !deadline_elapsed(compression, start)) {
+        pipeline::commit_provider_candidate(&mut output, observation.bytes, tokens);
     } else {
         receipts.revert();
-        if observation.disposition == Disposition::Deadline {
+        if observation.disposition == Disposition::Deadline
+            || (candidate_tokens.is_some() && deadline_elapsed(compression, start))
+        {
             pipeline::note_deadline(&mut output.report);
         }
     }
@@ -330,6 +327,21 @@ fn deadline_elapsed(policy: &CompressionPolicy, start: Instant) -> bool {
     policy
         .deadline_ms
         .is_some_and(|ms| start.elapsed() >= Duration::from_millis(ms))
+}
+
+fn candidate_count(
+    estimator: &dyn TokenEstimator,
+    policy: &CompressionPolicy,
+    start: Instant,
+    bytes: &[u8],
+) -> Option<usize> {
+    if policy.deadline_ms.is_none() {
+        return Some(estimator.count_bytes(bytes));
+    }
+    let mut expired = || deadline_elapsed(policy, start);
+    estimator
+        .count_bytes_until(bytes, &mut expired)
+        .filter(|_| !expired())
 }
 
 #[derive(Deserialize)]
@@ -421,9 +433,10 @@ pub fn compress_observations_in_session(
         ObservationScope {
             start: Instant::now(),
             receipts: &mut UnitReceipts::default(),
-            estimator: None,
+            known_baseline: None,
         },
     )
+    .map(|(outcome, _)| outcome)
 }
 
 /// Like [`compress_observations_in_session`], but also measures selected wire spans for a receipt.
@@ -450,7 +463,7 @@ pub fn compress_observations_with_receipts(
         route: Some(route),
         ..Default::default()
     };
-    let outcome = observe_since(
+    let (outcome, _) = observe_since(
         format,
         payload,
         policy,
@@ -459,7 +472,7 @@ pub fn compress_observations_with_receipts(
         ObservationScope {
             start: Instant::now(),
             receipts: &mut receipts,
-            estimator: None,
+            known_baseline: None,
         },
     )?;
     if !outcome.disposition.is_compressed() {
@@ -484,7 +497,7 @@ pub fn compress_observations_with_receipts(
 struct ObservationScope<'a> {
     start: Instant,
     receipts: &'a mut UnitReceipts,
-    estimator: Option<&'a dyn TokenEstimator>,
+    known_baseline: Option<(&'a dyn TokenEstimator, usize)>,
 }
 
 fn observe_since(
@@ -496,17 +509,32 @@ fn observe_since(
     ObservationScope {
         start,
         receipts,
-        estimator,
+        known_baseline,
     }: ObservationScope<'_>,
-) -> Result<ObservationOutcome, TokenFoldError> {
+) -> Result<(ObservationOutcome, Option<usize>), TokenFoldError> {
     let expired = || deadline_elapsed(compression, start);
     let original_bytes = payload.len();
-    let keep = |disposition: Disposition| ObservationOutcome {
-        bytes: payload.to_vec(),
-        disposition,
-        compressed_results: 0,
-        original_bytes,
-        compressed_bytes: original_bytes,
+    let keep = |disposition: Disposition| {
+        (
+            ObservationOutcome {
+                bytes: payload.to_vec(),
+                disposition,
+                compressed_results: 0,
+                original_bytes,
+                compressed_bytes: original_bytes,
+            },
+            None,
+        )
+    };
+    let uncounted = || {
+        if expired() {
+            keep(Disposition::Deadline)
+        } else {
+            keep(Disposition::KeptBaseline {
+                reason: "could not verify envelope token count within the bounded work policy"
+                    .into(),
+            })
+        }
     };
 
     if !policy.enabled {
@@ -533,13 +561,15 @@ fn observe_since(
         AdapterFormat::AnthropicMessages => InputFormat::AnthropicJson,
         _ => InputFormat::Json,
     };
-    let model = if estimator.is_none() {
+    let model = if known_baseline.is_none() {
         tokenfold_core::models::model_for_request(model_format, payload)?
     } else {
         None
     };
     let selected = token_estimator::for_model(model);
-    let estimator = estimator.unwrap_or(&selected);
+    let estimator =
+        known_baseline.map_or(&selected as &dyn TokenEstimator, |(estimator, _)| estimator);
+    let count = |bytes: &[u8]| candidate_count(estimator, compression, start, bytes);
     let reserved_target = model.and_then(|model| model.reserved_input_target(compression));
     if reserved_target == Some(0) {
         return Ok(keep(Disposition::KeptBaseline {
@@ -547,10 +577,9 @@ fn observe_since(
         }));
     }
     let reserved_before = if let Some(target) = reserved_target {
-        let tokens = estimator.count_bytes(payload);
-        if expired() {
-            return Ok(keep(Disposition::Deadline));
-        }
+        let Some(tokens) = count(payload) else {
+            return Ok(uncounted());
+        };
         if tokens <= target {
             return Ok(keep(Disposition::KeptBaseline {
                 reason: "reserved input target already met".into(),
@@ -562,7 +591,7 @@ fn observe_since(
     };
     let minimum = compression.thresholds.min_unit_tokens;
     let skip = |content: &str| {
-        (minimum != 0 && estimator.count_bytes(content.as_bytes()) < minimum)
+        (minimum != 0 && count(content.as_bytes()).is_none_or(|tokens| tokens < minimum))
             || match session {
                 Some((ledger, Some(id))) => ledger.is_committed(Some(id), content, Instant::now()),
                 _ => false,
@@ -703,21 +732,20 @@ fn observe_since(
                     ),
                 }));
             }
-            if model.is_some() {
-                let before = reserved_before.unwrap_or_else(|| estimator.count_bytes(payload));
-                if expired() {
-                    return Ok(keep(Disposition::Deadline));
-                }
-                let after = estimator.count_bytes(&candidate_bytes);
-                if expired() {
-                    return Ok(keep(Disposition::Deadline));
-                }
-                if after >= before {
-                    return Ok(keep(Disposition::KeptBaseline {
-                        reason: "assembled candidate does not reduce the configured token count"
-                            .into(),
-                    }));
-                }
+            let Some(before) = reserved_before
+                .or(known_baseline.map(|(_, tokens)| tokens))
+                .or_else(|| count(payload))
+            else {
+                return Ok(uncounted());
+            };
+            let Some(after) = count(&candidate_bytes) else {
+                return Ok(uncounted());
+            };
+            let require_savings = model.is_some() || known_baseline.is_some();
+            if after > before || (require_savings && after == before) {
+                return Ok(keep(Disposition::KeptBaseline {
+                    reason: "assembled candidate does not reduce the configured token count".into(),
+                }));
             }
             // Commit only what was actually emitted and verified, read back out of the
             // candidate the caller is about to forward -- never the input we were given.
@@ -729,13 +757,16 @@ fn observe_since(
                 }
                 ledger.commit(Some(id), &contents, Instant::now());
             }
-            Ok(ObservationOutcome {
-                bytes: candidate_bytes,
-                disposition: Disposition::Compressed,
-                compressed_results: tool_count,
-                original_bytes,
-                compressed_bytes,
-            })
+            Ok((
+                ObservationOutcome {
+                    bytes: candidate_bytes,
+                    disposition: Disposition::Compressed,
+                    compressed_results: tool_count,
+                    original_bytes,
+                    compressed_bytes,
+                },
+                Some(after),
+            ))
         }
         Err(reason) if reason == "deadline" => Ok(keep(Disposition::Deadline)),
         Err(reason) => Ok(keep(Disposition::KeptBaseline { reason })),
@@ -1092,18 +1123,29 @@ fn build_candidate(
         if let Some(unit_start) = unit_start
             && !result.as_ref().is_err_and(|reason| reason == "deadline")
             && !expired()
+            && receipts
+                .record(
+                    item,
+                    &candidate[candidate_start..],
+                    &result,
+                    unit_start.elapsed(),
+                    |bytes| candidate_count(estimator, policies.0, start, bytes),
+                )
+                .is_none()
         {
-            receipts.record(
-                item,
-                &candidate[candidate_start..],
-                &result,
-                unit_start.elapsed(),
-                estimator,
-            );
+            return Err(if expired() {
+                "deadline"
+            } else {
+                "could not verify unit receipt token count within the bounded work policy"
+            }
+            .into());
         }
         result?;
     }
 
+    if expired() {
+        return Err("deadline".into());
+    }
     candidate.extend_from_slice(&payload[cursor..]);
     if role_replacements.is_empty() {
         verify_shape_parity(format, payload, &candidate)
@@ -1934,6 +1976,154 @@ mod tests {
             &compression_policy(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn uncounted_provider_envelope_keeps_baseline_without_session_commit() {
+        let compression = CompressionPolicy::builder()
+            .deadline_ms(1000)
+            .build()
+            .unwrap();
+        let content =
+            serde_json::to_string_pretty(&vec![json!({"id":123,"state":"ready"}); 24]).unwrap();
+        for model in [Some("gpt-4o-2024-08-06"), None] {
+            let mut body = chat_with_results(vec![content.clone()]);
+            if let Some(model) = model {
+                body["model"] = json!(model);
+            } else {
+                body.as_object_mut().unwrap().remove("model");
+            }
+            let original = serde_json::to_vec(&body).unwrap();
+            let control = compress_observations(
+                AdapterFormat::OpenAiChat,
+                &original,
+                &enabled(),
+                &compression,
+            )
+            .unwrap();
+            assert!(
+                control.disposition.is_compressed(),
+                "bounded positive control, {model:?}"
+            );
+            let estimator = configured_estimator();
+            assert!(estimator.count_bytes(&control.bytes) <= estimator.count_bytes(&original));
+
+            // This unrelated field stays byte-exact but has no safe split for optional counting.
+            body["metadata"] = json!({"tag":"x".repeat(768)});
+            let original = serde_json::to_vec(&body).unwrap();
+            let ledger = SessionLedger::new(Duration::from_secs(300), 8);
+            let report = compress_observations_with_receipts(
+                AdapterFormat::OpenAiChat,
+                &original,
+                &enabled(),
+                &compression,
+                Some((&ledger, Some("bounded-envelope"))),
+            )
+            .unwrap();
+            assert!(
+                matches!(report.outcome.disposition, Disposition::KeptBaseline { .. }),
+                "{model:?}: {:?}",
+                report.outcome.disposition
+            );
+            assert_eq!(report.outcome.bytes, original);
+            assert_eq!(report.reverted_units, 1);
+            assert!(report.units.iter().all(|unit| unit.lossless_proof.is_none()
+                && unit.sha256_before == unit.sha256_after
+                && unit.tokens_before == unit.tokens_after));
+            assert!(ledger.is_empty());
+        }
+    }
+
+    #[test]
+    fn uncounted_wire_receipt_prevents_observation_commitment() {
+        let content = serde_json::to_string_pretty(&vec!["ready"; 100]).unwrap();
+        let body = serde_json::to_vec(&chat_with_results(vec![content])).unwrap();
+        let control = compress_observations_with_receipts(
+            AdapterFormat::OpenAiChat,
+            &body,
+            &enabled(),
+            &compression_policy(),
+            None,
+        )
+        .unwrap();
+        assert!(control.outcome.disposition.is_compressed());
+        assert_eq!(control.units.len(), 1);
+        assert!(control.units[0].lossless_proof.is_some());
+        let compression = CompressionPolicy::builder()
+            .deadline_ms(1000)
+            .build()
+            .unwrap();
+        let ledger = SessionLedger::new(Duration::from_secs(300), 8);
+        let report = compress_observations_with_receipts(
+            AdapterFormat::OpenAiChat,
+            &body,
+            &enabled(),
+            &compression,
+            Some((&ledger, Some("bounded-wire"))),
+        )
+        .unwrap();
+        assert_eq!(
+            report.outcome.disposition,
+            Disposition::KeptBaseline {
+                reason: "could not verify unit receipt token count within the bounded work policy"
+                    .into()
+            }
+        );
+        assert_eq!(report.outcome.bytes, body);
+        assert!(report.units.is_empty());
+        assert!(ledger.is_empty());
+    }
+
+    #[test]
+    fn local_provider_receipt_uses_the_verified_envelope_count() {
+        let content =
+            serde_json::to_string_pretty(&vec![json!({"id":123,"state":"ready"}); 24]).unwrap();
+        let mut body = json!({"model":"gpt-4o-2024-08-06", "messages":[
+            {"role":"system", "content": content}, {"role":"user", "content":"keep this"},
+        ]});
+        let compression = CompressionPolicy::builder()
+            .role_policy(tokenfold_core::budget::RolePolicy {
+                compress_system: true,
+                ..Default::default()
+            })
+            .deadline_ms(1000)
+            .build()
+            .unwrap();
+        let input = serde_json::to_vec(&body).unwrap();
+        let estimator = configured_estimator();
+        let output = compress_local(
+            CompressionInput::openai_json(&input[..]),
+            &compression,
+            "cli",
+        )
+        .unwrap();
+        assert_ne!(output.bytes, input);
+        assert_eq!(output.report.original_tokens, estimator.count_bytes(&input));
+        assert_eq!(
+            output.report.compressed_tokens,
+            estimator.count_bytes(&output.bytes)
+        );
+        assert!(output.report.compressed_tokens < output.report.original_tokens);
+
+        body["metadata"] = json!({"tag":"x".repeat(768)});
+        let input = serde_json::to_vec(&body).unwrap();
+        let output = compress_local(
+            CompressionInput::openai_json(&input[..]),
+            &compression,
+            "cli",
+        )
+        .unwrap();
+        assert_eq!(output.bytes, input);
+        assert_eq!(
+            output.report.compressed_tokens,
+            estimator.count_bytes(&input)
+        );
+        assert!(
+            output.report.bypass.is_none(),
+            "no exact cut is not elapsed time"
+        );
+        assert_eq!(output.report.reverted_units, Some(1));
+        assert!(output.report.units[0].lossless_proof.is_none());
     }
 
     #[test]

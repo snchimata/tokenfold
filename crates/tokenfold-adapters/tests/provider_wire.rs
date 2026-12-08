@@ -5,6 +5,7 @@ use tokenfold_adapters::{
     observation::{Disposition, ObservationPolicy, compress_observations_with_receipts},
 };
 use tokenfold_core::retrieval_store::hex_sha256;
+use tokenfold_core::token_estimator::configured_estimator;
 use tokenfold_core::{CompressionPolicy, Representation};
 
 struct Fixture {
@@ -151,6 +152,12 @@ fn golden_and_seeded_provider_requests_change_only_the_receipted_unit_span() {
                 "{context}"
             );
             assert_eq!(report.outcome.bytes, expected.as_bytes(), "{context}");
+            let fallback = configured_estimator();
+            assert!(
+                fallback.count_bytes(&report.outcome.bytes)
+                    <= fallback.count_bytes(body.as_bytes()),
+                "{context}: assembled token count grew"
+            );
             assert!(
                 serde_json::from_slice::<Value>(&report.outcome.bytes).is_ok(),
                 "{context}"
