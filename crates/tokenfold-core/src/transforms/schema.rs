@@ -3,7 +3,7 @@
 //! and/or OpenAI-style tool/function definitions.
 //!
 //! It never drops required semantic information — `description`, `required`, `enum`, `type`,
-//! `default`, and `name` fields (and every other field) survive byte-for-byte. The only thing
+//! `default`, and `name` fields (and every other field) retain their parsed values. The only thing
 //! this transform ever shortens is illustrative `"examples"` arrays, which are truncated down
 //! to a configured maximum length wherever they appear in the document.
 
@@ -34,30 +34,53 @@ pub enum SchemaCompactionError {
 /// Returns [`SchemaCompactionError::Invalid`] if `input` is not valid JSON.
 pub fn compact_schema(input: &[u8], max_examples: usize) -> Result<Vec<u8>, SchemaCompactionError> {
     let mut value: Value = serde_json::from_slice(input)?;
-    shorten_examples(&mut value, max_examples);
+    shorten_examples(&mut value, max_examples, &mut || false);
     let bytes = serde_json::to_vec(&value)?;
     Ok(bytes)
+}
+
+pub(crate) fn compact_schema_checked(
+    input: &[u8],
+    max_examples: usize,
+    mut expired: impl FnMut() -> bool,
+) -> Result<Option<Vec<u8>>, SchemaCompactionError> {
+    let Some(mut value) = super::json::parse_json_checked(input, &mut expired)? else {
+        return Ok(None);
+    };
+    if !shorten_examples(&mut value, max_examples, &mut expired) {
+        return Ok(None);
+    }
+    Ok(super::json::write_json_checked(&value, expired)?)
 }
 
 /// Recursively walks `value`, truncating any `"examples"` array (on any object, at any depth)
 /// to `max_examples` elements. Objects without an `"examples"` key, and every scalar
 /// (string/number/bool/null), are left untouched.
-fn shorten_examples(value: &mut Value, max_examples: usize) {
+fn shorten_examples(
+    value: &mut Value,
+    max_examples: usize,
+    expired: &mut impl FnMut() -> bool,
+) -> bool {
+    if expired() {
+        return false;
+    }
     match value {
         Value::Object(map) => {
             if let Some(Value::Array(examples)) = map.get_mut("examples") {
-                examples.truncate(max_examples);
+                while examples.len() > max_examples {
+                    if expired() {
+                        return false;
+                    }
+                    examples.pop();
+                }
             }
-            for v in map.values_mut() {
-                shorten_examples(v, max_examples);
-            }
+            map.values_mut()
+                .all(|child| shorten_examples(child, max_examples, expired))
         }
-        Value::Array(arr) => {
-            for v in arr.iter_mut() {
-                shorten_examples(v, max_examples);
-            }
-        }
-        Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Null => {}
+        Value::Array(arr) => arr
+            .iter_mut()
+            .all(|child| shorten_examples(child, max_examples, expired)),
+        Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Null => true,
     }
 }
 
@@ -65,6 +88,34 @@ fn shorten_examples(value: &mut Value, max_examples: usize) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn checked_compaction_matches_the_unbounded_cap_or_returns_no_bytes() {
+        let input = br#"{"examples":[{"examples":["keep","drop"]},{"name":"also dropped"}],"required":["preserve"]}"#;
+        let mut polls = 0usize;
+        let compact = compact_schema_checked(input, 1, || {
+            polls += 1;
+            false
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(compact, compact_schema(input, 1).unwrap());
+        assert_eq!(
+            compact,
+            br#"{"examples":[{"examples":["keep"]}],"required":["preserve"]}"#
+        );
+        for cutoff in 1..=polls {
+            let mut remaining = cutoff;
+            assert!(
+                compact_schema_checked(input, 1, || {
+                    remaining = remaining.saturating_sub(1);
+                    remaining == 0
+                })
+                .unwrap()
+                .is_none()
+            );
+        }
+    }
 
     #[test]
     fn description_field_preserved_byte_for_byte() {

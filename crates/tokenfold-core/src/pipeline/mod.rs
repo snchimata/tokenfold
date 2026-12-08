@@ -1332,7 +1332,13 @@ fn apply_single_transform(
             // ponytail: a fixed example cap for now; per-preset example counts are a future
             // config knob (schema compaction only requires the kept-example count be
             // controlled by preset config, not that distinct values ship per preset yet).
-            transforms::schema::compact_schema(bytes, 1).map_err(|e| e.to_string())
+            if deadline.clock.is_some() {
+                transforms::schema::compact_schema_checked(bytes, 1, deadline.json_tree_expired())
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "compression deadline reached".into())
+            } else {
+                transforms::schema::compact_schema(bytes, 1).map_err(|e| e.to_string())
+            }
         }
         TransformId::LogFieldFold => {
             let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
@@ -1907,10 +1913,16 @@ fn validate_safety(
                 InputFormat::OpenAiJson | InputFormat::AnthropicJson | InputFormat::Json
             );
             if is_json_format {
-                if !safety::json_still_valid(after) {
-                    return false;
-                }
-                if !safety::json_key_order_preserved(before, after) {
+                let preserved = if deadline.clock.is_some() {
+                    safety::json_key_order_preserved_checked(
+                        before,
+                        after,
+                        deadline.json_tree_expired(),
+                    )
+                } else {
+                    safety::json_key_order_preserved(before, after)
+                };
+                if !preserved {
                     return false;
                 }
             }
@@ -1924,7 +1936,11 @@ fn validate_safety(
         }
         TransformId::LogCompaction | TransformId::DiffCompaction => {}
     }
-    safety::protected_segments_present(protected, after)
+    if deadline.clock.is_some() {
+        safety::protected_segments_present_checked(protected, after, || deadline.expired())
+    } else {
+        safety::protected_segments_present(protected, after)
+    }
 }
 
 fn skipped(entry: &ModeEntry, tokens: usize, reason: SkippedReason) -> TransformReport {

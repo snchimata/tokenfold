@@ -50,6 +50,8 @@
   last verified bytes instead of adopting an unverified frame.
 - Stop legacy JSON dictionary generation and verification at the optional work
   deadline, without changing the stored dictionary format.
+- Bound opt-in schema compaction and candidate safety checks with the optional
+  work deadline, keeping the last verified provider request on cancellation.
 - Reuse exact counting fragments before JSON backslash escapes in varied provider requests.
 - Report the producing strategy and version on successful retrieval of reversible pruning
   and wrap originals, without changing marker syntax or the CLI's restored bytes.

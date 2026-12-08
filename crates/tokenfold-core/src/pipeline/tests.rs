@@ -824,6 +824,72 @@ fn json_minify_proof_rejects_deleting_duplicate_literals_and_rewriting_escapes()
 }
 
 #[test]
+fn expired_schema_compaction_proof_rejects_a_valid_candidate() {
+    let before = br#"{"messages":[{"role":"system","content":"keep this"}],"tools":[{"name":"search","examples":["keep","drop"]}]}"#;
+    let after = transforms::schema::compact_schema(before, 1).unwrap();
+    let protected = [b"keep this".to_vec()];
+    for (limit, expected) in [(None, true), (Some(1000), true), (Some(0), false)] {
+        assert_eq!(
+            validate_safety(
+                TransformId::SchemaCompaction,
+                InputFormat::OpenAiJson,
+                before,
+                &after,
+                &protected,
+                &Deadline::new(limit, None),
+                None,
+            ),
+            expected
+        );
+    }
+}
+
+#[test]
+#[ignore = "wall-clock qualification; run serially on a quiet host"]
+fn running_json_schema_deadline_bounds_generation_and_proof() {
+    let row = r#"{"name":"inventory_lookup","input_schema":{"type":"string","examples":["current","historical inventory result with notes"]}}"#;
+    let rows = format!("{row},").repeat(42_000);
+    let before = format!(
+        r#"{{"messages":[{{"role":"system","content":"protected request prefix"}}],"tools":[{rows}{row}]}}"#
+    );
+    let after = transforms::schema::compact_schema(before.as_bytes(), 1).unwrap();
+    let protected = [b"protected request prefix".to_vec()];
+    let mut measurements = Vec::new();
+    for _ in 0..3 {
+        let start = Instant::now();
+        let deadline = Deadline::new(Some(25), Some(start));
+        let safe = validate_safety(
+            TransformId::SchemaCompaction,
+            InputFormat::OpenAiJson,
+            before.as_bytes(),
+            &after,
+            &protected,
+            &deadline,
+            None,
+        );
+        let elapsed = start.elapsed();
+        let expired = deadline.expired();
+        eprintln!("schema proof: {elapsed:?}, expired={expired}, approved={safe}");
+        measurements.push((elapsed, expired, safe));
+    }
+    assert_stage_deadline(
+        before.as_bytes(),
+        InputFormat::OpenAiJson,
+        &[TransformId::SchemaCompaction],
+    );
+    for (elapsed, expired, safe) in measurements {
+        assert!(
+            elapsed <= Duration::from_micros(27_500),
+            "schema proof exceeded 25 ms +10%: {elapsed:?}"
+        );
+        assert!(
+            !expired || !safe,
+            "expired schema proof approved a candidate"
+        );
+    }
+}
+
+#[test]
 fn expired_dictionary_proof_does_not_authorize_a_valid_frame() {
     let before = br#"["a repeated string that fits in the legacy dictionary","a repeated string that fits in the legacy dictionary"]"#;
     let after = transforms::json_dict::dict_json(before).unwrap();

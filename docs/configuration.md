@@ -96,6 +96,8 @@ Column folding and its round-trip check can stop early to leave time to discard
 unfinished JSON trees. A canceled check cannot approve the folded output.
 The legacy JSON dictionary encoder and verifier also stop on the same deadline
 when an older caller enables them.
+Opt-in schema compaction and its key-order and protected-byte checks stop on
+the same deadline. Incomplete checks retain the last verified request.
 On provider forwarding, one compression clock covers request-shape inspection
 and the observation adapter's envelope and requested receipt counts. Expiry
 still permits mandatory redaction. An unverified rewrite is not sent or

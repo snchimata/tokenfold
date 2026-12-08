@@ -11,6 +11,8 @@ use serde::{
 use serde_json::{Map, Value};
 use std::fmt;
 
+const PROOF_CHUNK_BYTES: usize = 4096;
+
 /// Parses JSON without discarding duplicate object keys, including escaped spellings.
 /// Use for fidelity checks where the last-key-wins behavior of Value alone is not safe.
 pub fn parse_unambiguous_json(bytes: &[u8]) -> serde_json::Result<Value> {
@@ -96,7 +98,22 @@ pub fn json_key_order_preserved(before: &[u8], after: &[u8]) -> bool {
     ) else {
         return false;
     };
-    key_order_matches(&before_value, &after_value)
+    key_order_matches(&before_value, &after_value, &mut || false)
+}
+
+pub(crate) fn json_key_order_preserved_checked(
+    before: &[u8],
+    after: &[u8],
+    mut expired: impl FnMut() -> bool,
+) -> bool {
+    use crate::transforms::json::parse_json_checked;
+    let Ok(Some(before)) = parse_json_checked(before, &mut expired) else {
+        return false;
+    };
+    let Ok(Some(after)) = parse_json_checked(after, &mut expired) else {
+        return false;
+    };
+    key_order_matches(&before, &after, &mut expired)
 }
 
 /// Verify that minification of already validated JSON removed only whitespace outside strings.
@@ -109,7 +126,7 @@ pub(crate) fn validated_json_matches_minified(
     let mut candidate = after.iter().copied();
     let mut quoted = false;
     let mut escaped = false;
-    for chunk in before.chunks(4096) {
+    for chunk in before.chunks(PROOF_CHUNK_BYTES) {
         if expired() {
             return false;
         }
@@ -131,28 +148,40 @@ pub(crate) fn validated_json_matches_minified(
     !expired() && !quoted && candidate.next().is_none()
 }
 
-fn key_order_matches(before: &Value, after: &Value) -> bool {
+fn key_order_matches(before: &Value, after: &Value, expired: &mut impl FnMut() -> bool) -> bool {
     let mut before_keys = Vec::new();
     let mut after_keys = Vec::new();
-    collect_key_order(before, &mut before_keys);
-    collect_key_order(after, &mut after_keys);
-    before_keys == after_keys
+    collect_key_order(before, &mut before_keys, expired)
+        && collect_key_order(after, &mut after_keys, expired)
+        && before_keys.len() == after_keys.len()
+        && before_keys.iter().zip(after_keys).all(|(left, right)| {
+            left.len() == right.len()
+                && left
+                    .as_bytes()
+                    .chunks(PROOF_CHUNK_BYTES)
+                    .zip(right.as_bytes().chunks(PROOF_CHUNK_BYTES))
+                    .all(|(a, b)| !expired() && a == b)
+        })
+        && !expired()
 }
 
-fn collect_key_order(value: &Value, out: &mut Vec<String>) {
+fn collect_key_order<'a>(
+    value: &'a Value,
+    out: &mut Vec<&'a str>,
+    expired: &mut impl FnMut() -> bool,
+) -> bool {
+    if expired() {
+        return false;
+    }
     match value {
-        Value::Object(map) => {
-            for (key, nested) in map {
-                out.push(key.clone());
-                collect_key_order(nested, out);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                collect_key_order(item, out);
-            }
-        }
-        _ => {}
+        Value::Object(map) => map.iter().all(|(key, child)| {
+            out.push(key);
+            collect_key_order(child, out, expired)
+        }),
+        Value::Array(items) => items
+            .iter()
+            .all(|item| collect_key_order(item, out, expired)),
+        _ => true,
     }
 }
 
@@ -164,6 +193,40 @@ pub fn protected_segments_present(segments: &[Vec<u8>], output: &[u8]) -> bool {
     segments
         .iter()
         .all(|segment| contains_subslice(output, segment))
+}
+
+pub(crate) fn protected_segments_present_checked(
+    segments: &[Vec<u8>],
+    output: &[u8],
+    mut expired: impl FnMut() -> bool,
+) -> bool {
+    for needle in segments {
+        if expired() {
+            return false;
+        }
+        if needle.is_empty() {
+            continue;
+        }
+        let mut found = false;
+        for (offset, window) in output.windows(needle.len()).enumerate() {
+            if offset.is_multiple_of(PROOF_CHUNK_BYTES) && expired() {
+                return false;
+            }
+            if window[0] == needle[0]
+                && window
+                    .chunks(PROOF_CHUNK_BYTES)
+                    .zip(needle.chunks(PROOF_CHUNK_BYTES))
+                    .all(|(a, b)| !expired() && a == b)
+            {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    !expired()
 }
 
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
@@ -188,6 +251,75 @@ pub fn no_redaction_bypass(redacted_output: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_key_order_proof_requires_complete_matching_keys() {
+        let before = br#"{"tools":[{"name":"search","examples":["keep","drop"]}],"model":"demo"}"#;
+        let after = br#"{"tools":[{"name":"search","examples":["keep"]}],"model":"demo"}"#;
+        let reordered = br#"{"model":"demo","tools":[{"name":"search","examples":["keep"]}]}"#;
+        assert!(!json_key_order_preserved_checked(before, reordered, || {
+            false
+        }));
+        assert!(!json_key_order_preserved_checked(
+            before,
+            b"not JSON",
+            || false
+        ));
+        let mut polls = 0usize;
+        assert!(json_key_order_preserved_checked(before, after, || {
+            polls += 1;
+            false
+        }));
+        for cutoff in 1..=polls {
+            let mut remaining = cutoff;
+            assert!(!json_key_order_preserved_checked(before, after, || {
+                remaining = remaining.saturating_sub(1);
+                remaining == 0
+            }));
+        }
+    }
+
+    #[test]
+    fn checked_protected_byte_proof_can_cancel_search_and_long_match() {
+        let needle = b"protected suffix".to_vec();
+        let mut output = vec![b'x'; 3 * PROOF_CHUNK_BYTES];
+        assert!(!protected_segments_present_checked(
+            std::slice::from_ref(&needle),
+            &output,
+            || false
+        ));
+        output.extend_from_slice(&needle);
+        assert!(protected_segments_present_checked(
+            std::slice::from_ref(&needle),
+            &output,
+            || false
+        ));
+        let mut polls = 0;
+        assert!(!protected_segments_present_checked(
+            &[needle],
+            &output,
+            || {
+                polls += 1;
+                polls >= 3
+            }
+        ));
+
+        let literal = vec![b'a'; 2 * PROOF_CHUNK_BYTES];
+        let mut polls = 0;
+        assert!(!protected_segments_present_checked(
+            std::slice::from_ref(&literal),
+            &literal,
+            || {
+                polls += 1;
+                polls >= 4
+            }
+        ));
+        assert!(protected_segments_present_checked(
+            std::slice::from_ref(&literal),
+            &literal,
+            || false
+        ));
+    }
 
     #[test]
     fn json_literal_proof_keeps_escape_state_at_chunk_boundary() {
