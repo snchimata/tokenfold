@@ -1057,7 +1057,7 @@ fn read_all_metadata(root: &Path) -> Result<Vec<(PathBuf, EntryMeta)>, TokenFold
     Ok(out)
 }
 
-fn validate_store_input(bytes: &[u8], namespace: &str) -> Result<(), TokenFoldError> {
+pub(crate) fn validate_store_input(bytes: &[u8], namespace: &str) -> Result<(), TokenFoldError> {
     if redaction::contains_secret(bytes) {
         return Err(TokenFoldError::SafetyViolation(
             "refusing to persist bytes that match a secret-redaction pattern".to_string(),

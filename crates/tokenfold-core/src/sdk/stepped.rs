@@ -154,6 +154,7 @@ impl PrepareSession {
                 if count.tokens.is_some()
                     && draft.candidate.is_some()
                     && !expired(draft, self.start)
+                    && !reversible_target_met(draft, count)
                 {
                     Phase::Candidate(count)
                 } else {
@@ -188,8 +189,13 @@ impl PrepareSession {
             let mut actual = before;
             let reason = if timed_out {
                 Some("deadline")
+            } else if reversible_target_met(&draft, before) {
+                Some("target_already_met")
             } else if draft.mode == SupportMode::Optimize && draft.candidate.is_some() {
                 match verified {
+                    Some((b, a, _)) if a == b && draft.publication.is_some() => {
+                        Some("no_verified_savings")
+                    }
                     Some((b, a, count)) if a <= b => {
                         actual = count;
                         None
@@ -224,10 +230,19 @@ impl PrepareSession {
                 require_target: draft.policy.require_target,
                 would_save,
             });
-            draft.finish()
+            super::finish(draft)
         });
         super::serialize_reply(result).map_err(|_| PROTOCOL)
     }
+}
+
+fn reversible_target_met(draft: &Draft, count: TokenCount) -> bool {
+    draft.publication.is_some()
+        && count.basis == CountBasis::Exact
+        && count
+            .tokens
+            .zip(draft.policy.target_tokens)
+            .is_some_and(|(tokens, target)| tokens <= target as u64)
 }
 
 fn expired(draft: &Draft, start: Instant) -> bool {

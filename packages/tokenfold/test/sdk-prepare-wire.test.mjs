@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import * as tf from '../dist/index.js';
 import { native } from '../dist/native.js';
@@ -84,4 +86,23 @@ test('private restore refuses oversized expansion without output', async () => {
   assert.deepEqual(Object.keys(reply), ['error']);
   assert.equal(reply.error.code, 'too_large');
   assert.equal(reply.error.class, 'refused_error');
+});
+
+test('private reversible prepare publishes restorable markers', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tokenfold-native-reversible-'));
+  try {
+    const detail = JSON.stringify('Keep the entire original record. '.repeat(24));
+    const rows = Array.from({length: 20}, (_, i) =>
+      `{"id":${18446744073709551615n - BigInt(i)},"detail":${detail}}`);
+    const text = `{"rows":[${rows.join(',')}]}`;
+    const store = {namespace: 'sdk', data_dir: dataDir};
+    const decision = JSON.parse(await native()._sdkPrepareJson(JSON.stringify({
+      input: {kind: 'text', text}, store, options: {fidelity: 'reversible', policy: {keep_ratio: 0.4}},
+    })));
+    assert.ok(decision.receipt.retrieval.marker_count > 1);
+    const restored = await native()._sdkRestoreJson(JSON.stringify({text: decision.output, store}));
+    assert.deepEqual(JSON.parse(restored), {output: text});
+  } finally {
+    rmSync(dataDir, {recursive: true});
+  }
 });

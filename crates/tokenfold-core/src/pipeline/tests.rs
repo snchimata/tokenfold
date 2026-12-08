@@ -255,7 +255,7 @@ fn exact_budget_pressure_uses_reversible_storage_only_after_a_lossless_miss() {
         reversible.report.budget.unwrap().achieved_tokens,
         count(&reversible.bytes)
     );
-    let store = RetrievalStore::filesystem(&root);
+    let store = crate::retrieval_store::RetrievalStore::filesystem(&root);
     let restored = resolve_markers(&reversible.bytes, Some(&store), "default", &[], None).unwrap();
     assert_eq!(root.canonicalize().unwrap().parent(), Some(temp.as_path()));
     std::fs::remove_dir_all(root).unwrap();
@@ -386,6 +386,7 @@ fn optional_prune_cannot_publish_a_byte_growing_marker_candidate() {
         &mut pruning,
         None,
         &Deadline::new(None, None),
+        None,
     )
     .unwrap();
     let published = root.exists();
@@ -448,6 +449,7 @@ fn optional_prune_rechecks_byte_size_after_restoring_refused_items() {
         &mut pruning,
         None,
         &Deadline::new(None, None),
+        None,
     )
     .unwrap();
     assert_eq!(report.status, TransformStatus::RolledBack);

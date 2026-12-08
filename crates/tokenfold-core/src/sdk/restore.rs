@@ -9,7 +9,7 @@ use crate::retrieval_store::{RetrievalOutcome, RetrievalStore, resolve_markers};
 use crate::transforms::{json_dict, json_fold, log_fold};
 
 // Bound compressed input, cumulative store reads, and each representation on restore.
-const MAX_RESTORE_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_RESTORE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,9 +20,27 @@ struct Call {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StoreOptions {
+pub(super) struct StoreOptions {
     namespace: Option<String>,
     data_dir: Option<PathBuf>,
+}
+
+impl StoreOptions {
+    pub(super) fn resolve(self) -> Result<(String, RetrievalStore), Code> {
+        let namespace = self.namespace.unwrap_or_else(|| "default".to_owned());
+        if !matches!(Path::new(&namespace).components().next(),
+            Some(Component::Normal(name)) if name == namespace.as_str())
+            || namespace.contains(['/', '\\', '\0', ':'])
+        {
+            return Err(Code::BadOption);
+        }
+        let store = match self.data_dir {
+            Some(dir) if dir.is_absolute() => RetrievalStore::filesystem(dir.join("retrieve")),
+            Some(_) => return Err(Code::BadOption),
+            None => RetrievalStore::default_filesystem(),
+        };
+        Ok((namespace, store))
+    }
 }
 
 #[derive(Serialize)]
@@ -46,30 +64,18 @@ fn restore(Call { text, store }: Call) -> Result<Restored, Code> {
     if text.len() > MAX_RESTORE_BYTES {
         return Err(Code::TooLarge);
     }
-    let namespace = store
-        .as_ref()
-        .and_then(|config| config.namespace.as_deref())
-        .unwrap_or("default");
-    if !matches!(Path::new(namespace).components().next(),
-        Some(Component::Normal(name)) if name == namespace)
-        || namespace.contains(['/', '\\', '\0', ':'])
-    {
-        return Err(Code::BadOption);
-    }
-    let store = match &store {
-        None => None,
-        Some(config) => Some(match &config.data_dir {
-            Some(dir) if dir.is_absolute() => RetrievalStore::filesystem(dir.join("retrieve")),
-            Some(_) => return Err(Code::BadOption),
-            None => RetrievalStore::default_filesystem(),
-        }),
+    let (namespace, store) = match store {
+        Some(config) => {
+            let (namespace, store) = config.resolve()?;
+            (namespace, Some(store))
+        }
+        None => ("default".to_owned(), None),
     };
-    let authorized = [namespace.to_owned()];
     let result = resolve_markers(
         text.as_bytes(),
         store.as_ref(),
-        namespace,
-        &authorized,
+        &namespace,
+        std::slice::from_ref(&namespace),
         Some(MAX_RESTORE_BYTES),
     )
     .map_err(|error| match error {

@@ -67,3 +67,16 @@ def test_private_restore_refuses_oversized_expansion_without_output():
     assert set(actual) == {"error"}
     assert actual["error"]["code"] == "too_large"
     assert actual["error"]["class"] == "refused_error"
+
+
+def test_private_reversible_prepare_publishes_restorable_markers(tmp_path):
+    original = json.dumps({"rows": [{"id": (1 << 64) - 1 - i,
+                                    "detail": "Keep the entire original record. " * 24}
+                                   for i in range(20)]}, separators=(",", ":"))
+    store = dict(namespace="sdk", data_dir=str(tmp_path))
+    call = dict(input=dict(kind="text", text=original), store=store,
+                options=dict(fidelity="reversible", policy=dict(keep_ratio=0.4)))
+    decision = json.loads(_native._sdk_prepare_json(json.dumps(call)))
+    assert decision["receipt"]["retrieval"]["marker_count"] > 1
+    assert json.loads(_native._sdk_restore_json(json.dumps(
+        dict(text=decision["output"], store=store)))) == {"output": original}

@@ -1,12 +1,18 @@
 //! Internal native wire contract for 0.7 bindings. The Fit API remains independent.
 
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 
 use crate::report::{
-    BudgetReport, BypassReport, CompressionReport, EstimatorInfo, SupportMode, UnitReport,
+    BudgetReport, BypassReport, CompressionReport, EstimatorInfo, RetrievalReport, SupportMode,
+    UnitReport,
 };
+use crate::retrieval_store::{DEFAULT_TTL_SECONDS, RetrievalStore, RetrievalStrategy};
+use crate::transforms::json_prune;
 use crate::{
-    CompressionInput, CompressionOutput, CompressionPolicy, Fidelity, InputFormat, Representation,
+    CompressionInput, CompressionOutput, CompressionPolicy, Fidelity, InputFormat, PruningPolicy,
+    Representation,
 };
 
 mod restore;
@@ -20,6 +26,7 @@ struct PrepareCall {
     input: PrepareInput,
     #[serde(default)]
     options: PrepareOptions,
+    store: Option<restore::StoreOptions>,
 }
 
 #[derive(Deserialize)]
@@ -42,6 +49,7 @@ enum Format {
 #[serde(default, deny_unknown_fields)]
 struct PreparePolicy {
     deadline_ms: Option<u64>,
+    keep_ratio: Option<f64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -151,7 +159,7 @@ pub fn prepare_json(wire: &str) -> serde_json::Result<String> {
         serde_json::from_str(wire)
             .map_err(|_| ErrorData::new(Code::BadOption))
             .and_then(|call| prepare(call, false))
-            .and_then(Draft::finish),
+            .and_then(finish),
     )
 }
 
@@ -181,12 +189,15 @@ fn effective_mode(requested: SupportMode) -> (SupportMode, bool) {
 fn prepare_policy(
     options: &PrepareOptions,
     mode: SupportMode,
+    namespace: Option<&str>,
 ) -> Result<CompressionPolicy, ErrorData> {
     let bad_option = |_| ErrorData::new(Code::BadOption);
     match options.fidelity {
-        Fidelity::Lossless => {}
-        Fidelity::Reversible => return Err(ErrorData::new(Code::NeedsStore)),
+        Fidelity::Reversible if namespace.is_none() => {
+            return Err(ErrorData::new(Code::NeedsStore));
+        }
         Fidelity::Lossy => return Err(ErrorData::new(Code::BadOption)),
+        _ => {}
     }
     let mut builder = CompressionPolicy::builder()
         .fidelity(options.fidelity)
@@ -201,6 +212,19 @@ fn prepare_policy(
     }
     if let Some(deadline) = options.policy.deadline_ms {
         builder = builder.deadline_ms(deadline);
+    }
+    if options.fidelity == Fidelity::Reversible
+        && let Some(namespace) = namespace
+    {
+        builder = builder.retrieval_namespace(namespace);
+        if options.target_tokens.is_some() || options.policy.keep_ratio.is_some() {
+            builder = builder.pruning(PruningPolicy {
+                keep_ratio: options.policy.keep_ratio,
+                retrieval_namespace: None,
+                preserve_paths: Vec::new(),
+                retrieval_store: None,
+            });
+        }
     }
     if let Some(allowed) = &options.compressors {
         builder = builder.restrict_compressors(allowed).map_err(bad_option)?;
@@ -219,32 +243,81 @@ struct Draft {
     mode: SupportMode,
     policy: CompressionPolicy,
     report: CompressionReport,
+    publication: Option<Publication>,
 }
 
-impl Draft {
-    fn finish(self) -> Result<Decision, ErrorData> {
-        let Self {
-            text,
-            candidate,
-            kind,
-            mode,
-            policy,
-            report,
-            ..
-        } = self;
-        let rendered = if mode == SupportMode::Optimize {
-            candidate
-        } else {
-            None
+struct Publication {
+    originals: Vec<json_prune::DroppedItem>,
+    store: RetrievalStore,
+    start: Instant,
+}
+
+impl Publication {
+    fn publish(
+        self,
+        policy: &CompressionPolicy,
+        report: &mut CompressionReport,
+    ) -> Result<(), &'static str> {
+        let expired = || {
+            policy
+                .deadline_ms
+                .is_some_and(|ms| self.start.elapsed() >= Duration::from_millis(ms))
         };
-        finish(text, rendered, kind, mode, &policy, report)
+        let ttl = DEFAULT_TTL_SECONDS;
+        let entries: Vec<_> = self
+            .originals
+            .iter()
+            .map(|item| {
+                (
+                    item.bytes.as_slice(),
+                    policy.retrieval_namespace.as_str(),
+                    Some(ttl),
+                )
+            })
+            .collect();
+        let strategy =
+            RetrievalStrategy::new(json_prune::TRANSFORM_ID, json_prune::TRANSFORM_VERSION);
+        match self
+            .store
+            .store_batch_with_strategy_until(&entries, None, Some(&strategy), expired)
+        {
+            Ok(Some(_)) => {
+                report.retrieval = Some(RetrievalReport {
+                    store_namespace: policy.retrieval_namespace.clone(),
+                    hash_algorithm: "sha256".into(),
+                    marker_count: entries.len(),
+                    ttl_seconds: Some(ttl),
+                    persisted_original_bytes: entries.iter().map(|(bytes, _, _)| bytes.len()).sum(),
+                    skipped_original_bytes: 0,
+                });
+                if let Some(pruning) = &mut report.pruning {
+                    pruning.evidence_refs = entries.len();
+                }
+                Ok(())
+            }
+            Ok(None) => Err("deadline"),
+            Err(_) => Err("store_unavailable"),
+        }
     }
 }
 
 fn prepare(call: PrepareCall, stepped: bool) -> Result<Draft, ErrorData> {
-    let PrepareCall { input, options } = call;
+    let start = Instant::now();
+    let PrepareCall {
+        input,
+        options,
+        store,
+    } = call;
     let (mode, off) = effective_mode(options.mode);
-    let policy = prepare_policy(&options, mode)?;
+    let store = store
+        .map(restore::StoreOptions::resolve)
+        .transpose()
+        .map_err(ErrorData::new)?;
+    let policy = prepare_policy(
+        &options,
+        mode,
+        store.as_ref().map(|(namespace, _)| namespace.as_str()),
+    )?;
     let (text, typed) = match input {
         PrepareInput::Text { text } => (text, false),
         PrepareInput::Json { value } => {
@@ -267,7 +340,20 @@ fn prepare(call: PrepareCall, stepped: bool) -> Result<Draft, ErrorData> {
             kind => (kind.to_string(), InputFormat::PlainText),
         },
     };
-    let (rendered, report) = if mode == SupportMode::Passthrough {
+    let reversible_skip =
+        if mode != SupportMode::Passthrough && options.fidelity == Fidelity::Reversible {
+            if text.len() > restore::MAX_RESTORE_BYTES {
+                Some("restore_limit")
+            } else if crate::transforms::redaction::contains_secret(text.as_bytes()) {
+                Some("secret_detected")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+    let mut originals = Vec::new();
+    let (rendered, report) = if mode == SupportMode::Passthrough || reversible_skip.is_some() {
         let estimator = crate::token_estimator::configured_estimator();
         let bytes = text.as_bytes();
         let mut info = estimator.info();
@@ -277,7 +363,7 @@ fn prepare(call: PrepareCall, stepped: bool) -> Result<Draft, ErrorData> {
         {
             info = crate::token_estimator::for_json_request(info, format, &json);
         }
-        let reason = if off { "env_off" } else { "passthrough" };
+        let reason = reversible_skip.unwrap_or(if off { "env_off" } else { "passthrough" });
         (
             None,
             baseline_receipt(
@@ -293,13 +379,16 @@ fn prepare(call: PrepareCall, stepped: bool) -> Result<Draft, ErrorData> {
     } else {
         // With a host counter the native target cannot decide to skip a viable transform.
         let working_policy = stepped.then(|| untargeted(&policy));
-        let output = crate::compress(
-            CompressionInput {
-                format,
-                bytes: text.as_bytes().to_vec(),
-            },
-            working_policy.as_ref().unwrap_or(&policy),
-        )
+        let input = CompressionInput {
+            format,
+            bytes: text.as_bytes().to_vec(),
+        };
+        let working = working_policy.as_ref().unwrap_or(&policy);
+        let output = if working.pruning_enabled() {
+            crate::pipeline::plan_sdk_pruning(input, working, start, &mut originals)
+        } else {
+            crate::compress(input, working)
+        }
         .map_err(|error| {
             ErrorData::new(match error {
                 crate::TokenFoldError::InvalidInput(_) if format == InputFormat::Json => {
@@ -333,6 +422,9 @@ fn prepare(call: PrepareCall, stepped: bool) -> Result<Draft, ErrorData> {
                 ),
             )
         } else {
+            if let Some(pruning) = &mut report.pruning {
+                pruning.preview = false;
+            }
             if stepped {
                 report.feature_digest = Some(crate::features::snapshot(&policy).feature_digest);
             }
@@ -340,6 +432,15 @@ fn prepare(call: PrepareCall, stepped: bool) -> Result<Draft, ErrorData> {
                 String::from_utf8(output.bytes).map_err(|_| ErrorData::new(Code::Internal))?;
             (Some(rendered), report)
         }
+    };
+    let publication = if mode == SupportMode::Optimize && !originals.is_empty() {
+        store.map(|(_, store)| Publication {
+            originals,
+            store,
+            start,
+        })
+    } else {
+        None
     };
     Ok(Draft {
         candidate: rendered.filter(|value| value != &text),
@@ -349,6 +450,7 @@ fn prepare(call: PrepareCall, stepped: bool) -> Result<Draft, ErrorData> {
         mode,
         policy,
         report,
+        publication,
     })
 }
 
@@ -356,17 +458,32 @@ fn untargeted(policy: &CompressionPolicy) -> CompressionPolicy {
     let mut working = policy.clone();
     working.target_tokens = None;
     working.require_target = false;
+    if let Some(pruning) = &mut working.pruning
+        && pruning.keep_ratio.is_none()
+    {
+        // A stepped proposal has no native target from which to derive a keep ratio.
+        pruning.keep_ratio = Some(0.5);
+        working.lossy_ratio = 0.5;
+    }
     working
 }
 
-fn finish(
-    text: String,
-    rendered: Option<String>,
-    kind: String,
-    mode: SupportMode,
-    policy: &CompressionPolicy,
-    report: CompressionReport,
-) -> Result<Decision, ErrorData> {
+fn finish(draft: Draft) -> Result<Decision, ErrorData> {
+    let Draft {
+        text,
+        candidate,
+        kind,
+        format,
+        mode,
+        policy,
+        mut report,
+        publication,
+    } = draft;
+    let rendered = if mode == SupportMode::Optimize {
+        candidate
+    } else {
+        None
+    };
     let accounting = report.sdk_accounting.as_ref();
     let exact = accounting.map_or(report.estimator.is_exact, |counts| {
         counts.output.basis == crate::fit::CountBasis::Exact
@@ -415,8 +532,42 @@ fn finish(
     });
     if policy.require_target && !meets_target {
         let mut error = ErrorData::new(if exact { Code::Unmet } else { Code::Unknown });
+        if publication.is_some() {
+            report.pruning = None;
+        }
         error.receipt = Some(Box::new(report));
         return Err(error);
+    }
+    if rendered.is_some()
+        && let Some(publication) = publication
+        && let Err(reason) = publication.publish(&policy, &mut report)
+    {
+        let mut fallback = baseline_receipt(
+            format,
+            &policy,
+            report.original_tokens,
+            report.estimator,
+            mode,
+            Some(reason),
+            None,
+        );
+        fallback.sdk_accounting = report.sdk_accounting.map(|mut counts| {
+            counts.output = counts.original;
+            counts
+        });
+        if fallback.sdk_accounting.is_some() {
+            fallback.budget = None;
+        }
+        return finish(Draft {
+            text,
+            candidate: None,
+            kind,
+            format,
+            mode,
+            policy,
+            report: fallback,
+            publication: None,
+        });
     }
     let changed = rendered.as_ref().is_some_and(|output| output != &text);
     let reason = report
@@ -488,7 +639,7 @@ pub fn prepare_provider_json(
         SupportMode,
     ) -> Result<ProviderPreparation, ProviderError>,
 ) -> serde_json::Result<String> {
-    serialize_reply(plan_provider(wire, adapter).and_then(Draft::finish))
+    serialize_reply(plan_provider(wire, adapter).and_then(finish))
 }
 
 fn plan_provider(
@@ -518,7 +669,7 @@ fn plan_provider(
         return Err(ErrorData::new(Code::BadOption));
     }
     let (mode, off) = effective_mode(options.mode);
-    let policy = prepare_policy(&options, mode)?;
+    let policy = prepare_policy(&options, mode, None)?;
     let preparation = adapter(&protocol, request.as_bytes(), &policy, mode).map_err(|error| {
         ErrorData::new(match error {
             ProviderError::BadOption => Code::BadOption,
@@ -583,6 +734,7 @@ fn plan_provider(
         mode,
         policy,
         report: output.report,
+        publication: None,
     })
 }
 

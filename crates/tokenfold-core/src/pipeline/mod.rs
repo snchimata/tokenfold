@@ -15,7 +15,7 @@ use crate::report::{
     PruningReport, QualityReport, RetrievalReport, Severity, SkippedReason, TransformReport,
     TransformStatus, Warning, WarningCode,
 };
-use crate::retrieval_store::{self, RetrievalStore, RetrievalStrategy};
+use crate::retrieval_store::{self, RetrievalStrategy};
 use crate::safety;
 use crate::status::Status;
 use crate::token_estimator::TokenEstimator;
@@ -334,7 +334,26 @@ fn compress_configured(
     policy: &CompressionPolicy,
     path: CompressionPath,
 ) -> Result<CompressionOutput, TokenFoldError> {
-    compress_inner(input, policy, None, path)
+    compress_inner(input, policy, None, path, None)
+}
+
+/// Run the SDK's reversible proposal entirely as a preview. Originals remain in memory
+/// until the SDK can compare all counts and decide which payload it will actually return.
+pub(crate) fn plan_sdk_pruning(
+    input: CompressionInput,
+    policy: &CompressionPolicy,
+    start: Instant,
+    originals: &mut Vec<transforms::json_prune::DroppedItem>,
+) -> Result<CompressionOutput, TokenFoldError> {
+    let mut preview = policy.clone();
+    preview.preview = true;
+    compress_inner(
+        input,
+        &preview,
+        None,
+        CompressionPath::Detect(InputFormat::PlainText, Some(start)),
+        Some(originals),
+    )
 }
 
 /// Compress an inner unit with the owning request's estimator and deadline origin.
@@ -349,6 +368,7 @@ pub fn compress_since_with_estimator(
         policy,
         Some(estimator),
         CompressionPath::Detect(InputFormat::PlainText, Some(start)),
+        None,
     )
 }
 
@@ -362,6 +382,7 @@ pub fn compress_with_estimator(
         policy,
         Some(estimator),
         CompressionPath::Detect(InputFormat::PlainText, None),
+        None,
     )
 }
 
@@ -370,6 +391,7 @@ fn compress_inner(
     policy: &CompressionPolicy,
     estimator: Option<&dyn TokenEstimator>,
     path: CompressionPath,
+    planned_originals: Option<&mut Vec<transforms::json_prune::DroppedItem>>,
 ) -> Result<CompressionOutput, TokenFoldError> {
     // Every `CompressionPolicy` field is `pub`, so a caller can build or mutate one without
     // ever going through `CompressionPolicyBuilder::build` -- re-validate here so a hand-built
@@ -554,6 +576,7 @@ fn compress_inner(
         &deadline,
         reserved_target == Some(0),
         protect_workflow,
+        planned_originals,
     )?;
     if !redact_only {
         apply_output_encoding(
@@ -807,6 +830,7 @@ fn apply_transforms(
     deadline: &Deadline,
     reserve_exhausts_context: bool,
     protect_workflow: bool,
+    planned_originals: Option<&mut Vec<transforms::json_prune::DroppedItem>>,
 ) -> Result<CompressionOutput, TokenFoldError> {
     let target = policy.target_tokens;
     let mut warnings = Vec::new();
@@ -1116,6 +1140,7 @@ fn apply_transforms(
                 &mut committed_pruning,
                 target,
                 deadline,
+                planned_originals,
             )?;
             lossy_applied = lossy_report.status == TransformStatus::Applied;
             if lossy_applied {
@@ -1485,6 +1510,7 @@ fn apply_lossy_reduction(
     committed_pruning: &mut Option<PruningReport>,
     target: Option<usize>,
     deadline: &Deadline,
+    planned_originals: Option<&mut Vec<transforms::json_prune::DroppedItem>>,
 ) -> Result<(Vec<u8>, usize, TransformReport), TokenFoldError> {
     use transforms::json_prune::{PruneAttempt, prune_with_counts};
 
@@ -1717,27 +1743,18 @@ fn apply_lossy_reduction(
         policy.open_retrieval_store().ok()
     };
 
-    // Preview never performs a REAL store — but it DOES run every dropped item through the same
-    // store() safety checks (secret-shaped-content refusal, namespace validation) against a
-    // throwaway, disk-free `RetrievalStore::memory()`, so a projected drop a real run would
-    // actually refuse to persist gets put back here too. Without this, preview unconditionally
-    // assumed every drop would succeed, so its projected savings could overstate what a real run
-    // (which fails closed on a refused store()) would actually achieve.
-    let preview_probe = policy.preview.then(RetrievalStore::memory);
-
     let mut restore: HashMap<String, Value> = HashMap::new();
     let mut persisted_bytes = 0usize;
     let mut skipped_bytes = 0usize;
     let mut marker_count = 0usize;
-    if let Some(probe) = &preview_probe {
+    if policy.preview {
         for item in &outcome.dropped {
             if deadline.expired() {
                 return Ok(deadline_hit());
             }
-            // A preview cannot know durable occupancy; configured quotas project no drops.
+            // Validate entries without copying originals. An unknown durable quota admits none.
             let would_store = policy.retrieval_max_store_bytes.is_none()
-                && probe
-                    .store(&item.bytes, &policy.retrieval_namespace, Some(ttl_seconds))
+                && retrieval_store::validate_store_input(&item.bytes, &policy.retrieval_namespace)
                     .is_ok();
             if !would_store {
                 // Mirrors the real fail-closed branch below: put the item back rather than
@@ -1749,9 +1766,6 @@ fn apply_lossy_reduction(
                 })?;
                 restore.insert(item.pointer.clone(), original);
             }
-            // Whether or not the probe succeeded, `marker_count`/`persisted_bytes` stay at 0 —
-            // nothing was REALLY stored, so the report must still honestly show `retrieval:
-            // None` for a preview run; the probe only ever gates the projected OUTPUT/savings.
         }
     } else {
         let entries: Vec<_> = outcome
@@ -1861,6 +1875,14 @@ fn apply_lossy_reduction(
             pruned,
             true,
         ));
+        if let Some(originals) = planned_originals {
+            originals.extend(
+                outcome
+                    .dropped
+                    .into_iter()
+                    .filter(|item| !restore.contains_key(&item.pointer)),
+            );
+        }
     }
     let bytes_out = if status == TransformStatus::RolledBack {
         bytes.to_vec()

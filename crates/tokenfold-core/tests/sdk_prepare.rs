@@ -161,6 +161,218 @@ fn private_restore_uses_only_the_clients_store_and_keeps_original_bytes() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+fn reversible_fixture() -> serde_json::Value {
+    serde_json::json!({"rows": (0..20).map(|id| serde_json::json!({
+        "id": u64::MAX - id,
+        "detail": "Keep the entire original record in the private evidence store. ".repeat(12)
+    })).collect::<Vec<_>>()})
+}
+
+fn prepare_wire(call: &serde_json::Value) -> serde_json::Value {
+    serde_json::from_str(&prepare_json(&call.to_string()).unwrap()).unwrap()
+}
+
+#[test]
+fn lossless_sdk_ignores_keep_ratio() {
+    use serde_json::json;
+
+    let text = reversible_fixture().to_string();
+    let decision = prepare_wire(&json!({"input":{"kind":"text","text":text},
+        "options":{"fidelity":"lossless","policy":{"keep_ratio":0.4}}}));
+    assert_eq!(decision["output"], text);
+    assert!(decision["receipt"]["retrieval"].is_null());
+}
+
+#[test]
+fn reversible_sdk_publishes_only_markers_that_restore() {
+    use serde_json::json;
+
+    let root = std::env::temp_dir().join(format!("tokenfold-sdk-publish-{}", std::process::id()));
+    let original = reversible_fixture();
+    let store = json!({"namespace":"sdk", "data_dir": root});
+    let call = json!({"input": {"kind":"text", "text": original.to_string()},
+        "store": store, "options":{"fidelity":"reversible", "policy":{"keep_ratio":0.4}}});
+    let decision = prepare_wire(&call);
+    assert_eq!(decision["fidelity"], "reversible", "{decision}");
+    let marker_count = decision["receipt"]["retrieval"]["marker_count"]
+        .as_u64()
+        .unwrap();
+    assert!(marker_count > 1);
+    assert_eq!(
+        decision["receipt"]["pruning"]["evidence_refs"],
+        marker_count
+    );
+    assert_eq!(decision["receipt"]["pruning"]["preview"], false);
+    assert_eq!(
+        restore_wire(json!({"text": decision["output"], "store":store}))["output"],
+        original.to_string()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn reversible_sdk_does_not_open_the_store_on_preview_refusal_or_secret() {
+    use serde_json::json;
+
+    let root =
+        std::env::temp_dir().join(format!("tokenfold-sdk-unpublished-{}", std::process::id()));
+    let original = reversible_fixture().to_string();
+    let mut call = json!({"input": {"kind":"text","text": original},
+        "store":{"namespace":"sdk","data_dir":root},
+        "options":{"fidelity":"reversible","mode":"observe","policy":{"keep_ratio":0.4}}});
+    let decision = prepare_wire(&call);
+    assert_eq!(decision["output"], original, "{decision}");
+    assert!(decision["would_save"].as_u64().unwrap() > 0);
+    assert!(decision["receipt"]["retrieval"].is_null());
+    assert!(!root.exists());
+
+    call["options"]["mode"] = json!("optimize");
+    call["options"]["require_target"] = json!(true);
+    call["options"]["target_tokens"] = json!(1);
+    let refused = prepare_wire(&call);
+    assert_eq!(refused["error"]["code"], "unmet");
+    assert!(refused["error"]["receipt"]["retrieval"].is_null());
+    assert!(refused.get("output").is_none());
+    assert!(!root.exists());
+
+    let mut secret = reversible_fixture();
+    secret["credential"] = json!(format!("ghp_{}", "A".repeat(36)));
+    let secret = secret.to_string();
+    call["input"]["text"] = json!(secret);
+    call["options"]["require_target"] = json!(false);
+    let screened = prepare_wire(&call);
+    assert!(
+        screened["output"].as_str() == Some(&secret),
+        "secret unit was rewritten"
+    );
+    assert_eq!(screened["reason"], "secret_detected");
+    assert!(!screened["receipt"].to_string().contains("ghp_"));
+    assert!(!root.exists());
+}
+
+#[test]
+fn reversible_sdk_waits_for_the_host_before_publishing() {
+    use serde_json::{Value, json};
+    use tokenfold_core::sdk::PrepareSession;
+
+    let root =
+        std::env::temp_dir().join(format!("tokenfold-sdk-host-publish-{}", std::process::id()));
+    let original = reversible_fixture().to_string();
+    let store = json!({"namespace":"sdk", "data_dir":root});
+    let call = json!({"input":{"kind":"text","text":original},
+        "store":store, "options":{"fidelity":"reversible","policy":{"keep_ratio":0.4}}});
+    let count = |id, tokens| {
+        json!({"candidate_id":id, "counter_id":"test", "tokens":tokens, "basis":"exact"})
+            .to_string()
+    };
+    for result in [
+        None,
+        Some((3100, "counter_growth")),
+        Some((3000, "no_verified_savings")),
+        Some((1400, "")),
+    ] {
+        let mut session = PrepareSession::begin(&call.to_string(), "test").unwrap();
+        let candidate: Value =
+            serde_json::from_str(&session.step(&count(1, 3000)).unwrap()).unwrap();
+        assert_eq!(candidate["purpose"], "candidate");
+        assert!(candidate["payload"].as_str().unwrap().contains("$tf_ref"));
+        assert!(!root.exists());
+        let Some((after, reason)) = result else {
+            continue;
+        };
+        session.step(&count(2, after)).unwrap();
+        assert!(!root.exists());
+        let decision: Value = serde_json::from_str(&session.finish().unwrap()).unwrap();
+        if reason.is_empty() {
+            assert!(
+                decision["receipt"]["retrieval"]["marker_count"]
+                    .as_u64()
+                    .unwrap()
+                    > 0
+            );
+            assert_eq!(
+                restore_wire(json!({"text":decision["output"],"store":store}))["output"],
+                original
+            );
+        } else {
+            assert_eq!(decision["output"], original);
+            assert_eq!(decision["reason"], reason);
+            assert!(decision["receipt"]["retrieval"].is_null());
+            assert!(!root.exists());
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn reversible_sdk_keeps_inline_data_when_host_already_meets_target() {
+    use serde_json::{Value, json};
+    use tokenfold_core::sdk::PrepareSession;
+
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold-sdk-host-already-fits-{}",
+        std::process::id()
+    ));
+    let original = reversible_fixture().to_string();
+    let call = json!({"input":{"kind":"text","text":original},
+        "store":{"namespace":"sdk","data_dir":root},
+        "options":{"fidelity":"reversible","target_tokens":1000,"require_target":true}});
+    let mut session = PrepareSession::begin(&call.to_string(), "test").unwrap();
+    let state: Value = serde_json::from_str(
+        &session
+            .step(r#"{"candidate_id":1,"counter_id":"test","tokens":999,"basis":"exact"}"#)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state["action"], "done");
+    let decision: Value = serde_json::from_str(&session.finish().unwrap()).unwrap();
+    assert_eq!(decision["budget_status"], "met");
+    assert_eq!(decision["reason"], "target_already_met");
+    assert_eq!(decision["output"], original);
+    assert!(!root.exists());
+}
+
+#[test]
+fn reversible_sdk_recomputes_admission_when_the_store_cannot_publish() {
+    use serde_json::{Value, json};
+    use tokenfold_core::sdk::PrepareSession;
+
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold-sdk-store-unavailable-{}",
+        std::process::id()
+    ));
+    std::fs::write(&root, "not a directory").unwrap();
+    let original = reversible_fixture().to_string();
+    let mut call = json!({"input":{"kind":"text","text":original},
+        "store":{"namespace":"sdk","data_dir":root},
+        "options":{"fidelity":"reversible","policy":{"keep_ratio":0.4}}});
+    let fallback = prepare_wire(&call);
+    assert_eq!(fallback["output"], original);
+    assert_eq!(fallback["reason"], "store_unavailable");
+    assert!(fallback["receipt"]["retrieval"].is_null());
+    assert_eq!(fallback["tokens_before"], fallback["tokens_after"]);
+
+    call["options"]["target_tokens"] = json!(1600);
+    call["options"]["require_target"] = json!(true);
+    let mut session = PrepareSession::begin(&call.to_string(), "test").unwrap();
+    session
+        .step(r#"{"candidate_id":1,"counter_id":"test","tokens":3000,"basis":"exact"}"#)
+        .unwrap();
+    session
+        .step(r#"{"candidate_id":2,"counter_id":"test","tokens":1500,"basis":"exact"}"#)
+        .unwrap();
+    let reply: Value = serde_json::from_str(&session.finish().unwrap()).unwrap();
+    assert_eq!(reply["error"]["code"], "unmet");
+    assert_eq!(
+        reply["error"]["receipt"]["sdk_accounting"]["output"]["tokens"],
+        3000
+    );
+    assert!(reply.get("output").is_none());
+    assert!(reply["error"]["receipt"]["retrieval"].is_null());
+    assert_eq!(std::fs::read_to_string(&root).unwrap(), "not a directory");
+    std::fs::remove_file(root).unwrap();
+}
+
 #[test]
 fn stepped_counter_admits_only_returned_bytes() {
     use tokenfold_core::sdk::PrepareSession;
