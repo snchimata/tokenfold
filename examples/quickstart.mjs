@@ -19,7 +19,9 @@ console.log(`payload: ${request.payload.length} bytes\n`);
 const data = await readFile(here("api_response.json"));
 show("generic JSON preview", await inspect(data, { format: "json" }));
 
-const toonInput = Buffer.from(JSON.stringify({ users: [{ id: 1 }, { id: 2 }] }));
+// Repeated fields give TOON useful savings even when the input JSON is compact.
+const users = [1, 2, 3, 4].map((id) => ({ id, role: "member", active: true }));
+const toonInput = Buffer.from(JSON.stringify({ users }));
 const encoded = await compress(toonInput, { format: "json", encoding: "toon" });
 const restored = await decode(encoded.payload, { from: "toon" });
 if (JSON.stringify(JSON.parse(Buffer.from(restored))) !== JSON.stringify(JSON.parse(toonInput))) {

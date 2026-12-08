@@ -66,15 +66,17 @@ test('fresh packed install outside checkout: native Core, fake worker, missing a
     }
     const quickstart=execFileSync(process.execPath,['quickstart.mjs'],{cwd:install,env:{...cleanEnv,TOKENFOLD_BINARY_PATH:process.env.TOKENFOLD_TEST_BINARY},encoding:'utf8'});
     assert.match(quickstart,/== explicit TOON ==/);
-    // Reuse the real lifecycle/parity suite against installed JS and the packed addon.
-    for (const name of ['fit.test.mjs','native.test.mjs','parity.test.mjs']) {
+    // Exercise the wire fixtures against the installed addon, not the checkout copy.
+    const suites=['fit.test.mjs','native.test.mjs','parity.test.mjs','sdk-prepare-wire.test.mjs'];
+    for (const name of suites) {
       const source=readFileSync(join(facade,'test',name),'utf8')
         .replaceAll("'../dist/", "'./node_modules/tokenfold/dist/")
         .replaceAll("'./runtime-fixture.mjs'",JSON.stringify(runtimeURL))
-        .replaceAll('../../../tests/fixtures/sdk-fit/',pathToFileURL(join(root,'tests/fixtures/sdk-fit')+'/').href);
+        .replaceAll('../../../tests/fixtures/sdk-fit/',pathToFileURL(join(root,'tests/fixtures/sdk-fit')+'/').href)
+        .replaceAll('../../../tests/fixtures/sdk-prepare/',pathToFileURL(join(root,'tests/fixtures/sdk-prepare')+'/').href);
       writeFileSync(join(install,name),source);
     }
-    execFileSync(process.execPath,['--test','fit.test.mjs','native.test.mjs','parity.test.mjs'],{cwd:install,env:cleanEnv,stdio:'pipe'});
+    execFileSync(process.execPath,['--test','--test-concurrency=1',...suites],{cwd:install,env:cleanEnv,stdio:'pipe'});
     copyFileSync(join(facade,'test/fit-types.ts'),join(install,'fit-types.ts'));
     execFileSync(process.execPath,[join(facade,'node_modules/typescript/bin/tsc'),'--noEmit','--strict','--target','ES2022','--lib','ES2024','--module','NodeNext','--moduleResolution','NodeNext','--typeRoots',join(facade,'node_modules/@types'),'fit-types.ts'],{cwd:install,stdio:'pipe'});
     const addon=join(install,'node_modules/@tokenfold',`native-${platform}`,'tokenfold.node');
