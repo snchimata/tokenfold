@@ -1669,14 +1669,19 @@ fn validate_safety(
                 return false;
             }
         }
-        TransformId::JsonMinify
-            if matches!(format, InputFormat::OpenAiJson | InputFormat::AnthropicJson) =>
-        {
-            return safety::chat_minify_preserves_content(before, after);
+        TransformId::JsonMinify => {
+            // The minifier has already strictly parsed `before`; prove the wire edit without
+            // reparsing two buffers or losing escape spellings and duplicate fields.
+            if !safety::validated_json_matches_minified(before, after, || deadline.expired()) {
+                return false;
+            }
+            if matches!(format, InputFormat::OpenAiJson | InputFormat::AnthropicJson) {
+                // Provider protected strings may be escaped; their original wire spans match.
+                return true;
+            }
         }
-        // json_minify / schema_compaction on any JSON-family format: output must stay valid
-        // JSON with byte-for-byte key order preserved.
-        TransformId::JsonMinify | TransformId::SchemaCompaction => {
+        // Schema compaction may remove values, but must preserve key order.
+        TransformId::SchemaCompaction => {
             let is_json_format = matches!(
                 format,
                 InputFormat::OpenAiJson | InputFormat::AnthropicJson | InputFormat::Json

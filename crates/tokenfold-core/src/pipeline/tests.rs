@@ -30,6 +30,108 @@ fn expired_json_minification_does_not_produce_a_candidate() {
 }
 
 #[test]
+fn expired_json_proof_does_not_authorize_matching_literals() {
+    for format in [
+        InputFormat::Json,
+        InputFormat::OpenAiJson,
+        InputFormat::AnthropicJson,
+    ] {
+        let deadline = Deadline::new(Some(0), None);
+        assert!(
+            !validate_safety(
+                TransformId::JsonMinify,
+                format,
+                br#"{ "value" : 1 }"#,
+                br#"{"value":1}"#,
+                &[],
+                &deadline,
+                None,
+            ),
+            "{format:?}"
+        );
+    }
+}
+
+#[test]
+fn json_minify_proof_rejects_deleting_duplicate_literals_and_rewriting_escapes() {
+    let before = br#"{ "x": 1, "x": 2, "value" : "a\u0062 \" c", "n" : 1e3 }"#;
+    let unchanged = br#"{"x":1,"x":2,"value":"a\u0062 \" c","n":1e3}"#;
+    for format in [
+        InputFormat::Json,
+        InputFormat::OpenAiJson,
+        InputFormat::AnthropicJson,
+    ] {
+        let check = |after: &[u8]| {
+            validate_safety(
+                TransformId::JsonMinify,
+                format,
+                before,
+                after,
+                &[],
+                &Deadline::new(None, None),
+                None,
+            )
+        };
+        assert!(check(unchanged), "{format:?} refused unchanged literals");
+        for altered in [
+            br#"{"x":2,"value":"a\u0062 \" c","n":1e3}"#.as_slice(),
+            br#"{"x":1,"x":2,"value":"ab \" c","n":1e3}"#,
+            br#"{"x":1,"x":2,"value":"a\u0062 \"c","n":1e3}"#,
+            br#"{"x":1,"x":2,"value":"a\u0062 \" c","n":1000}"#,
+            br#"{"x":1,"x":2,"value":"a\u0062 \" c","n":1e3"#,
+        ] {
+            assert!(
+                !check(altered),
+                "{format:?} approved altered literals: {:?}",
+                String::from_utf8_lossy(altered)
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "wall-clock qualification; run serially on a quiet host"]
+fn running_json_candidate_proof_stays_within_deadline_tolerance() {
+    let value = "x".repeat(8_000_000);
+    let before = format!(r#"{{ "value" : "{value}" }}"#);
+    let after = format!(r#"{{"value":"{value}"}}"#);
+    let cases = [
+        InputFormat::Json,
+        InputFormat::OpenAiJson,
+        InputFormat::AnthropicJson,
+    ];
+    let mut measurements = Vec::new();
+    for format in cases {
+        for _ in 0..3 {
+            let start = Instant::now();
+            let deadline = Deadline::new(Some(25), Some(start));
+            let safe = validate_safety(
+                TransformId::JsonMinify,
+                format,
+                before.as_bytes(),
+                after.as_bytes(),
+                &[],
+                &deadline,
+                None,
+            );
+            let elapsed = start.elapsed();
+            let expired = deadline.reached.get();
+            eprintln!(
+                "{format:?} candidate proof: {elapsed:?}, expired={expired}, approved={safe}"
+            );
+            measurements.push((elapsed, expired, safe));
+        }
+    }
+    for (elapsed, expired, safe) in measurements {
+        assert!(
+            elapsed <= Duration::from_micros(27_500),
+            "proof exceeded 25 ms +10%: {elapsed:?}"
+        );
+        assert!(expired && !safe, "cancelled proof authorized an output");
+    }
+}
+
+#[test]
 #[ignore = "wall-clock qualification; run serially on a quiet host"]
 fn running_shell_transform_deadlines_keep_the_last_verified_bytes_within_tolerance() {
     let input = b"x\n".repeat(2_000_000);

@@ -90,16 +90,36 @@ pub fn json_key_order_preserved(before: &[u8], after: &[u8]) -> bool {
     key_order_matches(&before_value, &after_value)
 }
 
-/// Chat minification may only change whitespace. Comparing the parsed structure keeps each
-/// message and its role together, even when its text is escaped on the wire.
-pub(crate) fn chat_minify_preserves_content(before: &[u8], after: &[u8]) -> bool {
-    let (Ok(before), Ok(after)) = (
-        serde_json::from_slice::<Value>(before),
-        serde_json::from_slice::<Value>(after),
-    ) else {
-        return false;
-    };
-    before == after && key_order_matches(&before, &after)
+/// Verify that minification of already validated JSON removed only whitespace outside strings.
+/// Comparing wire bytes also proves literal spelling, duplicate keys and provider role binding.
+pub(crate) fn validated_json_matches_minified(
+    before: &[u8],
+    after: &[u8],
+    mut expired: impl FnMut() -> bool,
+) -> bool {
+    let mut candidate = after.iter().copied();
+    let mut quoted = false;
+    let mut escaped = false;
+    for chunk in before.chunks(4096) {
+        if expired() {
+            return false;
+        }
+        for &byte in chunk {
+            if escaped {
+                escaped = false;
+            } else if byte == b'"' {
+                quoted = !quoted;
+            } else if quoted {
+                escaped = byte == b'\\';
+            } else if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
+                continue;
+            }
+            if candidate.next() != Some(byte) {
+                return false;
+            }
+        }
+    }
+    !expired() && !quoted && candidate.next().is_none()
 }
 
 fn key_order_matches(before: &Value, after: &Value) -> bool {
@@ -159,6 +179,20 @@ pub fn no_redaction_bypass(redacted_output: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_literal_proof_keeps_escape_state_at_chunk_boundary() {
+        let prefix = br#"{ "s" : ""#;
+        let padding = vec![b'x'; 4095 - prefix.len()];
+        let before = [prefix.as_slice(), &padding, br#"\" inside" }"#].concat();
+        let after = [br#"{"s":""#.as_slice(), &padding, br#"\" inside"}"#].concat();
+        assert!(validated_json_matches_minified(&before, &after, || false));
+        let mut polls = 0;
+        assert!(!validated_json_matches_minified(&before, &after, || {
+            polls += 1;
+            polls >= 2
+        }));
+    }
 
     #[test]
     fn json_still_valid_detects_broken_json() {
