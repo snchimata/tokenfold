@@ -20,6 +20,8 @@ tokenfold-output = { version = "0.6.2", path = "../tokenfold-output" }
 tokenfold-learn = { version = "0.6.2", path = "../tokenfold-learn" }
 tokenfold-rag = { version = "0.6.2", path = "../tokenfold-rag" }
 clap = { workspace = true }
+ctrlc = { version = "3.5", features = ["termination"] }
+http = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }

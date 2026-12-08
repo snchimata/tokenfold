@@ -7,6 +7,7 @@ mod upstream;
 use tokenfold_adapters::observation::ObservationPolicy;
 use tokenfold_adapters::session::SessionLedger;
 
+use std::io::{self, Read, Write};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -18,7 +19,7 @@ use tokenfold_core::config::proxy::{
     resolve_proxy_args,
 };
 use tokenfold_core::config::{AnalyticsSettings, CompressorControls, RetrievalRetention};
-use tokenfold_core::proxy_registry::{ProxyIdentity, ProxyRegistration};
+use tokenfold_core::proxy_registry::{ProxyIdentity, ProxyRegistration, ProxyRun};
 use tokenfold_core::retrieval_store::RetrievalStore;
 
 fn invalid_proxy_args(error: ProxyArgsError) -> ! {
@@ -28,6 +29,17 @@ fn invalid_proxy_args(error: ProxyArgsError) -> ! {
             eprintln!("error: {error}");
             std::process::exit(error.exit_code());
         }
+    }
+}
+
+fn request_shutdown(stopping: &AtomicBool, grace: Duration) {
+    if !stopping.swap(true, Ordering::SeqCst) {
+        eprintln!("shutdown requested; draining active requests");
+        std::thread::spawn(move || {
+            std::thread::sleep(grace);
+            eprintln!("shutdown deadline exceeded; terminating active requests");
+            std::process::exit(6);
+        });
     }
 }
 
@@ -86,6 +98,15 @@ fn main() {
     let bind_addr = proxy_bind_address(&cli.bind, sources["bind"])
         .unwrap_or_else(|error| invalid_proxy_args(error));
     let remote_bind = !bind_addr.ip().to_canonical().is_loopback();
+    if cli.launch_stdio && (remote_bind || !cli.routes.is_empty()) {
+        eprintln!("error: launcher-owned proxy requires a loopback bind and one upstream");
+        std::process::exit(5);
+    }
+    let direct_loopback = cli.launch_stdio && routes.upstream("/").is_numeric_loopback();
+    if cli.launch_stdio && upstream.starts_with("http://") && !direct_loopback {
+        eprintln!("error: launcher-owned proxy requires numeric loopback for a plaintext upstream");
+        std::process::exit(5);
+    }
     if remote_bind && !cli.allow_non_loopback_bind {
         eprintln!(
             "error: refusing to bind non-loopback address {bind_addr} without --allow-non-loopback-bind"
@@ -178,7 +199,11 @@ fn main() {
         idle_exit: cli.idle_exit_secs.map(Duration::from_secs),
         workers,
         queue_capacity,
-        upstream_agent: upstream::agent(Duration::from_secs(cli.upstream_timeout_secs), tls_roots),
+        upstream_agent: upstream::agent(
+            Duration::from_secs(cli.upstream_timeout_secs),
+            tls_roots,
+            direct_loopback,
+        ),
         routes,
         admission,
         max_body_bytes: cli.max_body_bytes,
@@ -225,16 +250,8 @@ fn main() {
     };
     let stopping = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&stopping);
-    if let Err(error) = ctrlc::set_handler(move || {
-        if !signal.swap(true, Ordering::SeqCst) {
-            eprintln!("shutdown requested; draining active requests");
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(cli.shutdown_timeout_secs));
-                eprintln!("shutdown deadline exceeded; terminating active requests");
-                std::process::exit(6);
-            });
-        }
-    }) {
+    let grace = Duration::from_secs(cli.shutdown_timeout_secs);
+    if let Err(error) = ctrlc::set_handler(move || request_shutdown(&signal, grace)) {
         eprintln!("error: cannot install shutdown handler: {error}");
         std::process::exit(6);
     }
@@ -243,16 +260,39 @@ fn main() {
         .server_addr()
         .to_ip()
         .expect("HTTP server uses a TCP socket");
-    let _registration = config.identity.registered.then(|| {
+    let registration = config.identity.registered.then(|| {
         ProxyRegistration::publish(address, &config.identity).unwrap_or_else(|_| {
             eprintln!("error: could not publish proxy run file; check the data directory or use --stateless");
             std::process::exit(5);
         })
     });
+    if cli.launch_stdio {
+        let ready = ProxyRun {
+            bind: address,
+            identity: config.identity.clone(),
+        };
+        let mut parent = io::stdout().lock();
+        let published = serde_json::to_writer(&mut parent, &ready)
+            .map_err(io::Error::other)
+            .and_then(|()| parent.write_all(b"\n"))
+            .and_then(|()| parent.flush());
+        if published.is_err() {
+            drop(registration);
+            eprintln!("error: could not report readiness to the launcher");
+            std::process::exit(6);
+        }
+        let owner = Arc::clone(&stopping);
+        std::thread::spawn(move || {
+            // The parent owns the write end; EOF also arrives when it crashes. There are no commands on this pipe.
+            let _ = io::stdin().lock().read(&mut [0]);
+            request_shutdown(&owner, grace);
+        });
+    }
     eprintln!(
         "tokenfold-proxy listening on {address} -> {}",
         config.routes.default_host()
     );
     let _maintenance = config.analytics.start_maintenance();
     server::run(&config, &http_server, &stopping);
+    drop(registration);
 }

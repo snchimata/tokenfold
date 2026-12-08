@@ -1982,6 +1982,8 @@ name = "tokenfold-cli"
 version = "0.6.2"
 dependencies = [
  "clap",
+ "ctrlc",
+ "http",
  "serde",
  "serde_json",
  "tokenfold-adapters",

@@ -76,6 +76,9 @@ pub struct ProxyArgs {
     /// Exit after this many seconds without active or queued requests. Omit to stay running.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=86400))]
     pub idle_exit_secs: Option<u64>,
+    /// Private launcher protocol over inherited stdin/stdout pipes, not a host setting.
+    #[arg(long, hide = true)]
+    pub launch_stdio: bool,
     /// Keep proxy state in memory and do not create a reusable run file.
     #[arg(long)]
     pub stateless: bool,
@@ -388,7 +391,7 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
     for arg in schema.get_arguments() {
         let id = arg.get_id().as_str();
         let Some(long) = arg.get_long() else { continue };
-        if matches!(id, "config" | "help" | "version") {
+        if matches!(id, "config" | "help" | "version" | "launch_stdio") {
             continue;
         }
         let alias = retrieval_alias(id);

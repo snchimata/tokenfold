@@ -1,4 +1,6 @@
-use std::{collections::BTreeMap, env, ffi::OsString};
+mod runtime;
+
+use std::{collections::BTreeMap, env, ffi::OsString, path::Path};
 
 use clap::{Args, ValueEnum};
 use serde::Serialize;
@@ -19,15 +21,15 @@ enum Routing {
     Argv,
 }
 
-#[derive(Serialize)]
-struct Target {
+#[derive(Clone, Copy, Serialize)]
+struct Target<'a> {
     agent: Agent,
     routing: Routing,
-    upstream: &'static str,
+    upstream: &'a str,
     recorded_version: &'static str,
 }
 
-const TARGETS: [Target; 2] = [
+const TARGETS: [Target<'static>; 2] = [
     Target {
         agent: Agent::Claude,
         routing: Routing::Env,
@@ -47,7 +49,7 @@ pub(crate) struct LaunchArgs {
     #[arg(value_enum, required_unless_present = "list")]
     agent: Option<Agent>,
     /// List known routing targets without inspecting installed agents or configuration.
-    #[arg(long, conflicts_with_all = ["agent", "dry_run", "one_million", "model", "tool_search", "forwarded"])]
+    #[arg(long, conflicts_with_all = ["agent", "dry_run", "one_million", "model", "tool_search", "upstream", "stateless", "forwarded"])]
     list: bool,
     /// Show managed routing without starting a process or changing files.
     #[arg(long)]
@@ -61,29 +63,38 @@ pub(crate) struct LaunchArgs {
     /// Claude Code tool search: true, auto, auto:N (0–100), or false.
     #[arg(long)]
     tool_search: Option<String>,
+    /// Explicit upstream origin. Plain HTTP is allowed only for numeric loopback.
+    #[arg(long)]
+    upstream: Option<String>,
+    /// Keep the launcher-owned proxy's state in memory instead of writing a run record.
+    #[arg(long)]
+    stateless: bool,
     #[arg(last = true, value_name = "ARGS")]
     forwarded: Vec<OsString>,
 }
 
 #[derive(Serialize)]
-struct Preview {
+struct Preview<'a> {
     #[serde(flatten)]
-    target: &'static Target,
+    target: Target<'a>,
     env: BTreeMap<&'static str, String>,
     argv: Vec<String>,
     files: [&'static str; 0],
     forwarded_arg_count: usize,
+    stateless: bool,
 }
 
-pub(crate) fn run(mut args: LaunchArgs) -> Result<i32, TokenFoldError> {
+pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, TokenFoldError> {
     let Some(agent) = args.agent else {
         println!("{}", super::json_pretty(&TARGETS)?);
         return Ok(0);
     };
-    let target = TARGETS.iter().find(|target| target.agent == agent).unwrap();
+    let target = *TARGETS.iter().find(|target| target.agent == agent).unwrap();
+    let upstream = runtime::upstream(args.upstream.as_deref().unwrap_or(target.upstream))?;
     let mut env = BTreeMap::new();
     let mut argv = Vec::new();
-    let local = format!("http://127.0.0.1:{}", port()?);
+    let port = port()?;
+    let local = format!("http://127.0.0.1:{port}");
     match agent {
         Agent::Claude => {
             env.insert("ANTHROPIC_BASE_URL", local);
@@ -121,18 +132,27 @@ pub(crate) fn run(mut args: LaunchArgs) -> Result<i32, TokenFoldError> {
         }
     }
     if !args.dry_run {
-        return Err(invalid(
-            "live agent launch is not available yet; use --dry-run to preview routing",
-        ));
+        if agent == Agent::Codex {
+            return Err(invalid(
+                "stock Codex live routing is not qualified without the WebSocket relay; use --dry-run",
+            ));
+        }
+        let mut child = runtime::claude_command()?;
+        child.args(&argv).args(&args.forwarded).envs(env);
+        return runtime::run(child, config, &upstream, port, args.stateless);
     }
     println!(
         "{}",
         super::json_pretty(&Preview {
-            target,
+            target: Target {
+                upstream: &upstream,
+                ..target
+            },
             env,
             argv,
             files: [],
             forwarded_arg_count: args.forwarded.len(),
+            stateless: args.stateless,
         })?
     );
     Ok(0)

@@ -246,11 +246,12 @@ resolvable). See
 override. Trusted filters for Git, build, and test output
 are available through `tokenfold filters list`.
 
-Preview the experimental launcher routes without starting a proxy or agent:
+Launch native Claude Code through a local proxy, or preview an agent route:
 
 ```bash
 tokenfold launch --list
 tokenfold launch claude --dry-run --1m --tool-search auto:5
+tokenfold launch claude -- --continue
 tokenfold launch codex --dry-run -- resume --last
 ```
 
@@ -259,7 +260,16 @@ it counts other arguments without printing them. It writes no files, reads no
 agent credentials, and shows port `0` as the OS-assigned port placeholder unless
 `TOKENFOLD_PORT` is set. Claude's existing `ENABLE_TOOL_SEARCH` wins over the
 launcher flag. The Codex preview shows the built-in OpenAI API route, not a
-custom provider or a ChatGPT sign-in route. Live launch is not available yet.
+custom provider or a ChatGPT sign-in route. Live Codex routing is not available yet.
+
+Claude live launch requires the native `claude` executable on `PATH` and
+`tokenfold-proxy` beside `tokenfold` or on `PATH`. It starts one owned loopback
+proxy and closes it when the agent exits, without editing Claude settings.
+`--stateless` keeps proxy state in memory. `--upstream` explicitly selects an
+alternate origin; plain HTTP is accepted only for numeric loopback addresses.
+Only select an upstream you trust with your provider credentials.
+Live launch currently supports Claude's direct API mode, not its alternate
+cloud-provider backends.
 
 <br />
 

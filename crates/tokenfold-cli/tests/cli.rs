@@ -225,6 +225,116 @@ fn launch_never_prints_a_credential_mistaken_for_a_claude_model() {
 }
 
 #[test]
+fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
+    let root = unique_temp_dir("launch_owned");
+    std::fs::create_dir(&root).unwrap();
+    let scratch = root.join("launcher");
+    std::fs::create_dir(&scratch).unwrap();
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let launcher = scratch.join(format!("tokenfold{suffix}"));
+    std::fs::copy(bin(), &launcher).unwrap();
+    let agent = root.join(format!("claude{suffix}"));
+    let proxy = root.join(format!("tokenfold-proxy{suffix}"));
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/launch_child.rs"
+    );
+    let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let build = Command::new(compiler)
+        .args(["--edition=2024", fixture, "-o"])
+        .arg(&agent)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{:?}", build);
+    std::fs::copy(&agent, &proxy).unwrap();
+    let ended = root.join("proxy-exited");
+
+    let run = |version: &str| {
+        Command::new(&launcher)
+            .args([
+                "launch",
+                "claude",
+                "--stateless",
+                "--1m",
+                "--tool-search",
+                "auto:5",
+                "--",
+                "--prompt",
+                "spaces & | ; keep literal",
+            ])
+            .env("PATH", &root)
+            .env("TOKENFOLD_PORT", "0")
+            .env("TOKENFOLD_TEST_PROXY_VERSION", version)
+            .env("TOKENFOLD_TEST_PROXY_EXITED", &ended)
+            .env(
+                "TOKENFOLD_TEST_PROXY_FINGERPRINT",
+                tokenfold_core::retrieval_store::hex_sha256(b"https://api.anthropic.com"),
+            )
+            .env_remove("ENABLE_TOOL_SEARCH")
+            .current_dir(&scratch)
+            .output()
+            .unwrap()
+    };
+    let success = run(env!("CARGO_PKG_VERSION"));
+    assert_eq!(success.status.code(), Some(47), "{success:?}");
+    let text = String::from_utf8(success.stdout).unwrap();
+    let addr = text.trim().strip_prefix("agent reached ").unwrap();
+    assert!(addr.starts_with("127.0.0.1:"));
+    assert!(std::net::TcpStream::connect(addr).is_err());
+    assert_eq!(std::fs::read(&ended).unwrap(), b"closed");
+    std::fs::remove_file(&ended).unwrap();
+
+    let mismatch = run("wrong-version");
+    assert_eq!(mismatch.status.code(), Some(6), "{mismatch:?}");
+    assert!(mismatch.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("proxy identity"));
+    assert_eq!(std::fs::read(&ended).unwrap(), b"closed");
+    std::fs::remove_file(ended).unwrap();
+    std::fs::remove_file(proxy).unwrap();
+    std::fs::remove_file(agent).unwrap();
+    std::fs::remove_file(launcher).unwrap();
+    if cfg!(windows) && root.join("claude.pdb").exists() {
+        std::fs::remove_file(root.join("claude.pdb")).unwrap();
+    }
+    std::fs::remove_dir(scratch).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn launch_validates_an_explicit_origin_without_echoing_rejected_input() {
+    let run = |upstream| {
+        Command::new(bin())
+            .args(["launch", "claude", "--dry-run", "--upstream", upstream])
+            .env_remove("TOKENFOLD_PORT")
+            .output()
+            .unwrap()
+    };
+    for expected in [
+        "https://example.invalid",
+        "http://127.0.0.1:8212",
+        "http://[::1]:8212",
+    ] {
+        let output = run(expected);
+        assert!(output.status.success(), "{output:?}");
+        let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(plan["upstream"], expected);
+    }
+    for rejected in [
+        "http://example.invalid",
+        "http://localhost:8212",
+        "https://user:private@example.invalid",
+        "https://example.invalid/private",
+        "https://example.invalid?token=private",
+    ] {
+        let output = run(rejected);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--upstream"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(rejected));
+    }
+}
+
+#[test]
 fn external_subcommands_dispatch_only_from_path_and_preserve_native_arguments_and_exit() {
     let root = unique_temp_dir("cli_external");
     let first = root.join("first entry");

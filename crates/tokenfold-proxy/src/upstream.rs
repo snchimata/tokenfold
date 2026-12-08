@@ -15,15 +15,19 @@ use ureq::tls::{Certificate, RootCerts, TlsConfig};
 
 use crate::guard::{MAX_URI_BYTES, request_target};
 
-pub fn agent(timeout: Duration, roots: RootCerts) -> ureq::Agent {
-    ureq::Agent::config_builder()
+pub fn agent(timeout: Duration, roots: RootCerts, direct_loopback: bool) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
         .http_status_as_error(false)
         .max_redirects(0)
         .accept_encoding(ureq::config::AutoHeaderValue::None)
-        .tls_config(TlsConfig::builder().root_certs(roots).build())
-        .build()
-        .into()
+        .tls_config(TlsConfig::builder().root_certs(roots).build());
+    let config = if direct_loopback {
+        config.proxy(None)
+    } else {
+        config
+    };
+    config.build().into()
 }
 
 pub fn tls_roots(bundle: Option<&Path>) -> Result<RootCerts, &'static str> {
@@ -89,6 +93,14 @@ pub struct Upstream {
 }
 
 impl Upstream {
+    pub fn is_numeric_loopback(&self) -> bool {
+        self.authority
+            .host()
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    }
+
     pub fn fingerprint(&self) -> String {
         // Hash the exact parsed base used to forward, including its mount path.
         tokenfold_core::retrieval_store::hex_sha256(

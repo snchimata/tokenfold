@@ -317,7 +317,7 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
-    /// List coding agents or preview their local proxy routing.
+    /// Launch a coding agent through a local proxy, or preview its route.
     Launch(launch::LaunchArgs),
     #[command(external_subcommand)]
     External(Vec<OsString>),
@@ -572,7 +572,7 @@ fn main() {
             ratio,
         } => cmd_output_savings(&global, baseline, shaped, ratio),
         Command::Learn { apply } => cmd_learn(&global, apply),
-        Command::Launch(args) => launch::run(args),
+        Command::Launch(args) => launch::run(args, global.config.as_deref()),
         Command::External(argv) => Ok(run_extension(&argv)),
     };
     match result {
@@ -629,9 +629,13 @@ fn run_extension(argv: &[OsString]) -> i32 {
 }
 
 fn find_extension(name: &str) -> Option<PathBuf> {
-    let search = std::env::var_os("PATH")?;
     // An explicit .exe on Windows avoids Command's implicit batch-file shell quoting.
     let filename = format!("tokenfold-{name}{}", std::env::consts::EXE_SUFFIX);
+    find_on_path(&filename)
+}
+
+fn find_on_path(filename: &str) -> Option<PathBuf> {
+    let search = std::env::var_os("PATH")?;
     std::env::split_paths(&search)
         .filter(|dir| !dir.as_os_str().is_empty())
         .find_map(|dir| {
@@ -640,7 +644,7 @@ fn find_extension(name: &str) -> Option<PathBuf> {
             } else {
                 std::env::current_dir().ok()?.join(dir)
             };
-            let candidate = dir.join(&filename);
+            let candidate = dir.join(filename);
             if !candidate.is_absolute() {
                 return None;
             }

@@ -2717,7 +2717,11 @@ mod response_tests {
                 idle_exit: None,
                 workers: 1,
                 queue_capacity: 1,
-                upstream_agent: crate::upstream::agent(timeout, ureq::tls::RootCerts::WebPki),
+                upstream_agent: crate::upstream::agent(
+                    timeout,
+                    ureq::tls::RootCerts::WebPki,
+                    false,
+                ),
                 routes: Routes::parse(&format!("http://{}", upstream.server_addr()), &[], true)
                     .unwrap(),
                 admission: guard::Admission::load(&[], None, false).unwrap(),
@@ -2754,7 +2758,7 @@ mod response_tests {
                 panic_next_compression: AtomicBool::new(true),
             };
             let stopping = AtomicBool::new(false);
-            let client = crate::upstream::agent(timeout, ureq::tls::RootCerts::WebPki);
+            let client = crate::upstream::agent(timeout, ureq::tls::RootCerts::WebPki, false);
             let url = format!("http://{}", server.server_addr());
             let (first, second, with_secret, local, blocked_provider, blocked_local, seen) =
                 std::thread::scope(|scope| {

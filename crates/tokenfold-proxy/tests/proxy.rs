@@ -971,6 +971,152 @@ fn refuses_unsafe_disable_redaction() {
 // ---- control routes ----
 
 #[test]
+fn launcher_stdio_publishes_the_owned_address_and_closing_stdin_shuts_down() {
+    for stateless in [false, true] {
+        let root = unique_temp_path("proxy_parent_pipe");
+        let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let mut cmd = Command::new(bin());
+        cmd.args([
+            "--launch-stdio",
+            "--upstream",
+            &format!("http://{}", upstream.server_addr()),
+            "--insecure-upstream",
+            "--bind",
+            "127.0.0.1:0",
+            "--workers",
+            "1",
+            "--retrieval-backend",
+            "memory",
+        ])
+        .env("TOKENFOLD_DATA_DIR", &root)
+        .env("TOKENFOLD_ANALYTICS_ENABLED", "false")
+        .env("HTTP_PROXY", "http://127.0.0.1:1")
+        .env("ALL_PROXY", "http://127.0.0.1:1")
+        .env_remove("NO_PROXY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+        if stateless {
+            cmd.arg("--stateless");
+        }
+        let mut child = cmd.spawn().unwrap();
+        let owner = child.stdin.take().unwrap();
+        let ready = child.stdout.take().unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut line = String::new();
+            BufReader::new(ready).read_line(&mut line).unwrap();
+            send.send(line).ok();
+        });
+        let run: tokenfold_core::proxy_registry::ProxyRun =
+            serde_json::from_str(&recv.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap();
+        reader.join().unwrap();
+        assert!(run.bind.ip().is_loopback());
+        assert_ne!(run.bind.port(), 0);
+        assert_eq!(run.identity.pid, child.id());
+        assert_eq!(run.identity.registered, !stateless);
+        let health: tokenfold_core::proxy_registry::ProxyIdentity =
+            serde_json::from_str(&body_text(
+                ureq::get(format!("http://{}/health", run.bind))
+                    .call()
+                    .unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(run.identity, health);
+        let record = root
+            .join("run")
+            .join(format!("proxy-{}.json", run.bind.port()));
+        assert_eq!(record.exists(), !stateless);
+        if !stateless {
+            let statuses = [(401, "fixture authorization"), (429, "fixture throttled")];
+            let provider = thread::spawn(move || {
+                for (status, body) in statuses {
+                    upstream
+                        .recv_timeout(Duration::from_secs(3))
+                        .unwrap()
+                        .unwrap()
+                        .respond(Response::from_string(body).with_status_code(status))
+                        .unwrap();
+                }
+            });
+            let client: ureq::Agent = ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .proxy(None)
+                .build()
+                .into();
+            for (status, body) in statuses {
+                let response = client.post(format!("http://{}/v1/messages", run.bind))
+                    .header("Content-Type", "application/json")
+                    .send(r#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"fixture"}]}"#)
+                    .unwrap();
+                assert_eq!(response.status(), status);
+                assert_eq!(body_text(response), body);
+            }
+            provider.join().unwrap();
+        }
+        drop(owner);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "{status}");
+                break;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("proxy did not stop after the owner pipe closed");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!record.exists());
+        if !stateless {
+            std::fs::remove_file(record.with_extension("lock")).unwrap();
+            std::fs::remove_dir(root.join("run")).unwrap();
+            std::fs::remove_dir(root).unwrap();
+        } else {
+            assert!(!root.exists());
+        }
+    }
+}
+
+#[test]
+fn launcher_stdio_refuses_an_alternate_provider_route_before_binding() {
+    let output = Command::new(bin())
+        .args([
+            "--launch-stdio",
+            "--upstream",
+            "https://example.invalid",
+            "--bind",
+            "127.0.0.1:0",
+            "--route",
+            "/v1=https://other.invalid",
+            "--stateless",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(5));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("one upstream"));
+
+    let plaintext = Command::new(bin())
+        .args([
+            "--launch-stdio",
+            "--upstream",
+            "http://example.invalid",
+            "--insecure-upstream",
+            "--bind",
+            "127.0.0.1:0",
+            "--stateless",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(plaintext.status.code(), Some(5));
+    assert!(plaintext.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&plaintext.stderr).contains("numeric loopback"));
+}
+
+#[test]
 fn registers_the_actual_bound_proxy_under_the_explicit_data_root() {
     const CANARY: &str = "sk-proj-synthetic-path-canary-not-a-key";
     let root = unique_temp_path("proxy_run_root");
