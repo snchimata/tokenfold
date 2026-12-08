@@ -423,9 +423,20 @@ fn compress_inner(
         }
         _ => None,
     };
-    let protect_workflow = !redact_only
-        && !matches!(path, CompressionPath::ProviderBaseline(_))
-        && crate::router::has_literals_or_decoded_workflow_tags(&input.bytes, json.as_ref());
+    let protect_workflow = if !redact_only && !matches!(path, CompressionPath::ProviderBaseline(_))
+    {
+        let mut expired = timed_toon.then(|| deadline.json_tree_expired());
+        crate::router::has_literals_or_decoded_workflow_tags(
+            &input.bytes,
+            json.as_ref(),
+            expired
+                .as_mut()
+                .map(|check| check as &mut dyn FnMut() -> bool),
+        )
+        .ok_or_else(toon_deadline_error)?
+    } else {
+        false
+    };
     if protect_workflow && policy.encoding == crate::codec::OutputEncoding::Toon {
         return Err(TokenFoldError::InvalidInput(
             "TOON cannot preserve the wire bytes of workflow-tagged content".into(),

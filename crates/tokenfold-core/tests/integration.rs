@@ -190,6 +190,44 @@ fn timed_toon_json_admission_probe() {
 }
 
 #[test]
+#[ignore = "manual release timing of the escaped workflow screening fallback"]
+fn timed_toon_workflow_screen_probe() {
+    use std::time::{Duration, Instant};
+    use tokenfold_core::token_estimator::ByteHeuristicEstimator;
+    use tokenfold_core::{Fidelity, OutputEncoding, Representation, TokenFoldError};
+
+    let policy = CompressionPolicy::builder()
+        .deadline_ms(25)
+        .fidelity(Fidelity::Lossless)
+        .representation(Representation::Json)
+        .encoding(OutputEncoding::Toon)
+        .build()
+        .unwrap();
+    // The slash escape triggers decoded-content screening, but this is not a workflow tag.
+    let row = r#"{"id":123,"kind":"<\/section>","values":[1,2,3],"active":false}"#;
+    let source = format!("[{row}{}]", format!(",{row}").repeat(32_767));
+    let mut worst = Duration::ZERO;
+    for _ in 0..3 {
+        let input = CompressionInput::json(source.as_bytes());
+        let start = Instant::now();
+        let result = tokenfold_core::pipeline::compress_since_with_estimator(
+            input,
+            &policy,
+            start,
+            &ByteHeuristicEstimator,
+        );
+        let elapsed = start.elapsed();
+        assert!(matches!(
+            result,
+            Err(TokenFoldError::InvalidInput(message)) if message.contains("TOON") && message.contains("deadline")
+        ));
+        println!("bytes={} refused_us={}", source.len(), elapsed.as_micros());
+        worst = worst.max(elapsed);
+    }
+    assert!(worst <= Duration::from_micros(27_500), "{worst:?}");
+}
+
+#[test]
 fn timed_toon_refuses_an_unavailable_checked_original_count() {
     use std::cell::Cell;
     use tokenfold_core::report::EstimatorInfo;

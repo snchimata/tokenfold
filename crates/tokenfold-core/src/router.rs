@@ -103,38 +103,81 @@ pub(crate) fn validate_json_checked(
 
 /// Protect workflow markers without classifying ordinary HTML or XML as workflow content.
 pub fn has_workflow_tags(bytes: &[u8]) -> bool {
-    has_literals_or_decoded_workflow_tags(bytes, None)
+    has_literals_or_decoded_workflow_tags(bytes, None, None)
+        .expect("unbounded workflow screening cannot expire")
 }
 
 pub(crate) fn has_literals_or_decoded_workflow_tags(
     bytes: &[u8],
     parsed: Option<&serde_json::Value>,
-) -> bool {
+    mut expired: Option<&mut dyn FnMut() -> bool>,
+) -> Option<bool> {
+    if expired.as_mut().is_some_and(|check| check()) {
+        return None;
+    }
     if has_literal_workflow_tag(bytes) {
-        return true;
+        return Some(true);
     }
     let may_decode_tag = bytes.contains(&b'\\')
         && (bytes.contains(&b'<') || bytes.windows(6).any(|w| w.eq_ignore_ascii_case(b"\\u003c")));
+    if expired.as_mut().is_some_and(|check| check()) {
+        return None;
+    }
     if !may_decode_tag {
-        return false;
+        return Some(false);
     }
-    if let Some(value) = parsed {
-        return has_workflow_tag_in_value(value);
-    }
-    matches!(bytes.trim_ascii_start().first(), Some(b'{' | b'[' | b'"'))
-        && serde_json::from_slice::<serde_json::Value>(bytes)
-            .is_ok_and(|value| has_workflow_tag_in_value(&value))
+    let owned;
+    let value = if let Some(value) = parsed {
+        value
+    } else {
+        if !matches!(bytes.trim_ascii_start().first(), Some(b'{' | b'[' | b'"')) {
+            return Some(false);
+        }
+        owned = if let Some(check) = &mut expired {
+            crate::transforms::json::parse_json_checked(bytes, check)
+                .ok()
+                .flatten()?
+        } else {
+            let Ok(value) = serde_json::from_slice(bytes) else {
+                return Some(false);
+            };
+            value
+        };
+        &owned
+    };
+    let mut check = || expired.as_mut().is_some_and(|check| check());
+    let tagged = has_workflow_tag_in_value(value, &mut check)?;
+    (!check()).then_some(tagged)
 }
 
-fn has_workflow_tag_in_value(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::String(text) => has_literal_workflow_tag(text.as_bytes()),
-        serde_json::Value::Array(items) => items.iter().any(has_workflow_tag_in_value),
-        serde_json::Value::Object(entries) => entries.iter().any(|(key, value)| {
-            has_literal_workflow_tag(key.as_bytes()) || has_workflow_tag_in_value(value)
-        }),
-        _ => false,
+fn has_workflow_tag_in_value(
+    value: &serde_json::Value,
+    expired: &mut impl FnMut() -> bool,
+) -> Option<bool> {
+    if expired() {
+        return None;
     }
+    match value {
+        serde_json::Value::String(text) => return Some(has_literal_workflow_tag(text.as_bytes())),
+        serde_json::Value::Array(items) => {
+            for value in items {
+                if has_workflow_tag_in_value(value, expired)? {
+                    return Some(true);
+                }
+            }
+        }
+        serde_json::Value::Object(entries) => {
+            for (key, value) in entries {
+                if has_literal_workflow_tag(key.as_bytes())
+                    || has_workflow_tag_in_value(value, expired)?
+                {
+                    return Some(true);
+                }
+            }
+        }
+        _ => {}
+    }
+    Some(false)
 }
 
 fn has_literal_workflow_tag(bytes: &[u8]) -> bool {
@@ -829,6 +872,42 @@ fn config_start<'a>(first: &str, mut rest: impl Iterator<Item = &'a str>) -> boo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn checked_workflow_screening_preserves_decoded_tags_and_duplicates() {
+        use super::{has_literals_or_decoded_workflow_tags, has_workflow_tags};
+
+        for (bytes, expected) in [
+            (br#"{"text":"<\/workflow>"}"#.as_slice(), true),
+            (br#"{"<\/system-reminder>":"text"}"#, true),
+            (br#"["\u003cworkflow-review/>"]"#, true),
+            (br#"{"text":"<\/workflow>","text":"replaced"}"#, false),
+            (br#"{"text":"<\/section>"}"#, false),
+        ] {
+            let parsed = serde_json::from_slice(bytes).unwrap();
+            assert_eq!(has_workflow_tags(bytes), expected);
+            for tree in [None, Some(&parsed)] {
+                assert_eq!(
+                    has_literals_or_decoded_workflow_tags(bytes, tree, Some(&mut || false)),
+                    Some(expected)
+                );
+            }
+        }
+
+        let bytes = br#"{"text":["other","another","<\/workflow>"]}"#;
+        let parsed = serde_json::from_slice(bytes).unwrap();
+        let mut polls = 0;
+        assert_eq!(
+            has_literals_or_decoded_workflow_tags(
+                bytes,
+                Some(&parsed),
+                Some(&mut || {
+                    polls += 1;
+                    polls > 4
+                }),
+            ),
+            None
+        );
+    }
     use super::*;
 
     #[test]
