@@ -848,8 +848,18 @@ struct RequestShape {
     model: Option<String>,
 }
 
-fn request_shape(route: &str, bytes: &[u8]) -> Result<RequestShape, serde_json::Error> {
-    let value: Value = serde_json::from_slice(bytes)?;
+fn request_shape(
+    route: &str,
+    bytes: &[u8],
+    expired: Option<&dyn Fn() -> bool>,
+) -> Result<Option<RequestShape>, serde_json::Error> {
+    let Some(value): Option<Value> = (match expired {
+        Some(expired) => tokenfold_core::transforms::json::parse_json_checked(bytes, expired),
+        None => serde_json::from_slice(bytes).map(Some),
+    })?
+    else {
+        return Ok(None);
+    };
     let model = value
         .get("model")
         .and_then(Value::as_str)
@@ -868,7 +878,7 @@ fn request_shape(route: &str, bytes: &[u8]) -> Result<RequestShape, serde_json::
             },
         )
     });
-    Ok(RequestShape { format, model })
+    Ok(Some(RequestShape { format, model }))
 }
 
 // ---- provider passthrough ----
@@ -905,10 +915,21 @@ fn handle_passthrough(
     // Include request-shape inspection and any mandatory baseline work in the
     // same budget as the optional provider rewrite, but not socket/body admission.
     let started = Instant::now();
+    // Zero disables optional transforms, not the legacy preflight and baseline accounting.
+    let inspection_limit = config
+        .deadline_ms
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis);
+    let inspection_expired = || inspection_limit.is_some_and(|limit| started.elapsed() >= limit);
+    let inspection_clock = inspection_limit.map(|_| &inspection_expired as &dyn Fn() -> bool);
     // Both opaque and large bodies skip even the metadata parse. The compression cap does not
     // reject an already admitted body, and the forwarded bytes must stay untouched.
     let oversized = body.len() > config.max_compress_bytes;
-    let original_shape = (!encoded && !oversized).then(|| request_shape(route, &body));
+    let original_shape = if encoded || oversized {
+        Ok(None)
+    } else {
+        request_shape(route, &body, inspection_clock)
+    };
     let can_compress_json =
         config.compress && !encoded && !bypassed && !oversized && content_type.contains("json");
     let media_type = content_type.split(';').next().unwrap_or("").trim();
@@ -916,16 +937,17 @@ fn handle_passthrough(
         || media_type
             .split_once('/')
             .is_some_and(|(_, subtype)| subtype.ends_with("+json"));
-    let invalid_json = can_compress_json
-        && single_json
-        && !body.is_empty()
-        && original_shape.as_ref().is_some_and(Result::is_err);
+    let invalid_json =
+        can_compress_json && single_json && !body.is_empty() && original_shape.is_err();
+    let inspection_timed_out = can_compress_json && matches!(&original_shape, Ok(None));
     let mut skip_reason = if encoded {
         Some("content_encoding")
     } else if bypassed {
         Some("client_bypass")
     } else if oversized {
         Some("oversized")
+    } else if inspection_timed_out {
+        Some("deadline")
     } else {
         invalid_json.then_some("invalid_json")
     };
@@ -935,17 +957,25 @@ fn handle_passthrough(
         .as_ref()
         .map(|_| ByteHeuristicEstimator.count_bytes(&body));
     let mut forward_body = body;
-    let original =
-        (config.observe && can_compress_json && !invalid_json).then(|| forward_body.clone());
+    let original = (config.observe && can_compress_json && !invalid_json && !inspection_timed_out)
+        .then(|| forward_body.clone());
     let mut report: Option<CompressionReport> = None;
     let mut transform_micros: Option<u64> = None;
     let mut observation: Option<ObservationRun> = None;
     let mut observation_redacted = false;
     let mut compression_panicked = false;
-    if invalid_json {
-        // Do not repair, compress, or retain a malformed provider envelope. The
-        // mandatory secret mask is the only exception to byte-exact passthrough.
-        if !config.observe {
+    if invalid_json || inspection_timed_out {
+        // Only mandatory work survives a failed inspection. On timeout with a secret,
+        // recover the old redaction boundary without enabling transforms or storage.
+        let must_mask = !config.observe
+            && (invalid_json
+                || (contains_secret(&forward_body)
+                    && (observation_route.is_some()
+                        || request_shape(route, &forward_body, None)
+                            .map_or(single_json, |shape| {
+                                shape.is_some_and(|shape| shape.format.is_some())
+                            }))));
+        if must_mask {
             let Some(redaction) =
                 recover_private(|| tokenfold_core::pipeline::redact_safe_baseline(&forward_body))
                     .and_then(Result::ok)
@@ -956,7 +986,12 @@ fn handle_passthrough(
                 forward_body = redaction.bytes;
             }
         }
-        eprintln!("warning: invalid JSON provider request forwarded without compression");
+        if inspection_timed_out {
+            transform_micros = Some(started.elapsed().as_micros() as u64);
+            eprintln!("warning: provider request inspection reached its deadline");
+        } else {
+            eprintln!("warning: invalid JSON provider request forwarded without compression");
+        }
     } else if can_compress_json {
         // The observation path replaces the whole-body path *only* on a route it owns AND only
         // when switched on. Both conditions matter: dropping the second would silently remove the
@@ -1044,7 +1079,8 @@ fn handle_passthrough(
         } else if (chat_route || contains_secret(&forward_body))
             && let Some(format) = original_shape
                 .as_ref()
-                .and_then(|result| result.as_ref().ok())
+                .ok()
+                .and_then(Option::as_ref)
                 .and_then(|shape| shape.format)
         {
             let mut builder =
@@ -1136,11 +1172,16 @@ fn handle_passthrough(
             || observation_redacted
             || compression_panicked)
     {
-        request_shape(route, &forward_body).ok()
+        request_shape(route, &forward_body, inspection_clock)
+            .ok()
+            .flatten()
     } else {
-        original_shape.and_then(Result::ok)
+        original_shape.ok().flatten()
     }
     .unwrap_or_default();
+    if let Some(micros) = &mut transform_micros {
+        *micros = started.elapsed().as_micros() as u64;
+    }
 
     let client_request_id = header_value(headers, "x-tokenfold-request-id");
     let request_id = request_id_for(client_request_id);
@@ -2014,6 +2055,37 @@ fn status_label(status: &Status) -> &'static str {
 #[cfg(test)]
 mod response_tests {
     use super::*;
+
+    #[test]
+    fn request_shape_polls_inside_opaque_fields() {
+        let input = format!(
+            r#"{{"opaque":"{}","model":"fixture","messages":[{{"role":"user","content":"hi"}}]}}"#,
+            "x".repeat(128 * 1024)
+        );
+        let polls = Cell::new(0);
+        assert!(
+            request_shape(
+                CHAT_COMPLETIONS_ROUTE,
+                input.as_bytes(),
+                Some(&|| {
+                    polls.set(polls.get() + 1);
+                    polls.get() >= 12
+                })
+            )
+            .unwrap()
+            .is_none(),
+            "an expired inspection must not return model or shape"
+        );
+        assert!(polls.get() >= 12);
+        assert!(request_shape(CHAT_COMPLETIONS_ROUTE, b"{", Some(&|| false)).is_err());
+        assert_eq!(
+            request_shape(ANTHROPIC_MESSAGES_ROUTE, input.as_bytes(), Some(&|| false))
+                .unwrap()
+                .unwrap()
+                .format,
+            Some(InputFormat::AnthropicJson)
+        );
+    }
 
     #[test]
     fn a_panic_payload_with_a_panicking_destructor_stays_contained() {

@@ -1865,6 +1865,63 @@ fn truncated_provider_json_is_forwarded_unchanged_and_explained() {
 }
 
 #[test]
+fn expired_request_inspection_preserves_the_redaction_boundary() {
+    const SECRET: &str = "sk-TESTONLY0123456789abcdefghijkl";
+    let (upstream_addr, received) = spawn_echo_upstream_for(2);
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{upstream_addr}"),
+        &["--max-compress-bytes", "2097152"],
+        &[("TOKENFOLD_POLICY_DEADLINE_MS", "1")],
+    );
+    let opaque = "\"opaque status field 101 repeated fixture value\",\n".repeat(16_000);
+    let body = |fields: &str| format!("{{\"opaque\":[\n{opaque}null],{fields}}}");
+
+    for (route, fields, redact) in [
+        (
+            "/v1/chat/completions",
+            format!(r#""model":"gpt-4o","messages":[{{"role":"user","content":"{SECRET}"}}]"#),
+            true,
+        ),
+        ("/v1/models", format!(r#""data":"{SECRET}""#), false),
+    ] {
+        let raw = body(&fields);
+        let expected = if redact {
+            raw.replace(SECRET, "[REDACTED:api_key]")
+        } else {
+            raw.clone()
+        };
+        let response = ureq::post(proxy.url(route))
+            .header("Content-Type", "application/json")
+            .send(raw.as_bytes())
+            .unwrap();
+        assert_eq!(response.headers()["x-tokenfold-skip-reason"], "deadline");
+        assert!(
+            !response
+                .headers()
+                .contains_key("x-tokenfold-original-tokens")
+        );
+        assert_eq!(body_text(response), r#"{"echo":true}"#);
+        assert_eq!(received.lock().unwrap().as_slice(), expected.as_bytes());
+    }
+
+    let events = wait_for_events(&proxy, 2);
+    assert_eq!(events.len(), 2);
+    for event in events {
+        assert!(event.local_transform_micros.is_some());
+        assert!(event.model.is_none());
+        assert!(event.local_after_tokens.is_none());
+    }
+
+    let crosses_fields = body(
+        r#""messages":[{"role":"user","content":"https://viewer:sample"},{"role":"user","content":"other@example.test"}]"#,
+    );
+    let blocked = ureq::post(proxy.url("/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .send(crosses_fields.as_bytes());
+    assert!(matches!(blocked, Err(ureq::Error::StatusCode(500))));
+}
+
+#[test]
 fn compression_deadline_forwards_a_redacted_baseline_on_both_provider_paths() {
     for flags in [&[][..], &["--observations"][..]] {
         let (upstream_addr, received) = spawn_echo_upstream();
