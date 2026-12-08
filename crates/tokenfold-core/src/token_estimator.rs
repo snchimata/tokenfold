@@ -257,15 +257,12 @@ impl TiktokenEstimator {
         Some(self.count_repeated_parts(lines))
     }
 
-    fn count_compact_json_parts(&self, bytes: &[u8]) -> Option<usize> {
-        if bytes.len() < 4096
-            || !matches!(bytes.trim_ascii_start().first(), Some(b'{' | b'['))
-            || bytes.contains(&b'\n')
-        {
+    fn count_json_parts(&self, bytes: &[u8]) -> Option<usize> {
+        if bytes.len() < 4096 || !matches!(bytes.trim_ascii_start().first(), Some(b'{' | b'[')) {
             return None;
         }
-        // Reuse the proven budgeted boundaries. Stable punctuation cuts line up
-        // with repeated keys and values even when the payload has no newlines.
+        // The proven punctuation cuts also work in pretty envelopes with a long
+        // escaped tool result, where the independent-line fast path cannot help.
         let ends = bytes
             .windows(2)
             .enumerate()
@@ -312,7 +309,7 @@ impl TokenEstimator for TiktokenEstimator {
 
     fn count_bytes(&self, bytes: &[u8]) -> usize {
         self.count_independent_lines(bytes)
-            .or_else(|| self.count_compact_json_parts(bytes))
+            .or_else(|| self.count_json_parts(bytes))
             .unwrap_or_else(|| self.count_uncached(bytes))
     }
 
@@ -453,13 +450,34 @@ mod tests {
             let estimator = bundled_encoding(name).unwrap();
             for bytes in &cases {
                 let exact = estimator.count_uncached(bytes);
-                assert_eq!(
-                    estimator.count_compact_json_parts(bytes),
-                    Some(exact),
-                    "{name}"
-                );
+                assert_eq!(estimator.count_json_parts(bytes), Some(exact), "{name}");
                 assert_eq!(estimator.count_bytes(bytes), exact, "{name}");
             }
+        }
+    }
+
+    #[cfg(feature = "tiktoken")]
+    #[test]
+    fn json_part_counts_cover_pretty_envelopes_with_escaped_tool_json() {
+        let inner = [
+            "[\r\n".as_bytes(),
+            &"  { \"id\": 501, \"note\": \"café 日本語 ১২৩ <|endoftext|> <|fim_prefix|> isn't ready\" },\r\n"
+                .as_bytes().repeat(300),
+            b"  null\r\n]",
+        ]
+        .concat();
+        let request = serde_json::to_vec_pretty(&serde_json::json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "tool", "content": String::from_utf8(inner).unwrap()}],
+        }))
+        .unwrap();
+        assert!(request.contains(&b'\n') && request.windows(4).any(|part| part == b"\\r\\n"));
+        for name in ["o200k_base", "cl100k_base"] {
+            let estimator = bundled_encoding(name).unwrap();
+            let exact = estimator.count_uncached(&request);
+            assert_eq!(estimator.count_independent_lines(&request), None);
+            assert_eq!(estimator.count_json_parts(&request), Some(exact), "{name}");
+            assert_eq!(estimator.count_bytes(&request), exact, "{name}");
         }
     }
 

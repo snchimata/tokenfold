@@ -1783,6 +1783,28 @@ fn warm_forwarding_compression_deadline_probe() {
             let raw = serde_json::to_string_pretty(&request).unwrap();
             assert!(raw.len() < 256 * 1024);
             let baseline = raw.replace(SECRET, "[REDACTED:api_key]");
+            if flags.is_empty() && case == 1 {
+                let estimator = tokenfold_core::pipeline::configured_estimator();
+                estimator.count_bytes(raw.as_bytes());
+                let t = Instant::now();
+                let parsed = serde_json::from_str::<serde_json::Value>(&raw).unwrap();
+                let parse_us = t.elapsed().as_micros();
+                let t = Instant::now();
+                let before = estimator.count_bytes(raw.as_bytes());
+                let count_us = t.elapsed().as_micros();
+                let t = Instant::now();
+                let after = estimator.count_bytes(baseline.as_bytes());
+                let masked_us = t.elapsed().as_micros();
+                let t = Instant::now();
+                let masked =
+                    tokenfold_core::pipeline::redact_safe_baseline(raw.as_bytes()).unwrap();
+                let redact_us = t.elapsed().as_micros();
+                assert!(parsed["messages"].is_array());
+                assert_eq!(masked.bytes, baseline.as_bytes());
+                eprintln!(
+                    "large fixture local diagnostic (µs): parse={parse_us}, count={count_us}, masked_count={masked_us}, redaction_with_proof={redact_us}; tokens={before}->{after}"
+                );
+            }
             let mut measured = Vec::new();
             for sample in 0..SAMPLES {
                 let response = ureq::post(proxy.url("/v1/chat/completions"))

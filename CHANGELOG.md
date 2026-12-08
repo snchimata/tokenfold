@@ -38,6 +38,8 @@
   rewrites with no raw capture unverified in wrap receipts.
 - Share the proxy compression deadline across request inspection and observation
   rewrites, retaining the verified baseline and local timing on expiry.
+- Reuse exact token counts for repeated fragments in provider JSON that mixes
+  physical newlines with escaped tool content.
 - Report the producing strategy and version on successful retrieval of reversible pruning
   and wrap originals, without changing marker syntax or the CLI's restored bytes.
 - Restore complete JSON payloads and legacy wrap captures with the Rust marker resolver.
