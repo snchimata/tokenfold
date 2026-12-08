@@ -6943,6 +6943,98 @@ fn non_streaming_json_usage_is_measured_with_local_counts_and_a_signed_delta() {
 }
 
 #[test]
+fn anthropic_thinking_is_preserved_without_exempting_a_credential_match() {
+    const ORDINARY: &str = "sk-TESTONLY1234509876abcdefghijkl";
+    const PROTECTED: &str = "sk-FIXTURE1234509876abcdefghijklmnopqrstuvwxyz";
+    const THINKING: &str = r#"{ "type":"thinking", "thinking":"example sk-hint keep\/\u0061", "signature":"sig\/\u0062" }"#;
+    let request = |signed: &str| {
+        format!(
+            r#"{{ "model":"claude-sonnet-4-6", "max_tokens":32, "messages":[
+            {{"role":"user","content":"{ORDINARY}"}},
+            {{"role":"assistant","content":[{signed},{{"type":"text","text":"fixture"}}]}},
+            {{"role":"user","content":"continue"}}
+        ] }}"#
+        )
+    };
+    for flags in [&[][..], LEGACY_ENVELOPE] {
+        let (upstream, received) = spawn_echo_upstream_for(4);
+        let proxy = ProxyProcess::start_with_env(
+            &format!("http://{upstream}"),
+            flags,
+            &[("TOKENFOLD_POLICY_DEADLINE_MS", "0")],
+        );
+        let client: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let send = |signed: &str| {
+            client
+                .post(proxy.url("/v1/messages"))
+                .header("Content-Type", "application/json")
+                .send(request(signed).as_bytes())
+                .unwrap()
+        };
+        let okay = send(THINKING);
+        assert_eq!(okay.status(), 200);
+        body_text(okay);
+        let before = received.lock().unwrap().clone();
+        let forwarded = std::str::from_utf8(&before).unwrap();
+        assert!(forwarded.contains(THINKING));
+        assert!(!forwarded.contains(ORDINARY));
+
+        for signed in [
+            format!(r#"{{"type":"\u0074hinking","thinking":"{PROTECTED}","signature":"fixture"}}"#),
+            format!(r#"{{"type":"redacted_thinking","data":"{PROTECTED}"}}"#),
+        ] {
+            let refused = send(&signed);
+            assert_eq!(
+                refused.status(),
+                422,
+                "must not rewrite or forward a protected credential"
+            );
+            assert!(!body_text(refused).contains(PROTECTED));
+            assert_eq!(
+                *received.lock().unwrap(),
+                before,
+                "the rejected body must not reach upstream"
+            );
+        }
+    }
+}
+
+#[test]
+fn anthropic_tool_compression_keeps_an_adjacent_signed_thinking_block_exact() {
+    const THINKING: &str =
+        r#"{ "type":"thinking", "thinking":"fixture\/\u0061", "signature":"sig\/\u0062" }"#;
+    let rows = vec![serde_json::json!({"name": "fixture", "status": "complete", "value": 17}); 100];
+    let text = serde_json::to_string(&serde_json::to_string_pretty(&rows).unwrap()).unwrap();
+    let wire = format!(
+        r#"{{"model":"claude-sonnet-4-6","max_tokens":32,"messages":[
+        {{"role":"user","content":"Read the local fixture."}},
+        {{"role":"assistant","content":[{THINKING},{{"type":"tool_use","id":"toolu_fixture","name":"read","input":{{}}}}]}},
+        {{"role":"user","content":[{{"type":"tool_result","tool_use_id":"toolu_fixture","content":[{{"type":"text","text":{text}}}]}}]}}
+    ]}}"#
+    );
+    let (upstream, received) = spawn_echo_upstream();
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{upstream}"),
+        &[],
+        &[("TOKENFOLD_POLICY_DEADLINE_MS", "1000")],
+    );
+    let reply = ureq::post(proxy.url("/v1/messages"))
+        .header("Content-Type", "application/json")
+        .send(wire.as_bytes())
+        .unwrap();
+    assert_eq!(body_text(reply), r#"{"echo":true}"#);
+    let forwarded = received.lock().unwrap();
+    assert!(
+        forwarded.len() < wire.len(),
+        "eligible tool result should still shrink"
+    );
+    assert!(std::str::from_utf8(&forwarded).unwrap().contains(THINKING));
+}
+
+#[test]
 fn anthropic_forwarding_without_system_uses_registered_tokenizer() {
     let dir = unique_temp_path("anthropic_deadline_model");
     std::fs::create_dir(&dir).unwrap();

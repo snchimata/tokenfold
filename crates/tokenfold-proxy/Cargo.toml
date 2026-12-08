@@ -16,7 +16,7 @@ chunked_transfer = "1.5"
 tokenfold-core = { path = "../tokenfold-core", version = "0.6.2", features = ["proxy-config"] }
 tokenfold-adapters = { path = "../tokenfold-adapters", version = "0.6.2" }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = { workspace = true }
 subtle = "2.6"
 tiny_http = "0.12"

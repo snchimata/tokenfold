@@ -49,7 +49,10 @@ use tokenfold_core::retrieval_store::{
 use tokenfold_core::stats::{self, LedgerRecord, LedgerStore, RetrievalActivity};
 use tokenfold_core::status::Status;
 use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TokenEstimator};
-use tokenfold_core::transforms::{json_prune, redaction::contains_secret};
+use tokenfold_core::transforms::{
+    json_prune,
+    redaction::{RedactionOutcome, contains_secret},
+};
 use tokenfold_core::{
     CompressionInput, CompressionPolicy, Fidelity, InputFormat, Preset, PruningPolicy,
     Representation, TokenFoldError,
@@ -59,6 +62,7 @@ use ureq::http::{Uri, uri::PathAndQuery};
 use crate::{
     cache_layout, guard,
     routes::{Routes, count_generation_path, provider_adapter},
+    thinking,
 };
 
 type BodyReader = Box<dyn Read>;
@@ -1315,6 +1319,22 @@ fn automatic_lineage(
 
 // ---- provider passthrough ----
 
+fn provider_baseline(
+    adapter: Option<AdapterFormat>,
+    body: &[u8],
+) -> Result<RedactionOutcome, (u16, &'static str)> {
+    let safe = recover_private(|| tokenfold_core::pipeline::redact_safe_baseline(body))
+        .and_then(Result::ok)
+        .ok_or((500, "compression safety fallback failed"))?;
+    if adapter == Some(AdapterFormat::AnthropicMessages)
+        && safe.redacted_count > 0
+        && !thinking::unchanged(body, &safe.bytes)
+    {
+        return Err(thinking::CONFLICT);
+    }
+    Ok(safe)
+}
+
 fn handle_passthrough(
     config: &ProxyConfig,
     method: Method,
@@ -1446,11 +1466,9 @@ fn handle_passthrough(
                             },
                         ))));
         if must_mask {
-            let Some(redaction) =
-                recover_private(|| tokenfold_core::pipeline::redact_safe_baseline(&forward_body))
-                    .and_then(Result::ok)
-            else {
-                return error_response(500, "compression safety fallback failed");
+            let redaction = match provider_baseline(adapter, &forward_body) {
+                Ok(redaction) => redaction,
+                Err((status, message)) => return error_response(status, message),
             };
             if redaction.redacted_count != 0 {
                 forward_body = redaction.bytes;
@@ -1469,17 +1487,13 @@ fn handle_passthrough(
             // text; the provider envelope is never folded. The adapter requires an already-redacted
             // baseline, including when host policy forbids all optional transforms.
             if contains_secret(&forward_body) {
-                let redaction = recover_private(|| {
-                    tokenfold_core::pipeline::redact_safe_baseline(&forward_body)
-                })
-                .and_then(Result::ok);
-                if let Some(redaction) = redaction {
-                    observation_redacted = redaction.redacted_count != 0;
-                    forward_body = redaction.bytes;
-                } else if config.observe {
-                    skip_reason = Some("observation_unavailable");
-                } else {
-                    return error_response(500, "compression safety fallback failed");
+                match provider_baseline(adapter, &forward_body) {
+                    Ok(redaction) => {
+                        observation_redacted = redaction.redacted_count != 0;
+                        forward_body = redaction.bytes;
+                    }
+                    Err(_) if config.observe => skip_reason = Some("observation_unavailable"),
+                    Err((status, message)) => return error_response(status, message),
                 }
             }
             let mut builder = compression_builder(config, preset, target_tokens)
@@ -1598,6 +1612,16 @@ fn handle_passthrough(
                 }
             }
         } else if has_provider_body && (legacy_format.is_some() || contains_secret(&forward_body)) {
+            let protect_thinking =
+                adapter == Some(AdapterFormat::AnthropicMessages) && !config.observe;
+            // The legacy whole-body pipeline can publish originals. Reject a protected credential
+            // before that pipeline runs, not after a possibly persistent operation.
+            if protect_thinking
+                && contains_secret(&forward_body)
+                && thinking::conflict(&forward_body)
+            {
+                return error_response(thinking::CONFLICT.0, thinking::CONFLICT.1);
+            }
             let format =
                 legacy_format.unwrap_or(if adapter == Some(AdapterFormat::OpenAiResponses) {
                     InputFormat::OpenAiJson
@@ -1637,8 +1661,16 @@ fn handle_passthrough(
                             skip_reason = Some("deadline");
                         }
                         transform_micros = Some(started.elapsed().as_micros() as u64);
-                        forward_body = output.bytes;
-                        report = Some(output.report);
+                        if protect_thinking && !thinking::unchanged(&forward_body, &output.bytes) {
+                            match provider_baseline(adapter, &forward_body) {
+                                Ok(baseline) => forward_body = baseline.bytes,
+                                Err((status, message)) => return error_response(status, message),
+                            }
+                            skip_reason = Some("protected_thinking");
+                        } else {
+                            forward_body = output.bytes;
+                            report = Some(output.report);
+                        }
                     }
                     Some(Err(
                         TokenFoldError::SafetyViolation(_) | TokenFoldError::ConfigError(_),
@@ -1664,12 +1696,9 @@ fn handle_passthrough(
         // The observation adapter only borrows the baseline already verified above.
         // Whole-body Core was working on a copy and may have panicked before redaction.
         if observation_route.is_none() {
-            let Some(redaction) =
-                recover_private(|| tokenfold_core::pipeline::redact_safe_baseline(&forward_body))
-                    .and_then(Result::ok)
-            else {
-                eprintln!("warning: provider compression safety fallback failed");
-                return error_response(500, "compression safety fallback failed");
+            let redaction = match provider_baseline(adapter, &forward_body) {
+                Ok(redaction) => redaction,
+                Err((status, message)) => return error_response(status, message),
             };
             forward_body = redaction.bytes;
         }

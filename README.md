@@ -363,6 +363,11 @@ If optional compression panics and unwinds, the worker keeps serving and forward
 baseline after mandatory redaction, with `X-TokenFold-Skip-Reason: compression_panic`.
 If mandatory redaction cannot produce a non-growing payload with the same JSON
 structure, the proxy returns an error rather than forwarding unchecked bytes.
+When provider compression is active, Anthropic assistant thinking blocks keep
+their original bytes. If a mandatory mask would change a thinking block, the
+proxy rejects the request locally with HTTP 422 rather than forwarding either
+the unmasked credential or an invalid signed block. Other fields still undergo
+normal redaction, and eligible tool results can still be compressed.
 The request-body limit defaults to 100 MiB and is configurable with
 `--max-body-bytes`. After admission, bodies over the limit are refused with HTTP
 413 and `X-TokenFold-Skip-Reason: oversized` without forwarding them. The limit

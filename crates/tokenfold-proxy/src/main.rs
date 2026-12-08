@@ -2,6 +2,7 @@ mod cache_layout;
 mod guard;
 mod routes;
 mod server;
+mod thinking;
 mod upstream;
 
 use tokenfold_adapters::observation::ObservationPolicy;
