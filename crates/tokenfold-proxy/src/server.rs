@@ -56,6 +56,7 @@ use crate::{guard, routes::Routes};
 
 type BodyReader = Box<dyn Read>;
 const MAX_BUFFERED_RESPONSE_BYTES: usize = 1024 * 1024;
+const ANTHROPIC_MESSAGES_ROUTE: &str = "/v1/messages";
 // Raising the accepted body limit must not raise the application's explicit post-refusal drain.
 const MAX_REFUSAL_DRAIN_BYTES: usize = 10_000_000;
 
@@ -323,7 +324,7 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
 fn provider_route(path: &str) -> &'static str {
     [
         "/v1/chat/completions",
-        "/v1/messages",
+        ANTHROPIC_MESSAGES_ROUTE,
         "/v1/responses",
         "/v1/models",
         "/v1/embeddings",
@@ -745,7 +746,7 @@ fn original_storage_requested(headers: &[Header]) -> bool {
 }
 
 fn is_chat_route(route: &str) -> bool {
-    matches!(route, CHAT_COMPLETIONS_ROUTE | "/v1/messages")
+    matches!(route, CHAT_COMPLETIONS_ROUTE | ANTHROPIC_MESSAGES_ROUTE)
 }
 
 fn observation_format(
@@ -845,7 +846,7 @@ struct RequestShape {
     model: Option<String>,
 }
 
-fn request_shape(bytes: &[u8]) -> Result<RequestShape, serde_json::Error> {
+fn request_shape(route: &str, bytes: &[u8]) -> Result<RequestShape, serde_json::Error> {
     let value: Value = serde_json::from_slice(bytes)?;
     let model = value
         .get("model")
@@ -856,11 +857,14 @@ fn request_shape(bytes: &[u8]) -> Result<RequestShape, serde_json::Error> {
         if messages.is_empty() {
             return None;
         }
-        Some(if obj.contains_key("system") {
-            InputFormat::AnthropicJson
-        } else {
-            InputFormat::OpenAiJson
-        })
+        // The canonical Anthropic route does not require a system prompt.
+        Some(
+            if route == ANTHROPIC_MESSAGES_ROUTE || obj.contains_key("system") {
+                InputFormat::AnthropicJson
+            } else {
+                InputFormat::OpenAiJson
+            },
+        )
     });
     Ok(RequestShape { format, model })
 }
@@ -902,7 +906,7 @@ fn handle_passthrough(
     // Both opaque and large bodies skip even the metadata parse. The compression cap does not
     // reject an already admitted body, and the forwarded bytes must stay untouched.
     let oversized = body.len() > config.max_compress_bytes;
-    let original_shape = (!encoded && !oversized).then(|| request_shape(&body));
+    let original_shape = (!encoded && !oversized).then(|| request_shape(route, &body));
     let can_compress_json =
         config.compress && !encoded && !bypassed && !oversized && content_type.contains("json");
     let media_type = content_type.split(';').next().unwrap_or("").trim();
@@ -1123,7 +1127,7 @@ fn handle_passthrough(
             || observation_redacted
             || compression_panicked)
     {
-        request_shape(&forward_body).ok()
+        request_shape(route, &forward_body).ok()
     } else {
         original_shape.and_then(Result::ok)
     }

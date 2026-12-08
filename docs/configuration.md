@@ -100,7 +100,9 @@ When forwarding compression has a configured deadline, the proxy initializes
 its default tokenizer before listening. With bundled tokenizers enabled, it
 also loads the trusted model table at startup and initializes CL100k if a model
 selects it. Invalid overrides still fail when a compression request needs the
-table. Other local tokenizer backends are still lazy.
+table. Other local tokenizer backends are still lazy. Whole-body forwarding
+on `/v1/messages` consults the Anthropic model table even if the request omits
+`system`.
 `wrap` defaults to 250 ms for local work after the child returns. The CLI,
 MCP, and proxy otherwise have no compression deadline unless configured.
 MCP and proxy use only host configuration and environment, not project discovery.

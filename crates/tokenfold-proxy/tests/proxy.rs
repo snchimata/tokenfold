@@ -1758,7 +1758,7 @@ fn compression_deadline_forwards_a_redacted_baseline_on_both_provider_paths() {
 #[test]
 #[ignore = "warm release loopback timing; run on a controlled machine"]
 fn warm_forwarding_compression_deadline_probe() {
-    forwarding_compression_deadline_probe(false, None);
+    forwarding_compression_deadline_probe("/v1/chat/completions", false, None);
 }
 
 #[test]
@@ -1771,7 +1771,7 @@ fn cold_forwarding_compression_deadline_probe() {
         start.elapsed(),
         estimator.info().backend
     );
-    forwarding_compression_deadline_probe(true, None);
+    forwarding_compression_deadline_probe("/v1/chat/completions", true, None);
 }
 
 #[test]
@@ -1791,18 +1791,39 @@ max_output_tokens = 16384
 "#,
     )
     .unwrap();
-    forwarding_compression_deadline_probe(true, Some(dir.to_str().unwrap()));
+    forwarding_compression_deadline_probe(
+        "/v1/chat/completions",
+        true,
+        Some(dir.to_str().unwrap()),
+    );
     std::fs::remove_file(table).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }
 
-fn forwarding_compression_deadline_probe(first_request_only: bool, model_dir: Option<&str>) {
+#[test]
+#[ignore = "cold Anthropic release loopback timing; run on a controlled machine"]
+fn anthropic_forwarding_compression_deadline_probe() {
+    forwarding_compression_deadline_probe("/v1/messages", true, None);
+}
+
+fn forwarding_compression_deadline_probe(
+    route: &str,
+    first_request_only: bool,
+    model_dir: Option<&str>,
+) {
     const SECRET: &str = "sk-TESTONLY0123456789abcdefghijkl";
     const CEILING_MICROS: u64 = 27_500;
+    let anthropic = route == "/v1/messages";
+    // The Anthropic observation route is not activated in Alpha 2.
+    let modes: &[&[&str]] = if anthropic {
+        &[&[]]
+    } else {
+        &[&[], &["--observations"]]
+    };
     let samples = if first_request_only { 1 } else { 4 };
     let mut over = Vec::new();
-    for flags in [&[][..], &["--observations"][..]] {
-        let cases = if model_dir.is_some() {
+    for &flags in modes {
+        let cases = if model_dir.is_some() || anthropic {
             &[(1300, true)][..]
         } else {
             &[(128, false), (1400, false), (1300, true)][..]
@@ -1846,12 +1867,32 @@ fn forwarding_compression_deadline_probe(first_request_only: bool, model_dir: Op
             } else {
                 vec![row; count]
             };
-            let mut request = chat_with_one_tool_result();
-            if model_dir.is_some() {
-                request["model"] = "deadline-alternate".into();
-            }
-            request["messages"][0]["content"] = SECRET.into();
-            request["messages"][2]["content"] = serde_json::to_string_pretty(&rows).unwrap().into();
+            let tool_text = serde_json::to_string_pretty(&rows).unwrap();
+            let request = if anthropic {
+                serde_json::json!({
+                    "model": "claude-sonnet-4-6", "max_tokens": 256,
+                    "messages": [
+                        {"role":"user", "content":SECRET},
+                        {"role":"assistant", "content":[
+                            {"type":"thinking", "thinking":"protected  text", "signature":"opaque/signature"},
+                            {"type":"tool_use", "id":"toolu_deadline", "name":"queue", "input":{"page":1}}
+                        ]},
+                        {"role":"user", "content":[
+                            {"type":"tool_result", "tool_use_id":"toolu_deadline", "content":[
+                                {"type":"text", "text":tool_text}
+                            ], "cache_control":{"type":"ephemeral"}}
+                        ]}
+                    ]
+                })
+            } else {
+                let mut request = chat_with_one_tool_result();
+                if model_dir.is_some() {
+                    request["model"] = "deadline-alternate".into();
+                }
+                request["messages"][0]["content"] = SECRET.into();
+                request["messages"][2]["content"] = tool_text.into();
+                request
+            };
             let raw = serde_json::to_string_pretty(&request).unwrap();
             assert!(raw.len() < 256 * 1024);
             let baseline = raw.replace(SECRET, "[REDACTED:api_key]");
@@ -1879,7 +1920,7 @@ fn forwarding_compression_deadline_probe(first_request_only: bool, model_dir: Op
             }
             let mut measured = Vec::new();
             for sample in 0..samples {
-                let response = ureq::post(proxy.url("/v1/chat/completions"))
+                let response = ureq::post(proxy.url(route))
                     .header("Content-Type", "application/json")
                     .send(raw.as_bytes())
                     .unwrap();
@@ -1895,10 +1936,22 @@ fn forwarding_compression_deadline_probe(first_request_only: bool, model_dir: Op
                 if deadline {
                     assert_eq!(sent, baseline);
                 }
+                if anthropic {
+                    let forwarded: serde_json::Value = serde_json::from_str(sent).unwrap();
+                    assert_eq!(forwarded["messages"][1], request["messages"][1]);
+                    assert_eq!(
+                        forwarded["messages"][2]["content"][0]["cache_control"],
+                        request["messages"][2]["content"][0]["cache_control"]
+                    );
+                }
                 let event_count = sample + 1;
                 let events = wait_for_events(&proxy, event_count);
                 let event = &events[event_count - 1];
-                if model_dir.is_some() && flags.is_empty() {
+                if anthropic {
+                    let basis = event.estimator.as_ref().unwrap();
+                    assert_eq!(basis.model.as_deref(), Some("o200k_base"));
+                    assert!(!basis.is_exact);
+                } else if model_dir.is_some() && flags.is_empty() {
                     let basis = event.estimator.as_ref().unwrap();
                     assert_eq!(basis.model.as_deref(), Some("cl100k_base"));
                     assert!(basis.is_exact);
@@ -1907,12 +1960,12 @@ fn forwarding_compression_deadline_probe(first_request_only: bool, model_dir: Op
                 if first_request_only || sample != 0 {
                     measured.push(micros);
                     if micros > CEILING_MICROS {
-                        over.push((flags, raw.len(), micros));
+                        over.push((route, flags, raw.len(), micros));
                     }
                 }
             }
             eprintln!(
-                "{flags:?}, {} bytes, varied={varied}, alternate={}, startup {startup:?}, local micros: {measured:?}",
+                "{route} {flags:?}, {} bytes, varied={varied}, alternate={}, startup {startup:?}, local micros: {measured:?}",
                 raw.len(),
                 model_dir.is_some()
             );
@@ -4451,6 +4504,58 @@ fn non_streaming_json_usage_is_measured_with_local_counts_and_a_signed_delta() {
     let local_after = event.local_after_tokens.unwrap();
     assert_eq!(event.provider_delta_tokens, Some(12 - local_after as i64));
     assert!(event.local_transform_micros.is_some());
+}
+
+#[test]
+fn anthropic_forwarding_without_system_uses_registered_tokenizer() {
+    let dir = unique_temp_path("anthropic_deadline_model");
+    std::fs::create_dir(&dir).unwrap();
+    let table = dir.join("models.toml");
+    std::fs::write(
+        &table,
+        r#"[models."local-messages-alias"]
+provider = "anthropic"
+tokenizer = "cl100k_base"
+is_exact = false
+context_tokens = 1000000
+max_output_tokens = 128000
+"#,
+    )
+    .unwrap();
+    let (upstream, received) = spawn_echo_upstream();
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{upstream}"),
+        &[],
+        &[
+            ("TOKENFOLD_POLICY_DEADLINE_MS", "0"),
+            ("TOKENFOLD_CONFIG_DIR", dir.to_str().unwrap()),
+        ],
+    );
+    let raw = r#"{ "model":"local-messages-alias", "max_tokens":256, "messages":[
+        { "role":"user", "content":"sk-TESTONLY0123456789abcdefghijkl" },
+        { "role":"assistant", "content":[
+            { "type":"thinking", "thinking":"keep\/\u0061", "signature":"sig\/\u0062" }
+        ] }
+    ] }"#;
+    let response = ureq::post(proxy.url("/v1/messages"))
+        .header("Content-Type", "application/json")
+        .send(raw.as_bytes())
+        .unwrap();
+    let events = wait_for_events(&proxy, 1);
+    drop(proxy);
+    std::fs::remove_file(table).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+
+    assert_eq!(response.headers()["x-tokenfold-skip-reason"], "deadline");
+    assert_eq!(body_text(response), r#"{"echo":true}"#);
+    assert_eq!(
+        *received.lock().unwrap(),
+        raw.replace("sk-TESTONLY0123456789abcdefghijkl", "[REDACTED:api_key]")
+            .into_bytes()
+    );
+    let basis = events[0].estimator.as_ref().unwrap();
+    assert_eq!(basis.model.as_deref(), Some("cl100k_base"));
+    assert!(!basis.is_exact);
 }
 
 #[test]

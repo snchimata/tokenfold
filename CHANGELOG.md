@@ -42,6 +42,8 @@
   physical newlines with escaped tool content.
 - Initialize the default tokenizer and any configured CL100k encoder before a
   deadline-enabled forwarding proxy starts listening.
+- Use the Anthropic model registry for whole-body `/v1/messages` requests without
+  a system prompt.
 - Reuse exact counting fragments before JSON backslash escapes in varied provider requests.
 - Report the producing strategy and version on successful retrieval of reversible pruning
   and wrap originals, without changing marker syntax or the CLI's restored bytes.
