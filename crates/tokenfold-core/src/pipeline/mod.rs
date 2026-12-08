@@ -388,6 +388,13 @@ fn compress_inner(
         }
         _ => input.format,
     };
+    let timed_toon = !redact_only
+        && input.format == InputFormat::Json
+        && policy.encoding == crate::codec::OutputEncoding::Toon
+        && policy.deadline_ms.is_some_and(|ms| ms != 0);
+    if timed_toon && deadline.expired() {
+        return Err(toon_deadline_error());
+    }
     let invalid_json = |error| TokenFoldError::InvalidInput(format!("invalid JSON: {error}"));
     let needs_prunable_array =
         policy.fidelity.is_none() && policy.thresholds.min_items != 0 && policy.pruning_enabled();
@@ -397,9 +404,20 @@ fn compress_inner(
                 && !needs_prunable_array
                 && !crate::token_estimator::may_need_json_estimator_metadata(&input.bytes) =>
         {
-            crate::router::validate_json(&input.bytes).map_err(invalid_json)?;
+            if timed_toon {
+                crate::router::validate_json_checked(&input.bytes, || deadline.expired())
+                    .map_err(invalid_json)?
+                    .ok_or_else(toon_deadline_error)?;
+            } else {
+                crate::router::validate_json(&input.bytes).map_err(invalid_json)?;
+            }
             None
         }
+        InputFormat::Json if timed_toon => Some(
+            transforms::json::parse_json_checked(&input.bytes, deadline.json_tree_expired())
+                .map_err(invalid_json)?
+                .ok_or_else(toon_deadline_error)?,
+        ),
         InputFormat::Json | InputFormat::OpenAiJson | InputFormat::AnthropicJson => {
             Some(serde_json::from_slice::<Value>(&input.bytes).map_err(invalid_json)?)
         }
@@ -451,11 +469,7 @@ fn compress_inner(
             adjusted
         });
     let policy = adjusted.as_ref().unwrap_or(policy);
-    let original_tokens = if !redact_only
-        && input.format == InputFormat::Json
-        && policy.encoding == crate::codec::OutputEncoding::Toon
-        && policy.deadline_ms.is_some_and(|ms| ms != 0)
-    {
+    let original_tokens = if timed_toon {
         // A timed codec cannot prove non-growth if its original count is unavailable.
         if deadline.expired() {
             return Err(toon_deadline_error());

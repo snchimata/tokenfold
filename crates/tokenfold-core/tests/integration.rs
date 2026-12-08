@@ -119,6 +119,77 @@ fn spent_positive_toon_deadline_refuses_output_and_does_not_store_an_original() 
 }
 
 #[test]
+fn timed_toon_checks_the_clock_before_json_validation() {
+    use std::time::{Duration, Instant};
+    use tokenfold_core::{Fidelity, OutputEncoding, Representation, TokenFoldError};
+
+    let policy = CompressionPolicy::builder()
+        .deadline_ms(1000)
+        .fidelity(Fidelity::Lossless)
+        .representation(Representation::Json)
+        .encoding(OutputEncoding::Toon)
+        .build()
+        .unwrap();
+    for raw in [br#"{"data":[1,]}"#.as_slice(), br#"{"contents":[1,]}"#] {
+        let rejected = |start| {
+            tokenfold_core::pipeline::compress_since(CompressionInput::json(raw), &policy, start)
+        };
+        assert!(matches!(
+            rejected(Instant::now() - Duration::from_secs(2)),
+            Err(TokenFoldError::InvalidInput(message)) if message.contains("TOON") && message.contains("deadline")
+        ));
+        assert!(matches!(
+            rejected(Instant::now()),
+            Err(TokenFoldError::InvalidInput(message)) if message.contains("invalid JSON")
+        ));
+    }
+}
+
+#[test]
+#[ignore = "manual release timing of explicit JSON admission with a positive TOON deadline"]
+fn timed_toon_json_admission_probe() {
+    use std::time::{Duration, Instant};
+    use tokenfold_core::token_estimator::ByteHeuristicEstimator;
+    use tokenfold_core::{Fidelity, OutputEncoding, Representation, TokenFoldError};
+
+    let policy = CompressionPolicy::builder()
+        .deadline_ms(25)
+        .fidelity(Fidelity::Lossless)
+        .representation(Representation::Json)
+        .encoding(OutputEncoding::Toon)
+        .build()
+        .unwrap();
+    let row = r#"{"id":123,"kind":"work","values":[1,2,3],"active":false}"#;
+    let rows = format!("{row}{}", format!(",{row}").repeat(131_071));
+    let mut worst = Duration::ZERO;
+    for key in ["data", "contents"] {
+        let source = format!(r#"{{"{key}":[{rows}]}}"#);
+        for _ in 0..3 {
+            let input = CompressionInput::json(source.as_bytes());
+            let start = Instant::now();
+            let result = tokenfold_core::pipeline::compress_since_with_estimator(
+                input,
+                &policy,
+                start,
+                &ByteHeuristicEstimator,
+            );
+            let elapsed = start.elapsed();
+            assert!(matches!(
+                result,
+                Err(TokenFoldError::InvalidInput(message)) if message.contains("TOON") && message.contains("deadline")
+            ));
+            println!(
+                "{key} bytes={} refused_us={}",
+                source.len(),
+                elapsed.as_micros()
+            );
+            worst = worst.max(elapsed);
+        }
+    }
+    assert!(worst <= Duration::from_micros(27_500), "{worst:?}");
+}
+
+#[test]
 fn timed_toon_refuses_an_unavailable_checked_original_count() {
     use std::cell::Cell;
     use tokenfold_core::report::EstimatorInfo;
