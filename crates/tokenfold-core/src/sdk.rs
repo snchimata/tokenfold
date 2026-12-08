@@ -99,6 +99,7 @@ enum Code {
     SecretDetected,
     Unmet,
     Unknown,
+    Busy,
     Closed,
     Internal,
 }
@@ -132,6 +133,10 @@ impl ErrorData {
                 "budget_error",
                 "required token target could not be verified",
             ),
+            Code::Busy => (
+                "unavailable_error",
+                "a safe baseline could not be verified before the deadline",
+            ),
             Code::Closed => ("unavailable_error", "SDK client is closed"),
             Code::Internal => ("tokenfold_error", "native SDK operation failed"),
         };
@@ -139,7 +144,7 @@ impl ErrorData {
             code,
             class,
             message,
-            retryable: false,
+            retryable: matches!(code, Code::Busy),
             receipt: None,
         }
     }
@@ -390,6 +395,50 @@ fn prepare(
         }
         Some(if expired() { "deadline" } else { reason })
     });
+    if let Some(ms) = policy.deadline_ms.filter(|&ms| ms > 0) {
+        let limit = Duration::from_millis(ms);
+        let ready = crate::token_estimator::prepare_sdk_data_estimator(
+            limit.saturating_sub(start.elapsed()),
+        );
+        if ready != Some(true) {
+            let reason = if mode == SupportMode::Passthrough {
+                if off { "env_off" } else { "passthrough" }
+            } else {
+                skip.unwrap_or(if ready.is_none() {
+                    "deadline"
+                } else {
+                    "count_unavailable"
+                })
+            };
+            if mode != SupportMode::Passthrough && skip.is_none() {
+                verify_unpriced_data(&text, format, &policy, || start.elapsed() >= limit)?;
+            }
+            let mut report = baseline_receipt(
+                format,
+                &policy,
+                0,
+                EstimatorInfo {
+                    backend: "unavailable".into(),
+                    model: None,
+                    is_exact: false,
+                },
+                mode,
+                Some(reason),
+                None,
+            );
+            mark_native_count_unavailable(&mut report, &policy);
+            return Ok(Draft {
+                candidate: None,
+                text,
+                kind,
+                format,
+                mode,
+                policy,
+                report,
+                publication: None,
+            });
+        }
+    }
     let mut originals = Vec::new();
     let (rendered, report) = if mode == SupportMode::Passthrough || skip.is_some() {
         let estimator = crate::token_estimator::configured_estimator();
@@ -490,6 +539,36 @@ fn prepare(
         report,
         publication,
     })
+}
+
+fn verify_unpriced_data(
+    text: &str,
+    format: InputFormat,
+    policy: &CompressionPolicy,
+    mut expired: impl FnMut() -> bool,
+) -> Result<(), ErrorData> {
+    let bytes = text.as_bytes();
+    let not_json = |_| ErrorData::new(Code::NotJson);
+    let busy = || ErrorData::new(Code::Busy);
+    if format == InputFormat::Json {
+        if policy.representation == Some(Representation::Folded) {
+            let value = crate::transforms::json::parse_json_checked(bytes, &mut expired)
+                .map_err(not_json)?
+                .ok_or_else(busy)?;
+            if crate::codec::contains_folded_frame_checked(&value, &mut expired).ok_or_else(busy)? {
+                return Err(ErrorData::new(Code::NotJson));
+            }
+        } else {
+            crate::router::validate_json_checked(bytes, expired)
+                .map_err(not_json)?
+                .ok_or_else(busy)?;
+        }
+    }
+    if crate::transforms::redaction::contains_secret(bytes) {
+        // Without a count we cannot verify that mandatory masking was non-growing.
+        return Err(busy());
+    }
+    Ok(())
 }
 
 #[doc(hidden)]
@@ -758,16 +837,7 @@ fn plan_provider(
         projected,
     );
     if preparation.original_tokens.is_none() {
-        // The numeric fields in the shared legacy receipt cannot express unknown counts.
-        report.budget = None;
-        report.sdk_accounting = Some(crate::report::SdkAccounting {
-            counter_id: "tokenfold:native".into(),
-            original: crate::fit::TokenCount::unavailable(),
-            output: crate::fit::TokenCount::unavailable(),
-            target_tokens: policy.target_tokens.map(|tokens| tokens as u64),
-            require_target: policy.require_target,
-            would_save: None,
-        });
+        mark_native_count_unavailable(&mut report, &policy);
     }
     let digest = serde_json::to_vec(&(
         "sdk-provider-feature-policy:1",
@@ -814,6 +884,19 @@ fn plan_provider(
         report: output.report,
         publication,
     })
+}
+
+fn mark_native_count_unavailable(report: &mut CompressionReport, policy: &CompressionPolicy) {
+    // The numeric fields in the shared legacy receipt cannot express unknown counts.
+    report.budget = None;
+    report.sdk_accounting = Some(crate::report::SdkAccounting {
+        counter_id: "tokenfold:native".into(),
+        original: crate::fit::TokenCount::unavailable(),
+        output: crate::fit::TokenCount::unavailable(),
+        target_tokens: policy.target_tokens.map(|tokens| tokens as u64),
+        require_target: policy.require_target,
+        would_save: None,
+    });
 }
 
 fn baseline_receipt(

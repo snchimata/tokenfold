@@ -29,6 +29,16 @@ pub fn prepare_provider_estimator(
     }
 }
 
+/// Standalone data uses the default encoder. A ready encoder can still price mandatory work.
+pub(crate) fn prepare_sdk_data_estimator(remaining: std::time::Duration) -> Option<bool> {
+    #[cfg(feature = "tiktoken")]
+    if O200K.get().is_none() {
+        return sdk_startup::prepare(None, remaining);
+    }
+    let _ = remaining;
+    Some(true)
+}
+
 pub trait TokenEstimator {
     /// Estimator provenance for `CompressionReport.estimator`.
     fn info(&self) -> EstimatorInfo;

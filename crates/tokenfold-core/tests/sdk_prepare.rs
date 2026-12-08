@@ -963,6 +963,77 @@ fn passthrough_never_optimizes_or_relaxes_a_required_target() {
     assert!(!hard.to_string().contains("TESTONLY"));
 }
 
+#[cfg(feature = "tiktoken")]
+#[test]
+fn cold_data_preparation_respects_native_admission() {
+    use std::time::Instant;
+
+    const CHILD: &str = "TOKENFOLD_TEST_SDK_COLD_CASE";
+    let Ok(case) = std::env::var(CHILD) else {
+        for case in ["optional", "hard", "mask", "invalid", "folded"] {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "cold_data_preparation_respects_native_admission",
+                    "--nocapture",
+                ])
+                .env(CHILD, case)
+                .env_remove("TOKENFOLD_SDK_OFF")
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success(),
+                "{case}: {}\n{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+            print!("{}", String::from_utf8_lossy(&child.stdout));
+        }
+        return;
+    };
+    let raw = r#"{ "items": [1, 2] }"#;
+    let text = match case.as_str() {
+        "mask" => r#"{ "key": "sk-TESTONLY0123456789abcdefghijkl" }"#,
+        "invalid" => r#"{ "items": [1,"#,
+        "folded" => r#"{"__tf_dict__":["v"],"__tf_data__":[[0]]}"#,
+        _ => raw,
+    };
+    let mut call = serde_json::json!({
+        "input": {"kind": "text", "text": text},
+        "options": {"format": "json", "policy": {"deadline_ms": 25}}
+    });
+    if case == "hard" {
+        call["options"]["target_tokens"] = 1000.into();
+        call["options"]["require_target"] = true.into();
+    }
+    if case == "folded" {
+        call["options"]["representation"] = "folded".into();
+    }
+    let wire = call.to_string();
+    let start = Instant::now();
+    let reply = run(&wire);
+    println!("standalone cold {case}: {:?}", start.elapsed());
+    if case == "optional" {
+        assert_eq!(reply["output"], raw);
+        assert_eq!(reply["reason"], "deadline");
+        assert!(reply["tokens_before"].is_null());
+        assert!(reply["tokens_after"].is_null());
+        let _ = tokenfold_core::token_estimator::configured_estimator();
+        let warm = run(&wire);
+        assert_eq!(warm["output"], r#"{"items":[1,2]}"#);
+        assert_eq!(warm["exact"], true);
+        return;
+    }
+    let code = match case.as_str() {
+        "hard" => "unknown",
+        "mask" => "busy",
+        _ => "not_json",
+    };
+    assert_eq!(reply["error"]["code"], code);
+    assert!(reply.get("output").is_none());
+    assert!(!reply.to_string().contains("TESTONLY"));
+}
+
 #[test]
 fn sdk_off_switch_uses_passthrough_without_a_projection() {
     const CHILD: &str = "TOKENFOLD_TEST_SDK_OFF_CHILD";
