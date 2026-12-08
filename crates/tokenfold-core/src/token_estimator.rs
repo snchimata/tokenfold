@@ -8,6 +8,8 @@ use crate::report::EstimatorInfo;
 
 #[cfg(feature = "hf-tokenizer")]
 mod huggingface;
+#[cfg(feature = "tiktoken")]
+mod smollm2_estimate;
 
 pub trait TokenEstimator {
     /// Estimator provenance for `CompressionReport.estimator`.
@@ -42,6 +44,8 @@ pub fn matching_estimator(info: &EstimatorInfo) -> Option<&'static dyn TokenEsti
         #[cfg(feature = "hf-tokenizer")]
         ("huggingface", Some(huggingface::SMOLLM2_REVISION)) => huggingface::smollm2(),
         #[cfg(feature = "tiktoken")]
+        (smollm2_estimate::BACKEND, Some("o200k_base")) => smollm2_estimate::estimator(),
+        #[cfg(feature = "tiktoken")]
         ("tiktoken", Some(name)) => {
             bundled_encoding(name).map(|encoder| encoder as &dyn TokenEstimator)
         }
@@ -58,11 +62,16 @@ pub fn for_model(model: Option<&ModelSpec>) -> impl TokenEstimator + use<> {
     }
     impl Selected {
         fn encoder(&self) -> &'static dyn TokenEstimator {
-            #[cfg(feature = "hf-tokenizer")]
-            if self.tokenizer == ModelTokenizer::Smollm2
-                && let Some(encoder) = huggingface::smollm2()
-            {
-                return encoder;
+            if self.tokenizer == ModelTokenizer::Smollm2 {
+                #[cfg(feature = "hf-tokenizer")]
+                if let Some(encoder) = huggingface::smollm2() {
+                    return encoder;
+                }
+                #[cfg(feature = "tiktoken")]
+                if let Some(encoder) = smollm2_estimate::estimator() {
+                    return encoder;
+                }
+                return &ByteHeuristicEstimator;
             }
             #[cfg(feature = "tiktoken")]
             if self.tokenizer == ModelTokenizer::Cl100kBase {
@@ -77,8 +86,7 @@ pub fn for_model(model: Option<&ModelSpec>) -> impl TokenEstimator + use<> {
     impl TokenEstimator for Selected {
         fn info(&self) -> EstimatorInfo {
             let mut info = self.encoder().info();
-            info.is_exact &= !self.approximate
-                && (self.tokenizer != ModelTokenizer::Smollm2 || info.backend == "huggingface");
+            info.is_exact &= !self.approximate;
             info
         }
 

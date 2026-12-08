@@ -31,6 +31,7 @@
   adapter. The adapter takes the model ID from the caller's route and uses approximate counts.
 - Optionally count SmolLM2-135M-Instruct with its pinned tokenizer using the
   `hf-tokenizer` Rust feature. The default build reports approximate counts for this model.
+- Improve the default SmolLM2 estimate for digit-heavy inputs without marking it exact.
 - Report the producing strategy and version on successful retrieval of reversible pruning
   and wrap originals, without changing marker syntax or the CLI's restored bytes.
 - Restore complete JSON payloads and legacy wrap captures with the Rust marker resolver.
