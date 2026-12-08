@@ -299,6 +299,7 @@ fn run_deadline_probe() {
                     "elapsed_ms": elapsed_ms,
                     "within_tolerance": elapsed_ms <= ceiling_ms,
                     "bypass": output.report.bypass.map(|b| b.reason),
+                    "output_is_input": output.bytes == bytes,
                     "output_bytes": output.bytes.len(),
                     "original_tokens": output.report.original_tokens,
                     "output_tokens": output.report.compressed_tokens,

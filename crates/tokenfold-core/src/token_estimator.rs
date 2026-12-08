@@ -208,6 +208,53 @@ impl TiktokenEstimator {
             bpe,
         })
     }
+
+    fn count_uncached(&self, bytes: &[u8]) -> usize {
+        self.bpe
+            .encode_with_special_tokens(&String::from_utf8_lossy(bytes))
+            .len()
+    }
+
+    fn count_independent_lines(&self, bytes: &[u8]) -> Option<usize> {
+        const MAX_LINE: usize = 512;
+        const CACHE_ENTRIES: usize = 512;
+        if bytes.len() < 4096 || !bytes[..MAX_LINE].contains(&b'\n') {
+            return None;
+        }
+        let lines = bytes.split_inclusive(|&byte| byte == b'\n');
+        if !lines.clone().enumerate().all(|(index, line)| {
+            line.len() <= MAX_LINE
+                && (index == 0
+                    || line
+                        .iter()
+                        .copied()
+                        .find(|b| !matches!(b, b' ' | b'\t'))
+                        .is_some_and(|b| {
+                            b.is_ascii_alphanumeric()
+                                || matches!(b, b'"' | b'{' | b'}' | b'[' | b']')
+                        }))
+        }) {
+            return None;
+        }
+        // Both pinned pre-tokenizers stop at LF before these nonblank lines. In
+        // particular, don't split before a slash (o200k can consume it after LF).
+        // Neither supported encoder has special tokens that span a newline.
+        let mut cache = std::collections::HashMap::<&[u8], usize>::new();
+        Some(
+            lines
+                .map(|line| {
+                    if let Some(&count) = cache.get(line) {
+                        return count;
+                    }
+                    let count = self.count_uncached(line);
+                    if cache.len() < CACHE_ENTRIES {
+                        cache.insert(line, count);
+                    }
+                    count
+                })
+                .sum(),
+        )
+    }
 }
 
 #[cfg(feature = "tiktoken")]
@@ -221,8 +268,8 @@ impl TokenEstimator for TiktokenEstimator {
     }
 
     fn count_bytes(&self, bytes: &[u8]) -> usize {
-        let text = String::from_utf8_lossy(bytes);
-        self.bpe.encode_with_special_tokens(&text).len()
+        self.count_independent_lines(bytes)
+            .unwrap_or_else(|| self.count_uncached(bytes))
     }
 
     fn count_bytes_until(
@@ -291,6 +338,61 @@ mod tests {
 
         assert_eq!(est.count_bytes(b""), 0);
         assert!(est.count_bytes(b"hello world") > 0);
+    }
+
+    #[cfg(feature = "tiktoken")]
+    #[test]
+    fn repeated_lines_match_the_unpartitioned_pinned_encoders() {
+        let mixed = b"{\"id\":12,\r\n  \"a\":\"<|endoftext|> <|fim_prefix|> can't\",\r\n  \"b\":\"bad\xff bytes\",\r\n  \"c\":\"ready\"\r\n}\r\n";
+        let unicode = "INFO 예제 café ১২৩ <|endofprompt|>\n\tlog count 123\n  \"quoted text\"\n";
+        let layouts = [
+            mixed.repeat(80),
+            unicode.as_bytes().repeat(80),
+            "punctuation:!\n/slash can extend the preceding piece\n\n\t \r\nUnicode\n"
+                .repeat(100)
+                .into_bytes(),
+            "a".repeat(600).into_bytes().repeat(8),
+        ];
+        for encoding in ["o200k_base", "cl100k_base"] {
+            let estimator = bundled_encoding(encoding).unwrap();
+            assert!(
+                estimator
+                    .bpe
+                    .special_tokens()
+                    .iter()
+                    .all(|token| !token.contains('\n'))
+            );
+            for (i, fixture) in layouts.iter().enumerate() {
+                let exact = estimator
+                    .bpe
+                    .encode_with_special_tokens(&String::from_utf8_lossy(fixture))
+                    .len();
+                assert_eq!(
+                    estimator.count_independent_lines(fixture),
+                    (i < 2).then_some(exact),
+                    "{encoding}, fixture {i}"
+                );
+                assert_eq!(estimator.count_bytes(fixture), exact, "{encoding}");
+            }
+            for left in [
+                "item\n",
+                "item\r\n",
+                "}/\n",
+                "    \r\n",
+                "résumé \n",
+                "<|endoftext|>\n",
+            ] {
+                for right in ["item", "  123", "\t}", "  [0]", "{\n", "\"é\"", "\t]"] {
+                    let joined = format!("{left}{right}");
+                    assert_eq!(
+                        estimator.count_uncached(joined.as_bytes()),
+                        estimator.count_uncached(left.as_bytes())
+                            + estimator.count_uncached(right.as_bytes()),
+                        "{encoding}: {left:?} + {right:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[cfg(feature = "tiktoken")]
