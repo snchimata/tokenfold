@@ -6281,6 +6281,59 @@ fn upstream_http_errors_preserve_status_body_and_retry_after() {
 }
 
 #[test]
+fn claude_messages_accepts_twenty_mib_without_changing_the_wire_body() {
+    const LENGTH: usize = 20 * 1024 * 1024;
+    let mut bytes =
+        br#"{"model":"claude-sonnet-4-6","max_tokens":32,"messages":[{"role":"user","content":""#
+            .to_vec();
+    let end = br#""}]}"#;
+    bytes.resize(LENGTH - end.len(), b'x');
+    bytes.extend_from_slice(end);
+    let body = Arc::new(bytes);
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(
+        &format!("http://{}", upstream.server_addr()),
+        &["--stateless", "--workers", "1"],
+    );
+    let expected = Arc::clone(&body);
+    let provider = thread::spawn(move || {
+        let mut request = upstream
+            .recv_timeout(Duration::from_secs(12))
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.url(), "/v1/messages");
+        assert_eq!(request.body_length(), Some(LENGTH));
+        let mut chunk = [0; 32 * 1024];
+        for expected_chunk in expected.chunks(chunk.len()) {
+            let received = &mut chunk[..expected_chunk.len()];
+            request.as_reader().read_exact(received).unwrap();
+            assert!(
+                received == expected_chunk,
+                "provider received changed request bytes"
+            );
+        }
+        assert_eq!(request.as_reader().read(&mut chunk).unwrap(), 0);
+        request
+            .respond(Response::from_string(r#"{"accepted":true}"#))
+            .unwrap();
+    });
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(25)))
+        .build()
+        .into();
+    let response = client
+        .post(proxy.url("/v1/messages"))
+        .header("Content-Type", "application/json")
+        .send(body.as_slice())
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["x-tokenfold-skip-reason"], "oversized");
+    assert_eq!(body_text(response), r#"{"accepted":true}"#);
+    provider.join().unwrap();
+}
+
+#[test]
 fn large_upstream_response_streams_before_the_body_is_complete() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy = ProxyProcess::start(&format!("http://{}", listener.local_addr().unwrap()), &[]);

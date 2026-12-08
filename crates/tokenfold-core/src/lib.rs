@@ -8,6 +8,7 @@ pub mod filters;
 pub mod fit;
 pub mod holdout;
 pub mod input;
+pub mod managed_blocks;
 pub mod measurement;
 pub mod models;
 pub mod modes;

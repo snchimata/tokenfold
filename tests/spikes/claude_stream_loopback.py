@@ -1,0 +1,172 @@
+"""Manual W7 qualification against a named native Claude executable and a synthetic provider.
+
+Pass absolute paths to a test-built tokenfold (with its sibling proxy) and native Claude.
+The default holds a single SSE response open for 602 seconds. Use --seconds 1 for a smoke only.
+"""
+
+import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+
+
+FINAL_TEXT = "W7 loopback stream completed."
+
+
+def run_launcher(command, root, env, timeout):
+    windows = os.name == "nt"
+    with subprocess.Popen(
+        command, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", start_new_session=not windows,
+        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if windows else 0,
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # Stop the disposable process tree before dropping the launcher. Killing only the
+            # launcher first can leave the native agent's captured output pipes open on Windows.
+            if windows:
+                if process.poll() is None:
+                    taskkill = Path(env["SYSTEMROOT"]) / "System32" / "taskkill.exe"
+                    subprocess.run([str(taskkill), "/PID", str(process.pid), "/T", "/F"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+            else:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=5)
+            raise
+        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
+def qualify(cli, claude, hold):
+    requests = []
+    elapsed = []
+    entered = time.monotonic()
+
+    class Fixture(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            size = int(self.headers["Content-Length"])
+            if not 0 < size < 2**20:
+                self.send_error(413, "Invalid loopback fixture request size")
+                return
+            request = json.loads(self.rfile.read(size))
+            path = self.path.partition("?")[0]
+            streaming = request.get("stream") is True
+            requests.append((path, streaming, round(time.monotonic() - entered, 3)))
+            if path != "/v1/messages" or not streaming or len(requests) != 1:
+                # An assertion here closes the socket and can make Claude retry the fixture error.
+                self.send_error(400, "Unexpected loopback request")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+
+            def send(kind, **fields):
+                json_data = json.dumps({"type": kind, **fields})
+                encoded = f"event: {kind}\ndata: {json_data}\n\n".encode()
+                self.wfile.write(f"{len(encoded):x}\r\n".encode() + encoded + b"\r\n")
+                self.wfile.flush()
+
+            def text(value):
+                send("content_block_delta", index=0, delta={"type": "text_delta", "text": value})
+
+            start = time.monotonic()
+            send("message_start", message={
+                "id": "msg_w7_loopback", "type": "message", "role": "assistant",
+                "model": request["model"], "content": [], "stop_reason": None,
+                "stop_sequence": None, "usage": {"input_tokens": 20, "output_tokens": 0},
+            })
+            send("content_block_start", index=0, content_block={"type": "text", "text": ""})
+            text("Stream opened. ")
+            for checkpoint in range(20, hold, 20):
+                time.sleep(max(0, start + checkpoint - time.monotonic()))
+                send("ping")
+                if checkpoint % 60 == 0:
+                    text("Still streaming. ")
+                    print(f"{checkpoint}s: loopback stream open", flush=True)
+            time.sleep(max(0, start + hold - time.monotonic()))
+            text(FINAL_TEXT)
+            send("content_block_stop", index=0)
+            send("message_delta", delta={"stop_reason": "end_turn", "stop_sequence": None},
+                 usage={"output_tokens": 30})
+            send("message_stop")
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+            elapsed.append(time.monotonic() - start)
+
+    with tempfile.TemporaryDirectory(prefix="tf-w7-loopback-") as temporary, \
+            ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+        root = Path(temporary)
+        home = root / "home"
+        home.mkdir()
+        for executable in (cli, cli.with_name("tokenfold-proxy" + cli.suffix)):
+            shutil.copy2(executable, root / executable.name)
+        env = {key: value for key, value in os.environ.items() if key.upper() in {
+            "SYSTEMROOT", "WINDIR", "PATH", "PATHEXT", "COMSPEC", "TEMP", "TMP",
+            "SYSTEMDRIVE", "PROGRAMFILES", "PROGRAMDATA",
+        }}
+        deny_external = "http://127.0.0.1:1"
+        env.update(
+            PATH=str(claude.parent) + os.pathsep + env.get("PATH", ""),
+            HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), LOCALAPPDATA=str(home),
+            CLAUDE_CONFIG_DIR=str(home), CI="true", TOKENFOLD_CONFIG_DIR=str(home / "config"),
+            TOKENFOLD_DATA_DIR=str(home / "data"), TOKENFOLD_PROXY_WORKERS="1",
+            TOKENFOLD_PROXY_UPSTREAM_TIMEOUT_SECS=str(hold + 58),
+            API_TIMEOUT_MS=str((hold + 98) * 1000), TOKENFOLD_ANALYTICS_ENABLED="false",
+            DISABLE_TELEMETRY="1", DISABLE_ERROR_REPORTING="1", DISABLE_AUTOUPDATER="1",
+            CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_PROMPT_CACHING="1",
+            HTTP_PROXY=deny_external, HTTPS_PROXY=deny_external, ALL_PROXY=deny_external,
+            NO_PROXY="127.0.0.1", NODE_USE_ENV_PROXY="1",
+            ANTHROPIC_API_KEY="synthetic-w7-loopback-only",
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            try:
+                proc = run_launcher([
+                    str(root / cli.name), "launch", "claude", "--stateless", "--upstream",
+                    f"http://127.0.0.1:{server.server_port}", "--", "-p", "--output-format", "json",
+                    "--model", "claude-sonnet-4-6", "--setting-sources", "", "--strict-mcp-config",
+                    "--no-session-persistence", "--tools", "", "--", "Return this simulated stream.",
+                ], root, env, timeout=hold + 88)
+            except subprocess.TimeoutExpired as error:
+                raise RuntimeError(f"isolated Claude launch timed out: requests={requests!r} provider_finished={elapsed!r}") from error
+            proof = f"requests={requests!r} provider_finished={elapsed!r}"
+            if proc.returncode:
+                raise RuntimeError(f"isolated Claude launch exited {proc.returncode}: {proof}; {proc.stderr[-800:]}")
+            result = json.loads(proc.stdout)
+            assert not result.get("is_error") and FINAL_TEXT in result["result"], proof
+            assert len(requests) == 1 and len(elapsed) == 1 and elapsed[0] >= hold, proof
+            print(f"PASS: one named-Claude loopback stream finished after {elapsed[0]:.3f}s")
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tokenfold", required=True, type=Path)
+    parser.add_argument("--claude", required=True, type=Path)
+    parser.add_argument("--seconds", type=int, default=602)
+    options = parser.parse_args()
+    if not 1 <= options.seconds <= 1200:
+        parser.error("--seconds must be in 1..1200")
+    qualify(options.tokenfold.resolve(strict=True), options.claude.resolve(strict=True), options.seconds)
