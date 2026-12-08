@@ -178,6 +178,23 @@ fn is_disabled() -> bool {
     std::env::var_os(RTK_DISABLED_ENV).is_some_and(|v| v != "0" && !v.is_empty())
 }
 
+fn file_tee_confirmed(path: &Path) -> bool {
+    let Ok(output) = std::process::Command::new(path)
+        .args(["config", "recall"])
+        .output()
+    else {
+        return false;
+    };
+    let Ok(status) = std::str::from_utf8(&output.stdout) else {
+        return false;
+    };
+    output.status.success()
+        && status
+            .lines()
+            .filter_map(|line| line.strip_prefix("recall mode: "))
+            .eq(["tee"])
+}
+
 /// Creates a fresh, per-run, owner-only directory for RTK's raw tee. Deleted after ingestion by
 /// [`CaptureDir`]'s `Drop`.
 fn make_capture_dir() -> Result<PathBuf, TokenFoldError> {
@@ -267,12 +284,13 @@ pub fn run(
     cmd.args(child_argv);
 
     // Own the capture dir for the whole run; it is deleted when `_capture_dir` drops.
-    let capture_dir = if capture_raw {
+    let capture_dir = if capture_raw && file_tee_confirmed(path) {
         let dir = make_capture_dir()?;
-        cmd.env(RTK_TEE_DIR_ENV, &dir);
+        // A directory cannot be opened as the SQLite database if the mode changes after probing.
+        cmd.env(RTK_TEE_DIR_ENV, &dir).env("RTK_RECALL_DB", &dir);
         Some(dir)
     } else {
-        // Filtering alone does not opt into archiving raw output outside Tokenfold's screen.
+        // Filtering alone or an unconfirmed tee mode cannot authorize a raw archive.
         cmd.env("RTK_RECALL", "0").env("RTK_TEE", "0");
         None
     };
@@ -288,9 +306,16 @@ pub fn run(
     let mut filtered = output.stdout;
     filtered.extend_from_slice(&output.stderr);
 
-    let raw_capture = capture_dir
-        .as_ref()
-        .map(|dir| read_capture(dir, filtered.len()));
+    let raw_capture = capture_raw.then(|| {
+        if let Some(dir) = &capture_dir {
+            read_capture(dir, filtered.len())
+        } else {
+            RawCapture {
+                bytes: Vec::new(),
+                completeness: "unavailable".to_string(),
+            }
+        }
+    });
 
     Ok(RtkRun {
         output: filtered,
@@ -339,8 +364,9 @@ pub fn doctor_probe() -> RtkDoctor {
             // until the user opts in. Report honestly rather than claim readiness.
             raw_capture: "unavailable".to_string(),
             notes: vec![
-                "CCR needs RTK file tee mode ([retriever] mode=\"tee\" with tee_on_success=true, \
-                 or the older [tee] configuration); tokenfold supplies a per-run RTK_TEE_DIR"
+                "CCR needs 'rtk config recall' to confirm file tee mode ([retriever] mode=\"tee\" \
+                 with tee_on_success=true, or a migrated [tee] configuration); \
+                 tokenfold supplies a per-run RTK_TEE_DIR"
                     .to_string(),
             ],
         },

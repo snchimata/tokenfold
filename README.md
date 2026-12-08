@@ -459,6 +459,9 @@ bypasses truncation altogether. Explicit `--rtk` uses RTK's separate filtering
 behavior for other commands. Without `--rtk-capture-raw`, Tokenfold disables RTK
 recall and legacy tee archives for that invocation only, without editing RTK's
 configuration.
+With `--rtk-capture-raw`, Tokenfold requires `rtk config recall` to confirm file
+tee mode. If RTK uses SQLite or its mode cannot be verified, filtering still
+runs, but raw capture is unavailable and RTK archives remain disabled.
 
 If captured command output is malformed JSON, `wrap` skips filters and retrieval,
 keeps the bytes apart from mandatory secret redaction, and records `invalid_json`.

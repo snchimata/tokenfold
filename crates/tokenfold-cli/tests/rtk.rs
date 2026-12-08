@@ -30,6 +30,13 @@ if [ "$1" = "--version" ]; then
   echo "${FAKE_RTK_VERSION:-rtk 0.4.1}"
   exit 0
 fi
+if [ "$1" = "config" ] && [ "$2" = "recall" ]; then
+  if [ "$FAKE_RTK_MODE" = failed ]; then printf 'recall mode: tee\n'; exit 3; fi
+  if [ "$FAKE_RTK_MODE" = ambiguous ]; then printf 'recall mode: tee\nrecall mode: sqlite\n'; exit 0; fi
+  if [ -n "$FAKE_RTK_MODE" ]; then printf 'recall mode: %s\n' "$FAKE_RTK_MODE"; else printf 'recall mode: tee\n'; fi
+  exit 0
+fi
+if [ "$FAKE_RTK_EXPECT_DB_BLOCK" = 1 ] && [ ! -d "$RTK_RECALL_DB" ]; then exit 98; fi
 if [ -n "$FAKE_RTK_ARCHIVE" ]; then
   if [ "$FAKE_RTK_LEGACY" = 1 ]; then archive="$RTK_TEE"; else archive="$RTK_RECALL"; fi
   if [ "$archive" != 0 ]; then printf '%s' 'unredacted test archive' > "$FAKE_RTK_ARCHIVE"; fi
@@ -49,6 +56,8 @@ if \"%~1\"==\"--version\" (\r\n\
   if defined FAKE_RTK_VERSION (echo %FAKE_RTK_VERSION%) else (echo rtk 0.4.1)\r\n\
   exit /b 0\r\n\
 )\r\n\
+if \"%~1 %~2\"==\"config recall\" goto recall_mode\r\n\
+if \"%FAKE_RTK_EXPECT_DB_BLOCK%\"==\"1\" if not exist \"%RTK_RECALL_DB%\\.\" exit /b 98\r\n\
 if defined FAKE_RTK_ARCHIVE (\r\n\
   if \"%FAKE_RTK_LEGACY%\"==\"1\" (\r\n\
     if not \"%RTK_TEE%\"==\"0\" >\"%FAKE_RTK_ARCHIVE%\" echo unredacted test archive\r\n\
@@ -63,6 +72,18 @@ if defined RTK_TEE_DIR if defined FAKE_RTK_TEE_TRUNCATED_AT (\r\n\
 )\r\n\
 if defined FAKE_RTK_STDOUT (echo %FAKE_RTK_STDOUT%) else (echo FILTERED)\r\n\
 if defined FAKE_RTK_EXIT exit /b %FAKE_RTK_EXIT%\r\n\
+exit /b 0\r\n\
+:recall_mode\r\n\
+if \"%FAKE_RTK_MODE%\"==\"failed\" (\r\n\
+  echo recall mode: tee\r\n\
+  exit /b 3\r\n\
+)\r\n\
+if \"%FAKE_RTK_MODE%\"==\"ambiguous\" (\r\n\
+  echo recall mode: tee\r\n\
+  echo recall mode: sqlite\r\n\
+  exit /b 0\r\n\
+)\r\n\
+if defined FAKE_RTK_MODE (echo recall mode: %FAKE_RTK_MODE%) else (echo recall mode: tee)\r\n\
 exit /b 0\r\n";
 
 /// Writes a platform-appropriate fake `rtk` into `dir` and returns its path.
@@ -250,12 +271,56 @@ fn rtk_does_not_archive_without_raw_capture_consent() {
 }
 
 #[test]
+fn rtk_capture_cannot_enable_unverified_archive_modes() {
+    let dir = unique_dir("rtk_capture_mode");
+    let rtk = fake_rtk(&dir);
+    for mode in ["sqlite", "disabled", "unknown", "failed", "ambiguous"] {
+        let archive = dir.join(format!("archive-{mode}"));
+        let store = dir.join(format!("store-{mode}"));
+        let out = tf(&dir)
+            .env("TOKENFOLD_RTK_BIN", &rtk)
+            .env("TOKENFOLD_RETRIEVAL_STORE_PATH", &store)
+            .env("FAKE_RTK_MODE", mode)
+            .env("FAKE_RTK_ARCHIVE", &archive)
+            .env(
+                "FAKE_RTK_TEE",
+                "synthetic full output longer than the filtered result",
+            )
+            .env("FAKE_RTK_EXIT", "17")
+            .env("RTK_RECALL", "1")
+            .env("RTK_TEE", "1")
+            .args([
+                "wrap",
+                "--rtk",
+                "--rtk-capture-raw",
+                "--json",
+                "--",
+                "git",
+                "--version",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(17), "mode {mode}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "FILTERED");
+        let report = report_from_stderr(&out.stderr);
+        assert!(!archive.exists(), "implicit archive in mode {mode}");
+        assert_eq!(
+            report["pipeline"]["raw_capture"], "unavailable",
+            "mode {mode}"
+        );
+        assert!(report["pipeline"]["raw_input_bytes"].is_null());
+        assert!(stored_bins(&store).is_empty());
+    }
+}
+
+#[test]
 fn ccr_complete_capture_persists_and_reports_full() {
     let dir = unique_dir("ccr_ok");
     let rtk = fake_rtk(&dir);
     let store = dir.join("store");
     let out = tf(&dir)
         .env("TOKENFOLD_RTK_BIN", &rtk)
+        .env("FAKE_RTK_EXPECT_DB_BLOCK", "1")
         .env(
             "FAKE_RTK_TEE",
             "the complete pre-RTK raw output, longer than the filtered stdout",
