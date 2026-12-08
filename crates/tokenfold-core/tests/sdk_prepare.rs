@@ -1,5 +1,140 @@
 use tokenfold_core::sdk::prepare_json;
 
+#[test]
+fn stepped_counter_admits_only_returned_bytes() {
+    use tokenfold_core::sdk::PrepareSession;
+    let wire = r#"{"input":{"kind":"text","text":"{ \"items\" : [ 1, 2, 3 ] }"},"options":{"target_tokens":5,"require_target":true}}"#;
+    let mut session = PrepareSession::begin(wire, "custom:test").unwrap();
+    let action: serde_json::Value = serde_json::from_str(&session.action().unwrap()).unwrap();
+    assert_eq!(action["action"], "count");
+    assert_eq!(action["purpose"], "original");
+    assert_eq!(action["scope"], "rendered_text");
+    assert_eq!(action["payload"], "{ \"items\" : [ 1, 2, 3 ] }");
+    assert!(session.finish().is_err());
+    assert!(
+        session
+            .step(r#"{"candidate_id":1,"counter_id":"different","tokens":12,"basis":"exact"}"#)
+            .is_err()
+    );
+    let next = session
+        .step(r#"{"candidate_id":1,"counter_id":"custom:test","tokens":12,"basis":"exact"}"#)
+        .unwrap();
+    let candidate: serde_json::Value = serde_json::from_str(&next).unwrap();
+    assert_eq!(candidate["purpose"], "candidate");
+    assert_eq!(candidate["payload"], r#"{"items":[1,2,3]}"#);
+    let done = session
+        .step(r#"{"candidate_id":2,"counter_id":"custom:test","tokens":4,"basis":"exact"}"#)
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&done).unwrap()["action"],
+        "done"
+    );
+    let reply: serde_json::Value = serde_json::from_str(&session.finish().unwrap()).unwrap();
+    assert_eq!(reply["output"], r#"{"items":[1,2,3]}"#);
+    assert_eq!(reply["tokens_before"], 12);
+    assert_eq!(reply["tokens_after"], 4);
+    assert_eq!(
+        reply["receipt"]["sdk_accounting"]["counter_id"],
+        "custom:test"
+    );
+    assert!(session.finish().is_err());
+}
+
+#[test]
+fn stepped_counts_cannot_publish_growth_unknowns_or_observed_previews() {
+    use tokenfold_core::sdk::PrepareSession;
+    let original = "{ \"items\" : [ 1, 2, 3 ] }";
+    let call = |options: serde_json::Value| {
+        serde_json::json!({"input":{"kind":"text","text":original},"options":options}).to_string()
+    };
+    let count = |id, tokens: Option<u64>, basis| {
+        serde_json::json!({"candidate_id":id,"counter_id":"test-counter","tokens":tokens,"basis":basis}).to_string()
+    };
+    let result = |options, before: Option<u64>, after, basis| {
+        let mut s = PrepareSession::begin(&call(options), "test-counter").unwrap();
+        let next = s
+            .step(&count(
+                1,
+                before,
+                if before.is_some() {
+                    "exact"
+                } else {
+                    "unavailable"
+                },
+            ))
+            .unwrap();
+        if serde_json::from_str::<serde_json::Value>(&next).unwrap()["action"] == "count" {
+            s.step(&count(2, after, basis)).unwrap();
+        }
+        serde_json::from_str::<serde_json::Value>(&s.finish().unwrap()).unwrap()
+    };
+    for (after, basis, reason) in [
+        (Some(13), "exact", "counter_growth"),
+        (Some(4), "estimated", "counter_unverified"),
+        (None, "unavailable", "counter_unverified"),
+    ] {
+        let reply = result(serde_json::json!({}), Some(12), after, basis);
+        assert_eq!(reply["output"], original);
+        assert_eq!(reply["reason"], reason);
+        assert_eq!(reply["saved"], 0);
+        assert_eq!(reply["tokens_after"], 12);
+        assert!(reply["receipt"]["budget"].is_null());
+    }
+    let unknown = result(
+        serde_json::json!({"target_tokens":5,"require_target":true}),
+        None,
+        None,
+        "unavailable",
+    );
+    assert_eq!(unknown["error"]["code"], "unknown");
+    assert!(unknown.get("output").is_none());
+    assert!(unknown["error"]["receipt"]["sdk_accounting"]["output"]["tokens"].is_null());
+    let observe = result(
+        serde_json::json!({"mode":"observe"}),
+        Some(12),
+        Some(4),
+        "exact",
+    );
+    assert_eq!(observe["output"], original);
+    assert_eq!(observe["tokens_after"], 12);
+    assert_eq!(observe["would_save"], 8);
+    let hard = result(
+        serde_json::json!({"mode":"observe","target_tokens":5,"require_target":true}),
+        Some(12),
+        Some(4),
+        "exact",
+    );
+    assert_eq!(hard["error"]["code"], "unmet");
+    assert!(hard.get("output").is_none());
+    let expired = result(
+        serde_json::json!({"policy":{"deadline_ms":0}}),
+        Some(12),
+        Some(4),
+        "exact",
+    );
+    assert_eq!(expired["output"], original);
+    assert_eq!(expired["reason"], "deadline");
+}
+
+#[test]
+fn stepped_optimization_cannot_undo_mandatory_redaction() {
+    use tokenfold_core::sdk::PrepareSession;
+    let mut session = PrepareSession::begin(
+        r#"{"input":{"kind":"text","text":"private sk-TESTONLY0123456789abcdefghijkl"}}"#,
+        "test-counter",
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&session.action().unwrap()).unwrap()["action"],
+        "done"
+    );
+    let result = session.finish().unwrap();
+    assert!(!result.contains("TESTONLY"));
+    let reply: serde_json::Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(reply["error"]["code"], "secret_detected");
+    assert!(reply.get("output").is_none());
+}
+
 fn run(wire: &str) -> serde_json::Value {
     serde_json::from_str(&prepare_json(wire).unwrap()).unwrap()
 }

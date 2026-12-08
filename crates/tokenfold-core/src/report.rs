@@ -43,6 +43,10 @@ pub struct CompressionReport {
     /// Candidate savings, separate from the accounting of bytes actually returned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub would_save: Option<usize>,
+    /// Host accounting for the original and returned text on one caller-owned counter.
+    /// Ordinary token fields still describe the native accounting of those bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdk_accounting: Option<SdkAccounting>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub units: Vec<UnitReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -138,6 +142,7 @@ impl CompressionReport {
             feature_digest: None,
             mode: None,
             would_save: None,
+            sdk_accounting: None,
             units: Vec::new(),
             reverted_units: None,
             transforms,
@@ -153,6 +158,17 @@ pub enum SupportMode {
     Optimize,
     Observe,
     Passthrough,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SdkAccounting {
+    pub counter_id: String,
+    pub original: crate::fit::TokenCount,
+    pub output: crate::fit::TokenCount,
+    pub target_tokens: Option<u64>,
+    pub require_target: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub would_save: Option<u64>,
 }
 
 /// A selected provider JSON span. Counts and hashes describe its encoded wire value.
@@ -698,7 +714,7 @@ mod tests {
         assert_eq!(
             props
                 .keys()
-                .filter(|key| !matches!(key.as_str(), "mode" | "would_save"))
+                .filter(|key| !matches!(key.as_str(), "mode" | "would_save" | "sdk_accounting"))
                 .collect::<Vec<_>>(),
             expected.as_object().unwrap().keys().collect::<Vec<_>>(),
         );

@@ -10,6 +10,9 @@ use crate::{
     CompressionInput, CompressionOutput, CompressionPolicy, Fidelity, InputFormat, Representation,
 };
 
+mod stepped;
+pub use stepped::PrepareSession;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PrepareCall {
@@ -65,6 +68,7 @@ enum Code {
     BadOption,
     NotJson,
     NeedsStore,
+    SecretDetected,
     Unmet,
     Unknown,
     Internal,
@@ -86,6 +90,10 @@ impl ErrorData {
             Code::BadOption => ("input_error", "invalid or unsupported prepare option"),
             Code::NotJson => ("input_error", "input is not supported JSON"),
             Code::NeedsStore => ("unavailable_error", "reversible preparation needs a store"),
+            Code::SecretDetected => (
+                "refused_error",
+                "secret-bearing input is not eligible for stepped optimization",
+            ),
             Code::Unmet => ("budget_error", "required token target was not met"),
             Code::Unknown => (
                 "budget_error",
@@ -119,10 +127,10 @@ struct Decision {
     fidelity: Fidelity,
     changed: bool,
     reason: Option<String>,
-    tokens_before: usize,
-    tokens_after: usize,
-    saved: usize,
-    would_save: Option<usize>,
+    tokens_before: Option<u64>,
+    tokens_after: Option<u64>,
+    saved: Option<u64>,
+    would_save: Option<u64>,
     exact: bool,
     budget_status: Option<Budget>,
     receipt: CompressionReport,
@@ -133,7 +141,8 @@ pub fn prepare_json(wire: &str) -> serde_json::Result<String> {
     serialize_reply(
         serde_json::from_str(wire)
             .map_err(|_| ErrorData::new(Code::BadOption))
-            .and_then(prepare),
+            .and_then(|call| prepare(call, false))
+            .and_then(Draft::finish),
     )
 }
 
@@ -193,7 +202,37 @@ fn prepare_policy(
     builder.build().map_err(bad_option)
 }
 
-fn prepare(call: PrepareCall) -> Result<Decision, ErrorData> {
+struct Draft {
+    text: String,
+    candidate: Option<String>,
+    kind: String,
+    format: InputFormat,
+    mode: SupportMode,
+    policy: CompressionPolicy,
+    report: CompressionReport,
+}
+
+impl Draft {
+    fn finish(self) -> Result<Decision, ErrorData> {
+        let Self {
+            text,
+            candidate,
+            kind,
+            mode,
+            policy,
+            report,
+            ..
+        } = self;
+        let rendered = if mode == SupportMode::Optimize {
+            candidate
+        } else {
+            None
+        };
+        finish(text, rendered, kind, mode, &policy, report)
+    }
+}
+
+fn prepare(call: PrepareCall, stepped: bool) -> Result<Draft, ErrorData> {
     let PrepareCall { input, options } = call;
     let (mode, off) = effective_mode(options.mode);
     let policy = prepare_policy(&options, mode)?;
@@ -243,12 +282,14 @@ fn prepare(call: PrepareCall) -> Result<Decision, ErrorData> {
             ),
         )
     } else {
+        // With a host counter the native target cannot decide to skip a viable transform.
+        let working_policy = stepped.then(|| untargeted(&policy));
         let output = crate::compress(
             CompressionInput {
                 format,
                 bytes: text.as_bytes().to_vec(),
             },
-            &policy,
+            working_policy.as_ref().unwrap_or(&policy),
         )
         .map_err(|error| {
             ErrorData::new(match error {
@@ -258,15 +299,20 @@ fn prepare(call: PrepareCall) -> Result<Decision, ErrorData> {
                 _ => Code::Internal,
             })
         })?;
-        let report = output.report;
+        let mut report = output.report;
         if mode == SupportMode::Observe {
             let reason = report
                 .bypass
                 .as_ref()
                 .map_or("observed", |bypass| bypass.reason.as_str());
             let projected = (reason != "deadline").then_some(report.saved_tokens);
+            let candidate = if stepped && projected.is_some() && output.bytes != text.as_bytes() {
+                Some(String::from_utf8(output.bytes).map_err(|_| ErrorData::new(Code::Internal))?)
+            } else {
+                None
+            };
             (
-                None,
+                candidate,
                 baseline_receipt(
                     format,
                     &policy,
@@ -278,12 +324,30 @@ fn prepare(call: PrepareCall) -> Result<Decision, ErrorData> {
                 ),
             )
         } else {
+            if stepped {
+                report.feature_digest = Some(crate::features::snapshot(&policy).feature_digest);
+            }
             let rendered =
                 String::from_utf8(output.bytes).map_err(|_| ErrorData::new(Code::Internal))?;
             (Some(rendered), report)
         }
     };
-    finish(text, rendered, kind, mode, &policy, report)
+    Ok(Draft {
+        candidate: rendered.filter(|value| value != &text),
+        text,
+        kind,
+        format,
+        mode,
+        policy,
+        report,
+    })
+}
+
+fn untargeted(policy: &CompressionPolicy) -> CompressionPolicy {
+    let mut working = policy.clone();
+    working.target_tokens = None;
+    working.require_target = false;
+    working
 }
 
 fn finish(
@@ -294,17 +358,53 @@ fn finish(
     policy: &CompressionPolicy,
     report: CompressionReport,
 ) -> Result<Decision, ErrorData> {
-    let exact = report.estimator.is_exact;
+    let accounting = report.sdk_accounting.as_ref();
+    let exact = accounting.map_or(report.estimator.is_exact, |counts| {
+        counts.output.basis == crate::fit::CountBasis::Exact
+    });
+    let (tokens_before, tokens_after, saved, would_save) = accounting.map_or_else(
+        || {
+            (
+                Some(report.original_tokens as u64),
+                Some(report.compressed_tokens as u64),
+                Some(report.saved_tokens as u64),
+                report.would_save.map(|count| count as u64),
+            )
+        },
+        |counts| {
+            (
+                counts.original.tokens,
+                counts.output.tokens,
+                counts
+                    .original
+                    .tokens
+                    .zip(counts.output.tokens)
+                    .map(|(before, after)| before.saturating_sub(after)),
+                counts.would_save,
+            )
+        },
+    );
+    let meets_target = accounting.map_or_else(
+        || report.meets_exact_target(),
+        |counts| {
+            exact
+                && counts
+                    .output
+                    .tokens
+                    .zip(policy.target_tokens)
+                    .is_some_and(|(count, target)| count <= target as u64)
+        },
+    );
     let budget_status = policy.target_tokens.map(|_| {
         if !exact {
             Budget::Unknown
-        } else if report.meets_exact_target() {
+        } else if meets_target {
             Budget::Met
         } else {
             Budget::Unmet
         }
     });
-    if policy.require_target && !report.meets_exact_target() {
+    if policy.require_target && !meets_target {
         let mut error = ErrorData::new(if exact { Code::Unmet } else { Code::Unknown });
         error.receipt = Some(Box::new(report));
         return Err(error);
@@ -339,10 +439,10 @@ fn finish(
             .expect("native SDK policy specifies fidelity"),
         changed,
         reason,
-        tokens_before: report.original_tokens,
-        tokens_after: report.compressed_tokens,
-        saved: report.saved_tokens,
-        would_save: report.would_save,
+        tokens_before,
+        tokens_after,
+        saved,
+        would_save,
         exact,
         budget_status,
         receipt: report,
@@ -379,6 +479,18 @@ pub fn prepare_provider_json(
         SupportMode,
     ) -> Result<ProviderPreparation, ProviderError>,
 ) -> serde_json::Result<String> {
+    serialize_reply(plan_provider(wire, adapter).and_then(Draft::finish))
+}
+
+fn plan_provider(
+    wire: &str,
+    adapter: impl FnOnce(
+        &str,
+        &[u8],
+        &CompressionPolicy,
+        SupportMode,
+    ) -> Result<ProviderPreparation, ProviderError>,
+) -> Result<Draft, ErrorData> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Call {
@@ -388,81 +500,81 @@ pub fn prepare_provider_json(
         options: PrepareOptions,
     }
 
-    let result = (|| {
-        let Call {
-            protocol,
-            request,
-            options,
-        } = serde_json::from_str(wire).map_err(|_| ErrorData::new(Code::BadOption))?;
-        if options.format.is_some() {
-            return Err(ErrorData::new(Code::BadOption));
+    let Call {
+        protocol,
+        request,
+        options,
+    } = serde_json::from_str(wire).map_err(|_| ErrorData::new(Code::BadOption))?;
+    if options.format.is_some() {
+        return Err(ErrorData::new(Code::BadOption));
+    }
+    let (mode, off) = effective_mode(options.mode);
+    let policy = prepare_policy(&options, mode)?;
+    let preparation = adapter(&protocol, request.as_bytes(), &policy, mode).map_err(|error| {
+        ErrorData::new(match error {
+            ProviderError::BadOption => Code::BadOption,
+            ProviderError::NotJson => Code::NotJson,
+            ProviderError::Internal => Code::Internal,
+        })
+    })?;
+    let reason = match mode {
+        SupportMode::Passthrough => Some(if off { "env_off" } else { "passthrough" }),
+        SupportMode::Observe => preparation.reason.or(Some("observed")),
+        SupportMode::Optimize => preparation.reason,
+    };
+    let projected = (mode == SupportMode::Observe
+        && reason != Some("deadline")
+        && reason != Some("unsupported_protocol"))
+    .then(|| {
+        preparation.candidate.as_ref().map_or(0, |(_, after)| {
+            preparation.original_tokens.saturating_sub(*after)
+        })
+    });
+    let mut report = baseline_receipt(
+        preparation.format,
+        &policy,
+        preparation.original_tokens,
+        preparation.estimator,
+        mode,
+        reason,
+        projected,
+    );
+    let digest = serde_json::to_vec(&(
+        "sdk-provider-feature-policy:1",
+        &protocol,
+        &report.feature_digest,
+    ))
+    .expect("provider fingerprint is JSON-compatible");
+    report.feature_digest = Some(crate::retrieval_store::hex_sha256(&digest));
+    let mut output = CompressionOutput {
+        bytes: Vec::new(),
+        report,
+    };
+    let mut rendered = None;
+    if mode == SupportMode::Optimize {
+        if !preparation.units.is_empty() {
+            output.report.units = preparation.units;
+            output.report.reverted_units = Some(preparation.reverted_units);
         }
-        let (mode, off) = effective_mode(options.mode);
-        let policy = prepare_policy(&options, mode)?;
-        let preparation =
-            adapter(&protocol, request.as_bytes(), &policy, mode).map_err(|error| {
-                ErrorData::new(match error {
-                    ProviderError::BadOption => Code::BadOption,
-                    ProviderError::NotJson => Code::NotJson,
-                    ProviderError::Internal => Code::Internal,
-                })
-            })?;
-        let reason = match mode {
-            SupportMode::Passthrough => Some(if off { "env_off" } else { "passthrough" }),
-            SupportMode::Observe => preparation.reason.or(Some("observed")),
-            SupportMode::Optimize => preparation.reason,
-        };
-        let projected = (mode == SupportMode::Observe
-            && reason != Some("deadline")
-            && reason != Some("unsupported_protocol"))
-        .then(|| {
-            preparation.candidate.as_ref().map_or(0, |(_, after)| {
-                preparation.original_tokens.saturating_sub(*after)
-            })
-        });
-        let mut report = baseline_receipt(
-            preparation.format,
-            &policy,
-            preparation.original_tokens,
-            preparation.estimator,
-            mode,
-            reason,
-            projected,
-        );
-        let digest = serde_json::to_vec(&(
-            "sdk-provider-feature-policy:1",
-            &protocol,
-            &report.feature_digest,
-        ))
-        .expect("provider fingerprint is JSON-compatible");
-        report.feature_digest = Some(crate::retrieval_store::hex_sha256(&digest));
-        let mut output = CompressionOutput {
-            bytes: Vec::new(),
-            report,
-        };
-        let mut rendered = None;
-        if mode == SupportMode::Optimize {
-            if !preparation.units.is_empty() {
-                output.report.units = preparation.units;
-                output.report.reverted_units = Some(preparation.reverted_units);
-            }
-            if let Some((bytes, tokens)) = preparation.candidate {
-                crate::pipeline::commit_provider_candidate(&mut output, bytes, tokens);
-                rendered = Some(
-                    String::from_utf8(output.bytes).map_err(|_| ErrorData::new(Code::Internal))?,
-                );
-            }
+        if let Some((bytes, tokens)) = preparation.candidate {
+            crate::pipeline::commit_provider_candidate(&mut output, bytes, tokens);
+            rendered =
+                Some(String::from_utf8(output.bytes).map_err(|_| ErrorData::new(Code::Internal))?);
         }
-        finish(
-            request,
-            rendered,
-            "json_messages".into(),
-            mode,
-            &policy,
-            output.report,
-        )
-    })();
-    serialize_reply(result)
+    } else if mode == SupportMode::Observe
+        && let Some((bytes, _)) = preparation.candidate
+    {
+        rendered = Some(String::from_utf8(bytes).map_err(|_| ErrorData::new(Code::Internal))?);
+    }
+    Ok(Draft {
+        candidate: rendered.filter(|value| value != &request),
+        text: request,
+        kind: "json_messages".into(),
+        format: preparation.format,
+        mode,
+        policy,
+        report: output.report,
+    })
 }
 
 fn baseline_receipt(

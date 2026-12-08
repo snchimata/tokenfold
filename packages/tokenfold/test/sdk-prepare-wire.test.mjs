@@ -48,3 +48,24 @@ print(json.dumps([json.loads((_native._sdk_prepare_request_json if is_request el
     if (fromPython) assert.deepEqual(withoutUnitTiming(fromPython[index]), reply, fixture.name);
   }
 });
+
+test('private custom counting follows the shared text and request transcripts', async () => {
+  const fixtures = JSON.parse(readFileSync(new URL('counter.json', fixtureRoot), 'utf8'));
+  for (const fixture of fixtures) {
+    const session = await native()._sdkBeginPrepare(JSON.stringify(fixture.call), fixture.counter_id, fixture.request);
+    await assert.rejects(session.finish(), /InvalidSdkStep/);
+    let action = JSON.parse(await session.action());
+    for (const [index, expected] of fixture.actions.entries()) {
+      assert.deepEqual(action, { action: 'count', candidate_id: index + 1, counter_id: fixture.counter_id,
+        purpose: expected.purpose, scope: fixture.scope, payload: expected.payload });
+      action = JSON.parse(await session.step(JSON.stringify({ candidate_id: action.candidate_id,
+        counter_id: fixture.counter_id, tokens: expected.tokens, basis: 'exact' })));
+    }
+    assert.deepEqual(action, {action: 'done'});
+    const reply = JSON.parse(await session.finish());
+    for (const [key, expected] of Object.entries(fixture.expected)) assert.deepEqual(reply[key], expected);
+    assert.equal(reply.receipt.sdk_accounting.counter_id, fixture.counter_id);
+    assert.equal(reply.receipt.budget, null);
+    await assert.rejects(session.finish(), /InvalidSdkStep/);
+  }
+});

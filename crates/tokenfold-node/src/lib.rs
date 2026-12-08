@@ -104,6 +104,82 @@ pub fn sdk_prepare_request_json(wire: String) -> AsyncTask<SdkPrepare> {
     })
 }
 
+#[napi(js_name = "_SdkPreparation")]
+pub struct SdkPreparation(Arc<Mutex<tokenfold_adapters::sdk::PrepareSession>>);
+
+#[napi]
+impl SdkPreparation {
+    #[napi]
+    pub fn action(&self) -> AsyncTask<SdkCountTask> {
+        AsyncTask::new(SdkCountTask(Arc::clone(&self.0), SdkCountOperation::Action))
+    }
+    #[napi]
+    pub fn step(&self, reply: String) -> AsyncTask<SdkCountTask> {
+        AsyncTask::new(SdkCountTask(
+            Arc::clone(&self.0),
+            SdkCountOperation::Step(reply),
+        ))
+    }
+    #[napi]
+    pub fn finish(&self) -> AsyncTask<SdkCountTask> {
+        AsyncTask::new(SdkCountTask(Arc::clone(&self.0), SdkCountOperation::Finish))
+    }
+}
+
+enum SdkCountOperation {
+    Action,
+    Step(String),
+    Finish,
+}
+pub struct SdkCountTask(
+    Arc<Mutex<tokenfold_adapters::sdk::PrepareSession>>,
+    SdkCountOperation,
+);
+
+impl Task for SdkCountTask {
+    type Output = String;
+    type JsValue = String;
+    fn compute(&mut self) -> Result<String> {
+        let mut session = self.0.lock().map_err(|_| error("InvalidSdkStep"))?;
+        match &self.1 {
+            SdkCountOperation::Action => session.action(),
+            SdkCountOperation::Step(reply) => session.step(reply),
+            SdkCountOperation::Finish => session.finish(),
+        }
+        .map_err(error)
+    }
+    fn resolve(&mut self, _: Env, output: String) -> Result<String> {
+        Ok(output)
+    }
+}
+
+pub struct SdkBegin {
+    wire: String,
+    counter_id: String,
+    request: bool,
+}
+impl Task for SdkBegin {
+    type Output = SdkPreparation;
+    type JsValue = SdkPreparation;
+    fn compute(&mut self) -> Result<SdkPreparation> {
+        tokenfold_adapters::sdk::begin_prepare(&self.wire, &self.counter_id, self.request)
+            .map(|session| SdkPreparation(Arc::new(Mutex::new(session))))
+            .map_err(error)
+    }
+    fn resolve(&mut self, _: Env, output: SdkPreparation) -> Result<SdkPreparation> {
+        Ok(output)
+    }
+}
+
+#[napi(js_name = "_sdkBeginPrepare")]
+pub fn sdk_begin_prepare(wire: String, counter_id: String, request: bool) -> AsyncTask<SdkBegin> {
+    AsyncTask::new(SdkBegin {
+        wire,
+        counter_id,
+        request,
+    })
+}
+
 #[derive(Default)]
 struct Cancel {
     cancelled: AtomicBool,

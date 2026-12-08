@@ -1,0 +1,72 @@
+[
+  {
+    "name": "text",
+    "call": {
+      "input": {
+        "kind": "text",
+        "text": "{ \"items\" : [ 1, 2, 3 ] }"
+      },
+      "options": {
+        "target_tokens": 5,
+        "require_target": true
+      }
+    },
+    "request": false,
+    "counter_id": "fixture-counter",
+    "scope": "rendered_text",
+    "actions": [
+      {
+        "purpose": "original",
+        "payload": "{ \"items\" : [ 1, 2, 3 ] }",
+        "tokens": 12
+      },
+      {
+        "purpose": "candidate",
+        "payload": "{\"items\":[1,2,3]}",
+        "tokens": 4
+      }
+    ],
+    "expected": {
+      "output": "{\"items\":[1,2,3]}",
+      "changed": true,
+      "tokens_before": 12,
+      "tokens_after": 4,
+      "saved": 8,
+      "budget_status": "met"
+    }
+  },
+  {
+    "name": "request",
+    "call": {
+      "protocol": "openai_chat",
+      "request": "{ \"messages\":[{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call-1\",\"content\":\"{ \\\"items\\\" : [ 1, 2, 3 ] }\"}], \"model\":\"gpt-4o\" }",
+      "options": {
+        "target_tokens": 5,
+        "require_target": true
+      }
+    },
+    "request": true,
+    "counter_id": "fixture-counter",
+    "scope": "provider_request",
+    "actions": [
+      {
+        "purpose": "original",
+        "payload": "{ \"messages\":[{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call-1\",\"content\":\"{ \\\"items\\\" : [ 1, 2, 3 ] }\"}], \"model\":\"gpt-4o\" }",
+        "tokens": 12
+      },
+      {
+        "purpose": "candidate",
+        "payload": "{ \"messages\":[{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call-1\",\"content\":\"{\\\"items\\\":[1,2,3]}\"}], \"model\":\"gpt-4o\" }",
+        "tokens": 4
+      }
+    ],
+    "expected": {
+      "output": "{ \"messages\":[{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call-1\",\"content\":\"{\\\"items\\\":[1,2,3]}\"}], \"model\":\"gpt-4o\" }",
+      "changed": true,
+      "tokens_before": 12,
+      "tokens_after": 4,
+      "saved": 8,
+      "budget_status": "met"
+    }
+  }
+]

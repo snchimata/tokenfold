@@ -591,6 +591,37 @@ fn sdk_prepare_request_json(py: Python<'_>, wire: String) -> PyResult<String> {
         .map_err(|_| InternalError::new_err("native preparation failed"))
 }
 
+#[pyclass(name = "_SdkPreparation", frozen)]
+struct SdkPreparation(std::sync::Mutex<tokenfold_adapters::sdk::PrepareSession>);
+
+#[pymethods]
+impl SdkPreparation {
+    fn action(&self, py: Python<'_>) -> PyResult<String> {
+        py.detach(|| self.0.lock().map_err(|_| "InvalidSdkStep")?.action())
+            .map_err(InvalidInputError::new_err)
+    }
+    fn step(&self, py: Python<'_>, reply: String) -> PyResult<String> {
+        py.detach(|| self.0.lock().map_err(|_| "InvalidSdkStep")?.step(&reply))
+            .map_err(InvalidInputError::new_err)
+    }
+    fn finish(&self, py: Python<'_>) -> PyResult<String> {
+        py.detach(|| self.0.lock().map_err(|_| "InvalidSdkStep")?.finish())
+            .map_err(InvalidInputError::new_err)
+    }
+}
+
+#[pyfunction(name = "_sdk_begin_prepare")]
+fn sdk_begin_prepare(
+    py: Python<'_>,
+    wire: String,
+    counter_id: String,
+    request: bool,
+) -> PyResult<SdkPreparation> {
+    py.detach(move || tokenfold_adapters::sdk::begin_prepare(&wire, &counter_id, request))
+        .map(|session| SdkPreparation(std::sync::Mutex::new(session)))
+        .map_err(InvalidInputError::new_err)
+}
+
 /// Classify text or bytes without changing the input.
 #[pyfunction]
 fn detect(payload: &Bound<'_, PyAny>) -> PyResult<String> {
@@ -1178,6 +1209,8 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(parse_measurement_event, m)?)?;
     m.add_function(wrap_pyfunction!(sdk_prepare_json, m)?)?;
     m.add_function(wrap_pyfunction!(sdk_prepare_request_json, m)?)?;
+    m.add_function(wrap_pyfunction!(sdk_begin_prepare, m)?)?;
+    m.add_class::<SdkPreparation>()?;
     m.add_function(wrap_pyfunction!(detect, m)?)?;
     m.add_function(wrap_pyfunction!(decode, m)?)?;
     m.add_function(wrap_pyfunction!(retrieve, m)?)?;

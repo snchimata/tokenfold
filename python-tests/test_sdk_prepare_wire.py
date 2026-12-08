@@ -34,3 +34,20 @@ def _without_unit_timing(reply):
     for unit in reply["receipt"].get("units", []):
         assert isinstance(unit.pop("elapsed_micros"), int)
     return reply
+
+
+def test_private_custom_count_transcripts():
+    path = Path(__file__).resolve().parents[1] / "tests/fixtures/sdk-prepare/counter.json"
+    for fixture in json.loads(path.read_text(encoding="utf-8")):
+        session = _native._sdk_begin_prepare(json.dumps(fixture["call"]), fixture["counter_id"], fixture["request"])
+        action = json.loads(session.action())
+        for index, expected in enumerate(fixture["actions"], 1):
+            assert action == dict(action="count", candidate_id=index, counter_id=fixture["counter_id"],
+                                  purpose=expected["purpose"], scope=fixture["scope"], payload=expected["payload"])
+            action = json.loads(session.step(json.dumps(dict(candidate_id=index, counter_id=fixture["counter_id"],
+                                                           tokens=expected["tokens"], basis="exact"))))
+        assert action == {"action": "done"}
+        reply = json.loads(session.finish())
+        assert {key: reply[key] for key in fixture["expected"]} == fixture["expected"]
+        assert reply["receipt"]["sdk_accounting"]["counter_id"] == fixture["counter_id"]
+        assert reply["receipt"]["budget"] is None
