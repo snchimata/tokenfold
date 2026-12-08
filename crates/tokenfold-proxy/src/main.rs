@@ -18,6 +18,7 @@ use tokenfold_core::config::proxy::{
     resolve_proxy_args,
 };
 use tokenfold_core::config::{AnalyticsSettings, CompressorControls, RetrievalRetention};
+use tokenfold_core::proxy_registry::{ProxyIdentity, ProxyRegistration};
 use tokenfold_core::retrieval_store::RetrievalStore;
 
 fn invalid_proxy_args(error: ProxyArgsError) -> ! {
@@ -127,10 +128,12 @@ fn main() {
         }
         None => SessionLedger::new(session_ttl, cli.observation_max_sessions),
     };
-    let analytics = AnalyticsSettings::load_host(cli.config.as_deref()).unwrap_or_else(|error| {
-        eprintln!("error: invalid trusted [analytics] settings");
-        std::process::exit(error.exit_code());
-    });
+    let mut analytics =
+        AnalyticsSettings::load_host(cli.config.as_deref()).unwrap_or_else(|error| {
+            eprintln!("error: invalid trusted [analytics] settings");
+            std::process::exit(error.exit_code());
+        });
+    analytics.enabled &= !cli.stateless;
     let deadline_ms = host_policy.deadline_ms().unwrap_or_else(|error| {
         eprintln!("error: invalid proxy compression deadline");
         std::process::exit(error.exit_code());
@@ -140,7 +143,14 @@ fn main() {
         max_store_bytes: cli.retrieval_max_store_bytes,
         gc_interval_secs: cli.retrieval_gc_interval_secs,
     };
-    let backend = cli.retrieval_backend.as_deref().unwrap_or("filesystem");
+    let backend = cli
+        .retrieval_backend
+        .as_deref()
+        .unwrap_or(if cli.stateless {
+            "memory"
+        } else {
+            "filesystem"
+        });
     let mut store_path = cli.retrieval_store_path;
     if backend == "filesystem" && store_path.is_none() {
         let default = tokenfold_core::retrieval_store::default_store_path();
@@ -157,7 +167,15 @@ fn main() {
             eprintln!("error: {error}");
             std::process::exit(error.exit_code());
         });
+    let identity = ProxyIdentity::new(
+        env!("CARGO_PKG_VERSION"),
+        preset,
+        routes.default_fingerprint(),
+        !cli.stateless,
+    );
     let config = server::ProxyConfig {
+        identity,
+        idle_exit: cli.idle_exit_secs.map(Duration::from_secs),
         workers,
         queue_capacity,
         upstream_agent: upstream::agent(Duration::from_secs(cli.upstream_timeout_secs), tls_roots),
@@ -205,14 +223,6 @@ fn main() {
             std::process::exit(6);
         }
     };
-    // Report the address actually bound, not the one requested: with `--bind 127.0.0.1:0` the
-    // kernel assigns the port, and this line is how a caller learns it. Printing the requested
-    // string instead would report port 0 and hide which socket is really serving.
-    eprintln!(
-        "tokenfold-proxy listening on {} -> {}",
-        http_server.server_addr(),
-        config.routes.default_host()
-    );
     let stopping = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&stopping);
     if let Err(error) = ctrlc::set_handler(move || {
@@ -228,6 +238,21 @@ fn main() {
         eprintln!("error: cannot install shutdown handler: {error}");
         std::process::exit(6);
     }
+    // Publish and report the address assigned by the kernel, not the requested port zero.
+    let address = http_server
+        .server_addr()
+        .to_ip()
+        .expect("HTTP server uses a TCP socket");
+    let _registration = config.identity.registered.then(|| {
+        ProxyRegistration::publish(address, &config.identity).unwrap_or_else(|_| {
+            eprintln!("error: could not publish proxy run file; check the data directory or use --stateless");
+            std::process::exit(5);
+        })
+    });
+    eprintln!(
+        "tokenfold-proxy listening on {address} -> {}",
+        config.routes.default_host()
+    );
     let _maintenance = config.analytics.start_maintenance();
     server::run(&config, &http_server, &stopping);
 }

@@ -80,6 +80,7 @@ struct ProxyProcess {
     child: Child,
     addr: String,
     stderr: Arc<Mutex<String>>,
+    scratch_registry: Option<std::path::PathBuf>,
 }
 
 impl ProxyProcess {
@@ -102,6 +103,7 @@ impl ProxyProcess {
         // momentarily, and under parallel runs two proxies could take the same one, leaving a test
         // talking to a sibling's proxy (or to nothing) while `wait_ready` was satisfied by it.
         let mut cmd = Command::new(bin());
+        let scratch_data = unique_temp_path("isolated_data");
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
         }
@@ -118,20 +120,36 @@ impl ProxyProcess {
             .env_remove("TOKENFOLD_PROXY_CA_BUNDLE")
             .env_remove("TOKENFOLD_PROXY_CACHE_MODE")
             .env_remove("TOKENFOLD_PROXY_ENVELOPE_MINIFY")
+            .env_remove("TOKENFOLD_PROXY_STATELESS")
+            .env_remove("TOKENFOLD_PROXY_IDLE_EXIT_SECS")
             .env_remove("TOKENFOLD_CONFIG")
+            .env_remove("TOKENFOLD_DATA_DIR")
             .env_remove("TOKENFOLD_ANALYTICS_LEDGER_DB")
             .env_remove("TOKENFOLD_RETRIEVAL_TTL_SECONDS")
             .env_remove("TOKENFOLD_RETRIEVAL_MAX_STORE_BYTES")
             .env_remove("TOKENFOLD_RETRIEVAL_GC_INTERVAL_SECS")
             .env_remove("TOKENFOLD_RETRIEVAL_STORE_PATH")
             .env_remove("TOKENFOLD_RETRIEVAL_BACKEND")
-            .env("XDG_DATA_HOME", unique_temp_path("isolated_data"))
+            .env("XDG_DATA_HOME", &scratch_data)
             .env("TOKENFOLD_ANALYTICS_RETENTION_DAYS", "36500")
             .env("TOKENFOLD_ANALYTICS_ENABLED", "false");
         for (key, value) in envs {
             cmd.env(key, value);
         }
-        Self::spawn_configured(cmd)
+        let mut proxy = Self::spawn_configured(cmd);
+        if !envs
+            .iter()
+            .any(|(key, _)| matches!(*key, "TOKENFOLD_DATA_DIR" | "XDG_DATA_HOME"))
+        {
+            let port = proxy.addr.parse::<std::net::SocketAddr>().unwrap().port();
+            proxy.scratch_registry = Some(
+                scratch_data
+                    .join("tokenfold")
+                    .join("run")
+                    .join(format!("proxy-{port}.json")),
+            );
+        }
+        proxy
     }
 
     fn spawn_configured(mut cmd: Command) -> Self {
@@ -154,6 +172,7 @@ impl ProxyProcess {
             child,
             addr,
             stderr,
+            scratch_registry: None,
         }
     }
 
@@ -515,6 +534,8 @@ fn proxy_config_table_env_and_flags_apply_in_precedence_order() {
         .arg(&path)
         .args(["--preset", "balanced"])
         .env_remove("TOKENFOLD_PROXY_TOKEN")
+        .env_remove("TOKENFOLD_DATA_DIR")
+        .env_remove("TOKENFOLD_PROXY_IDLE_EXIT_SECS")
         .env("TOKENFOLD_ANALYTICS_ENABLED", "false")
         .env("XDG_DATA_HOME", unique_temp_path("proxy_config_data"))
         .env("TOKENFOLD_PROXY_PRESET", "aggressive")
@@ -679,6 +700,14 @@ impl Drop for ProxyProcess {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // The slot's lock filename is permanent in real use; this isolated root
+        // is private to a single killed test process and will not be reused.
+        if let Some(record) = &self.scratch_registry {
+            let _ = std::fs::remove_file(record);
+            let _ = std::fs::remove_file(record.with_extension("lock"));
+            let _ = std::fs::remove_file(record.with_extension("next"));
+            let _ = std::fs::remove_dir(record.parent().unwrap());
+        }
     }
 }
 
@@ -940,6 +969,196 @@ fn refuses_unsafe_disable_redaction() {
 }
 
 // ---- control routes ----
+
+#[test]
+fn registers_the_actual_bound_proxy_under_the_explicit_data_root() {
+    const CANARY: &str = "sk-proj-synthetic-path-canary-not-a-key";
+    let root = unique_temp_path("proxy_run_root");
+    let xdg = unique_temp_path("proxy_alternate_root");
+    let proxy = ProxyProcess::start_with_env(
+        &format!("https://example.invalid/{CANARY}/"),
+        &["--preset", "conservative", "--retrieval-backend", "memory"],
+        &[
+            ("TOKENFOLD_DATA_DIR", root.to_str().unwrap()),
+            ("XDG_DATA_HOME", xdg.to_str().unwrap()),
+        ],
+    );
+    let addr: std::net::SocketAddr = proxy.addr.parse().unwrap();
+    assert!(addr.port() != 0);
+    let registry = root.join("run");
+    let path = registry.join(format!("proxy-{}.json", addr.port()));
+    let bytes = std::fs::read_to_string(&path).expect("publish the actual bound proxy");
+    assert!(
+        !bytes.contains(CANARY),
+        "the run file must not retain the upstream path"
+    );
+    assert!(!xdg.join("tokenfold").join("run").exists());
+    let record: serde_json::Value = serde_json::from_str(&bytes).unwrap();
+    assert_eq!(record["bind"], proxy.addr);
+    assert_eq!(record["pid"], proxy.child.id());
+    assert_eq!(record["preset"], "conservative");
+    assert_eq!(record["service"], "tokenfold-proxy");
+    assert_eq!(record["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        record["upstream_sha256"],
+        tokenfold_core::retrieval_store::hex_sha256(
+            format!("https://example.invalid/{CANARY}").as_bytes()
+        ),
+    );
+    let health = body_text(ureq::get(proxy.url("/health")).call().unwrap());
+    assert!(!health.contains(CANARY));
+    let health: serde_json::Value = serde_json::from_str(&health).unwrap();
+    for key in [
+        "service",
+        "version",
+        "preset",
+        "pid",
+        "instance_id",
+        "upstream_sha256",
+    ] {
+        assert_eq!(health[key], record[key], "{key}");
+    }
+    assert_eq!(health["registered"], true);
+    assert!(!record["instance_id"].as_str().unwrap().is_empty());
+    let lock = path.with_extension("lock");
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock)
+        .unwrap();
+    assert!(
+        opened.try_lock().is_err(),
+        "owner holds the lock while serving"
+    );
+    drop(proxy);
+    assert!(
+        opened.try_lock().is_ok(),
+        "an exited owner has released the lock"
+    );
+    drop(opened);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(lock).unwrap();
+    std::fs::remove_dir(registry).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn idle_exit_waits_for_active_traffic_and_removes_the_registry_record() {
+    let root = unique_temp_path("proxy_idle_exit");
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let mut proxy = ProxyProcess::start_with_env(
+        &format!("http://{}", upstream.server_addr()),
+        &[
+            "--idle-exit-secs",
+            "1",
+            "--workers",
+            "1",
+            "--retrieval-backend",
+            "memory",
+        ],
+        &[("TOKENFOLD_DATA_DIR", root.to_str().unwrap())],
+    );
+    let addr: std::net::SocketAddr = proxy.addr.parse().unwrap();
+    let record = root.join("run").join(format!("proxy-{}.json", addr.port()));
+    let (received, wait_received) = std::sync::mpsc::channel();
+    let (release, wait_release) = std::sync::mpsc::channel();
+    let provider = thread::spawn(move || {
+        let request = upstream
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        received.send(()).unwrap();
+        wait_release.recv_timeout(Duration::from_secs(5)).unwrap();
+        request.respond(Response::from_string("done")).unwrap();
+    });
+    let url = proxy.url("/v1/fixture");
+    let request = thread::spawn(move || body_text(ureq::post(url).send("fixture").unwrap()));
+    wait_received.recv_timeout(Duration::from_secs(5)).unwrap();
+    thread::sleep(Duration::from_millis(1300));
+    assert!(
+        proxy.child.try_wait().unwrap().is_none(),
+        "the active call exceeded the idle limit"
+    );
+    assert!(record.is_file());
+    release.send(()).unwrap();
+    assert_eq!(request.join().unwrap(), "done");
+    provider.join().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let health = proxy.url("/health");
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_millis(250)))
+        .build()
+        .into();
+    let exit = loop {
+        if let Some(status) = proxy.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "health polling must not keep an idle proxy alive"
+        );
+        let _ = client.get(&health).call();
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert!(exit.success());
+    assert!(!record.exists(), "normal idle exit removes the run file");
+    std::fs::remove_file(record.with_extension("lock")).unwrap();
+    std::fs::remove_dir(record.parent().unwrap()).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn stateless_proxy_does_not_create_run_files_or_analytics() {
+    let root = unique_temp_path("proxy_stateless_root");
+    let ledger = root.join("analytics.jsonl");
+    let proxy = ProxyProcess::start_with_env(
+        "https://example.invalid",
+        &["--stateless"],
+        &[
+            ("TOKENFOLD_DATA_DIR", root.to_str().unwrap()),
+            ("TOKENFOLD_ANALYTICS_ENABLED", "true"),
+            ("TOKENFOLD_ANALYTICS_LEDGER_DB", ledger.to_str().unwrap()),
+        ],
+    );
+    let health = body_text(ureq::get(proxy.url("/health")).call().unwrap());
+    let health: serde_json::Value = serde_json::from_str(&health).unwrap();
+    assert_eq!(health["registered"], false);
+    let response = ureq::post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .send(r#"{"content":"{ \"rows\": [ 1, 2 ] }"}"#.as_bytes())
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    drop(proxy);
+    assert!(
+        !root.exists(),
+        "stateless proxy must not persist local state"
+    );
+}
+
+#[test]
+fn stateless_refuses_explicit_persistent_storage_before_opening_it() {
+    let path = unique_temp_path("stateless_no_store");
+    let name = path.to_str().unwrap();
+    for options in [
+        ["--retrieval-store-path", name],
+        ["--observation-ledger-path", name],
+        ["--retrieval-backend", "filesystem"],
+        ["--fidelity", "reversible"],
+    ] {
+        let output = Command::new(bin())
+            .args(["--upstream", "https://example.invalid", "--stateless"])
+            .args(options)
+            .env_remove("TOKENFOLD_CONFIG")
+            .env_remove("TOKENFOLD_PROXY_CONFIG")
+            .env("TOKENFOLD_DATA_DIR", &path)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--stateless cannot use"));
+        assert!(!path.exists());
+    }
+}
 
 #[test]
 fn livez_and_health_respond_ok() {

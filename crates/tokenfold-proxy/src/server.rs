@@ -38,6 +38,7 @@ use tokenfold_core::measurement::{
     AuthKind, CompletionState, EventSink, MeasurementEvent, MeasurementReader, MeasurementSpec,
     UsageDisposition, format_event_line, opaque_id, resolve_model,
 };
+use tokenfold_core::proxy_registry::ProxyIdentity;
 use tokenfold_core::report::{
     CompressionReport, FIDELITY_SCHEMA_VERSION, RetrievalReport, TransformStatus,
 };
@@ -108,6 +109,8 @@ fn recover_compression<T>(_config: &ProxyConfig, work: impl FnOnce() -> T) -> Op
 }
 
 pub struct ProxyConfig {
+    pub identity: ProxyIdentity,
+    pub idle_exit: Option<Duration>,
     pub workers: usize,
     pub queue_capacity: usize,
     pub upstream_agent: ureq::Agent,
@@ -143,11 +146,53 @@ pub struct ProxyConfig {
     pub(crate) panic_next_compression: AtomicBool,
 }
 
+struct IdleExit {
+    limit: Duration,
+    activity: Mutex<(usize, Instant)>,
+}
+
+impl IdleExit {
+    fn new(limit: Duration) -> Self {
+        Self {
+            limit,
+            activity: Mutex::new((0, Instant::now())),
+        }
+    }
+
+    fn queued(&self) {
+        self.activity
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .0 += 1;
+    }
+
+    fn finished(&self) {
+        let mut activity = self
+            .activity
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        activity.0 -= 1;
+        if activity.0 == 0 {
+            activity.1 = Instant::now();
+        }
+    }
+
+    fn elapsed(&self) -> bool {
+        let (pending, since) = *self
+            .activity
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        pending == 0 && since.elapsed() >= self.limit
+    }
+}
+
 pub fn run(config: &ProxyConfig, server: &tiny_http::Server, stopping: &AtomicBool) {
     let workers = config.workers;
     let (tx, rx) = mpsc::sync_channel::<Request>(config.queue_capacity);
     let rx = Arc::new(Mutex::new(rx));
     let gc_cancelled = &AtomicBool::new(false);
+    let idle = config.idle_exit.map(IdleExit::new);
+    let idle = idle.as_ref();
     let (gc_wake, gc_stop) = mpsc::channel::<()>();
     let gc_interval = Duration::from_secs(
         config
@@ -205,13 +250,35 @@ pub fn run(config: &ProxyConfig, server: &tiny_http::Server, stopping: &AtomicBo
                         })
                     };
                     log_access(&method, route, status, start.elapsed());
+                    if let Some(idle) = idle {
+                        idle.finished();
+                    }
                 }
             });
         }
+        let mut idle_fence = false;
         while !stopping.load(Ordering::SeqCst) {
-            let request = match server.recv_timeout(Duration::from_millis(100)) {
+            if !idle_fence && idle.is_some_and(IdleExit::elapsed) {
+                // tiny_http queues its unblock after the already-ready requests.
+                // Later health polls cannot indefinitely extend this drain.
+                server.unblock();
+                idle_fence = true;
+            }
+            let next = if idle_fence {
+                server.try_recv()
+            } else {
+                server.recv_timeout(Duration::from_millis(100))
+            };
+            let request = match next {
                 Ok(Some(request)) => request,
-                Ok(None) => continue,
+                Ok(None) if idle_fence && idle.is_some_and(IdleExit::elapsed) => {
+                    eprintln!("idle timeout reached; stopping proxy");
+                    break;
+                }
+                Ok(None) => {
+                    idle_fence = false;
+                    continue;
+                }
                 Err(_) => break,
             };
             if stopping.load(Ordering::SeqCst) {
@@ -232,7 +299,16 @@ pub fn run(config: &ProxyConfig, server: &tiny_http::Server, stopping: &AtomicBo
                 handle(config, request);
                 continue;
             }
-            match tx.try_send(request) {
+            if let Some(idle) = idle {
+                idle.queued();
+            }
+            let queued = tx.try_send(request);
+            if queued.is_err()
+                && let Some(idle) = idle
+            {
+                idle.finished();
+            }
+            match queued {
                 Ok(()) => {}
                 Err(mpsc::TrySendError::Full(request)) => {
                     reject_busy(request, "proxy queue is full");
@@ -312,7 +388,13 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
         ),
         (Method::Get, "/health") => json_response(
             200,
-            &json!({"status": "ok", "upstream": config.routes.default_host(), "version": env!("CARGO_PKG_VERSION"), "feature_digest": host_feature_digest(config)}),
+            &json!({
+                "status": "ok", "upstream": config.routes.default_host(),
+                "version": config.identity.version, "feature_digest": host_feature_digest(config),
+                "service": config.identity.service, "preset": config.identity.preset,
+                "pid": config.identity.pid, "instance_id": config.identity.instance_id,
+                "upstream_sha256": config.identity.upstream_sha256, "registered": config.identity.registered
+            }),
         ),
         (Method::Post, "/v1/compress") => handle_compress(config, &headers, &body),
         (Method::Post, "/v1/retrieve") => handle_retrieve_post(config, &headers, &body),
@@ -2626,6 +2708,13 @@ mod response_tests {
             let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
             let timeout = Duration::from_secs(5);
             let config = ProxyConfig {
+                identity: ProxyIdentity::new(
+                    env!("CARGO_PKG_VERSION"),
+                    Preset::Balanced,
+                    "fixture".into(),
+                    false,
+                ),
+                idle_exit: None,
                 workers: 1,
                 queue_capacity: 1,
                 upstream_agent: crate::upstream::agent(timeout, ureq::tls::RootCerts::WebPki),

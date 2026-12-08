@@ -80,6 +80,10 @@ impl Routes {
         self.default.display_host()
     }
 
+    pub fn default_fingerprint(&self) -> String {
+        self.default.fingerprint()
+    }
+
     pub fn upstream(&self, path: &str) -> &Upstream {
         self.by_prefix
             .iter()

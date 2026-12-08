@@ -8,6 +8,8 @@
   whole-envelope minifier. Unit telemetry labels local token estimates as approximate.
 - Report invalid Anthropic cache marker layouts without moving markers or retrying requests.
 - Minify nested JSON in matched Codex MCP results without changing the output frame.
+- Publish a locked run file for each bound proxy; `--stateless` keeps proxy state in memory.
+  `--idle-exit-secs` removes the run record after an idle shutdown without cutting off active requests.
 - Change the CLI, local proxy and MCP defaults for JSON data to whitespace-only minification.
   Use `--representation folded` (or `"representation":"folded"` in a local request) to opt in
   to column folding with inline values. Previously compressed dictionary frames still decode.

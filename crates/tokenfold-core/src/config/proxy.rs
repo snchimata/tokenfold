@@ -73,6 +73,12 @@ pub struct ProxyArgs {
     /// Drain deadline after a termination signal; forced exit is code 6.
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=300))]
     pub shutdown_timeout_secs: u64,
+    /// Exit after this many seconds without active or queued requests. Omit to stay running.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=86400))]
+    pub idle_exit_secs: Option<u64>,
+    /// Keep proxy state in memory and do not create a reusable run file.
+    #[arg(long)]
+    pub stateless: bool,
     /// Disable request-body compression (pure passthrough proxy).
     #[arg(long)]
     pub no_compress: bool,
@@ -198,6 +204,8 @@ impl ResolvedProxyArgs {
             ("queue_capacity", json!(a.effective_queue_capacity())),
             ("upstream_timeout_secs", json!(a.upstream_timeout_secs)),
             ("shutdown_timeout_secs", json!(a.shutdown_timeout_secs)),
+            ("idle_exit_secs", json!(a.idle_exit_secs)),
+            ("stateless", json!(a.stateless)),
             ("no_compress", json!(a.no_compress)),
             ("observe", json!(a.observe)),
             ("preset", json!(a.preset.to_ascii_lowercase())),
@@ -208,7 +216,11 @@ impl ResolvedProxyArgs {
             ),
             (
                 "retrieval_backend",
-                json!(a.retrieval_backend.as_deref().unwrap_or("filesystem")),
+                json!(a.retrieval_backend.as_deref().unwrap_or(if a.stateless {
+                    "memory"
+                } else {
+                    "filesystem"
+                })),
             ),
             (
                 "retrieval_ttl_secs",
@@ -448,6 +460,18 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
     }
     for (invalid, id, message) in [
         (
+            args.stateless
+                && (args.observation_ledger_path.is_some()
+                    || args.retrieval_store_path.is_some()
+                    || args
+                        .retrieval_backend
+                        .as_deref()
+                        .is_some_and(|backend| backend != "memory")
+                    || args.fidelity == "reversible"),
+            "stateless",
+            "--stateless cannot use persistent observation or retrieval storage, or reversible fidelity",
+        ),
+        (
             args.envelope_minify && args.cache_mode != "token",
             "envelope_minify",
             "--envelope-minify requires --cache-mode token",
@@ -522,6 +546,7 @@ fn numeric_setting(id: &str) -> bool {
             | "queue_capacity"
             | "upstream_timeout_secs"
             | "shutdown_timeout_secs"
+            | "idle_exit_secs"
             | "target_tokens"
             | "retrieval_ttl_secs"
             | "retrieval_max_store_bytes"

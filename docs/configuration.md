@@ -583,6 +583,29 @@ another early skip reason applies, such as an encoded forwarding body.
 The control headers are never sent upstream; invalid or repeated mode
 headers on these routes return HTTP 400.
 
+### Local proxy discovery
+
+Once bound, the native proxy publishes its actual socket in
+`run/proxy-<port>.json` under the Tokenfold data root. Set
+`TOKENFOLD_DATA_DIR` to an absolute path to choose that root. The proxy holds
+the port's lock until it exits. The record and `/health` share the
+service identity, version, preset, process and instance IDs, and a hash
+of the parsed upstream base URL. The hash includes the mount path without
+publishing it in the registry. Treat the record as a discovery hint, not
+proof that the process is still running.
+
+`--idle-exit-secs N` stops the proxy after that many seconds with no active
+or queued requests. Health and readiness polling do not reset the timer.
+Active requests, including streaming responses, can finish before the
+timer starts. A normal exit removes the run record; after a forced exit,
+the next lock owner can replace a stale record. The lock filename can
+remain even when no process holds it.
+
+`--stateless` skips the run file and analytics ledger and uses in-memory
+retrieval and observation state. It cannot be combined with a persistent
+store, an observation ledger path, or reversible forwarding. Use it when
+there is no writable absolute data root or the proxy must not publish state.
+
 ### Observe mode
 
 Run `tokenfold-proxy --upstream https://api.openai.com --observe` to see what

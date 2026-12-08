@@ -89,6 +89,13 @@ pub struct Upstream {
 }
 
 impl Upstream {
+    pub fn fingerprint(&self) -> String {
+        // Hash the exact parsed base used to forward, including its mount path.
+        tokenfold_core::retrieval_store::hex_sha256(
+            format!("{}://{}{}", self.scheme, self.authority, self.path_prefix).as_bytes(),
+        )
+    }
+
     pub fn display_host(&self) -> &str {
         let host = self.authority.host();
         if contains_secret(host.as_bytes()) {

@@ -43,3 +43,9 @@ pub fn data_dir() -> PathBuf {
             .join("tokenfold")
     })
 }
+
+/// The sole proxy run-file directory. Never publish service state in a worktree fallback.
+pub fn proxy_run_dir() -> Option<PathBuf> {
+    let data = data_dir();
+    data.is_absolute().then(|| data.join("run"))
+}
