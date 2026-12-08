@@ -96,6 +96,25 @@ test('private retrieval tool definitions match shared wire fixtures', () => {
   }
 });
 
+test('composed native client counts stepped results and closes', async () => {
+  const Client = native()._SdkClient;
+  const client = new Client('{"defaults":{"mode":"observe"}}');
+  const wire = JSON.stringify({input: {kind: 'text', text: '{ "a" : 1 }'}});
+  assert.equal(JSON.parse(await client.prepareJson(wire)).mode, 'observe');
+  const session = await client.beginPrepare(wire, 'test', false);
+  for (const [index, tokens] of [10, 6].entries()) {
+    await session.step(JSON.stringify({candidate_id: index + 1, counter_id: 'test', tokens, basis: 'exact'}));
+  }
+  assert.equal(JSON.parse(await session.finish()).would_save, 4);
+  const totals = JSON.parse(client.statsJson());
+  assert.equal(totals.calls, 2);
+  assert.equal(totals.saved, 0);
+  assert.ok(totals.would_save >= 4);
+  client.close();
+  assert.equal(JSON.parse(await client.prepareJson(wire)).error.code, 'closed');
+  assert.deepEqual(JSON.parse(client.statsJson()), totals);
+});
+
 test('private reversible prepare publishes restorable markers', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'tokenfold-native-reversible-'));
   try {
@@ -120,10 +139,12 @@ test('private reversible prepare publishes restorable markers', async () => {
       tools: [JSON.parse(native()._sdkRetrieveToolJson('openai_chat'))],
     });
     const requestStore = {...store, data_dir: join(dataDir, 'request')};
-    const prepared = JSON.parse(await native()._sdkPrepareRequestJson(JSON.stringify({
-      protocol: 'openai_chat', request, store: requestStore,
-      options: {fidelity: 'reversible', policy: {keep_ratio: 0.4}},
-    })));
+    const Client = native()._SdkClient;
+    const restoreClient = new Client(JSON.stringify({store: true, ...requestStore,
+      defaults: {format: 'json', fidelity: 'reversible', policy: {keep_ratio: 0.4}},
+    }));
+    const other = new Client('{}');
+    const prepared = JSON.parse(await restoreClient.prepareRequestJson(JSON.stringify({protocol: 'openai_chat', request})));
     assert.ok(prepared.receipt.retrieval.marker_count > 1);
     const marked = JSON.parse(prepared.output).messages[1].content;
     assert.equal(prepared.output, request.replace(JSON.stringify(text), JSON.stringify(marked)));
@@ -132,17 +153,17 @@ test('private reversible prepare publishes restorable markers', async () => {
     const markedRows = JSON.parse(marked).rows;
     const index = markedRows.findIndex(row => '$tf_ref' in row);
     const args = {ref: JSON.stringify(markedRows[index].$tf_ref), query: 'record'};
-    const Client = native()._SdkRestoreClient;
-    const restoreClient = new Client();
-    const other = new Client();
     const retrieved = JSON.parse(await restoreClient.restoreJson(
-      JSON.stringify({text: args.ref, query: args.query, store: requestStore}))).output;
+      JSON.stringify({text: args.ref, query: args.query}))).output;
     assert.equal(retrieved, rows[index]);
     const miss = JSON.parse(await restoreClient.restoreJson(
-      JSON.stringify({text: args.ref, query: 'nonmatching', store: requestStore})));
+      JSON.stringify({text: args.ref, query: 'nonmatching'})));
     assert.equal(miss.error.code, 'not_found');
-    assert.deepEqual(JSON.parse(restoreClient.statsJson()), {retrieval: {hit: 1, miss: 1, expired: 0}});
-    assert.deepEqual(JSON.parse(other.statsJson()), {retrieval: {hit: 0, miss: 0, expired: 0}});
+    const stats = JSON.parse(restoreClient.statsJson());
+    assert.equal(stats.calls, 1);
+    assert.equal(stats.changed, 1);
+    assert.deepEqual(stats.retrieval, {hit: 1, miss: 1, expired: 0});
+    assert.deepEqual(JSON.parse(other.statsJson()).retrieval, {hit: 0, miss: 0, expired: 0});
     const body = JSON.parse(prepared.output);
     body.messages.push(
       {role: 'assistant', tool_calls: [{id: 'retrieve-1', type: 'function',

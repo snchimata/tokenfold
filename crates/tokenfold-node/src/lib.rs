@@ -111,38 +111,84 @@ pub fn sdk_retrieve_tool_json(protocol: String) -> Option<String> {
     tokenfold_adapters::sdk::retrieve_tool_json(&protocol)
 }
 
-#[napi(js_name = "_SdkRestoreClient")]
-#[derive(Default)]
-pub struct NativeSdkRestoreClient(Arc<tokenfold_adapters::sdk::RestoreClient>);
+#[napi(js_name = "_SdkClient")]
+pub struct NativeSdkClient(Arc<tokenfold_adapters::sdk::SdkClient>);
 
 #[napi]
-impl NativeSdkRestoreClient {
+impl NativeSdkClient {
     #[napi(constructor)]
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(options: String) -> Result<Self> {
+        tokenfold_adapters::sdk::SdkClient::open(&options)
+            .map(|client| Self(Arc::new(client)))
+            .map_err(error)
+    }
+
+    #[napi(js_name = "prepareJson")]
+    pub fn prepare_json(&self, wire: String) -> AsyncTask<SdkClientTask> {
+        AsyncTask::new(SdkClientTask(
+            Arc::clone(&self.0),
+            wire,
+            tokenfold_adapters::sdk::SdkClient::prepare_json,
+        ))
+    }
+
+    #[napi(js_name = "prepareRequestJson")]
+    pub fn prepare_request_json(&self, wire: String) -> AsyncTask<SdkClientTask> {
+        AsyncTask::new(SdkClientTask(
+            Arc::clone(&self.0),
+            wire,
+            tokenfold_adapters::sdk::client_prepare_request_json,
+        ))
+    }
+
+    #[napi(js_name = "beginPrepare")]
+    pub fn begin_prepare(
+        &self,
+        wire: String,
+        counter_id: String,
+        request: bool,
+    ) -> AsyncTask<SdkBegin> {
+        AsyncTask::new(SdkBegin {
+            wire,
+            counter_id,
+            request,
+            client: Some(Arc::clone(&self.0)),
+        })
     }
 
     #[napi(js_name = "restoreJson")]
-    pub fn restore_json(&self, wire: String) -> AsyncTask<SdkRestoreTask> {
-        AsyncTask::new(SdkRestoreTask(Arc::clone(&self.0), wire))
+    pub fn restore_json(&self, wire: String) -> AsyncTask<SdkClientTask> {
+        AsyncTask::new(SdkClientTask(
+            Arc::clone(&self.0),
+            wire,
+            tokenfold_adapters::sdk::SdkClient::restore_json,
+        ))
     }
 
     #[napi(js_name = "statsJson")]
     pub fn stats_json(&self) -> Result<String> {
         self.0.stats_json().map_err(|_| error("InternalError"))
     }
+
+    #[napi]
+    pub fn close(&self) {
+        self.0.close();
+    }
 }
 
-pub struct SdkRestoreTask(Arc<tokenfold_adapters::sdk::RestoreClient>, String);
+type SdkClientCall = fn(&tokenfold_adapters::sdk::SdkClient, &str) -> serde_json::Result<String>;
+pub struct SdkClientTask(
+    Arc<tokenfold_adapters::sdk::SdkClient>,
+    String,
+    SdkClientCall,
+);
 
-impl Task for SdkRestoreTask {
+impl Task for SdkClientTask {
     type Output = String;
     type JsValue = String;
 
     fn compute(&mut self) -> Result<String> {
-        self.0
-            .restore_json(&self.1)
-            .map_err(|_| error("InternalError"))
+        (self.2)(&self.0, &self.1).map_err(|_| error("InternalError"))
     }
 
     fn resolve(&mut self, _: Env, output: String) -> Result<String> {
@@ -203,14 +249,25 @@ pub struct SdkBegin {
     wire: String,
     counter_id: String,
     request: bool,
+    client: Option<Arc<tokenfold_adapters::sdk::SdkClient>>,
 }
 impl Task for SdkBegin {
     type Output = SdkPreparation;
     type JsValue = SdkPreparation;
     fn compute(&mut self) -> Result<SdkPreparation> {
-        tokenfold_adapters::sdk::begin_prepare(&self.wire, &self.counter_id, self.request)
-            .map(|session| SdkPreparation(Arc::new(Mutex::new(session))))
-            .map_err(error)
+        match &self.client {
+            Some(client) => tokenfold_adapters::sdk::client_begin_prepare(
+                client,
+                &self.wire,
+                &self.counter_id,
+                self.request,
+            ),
+            None => {
+                tokenfold_adapters::sdk::begin_prepare(&self.wire, &self.counter_id, self.request)
+            }
+        }
+        .map(|session| SdkPreparation(Arc::new(Mutex::new(session))))
+        .map_err(error)
     }
     fn resolve(&mut self, _: Env, output: SdkPreparation) -> Result<SdkPreparation> {
         Ok(output)
@@ -223,6 +280,7 @@ pub fn sdk_begin_prepare(wire: String, counter_id: String, request: bool) -> Asy
         wire,
         counter_id,
         request,
+        client: None,
     })
 }
 

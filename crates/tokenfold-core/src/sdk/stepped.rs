@@ -1,5 +1,6 @@
 //! A caller-owned counter sees only the actions for this preparation, never a provisional decision.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -7,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use crate::fit::{AccountingScope, CountBasis, TokenCount};
 use crate::report::{SdkAccounting, SupportMode, TransformStatus};
 
-use super::{Code, Draft, ErrorData, ProviderError, ProviderPreparation, baseline_receipt};
+use super::{
+    Code, Draft, ErrorData, ProviderAdapter, baseline_receipt, client::PreparationActivity,
+};
 
 const PROTOCOL: &str = "InvalidSdkStep";
 
@@ -46,6 +49,7 @@ pub struct PrepareSession {
     counter_id: String,
     scope: AccountingScope,
     start: Instant,
+    activity: Option<Arc<PreparationActivity>>,
 }
 
 impl PrepareSession {
@@ -53,7 +57,7 @@ impl PrepareSession {
         Self::open(counter_id, AccountingScope::RenderedText, || {
             serde_json::from_str(wire)
                 .map_err(|_| ErrorData::new(Code::BadOption))
-                .and_then(|call| super::prepare(call, true))
+                .and_then(|call| super::prepare(call, true, None))
         })
     }
 
@@ -61,20 +65,14 @@ impl PrepareSession {
     pub fn begin_provider(
         wire: &str,
         counter_id: &str,
-        adapter: impl FnOnce(
-            &str,
-            &[u8],
-            &crate::CompressionPolicy,
-            SupportMode,
-            bool,
-        ) -> Result<ProviderPreparation, ProviderError>,
+        adapter: ProviderAdapter,
     ) -> Result<Self, &'static str> {
         Self::open(counter_id, AccountingScope::ProviderRequest, || {
-            super::plan_provider(wire, true, adapter)
+            super::plan_provider(wire, true, adapter, None)
         })
     }
 
-    fn open(
+    pub(super) fn open(
         counter_id: &str,
         scope: AccountingScope,
         plan: impl FnOnce() -> Result<Draft, ErrorData>,
@@ -104,7 +102,13 @@ impl PrepareSession {
             counter_id: counter_id.into(),
             scope,
             start,
+            activity: None,
         })
+    }
+
+    pub(super) fn with_activity(mut self, activity: Arc<PreparationActivity>) -> Self {
+        self.activity = Some(activity);
+        self
     }
 
     pub fn action(&self) -> Result<String, &'static str> {
@@ -233,6 +237,9 @@ impl PrepareSession {
             });
             super::finish(draft)
         });
+        if let Some(activity) = &self.activity {
+            activity.record(&result);
+        }
         super::serialize_reply(result).map_err(|_| PROTOCOL)
     }
 }

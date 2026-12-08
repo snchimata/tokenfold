@@ -77,6 +77,24 @@ def test_private_retrieval_tool_definitions_match_wire_fixtures():
         assert (json.loads(definition) if definition is not None else None) == fixture["expected"]
 
 
+def test_composed_native_client_counts_stepped_results_and_closes():
+    client = _native._SdkClient('{"defaults":{"mode":"observe"}}')
+    wire = json.dumps({"input": {"kind": "text", "text": "{ \"a\" : 1 }"}})
+    assert json.loads(client.prepare_json(wire))["mode"] == "observe"
+    session = client.begin_prepare(wire, "test", False)
+    for candidate_id, tokens in enumerate((10, 6), 1):
+        session.step(json.dumps({"candidate_id": candidate_id, "counter_id": "test",
+                                 "tokens": tokens, "basis": "exact"}))
+    assert json.loads(session.finish())["would_save"] == 4
+    totals = json.loads(client.stats_json())
+    assert totals["calls"] == 2
+    assert totals["saved"] == 0
+    assert totals["would_save"] >= 4
+    client.close()
+    assert json.loads(client.prepare_json(wire))["error"]["code"] == "closed"
+    assert json.loads(client.stats_json()) == totals
+
+
 def test_private_reversible_prepare_publishes_restorable_markers(tmp_path):
     original = json.dumps({"rows": [{"id": (1 << 64) - 1 - i,
                                     "detail": "Keep the entire original record. " * 24}
@@ -99,9 +117,13 @@ def test_private_reversible_prepare_publishes_restorable_markers(tmp_path):
         "tools": [json.loads(_native._sdk_retrieve_tool_json("openai_chat"))],
     })
     store = dict(store, data_dir=str(tmp_path / "request"))
+    restore_client = _native._SdkClient(json.dumps(
+        dict(store=True, **store, defaults=dict(call["options"], format="json"))))
+    other = _native._SdkClient("{}")
     provider_call = dict(protocol="openai_chat", request=request, store=store,
                          options=call["options"])
-    provider_decision = json.loads(_native._sdk_prepare_request_json(json.dumps(provider_call)))
+    provider_decision = json.loads(restore_client.prepare_request_json(json.dumps(
+        dict(protocol="openai_chat", request=request))))
     assert provider_decision["receipt"]["retrieval"]["marker_count"] > 1
     marked = json.loads(provider_decision["output"])["messages"][1]["content"]
     assert provider_decision["output"] == request.replace(json.dumps(original), json.dumps(marked), 1)
@@ -110,18 +132,16 @@ def test_private_reversible_prepare_publishes_restorable_markers(tmp_path):
     marked_rows = json.loads(marked)["rows"]
     index, row = next((i, row) for i, row in enumerate(marked_rows) if "$tf_ref" in row)
     call = dict(ref=json.dumps(row["$tf_ref"]), query="record")
-    restore_client = _native._SdkRestoreClient()
-    other = _native._SdkRestoreClient()
     retrieved = json.loads(restore_client.restore_json(json.dumps(
-        dict(text=call["ref"], query=call["query"], store=store))))["output"]
+        dict(text=call["ref"], query=call["query"]))))["output"]
     assert retrieved == json.dumps(json.loads(original)["rows"][index], separators=(",", ":"))
     miss = json.loads(restore_client.restore_json(json.dumps(
-        dict(text=call["ref"], query="nonmatching", store=store))))
+        dict(text=call["ref"], query="nonmatching"))))
     assert miss["error"]["code"] == "not_found"
-    assert json.loads(restore_client.stats_json()) == {
-        "retrieval": {"hit": 1, "miss": 1, "expired": 0}}
-    assert json.loads(other.stats_json()) == {
-        "retrieval": {"hit": 0, "miss": 0, "expired": 0}}
+    stats = json.loads(restore_client.stats_json())
+    assert stats["calls"] == 1 and stats["changed"] == 1
+    assert stats["retrieval"] == {"hit": 1, "miss": 1, "expired": 0}
+    assert json.loads(other.stats_json())["retrieval"] == {"hit": 0, "miss": 0, "expired": 0}
     body = json.loads(provider_decision["output"])
     tool = body["tools"][0]["function"]["name"]
     body["messages"] += [

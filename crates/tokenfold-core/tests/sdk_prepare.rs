@@ -111,6 +111,119 @@ fn restore_client_counts_only_terminal_store_results_once_and_is_isolated() {
     );
 }
 
+#[test]
+fn composed_client_honors_defaults_counts_only_its_work_and_closes() {
+    use serde_json::{Value, json};
+    use tokenfold_core::sdk::SdkClient;
+
+    let make = || SdkClient::open(r#"{"defaults":{"mode":"observe","format":"json"}}"#).unwrap();
+    let client = make();
+    let other = make();
+    let snapshot =
+        |client: &SdkClient| serde_json::from_str::<Value>(&client.stats_json().unwrap()).unwrap();
+    let original = "{ \"items\" : [ 1, 2, 3 ] }";
+    let call = |opts| json!({"input":{"kind":"text","text":original},"options":opts}).to_string();
+    let observe: Value =
+        serde_json::from_str(&client.prepare_json(&call(json!({}))).unwrap()).unwrap();
+    assert_eq!(observe["mode"], "observe");
+    assert_eq!(observe["output"], original);
+    assert!(observe["would_save"].as_u64().unwrap() > 0);
+    let optimize: Value = serde_json::from_str(
+        &client
+            .prepare_json(&call(json!({"mode":"optimize"})))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(optimize["output"], r#"{"items":[1,2,3]}"#);
+    let mut session = client
+        .begin_prepare(&call(json!({"mode":"optimize"})), "test")
+        .unwrap();
+    session
+        .step(r#"{"candidate_id":1,"counter_id":"test","tokens":10,"basis":"exact"}"#)
+        .unwrap();
+    session
+        .step(r#"{"candidate_id":2,"counter_id":"test","tokens":6,"basis":"exact"}"#)
+        .unwrap();
+    assert!(session.finish().is_ok());
+    assert!(session.finish().is_err());
+    let measured = snapshot(&client);
+    assert_eq!(measured["calls"], 3);
+    assert_eq!(measured["changed"], 2);
+    assert_eq!(measured["would_save"], observe["would_save"]);
+    assert_eq!(measured["saved"], optimize["saved"].as_u64().unwrap() + 4);
+    assert_eq!(snapshot(&other)["calls"], 0);
+    client.close();
+    client.close();
+    let denied: Value =
+        serde_json::from_str(&client.prepare_json(&call(json!({}))).unwrap()).unwrap();
+    assert_eq!(denied["error"]["code"], "closed");
+    let denied: Value =
+        serde_json::from_str(&client.restore_json(r#"{"text":"untouched"}"#).unwrap()).unwrap();
+    assert_eq!(denied["error"]["code"], "closed");
+    assert_eq!(snapshot(&client), measured);
+}
+
+#[test]
+fn composed_client_binds_restore_authority_to_the_constructor() {
+    use serde_json::{Value, json};
+    use tokenfold_core::retrieval_store::RetrievalStore;
+    use tokenfold_core::sdk::SdkClient;
+
+    let root =
+        std::env::temp_dir().join(format!("tokenfold-sdk-client-bound-{}", std::process::id()));
+    let hash = RetrievalStore::filesystem(root.join("retrieve"))
+        .store(b"exact sdk original", "mine", None)
+        .unwrap()
+        .hash;
+    let client =
+        SdkClient::open(&json!({"store":true,"namespace":"mine","data_dir":root}).to_string())
+            .unwrap();
+    let restore = |call: Value| {
+        serde_json::from_str::<Value>(&client.restore_json(&call.to_string()).unwrap()).unwrap()
+    };
+    let found = restore(json!({"text":hash}));
+    let denied = restore(
+        json!({"text":json!({"hash":hash,"namespace":"other","alg":"sha256"}).to_string()}),
+    );
+    let override_error = restore(json!({"text":hash,"store":null}));
+    let original = reversible_fixture().to_string();
+    let configured = SdkClient::open(
+        &json!({
+            "store":true,"namespace":"mine","data_dir":root,
+            "defaults":{"fidelity":"reversible","policy":{"keep_ratio":0.4,"deadline_ms":0}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let prepared: Value = serde_json::from_str(&configured.prepare_json(&json!({
+        "input":{"kind":"text","text":original},"options":{"policy":{"deadline_ms":null}}
+    }).to_string()).unwrap()).unwrap();
+    assert!(
+        prepared["receipt"]["retrieval"]["marker_count"]
+            .as_u64()
+            .is_some_and(|count| count > 0),
+        "reason={}; error={}; transforms={}",
+        prepared["reason"],
+        prepared["error"],
+        prepared["receipt"]["transforms"]
+    );
+    let rebuilt: Value = serde_json::from_str(
+        &configured
+            .restore_json(&json!({"text":prepared["output"]}).to_string())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rebuilt["output"], original);
+    let stats: Value = serde_json::from_str(&client.stats_json().unwrap()).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(found["output"], "exact sdk original");
+    assert_eq!(denied["error"]["code"], "namespace_denied");
+    assert_eq!(override_error["error"]["code"], "bad_option");
+    assert_eq!(stats["retrieval"], json!({"hit":1,"miss":0,"expired":0}));
+    assert!(SdkClient::open(r#"{"defaults":{"fidelity":"reversible"}}"#).is_err());
+    assert!(SdkClient::open(r#"{"defaults":{"mode":"observe","mode":"optimize"}}"#).is_err());
+}
+
 const RESTORE_LIMIT: usize = 8 * 1024 * 1024;
 
 fn restore_wire(call: serde_json::Value) -> serde_json::Value {

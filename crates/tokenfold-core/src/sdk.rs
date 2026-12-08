@@ -16,12 +16,24 @@ use crate::{
     Representation,
 };
 
+mod client;
 mod restore;
 mod stepped;
+pub use client::SdkClient;
 #[doc(hidden)]
 pub use restore::MAX_RESTORE_BYTES;
 pub use restore::{RestoreClient, restore_json};
 pub use stepped::PrepareSession;
+
+type ClientStore = (String, Arc<RetrievalStore>);
+
+fn resolve_store(config: Option<restore::StoreOptions>) -> Result<Option<ClientStore>, ErrorData> {
+    config
+        .map(restore::StoreOptions::resolve)
+        .transpose()
+        .map_err(ErrorData::new)
+        .map(|store| store.map(|(namespace, store)| (namespace, Arc::new(store))))
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -87,6 +99,7 @@ enum Code {
     SecretDetected,
     Unmet,
     Unknown,
+    Closed,
     Internal,
 }
 
@@ -119,6 +132,7 @@ impl ErrorData {
                 "budget_error",
                 "required token target could not be verified",
             ),
+            Code::Closed => ("unavailable_error", "SDK client is closed"),
             Code::Internal => ("tokenfold_error", "native SDK operation failed"),
         };
         Self {
@@ -161,7 +175,7 @@ pub fn prepare_json(wire: &str) -> serde_json::Result<String> {
     serialize_reply(
         serde_json::from_str(wire)
             .map_err(|_| ErrorData::new(Code::BadOption))
-            .and_then(|call| prepare(call, false))
+            .and_then(|call| prepare(call, false, None))
             .and_then(finish),
     )
 }
@@ -192,7 +206,7 @@ fn effective_mode(requested: SupportMode) -> (SupportMode, bool) {
 fn prepare_policy(
     options: &PrepareOptions,
     mode: SupportMode,
-    store: Option<&(String, Arc<RetrievalStore>)>,
+    store: Option<&ClientStore>,
 ) -> Result<CompressionPolicy, ErrorData> {
     let bad_option = |_| ErrorData::new(Code::BadOption);
     match options.fidelity {
@@ -306,7 +320,11 @@ impl Publication {
     }
 }
 
-fn prepare(call: PrepareCall, stepped: bool) -> Result<Draft, ErrorData> {
+fn prepare(
+    call: PrepareCall,
+    stepped: bool,
+    client: Option<&SdkClient>,
+) -> Result<Draft, ErrorData> {
     let start = Instant::now();
     let PrepareCall {
         input,
@@ -314,11 +332,10 @@ fn prepare(call: PrepareCall, stepped: bool) -> Result<Draft, ErrorData> {
         store,
     } = call;
     let (mode, off) = effective_mode(options.mode);
-    let store = store
-        .map(restore::StoreOptions::resolve)
-        .transpose()
-        .map_err(ErrorData::new)?
-        .map(|(namespace, store)| (namespace, Arc::new(store)));
+    let store = match client {
+        Some(client) => client.store.clone(),
+        None => resolve_store(store)?,
+    };
     let policy = prepare_policy(&options, mode, store.as_ref())?;
     let (text, typed) = match input {
         PrepareInput::Text { text } => (text, false),
@@ -652,31 +669,25 @@ pub enum ProviderError {
     Internal,
 }
 
+pub type ProviderAdapter = fn(
+    &str,
+    &[u8],
+    &CompressionPolicy,
+    SupportMode,
+    bool,
+) -> Result<ProviderPreparation, ProviderError>;
+
 /// Provider wire dispatch is injected by `tokenfold-adapters` to avoid a Core dependency on it.
 #[doc(hidden)]
-pub fn prepare_provider_json(
-    wire: &str,
-    adapter: impl FnOnce(
-        &str,
-        &[u8],
-        &CompressionPolicy,
-        SupportMode,
-        bool,
-    ) -> Result<ProviderPreparation, ProviderError>,
-) -> serde_json::Result<String> {
-    serialize_reply(plan_provider(wire, false, adapter).and_then(finish))
+pub fn prepare_provider_json(wire: &str, adapter: ProviderAdapter) -> serde_json::Result<String> {
+    serialize_reply(plan_provider(wire, false, adapter, None).and_then(finish))
 }
 
 fn plan_provider(
     wire: &str,
     stepped: bool,
-    adapter: impl FnOnce(
-        &str,
-        &[u8],
-        &CompressionPolicy,
-        SupportMode,
-        bool,
-    ) -> Result<ProviderPreparation, ProviderError>,
+    adapter: ProviderAdapter,
+    client: Option<&SdkClient>,
 ) -> Result<Draft, ErrorData> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -694,16 +705,18 @@ fn plan_provider(
         request,
         options,
         store,
-    } = serde_json::from_str(wire).map_err(|_| ErrorData::new(Code::BadOption))?;
+    } = match client {
+        Some(client) => client.decode(wire, client::CallKind::Provider)?,
+        None => serde_json::from_str(wire).map_err(|_| ErrorData::new(Code::BadOption))?,
+    };
     if options.format.is_some() {
         return Err(ErrorData::new(Code::BadOption));
     }
     let (mode, off) = effective_mode(options.mode);
-    let store = store
-        .map(restore::StoreOptions::resolve)
-        .transpose()
-        .map_err(ErrorData::new)?
-        .map(|(namespace, store)| (namespace, Arc::new(store)));
+    let store = match client {
+        Some(client) => client.store.clone(),
+        None => resolve_store(store)?,
+    };
     let policy = prepare_policy(&options, mode, store.as_ref())?;
     let preparation =
         adapter(&protocol, request.as_bytes(), &policy, mode, stepped).map_err(|error| {

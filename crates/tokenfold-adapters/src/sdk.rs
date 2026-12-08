@@ -7,10 +7,27 @@ use crate::select_runtime::{
     OriginalScoringGroup, OriginalScoringRequest, RuntimeError, ScoreTicket, ScorerDispatcher,
 };
 
-pub use tokenfold_core::sdk::{PrepareSession, RestoreClient, prepare_json, restore_json};
+pub use tokenfold_core::sdk::{PrepareSession, SdkClient, prepare_json, restore_json};
 
 pub fn prepare_request_json(wire: &str) -> serde_json::Result<String> {
     tokenfold_core::sdk::prepare_provider_json(wire, crate::observation::prepare_sdk_request)
+}
+
+pub fn client_prepare_request_json(client: &SdkClient, wire: &str) -> serde_json::Result<String> {
+    client.prepare_provider_json(wire, crate::observation::prepare_sdk_request)
+}
+
+pub fn client_begin_prepare(
+    client: &SdkClient,
+    wire: &str,
+    counter_id: &str,
+    request: bool,
+) -> Result<PrepareSession, &'static str> {
+    if request {
+        client.begin_provider(wire, counter_id, crate::observation::prepare_sdk_request)
+    } else {
+        client.begin_prepare(wire, counter_id)
+    }
 }
 
 /// Serialize the app-owned tool definition; unsupported SDK protocols return no definition.

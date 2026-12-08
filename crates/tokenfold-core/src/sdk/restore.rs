@@ -2,7 +2,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Code, ErrorData, effective_mode, serialize_reply};
+use super::{ClientStore, Code, ErrorData, effective_mode, resolve_store, serialize_reply};
 use crate::codec::contains_folded_frame;
 use crate::report::SupportMode;
 use crate::retrieval_store::{RetrievalOutcome, RetrievalQuery, RetrievalStore, resolve_markers};
@@ -14,7 +14,7 @@ pub const MAX_RESTORE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Call {
+pub(super) struct Call {
     text: String,
     store: Option<StoreOptions>,
     query: Option<String>,
@@ -23,8 +23,8 @@ struct Call {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StoreOptions {
-    namespace: Option<String>,
-    data_dir: Option<PathBuf>,
+    pub(super) namespace: Option<String>,
+    pub(super) data_dir: Option<PathBuf>,
 }
 
 impl StoreOptions {
@@ -46,7 +46,7 @@ impl StoreOptions {
 }
 
 #[derive(Serialize)]
-struct Restored {
+pub(super) struct Restored {
     output: String,
 }
 
@@ -59,16 +59,37 @@ pub fn restore_json(wire: &str) -> serde_json::Result<String> {
 #[derive(Default)]
 pub struct RestoreClient(RetrievalActivity);
 
+#[derive(Serialize)]
+pub(super) struct RetrievalSnapshot {
+    hit: usize,
+    miss: usize,
+    expired: usize,
+}
+
 impl RestoreClient {
     pub fn restore_json(&self, wire: &str) -> serde_json::Result<String> {
         restore_with_activity(wire, Some(&self.0))
     }
 
     pub fn stats_json(&self) -> serde_json::Result<String> {
+        serde_json::to_string(&serde_json::json!({"retrieval": self.snapshot()}))
+    }
+
+    pub(super) fn snapshot(&self) -> RetrievalSnapshot {
         let totals = self.0.snapshot();
-        serde_json::to_string(&serde_json::json!({"retrieval": {
-            "hit": totals.hits, "miss": totals.misses, "expired": totals.expired
-        }}))
+        RetrievalSnapshot {
+            hit: totals.hits,
+            miss: totals.misses,
+            expired: totals.expired,
+        }
+    }
+
+    pub(super) fn restore_scoped(
+        &self,
+        call: Call,
+        store: Option<&ClientStore>,
+    ) -> Result<Restored, Code> {
+        restore(call, Some(&self.0), store)
     }
 }
 
@@ -79,13 +100,14 @@ fn restore_with_activity(
     serialize_reply(
         serde_json::from_str(wire)
             .map_err(|_| ErrorData::new(Code::BadOption))
-            .and_then(|call| restore(call, activity).map_err(ErrorData::new)),
+            .and_then(|call| restore(call, activity, None).map_err(ErrorData::new)),
     )
 }
 
 fn restore(
     Call { text, store, query }: Call,
     activity: Option<&RetrievalActivity>,
+    bound: Option<&ClientStore>,
 ) -> Result<Restored, Code> {
     let record = |event| {
         if let Some(activity) = activity {
@@ -103,18 +125,21 @@ fn restore(
         .map(RetrievalQuery::new)
         .transpose()
         .map_err(|_| Code::BadOption)?;
-    let (namespace, store) = match store {
-        Some(config) => {
-            let (namespace, store) = config.resolve()?;
-            (namespace, Some(store))
-        }
-        None => ("default".to_owned(), None),
+    let local = if bound.is_none() {
+        resolve_store(store).map_err(|error| error.code)?
+    } else {
+        None
+    };
+    let default_namespace = "default".to_owned();
+    let (namespace, store) = match bound.or(local.as_ref()) {
+        Some((namespace, store)) => (namespace, Some(store.as_ref())),
+        None => (&default_namespace, None),
     };
     let result = resolve_markers(
         text.as_bytes(),
-        store.as_ref(),
-        &namespace,
-        std::slice::from_ref(&namespace),
+        store,
+        namespace,
+        std::slice::from_ref(namespace),
         Some(MAX_RESTORE_BYTES),
     )
     .map_err(|error| match error {
