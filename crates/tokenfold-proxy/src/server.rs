@@ -24,12 +24,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, StatusCode};
-use tokenfold_adapters::ObservationPolicy;
 use tokenfold_adapters::observation::{
     CHAT_COMPLETIONS_ROUTE, Disposition, OBSERVATION_POLICY_REVISION,
-    compress_observations_in_session_since, format_for_route,
+    compress_observations_in_session_since,
 };
 use tokenfold_adapters::session::SessionLedger;
+use tokenfold_adapters::{AdapterFormat, ObservationPolicy};
 use tokenfold_core::budget::CompressionPolicyBuilder;
 use tokenfold_core::config::{
     AnalyticsSettings, DEFAULT_RETRIEVAL_GC_INTERVAL_SECS, RetrievalRetention,
@@ -53,7 +53,10 @@ use tokenfold_core::{
 };
 use ureq::http::{Uri, uri::PathAndQuery};
 
-use crate::{guard, routes::Routes};
+use crate::{
+    guard,
+    routes::{Routes, provider_adapter},
+};
 
 type BodyReader = Box<dyn Read>;
 const MAX_BUFFERED_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -751,12 +754,9 @@ fn is_chat_route(route: &str) -> bool {
     matches!(route, CHAT_COMPLETIONS_ROUTE | ANTHROPIC_MESSAGES_ROUTE)
 }
 
-fn observation_format(
-    config: &ProxyConfig,
-    route: &str,
-) -> Option<tokenfold_adapters::AdapterFormat> {
-    if is_chat_route(route) && config.observations.enabled {
-        format_for_route(route)
+fn observation_format(config: &ProxyConfig, method: &Method, route: &str) -> Option<AdapterFormat> {
+    if config.observations.enabled {
+        provider_adapter(method, route)
     } else {
         None
     }
@@ -767,6 +767,7 @@ fn host_feature_digest(config: &ProxyConfig) -> String {
         config,
         config.preset,
         config.target_tokens,
+        &Method::Post,
         CHAT_COMPLETIONS_ROUTE,
         false,
         false,
@@ -777,6 +778,7 @@ fn forwarding_feature_digest(
     config: &ProxyConfig,
     preset: Preset,
     target: Option<usize>,
+    method: &Method,
     route: &str,
     bypassed: bool,
     storage_requested: bool,
@@ -785,13 +787,16 @@ fn forwarding_feature_digest(
         ("disabled", None)
     } else if bypassed {
         ("client_bypass", None)
-    } else if observation_format(config, route).is_some() {
+    } else if let Some(format) = observation_format(config, method, route) {
+        // Distinct adapters have distinct wire proofs. Preserve the existing Chat digest.
+        let revision = match format {
+            AdapterFormat::AnthropicMessages => format!("anthropic:{OBSERVATION_POLICY_REVISION}"),
+            AdapterFormat::OpenAiResponses => format!("responses:{OBSERVATION_POLICY_REVISION}"),
+            _ => OBSERVATION_POLICY_REVISION.to_owned(),
+        };
         (
             "observation",
-            Some((
-                OBSERVATION_POLICY_REVISION,
-                config.observations.min_content_tokens,
-            )),
+            Some((revision, config.observations.min_content_tokens)),
         )
     } else if is_chat_route(route) {
         ("compression", None)
@@ -911,7 +916,7 @@ fn handle_passthrough(
     };
     // A messages array alone doesn't authorize rewriting a generic upstream route.
     let chat_route = is_chat_route(route);
-    let observation_route = observation_format(config, route);
+    let observation_route = observation_format(config, &method, route);
     // Include request-shape inspection and any mandatory baseline work in the
     // same budget as the optional provider rewrite, but not socket/body admission.
     let started = Instant::now();
@@ -1189,6 +1194,7 @@ fn handle_passthrough(
         config,
         preset,
         target_tokens,
+        &method,
         route,
         bypassed,
         original_storage_requested(headers),

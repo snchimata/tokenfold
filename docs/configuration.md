@@ -180,8 +180,8 @@ In Chat Completions, tool results must match the preceding assistant's call
 IDs exactly and in order. An incomplete batch, duplicate ID, or result with
 no matching call is left unchanged by the observation adapter.
 
-The flags apply to explicitly selected Rust provider adapters, the existing
-proxy Chat Completions route with `--observations` enabled, and local Chat
+The flags apply to explicitly selected Rust provider adapters, the
+[proxy observation routes](#provider-observation-routes), and local Chat
 Completions and Anthropic Messages compression through CLI `compress` and
 `inspect`, MCP, and proxy `/v1/compress`. They do not enable new forwarding
 routes. Set them in trusted configuration; an implicitly discovered worktree
@@ -763,6 +763,22 @@ absolute 64 KiB ceiling. Oversized hits are omitted with `over_budget`; no match
 `no_match`. These are per-call content limits, not a cumulative session token budget.
 Exact-hash retrieval remains available separately. Neither path re-executes a tool.
 
+
+### Provider observation routes
+
+With `--observations`, the proxy selects a lossless adapter for JSON `POST`
+requests using the path suffix:
+
+| Suffix | Adapter |
+| --- | --- |
+| `/chat/completions` | OpenAI Chat Completions |
+| `/v1/messages` | Anthropic Messages |
+| `/v1/responses`, `/backend-api/codex/responses` | OpenAI Responses |
+
+An upstream prefix can precede the suffix. Query parameters and request-body
+fields do not choose an adapter. The adapter rewrites only eligible units;
+unrelated routes, look-alike paths, and `/v1/messages/count_tokens` do not
+activate it. Disabling observations leaves the existing forwarding policy intact.
 
 ### Restart-safe observation commitments
 

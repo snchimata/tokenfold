@@ -614,8 +614,9 @@ selection is explicitly enabled.
 Provider message formats (`openai_json`, `anthropic_json`) use minification
 only; explicit column folding applies to generic JSON (`--format json`). The default
 proxy path follows this rule. Explicit `--observations` enables lossless
-compression of eligible JSON tool-result strings on `/v1/chat/completions`
-without folding the provider envelope; see [observation compression](docs/configuration.md#restart-safe-observation-commitments).
+compression of eligible tool results on supported Chat Completions, Anthropic
+Messages, and OpenAI Responses routes without folding the provider envelope;
+see [observation compression](docs/configuration.md#provider-observation-routes).
 
 > [!NOTE]
 > `schema_compaction` is not enabled by any preset. Unlike the default

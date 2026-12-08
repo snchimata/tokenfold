@@ -1562,7 +1562,7 @@ fn enabling_observations_shrinks_only_the_tool_result() {
 }
 
 #[test]
-fn provider_forwarding_matches_the_chat_golden_and_keeps_inactive_responses_exact() {
+fn provider_forwarding_matches_the_chat_golden_and_honors_responses_bypass() {
     let (addr, captured) = spawn_echo_upstream_for(2);
     let proxy = ProxyProcess::start(
         &format!("http://{addr}"),
@@ -1598,12 +1598,20 @@ fn provider_forwarding_matches_the_chat_golden_and_keeps_inactive_responses_exac
         } else {
             input
         };
-        let response = client
+        let mut request = client
             .post(proxy.url(route))
-            .header("Content-Type", "application/json")
-            .send(input.as_bytes())
-            .unwrap();
+            .header("Content-Type", "application/json");
+        if !active {
+            request = request.header("X-TokenFold-Mode", "passthrough");
+        }
+        let response = request.send(input.as_bytes()).unwrap();
         assert_eq!(response.status(), 200, "{protocol}");
+        if !active {
+            assert_eq!(
+                response.headers()["x-tokenfold-skip-reason"],
+                "client_bypass"
+            );
+        }
         let digest = response.headers()["x-tokenfold-feature-digest"]
             .to_str()
             .unwrap();
@@ -1699,6 +1707,62 @@ fn the_threshold_flag_suppresses_small_results() {
 }
 
 #[test]
+fn owned_provider_routes_forward_the_exact_unit_goldens() {
+    let fixtures: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/sdk-prepare/requests.json"
+    ))
+    .unwrap();
+    let cases = [
+        ("/v1/chat/completions", 0, true),
+        ("/router/openai/chat/completions?fixture=1", 0, true),
+        ("/router/anthropic/v1/messages", 1, true),
+        ("/v1/messages", 1, true),
+        ("/v1/responses", 2, true),
+        ("/backend-api/codex/responses", 2, true),
+        ("/v1/mail/messages", 1, false),
+        ("/v1/messages/count_tokens", 1, false),
+        ("/v1/responses/retrieve", 2, false),
+        ("/v1/other?route=/v1/responses", 2, false),
+    ];
+    let (upstream, received) = spawn_echo_upstream_for(cases.len());
+    let proxy = ProxyProcess::start(
+        &format!("http://{upstream}"),
+        &["--observations", "--observation-min-content-bytes", "0"],
+    );
+    let mut digests = [None, None, None];
+    for (route, idx, owned) in cases {
+        let fixture = &fixtures[idx];
+        let mut original = fixture["call"]["request"].as_str().unwrap().to_owned();
+        let mut expected = if owned {
+            fixture["expected"]["output"].as_str().unwrap().to_owned()
+        } else {
+            original.clone()
+        };
+        if route == "/v1/messages" {
+            let system = r#""system":[{"type":"text","text":"Keep  this","cache_control":{"type":"ephemeral"}}],"#;
+            assert!(original.contains(system));
+            original = original.replace(system, "");
+            expected = expected.replace(system, "");
+        }
+        let response = ureq::post(proxy.url(route))
+            .header("Content-Type", "application/json")
+            .send(original.as_bytes())
+            .unwrap();
+        let digest = response.headers()["x-tokenfold-feature-digest"].clone();
+        if owned {
+            assert_eq!(digests[idx].get_or_insert_with(|| digest.clone()), &digest);
+        }
+        assert_eq!(body_text(response), r#"{"echo":true}"#);
+        let sent = received.lock().unwrap();
+        assert_eq!(std::str::from_utf8(&sent).unwrap(), expected, "{route}");
+    }
+    let [chat, anthropic, responses] = digests;
+    assert_ne!(chat, anthropic);
+    assert_ne!(chat, responses);
+    assert_ne!(anthropic, responses);
+}
+
+#[test]
 fn an_unactivated_route_never_consults_the_observation_adapter() {
     let (upstream_addr, received) = spawn_echo_upstream();
     // Observations enabled, but this route is not the one the adapter owns. The body is a valid
@@ -1708,15 +1772,9 @@ fn an_unactivated_route_never_consults_the_observation_adapter() {
         &format!("http://{upstream_addr}"),
         &["--observations", "--representation", "folded"],
     );
-    // A small body the pre-existing whole-body path leaves alone, so the only thing that could
-    // change it is the observation adapter.
-    let raw_body = serde_json::to_vec(&serde_json::json!({
-        "model": "gpt-4",
-        "messages": [{"role": "user", "content": "hello"}]
-    }))
-    .unwrap();
+    let raw_body = serde_json::to_vec(&chat_with_one_tool_result()).unwrap();
 
-    let _ = ureq::post(proxy.url("/v1/messages"))
+    let _ = ureq::post(proxy.url("/v1/mail/messages"))
         .header("Content-Type", "application/json")
         .send(&raw_body[..])
         .unwrap();

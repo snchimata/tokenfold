@@ -1,9 +1,20 @@
 use std::{cmp::Reverse, collections::HashSet};
 
+use tiny_http::Method;
+use tokenfold_adapters::{AdapterFormat, observation::format_for_route};
+
 use crate::{
     guard::{control_route, path_has_prefix, request_target},
     upstream::Upstream,
 };
+
+pub(crate) fn provider_adapter(method: &Method, path: &str) -> Option<AdapterFormat> {
+    if *method == Method::Post {
+        format_for_route(path)
+    } else {
+        None
+    }
+}
 
 pub struct Routes {
     default: Upstream,
@@ -68,5 +79,22 @@ impl Routes {
             .iter()
             .find(|(prefix, _)| path_has_prefix(path, prefix))
             .map_or(&self.default, |(_, upstream)| upstream)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observation_adapters_only_own_post_requests() {
+        assert_eq!(
+            provider_adapter(&Method::Post, "/backend-api/codex/responses"),
+            Some(AdapterFormat::OpenAiResponses)
+        );
+        assert_eq!(
+            provider_adapter(&Method::Get, "/backend-api/codex/responses"),
+            None
+        );
     }
 }

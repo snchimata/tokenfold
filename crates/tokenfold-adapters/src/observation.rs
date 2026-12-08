@@ -68,20 +68,24 @@ mod provider;
 mod roles;
 mod wire;
 
-/// The only route this increment activates. Anything else is forwarded untouched rather than
-/// guessed at: a wrong guess here means rewriting a request shape nobody validated.
+/// The canonical OpenAI Chat Completions route.
 pub const CHAT_COMPLETIONS_ROUTE: &str = "/v1/chat/completions";
 /// Bump when observation eligibility or verification rules change.
 pub const OBSERVATION_POLICY_REVISION: &str = "1.0";
 
-/// Maps an explicit request route to the adapter that owns it.
-///
-/// Returns `None` for every route this increment does not implement. A caller that gets `None`
-/// must forward the request unmodified — it must not fall back to sniffing the body.
+/// Maps a request path to its generation adapter, without sniffing the body.
 pub fn format_for_route(route: &str) -> Option<AdapterFormat> {
-    match route {
-        CHAT_COMPLETIONS_ROUTE => Some(AdapterFormat::OpenAiChat),
-        _ => None,
+    if !route.starts_with('/') || route.contains(['?', '#']) {
+        return None;
+    }
+    if route.ends_with("/chat/completions") {
+        Some(AdapterFormat::OpenAiChat)
+    } else if route.ends_with("/v1/messages") {
+        Some(AdapterFormat::AnthropicMessages)
+    } else if route.ends_with("/v1/responses") || route.ends_with("/backend-api/codex/responses") {
+        Some(AdapterFormat::OpenAiResponses)
+    } else {
+        None
     }
 }
 
@@ -3513,12 +3517,30 @@ mod tests {
     // --- route selection -------------------------------------------------------
 
     #[test]
-    fn only_the_named_route_activates_the_adapter() {
-        assert_eq!(
-            format_for_route("/v1/chat/completions"),
-            Some(AdapterFormat::OpenAiChat)
-        );
-        for route in ["/v1/messages", "/v1/complete", "/v1/responses", "/", ""] {
+    fn only_named_generation_paths_activate_adapters() {
+        for (route, format) in [
+            ("/v1/chat/completions", AdapterFormat::OpenAiChat),
+            ("/mount/chat/completions", AdapterFormat::OpenAiChat),
+            ("/v1/messages", AdapterFormat::AnthropicMessages),
+            ("/mount/v1/messages", AdapterFormat::AnthropicMessages),
+            ("/v1/responses", AdapterFormat::OpenAiResponses),
+            (
+                "/backend-api/codex/responses",
+                AdapterFormat::OpenAiResponses,
+            ),
+        ] {
+            assert_eq!(format_for_route(route), Some(format), "{route}");
+        }
+        for route in [
+            "/v1/complete",
+            "/v1/mail/messages",
+            "/v1/messages/count_tokens",
+            "/v1/responses/delete",
+            "/v1/other?path=/v1/responses",
+            "/v1/other#/v1/responses",
+            "/",
+            "",
+        ] {
             assert_eq!(
                 format_for_route(route),
                 None,

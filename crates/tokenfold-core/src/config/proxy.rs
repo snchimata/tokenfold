@@ -104,8 +104,8 @@ pub struct ProxyArgs {
     /// Seconds between background retrieval-store sweeps (default: 3600; 0 disables).
     #[arg(long)]
     pub retrieval_gc_interval_secs: Option<u64>,
-    /// Enable lossless tool-result observation compression on /v1/chat/completions. Off by
-    /// default: it rewrites request bodies, so an operator opts in explicitly.
+    /// Enable lossless tool-result compression on supported Chat Completions, Anthropic
+    /// Messages, and Responses POST routes. Off by default because it rewrites request bodies.
     #[arg(long)]
     pub observations: bool,
     /// Skip tool results smaller than this many bytes. Below the threshold, re-encoding and
