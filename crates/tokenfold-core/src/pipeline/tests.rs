@@ -15,21 +15,55 @@ fn expired_shell_transforms_do_not_produce_candidates() {
 }
 
 #[test]
+fn expired_json_minification_does_not_produce_a_candidate() {
+    let policy = CompressionPolicy::builder().build().unwrap();
+    let expired = Deadline::new(Some(0), None);
+    assert!(
+        apply_single_transform(
+            TransformId::JsonMinify,
+            br#"{ "value": 1.0 }"#,
+            &policy,
+            &expired
+        )
+        .is_err()
+    );
+}
+
+#[test]
 #[ignore = "wall-clock qualification; run serially on a quiet host"]
 fn running_shell_transform_deadlines_keep_the_last_verified_bytes_within_tolerance() {
     let input = b"x\n".repeat(2_000_000);
+    assert_stage_deadline(
+        &input,
+        InputFormat::CommandOutput,
+        &[TransformId::LogCompaction, TransformId::DiffCompaction],
+    );
+}
+
+#[test]
+#[ignore = "wall-clock qualification; run serially on a quiet host"]
+fn running_json_minification_deadline_keeps_the_last_verified_bytes_within_tolerance() {
+    let input = format!(r#"{{ "value" : "{}" }}"#, "x".repeat(4_000_000));
+    assert_stage_deadline(
+        input.as_bytes(),
+        InputFormat::Json,
+        &[TransformId::JsonMinify],
+    );
+}
+
+fn assert_stage_deadline(input: &[u8], format: InputFormat, ids: &[TransformId]) {
     let policy = CompressionPolicy::builder().build().unwrap();
-    let expected = ByteHeuristicEstimator.count_bytes(&input);
+    let expected = ByteHeuristicEstimator.count_bytes(input);
     let budget_ms = 25;
     let limit = Duration::from_micros(budget_ms * 1_100);
     let mut cases = Vec::new();
-    for id in [TransformId::LogCompaction, TransformId::DiffCompaction] {
+    for &id in ids {
         let entry = modes::ALL_ENTRIES
             .iter()
             .find(|entry| entry.transform_id == id)
             .unwrap();
         for _ in 0..3 {
-            let mut bytes = input.clone();
+            let mut bytes = input.to_vec();
             let mut tokens = expected;
             let mut reports = Vec::new();
             let mut warnings = Vec::new();
@@ -38,7 +72,7 @@ fn running_shell_transform_deadlines_keep_the_last_verified_bytes_within_toleran
             run_transform_entry(
                 entry,
                 &policy,
-                InputFormat::CommandOutput,
+                format,
                 &ByteHeuristicEstimator,
                 &[],
                 None,

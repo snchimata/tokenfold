@@ -25,6 +25,8 @@
 //!    and whether the current byte is escaped (so an escaped quote `\"` does not
 //!    prematurely end the string).
 
+use std::io::{self, Read};
+
 /// Canonical transform id, as registered with the pipeline.
 pub const TRANSFORM_ID: &str = "json_minify";
 
@@ -46,34 +48,111 @@ pub fn minify_json(input: &[u8]) -> Result<Vec<u8>, JsonMinifyError> {
     // UTF-8, malformed JSON, and unterminated strings before the lexical pass below
     // ever runs.
     serde_json::from_slice::<serde_json::Value>(input)?;
+    Ok(strip_whitespace(input, || false).unwrap_or_default())
+}
 
+/// With a budget, abandon a long scan before starting validation. A completed
+/// scan is not a valid candidate until the original bytes pass the strict parser.
+pub(crate) fn minify_json_checked(
+    input: &[u8],
+    mut expired: impl FnMut() -> bool,
+) -> Result<Option<Vec<u8>>, JsonMinifyError> {
+    let Some(out) = strip_whitespace(input, &mut expired) else {
+        return Ok(None);
+    };
+    if !input.is_empty() && parse_json_checked(input, expired)?.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(out))
+}
+
+const SCAN_CHUNK_BYTES: usize = 4096;
+
+pub(crate) fn parse_json_checked(
+    input: &[u8],
+    mut expired: impl FnMut() -> bool,
+) -> serde_json::Result<Option<serde_json::Value>> {
+    if expired() {
+        return Ok(None);
+    }
+    // Keep the slice parser for small units. The reader lets serde stop between
+    // chunks in larger units, including inside one long string or number.
+    let parsed = if input.len() <= SCAN_CHUNK_BYTES {
+        serde_json::from_slice(input)
+    } else {
+        serde_json::from_reader(CheckedReader {
+            input,
+            until_poll: SCAN_CHUNK_BYTES,
+            expired: &mut expired,
+        })
+    };
+    if expired()
+        || parsed
+            .as_ref()
+            .is_err_and(|error| error.io_error_kind() == Some(io::ErrorKind::TimedOut))
+    {
+        return Ok(None);
+    }
+    parsed.map(Some)
+}
+
+struct CheckedReader<'a, F> {
+    input: &'a [u8],
+    until_poll: usize,
+    expired: F,
+}
+
+impl<F: FnMut() -> bool> Read for CheckedReader<'_, F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.until_poll == 0 {
+            if (self.expired)() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.until_poll = SCAN_CHUNK_BYTES;
+        }
+        let len = buf.len().min(self.until_poll);
+        let count = self.input.read(&mut buf[..len])?;
+        self.until_poll -= count;
+        Ok(count)
+    }
+}
+
+fn strip_whitespace(input: &[u8], mut expired: impl FnMut() -> bool) -> Option<Vec<u8>> {
+    if expired() {
+        return None;
+    }
     let mut out = Vec::with_capacity(input.len());
     let mut in_string = false;
     let mut escaped = false;
 
-    for &byte in input {
-        if in_string {
-            out.push(byte);
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
-            }
-        } else {
-            match byte {
-                b'"' => {
-                    in_string = true;
-                    out.push(byte);
+    for chunk in input.chunks(SCAN_CHUNK_BYTES) {
+        if expired() {
+            return None;
+        }
+        for &byte in chunk {
+            if in_string {
+                out.push(byte);
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    in_string = false;
                 }
-                b' ' | b'\n' | b'\r' | b'\t' => {}
-                _ => out.push(byte),
+            } else {
+                match byte {
+                    b'"' => {
+                        in_string = true;
+                        out.push(byte);
+                    }
+                    b' ' | b'\n' | b'\r' | b'\t' => {}
+                    _ => out.push(byte),
+                }
             }
         }
     }
 
-    Ok(out)
+    Some(out)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -85,6 +164,70 @@ pub enum JsonMinifyError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn budgeted_minification_keeps_literal_bytes_across_scan_chunks() {
+        let prefix = br#"{ "s" : ""#;
+        let padding = vec![b'x'; SCAN_CHUNK_BYTES - prefix.len() - 1];
+        let input = [
+            prefix.as_slice(),
+            &padding,
+            br#"\" inside", "n": -0.0, "n": 1e3 }"#,
+        ]
+        .concat();
+        let expected = [
+            br#"{"s":""#.as_slice(),
+            &padding,
+            br#"\" inside","n":-0.0,"n":1e3}"#,
+        ]
+        .concat();
+        assert_eq!(
+            minify_json_checked(&input, || false).unwrap().unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn budgeted_minification_never_repairs_invalid_input() {
+        for invalid in [b"1 2".as_slice(), b"{\"s\":\"\xff\"}", br#"{"s":""#] {
+            for spaces in [0, SCAN_CHUNK_BYTES + 1] {
+                let mut input = vec![b' '; spaces];
+                input.extend_from_slice(invalid);
+                assert!(matches!(
+                    minify_json_checked(&input, || false),
+                    Err(JsonMinifyError::Invalid(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_json_scan_never_returns_partial_bytes() {
+        let input = format!(r#"{{ "value" : "{}" }}"#, "x".repeat(4 * SCAN_CHUNK_BYTES));
+        let mut checks = 0;
+        assert!(
+            minify_json_checked(input.as_bytes(), || {
+                checks += 1;
+                checks >= 4
+            })
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn cancelled_json_validation_does_not_return_a_value() {
+        let input = format!(r#"{{ "value" : "{}" }}"#, "x".repeat(4 * SCAN_CHUNK_BYTES));
+        let mut checks = 0;
+        assert!(
+            parse_json_checked(input.as_bytes(), || {
+                checks += 1;
+                checks == 3
+            })
+            .unwrap()
+            .is_none()
+        );
+    }
 
     #[test]
     fn minified_output_is_still_valid_json() {

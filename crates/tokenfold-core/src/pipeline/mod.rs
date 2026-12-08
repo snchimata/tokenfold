@@ -1164,6 +1164,11 @@ fn apply_single_transform(
     deadline: &Deadline,
 ) -> Result<Vec<u8>, String> {
     match transform_id {
+        TransformId::JsonMinify if deadline.clock.is_some() => {
+            transforms::json::minify_json_checked(bytes, || deadline.expired())
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "compression deadline reached".into())
+        }
         TransformId::JsonMinify => transforms::json::minify_json(bytes).map_err(|e| e.to_string()),
         TransformId::JsonFieldFold => {
             transforms::json_fold::fold_json(bytes).map_err(|e| e.to_string())
