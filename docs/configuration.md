@@ -766,8 +766,7 @@ Exact-hash retrieval remains available separately. Neither path re-executes a to
 
 ### Provider observation routes
 
-With `--observations`, the proxy selects a lossless adapter for JSON `POST`
-requests using the path suffix:
+The proxy identifies supported JSON `POST` routes using the path suffix:
 
 | Suffix | Adapter |
 | --- | --- |
@@ -776,9 +775,12 @@ requests using the path suffix:
 | `/v1/responses`, `/backend-api/codex/responses` | OpenAI Responses |
 
 An upstream prefix can precede the suffix. Query parameters and request-body
-fields do not choose an adapter. The adapter rewrites only eligible units;
-unrelated routes and look-alike paths do not activate it. Disabling observations
-keeps the legacy Messages compression policy.
+fields do not select a provider; the requested model is resolved within the
+selected provider. By default, Chat Completions
+and Messages can use the existing whole-body minifier. Responses forward without
+optional rewrites. With `--observations`, the selected adapter instead rewrites
+only eligible units. Unrelated routes and look-alike paths do not enable optional
+compression. Mandatory masking remains separate from route selection.
 
 Anthropic `POST /v1/messages/count_tokens` uses the matching Messages route's
 compression policy and reads the same session context. It forwards to the count

@@ -25,8 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 use tokenfold_adapters::observation::{
-    CHAT_COMPLETIONS_ROUTE, Disposition, OBSERVATION_POLICY_REVISION,
-    compress_observations_in_session_since,
+    Disposition, OBSERVATION_POLICY_REVISION, compress_observations_in_session_since,
 };
 use tokenfold_adapters::session::SessionLedger;
 use tokenfold_adapters::{AdapterFormat, ObservationPolicy};
@@ -750,13 +749,20 @@ fn original_storage_requested(headers: &[Header]) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("true"))
 }
 
-fn is_chat_route(route: &str) -> bool {
-    matches!(route, CHAT_COMPLETIONS_ROUTE | ANTHROPIC_MESSAGES_ROUTE)
+fn legacy_input_format(adapter: Option<AdapterFormat>) -> Option<InputFormat> {
+    match adapter {
+        Some(AdapterFormat::OpenAiChat) => Some(InputFormat::OpenAiJson),
+        Some(AdapterFormat::AnthropicMessages) => Some(InputFormat::AnthropicJson),
+        _ => None,
+    }
 }
 
-fn observation_format(config: &ProxyConfig, method: &Method, route: &str) -> Option<AdapterFormat> {
+fn observation_format(
+    config: &ProxyConfig,
+    adapter: Option<AdapterFormat>,
+) -> Option<AdapterFormat> {
     if config.observations.enabled {
-        provider_adapter(method, route)
+        adapter
     } else {
         None
     }
@@ -767,8 +773,7 @@ fn host_feature_digest(config: &ProxyConfig) -> String {
         config,
         config.preset,
         config.target_tokens,
-        &Method::Post,
-        CHAT_COMPLETIONS_ROUTE,
+        Some(AdapterFormat::OpenAiChat),
         false,
         false,
     )
@@ -778,8 +783,7 @@ fn forwarding_feature_digest(
     config: &ProxyConfig,
     preset: Preset,
     target: Option<usize>,
-    method: &Method,
-    route: &str,
+    adapter: Option<AdapterFormat>,
     bypassed: bool,
     storage_requested: bool,
 ) -> String {
@@ -787,7 +791,7 @@ fn forwarding_feature_digest(
         ("disabled", None)
     } else if bypassed {
         ("client_bypass", None)
-    } else if let Some(format) = observation_format(config, method, route) {
+    } else if let Some(format) = observation_format(config, adapter) {
         // Distinct adapters have distinct wire proofs. Preserve the existing Chat digest.
         let revision = match format {
             AdapterFormat::AnthropicMessages => format!("anthropic:{OBSERVATION_POLICY_REVISION}"),
@@ -798,7 +802,7 @@ fn forwarding_feature_digest(
             "observation",
             Some((revision, config.observations.min_content_tokens)),
         )
-    } else if is_chat_route(route) {
+    } else if legacy_input_format(adapter).is_some() {
         ("compression", None)
     } else {
         ("redaction_only", None)
@@ -844,20 +848,29 @@ fn apply_retrieval_overrides(
     builder
 }
 
-/// What a forwarded request body tells us before it is sent: the format the local transforms may
-/// apply (`None` for a body this proxy must not touch), and the requested model name for the
-/// measurement event. One parse for both, since the body is read once.
+/// Measures the requested model and checks the envelope expected by the selected route.
+/// These fields never choose a provider or authorize optional work.
 #[derive(Default)]
-struct RequestShape {
-    format: Option<InputFormat>,
+struct RequestMetadata {
+    has_messages: bool,
+    has_responses_input: bool,
     model: Option<String>,
 }
 
-fn request_shape(
-    route: &str,
+impl RequestMetadata {
+    fn has_body_for(&self, adapter: Option<AdapterFormat>) -> bool {
+        if adapter == Some(AdapterFormat::OpenAiResponses) {
+            self.has_responses_input
+        } else {
+            self.has_messages
+        }
+    }
+}
+
+fn request_metadata(
     bytes: &[u8],
     expired: Option<&dyn Fn() -> bool>,
-) -> Result<Option<RequestShape>, serde_json::Error> {
+) -> Result<Option<RequestMetadata>, serde_json::Error> {
     let Some(value): Option<Value> = (match expired {
         Some(expired) => tokenfold_core::transforms::json::parse_json_checked(bytes, expired),
         None => serde_json::from_slice(bytes).map(Some),
@@ -869,21 +882,13 @@ fn request_shape(
         .get("model")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let format = value.as_object().and_then(|obj| {
-        let messages = obj.get("messages")?.as_array()?;
-        if messages.is_empty() {
-            return None;
-        }
-        // The canonical Anthropic route does not require a system prompt.
-        Some(
-            if route == ANTHROPIC_MESSAGES_ROUTE || obj.contains_key("system") {
-                InputFormat::AnthropicJson
-            } else {
-                InputFormat::OpenAiJson
-            },
-        )
-    });
-    Ok(Some(RequestShape { format, model }))
+    Ok(Some(RequestMetadata {
+        has_messages: value["messages"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty()),
+        has_responses_input: value["input"].is_array() || value["input"].is_string(),
+        model,
+    }))
 }
 
 // ---- provider passthrough ----
@@ -918,10 +923,10 @@ fn handle_passthrough(
         Ok(bypassed) => bypassed,
         Err(message) => return error_response(400, &message),
     };
-    // A messages array alone doesn't authorize rewriting a generic upstream route.
-    let chat_route = is_chat_route(route);
-    let observation_route = observation_format(config, &method, route);
-    // Include request-shape inspection and any mandatory baseline work in the
+    let adapter = provider_adapter(&method, route);
+    let legacy_format = legacy_input_format(adapter);
+    let observation_route = observation_format(config, adapter);
+    // Include request metadata inspection and any mandatory baseline work in the
     // same budget as the optional provider rewrite, but not socket/body admission.
     let started = Instant::now();
     // Zero disables optional transforms, not the legacy preflight and baseline accounting.
@@ -934,11 +939,16 @@ fn handle_passthrough(
     // Both opaque and large bodies skip even the metadata parse. The compression cap does not
     // reject an already admitted body, and the forwarded bytes must stay untouched.
     let oversized = body.len() > config.max_compress_bytes;
-    let original_shape = if encoded || oversized {
+    let original_metadata = if encoded || oversized {
         Ok(None)
     } else {
-        request_shape(route, &body, inspection_clock)
+        request_metadata(&body, inspection_clock)
     };
+    let has_provider_body = original_metadata
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .is_some_and(|metadata| metadata.has_body_for(adapter));
     let can_compress_json =
         config.compress && !encoded && !bypassed && !oversized && content_type.contains("json");
     let media_type = content_type.split(';').next().unwrap_or("").trim();
@@ -947,8 +957,8 @@ fn handle_passthrough(
             .split_once('/')
             .is_some_and(|(_, subtype)| subtype.ends_with("+json"));
     let invalid_json =
-        can_compress_json && single_json && !body.is_empty() && original_shape.is_err();
-    let inspection_timed_out = can_compress_json && matches!(&original_shape, Ok(None));
+        can_compress_json && single_json && !body.is_empty() && original_metadata.is_err();
+    let inspection_timed_out = can_compress_json && matches!(&original_metadata, Ok(None));
     let mut skip_reason = if encoded {
         Some("content_encoding")
     } else if bypassed {
@@ -980,10 +990,12 @@ fn handle_passthrough(
             && (invalid_json
                 || (contains_secret(&forward_body)
                     && (observation_route.is_some()
-                        || request_shape(route, &forward_body, None)
-                            .map_or(single_json, |shape| {
-                                shape.is_some_and(|shape| shape.format.is_some())
-                            }))));
+                        || request_metadata(&forward_body, None).map_or(
+                            single_json,
+                            |metadata| {
+                                metadata.is_some_and(|metadata| metadata.has_body_for(adapter))
+                            },
+                        ))));
         if must_mask {
             let Some(redaction) =
                 recover_private(|| tokenfold_core::pipeline::redact_safe_baseline(&forward_body))
@@ -1085,16 +1097,16 @@ fn handle_passthrough(
                     None => compression_panicked = true,
                 }
             }
-        } else if (chat_route || contains_secret(&forward_body))
-            && let Some(format) = original_shape
-                .as_ref()
-                .ok()
-                .and_then(Option::as_ref)
-                .and_then(|shape| shape.format)
-        {
+        } else if has_provider_body && (legacy_format.is_some() || contains_secret(&forward_body)) {
+            let format =
+                legacy_format.unwrap_or(if adapter == Some(AdapterFormat::OpenAiResponses) {
+                    InputFormat::OpenAiJson
+                } else {
+                    InputFormat::Json
+                });
             let mut builder = compression_builder(config, preset, target_tokens)
                 .preview(config.observe || count_only);
-            if chat_route {
+            if legacy_format.is_some() {
                 if !config.observe {
                     builder = apply_retrieval_overrides(builder, config, headers);
                     if count_only {
@@ -1102,8 +1114,7 @@ fn handle_passthrough(
                     }
                 }
             } else {
-                // Preserve mandatory redaction for previously eligible bodies, but no other
-                // transform or original storage is justified on a generic route.
+                // Unrelated routes and Responses without observations can mask, not compress.
                 for entry in tokenfold_core::modes::ALL_ENTRIES {
                     builder = builder.disable(entry.transform_id.as_str());
                 }
@@ -1178,17 +1189,17 @@ fn handle_passthrough(
         }
         forward_body = original;
     }
-    let shape = if !config.observe
+    let metadata = if !config.observe
         && (report.is_some()
             || observation.is_some()
             || observation_redacted
             || compression_panicked)
     {
-        request_shape(route, &forward_body, inspection_clock)
+        request_metadata(&forward_body, inspection_clock)
             .ok()
             .flatten()
     } else {
-        original_shape.ok().flatten()
+        original_metadata.ok().flatten()
     }
     .unwrap_or_default();
     if let Some(micros) = &mut transform_micros {
@@ -1201,8 +1212,7 @@ fn handle_passthrough(
         config,
         preset,
         target_tokens,
-        &method,
-        route,
+        adapter,
         bypassed,
         !count_only && original_storage_requested(headers),
     );
@@ -1212,7 +1222,7 @@ fn handle_passthrough(
     let mut spec = measurement_spec(
         &request_id,
         headers,
-        shape.model.as_deref(),
+        metadata.model.as_deref(),
         report.as_ref(),
         transform_micros,
         observation.as_ref(),
@@ -1242,9 +1252,11 @@ fn handle_passthrough(
             LedgerRecord {
                 request_id: id,
                 timestamp,
-                format: match shape.format {
-                    Some(InputFormat::OpenAiJson) => "openai_json",
-                    Some(InputFormat::AnthropicJson) => "anthropic_json",
+                format: match adapter.filter(|_| metadata.has_body_for(adapter)) {
+                    Some(AdapterFormat::OpenAiChat | AdapterFormat::OpenAiResponses) => {
+                        "openai_json"
+                    }
+                    Some(AdapterFormat::AnthropicMessages) => "anthropic_json",
                     _ => "passthrough",
                 }
                 .into(),
@@ -1282,7 +1294,7 @@ fn handle_passthrough(
         }
         record.surface = "proxy".into();
         record.route = Some(provider_route(route).into());
-        record.model = shape.model.as_deref().and_then(ledger_model);
+        record.model = metadata.model.as_deref().and_then(ledger_model);
         ProxyLedgerAttempt {
             store,
             record,
@@ -2083,15 +2095,14 @@ mod response_tests {
     use super::*;
 
     #[test]
-    fn request_shape_polls_inside_opaque_fields() {
+    fn request_metadata_polls_inside_opaque_fields() {
         let input = format!(
             r#"{{"opaque":"{}","model":"fixture","messages":[{{"role":"user","content":"hi"}}]}}"#,
             "x".repeat(128 * 1024)
         );
         let polls = Cell::new(0);
         assert!(
-            request_shape(
-                CHAT_COMPLETIONS_ROUTE,
+            request_metadata(
                 input.as_bytes(),
                 Some(&|| {
                     polls.set(polls.get() + 1);
@@ -2100,17 +2111,16 @@ mod response_tests {
             )
             .unwrap()
             .is_none(),
-            "an expired inspection must not return model or shape"
+            "an expired inspection must not return model or metadata"
         );
         assert!(polls.get() >= 12);
-        assert!(request_shape(CHAT_COMPLETIONS_ROUTE, b"{", Some(&|| false)).is_err());
-        assert_eq!(
-            request_shape(ANTHROPIC_MESSAGES_ROUTE, input.as_bytes(), Some(&|| false))
-                .unwrap()
-                .unwrap()
-                .format,
-            Some(InputFormat::AnthropicJson)
-        );
+        assert!(request_metadata(b"{", Some(&|| false)).is_err());
+        let metadata = request_metadata(input.as_bytes(), Some(&|| false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(metadata.model.as_deref(), Some("fixture"));
+        assert!(metadata.has_messages);
+        assert!(!metadata.has_responses_input);
     }
 
     #[test]

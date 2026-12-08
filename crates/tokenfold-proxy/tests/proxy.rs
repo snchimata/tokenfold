@@ -1935,6 +1935,65 @@ fn an_unactivated_route_never_consults_the_observation_adapter() {
 }
 
 #[test]
+fn default_forwarding_uses_the_route_without_reinterpreting_the_body() {
+    let chat = r#"{ "model":"gpt-4o", "system":"an opaque extra field", "messages":[{ "role":"user", "content":"keep  this" }] }"#;
+    let messages = r#"{ "model":"claude-sonnet-4-6", "max_tokens":64, "messages":[{ "role":"user", "content":"keep  this" }] }"#;
+    let plain = r#"{ "model":"gpt-4o", "data":[1,2], "system":"not a message request" }"#;
+    let key = "sk-TESTONLY0123456789abcdefghijkl";
+    let responses = format!(
+        r#"{{ "model":"gpt-4o", "input":"{key}", "previous_response_id":"resp_fixture" }}"#
+    );
+    let compact = |text: &str| {
+        serde_json::from_str::<serde_json::Value>(text)
+            .unwrap()
+            .to_string()
+    };
+    let cases = [
+        ("/v1/chat/completions", chat, compact(chat), Some(true)),
+        (
+            "/gateway/openai/chat/completions",
+            chat,
+            compact(chat),
+            Some(true),
+        ),
+        (
+            "/gateway/anthropic/v1/messages",
+            messages,
+            compact(messages),
+            Some(false),
+        ),
+        ("/v1/custom-operation", chat, chat.into(), None),
+        ("/v1/chat/completions", plain, plain.into(), None),
+        (
+            "/v1/responses",
+            &responses,
+            responses.replace(key, "[REDACTED:api_key]"),
+            Some(true),
+        ),
+    ];
+    let (upstream, received) = spawn_echo_upstream_for(cases.len());
+    let proxy = ProxyProcess::start(&format!("http://{upstream}"), &[]);
+    for (index, (route, input, expected, exact)) in cases.into_iter().enumerate() {
+        let response = ureq::post(proxy.url(route))
+            .header("Content-Type", "application/json")
+            .send(input.as_bytes())
+            .unwrap();
+        assert_eq!(body_text(response), r#"{"echo":true}"#);
+        assert_eq!(
+            std::str::from_utf8(&received.lock().unwrap()).unwrap(),
+            expected,
+            "{route}"
+        );
+        let events = wait_for_events(&proxy, index + 1);
+        let actual = events[index].estimator.as_ref().map(|basis| basis.is_exact);
+        assert_eq!(
+            actual, exact,
+            "{route} must not select a different provider from body fields"
+        );
+    }
+}
+
+#[test]
 fn unrelated_routes_keep_chat_shaped_json_byte_identical() {
     let raw = serde_json::to_vec_pretty(&serde_json::json!({
         "model": "gpt-4o-mini",
