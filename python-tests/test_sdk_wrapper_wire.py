@@ -7,6 +7,10 @@ from tokenfold import _native
 
 
 class TestSdkWrapperWire(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        _native.count("encoding", "o200k_base", "text", "rendered_text", '"prewarm"')
+
     def test_wrapper_binding_returns_patches_and_not_the_request(self):
         fixture = Path(__file__).resolve().parents[1] / "tests/fixtures/sdk-prepare/requests.json"
         client = _native._SdkClient("{}")
@@ -36,6 +40,15 @@ class TestSdkWrapperWire(unittest.TestCase):
         client.close()
         closed = client.validate_wrapper_options_json("{}")
         self.assertEqual(json.loads(closed)["error"]["code"], "closed")
+
+    def test_wrapper_zero_deadline_does_not_count_or_release_a_patch(self):
+        fixture = Path(__file__).resolve().parents[1] / "tests/fixtures/sdk-prepare/requests.json"
+        call = json.loads(fixture.read_bytes())[0]["call"]
+        call["options"] = {"policy": {"deadline_ms": 0}}
+        native = _native._SdkClient("{}")
+        reply = json.loads(native.prepare_wrapper_json(json.dumps(call)))
+        self.assertEqual((reply["reason"], reply["patches"]), ("deadline", []))
+        self.assertEqual(reply["receipt"]["sdk_accounting"]["original"], {"basis": "unavailable", "tokens": None})
 
     def test_wrapper_only_returns_reversible_patches_after_store_publication(self):
         with TemporaryDirectory() as tmp:

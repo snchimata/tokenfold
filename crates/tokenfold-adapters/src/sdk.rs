@@ -25,7 +25,7 @@ pub fn client_prepare_wrapper_json(client: &SdkClient, wire: &str) -> serde_json
         ) {
             return Err(tokenfold_core::sdk::ProviderError::BadOption);
         }
-        crate::observation::prepare_sdk_request(protocol, payload, policy, mode, stepped, start)
+        crate::observation::prepare_sdk_wrapper(protocol, payload, policy, mode, stepped, start)
     })
 }
 

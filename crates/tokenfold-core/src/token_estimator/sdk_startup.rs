@@ -5,8 +5,11 @@ use std::time::{Duration, Instant};
 
 use super::{ModelSpec, ModelTokenizer, TokenEstimator, for_model};
 
-pub(super) fn prepare(model: Option<&'static ModelSpec>, remaining: Duration) -> Option<bool> {
-    if remaining.is_zero() {
+pub(super) fn prepare(
+    model: Option<&'static ModelSpec>,
+    remaining: Option<Duration>,
+) -> Option<bool> {
+    if remaining.is_some_and(|time| time.is_zero()) {
         return None;
     }
     let tokenizer = model.map_or(ModelTokenizer::O200kBase, |model| model.tokenizer);
@@ -58,10 +61,10 @@ impl Startup {
 
     fn wait_for(
         &'static self,
-        remaining: Duration,
+        remaining: Option<Duration>,
         initialize: impl FnOnce() + Send + 'static,
     ) -> Option<bool> {
-        if remaining.is_zero() {
+        if remaining.is_some_and(|time| time.is_zero()) {
             return None;
         }
         let start = Instant::now();
@@ -81,7 +84,9 @@ impl Startup {
         let ready = self.ready.lock().unwrap();
         // Reserve time for OS timer granularity and returning the unchanged wire response.
         // In particular, do not park a first call with a budget of 25 ms or less.
-        let wait = remaining.saturating_sub(start.elapsed() + Duration::from_millis(25));
+        let wait = remaining.map_or(Duration::ZERO, |time| {
+            time.saturating_sub(start.elapsed() + Duration::from_millis(25))
+        });
         if wait.is_zero() || ready.is_some() {
             return *ready;
         }
@@ -108,7 +113,9 @@ mod tests {
         let (stop, unblock) = std::sync::mpsc::channel();
         let (started, running) = std::sync::mpsc::channel();
         assert_eq!(
-            STARTUP.wait_for(Duration::ZERO, || panic!("expired caller started a worker")),
+            STARTUP.wait_for(Some(Duration::ZERO), || panic!(
+                "expired caller started a worker"
+            )),
             None
         );
         let unblock = std::sync::Arc::new(Mutex::new(unblock));
@@ -121,10 +128,14 @@ mod tests {
                     let unblock = unblock.clone();
                     scope.spawn(move || {
                         callers.wait();
-                        STARTUP.wait_for(Duration::from_millis(5), move || {
+                        STARTUP.wait_for(None, move || {
                             assert_eq!(INITIALIZATIONS.fetch_add(1, Ordering::Relaxed), 0);
                             started.send(()).unwrap();
-                            unblock.lock().unwrap().recv().unwrap();
+                            unblock
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(Duration::from_secs(5))
+                                .unwrap();
                         })
                     })
                 })
@@ -136,7 +147,7 @@ mod tests {
         running.recv_timeout(Duration::from_secs(5)).unwrap();
         stop.send(()).unwrap();
         assert_eq!(
-            STARTUP.wait_for(Duration::from_secs(5), || panic!("started twice")),
+            STARTUP.wait_for(Some(Duration::from_secs(5)), || panic!("started twice")),
             Some(true)
         );
         assert_eq!(INITIALIZATIONS.load(Ordering::Relaxed), 1);

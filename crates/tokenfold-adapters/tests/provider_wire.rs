@@ -125,6 +125,7 @@ fn wrapper_wire(
 
 #[test]
 fn wrapper_projects_only_committed_tool_text_paths() {
+    let _ = configured_estimator().count_bytes(b"prewarm");
     let client = tokenfold_adapters::sdk::SdkClient::open(
         r#"{"defaults":{"target_tokens":1,"require_target":true,"format":"text"}}"#,
     )

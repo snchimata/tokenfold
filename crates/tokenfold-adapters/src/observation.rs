@@ -815,7 +815,7 @@ pub fn plan_reversible_forwarding_in_session(
         tokenfold_core::report::SupportMode::Optimize,
         false,
         start,
-        Some(ForwardingScope {
+        ProviderPreparationKind::Forwarding(ForwardingScope {
             observation,
             session,
         }),
@@ -830,12 +830,45 @@ pub(crate) fn prepare_sdk_request(
     stepped: bool,
     start: Instant,
 ) -> Result<tokenfold_core::sdk::ProviderPreparation, tokenfold_core::sdk::ProviderError> {
-    prepare_provider_request(protocol, payload, policy, mode, stepped, start, None)
+    prepare_provider_request(
+        protocol,
+        payload,
+        policy,
+        mode,
+        stepped,
+        start,
+        ProviderPreparationKind::Request,
+    )
+}
+
+pub(crate) fn prepare_sdk_wrapper(
+    protocol: &str,
+    payload: &[u8],
+    policy: &CompressionPolicy,
+    mode: tokenfold_core::report::SupportMode,
+    stepped: bool,
+    start: Instant,
+) -> Result<tokenfold_core::sdk::ProviderPreparation, tokenfold_core::sdk::ProviderError> {
+    prepare_provider_request(
+        protocol,
+        payload,
+        policy,
+        mode,
+        stepped,
+        start,
+        ProviderPreparationKind::Wrapper,
+    )
 }
 
 struct ForwardingScope<'a> {
     observation: &'a ObservationPolicy,
     session: Option<(&'a SessionLedger, Option<&'a str>)>,
+}
+
+enum ProviderPreparationKind<'a> {
+    Request,
+    Wrapper,
+    Forwarding(ForwardingScope<'a>),
 }
 
 fn prepare_provider_request(
@@ -845,10 +878,16 @@ fn prepare_provider_request(
     mode: tokenfold_core::report::SupportMode,
     stepped: bool,
     start: Instant,
-    forwarding: Option<ForwardingScope<'_>>,
+    kind: ProviderPreparationKind<'_>,
 ) -> Result<tokenfold_core::sdk::ProviderPreparation, tokenfold_core::sdk::ProviderError> {
     use tokenfold_core::report::SupportMode;
     use tokenfold_core::sdk::{ProviderError, ProviderPreparation};
+
+    let wrapper = matches!(kind, ProviderPreparationKind::Wrapper);
+    let forwarding = match kind {
+        ProviderPreparationKind::Forwarding(scope) => Some(scope),
+        _ => None,
+    };
 
     let (format, model_format, route) = match protocol {
         "openai_chat" => (
@@ -913,6 +952,9 @@ fn prepare_provider_request(
     if !valid {
         return Err(ProviderError::NotJson);
     }
+    if wrapper && policy.deadline_ms == Some(0) {
+        return Ok(unavailable("deadline"));
+    }
     let inject_tool = forwarding.is_some()
         && policy.role_policy.frozen_prefix_messages == 0
         && policy.pruning.is_some()
@@ -952,7 +994,16 @@ fn prepare_provider_request(
     };
     if let Some(ms) = policy.deadline_ms.filter(|&ms| ms > 0) {
         let remaining = Duration::from_millis(ms).saturating_sub(start.elapsed());
-        match token_estimator::prepare_provider_estimator(model, remaining) {
+        if remaining.is_zero() {
+            return Ok(unavailable("deadline"));
+        }
+        let ready = if wrapper {
+            token_estimator::try_start_provider_estimator(model)
+        } else {
+            token_estimator::prepare_provider_estimator(model, remaining)
+        };
+        match ready {
+            None if wrapper && !expired() => return Ok(unavailable("count_unavailable")),
             None => return Ok(unavailable("deadline")),
             Some(false) => return Ok(unavailable("count_unavailable")),
             Some(true) => {}

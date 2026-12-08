@@ -21,7 +21,7 @@ pub fn prepare_provider_estimator(
     remaining: std::time::Duration,
 ) -> Option<bool> {
     #[cfg(any(feature = "tiktoken", feature = "hf-tokenizer"))]
-    return sdk_startup::prepare(model, remaining);
+    return sdk_startup::prepare(model, Some(remaining));
     #[cfg(not(any(feature = "tiktoken", feature = "hf-tokenizer")))]
     {
         let _ = model;
@@ -29,11 +29,23 @@ pub fn prepare_provider_estimator(
     }
 }
 
+/// Use an already ready tokenizer, or request background startup without waiting for it.
+#[doc(hidden)]
+pub fn try_start_provider_estimator(model: Option<&'static ModelSpec>) -> Option<bool> {
+    #[cfg(any(feature = "tiktoken", feature = "hf-tokenizer"))]
+    return sdk_startup::prepare(model, None);
+    #[cfg(not(any(feature = "tiktoken", feature = "hf-tokenizer")))]
+    {
+        let _ = model;
+        Some(true)
+    }
+}
+
 /// Standalone data uses the default encoder. A ready encoder can still price mandatory work.
 pub(crate) fn prepare_sdk_data_estimator(remaining: std::time::Duration) -> Option<bool> {
     #[cfg(feature = "tiktoken")]
     if O200K.get().is_none() {
-        return sdk_startup::prepare(None, remaining);
+        return sdk_startup::prepare(None, Some(remaining));
     }
     let _ = remaining;
     Some(true)
