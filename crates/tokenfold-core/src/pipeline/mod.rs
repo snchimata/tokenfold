@@ -451,7 +451,21 @@ fn compress_inner(
             adjusted
         });
     let policy = adjusted.as_ref().unwrap_or(policy);
-    let original_tokens = estimator.count_bytes(&input.bytes);
+    let original_tokens = if !redact_only
+        && input.format == InputFormat::Json
+        && policy.encoding == crate::codec::OutputEncoding::Toon
+        && policy.deadline_ms.is_some_and(|ms| ms != 0)
+    {
+        // A timed codec cannot prove non-growth if its original count is unavailable.
+        if deadline.expired() {
+            return Err(toon_deadline_error());
+        }
+        deadline
+            .count_candidate(estimator, &input.bytes)
+            .ok_or_else(toon_deadline_error)?
+    } else {
+        estimator.count_bytes(&input.bytes)
+    };
     let implicit_store = !protect_workflow
         && policy.fidelity.is_none()
         && policy.pruning_enabled()
@@ -553,6 +567,12 @@ pub fn note_deadline(report: &mut CompressionReport) {
     }
 }
 
+fn toon_deadline_error() -> TokenFoldError {
+    TokenFoldError::InvalidInput(
+        "TOON output could not be verified before the compression deadline; use JSON or increase the deadline".into(),
+    )
+}
+
 fn apply_output_encoding(
     output: &mut CompressionOutput,
     format: InputFormat,
@@ -570,11 +590,6 @@ fn apply_output_encoding(
         }
         // Zero disables optional transforms, but still honors a mandatory codec.
         let timed = policy.deadline_ms.is_some_and(|ms| ms != 0);
-        let deadline_error = || {
-            TokenFoldError::InvalidInput(
-                "TOON output could not be verified before the compression deadline; use JSON or increase the deadline".into(),
-            )
-        };
         let mut expired = || timed && deadline.expired();
         let tokens_before = output.report.compressed_tokens;
         let (encoded, decoded) = crate::codec::encode_toon_verified(
@@ -582,14 +597,14 @@ fn apply_output_encoding(
             Some(original_bytes),
             timed.then_some(&mut expired),
         )?
-        .ok_or_else(deadline_error)?;
+        .ok_or_else(toon_deadline_error)?;
         if policy.fidelity.is_some() {
             let decoded = crate::codec::toon_literal_json(&decoded, timed.then_some(&mut expired))?
-                .ok_or_else(deadline_error)?;
+                .ok_or_else(toon_deadline_error)?;
             let literals_match =
                 safety::validated_json_matches_minified(&output.bytes, &decoded, &mut expired);
             if expired() {
-                return Err(deadline_error());
+                return Err(toon_deadline_error());
             }
             if !literals_match {
                 return Err(TokenFoldError::InvalidInput(
@@ -600,7 +615,7 @@ fn apply_output_encoding(
         let tokens_after = if timed {
             deadline
                 .count_candidate(estimator, &encoded)
-                .ok_or_else(deadline_error)?
+                .ok_or_else(toon_deadline_error)?
         } else {
             estimator.count_bytes(&encoded)
         };

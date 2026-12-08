@@ -119,6 +119,51 @@ fn spent_positive_toon_deadline_refuses_output_and_does_not_store_an_original() 
 }
 
 #[test]
+fn timed_toon_refuses_an_unavailable_checked_original_count() {
+    use std::cell::Cell;
+    use tokenfold_core::report::EstimatorInfo;
+    use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TokenEstimator};
+
+    const RAW: &[u8] = br#"{ "items": [{"id":1},{"id":2}] }"#;
+    #[derive(Default)]
+    struct RefuseOriginal {
+        checked: Cell<usize>,
+        unbounded: Cell<usize>,
+    }
+    impl TokenEstimator for RefuseOriginal {
+        fn info(&self) -> EstimatorInfo {
+            ByteHeuristicEstimator.info()
+        }
+        fn count_bytes(&self, bytes: &[u8]) -> usize {
+            if bytes == RAW {
+                self.unbounded.set(self.unbounded.get() + 1);
+            }
+            ByteHeuristicEstimator.count_bytes(bytes)
+        }
+        fn count_bytes_until(&self, bytes: &[u8], _: &mut dyn FnMut() -> bool) -> Option<usize> {
+            if bytes == RAW {
+                self.checked.set(self.checked.get() + 1);
+                return None;
+            }
+            Some(ByteHeuristicEstimator.count_bytes(bytes))
+        }
+    }
+    let estimator = RefuseOriginal::default();
+    let policy = CompressionPolicy::builder()
+        .deadline_ms(5000)
+        .encoding(tokenfold_core::OutputEncoding::Toon)
+        .build()
+        .unwrap();
+    let result =
+        tokenfold_core::compress_with_estimator(CompressionInput::json(RAW), &policy, &estimator);
+    assert!(
+        matches!(result, Err(tokenfold_core::TokenFoldError::InvalidInput(message)) if message.contains("TOON") && message.contains("deadline"))
+    );
+    assert_eq!(estimator.checked.get(), 1);
+    assert_eq!(estimator.unbounded.get(), 0);
+}
+
+#[test]
 fn timed_toon_uses_checked_final_accounting() {
     use tokenfold_core::report::EstimatorInfo;
     use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TokenEstimator};
