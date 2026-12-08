@@ -874,13 +874,14 @@ fn reversible_pruning(config: &ProxyConfig) -> PruningPolicy {
     }
 }
 
-fn publish_reversible_forwarding(
+fn prepare_reversible_forwarding(
     config: &ProxyConfig,
     format: AdapterFormat,
     body: &[u8],
     policy: &CompressionPolicy,
     session_id: Option<&str>,
     started: Instant,
+    count_only: bool,
 ) -> Result<Option<(Vec<u8>, CompressionReport)>, &'static str> {
     use tokenfold_core::pipeline::{format_label, mode_label, task_scope_label};
 
@@ -905,19 +906,6 @@ fn publish_reversible_forwarding(
         return Ok(None);
     }
 
-    let ttl = policy.retrieval_ttl_seconds.unwrap_or(DEFAULT_TTL_SECONDS);
-    let entries: Vec<_> = prepared
-        .originals
-        .iter()
-        .map(|item| {
-            (
-                item.bytes.as_slice(),
-                policy.retrieval_namespace.as_str(),
-                Some(ttl),
-            )
-        })
-        .collect();
-    let strategy = RetrievalStrategy::new(json_prune::TRANSFORM_ID, json_prune::TRANSFORM_VERSION);
     let mut report = CompressionReport::new(
         before,
         after,
@@ -932,6 +920,41 @@ fn publish_reversible_forwarding(
     report.schema_version = FIDELITY_SCHEMA_VERSION.into();
     report.fidelity = Some(Fidelity::Reversible);
     report.units = prepared.units;
+    let expired = || {
+        policy
+            .deadline_ms
+            .is_some_and(|ms| started.elapsed() >= Duration::from_millis(ms))
+    };
+    if count_only {
+        let live = config.retrieval_store.confirms_published_batch_until(
+            &policy.retrieval_namespace,
+            prepared
+                .originals
+                .iter()
+                .map(|item| (item.hash.as_str(), item.bytes.as_slice())),
+            policy.retrieval_max_store_bytes(),
+            expired,
+        );
+        // No publication receipt or renewal for a read-only count.
+        return match live {
+            Some(true) => Ok(Some((bytes, report))),
+            _ if expired() => Err("deadline"),
+            _ => Err("count_originals_unavailable"),
+        };
+    }
+    let ttl = policy.retrieval_ttl_seconds.unwrap_or(DEFAULT_TTL_SECONDS);
+    let entries: Vec<_> = prepared
+        .originals
+        .iter()
+        .map(|item| {
+            (
+                item.bytes.as_slice(),
+                policy.retrieval_namespace.as_str(),
+                Some(ttl),
+            )
+        })
+        .collect();
+    let strategy = RetrievalStrategy::new(json_prune::TRANSFORM_ID, json_prune::TRANSFORM_VERSION);
     report.retrieval = Some(RetrievalReport {
         store_namespace: policy.retrieval_namespace.clone(),
         hash_algorithm: "sha256".into(),
@@ -941,11 +964,6 @@ fn publish_reversible_forwarding(
         skipped_original_bytes: 0,
     });
     // Never release the marker-bearing candidate before the whole batch is admitted.
-    let expired = || {
-        policy
-            .deadline_ms
-            .is_some_and(|ms| started.elapsed() >= Duration::from_millis(ms))
-    };
     match config.retrieval_store.store_batch_with_strategy_until(
         &entries,
         policy.retrieval_max_store_bytes(),
@@ -1159,7 +1177,6 @@ fn handle_passthrough(
             if skip_reason.is_none()
                 && config.reversible_forwarding
                 && !config.observe
-                && !count_only
                 && !observation_redacted
                 && namespace_allowed
                 && original_storage_requested(headers)
@@ -1170,13 +1187,14 @@ fn handle_passthrough(
                     .pruning(reversible_pruning(config));
                 if let Ok(policy) = reversible.build() {
                     let result = recover_compression(config, || {
-                        publish_reversible_forwarding(
+                        prepare_reversible_forwarding(
                             config,
                             format,
                             &forward_body,
                             &policy,
                             header_value(headers, "x-tokenfold-session-id"),
                             started,
+                            count_only,
                         )
                     });
                     transform_micros = Some(started.elapsed().as_micros() as u64);
@@ -1361,7 +1379,7 @@ fn handle_passthrough(
         target_tokens,
         adapter,
         bypassed,
-        !count_only && original_storage_requested(headers),
+        (!count_only || config.reversible_forwarding) && original_storage_requested(headers),
     );
     if let Some(report) = &mut report {
         report.feature_digest = Some(feature_digest.clone());

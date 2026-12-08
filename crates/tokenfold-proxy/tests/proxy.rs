@@ -2057,6 +2057,172 @@ fn owned_provider_routes_forward_the_exact_unit_goldens() {
 }
 
 #[test]
+fn anthropic_reversible_count_reuses_only_already_published_originals() {
+    use serde_json::{Value, json};
+    use tokenfold_core::token_estimator::configured_estimator;
+
+    let root = unique_temp_path("reversible-count-parity");
+    let store = root.join("originals");
+    let session = root.join("session.json");
+    std::fs::create_dir_all(&root).unwrap();
+    let ledger = tokenfold_adapters::session::SessionLedger::open_persistent(
+        &session,
+        Duration::from_secs(3600),
+        8,
+    )
+    .unwrap();
+    ledger.commit(
+        Some("prior"),
+        &["previous observation".to_owned()],
+        Instant::now(),
+    );
+    drop(ledger);
+    let initial_session = std::fs::read(&session).unwrap();
+
+    let [_, (_, unit_path, _, input), _] = reversible_provider_inputs(&reversible_tool_rows());
+    let messages = "/mounted/v1/messages";
+    let count = "/mounted/v1/messages/count_tokens";
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let upstream_addr = upstream.server_addr().to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let upstream_task = thread::spawn(move || {
+        for route in [count, messages, count, count] {
+            let mut req = upstream
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+            assert_eq!(req.url(), route);
+            let mut bytes = Vec::new();
+            req.as_reader().read_to_end(&mut bytes).unwrap();
+            let mut sent: Value = serde_json::from_slice(&bytes).unwrap();
+            let generation_max = sent.as_object_mut().unwrap().shift_remove("max_tokens");
+            assert_eq!(generation_max.is_some(), route == messages);
+            let tokens = configured_estimator().count_bytes(sent.to_string().as_bytes());
+            let reply = if route == count {
+                json!({"input_tokens":tokens})
+            } else {
+                json!({"usage":{"input_tokens":tokens,"output_tokens":1}})
+            };
+            tx.send(sent).unwrap();
+            req.respond(
+                Response::from_string(reply.to_string())
+                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap()),
+            )
+            .unwrap();
+        }
+    });
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{upstream_addr}"),
+        &[
+            "--fidelity",
+            "reversible",
+            "--workers",
+            "1",
+            "--observation-ledger-path",
+            session.to_str().unwrap(),
+            "--retrieval-store-path",
+            store.to_str().unwrap(),
+            "--retrieval-max-store-bytes",
+            "100000",
+        ],
+        &[("TOKENFOLD_RETRIEVAL_AUTHORIZED_NAMESPACES", "count-test")],
+    );
+    let count_input = input.replace(r#""max_tokens":256,"#, "");
+    assert_ne!(count_input, input);
+    let post = |route, input: &str| {
+        let response = ureq::post(proxy.url(route))
+            .header("Content-Type", "application/json")
+            .header("X-TokenFold-Store-Originals", "true")
+            .header("X-TokenFold-Retrieve-Store", "count-test")
+            .header("X-TokenFold-Session-Id", "prior")
+            .send(input.as_bytes())
+            .unwrap();
+        let headers = response.headers().clone();
+        let reply: Value = serde_json::from_str(&body_text(response)).unwrap();
+        let sent = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        (headers, reply, sent)
+    };
+    let (cold_headers, _, cold) = post(count, &count_input);
+    assert!(
+        cold.get("tools").is_none(),
+        "count sent a marker tool with no stored originals"
+    );
+    assert!(!store.exists(), "count created retrieval state");
+
+    let (generation_headers, generated, generation_wire) = post(messages, &input);
+    let marked: Value = serde_json::from_str(
+        generation_wire
+            .pointer(unit_path)
+            .unwrap()
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let hash = marked["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|row| row["$tf_ref"]["hash"].as_str())
+        .unwrap();
+    let entry = store.join("count-test").join(format!("{hash}.meta.json"));
+    let data = store.join("count-test").join(format!("{hash}.bin"));
+    let meta = std::fs::File::options().write(true).open(entry).unwrap();
+    let sentinel = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    meta.set_modified(sentinel).unwrap();
+    drop(meta);
+
+    let (count_headers, counted, count_wire) = post(count, &count_input);
+    assert!(
+        count_wire == generation_wire,
+        "same-policy count did not use the published plan"
+    );
+    assert_eq!(counted["input_tokens"], generated["usage"]["input_tokens"]);
+    assert_eq!(
+        count_headers["x-tokenfold-feature-digest"],
+        generation_headers["x-tokenfold-feature-digest"]
+    );
+    assert_eq!(
+        cold_headers["x-tokenfold-skip-reason"],
+        "count_originals_unavailable"
+    );
+    let meta = store.join("count-test").join(format!("{hash}.meta.json"));
+    assert_eq!(
+        std::fs::metadata(meta).unwrap().modified().unwrap(),
+        sentinel,
+        "count renewed retention"
+    );
+    assert_eq!(
+        std::fs::read(&session).unwrap(),
+        initial_session,
+        "count updated the persistent session"
+    );
+
+    let length = std::fs::metadata(&data).unwrap().len() as usize;
+    std::fs::write(&data, vec![b'x'; length]).unwrap();
+    let (refused_headers, _, refused) = post(count, &count_input);
+    assert!(
+        refused == cold,
+        "unverified original must keep the unpruned count input"
+    );
+    assert_eq!(
+        refused_headers["x-tokenfold-skip-reason"],
+        "count_originals_unavailable"
+    );
+    assert_eq!(
+        std::fs::read(data).unwrap(),
+        vec![b'x'; length],
+        "count repaired the store as a side effect"
+    );
+    upstream_task.join().unwrap();
+    drop(proxy);
+    assert_eq!(
+        root.canonicalize().unwrap().parent(),
+        Some(std::env::temp_dir().canonicalize().unwrap().as_path())
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn anthropic_count_tokens_uses_generation_policy_without_publishing() {
     let fixtures: Vec<serde_json::Value> = serde_json::from_str(include_str!(
         "../../../tests/fixtures/sdk-prepare/requests.json"

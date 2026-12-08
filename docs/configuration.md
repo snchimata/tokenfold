@@ -783,11 +783,16 @@ only eligible units. Unrelated routes and look-alike paths do not enable optiona
 compression. Mandatory masking remains separate from route selection.
 
 Anthropic `POST /v1/messages/count_tokens` uses the matching Messages route's
-lossless compression policy and reads the same session context. It forwards to
-the count endpoint, not the generation endpoint, and never publishes observation
-commitments or stored originals. A provider count response is not billed generation
-usage. It does not project new reversible markers or their retrieval tool; do not
-use it to predict the count of a request that will be pruned reversibly.
+compression policy and reads the same session context. It forwards to the
+count endpoint, not the generation endpoint, and never publishes observation
+commitments or stored originals. A provider count response is not billed use.
+With reversible forwarding and storage consent, the count can reuse a plan
+only if every reference it adds points to a verified live original in the
+allowed store and the host quota admits it. If verification fails or originals have
+not been stored yet, the proxy counts the unpruned input and reports
+`X-TokenFold-Skip-Reason: count_originals_unavailable` (or `deadline` when the
+check expires). That count does not predict a later request that successfully
+publishes new originals. A count is not a reservation of storage or policy.
 
 ### Opt in to reversible provider forwarding
 

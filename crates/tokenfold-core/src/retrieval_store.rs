@@ -473,13 +473,10 @@ impl RetrievalStore {
                 std::fs::create_dir_all(root)?;
                 let _lock = lock_store(root)?;
                 if max_store_bytes.is_some() {
-                    let metadata = read_all_metadata(root)?;
-                    let existing = metadata
-                        .iter()
-                        .filter(|(_, meta)| meta.expired_removed_at.is_none())
-                        .fold(0u64, |total, (_, meta)| {
-                            total.saturating_add(meta.bytes as u64)
-                        });
+                    let Some(metadata) = read_all_metadata(root, &mut expired)? else {
+                        return Ok(None);
+                    };
+                    let existing = stored_payload_bytes(&metadata);
                     check_admission(&prepared, max_store_bytes, existing, |marker| {
                         let dir = root.join(&marker.namespace);
                         dir.join(format!("{}.bin", marker.hash)).is_file()
@@ -540,6 +537,87 @@ impl RetrievalStore {
     pub fn retrieve(&self, hash: &str, namespace: &str) -> RetrievalOutcome {
         self.retrieve_original(hash, namespace, None, false)
             .map(|entry| entry.bytes)
+    }
+
+    /// Confirm a reversible projection can reuse exact, live originals under the same
+    /// quota as generation. Never create the lock, renew retention or modify stored data.
+    #[doc(hidden)]
+    pub fn confirms_published_batch_until<'a>(
+        &self,
+        namespace: &str,
+        entries: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+        max_store_bytes: Option<u64>,
+        mut expired: impl FnMut() -> bool,
+    ) -> Option<bool> {
+        let Self::Filesystem { root } = self else {
+            return Some(false);
+        };
+        if expired() || !is_safe_path_component(namespace) {
+            return None;
+        }
+        let lock = File::open(root.join(STORE_LOCK)).ok()?;
+        lock.try_lock_shared().ok()?;
+        if !has_exact_namespace_entry(root, namespace) {
+            return Some(false);
+        }
+        let dir = root.join(namespace);
+        let mut buffer = [0; 4096];
+        for (hash, expected) in entries {
+            if expired() || !is_safe_path_component(hash) {
+                return None;
+            }
+            let path = dir.join(format!("{hash}.meta.json"));
+            let Some(meta) = probe_metadata(&path).ok()? else {
+                return Some(false);
+            };
+            if !meta.is_file() || meta.len() > PROBE_META_LIMIT {
+                return Some(false);
+            }
+            let mut raw = Vec::new();
+            File::open(path)
+                .ok()?
+                .take(PROBE_META_LIMIT + 1)
+                .read_to_end(&mut raw)
+                .ok()?;
+            if raw.len() as u64 > PROBE_META_LIMIT {
+                return Some(false);
+            }
+            let meta: EntryMeta = serde_json::from_slice(&raw).ok()?;
+            if meta.expired_removed_at.is_some()
+                || is_removable(&meta, now_unix())
+                || meta.bytes != expected.len()
+            {
+                return Some(false);
+            }
+            let path = dir.join(format!("{hash}.bin"));
+            if !probe_metadata(&path)
+                .ok()?
+                .is_some_and(|file| file.is_file() && file.len() == expected.len() as u64)
+            {
+                return Some(false);
+            }
+            let mut datum = File::open(path).ok()?;
+            for chunk in expected.chunks(buffer.len()) {
+                if expired() {
+                    return None;
+                }
+                let actual = &mut buffer[..chunk.len()];
+                if datum.read_exact(actual).is_err() || actual != chunk {
+                    return Some(false);
+                }
+            }
+            if datum.read(&mut buffer[..1]).ok()? != 0 {
+                return Some(false);
+            }
+        }
+        if let Some(cap) = max_store_bytes {
+            let metadata = read_all_metadata(root, &mut expired).ok()??;
+            // All candidate originals already exist; no new payload bytes would be charged.
+            if stored_payload_bytes(&metadata) > cap {
+                return Some(false);
+            }
+        }
+        (!expired()).then_some(true)
     }
 
     /// Check an exact content match in a trusted namespace, without reading any original bytes.
@@ -1115,18 +1193,36 @@ impl RetrievalStore {
 
 /// Enumerates metadata for admission. Unreadable or corrupt metadata fails closed:
 /// skipping it would undercount occupied space and admit against an invented quota.
-fn read_all_metadata(root: &Path) -> Result<Vec<(PathBuf, EntryMeta)>, TokenFoldError> {
+fn stored_payload_bytes(metadata: &[(PathBuf, EntryMeta)]) -> u64 {
+    metadata
+        .iter()
+        .filter(|(_, meta)| meta.expired_removed_at.is_none())
+        .fold(0_u64, |total, (_, meta)| {
+            total.saturating_add(meta.bytes as u64)
+        })
+}
+
+fn read_all_metadata(
+    root: &Path,
+    mut expired: impl FnMut() -> bool,
+) -> Result<Option<Vec<(PathBuf, EntryMeta)>>, TokenFoldError> {
     let mut out = Vec::new();
     if !root.is_dir() {
-        return Ok(out);
+        return Ok(Some(out));
     }
     for ns_entry in std::fs::read_dir(root)? {
+        if expired() {
+            return Ok(None);
+        }
         let ns_entry = ns_entry?;
         if !ns_entry.file_type()?.is_dir() {
             continue;
         }
         let ns_dir = ns_entry.path();
         for file_entry in std::fs::read_dir(&ns_dir)? {
+            if expired() {
+                return Ok(None);
+            }
             let file_entry = file_entry?;
             let meta_path = file_entry.path();
             let Some(name) = meta_path.file_name().and_then(|n| n.to_str()) else {
@@ -1142,7 +1238,7 @@ fn read_all_metadata(root: &Path) -> Result<Vec<(PathBuf, EntryMeta)>, TokenFold
             out.push((meta_path, meta));
         }
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 pub(crate) fn validate_store_input(bytes: &[u8], namespace: &str) -> Result<(), TokenFoldError> {
@@ -1572,6 +1668,34 @@ mod tests {
 
     fn json_marker(hash: &str, namespace: &str) -> serde_json::Value {
         serde_json::json!({"$tf_ref":{"hash":hash,"alg":"sha256","namespace":namespace}})
+    }
+
+    #[test]
+    fn read_only_batch_requires_live_bytes_and_matching_quota_without_creating_a_lock() {
+        let root = temp_root("confirmed_published_batch");
+        let store = RetrievalStore::filesystem(&root);
+        let original = b"original payload";
+        let hash = hex_sha256(original);
+        let check = |namespace, cap| {
+            store.confirms_published_batch_until(
+                namespace,
+                [(hash.as_str(), original.as_slice())],
+                cap,
+                || false,
+            )
+        };
+        assert_eq!(check("own", None), None);
+        assert!(!root.exists());
+        store.store(original, "own", Some(3600)).unwrap();
+        assert_eq!(check("own", Some(original.len() as u64)), Some(true));
+        assert_eq!(check("own", Some(original.len() as u64 - 1)), Some(false));
+        assert_eq!(check("OWN", None), Some(false));
+        store.store(original, "expired", Some(0)).unwrap();
+        assert_eq!(check("expired", None), Some(false));
+        let lock = lock_store(&root).unwrap();
+        assert_eq!(check("own", None), None);
+        drop(lock);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2114,7 +2238,7 @@ mod tests {
         for child in &mut children {
             assert!(child.wait().unwrap().success());
         }
-        let metadata = read_all_metadata(&root).unwrap();
+        let metadata = read_all_metadata(&root, || false).unwrap().unwrap();
         assert_eq!(
             metadata.len(),
             1,
