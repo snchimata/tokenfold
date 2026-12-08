@@ -1,0 +1,294 @@
+use std::{collections::BTreeMap, env, ffi::OsString};
+
+use clap::{Args, ValueEnum};
+use serde::Serialize;
+use tokenfold_core::TokenFoldError;
+use tokenfold_core::transforms::redaction::contains_secret;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+enum Agent {
+    Claude,
+    Codex,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Routing {
+    Env,
+    Argv,
+}
+
+#[derive(Serialize)]
+struct Target {
+    agent: Agent,
+    routing: Routing,
+    upstream: &'static str,
+    recorded_version: &'static str,
+}
+
+const TARGETS: [Target; 2] = [
+    Target {
+        agent: Agent::Claude,
+        routing: Routing::Env,
+        upstream: "https://api.anthropic.com",
+        recorded_version: "2.1.178",
+    },
+    Target {
+        agent: Agent::Codex,
+        routing: Routing::Argv,
+        upstream: "https://api.openai.com",
+        recorded_version: "0.147.0",
+    },
+];
+
+#[derive(Args)]
+pub(crate) struct LaunchArgs {
+    #[arg(value_enum, required_unless_present = "list")]
+    agent: Option<Agent>,
+    /// List known routing targets without inspecting installed agents or configuration.
+    #[arg(long, conflicts_with_all = ["agent", "dry_run", "one_million", "model", "tool_search", "forwarded"])]
+    list: bool,
+    /// Show managed routing without starting a process or changing files.
+    #[arg(long)]
+    dry_run: bool,
+    /// Request Claude Code's 1M context model variant (Sonnet by default).
+    #[arg(long = "1m")]
+    one_million: bool,
+    /// Model name for Claude Code.
+    #[arg(long)]
+    model: Option<String>,
+    /// Claude Code tool search: true, auto, auto:N (0–100), or false.
+    #[arg(long)]
+    tool_search: Option<String>,
+    #[arg(last = true, value_name = "ARGS")]
+    forwarded: Vec<OsString>,
+}
+
+#[derive(Serialize)]
+struct Preview {
+    #[serde(flatten)]
+    target: &'static Target,
+    env: BTreeMap<&'static str, String>,
+    argv: Vec<String>,
+    files: [&'static str; 0],
+    forwarded_arg_count: usize,
+}
+
+pub(crate) fn run(mut args: LaunchArgs) -> Result<i32, TokenFoldError> {
+    let Some(agent) = args.agent else {
+        println!("{}", super::json_pretty(&TARGETS)?);
+        return Ok(0);
+    };
+    let target = TARGETS.iter().find(|target| target.agent == agent).unwrap();
+    let mut env = BTreeMap::new();
+    let mut argv = Vec::new();
+    let local = format!("http://127.0.0.1:{}", port()?);
+    match agent {
+        Agent::Claude => {
+            env.insert("ANTHROPIC_BASE_URL", local);
+            if let Some(search) = args.tool_search.as_deref() {
+                if !valid_tool_search(search) {
+                    return Err(invalid(
+                        "--tool-search expects true, auto, auto:N (0–100), or false",
+                    ));
+                }
+                if env::var_os("ENABLE_TOOL_SEARCH").is_none() {
+                    env.insert("ENABLE_TOOL_SEARCH", search.to_owned());
+                }
+            }
+            if args.one_million || args.model.is_some() {
+                let forwarded_model = take_claude_model(&mut args.forwarded)?;
+                if args.model.is_some() && forwarded_model.is_some() {
+                    return Err(invalid("specify Claude's --model only once"));
+                }
+                let model = args
+                    .model
+                    .or(forwarded_model)
+                    .unwrap_or_else(|| "sonnet".into());
+                argv.extend(["--model".into(), claude_model(&model, args.one_million)?]);
+            }
+        }
+        Agent::Codex => {
+            if args.one_million || args.model.is_some() || args.tool_search.is_some() {
+                return Err(invalid(
+                    "launcher --1m, --model and --tool-search are Claude-only; put native Codex flags after --",
+                ));
+            }
+            check_codex_args(&args.forwarded)?;
+            // Keep the inbound /v1 route recognizable to the proxy and the built-in provider ID unchanged.
+            argv.extend(["-c".into(), format!("openai_base_url=\"{local}/v1\"")]);
+        }
+    }
+    if !args.dry_run {
+        return Err(invalid(
+            "live agent launch is not available yet; use --dry-run to preview routing",
+        ));
+    }
+    println!(
+        "{}",
+        super::json_pretty(&Preview {
+            target,
+            env,
+            argv,
+            files: [],
+            forwarded_arg_count: args.forwarded.len(),
+        })?
+    );
+    Ok(0)
+}
+
+fn invalid(message: &str) -> TokenFoldError {
+    TokenFoldError::InvalidInput(message.into())
+}
+
+fn port() -> Result<u16, TokenFoldError> {
+    match env::var("TOKENFOLD_PORT") {
+        Ok(value) if value.bytes().all(|b| b.is_ascii_digit()) => value.parse().ok(),
+        Err(env::VarError::NotPresent) => Some(0),
+        _ => None,
+    }
+    .ok_or_else(|| invalid("TOKENFOLD_PORT must be a decimal port (0–65535)"))
+}
+
+fn valid_tool_search(value: &str) -> bool {
+    matches!(value, "true" | "auto" | "false")
+        || value.strip_prefix("auto:").is_some_and(|percent| {
+            percent.bytes().all(|b| b.is_ascii_digit())
+                && percent.parse::<u8>().is_ok_and(|n| n <= 100)
+        })
+}
+
+fn take_claude_model(forwarded: &mut Vec<OsString>) -> Result<Option<String>, TokenFoldError> {
+    let mut model = None;
+    let mut index = 0;
+    while let Some(arg) = forwarded.get(index) {
+        if arg == "--" {
+            break;
+        }
+        let (value, end) = if arg == "--model" {
+            (
+                forwarded.get(index + 1).and_then(|arg| arg.to_str()),
+                index + 2,
+            )
+        } else if let Some(value) = arg.to_str().and_then(|arg| arg.strip_prefix("--model=")) {
+            (Some(value), index + 1)
+        } else {
+            index += 1;
+            continue;
+        };
+        let value = value.ok_or_else(|| invalid("Claude's --model expects a model name"))?;
+        if model.replace(value.to_owned()).is_some() {
+            return Err(invalid("specify Claude's --model only once"));
+        }
+        forwarded.drain(index..end);
+    }
+    Ok(model)
+}
+
+fn claude_model(model: &str, one_million: bool) -> Result<String, TokenFoldError> {
+    let mut base = model;
+    while let Some(unsuffixed) = base
+        .strip_suffix("[1m]")
+        .or_else(|| base.strip_suffix("[1M]"))
+    {
+        base = unsuffixed;
+    }
+    if base.is_empty()
+        || base.starts_with('-')
+        || !base
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+        || contains_secret(base.as_bytes())
+    {
+        return Err(invalid("Claude's --model expects a model identifier"));
+    }
+    Ok(if one_million {
+        format!("{base}[1m]")
+    } else {
+        model.into()
+    })
+}
+
+fn check_codex_args(forwarded: &[OsString]) -> Result<(), TokenFoldError> {
+    const WEBSOCKET: &str =
+        "this Codex setup requires the WebSocket relay, which is not available yet";
+    const OVERRIDE: &str = "Codex routing overrides cannot be combined with launch; the built-in OpenAI route is managed by Tokenfold";
+    let mut args = forwarded.iter();
+    while let Some(arg) = args.next() {
+        let Some(arg) = arg.to_str() else { continue };
+        if arg == "--" {
+            break;
+        }
+        if arg == "--oss"
+            || ["--profile", "--local-provider"].iter().any(|flag| {
+                arg == *flag
+                    || arg
+                        .strip_prefix(flag)
+                        .is_some_and(|tail| tail.starts_with('='))
+            })
+            || arg.starts_with("-p") && !arg.starts_with("--")
+        {
+            return Err(invalid(OVERRIDE));
+        }
+        if arg == "--enable" || arg.starts_with("--enable=") {
+            let feature = arg
+                .strip_prefix("--enable=")
+                .or_else(|| args.next().and_then(|a| a.to_str()));
+            if feature.is_some_and(ws_feature) {
+                return Err(invalid(WEBSOCKET));
+            }
+            continue;
+        }
+        let config = if matches!(arg, "-c" | "--config") {
+            args.next().and_then(|a| a.to_str())
+        } else if let Some(config) = arg
+            .strip_prefix("--config=")
+            .or_else(|| arg.strip_prefix("-c"))
+        {
+            Some(config.trim_start_matches('='))
+        } else {
+            continue;
+        };
+        let (key, value) = config
+            .and_then(|setting| setting.split_once('='))
+            .ok_or_else(|| invalid("Codex --config expects KEY=VALUE"))?;
+        // Parse the dotted key rather than guessing where a TOML quoted component begins.
+        let path = format!("{key} = false")
+            .parse::<toml::Table>()
+            .map_err(|_| invalid("Codex --config has an invalid key"))?;
+        if path.contains_key("experimental_realtime_ws_base_url")
+            || path
+                .get("features")
+                .and_then(toml::Value::as_table)
+                .is_some_and(|features| {
+                    features.keys().any(|name| ws_feature(name)) && value.trim() != "false"
+                })
+        {
+            return Err(invalid(WEBSOCKET));
+        }
+        if [
+            "openai_base_url",
+            "model_provider",
+            "model_providers",
+            "chatgpt_base_url",
+            "forced_login_method",
+            "profile",
+            "profiles",
+            "features",
+        ]
+        .iter()
+        .any(|key| path.contains_key(*key))
+        {
+            return Err(invalid(OVERRIDE));
+        }
+    }
+    Ok(())
+}
+
+fn ws_feature(feature: &str) -> bool {
+    matches!(
+        feature,
+        "realtime_conversation" | "responses_websockets" | "responses_websockets_v2"
+    )
+}

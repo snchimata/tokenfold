@@ -246,6 +246,21 @@ resolvable). See
 override. Trusted filters for Git, build, and test output
 are available through `tokenfold filters list`.
 
+Preview the experimental launcher routes without starting a proxy or agent:
+
+```bash
+tokenfold launch --list
+tokenfold launch claude --dry-run --1m --tool-search auto:5
+tokenfold launch codex --dry-run -- resume --last
+```
+
+The JSON preview lists only Tokenfold-managed environment and argument values;
+it counts other arguments without printing them. It writes no files, reads no
+agent credentials, and shows port `0` as the OS-assigned port placeholder unless
+`TOKENFOLD_PORT` is set. Claude's existing `ENABLE_TOOL_SEARCH` wins over the
+launcher flag. The Codex preview shows the built-in OpenAI API route, not a
+custom provider or a ChatGPT sign-in route. Live launch is not available yet.
+
 <br />
 
 ### Drop-in proxy for OpenAI-compatible clients

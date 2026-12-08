@@ -36,6 +36,195 @@ fn payload_path() -> String {
 }
 
 #[test]
+fn launch_lists_routes_without_discovering_agents_or_config() {
+    let root = unique_temp_dir("launch_list");
+    let output = Command::new(bin())
+        .args(["launch", "--list"])
+        .env("PATH", root.join("no-binaries"))
+        .env("TOKENFOLD_PORT", "ignored-by-list")
+        .env("TOKENFOLD_DATA_DIR", root.join("data"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let list: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert_eq!(list[0]["agent"], "claude");
+    assert_eq!(list[0]["routing"], "env");
+    assert_eq!(list[0]["upstream"], "https://api.anthropic.com");
+    assert_eq!(list[1]["agent"], "codex");
+    assert_eq!(list[1]["routing"], "argv");
+    assert_eq!(list[1]["upstream"], "https://api.openai.com");
+    assert!(!root.exists());
+}
+
+#[test]
+fn launch_claude_previews_managed_args_without_echoing_child_args_or_secrets() {
+    let root = unique_temp_dir("launch_claude");
+    let mut command = Command::new(bin());
+    command
+        .args([
+            "launch",
+            "claude",
+            "--dry-run",
+            "--1m",
+            "--tool-search",
+            "auto:0",
+            "--",
+            "--model=sonnet[1m][1M]",
+            "--print",
+            "private prompt contents",
+        ])
+        .env("PATH", root.join("no-binaries"))
+        .env("TOKENFOLD_DATA_DIR", root.join("data"))
+        .env("ANTHROPIC_API_KEY", "private credential canary")
+        .env_remove("TOKENFOLD_PORT")
+        .env_remove("ENABLE_TOOL_SEARCH");
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(plan["routing"], "env");
+    assert_eq!(
+        plan["env"],
+        serde_json::json!({"ANTHROPIC_BASE_URL": "http://127.0.0.1:0", "ENABLE_TOOL_SEARCH": "auto:0"})
+    );
+    assert_eq!(plan["argv"], serde_json::json!(["--model", "sonnet[1m]"]));
+    assert_eq!(plan["forwarded_arg_count"], 2);
+    assert_eq!(plan["files"], serde_json::json!([]));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("private "));
+
+    let inherited = command
+        .env("ENABLE_TOOL_SEARCH", "private parent setting")
+        .output()
+        .unwrap();
+    assert!(inherited.status.success(), "{:?}", inherited);
+    let plan: serde_json::Value = serde_json::from_slice(&inherited.stdout).unwrap();
+    assert_eq!(
+        plan["env"],
+        serde_json::json!({"ANTHROPIC_BASE_URL": "http://127.0.0.1:0"})
+    );
+    assert!(!String::from_utf8_lossy(&inherited.stdout).contains("private "));
+    assert!(!root.exists());
+}
+
+#[test]
+fn launch_codex_previews_the_builtin_provider_and_refuses_websocket_requirements() {
+    let root = unique_temp_dir("launch_codex");
+    let run = |args: &[&str], port: &str| {
+        Command::new(bin())
+            .args(args)
+            .env("PATH", root.join("no-binaries"))
+            .env("CODEX_HOME", root.join("home"))
+            .env("TOKENFOLD_PORT", port)
+            .env("TOKENFOLD_DATA_DIR", root.join("data"))
+            .output()
+            .unwrap()
+    };
+    let output = run(
+        &[
+            "launch",
+            "codex",
+            "--dry-run",
+            "--",
+            "-c",
+            "model_reasoning_effort=medium",
+            "resume",
+            "--last",
+        ],
+        "8123",
+    );
+    assert!(output.status.success(), "{:?}", output);
+    let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(plan["routing"], "argv");
+    assert_eq!(plan["env"], serde_json::json!({}));
+    assert_eq!(
+        plan["argv"],
+        serde_json::json!(["-c", "openai_base_url=\"http://127.0.0.1:8123/v1\""])
+    );
+    assert_eq!(plan["forwarded_arg_count"], 4);
+    assert_eq!(plan["files"], serde_json::json!([]));
+
+    for (args, port, message) in [
+        (
+            &[
+                "launch",
+                "codex",
+                "--dry-run",
+                "--",
+                "--enable",
+                "realtime_conversation",
+            ][..],
+            "8123",
+            "WebSocket relay",
+        ),
+        (
+            &[
+                "launch",
+                "codex",
+                "--dry-run",
+                "--",
+                "-c",
+                "features.realtime_conversation=true",
+            ][..],
+            "8123",
+            "WebSocket relay",
+        ),
+        (
+            &[
+                "launch",
+                "codex",
+                "--dry-run",
+                "--",
+                "--config=openai_base_url=private_canary",
+            ][..],
+            "8123",
+            "override",
+        ),
+        (
+            &["launch", "codex", "--dry-run"][..],
+            "65536",
+            "TOKENFOLD_PORT",
+        ),
+        (
+            &["launch", "claude", "--dry-run", "--tool-search", "auto:101"][..],
+            "0",
+            "tool-search",
+        ),
+        (&["launch", "codex"][..], "0", "--dry-run"),
+    ] {
+        let failure = run(args, port);
+        assert_eq!(failure.status.code(), Some(2), "{:?}", failure);
+        let error = String::from_utf8_lossy(&failure.stderr);
+        assert!(error.contains(message), "{error}");
+        assert!(!error.contains("private_canary"), "{error}");
+        assert!(failure.stdout.is_empty());
+    }
+    assert!(!root.exists());
+}
+
+#[test]
+fn launch_never_prints_a_credential_mistaken_for_a_claude_model() {
+    let canary = "sk-proj-synthetic_example-preview-only";
+    let output = Command::new(bin())
+        .args([
+            "launch",
+            "claude",
+            "--dry-run",
+            "--1m",
+            "--",
+            "--model",
+            canary,
+        ])
+        .env_remove("TOKENFOLD_PORT")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("model identifier"));
+    assert!(!error.contains(canary));
+}
+
+#[test]
 fn external_subcommands_dispatch_only_from_path_and_preserve_native_arguments_and_exit() {
     let root = unique_temp_dir("cli_external");
     let first = root.join("first entry");

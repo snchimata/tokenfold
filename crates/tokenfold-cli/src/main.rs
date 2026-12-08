@@ -2,6 +2,7 @@ mod args;
 mod config;
 mod diff;
 mod format;
+mod launch;
 mod mcp;
 mod render;
 mod rtk;
@@ -316,6 +317,8 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// List coding agents or preview their local proxy routing.
+    Launch(launch::LaunchArgs),
     #[command(external_subcommand)]
     External(Vec<OsString>),
 }
@@ -569,6 +572,7 @@ fn main() {
             ratio,
         } => cmd_output_savings(&global, baseline, shaped, ratio),
         Command::Learn { apply } => cmd_learn(&global, apply),
+        Command::Launch(args) => launch::run(args),
         Command::External(argv) => Ok(run_extension(&argv)),
     };
     match result {
