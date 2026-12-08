@@ -32,6 +32,9 @@ if [ "$1" = "--version" ]; then
 fi
 if [ -n "$RTK_TEE_DIR" ] && [ -n "$FAKE_RTK_TEE" ]; then
   printf '%s' "$FAKE_RTK_TEE" > "$RTK_TEE_DIR/raw.log"
+  if [ -n "$FAKE_RTK_TEE_TRUNCATED_AT" ]; then
+    printf '\n\n--- truncated at %s bytes ---' "$FAKE_RTK_TEE_TRUNCATED_AT" >> "$RTK_TEE_DIR/raw.log"
+  fi
 fi
 printf '%s' "${FAKE_RTK_STDOUT:-FILTERED}"
 exit "${FAKE_RTK_EXIT:-0}"
@@ -43,6 +46,10 @@ if \"%~1\"==\"--version\" (\r\n\
   exit /b 0\r\n\
 )\r\n\
 if defined RTK_TEE_DIR if defined FAKE_RTK_TEE >\"%RTK_TEE_DIR%\\raw.log\" echo %FAKE_RTK_TEE%\r\n\
+if defined RTK_TEE_DIR if defined FAKE_RTK_TEE_TRUNCATED_AT (\r\n\
+  >>\"%RTK_TEE_DIR%\\raw.log\" echo(\r\n\
+  >>\"%RTK_TEE_DIR%\\raw.log\" echo --- truncated at %FAKE_RTK_TEE_TRUNCATED_AT% bytes ---\r\n\
+)\r\n\
 if defined FAKE_RTK_STDOUT (echo %FAKE_RTK_STDOUT%) else (echo FILTERED)\r\n\
 if defined FAKE_RTK_EXIT exit /b %FAKE_RTK_EXIT%\r\n\
 exit /b 0\r\n";
@@ -152,6 +159,12 @@ fn rtk_runs_and_composes_staged_receipt() {
     assert_eq!(stages[0]["id"], "rtk");
     assert_eq!(stages[0]["status"], "applied");
     assert_eq!(stages[0]["provenance"], "external:rtk@0.4.1");
+    assert_eq!(
+        stages[0]["bypass_reason"],
+        "pre-RTK output was not captured; external rewrite not verified"
+    );
+    assert!(report["pipeline"]["raw_input_tokens"].is_null());
+    assert!(report["pipeline"]["total_saved_tokens"].is_null());
     assert_eq!(stages[1]["id"], "tokenfold");
     // tokenfold compressed RTK's filtered output, never git's real output.
     let payload = String::from_utf8_lossy(&out.stdout);
@@ -552,6 +565,46 @@ fn ccr_absent_capture_reports_unrecoverable() {
     assert_eq!(pipeline["raw_capture"], "unavailable");
     assert_eq!(pipeline["upstream_recoverability"], "none");
     assert!(pipeline["raw_input_bytes"].is_null());
+}
+
+#[test]
+fn ccr_inline_truncation_footer_never_becomes_an_original() {
+    let dir = unique_dir("ccr_inline_truncation");
+    let rtk = fake_rtk(&dir);
+    let store = dir.join("store");
+    let filtered = "filtered result";
+    let out = tf(&dir)
+        .env("TOKENFOLD_RTK_BIN", &rtk)
+        .env(
+            "FAKE_RTK_TEE",
+            "only a prefix of the original captured command output",
+        )
+        .env("FAKE_RTK_TEE_TRUNCATED_AT", "51")
+        .env("FAKE_RTK_STDOUT", filtered)
+        .env("FAKE_RTK_EXIT", "3")
+        .env("TOKENFOLD_RETRIEVAL_STORE_PATH", &store)
+        .args([
+            "wrap",
+            "--rtk",
+            "--rtk-capture-raw",
+            "--json",
+            "--",
+            "git",
+            "--version",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), filtered);
+    let report = report_from_stderr(&out.stderr);
+    let pipeline = &report["pipeline"];
+    assert_eq!(pipeline["raw_capture"], "partial");
+    assert_eq!(pipeline["upstream_recoverability"], "none");
+    assert!(pipeline["raw_input_bytes"].is_null());
+    assert!(pipeline["raw_input_tokens"].is_null());
+    assert!(pipeline["total_saved_tokens"].is_null());
+    assert!(pipeline["stages"][0]["evidence_ref"].is_null());
+    assert!(stored_bins(&store).is_empty());
 }
 
 #[test]

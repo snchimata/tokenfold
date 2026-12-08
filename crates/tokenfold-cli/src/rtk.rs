@@ -2,9 +2,9 @@
 //!
 //! RTK is an *external, optional* executable. tokenfold never bundles it, never edits the
 //! user's RTK configuration, and always falls open to the tokenfold-only path when RTK is
-//! missing or incompatible. Preflight resolves the executable, inspects its version, and verifies
-//! the selected raw-capture strategy before the child launches; a preflight failure falls back to
-//! the tokenfold-only wrapper and records an RTK stage of `"unavailable"`/`"incompatible"`.
+//! missing or incompatible. Preflight resolves the executable and inspects its version before the
+//! child launches. A preflight failure falls back to the tokenfold-only wrapper and records an
+//! RTK stage of `"unavailable"`/`"incompatible"`. Raw-capture completeness is assessed after launch.
 //!
 //! The invocation contract is `rtk <child argv...>`: RTK runs the child, performs its own
 //! command-specific filtering, and writes the filtered result to stdout. tokenfold then treats
@@ -204,39 +204,52 @@ impl Drop for CaptureDir {
     }
 }
 
-/// Reads the raw capture RTK wrote to the tee dir. Completeness is conservative: a non-empty
-/// capture is `"complete"` unless RTK left a `truncated` marker; an empty/absent capture is
-/// `"unavailable"`. ponytail: filesystem tee can't self-report mid-file truncation, so
-/// completeness leans on the marker convention; a real RTK fd/side-channel supersedes this.
+/// Admit only one regular, non-empty capture with no known truncation indicator.
+/// shortcut: a file tee cannot attest unmarked truncation; use a verified side channel when available.
 fn read_capture(dir: &Path, filtered_len: usize) -> RawCapture {
-    let truncated_marker = dir.join(TRUNCATED_MARKER).exists();
-    let mut bytes = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        // Deterministic concatenation order; skip the marker file itself.
-        let mut files: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_file() && p.file_name().is_some_and(|n| n != TRUNCATED_MARKER))
-            .collect();
-        files.sort();
-        for f in files {
-            if let Ok(mut content) = std::fs::read(&f) {
-                bytes.append(&mut content);
-            }
-        }
-    }
-    let completeness = if bytes.is_empty() {
-        "unavailable"
-    } else if truncated_marker || bytes.len() < filtered_len {
-        // Filtering reduces size, so a raw capture smaller than the filtered output is a strong
-        // truncation signal.
-        "partial"
-    } else {
-        "complete"
+    let rejected = |completeness: &str| RawCapture {
+        bytes: Vec::new(),
+        completeness: completeness.to_string(),
     };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return rejected("unavailable");
+    };
+    let mut path = None;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return rejected("partial");
+        };
+        if path.is_some()
+            || entry.file_name() == TRUNCATED_MARKER
+            || !entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            return rejected("partial");
+        }
+        path = Some(entry.path());
+    }
+    let Some(path) = path else {
+        return rejected("unavailable");
+    };
+    let Ok(bytes) = std::fs::read(path) else {
+        return rejected("partial");
+    };
+    if bytes.is_empty() {
+        return rejected("unavailable");
+    }
+    // RTK's file-mode tee can append its truncation notice inline, not as a separate file.
+    let truncated_footer = bytes
+        .trim_ascii_end()
+        .rsplit(|&byte| byte == b'\n')
+        .next()
+        .and_then(|line| line.strip_prefix(b"--- truncated at "))
+        .and_then(|line| line.strip_suffix(b" bytes ---"))
+        .is_some_and(|size| !size.is_empty() && size.iter().all(u8::is_ascii_digit));
+    if bytes.len() < filtered_len || truncated_footer {
+        return rejected("partial");
+    }
     RawCapture {
         bytes,
-        completeness: completeness.to_string(),
+        completeness: "complete".to_string(),
     }
 }
 
@@ -288,7 +301,7 @@ pub fn run(
 }
 
 /// Best-effort doctor probe. Never edits RTK configuration; when RTK is present it notes that a
-/// complete CCR capture requires the user to enable RTK's `[tee]` section.
+/// capture requires RTK file tee mode rather than the SQLite recall store.
 pub fn doctor_probe() -> RtkDoctor {
     if is_disabled() {
         return RtkDoctor {
@@ -324,8 +337,8 @@ pub fn doctor_probe() -> RtkDoctor {
             // until the user opts in. Report honestly rather than claim readiness.
             raw_capture: "unavailable".to_string(),
             notes: vec![
-                "enable RTK [tee] (enabled=true, preset=\"always\") to allow CCR raw capture; \
-                 tokenfold supplies a per-run RTK_TEE_DIR"
+                "CCR needs RTK file tee mode ([retriever] mode=\"tee\" with tee_on_success=true, \
+                 or the older [tee] configuration); tokenfold supplies a per-run RTK_TEE_DIR"
                     .to_string(),
             ],
         },
@@ -382,6 +395,28 @@ mod tests {
         // Explicit truncation marker -> partial.
         std::fs::write(dir.join(TRUNCATED_MARKER), b"").unwrap();
         assert_eq!(read_capture(&dir, 1).completeness, "partial");
+    }
+
+    #[test]
+    fn capture_is_partial_when_its_inventory_is_ambiguous() {
+        let dir = make_capture_dir().unwrap();
+        let _g = CaptureDir(dir.clone());
+        std::fs::write(dir.join("one.log"), b"first record").unwrap();
+        std::fs::write(dir.join("two.log"), b"second record").unwrap();
+        let capture = read_capture(&dir, 1);
+        assert_eq!(capture.completeness, "partial");
+        assert!(capture.bytes.is_empty());
+    }
+
+    #[test]
+    fn nonfinal_truncation_like_text_is_not_a_tee_footer() {
+        let dir = make_capture_dir().unwrap();
+        let _g = CaptureDir(dir.clone());
+        let bytes = b"--- truncated at 123 bytes ---\nnormal output follows\n--- truncated at zero bytes ---";
+        std::fs::write(dir.join("raw.log"), bytes).unwrap();
+        let capture = read_capture(&dir, 1);
+        assert_eq!(capture.completeness, "complete");
+        assert_eq!(capture.bytes, bytes);
     }
 
     #[test]

@@ -1593,6 +1593,11 @@ fn cmd_wrap(
                     rtk_duration_ms = Some(run.duration_ms);
                     rtk_raw_capture = run.raw_capture;
                     rtk_stage_status = run.stage_status.clone();
+                    if !rtk_capture_raw {
+                        rtk_bypass_reason = Some(
+                            "pre-RTK output was not captured; external rewrite not verified".into(),
+                        );
+                    }
                     let n = run.output.len();
                     (run.output, run.exit_code, run.duration_ms as u64, n, 0)
                 }

@@ -466,7 +466,11 @@ Wrap also rejects a trusted filter or captured RTK rewrite that grows the bytes 
 token count, or cannot be verified within the compression deadline. On RTK rollback
 it uses the complete raw capture and keeps the original command exit status; it
 never reruns the command. Without a complete RTK capture, there is no original
-against which to verify a rewrite.
+against which to verify a rewrite, and the pipeline receipt does not claim
+upstream savings or a recovery marker. Tokenfold rejects ambiguous tee files
+and the inline truncation notice in [RTK's file tee](https://github.com/rtk-ai/rtk/blob/develop/src/core/tee_file.rs).
+The RTK stage remains external; use plain `wrap` if you need Tokenfold to
+verify changes against captured command output.
 
 CLI analytics use a local JSONL ledger. `compress` and `wrap` check its
 `[analytics].retention_days` at startup and compact at most once a day.
