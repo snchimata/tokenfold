@@ -199,6 +199,42 @@ fn collect_key_order<'a>(
     }
 }
 
+/// Compare parsed JSON using Value equality, or return false if interrupted.
+#[doc(hidden)]
+pub fn json_values_equal_checked(
+    left: &Value,
+    right: &Value,
+    expired: &mut impl FnMut() -> bool,
+) -> bool {
+    if expired() {
+        return false;
+    }
+    match (left, right) {
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|(key, value)| {
+                    !expired()
+                        && b.get(key)
+                            .is_some_and(|other| json_values_equal_checked(value, other, expired))
+                })
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(a, b)| json_values_equal_checked(a, b, expired))
+        }
+        (Value::String(a), Value::String(b)) => {
+            a.len() == b.len()
+                && a.as_bytes()
+                    .chunks(PROOF_CHUNK_BYTES)
+                    .zip(b.as_bytes().chunks(PROOF_CHUNK_BYTES))
+                    .all(|(a, b)| !expired() && a == b)
+        }
+        _ => left == right,
+    }
+}
+
 /// Invariant 3: every protected-content segment (system turns, latest user message, diff
 /// headers) must still be present, byte-for-byte, somewhere in the output. Segments are
 /// checked individually (see `budget::protected_segments`) because concatenating them into
@@ -264,6 +300,24 @@ pub fn no_redaction_bypass(redacted_output: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn checked_value_equality_matches_serde_semantics() {
+        let left: Value = serde_json::from_str(r#"{"title":"é","items":[1,2],"n":1.0}"#).unwrap();
+        for candidate in [
+            r#"{"items":[1,2],"n":1.0,"title":"\u00e9"}"#,
+            r#"{"title":"é","items":[2,1],"n":1.0}"#,
+            r#"{"title":"é","items":[1,2],"n":1}"#,
+            r#"{"title":"é","items":[1,2],"n":1.0,"new":null}"#,
+            r#"{"title":"e","items":[1,2],"n":1.0}"#,
+        ] {
+            let right = serde_json::from_str(candidate).unwrap();
+            assert_eq!(
+                json_values_equal_checked(&left, &right, &mut || false),
+                left == right
+            );
+        }
+    }
+
     use super::*;
 
     #[test]

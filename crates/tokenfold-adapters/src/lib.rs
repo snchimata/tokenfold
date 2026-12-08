@@ -172,34 +172,11 @@ fn shape_equal(
     right: &serde_json::Value,
     expired: Option<&dyn Fn() -> bool>,
 ) -> bool {
-    use serde_json::Value;
-
-    let Some(check) = expired else {
-        return left == right;
-    };
-    if check() {
-        return false;
-    }
-    match (left, right) {
-        (Value::Object(a), Value::Object(b)) => {
-            a.len() == b.len()
-                && a.iter().all(|(key, value)| {
-                    !check()
-                        && b.get(key)
-                            .is_some_and(|other| shape_equal(value, other, expired))
-                })
+    match expired {
+        Some(mut check) => {
+            tokenfold_core::safety::json_values_equal_checked(left, right, &mut check)
         }
-        (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| shape_equal(a, b, expired))
-        }
-        (Value::String(a), Value::String(b)) => {
-            a.len() == b.len()
-                && a.as_bytes()
-                    .chunks(4096)
-                    .zip(b.as_bytes().chunks(4096))
-                    .all(|(a, b)| !check() && a == b)
-        }
-        _ => left == right,
+        None => left == right,
     }
 }
 

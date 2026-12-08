@@ -61,13 +61,17 @@ pub(crate) fn encode_toon_verified(
     }
     let decoded = decoded
         .map_err(|e| TokenFoldError::InternalError(format!("TOON verification failed: {e}")))?;
-    if decoded != value {
+    let matches = match &mut expired {
+        Some(check) => crate::safety::json_values_equal_checked(&decoded, &value, check),
+        None => decoded == value,
+    };
+    if expired.as_mut().is_some_and(|check| check()) {
+        return Ok(None);
+    }
+    if !matches {
         return Err(TokenFoldError::InternalError(
             "TOON round-trip verification mismatch".to_string(),
         ));
-    }
-    if expired.as_mut().is_some_and(|check| check()) {
-        return Ok(None);
     }
     Ok(Some((encoded.into_bytes(), decoded)))
 }
@@ -325,6 +329,33 @@ mod tests {
             Err(TokenFoldError::InvalidInput(message)) if message.contains("byte size")
         ));
         assert_eq!(polls, 3);
+    }
+
+    #[test]
+    fn timed_toon_checks_for_expiry_while_comparing_decoded_values() {
+        let input =
+            serde_json::to_vec(&serde_json::json!({"body": "x".repeat(128 * 1024)})).unwrap();
+        let mut parse_checks = 0;
+        assert!(
+            crate::transforms::json::parse_json_checked(&input, || {
+                parse_checks += 1;
+                false
+            })
+            .unwrap()
+            .is_some()
+        );
+        let mut checks = 0;
+        let refused = encode_toon_verified(
+            &input,
+            None,
+            Some(&mut || {
+                checks += 1;
+                // This expires inside the comparison, not before encoding or decoding.
+                checks >= parse_checks + 8
+            }),
+        )
+        .unwrap();
+        assert!(refused.is_none(), "semantic proof ignored expiry");
     }
 
     #[test]
