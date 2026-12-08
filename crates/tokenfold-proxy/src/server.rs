@@ -1236,11 +1236,19 @@ fn handle_passthrough(
         }
     });
     let sink = terminal_sink(accounting.as_ref());
+    let head_request = method == Method::Head;
     let (status, mut response) =
         match send_upstream(&config.upstream_agent, uri, method, headers, &forward_body) {
             Ok(response) => {
                 let applied_report = report.as_ref().filter(|_| !config.observe);
-                build_upstream_response(response, applied_report, &request_id, spec, sink)
+                build_upstream_response(
+                    response,
+                    applied_report,
+                    &request_id,
+                    spec,
+                    sink,
+                    head_request,
+                )
             }
             Err(e) => {
                 // An attempt that never reached the provider still gets its terminal event, so the
@@ -1468,6 +1476,7 @@ fn build_upstream_response(
     request_id: &str,
     spec: MeasurementSpec,
     sink: EventSink,
+    head_request: bool,
 ) -> (u16, Response<BodyReader>) {
     let (parts, body) = response.into_parts();
     let content_length = body
@@ -1475,23 +1484,23 @@ fn build_upstream_response(
         .and_then(|len| usize::try_from(len).ok());
     build_response_from_reader(
         parts,
-        crate::upstream::body_reader(body),
-        content_length,
+        (crate::upstream::body_reader(body), content_length),
         report,
         request_id,
         spec,
         sink,
+        head_request,
     )
 }
 
 fn build_response_from_reader(
     parts: ureq::http::response::Parts,
-    body: impl Read + 'static,
-    content_length: Option<usize>,
+    (body, content_length): (impl Read + 'static, Option<usize>),
     report: Option<&CompressionReport>,
     request_id: &str,
     mut spec: MeasurementSpec,
     sink: EventSink,
+    head_request: bool,
 ) -> (u16, Response<BodyReader>) {
     let status = parts.status.as_u16();
     spec.upstream_status = Some(status);
@@ -1526,8 +1535,31 @@ fn build_response_from_reader(
         out_headers.extend(report_headers(report, request_id));
     }
 
-    // Every byte below is forwarded exactly as received: the measuring reader observes the stream
-    // in passing and emits one terminal event when it ends, errors, or is abandoned.
+    if head_request || matches!(status, 100..=199 | 204 | 304) {
+        // These responses end at the headers regardless of what Content-Length advertises.
+        sink(spec.finish(CompletionState::Completed, None, UsageDisposition::Absent));
+        let content_length = if status >= 200 && status != 204 {
+            let mut lengths = parts.headers.get_all("content-length").iter();
+            lengths
+                .next()
+                .filter(|_| lengths.next().is_none())
+                .and_then(|value| value.to_str().ok()?.parse().ok())
+        } else {
+            Some(0)
+        };
+        return (
+            status,
+            Response::new(
+                StatusCode(status),
+                out_headers,
+                Box::new(std::io::empty()) as BodyReader,
+                content_length,
+                None,
+            )
+            .with_chunked_threshold(usize::MAX),
+        );
+    }
+    // Forward every byte while measuring the stream without changing its framing.
     let measured = MeasurementReader::new(body, spec, sink);
     let mut measured: BodyReader = Box::new(if encoded {
         measured.without_usage_scan()
@@ -2153,12 +2185,12 @@ mod response_tests {
         let (send, events) = mpsc::channel();
         let (status, response) = build_response_from_reader(
             parts,
-            Cursor::new(b"partial").chain(EarlyEof),
-            Some(9),
+            (Cursor::new(b"partial").chain(EarlyEof), Some(9)),
             None,
             "tc-short-test",
             MeasurementSpec::new("tc-short-test"),
             Box::new(move |event| send.send(event).unwrap()),
+            false,
         );
         assert_eq!(status, 502);
         let error: Value = serde_json::from_reader(response.into_reader()).unwrap();
@@ -2182,6 +2214,7 @@ mod response_tests {
             "tc-large-test",
             MeasurementSpec::new("tc-large-test"),
             terminal_sink(None),
+            false,
         );
         assert_eq!(status, 429);
         assert_eq!(response.data_length(), Some(bytes.len()));

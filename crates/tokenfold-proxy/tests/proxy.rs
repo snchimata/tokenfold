@@ -4552,9 +4552,91 @@ fn large_upstream_response_streams_before_the_body_is_complete() {
     close.send(()).unwrap();
     handled.join().unwrap();
     let events = wait_for_events(&proxy, 1);
-    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events.len(),
+        1,
+        "proxy stderr:\n{}",
+        proxy.stderr_snapshot()
+    );
     assert_eq!(events[0].upstream_status, Some(429));
     assert_ne!(events[0].completion, CompletionState::Completed);
+}
+
+#[test]
+fn bodyless_provider_responses_report_completed_attempts() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(&format!("http://{}", listener.local_addr().unwrap()), &[]);
+    let (acknowledge, received) = std::sync::mpsc::channel();
+    let handled = thread::spawn(move || {
+        for response in [
+            b"HTTP/1.1 200 OK\r\nContent-Length: 128\r\nConnection: close\r\n\r\n".as_slice(),
+            b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 304 Not Modified\r\nContent-Length: 96\r\nConnection: close\r\n\r\n",
+        ] {
+            let mut stream = receive_fixture_request(&listener);
+            stream.write_all(response).unwrap();
+            // Test response framing, not whether closing the fixture immediately delivers writes.
+            if received.recv_timeout(Duration::from_secs(5)).is_err() {
+                return;
+            }
+        }
+    });
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    let url = proxy.url("/v1/models");
+    let head = client.head(&url).call().unwrap();
+    assert_eq!(
+        head.status(),
+        200,
+        "proxy stderr:\n{}",
+        proxy.stderr_snapshot()
+    );
+    assert_eq!(head.headers()["content-length"], "128");
+    assert!(body_text(head).is_empty());
+    acknowledge.send(()).unwrap();
+    let no_content = client.get(&url).call().unwrap();
+    assert_eq!(
+        no_content.status(),
+        204,
+        "proxy stderr:\n{}",
+        proxy.stderr_snapshot()
+    );
+    assert!(body_text(no_content).is_empty());
+    acknowledge.send(()).unwrap();
+    let not_modified = client.get(&url).call().unwrap();
+    assert_eq!(
+        not_modified.status(),
+        304,
+        "proxy stderr:\n{}",
+        proxy.stderr_snapshot()
+    );
+    assert_eq!(not_modified.headers()["content-length"], "96");
+    assert!(body_text(not_modified).is_empty());
+    acknowledge.send(()).unwrap();
+    handled.join().unwrap();
+
+    let events = wait_for_events(&proxy, 3);
+    assert_eq!(
+        events.len(),
+        3,
+        "proxy stderr:\n{}",
+        proxy.stderr_snapshot()
+    );
+    for status in [200, 204, 304] {
+        let event = events
+            .iter()
+            .find(|event| event.upstream_status == Some(status))
+            .expect("each response produces an event with the upstream status");
+        assert_eq!(
+            event.completion,
+            CompletionState::Completed,
+            "HTTP {status}"
+        );
+        assert_eq!(event.usage_disposition, UsageDisposition::Absent);
+    }
 }
 
 #[test]

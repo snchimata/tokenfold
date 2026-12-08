@@ -359,6 +359,8 @@ SSE responses stream through unbuffered with a whole-exchange
 and `Retry-After` header without following redirects. It buffers ordinary responses
 with a known length up to 1 MiB and streams larger responses. A transport failure
 before sending response headers returns an `error` JSON message with status 502 or 504.
+HEAD, 204 and 304 responses end at the headers. The proxy records them as completed
+with no provider usage and preserves a known representation length on HEAD and 304.
 The proxy omits `Accept-Encoding` from upstream requests. If an upstream still
 returns encoded content, the proxy forwards it unchanged and omits usage measurement.
 

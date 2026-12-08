@@ -639,6 +639,9 @@ impl<R: Read> MeasurementReader<R> {
 
 impl<R: Read> Read for MeasurementReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         match self.inner.read(buf) {
             Ok(0) => {
                 self.emit(CompletionState::Completed);
@@ -1117,6 +1120,29 @@ mod tests {
         assert_eq!(events.len(), 1, "a terminal state must be reported once");
         assert_eq!(events[0].completion, CompletionState::TimedOut);
         assert_eq!(events[0].usage_disposition, UsageDisposition::Reported);
+    }
+
+    #[test]
+    fn an_empty_read_does_not_complete_an_inflight_body() {
+        let (events, sink) = collector();
+        let mut reader = MeasurementReader::new(
+            FailsAfter::new(Cursor::new(b"partial"), ErrorKind::UnexpectedEof),
+            spec(),
+            sink,
+        );
+        assert_eq!(reader.read(&mut []).unwrap(), 0);
+        assert!(events.lock().unwrap().is_empty());
+
+        let mut forwarded = Vec::new();
+        assert_eq!(
+            reader.read_to_end(&mut forwarded).unwrap_err().kind(),
+            ErrorKind::UnexpectedEof
+        );
+        assert_eq!(forwarded, b"partial");
+        drop(reader);
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].completion, CompletionState::Cancelled);
     }
 
     #[test]

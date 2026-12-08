@@ -70,6 +70,8 @@
   Compression receipts carry a portable digest of the requested feature policy.
 - Report the proxy's default forwarding feature digest through `/health` and `/stats`.
   Forwarding attempts carry their own digest in the response header and terminal measurement.
+- Complete bodyless upstream responses at the headers and retain the HEAD and 304 representation
+  lengths. A zero-length read no longer completes an in-progress measurement.
 - Include the requested policy digest in Fit, standalone Select, and direct observation receipts.
   Older Fit receipts without the field still load in Python and Node.
 - Use shared `TOKENFOLD_CONFIG_DIR` and `TOKENFOLD_DATA_DIR` roots for user settings,
