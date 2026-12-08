@@ -78,7 +78,7 @@ pub fn run(global: &GlobalFlags, args: ShowArgs) -> Result<i32, TokenFoldError> 
         "compression": compression_view(&file, &resolved.effective, &overrides, global),
         "policy": policy_view(&file, resolved.effective.deadline_ms, resolved.effective.thresholds,
             resolved.effective.reserve_output_tokens, resolved.effective.role_policy, project,
-            resolved.effective.savings_profile.as_ref()),
+            (resolved.effective.savings_profile.as_ref(), resolved.effective.default_keep_ratio)),
         "output": output_view(&file, &resolved.effective, &overrides, global.no_truncate),
         "retrieval": retrieval_view(&file, &resolved.effective, &overrides),
         "analytics": analytics_view(&file, resolved.effective.analytics_enabled,
@@ -156,7 +156,7 @@ fn proxy_sections(proxy: &ResolvedProxyArgs) -> Result<(Value, Value), TokenFold
             p.reserve_output_tokens,
             p.role_policy,
             false,
-            proxy.savings_profile.as_ref(),
+            (proxy.savings_profile.as_ref(), proxy.default_keep_ratio),
         )),
         Value::Object(analytics_view(
             &file,
@@ -320,7 +320,7 @@ fn policy_view(
     reserve: usize,
     roles: tokenfold_core::budget::RolePolicy,
     project: bool,
-    profile: Option<&SavingsDefaults>,
+    savings: (Option<&SavingsDefaults>, Option<f64>),
 ) -> Map<String, Value> {
     let mut view = Section::new(file, "policy");
     view.value(
@@ -350,11 +350,17 @@ fn policy_view(
             field(value, source(false, false, !project && view.has(key))),
         );
     }
+    let (profile, keep_ratio) = savings;
     if let Some(profile) = profile {
         view.insert("savings_profile", field(&profile.name, FILE));
-        if let Some(ratio) = profile.keep_ratio {
-            view.insert("keep_ratio", field(ratio, "savings_profile"));
-        }
+    }
+    if let Some(ratio) = keep_ratio {
+        let origin = if view.has("keep_ratio") {
+            FILE
+        } else {
+            "savings_profile"
+        };
+        view.insert("keep_ratio", field(ratio, origin));
     }
     view.out
 }

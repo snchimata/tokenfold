@@ -1154,6 +1154,40 @@ keep_ratio = 0.6
 }
 
 #[test]
+fn configured_keep_ratio_is_not_proxy_pruning_consent() {
+    let config = unique_temp_path("proxy_default_ratio").with_extension("toml");
+    std::fs::write(&config, "[policy]\nkeep_ratio = 0.7\n").unwrap();
+    let proxy = ProxyProcess::start(
+        "https://example.invalid",
+        &["--config", config.to_str().unwrap(), "--workers", "1"],
+    );
+    std::fs::remove_file(config).unwrap();
+    for (body, status) in [
+        (br#"{"content":"ordinary text"}"#.as_slice(), 200),
+        (
+            br#"{"content":"ordinary text","fidelity":"reversible"}"#.as_slice(),
+            422,
+        ),
+    ] {
+        let client: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let response = client
+            .post(proxy.url("/v1/compress"))
+            .header("Content-Type", "application/json")
+            .send(body)
+            .unwrap();
+        assert_eq!(response.status(), status);
+        if status == 200 {
+            let value: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+            assert_eq!(value["report"]["fidelity"], "lossless");
+            assert!(value["report"]["pruning"].is_null());
+        }
+    }
+}
+
+#[test]
 fn request_policy_headers_supply_compress_defaults_without_overriding_json() {
     let proxy = ProxyProcess::start(
         "https://example.invalid",

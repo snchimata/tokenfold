@@ -44,6 +44,7 @@ pub struct AnalyticsSettings {
 #[derive(Debug, Default, Deserialize)]
 pub struct PolicySection {
     pub deadline_ms: Option<u64>,
+    keep_ratio: Option<f64>,
     savings_profile: Option<String>,
     #[serde(default)]
     savings_profiles: BTreeMap<String, toml::Value>,
@@ -73,6 +74,24 @@ struct SavingsCandidate {
 }
 
 impl PolicySection {
+    /// Trusted policy values override profile defaults, but never authorize pruning.
+    pub fn default_keep_ratio(
+        &self,
+        profile: Option<&SavingsDefaults>,
+    ) -> Result<Option<f64>, TokenFoldError> {
+        if self
+            .keep_ratio
+            .is_some_and(|ratio| !(0.0 < ratio && ratio <= 1.0))
+        {
+            return Err(TokenFoldError::ConfigError(
+                "[policy].keep_ratio must be greater than 0 and at most 1".into(),
+            ));
+        }
+        Ok(self
+            .keep_ratio
+            .or_else(|| profile.and_then(|p| p.keep_ratio)))
+    }
+
     /// Only a trusted config may opt in; unselected candidates never affect compression.
     pub fn savings_defaults(&self) -> Result<Option<SavingsDefaults>, TokenFoldError> {
         use crate::profiles::{Profile, QualityFloor, Rejection, approve};

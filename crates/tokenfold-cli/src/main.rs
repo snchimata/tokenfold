@@ -757,13 +757,11 @@ fn build_policy(
             "keep-ratio and preserve require a pruning fidelity".into(),
         ));
     }
-    let keep_ratio = keep_ratio.or_else(|| {
-        effective
-            .savings_profile
-            .as_ref()
-            .filter(|_| fidelity != Fidelity::Lossless)
-            .and_then(|profile| profile.keep_ratio)
-    });
+    let keep_ratio = if fidelity == Fidelity::Lossless {
+        None
+    } else {
+        keep_ratio.or(effective.default_keep_ratio)
+    };
     validate_compression_request(effective.target_tokens, require_target, prune, keep_ratio)?;
     let prune = prune
         || (fidelity != Fidelity::Lossless

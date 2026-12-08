@@ -2810,16 +2810,46 @@ keep_ratio = 0.6
     );
 
     let ratio_only = profile.replace("target_tokens = 47\n", "");
-    std::fs::write(&config, ratio_only).unwrap();
+    std::fs::write(&config, &ratio_only).unwrap();
     let reversible = snapshot(true, &["--prune"]);
     assert!(reversible["target_tokens"].is_null());
     assert_eq!(reversible["keep_ratio"], 0.6);
+
+    let direct = ratio_only.replace("[policy]\n", "[policy]\nkeep_ratio = 0.7\n");
+    std::fs::write(&config, direct).unwrap();
+    assert!(snapshot(true, &[])["keep_ratio"].is_null());
+    assert_eq!(snapshot(true, &["--prune"])["keep_ratio"], 0.7);
+    assert_eq!(
+        snapshot(true, &["--prune", "--keep-ratio", "0.8"])["keep_ratio"],
+        0.8
+    );
+    let out = run(true, &["config", "show"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let view: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    for surface in ["local", "proxy"] {
+        assert_eq!(
+            view[surface]["policy"]["keep_ratio"],
+            serde_json::json!({"value":0.7,"source":"config_file"})
+        );
+    }
+
+    std::fs::write(&config, "[policy]\nkeep_ratio = 1.0\n").unwrap();
+    assert_eq!(snapshot(true, &["--prune"])["keep_ratio"], 1.0);
+    let out = run(false, &["features", "status", "--json", "--prune"]);
+    assert_eq!(out.status.code(), Some(5));
 
     for rejected in [
         profile.replace("0.98", "0.94"),
         profile.replace("\"private-approver\"", "\"  \""),
         profile.replace("= \"reviewed\"", "= \"missing\""),
         profile.replace("keep_ratio = 0.6", "keep_ratio = 0.0"),
+        "[policy]\nkeep_ratio = 0.0\n".into(),
+        "[policy]\nkeep_ratio = 1.1\n".into(),
+        "[policy]\nkeep_ratio = nan\n".into(),
     ] {
         std::fs::write(&config, rejected).unwrap();
         let out = run(true, &["features", "status", "--json"]);
@@ -2828,6 +2858,82 @@ keep_ratio = 0.6
     }
     std::fs::remove_file(config).unwrap();
     std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn builtin_presets_differ_on_lossless_folding_and_opted_in_savings_caps() {
+    use std::fmt::Write;
+    let run = |preset, input: &str, extra: &[&str]| {
+        let mut args = vec!["compress", "--format", "text", "--preset", preset];
+        args.extend(extra);
+        let out = run_stdin(&args, input.as_bytes());
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (
+            out.stdout,
+            serde_json::from_slice::<serde_json::Value>(&out.stderr).unwrap(),
+        )
+    };
+    let mut templated = String::new();
+    for i in 0..36 {
+        writeln!(
+            templated,
+            "2026-11-01T12:00:{i:02}Z INFO service worker completed request identifier={i} with duration={} and response status=200",
+            i + 50
+        ).unwrap();
+    }
+    let (baseline, _) = run("conservative", &templated, &[]);
+    assert_eq!(baseline, templated.as_bytes());
+    let (folded, _) = run("balanced", &templated, &[]);
+    assert!(folded.len() < baseline.len());
+    assert_eq!(
+        tokenfold_core::transforms::log_fold::unfold_log(std::str::from_utf8(&folded).unwrap()),
+        templated
+    );
+
+    let mut repeated =
+        "Connecting to database using the configured pool and waiting for available sessions\n"
+            .repeat(20);
+    for i in 0..4 {
+        writeln!(repeated, "Server status diagnostics emitted a unique event with detailed context, phase number {i}").unwrap();
+    }
+    let opted_in = [
+        "--fidelity",
+        "lossy",
+        "--allow-unrecoverable",
+        "--task-scope",
+        "general",
+        "--enable",
+        "log_compaction",
+        "--disable",
+        "log_field_fold",
+    ];
+    let (baseline, balanced) = run("balanced", &repeated, &opted_in);
+    let (compressed, aggressive) = run("aggressive", &repeated, &opted_in);
+    let tokens = |r: &serde_json::Value, key: &str| r[key].as_u64().unwrap();
+    assert_eq!(balanced["estimator"]["is_exact"], true);
+    assert_eq!(aggressive["estimator"]["is_exact"], true);
+    let original = tokens(&aggressive, "original_tokens");
+    let savings = 1.0 - tokens(&aggressive, "compressed_tokens") as f64 / original as f64;
+    assert!((0.65 < savings) && savings <= 0.75, "savings={savings}");
+    assert_eq!(
+        balanced["transforms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|report| report["id"] == "log_compaction")
+            .unwrap()["skipped_reason"],
+        "not_enabled_in_mode"
+    );
+    assert_eq!(baseline, repeated.as_bytes());
+    assert!(compressed.len() < baseline.len());
+    assert_eq!(
+        run("aggressive", &repeated, &["--disable", "log_field_fold"]).0,
+        baseline
+    );
 }
 
 #[test]

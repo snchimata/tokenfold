@@ -444,6 +444,7 @@ fn named_savings_profile_defaults_mcp_target_without_pruning_lossless_calls() {
         r#"
 [policy]
 savings_profile = "reviewed"
+keep_ratio = 0.7
 [policy.savings_profiles.reviewed]
 quality_score = 0.97
 cost = 0.1
@@ -473,7 +474,7 @@ keep_ratio = 0.6
         message
     };
     let default_ratio = reversible(3, serde_json::json!({}));
-    let same_ratio = reversible(4, serde_json::json!({"keep_ratio":0.6}));
+    let same_ratio = reversible(4, serde_json::json!({"keep_ratio":0.7}));
     let explicit_ratio = reversible(5, serde_json::json!({"keep_ratio":0.8}));
     let replies = run_mcp_with_env(
         &format!("{default}\n{explicit}\n{default_ratio}\n{same_ratio}\n{explicit_ratio}\n"),

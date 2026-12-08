@@ -113,7 +113,7 @@ pub struct ProxyConfig {
     pub observe: bool,
     pub preset: Preset,
     pub target_tokens: Option<usize>,
-    pub profile_keep_ratio: Option<f64>,
+    pub default_keep_ratio: Option<f64>,
     pub deadline_ms: Option<u64>,
     pub thresholds: tokenfold_core::budget::SizeThresholds,
     pub reserve_output_tokens: usize,
@@ -687,7 +687,7 @@ fn build_policy(
     if fidelity == Fidelity::Lossless && (keep_ratio.is_some() || !preserve_paths.is_empty()) {
         return Err("keep_ratio and preserve_paths require reversible fidelity".into());
     }
-    let keep_ratio = keep_ratio.or(config.profile_keep_ratio);
+    let keep_ratio = keep_ratio.or(config.default_keep_ratio);
     let mut builder = compression_builder(config, preset, target).fidelity(fidelity);
     if let Some(value) = value.get("representation") {
         let representation = serde_json::from_value::<Representation>(value.clone())
@@ -1942,7 +1942,7 @@ mod response_tests {
                 observe,
                 preset: Preset::Balanced,
                 target_tokens: None,
-                profile_keep_ratio: None,
+                default_keep_ratio: None,
                 deadline_ms: None,
                 thresholds: Default::default(),
                 reserve_output_tokens: 0,

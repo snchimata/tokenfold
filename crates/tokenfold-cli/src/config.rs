@@ -108,6 +108,7 @@ pub struct Effective {
     pub preset: Preset,
     pub target_tokens: Option<usize>,
     pub savings_profile: Option<SavingsDefaults>,
+    pub default_keep_ratio: Option<f64>,
     pub deadline_ms: Option<u64>,
     pub thresholds: tokenfold_core::budget::SizeThresholds,
     pub reserve_output_tokens: usize,
@@ -248,10 +249,12 @@ fn resolve_loaded(
     from_project: bool,
 ) -> Result<Resolved, TokenFoldError> {
     let project_retrieval_settings = from_project && cfg.retrieval != RetrievalSection::default();
-    let savings_profile = if from_project {
-        None
+    let (savings_profile, default_keep_ratio) = if from_project {
+        (None, None)
     } else {
-        cfg.policy.savings_defaults()?
+        let profile = cfg.policy.savings_defaults()?;
+        let ratio = cfg.policy.default_keep_ratio(profile.as_ref())?;
+        (profile, ratio)
     };
 
     let preset = match overrides.preset {
@@ -481,6 +484,7 @@ fn resolve_loaded(
             preset,
             target_tokens,
             savings_profile,
+            default_keep_ratio,
             deadline_ms: cfg.policy.deadline_ms()?,
             thresholds: cfg.policy.thresholds,
             reserve_output_tokens: if from_project {

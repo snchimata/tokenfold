@@ -34,7 +34,8 @@ fn main() {
         args: cli,
         sources,
         policy: host_policy,
-        savings_profile,
+        default_keep_ratio,
+        ..
     } = resolve_proxy_args(std::env::args_os().collect())
         .unwrap_or_else(|error| invalid_proxy_args(error));
     for (allow, disable, source) in [
@@ -167,7 +168,7 @@ fn main() {
         observe: cli.observe,
         preset,
         target_tokens: cli.target_tokens,
-        profile_keep_ratio: savings_profile.and_then(|profile| profile.keep_ratio),
+        default_keep_ratio,
         deadline_ms,
         thresholds: host_policy.thresholds,
         reserve_output_tokens: host_policy.reserve_output_tokens,

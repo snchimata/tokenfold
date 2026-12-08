@@ -139,6 +139,7 @@ pub struct ResolvedProxyArgs {
     pub sources: BTreeMap<String, ProxySource>,
     pub policy: super::PolicySection,
     pub savings_profile: Option<super::SavingsDefaults>,
+    pub default_keep_ratio: Option<f64>,
 }
 
 impl ProxyArgs {
@@ -422,6 +423,10 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
         .policy
         .savings_defaults()
         .map_err(ProxyArgsError::Config)?;
+    let default_keep_ratio = file
+        .policy
+        .default_keep_ratio(savings_profile.as_ref())
+        .map_err(ProxyArgsError::Config)?;
     if args.target_tokens.is_none()
         && let Some(target) = savings_profile
             .as_ref()
@@ -463,6 +468,7 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
         sources,
         policy: file.policy,
         savings_profile,
+        default_keep_ratio,
     })
 }
 

@@ -211,6 +211,12 @@ per-item retrieval evidence. Explicit output encodings remain a separate contrac
 
 Use `--keep-ratio` (the approximate share to retain) or `--target-tokens`
 with a pruning mode. Repeat `--preserve PATH` for arrays that must stay intact.
+Trusted config can set `[policy].keep_ratio = 0.7` as a default for the CLI,
+MCP, and local proxy. It is a best-effort retention hint, not a hard output
+limit. The value must be greater than zero and at most one.
+An explicit request ratio wins, followed by the direct policy setting and
+then the selected savings profile. None of these defaults grant pruning
+permission, and lossless requests ignore them.
 Provider request envelopes are not pruned. `--require-target` exits 7 if the
 target cannot be verified with an exact count; it writes the receipt but
 publishes neither the payload nor pruning evidence or a whole-input backup.
@@ -252,8 +258,8 @@ of the two savings settings. Unselected profiles are inactive. Removing
 `savings_profile` restores the previous defaults; it does not change the
 `conservative`, `balanced`, or `aggressive` preset.
 
-Existing explicit targets and keep ratios take precedence in the CLI, MCP
-and local proxy. The keep ratio is only used when a request separately opts
+Existing targets and explicit or direct policy keep ratios take precedence in
+the CLI, MCP and local proxy. The keep ratio is only used when a request separately opts
 in to pruning, with all existing retrieval and fidelity requirements still
 enforced. The proxy's provider forwarding path does not prune.
 `tokenfold config show` reports the selected name and effective sources
