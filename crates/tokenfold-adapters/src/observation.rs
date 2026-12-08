@@ -676,6 +676,14 @@ pub(crate) fn prepare_sdk_request(
     } else {
         models::model_for_request(model_format, payload).map_err(|_| ProviderError::Internal)?
     };
+    if let Some(ms) = policy.deadline_ms.filter(|&ms| ms > 0) {
+        let remaining = Duration::from_millis(ms).saturating_sub(start.elapsed());
+        match token_estimator::prepare_provider_estimator(model, remaining) {
+            None => return Ok(unavailable("deadline")),
+            Some(false) => return Ok(unavailable("count_unavailable")),
+            Some(true) => {}
+        }
+    }
     let estimator = token_estimator::for_model(model);
     let original_tokens = if timed {
         if expired() {

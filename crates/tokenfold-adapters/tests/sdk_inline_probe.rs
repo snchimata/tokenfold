@@ -126,16 +126,19 @@ fn first_chat(chat: Value) -> String {
     sized_input(chat, "/messages/2/content", 8 * 1024, json_rows)
 }
 
-fn first_sample(body: &str, deadline_ms: u64) {
+fn first_sample(body: &str, deadline_ms: u64) -> (Duration, bool) {
     let wire = request("openai_chat", body, deadline_ms);
     let start = Instant::now();
     let reply = prepare_request_json(&wire).unwrap();
-    let elapsed = start.elapsed().as_micros();
+    let elapsed = start.elapsed();
     let reply = checked_reply(&reply, body);
     println!(
-        "deadline_ms={deadline_ms},first_chat_call_us={elapsed},reason={},changed={}",
-        reply["reason"], reply["changed"]
+        "deadline_ms={deadline_ms},first_chat_call_us={},reason={},changed={}",
+        elapsed.as_micros(),
+        reply["reason"],
+        reply["changed"]
     );
+    (elapsed, reply["changed"] == true)
 }
 
 fn probe(deadline_ms: u64) {
@@ -200,6 +203,16 @@ fn sdk_native_deadline_probe() {
 }
 
 #[test]
+#[ignore = "manual cold deadline gate; run alone in a fresh optimized process"]
+fn sdk_native_cold_deadline_gate() {
+    let (elapsed, _) = first_sample(&first_chat(fixture_bodies().0), 25);
+    assert!(
+        elapsed <= Duration::from_micros(27_500),
+        "cold provider request exceeded the 25 ms deadline plus 10%: {elapsed:?}"
+    );
+}
+
+#[test]
 #[ignore = "run alone in a fresh release test process to measure tokenizer startup"]
 fn sdk_native_preinitialized_deadline_probe() {
     let body = first_chat(fixture_bodies().0);
@@ -211,5 +224,9 @@ fn sdk_native_preinitialized_deadline_probe() {
         start.elapsed().as_micros()
     );
     assert_eq!(info.model.as_deref(), Some("o200k_base"));
-    first_sample(&body, 25);
+    let (_, changed) = first_sample(&body, 25);
+    assert!(
+        changed,
+        "an already initialized tokenizer must not wait for startup"
+    );
 }

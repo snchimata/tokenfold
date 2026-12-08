@@ -4,8 +4,13 @@ use super::{EstimatorInfo, TokenEstimator};
 
 pub(super) const SMOLLM2_REVISION: &str = "smollm2-135m-instruct@e682e54cd28b";
 
+static ESTIMATOR: OnceLock<Option<Smollm2>> = OnceLock::new();
+
+pub(super) fn smollm2_ready() -> bool {
+    ESTIMATOR.get().is_some_and(Option::is_some)
+}
+
 pub(super) fn smollm2() -> Option<&'static dyn TokenEstimator> {
-    static ESTIMATOR: OnceLock<Option<Smollm2>> = OnceLock::new();
     ESTIMATOR
         .get_or_init(|| {
             tokenizers::Tokenizer::from_bytes(include_bytes!(

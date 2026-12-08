@@ -8,8 +8,26 @@ use crate::report::EstimatorInfo;
 
 #[cfg(feature = "hf-tokenizer")]
 mod huggingface;
+#[cfg(any(feature = "tiktoken", feature = "hf-tokenizer"))]
+mod sdk_startup;
 #[cfg(feature = "tiktoken")]
 mod smollm2_estimate;
+
+/// Wait for the selected SDK tokenizer without running its cold initialization on the caller.
+/// `None` means the waiting budget elapsed; `Some(false)` means startup failed.
+#[doc(hidden)]
+pub fn prepare_provider_estimator(
+    model: Option<&'static ModelSpec>,
+    remaining: std::time::Duration,
+) -> Option<bool> {
+    #[cfg(any(feature = "tiktoken", feature = "hf-tokenizer"))]
+    return sdk_startup::prepare(model, remaining);
+    #[cfg(not(any(feature = "tiktoken", feature = "hf-tokenizer")))]
+    {
+        let _ = model;
+        (!remaining.is_zero()).then_some(true)
+    }
+}
 
 pub trait TokenEstimator {
     /// Estimator provenance for `CompressionReport.estimator`.
@@ -119,9 +137,12 @@ pub fn for_request_model(
 }
 
 #[cfg(feature = "tiktoken")]
+static O200K: OnceLock<Option<TiktokenEstimator>> = OnceLock::new();
+#[cfg(feature = "tiktoken")]
+static CL100K: OnceLock<Option<TiktokenEstimator>> = OnceLock::new();
+
+#[cfg(feature = "tiktoken")]
 pub(crate) fn bundled_encoding(encoding: &str) -> Option<&'static TiktokenEstimator> {
-    static O200K: OnceLock<Option<TiktokenEstimator>> = OnceLock::new();
-    static CL100K: OnceLock<Option<TiktokenEstimator>> = OnceLock::new();
     match encoding {
         "o200k_base" => O200K
             .get_or_init(|| TiktokenEstimator::o200k_base().ok())
