@@ -9,8 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokenfold_adapters::fit_request::{FitInputSpec, ProviderCounter};
 use tokenfold_adapters::select_runtime::{
-    OriginalScoringGroup, OriginalScoringRequest, QueuePolicy, RuntimeError, ScoreTicket,
-    ScorerDispatcher, SelectRuntimeConfig,
+    QueuePolicy, RuntimeError, ScoreTicket, ScorerDispatcher, SelectRuntimeConfig,
 };
 use tokenfold_core::fit::*;
 
@@ -483,10 +482,9 @@ impl FitState {
                     self.pending_count = Some((candidate_id,request.scope));
                     return Ok(serde_json::json!({"action":"count","format":request.format,"scope":request.scope,"payload":payload(request.payload)}).to_string());
                 }
-                FitAction::Score { action_id,query,groups,.. } => {
+                action @ FitAction::Score { action_id, .. } => {
                     let dispatcher = self.owner.client.dispatcher.as_ref().ok_or_else(|| error("InternalError"))?;
-                    let request = OriginalScoringRequest { query, groups:groups.into_iter().map(|g| OriginalScoringGroup { id:g.id,text:g.scoring_text }).collect() };
-                    match dispatcher.submit(request, self.session.cancellation_token(), Instant::now()+self.owner.client.timeout) {
+                    match tokenfold_adapters::sdk::submit_score_action(dispatcher, action, self.session.cancellation_token(), Instant::now()+self.owner.client.timeout) {
                         Ok(ticket) => { self.ticket = Some((action_id,ticket)); return Ok("{\"action\":\"score\"}".into()); }
                         Err(e) => reply = Some(FitReply::ScoreFailed { action_id, failure:e.score_failure().map_err(runtime_error)? }),
                     }

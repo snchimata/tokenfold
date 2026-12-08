@@ -7,6 +7,113 @@ use std::{
 use tokenfold_adapters::select_runtime::*;
 use tokenfold_core::{fit::CancellationToken, retrieval_store::hex_sha256};
 const FAKE: &str = include_str!("resident_fake.py");
+
+#[test]
+fn sdk_score_handoff_rejects_wrong_or_expired_approval_then_finishes_valid_fit() {
+    use tokenfold_adapters::sdk::submit_score_action;
+    use tokenfold_core::fit::{
+        ContextGroup, ContextRequest, EncodingCounter, FitAction, FitOptions, FitSession,
+        GroupContent, RenderedPayload, TokenCounter,
+    };
+
+    let f = Fixture::new("normal", 3000);
+    let dispatcher = f.dispatcher(2);
+    let counter = EncodingCounter::new("o200k_base").unwrap();
+    let input = || {
+        Box::new(
+            ContextRequest::new(
+                "Which result matters?".into(),
+                vec![
+                    ContextGroup {
+                        id: "required".into(),
+                        content: GroupContent::Text("Keep required context.".into()),
+                        required: true,
+                    },
+                    ContextGroup {
+                        id: "small".into(),
+                        content: GroupContent::Text("Keep the cache result.".into()),
+                        required: false,
+                    },
+                    ContextGroup {
+                        id: "large".into(),
+                        content: GroupContent::Text("Omit large irrelevant result. ".repeat(100)),
+                        required: false,
+                    },
+                ],
+            )
+            .unwrap(),
+        )
+    };
+    let options = || FitOptions {
+        target_tokens: 24,
+        allow_selection: true,
+        counter_id: counter.id().into(),
+        select: Some(dispatcher.scorer_info()),
+        ..Default::default()
+    };
+    let mut disabled = FitSession::new(
+        input(),
+        FitOptions {
+            select: None,
+            ..options()
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        disabled.drive(&counter, None).unwrap(),
+        FitAction::Done(_)
+    ));
+    let mut session = FitSession::new(input(), options()).unwrap();
+    let action = session.drive(&counter, None).unwrap();
+    let FitAction::Score { action_id, .. } = &action else {
+        panic!("expected score action");
+    };
+    let action_id = *action_id;
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut wrong = action.clone();
+    if let FitAction::Score { scorer, .. } = &mut wrong {
+        scorer.runtime_id.push_str("-wrong");
+    }
+    assert!(matches!(
+        submit_score_action(&dispatcher, wrong, session.cancellation_token(), until),
+        Err(RuntimeError::Config)
+    ));
+    assert!(matches!(
+        submit_score_action(
+            &dispatcher,
+            action.clone(),
+            session.cancellation_token(),
+            Instant::now()
+        ),
+        Err(RuntimeError::QueueTimeout)
+    ));
+    let cancelled = CancellationToken::default();
+    cancelled.cancel();
+    assert!(matches!(
+        submit_score_action(&dispatcher, action.clone(), cancelled, until),
+        Err(RuntimeError::Cancelled)
+    ));
+    assert!(f.pids().is_empty());
+    let reply = submit_score_action(&dispatcher, action, session.cancellation_token(), until)
+        .unwrap()
+        .wait()
+        .into_reply(action_id)
+        .unwrap();
+    let FitAction::Done(done) = session.drive(&counter, Some(reply)).unwrap() else {
+        panic!("the selected candidate should complete with the built-in counter");
+    };
+    assert!(done.receipt.scorer_succeeded && done.receipt.selection_applied);
+    assert_eq!(done.receipt.groups_kept, ["required", "small"]);
+    assert_eq!(done.receipt.groups_dropped, ["large"]);
+    assert_eq!(
+        done.require_met().unwrap(),
+        &RenderedPayload::Text(
+            "Which result matters?\n\nKeep required context.\n\nKeep the cache result.".into()
+        )
+    );
+    dispatcher.close();
+}
+
 struct Fixture {
     root: PathBuf,
     config: SelectRuntimeConfig,
