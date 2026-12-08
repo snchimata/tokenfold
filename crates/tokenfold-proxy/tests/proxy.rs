@@ -1467,7 +1467,7 @@ fn anchored_provider_replay_keeps_automatic_lineage_across_restart() {
 
     let root = unique_temp_path("automatic-provider-lineage");
     let path = root.join("ledger.json");
-    let (upstream, received) = spawn_echo_upstream_for(5);
+    let (upstream, received) = spawn_echo_upstream_for(8);
     let mut input = chat_with_one_tool_result();
     input["model"] = "gpt-4o".into();
     let first_call = "call_0123456789abcdef012345";
@@ -1485,8 +1485,15 @@ fn anchored_provider_replay_keeps_automatic_lineage_across_restart() {
         if let Some(value) = principal {
             request = request.header("Authorization", value);
         }
-        assert_eq!(request.send(raw.as_bytes()).unwrap().status(), 200);
-        String::from_utf8(received.lock().unwrap().clone()).unwrap()
+        let response = request.send(raw.as_bytes()).unwrap();
+        assert_eq!(response.status(), 200);
+        (
+            String::from_utf8(received.lock().unwrap().clone()).unwrap(),
+            response.headers()["x-tokenfold-feature-digest"]
+                .to_str()
+                .unwrap()
+                .to_owned(),
+        )
     };
     let boot = |representation| {
         ProxyProcess::start(
@@ -1503,8 +1510,14 @@ fn anchored_provider_replay_keeps_automatic_lineage_across_restart() {
         )
     };
     let first = boot("json");
-    let committed = submit(&first, &raw, Some(auth));
+    let (committed, first_digest) = submit(&first, &raw, Some(auth));
     assert_ne!(committed, raw, "first request must exercise optional work");
+    let baseline_auth = "Bearer synthetic-first-baseline";
+    assert_eq!(
+        submit(&first, &committed, Some(baseline_auth)).0,
+        committed,
+        "a first already-compact result needs no rewrite"
+    );
     let snapshot = std::fs::read_to_string(&path).unwrap();
     assert!(
         !snapshot.contains(auth)
@@ -1515,24 +1528,38 @@ fn anchored_provider_replay_keeps_automatic_lineage_across_restart() {
 
     let second = boot("folded");
     assert_eq!(
-        submit(&second, &committed, Some(auth)),
+        submit(&second, &committed, Some(auth)).0,
         committed,
         "same conversation refolded its committed result"
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), snapshot);
+    let (rederived, replay_digest) = submit(&second, &raw, Some(auth));
+    assert!(
+        rederived == committed,
+        "a raw replay must rederive the prefix using the original policy"
+    );
+    assert_eq!(
+        replay_digest, first_digest,
+        "the receipt must fingerprint the effective pinned policy"
+    );
+    assert_eq!(
+        submit(&second, &committed, Some(baseline_auth)).0,
+        committed,
+        "the policy also pins when the first accepted result needed no rewrite"
+    );
     assert_ne!(
-        submit(&second, &committed, Some("Bearer synthetic-principal-two")),
+        submit(&second, &committed, Some("Bearer synthetic-principal-two")).0,
         committed,
         "different credential borrowed a commitment"
     );
     let other = committed.replace(first_call, other_call);
     assert_ne!(
-        submit(&second, &other, Some(auth)),
+        submit(&second, &other, Some(auth)).0,
         other,
         "different tool anchor borrowed a commitment"
     );
     assert_ne!(
-        submit(&second, &committed, None),
+        submit(&second, &committed, None).0,
         committed,
         "anonymous request borrowed a commitment"
     );

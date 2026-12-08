@@ -858,9 +858,10 @@ this with `frozen_prefix_messages` when the caller knows the prefix boundary.
 Set `--observation-ledger-path <host-owned-file>` to retain explicit session
 commitments across restarts. `--observations` is only needed to opt into upstream
 lossless observation forwarding, not to use local compression sessions. The
-default remains in-memory. The snapshot contains
-only SHA-256 session/content fingerprints and expiry metadata, never raw session IDs or
-observation text. The host must protect this file and its directory with service-account
+default remains in-memory. The snapshot contains SHA-256 session/content
+fingerprints, expiry metadata and, for lossless upstream observations, the
+pinned compression settings. It never contains raw session IDs or observation
+text. The host must protect this file and its directory with service-account
 permissions. One proxy owns an OS file lock for its lifetime; simultaneous owners refuse
 startup rather than overwrite each other's commitments.
 
@@ -883,8 +884,14 @@ upstream route and model, and a usable provider conversation ID or first visible
 assistant tool-call ID. A changing `previous_response_id` alone is not a lineage.
 Ambiguous envelopes, anonymous requests, and unsupported credentials do not gain
 inferred session state. Scope includes the outbound credential and account
-headers, but the ledger stores only fingerprints. This does not pin a policy or
-verify provider cache hits. Count and observe calls never publish commitments.
+headers; neither is written to the ledger. A recognized lossless session pins
+its first accepted observation policy, including representation and preset,
+so the original input can be reprocessed with the same settings after restart.
+Current deadlines and stricter host protections still apply. Count requests may
+reuse a pin but never create or renew one; provider observe calls do not publish
+commitments. Older digest-only snapshots remain readable but cannot reconstruct a
+historical policy. This does not verify provider cache hits or freeze future
+engine versions. Reversible forwarding retains its separate storage admission.
 
 ### Explicit context selection (experimental)
 

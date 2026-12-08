@@ -60,7 +60,7 @@ use tokenfold_core::{
     TokenFoldError,
 };
 
-use crate::session::SessionLedger;
+use crate::session::{ObservationPin, SessionLedger};
 use crate::tools::{
     RETRIEVE_TOOL_NAME, catalog_declares_retrieve, is_retrieve_name, retrieve_tool,
 };
@@ -358,6 +358,7 @@ pub fn compress_local_in_session(
             parsed: None,
             gemini_model: None,
             sdk: None,
+            pin: None,
         },
     )?;
     // observe_since already checked the deadline before a successful session
@@ -529,9 +530,143 @@ pub fn compress_observations_in_session_since(
             parsed: None,
             gemini_model: None,
             sdk: None,
+            pin: None,
         },
     )
     .map(|(outcome, _)| outcome)
+}
+
+/// Prepare a lossless observation under the session's first accepted policy.
+/// A preview may read a pin but cannot establish or renew one.
+#[doc(hidden)]
+pub fn compress_observations_with_pin_since(
+    format: AdapterFormat,
+    payload: &[u8],
+    policy: &ObservationPolicy,
+    compression: &CompressionPolicy,
+    session: Option<(&SessionLedger, Option<&str>)>,
+    start: Instant,
+) -> Result<(ObservationOutcome, Option<(String, usize)>), TokenFoldError> {
+    let Some((ledger, Some(id))) = session.filter(|_| policy.enabled) else {
+        return compress_observations_in_session_since(
+            format,
+            payload,
+            policy,
+            compression,
+            session,
+            start,
+        )
+        .map(|outcome| (outcome, None));
+    };
+    let expired = || deadline_elapsed(compression, start);
+    let timed = compression.deadline_ms.is_some();
+    let deadline = timed.then_some(&expired as &dyn Fn() -> bool);
+    let Some(existing) = ledger.observation_pin(id, Instant::now(), deadline) else {
+        return Ok((
+            ObservationOutcome {
+                bytes: payload.to_vec(),
+                compressed_results: 0,
+                original_bytes: payload.len(),
+                compressed_bytes: payload.len(),
+                disposition: if expired() {
+                    Disposition::Deadline
+                } else {
+                    Disposition::KeptBaseline {
+                        reason: "observation pin unavailable".into(),
+                    }
+                },
+            },
+            None,
+        ));
+    };
+    let new_pin = existing.is_none();
+    let pin = existing.unwrap_or_else(|| {
+        let mut disabled = compression.disabled.clone();
+        disabled.sort_unstable();
+        disabled.dedup();
+        ObservationPin {
+            preset: compression.preset,
+            representation: compression.representation,
+            target_tokens: compression.target_tokens,
+            reserve_output_tokens: compression.reserve_output_tokens,
+            thresholds: compression.thresholds,
+            roles: compression.role_policy,
+            disabled,
+            min_content_bytes: policy.min_content_tokens,
+        }
+    });
+    let mut effective = compression.clone();
+    effective.preset = pin.preset;
+    effective.representation = pin.representation;
+    effective.target_tokens = pin.target_tokens;
+    effective.reserve_output_tokens = effective
+        .reserve_output_tokens
+        .max(pin.reserve_output_tokens);
+    effective.thresholds.min_unit_tokens = effective
+        .thresholds
+        .min_unit_tokens
+        .max(pin.thresholds.min_unit_tokens);
+    effective.thresholds.min_lossy_tokens = effective
+        .thresholds
+        .min_lossy_tokens
+        .max(pin.thresholds.min_lossy_tokens);
+    effective.thresholds.min_items = effective.thresholds.min_items.max(pin.thresholds.min_items);
+    effective.thresholds.shell_lossy_min_chars = effective
+        .thresholds
+        .shell_lossy_min_chars
+        .max(pin.thresholds.shell_lossy_min_chars);
+    // A previous policy is not permission to re-enable a now-forbidden rewrite.
+    effective.role_policy.compress_system &= pin.roles.compress_system;
+    effective.role_policy.compress_user_messages &= pin.roles.compress_user_messages;
+    effective.role_policy.frozen_prefix_messages = effective
+        .role_policy
+        .frozen_prefix_messages
+        .max(pin.roles.frozen_prefix_messages);
+    for disabled in &pin.disabled {
+        if !effective.disabled.contains(disabled) {
+            effective.disabled.push(disabled.clone())
+        }
+    }
+    let observation = ObservationPolicy {
+        enabled: policy.enabled,
+        min_content_tokens: policy.min_content_tokens.max(pin.min_content_bytes),
+    };
+    let (outcome, _) = observe_since(
+        format,
+        payload,
+        &observation,
+        &effective,
+        session,
+        ObservationScope {
+            start,
+            receipts: &mut UnitReceipts::default(),
+            known_baseline: None,
+            parsed: None,
+            gemini_model: None,
+            sdk: None,
+            pin: Some(&pin),
+        },
+    )?;
+    if new_pin
+        && !compression.is_preview()
+        && matches!(
+            outcome.disposition,
+            Disposition::NoEligibleResult | Disposition::KeptBaseline { .. }
+        )
+    {
+        // A first valid baseline can still be part of the provider's cached prefix.
+        // Pin it without inventing output fingerprints; a conflicting first writer wins.
+        let headroom = |margin| deadline_elapsed_with_headroom(compression, start, margin);
+        let _ = ledger.commit_pinned(
+            Some(id),
+            &[],
+            &pin,
+            Instant::now(),
+            timed.then_some(&headroom as &dyn Fn(Duration) -> bool),
+        );
+    }
+    let digest = tokenfold_core::features::snapshot(&effective).feature_digest;
+    Ok((outcome, Some((digest, observation.min_content_tokens))))
 }
 
 /// Like [`compress_observations_in_session`], but also measures selected wire spans for a receipt.
@@ -604,6 +739,7 @@ fn observe_with_receipts(
             parsed: None,
             gemini_model,
             sdk: None,
+            pin: None,
         },
     )?;
     if !outcome.disposition.is_compressed() {
@@ -894,6 +1030,7 @@ fn prepare_provider_request(
             parsed: Some(wire),
             gemini_model: None,
             sdk: sdk.as_mut(),
+            pin: None,
         },
     )
     .map_err(|_| ProviderError::Internal)?;
@@ -1055,6 +1192,7 @@ struct ObservationScope<'a, 'policy> {
     parsed: Option<Value>,
     gemini_model: Option<&'a str>,
     sdk: Option<&'a mut SdkTools<'policy>>,
+    pin: Option<&'a ObservationPin>,
 }
 
 fn observe_since(
@@ -1070,6 +1208,7 @@ fn observe_since(
         parsed,
         gemini_model,
         mut sdk,
+        pin,
     }: ObservationScope<'_, '_>,
 ) -> Result<(ObservationOutcome, Option<usize>), TokenFoldError> {
     let expired = || deadline_elapsed(compression, start);
@@ -1411,7 +1550,19 @@ fn observe_since(
                 if expired() {
                     return Ok(keep(Disposition::Deadline));
                 }
-                if timed {
+                if let Some(pin) = pin {
+                    let headroom =
+                        |margin| deadline_elapsed_with_headroom(compression, start, margin);
+                    if !ledger.commit_pinned(
+                        Some(id),
+                        &contents,
+                        pin,
+                        Instant::now(),
+                        timed.then_some(&headroom as &dyn Fn(Duration) -> bool),
+                    ) {
+                        return Ok(unverified_session());
+                    }
+                } else if timed {
                     if !ledger.commit_until(Some(id), &contents, Instant::now(), &|headroom| {
                         deadline_elapsed_with_headroom(compression, start, headroom)
                     }) {

@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 use tokenfold_adapters::observation::{
-    Disposition, OBSERVATION_POLICY_REVISION, compress_observations_in_session_since,
+    Disposition, OBSERVATION_POLICY_REVISION, compress_observations_with_pin_since,
     plan_reversible_forwarding_in_session,
 };
 use tokenfold_adapters::session::{SessionLedger, provider_lineage_anchor};
@@ -827,6 +827,7 @@ fn host_feature_digest(config: &ProxyConfig) -> String {
         Some(AdapterFormat::OpenAiChat),
         false,
         false,
+        None,
     )
 }
 
@@ -837,8 +838,10 @@ fn forwarding_feature_digest(
     adapter: Option<AdapterFormat>,
     bypassed: bool,
     storage_requested: bool,
+    effective_observation: Option<(&str, usize)>,
 ) -> String {
     let reversible = config.reversible_forwarding && storage_requested && !config.observe;
+    let effective_observation = effective_observation.filter(|_| !reversible);
     let (mode, observation) = if !config.compress {
         ("disabled", None)
     } else if bypassed {
@@ -856,7 +859,13 @@ fn forwarding_feature_digest(
             } else {
                 "observation"
             },
-            Some((revision, config.observations.min_content_tokens)),
+            Some((
+                revision,
+                effective_observation
+                    .map_or(config.observations.min_content_tokens, |(_, threshold)| {
+                        threshold
+                    }),
+            )),
         )
     } else if legacy_input_format(adapter).is_some() {
         ("compression", None)
@@ -875,7 +884,9 @@ fn forwarding_feature_digest(
     let policy = builder
         .build()
         .expect("the proxy validates its host compressor controls at startup");
-    let digest = tokenfold_core::features::snapshot(&policy).feature_digest;
+    let digest = effective_observation
+        .map(|(digest, _)| digest.to_owned())
+        .unwrap_or_else(|| tokenfold_core::features::snapshot(&policy).feature_digest);
     // This describes the route's admitted policy, not runtime switches based on body or outcome.
     let snapshot = serde_json::to_vec(&(
         if config.observe {
@@ -1276,6 +1287,7 @@ fn handle_passthrough(
     let mut report: Option<CompressionReport> = None;
     let mut transform_micros: Option<u64> = None;
     let mut observation: Option<ObservationRun> = None;
+    let mut effective_observation = None;
     let mut observation_redacted = false;
     let mut compression_panicked = false;
     if invalid_json || inspection_timed_out {
@@ -1388,7 +1400,7 @@ fn handle_passthrough(
                     .filter(|_| !config.observe)
                     .map(|id| (&config.sessions, Some(id)));
                 let outcome = recover_compression(config, || {
-                    compress_observations_in_session_since(
+                    compress_observations_with_pin_since(
                         format,
                         &forward_body,
                         &config.observations,
@@ -1396,12 +1408,21 @@ fn handle_passthrough(
                         session,
                         started,
                     )
+                })
+                .map(|result| {
+                    result.map(|(outcome, effective)| {
+                        effective_observation = effective;
+                        outcome
+                    })
                 });
                 transform_micros = Some(started.elapsed().as_micros() as u64);
                 match outcome {
                     Some(Ok(outcome)) if outcome.disposition.is_compressed() => {
                         observation = Some(ObservationRun {
-                            min_content_tokens: config.observations.min_content_tokens,
+                            min_content_tokens: effective_observation.as_ref().map_or(
+                                config.observations.min_content_tokens,
+                                |(_, threshold)| *threshold,
+                            ),
                             original_bytes: outcome.original_bytes,
                             compressed_bytes: outcome.compressed_bytes,
                         });
@@ -1546,6 +1567,9 @@ fn handle_passthrough(
         adapter,
         bypassed,
         (!count_only || config.reversible_forwarding) && original_storage_requested(headers),
+        effective_observation
+            .as_ref()
+            .map(|(digest, threshold)| (digest.as_str(), *threshold)),
     );
     if let Some(report) = &mut report {
         report.feature_digest = Some(feature_digest.clone());

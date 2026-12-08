@@ -14,7 +14,7 @@ use crate::token_estimator::TokenEstimator;
 pub const MIN_LOSSY_TTL_SECONDS: u64 = 86_400;
 
 /// Policy for the provider unit adapter. Role opt-ins never authorize changes to assistant text.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct RolePolicy {
     pub compress_user_messages: bool,
@@ -24,7 +24,7 @@ pub struct RolePolicy {
 }
 
 /// Optional size gates. Zero leaves that gate disabled.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct SizeThresholds {
     pub min_unit_tokens: usize,
@@ -145,7 +145,8 @@ pub struct CompressionPolicy {
     pub(crate) preview: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Preset {
     Conservative,
     Balanced,

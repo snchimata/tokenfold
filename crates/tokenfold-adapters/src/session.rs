@@ -37,6 +37,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokenfold_core::retrieval_store::{hex_sha256, hex_sha256_checked};
 use tokenfold_core::transforms::json::write_json_to_limited_checked;
+use tokenfold_core::{
+    Preset, Representation,
+    budget::{RolePolicy, SizeThresholds},
+};
 
 use crate::AdapterFormat;
 use serde_json::Value;
@@ -134,12 +138,27 @@ pub enum SessionTrust {
     Trusted,
 }
 
+/// Portable lossless observation settings, never caller IDs, request bodies, secrets or paths.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ObservationPin {
+    pub(crate) preset: Preset,
+    pub(crate) representation: Option<Representation>,
+    pub(crate) target_tokens: Option<usize>,
+    pub(crate) reserve_output_tokens: usize,
+    pub(crate) thresholds: SizeThresholds,
+    pub(crate) roles: RolePolicy,
+    pub(crate) disabled: Vec<String>,
+    pub(crate) min_content_bytes: usize,
+}
+
 #[derive(Debug, Default)]
 struct State {
     /// SHA-256 session key -> the digests this session has already been sent.
     committed: HashMap<String, BTreeSet<String>>,
     /// SHA-256 session key -> when it was last written, for the TTL sweep.
     last_seen: HashMap<String, Instant>,
+    pins: HashMap<String, ObservationPin>,
     persistence_failed: bool,
 }
 
@@ -236,7 +255,7 @@ impl SessionLedger {
     /// that has never been seen is created here; that is what makes the *next*
     /// request `Trusted`.
     pub fn commit(&self, session_id: Option<&str>, emitted: &[String], now: Instant) {
-        self.commit_inner(session_id, emitted, now, None);
+        self.commit_inner(session_id, emitted, now, None, None);
     }
 
     // Checks the deadline before publication. Individual filesystem calls are synchronous.
@@ -247,7 +266,47 @@ impl SessionLedger {
         now: Instant,
         expires_with_headroom: &dyn Fn(Duration) -> bool,
     ) -> bool {
-        self.commit_inner(session_id, emitted, now, Some(expires_with_headroom))
+        self.commit_inner(session_id, emitted, now, Some(expires_with_headroom), None)
+    }
+
+    /// Read a live pin without renewing its lifetime. None is an unavailable read,
+    /// distinct from an available ledger that has not pinned this session yet.
+    pub(crate) fn observation_pin(
+        &self,
+        id: &str,
+        now: Instant,
+        expired: Option<&dyn Fn() -> bool>,
+    ) -> Option<Option<ObservationPin>> {
+        let Some(id) = session_key(Some(id)) else {
+            return Some(None);
+        };
+        let state = if let Some(expired) = expired {
+            if expired() {
+                return None;
+            }
+            self.state.try_lock().ok()?
+        } else {
+            self.state.lock().ok()?
+        };
+        if state.persistence_failed || expired.is_some_and(|expired| expired()) {
+            return None;
+        }
+        Some(
+            self.live_digests(&state, &id, now)
+                .and_then(|_| state.pins.get(&id))
+                .cloned(),
+        )
+    }
+
+    pub(crate) fn commit_pinned(
+        &self,
+        session_id: Option<&str>,
+        emitted: &[String],
+        pin: &ObservationPin,
+        now: Instant,
+        deadline: Option<&dyn Fn(Duration) -> bool>,
+    ) -> bool {
+        self.commit_inner(session_id, emitted, now, deadline, Some(pin))
     }
 
     fn commit_inner(
@@ -256,6 +315,7 @@ impl SessionLedger {
         emitted: &[String],
         now: Instant,
         deadline: Option<&dyn Fn(Duration) -> bool>,
+        proposal: Option<&ObservationPin>,
     ) -> bool {
         let expires_with_headroom = |headroom| deadline.is_some_and(|check| check(headroom));
         let expired = || expires_with_headroom(Duration::ZERO);
@@ -285,7 +345,13 @@ impl SessionLedger {
                 oldest = Some((key, time));
             }
         }
-        if state.persistence_failed || emitted.is_empty() || self.max_sessions == 0 {
+        if state.persistence_failed && proposal.is_some() {
+            return false;
+        }
+        if state.persistence_failed
+            || (emitted.is_empty() && proposal.is_none())
+            || self.max_sessions == 0
+        {
             if expired() {
                 return false;
             }
@@ -293,6 +359,19 @@ impl SessionLedger {
             return true;
         }
         let existing = self.live_digests(&state, &id, now);
+        let live_pin = existing.and_then(|_| state.pins.get(&id));
+        if let (Some(current), Some(proposed)) = (live_pin, proposal)
+            && current != proposed
+        {
+            // Another request established the policy after this request read its pin.
+            return false;
+        }
+        // A no-op replay of a known digest-only session must not migrate its
+        // snapshot or refresh its TTL. It can pin on its next actual rewrite.
+        if emitted.is_empty() && existing.is_some() {
+            return true;
+        }
+        let pin = live_pin.or(proposal).cloned();
         let mut digests = existing.cloned().unwrap_or_default();
         let evicted = if existing.is_none()
             && state.committed.len().saturating_sub(stale.len()) >= self.max_sessions
@@ -323,6 +402,7 @@ impl SessionLedger {
                 id: &id,
                 digests: &digests,
                 evicted: evicted.as_deref(),
+                pin: pin.as_ref(),
             };
             match persistence.save(&state, self.ttl, now, Some(update), &expires_with_headroom) {
                 Ok(true) => {}
@@ -330,8 +410,9 @@ impl SessionLedger {
                 Err(_) => {
                     state.committed.clear();
                     state.last_seen.clear();
+                    state.pins.clear();
                     state.persistence_failed = true;
-                    return !expired();
+                    return proposal.is_none() && !expired();
                 }
             }
         }
@@ -339,6 +420,9 @@ impl SessionLedger {
             stale.push(evicted);
         }
         Self::forget(&mut state, stale);
+        if let Some(pin) = pin {
+            state.pins.insert(id.clone(), pin);
+        }
         state.committed.insert(id.clone(), digests);
         state.last_seen.insert(id, now);
         true
@@ -374,6 +458,7 @@ impl SessionLedger {
         for id in ids {
             state.committed.remove(&id);
             state.last_seen.remove(&id);
+            state.pins.remove(&id);
         }
     }
 
@@ -414,18 +499,20 @@ impl Drop for Persistence {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Snapshot<D = BTreeSet<String>> {
+struct Snapshot<D = BTreeSet<String>, P = ObservationPin> {
     schema_version: u32,
     written_at_ms: u64,
-    sessions: BTreeMap<String, PersistedSession<D>>,
+    sessions: BTreeMap<String, PersistedSession<D, P>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PersistedSession<D> {
+struct PersistedSession<D, P> {
     committed_at_ms: u64,
     expires_at_ms: u64,
     digests: D,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pin: Option<P>,
 }
 
 #[derive(Clone, Copy)]
@@ -433,19 +520,22 @@ struct SnapshotUpdate<'a> {
     id: &'a str,
     digests: &'a BTreeSet<String>,
     evicted: Option<&'a str>,
+    pin: Option<&'a ObservationPin>,
 }
 
-fn snapshot_session(
-    digests: &BTreeSet<String>,
+fn snapshot_session<'a>(
+    digests: &'a BTreeSet<String>,
+    pin: Option<&'a ObservationPin>,
     ttl: Duration,
     age: Duration,
     wall: u64,
-) -> PersistedSession<&BTreeSet<String>> {
+) -> PersistedSession<&'a BTreeSet<String>, &'a ObservationPin> {
     PersistedSession {
         committed_at_ms: wall.saturating_sub(age.as_millis().min(u64::MAX as u128) as u64),
         expires_at_ms: wall
             .saturating_add(ttl.saturating_sub(age).as_millis().min(u64::MAX as u128) as u64),
         digests,
+        pin,
     }
 }
 
@@ -499,7 +589,7 @@ impl Persistence {
         }
         let snapshot: Snapshot = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         let wall = unix_ms()?;
-        if snapshot.schema_version != 1
+        if !matches!(snapshot.schema_version, 1 | 2)
             || snapshot.written_at_ms > wall
             || snapshot.sessions.len() > max_sessions
         {
@@ -509,11 +599,21 @@ impl Persistence {
         let mut state = State::default();
         for (id, session) in snapshot.sessions {
             if !valid_hash(&id)
-                || session.digests.is_empty()
+                || (session.digests.is_empty() && session.pin.is_none())
                 || session.digests.len() > MAX_COMMITMENTS
                 || session.digests.iter().any(|hash| !valid_hash(hash))
             {
                 return Err("invalid observation snapshot fingerprints".into());
+            }
+            if session.pin.as_ref().is_some_and(|pin| {
+                snapshot.schema_version != 2
+                    || pin.disabled.len() > 256
+                    || pin
+                        .disabled
+                        .iter()
+                        .any(|id| tokenfold_core::modes::validate_compressor_id(id, true).is_err())
+            }) {
+                return Err("invalid observation policy pin".into());
             }
             if session.committed_at_ms > snapshot.written_at_ms
                 || session.expires_at_ms < session.committed_at_ms
@@ -532,6 +632,9 @@ impl Persistence {
                 .checked_sub(ttl.saturating_sub(remaining))
                 .ok_or("invalid snapshot lifetime")?;
             state.last_seen.insert(id.clone(), last);
+            if let Some(pin) = session.pin {
+                state.pins.insert(id.clone(), pin);
+            }
             state.committed.insert(id, session.digests);
         }
         Ok(state)
@@ -559,17 +662,24 @@ impl Persistence {
             if age <= ttl
                 && !update.is_some_and(|new| new.id == id || new.evicted == Some(id.as_str()))
             {
-                sessions.insert(id.clone(), snapshot_session(digests, ttl, age, wall));
+                sessions.insert(
+                    id.clone(),
+                    snapshot_session(digests, state.pins.get(id), ttl, age, wall),
+                );
             }
         }
         if let Some(new) = update {
             sessions.insert(
                 new.id.into(),
-                snapshot_session(new.digests, ttl, Duration::ZERO, wall),
+                snapshot_session(new.digests, new.pin, ttl, Duration::ZERO, wall),
             );
         }
         let snapshot = Snapshot {
-            schema_version: 1,
+            schema_version: if sessions.values().any(|session| session.pin.is_some()) {
+                2
+            } else {
+                1
+            },
             written_at_ms: wall,
             sessions,
         };
@@ -630,6 +740,41 @@ impl Persistence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_observation_pin_wins_and_is_evicted_with_its_commitments() {
+        let ledger = SessionLedger::new(Duration::from_secs(60), 1);
+        let now = Instant::now();
+        let pin = ObservationPin {
+            preset: Preset::Balanced,
+            representation: Some(Representation::Json),
+            target_tokens: None,
+            reserve_output_tokens: 0,
+            thresholds: SizeThresholds::default(),
+            roles: RolePolicy::default(),
+            disabled: Vec::new(),
+            min_content_bytes: 0,
+        };
+        let competitor = ObservationPin {
+            representation: Some(Representation::Folded),
+            ..pin.clone()
+        };
+        assert_eq!(ledger.observation_pin("one", now, None), Some(None));
+        assert!(!ledger.commit_pinned(Some("one"), &[], &competitor, now, Some(&|_| true)));
+        assert_eq!(ledger.observation_pin("one", now, None), Some(None));
+        assert!(ledger.commit_pinned(Some("one"), &["verified".into()], &pin, now, None));
+        assert!(!ledger.commit_pinned(Some("one"), &["loser".into()], &competitor, now, None));
+        assert_eq!(ledger.observation_pin("one", now, None), Some(Some(pin)));
+        assert!(ledger.is_committed(Some("one"), "verified", now));
+        assert!(!ledger.is_committed(Some("one"), "loser", now));
+        assert!(ledger.commit_pinned(Some("two"), &[], &competitor, now, None));
+        assert_eq!(ledger.observation_pin("one", now, None), Some(None));
+        assert_eq!(
+            ledger.observation_pin("two", now, None),
+            Some(Some(competitor))
+        );
+        assert!(!ledger.is_committed(Some("one"), "verified", now));
+    }
 
     #[test]
     fn provider_lineage_uses_conversation_or_the_first_visible_tool_call() {
