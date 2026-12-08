@@ -318,6 +318,9 @@ compression and unit counts, even when the reserve is off. Approximate
 models and overrides with `is_exact = false` are reported as estimates.
 Provider envelopes without an unambiguous registered model also report a
 local fallback estimate; it cannot satisfy a required exact target.
+For an estimated count, a requested budget reports `best_effort` rather than
+`met`, even below the target. A reserve that leaves no input budget still
+reports `unreachable`.
 These counts describe the serialized input, not provider framing or billing.
 
 The explicit Rust Gemini GenerateContent adapter can take the model ID from

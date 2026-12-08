@@ -183,7 +183,12 @@ pub fn commit_provider_candidate(output: &mut CompressionOutput, bytes: Vec<u8>,
     report.status = Status::Compressed;
     if let Some(budget) = &mut report.budget {
         budget.achieved_tokens = tokens;
-        budget.status = budget_status(budget.target_tokens, budget.protected_floor, tokens);
+        budget.status = budget_status(
+            budget.target_tokens,
+            budget.protected_floor,
+            tokens,
+            report.estimator.is_exact,
+        );
     }
     output.bytes = bytes;
 }
@@ -699,8 +704,12 @@ fn apply_output_encoding(
         });
         if let Some(budget) = &mut output.report.budget {
             budget.achieved_tokens = tokens_after;
-            budget.status =
-                budget_status(budget.target_tokens, budget.protected_floor, tokens_after);
+            budget.status = budget_status(
+                budget.target_tokens,
+                budget.protected_floor,
+                tokens_after,
+                output.report.estimator.is_exact,
+            );
         }
     } else {
         output.report.output_encoding = if format == InputFormat::Json {
@@ -712,9 +721,15 @@ fn apply_output_encoding(
     Ok(())
 }
 
-fn budget_status(target: Option<usize>, floor: usize, achieved: usize) -> BudgetStatus {
+pub(crate) fn budget_status(
+    target: Option<usize>,
+    floor: usize,
+    achieved: usize,
+    exact: bool,
+) -> BudgetStatus {
     match target {
         None => BudgetStatus::NotRequested,
+        Some(_) if !exact => BudgetStatus::BestEffort,
         Some(target) if target < floor => BudgetStatus::Unreachable,
         Some(target) if achieved <= target => BudgetStatus::Met,
         Some(_) => BudgetStatus::BestEffort,
@@ -869,9 +884,20 @@ fn apply_transforms(
         floor
     };
     let mut current_tokens = tokens_after;
+    let budget_report = |achieved_tokens, exact| BudgetReport {
+        status: if reserve_exhausts_context {
+            BudgetStatus::Unreachable
+        } else {
+            budget_status(target, floor, achieved_tokens, exact)
+        },
+        target_tokens: target,
+        protected_floor: floor,
+        achieved_tokens,
+    };
 
     if let Some(t) = target
         && t < floor
+        && (estimator_info.is_exact || reserve_exhausts_context)
     {
         warnings.push(Warning {
             code: WarningCode::UnreachableTarget,
@@ -901,12 +927,7 @@ fn apply_transforms(
             transform_reports,
             warnings,
         );
-        report.budget = Some(BudgetReport {
-            status: budget_status(target, floor, current_tokens),
-            target_tokens: target,
-            protected_floor: floor,
-            achieved_tokens: current_tokens,
-        });
+        report.budget = Some(budget_report(current_tokens, report.estimator.is_exact));
         report.retrieval = retrieval;
         return Ok(CompressionOutput { bytes, report });
     }
@@ -1144,12 +1165,7 @@ fn apply_transforms(
         transform_reports,
         warnings,
     );
-    report.budget = Some(BudgetReport {
-        status: budget_status(target, floor, current_tokens),
-        target_tokens: target,
-        protected_floor: floor,
-        achieved_tokens: current_tokens,
-    });
+    report.budget = Some(budget_report(current_tokens, report.estimator.is_exact));
     // The `quality` presence rule: `None` iff no lossy transform ran, `Some` with a
     // `validated_ratio_band: None` / metrics-absent body when one did but no fidelity-gate data
     // was baked in at build time. Phase 1 is exactly that second case — there is no baked gate

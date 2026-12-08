@@ -3,8 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::report::{
-    BudgetReport, BudgetStatus, BypassReport, CompressionReport, EstimatorInfo, SupportMode,
-    UnitReport,
+    BudgetReport, BypassReport, CompressionReport, EstimatorInfo, SupportMode, UnitReport,
 };
 use crate::{
     CompressionInput, CompressionOutput, CompressionPolicy, Fidelity, InputFormat, Representation,
@@ -623,22 +622,21 @@ fn baseline_receipt(
         reason: reason.into(),
         source: "sdk".into(),
     });
+    // Providers may rewrite tool spans; zero is a conservative lower bound in optimize.
+    let floor = if mode == SupportMode::Optimize {
+        0
+    } else {
+        tokens
+    };
     report.budget = Some(BudgetReport {
-        status: match policy.target_tokens {
-            Some(target) if target < tokens && mode == SupportMode::Optimize => {
-                BudgetStatus::BestEffort
-            }
-            Some(target) if target < tokens => BudgetStatus::Unreachable,
-            Some(_) => BudgetStatus::Met,
-            None => BudgetStatus::NotRequested,
-        },
+        status: crate::pipeline::budget_status(
+            policy.target_tokens,
+            floor,
+            tokens,
+            report.estimator.is_exact,
+        ),
         target_tokens: policy.target_tokens,
-        // Providers may rewrite tool spans; zero is a conservative lower bound in optimize.
-        protected_floor: if mode == SupportMode::Optimize {
-            0
-        } else {
-            tokens
-        },
+        protected_floor: floor,
         achieved_tokens: tokens,
     });
     report

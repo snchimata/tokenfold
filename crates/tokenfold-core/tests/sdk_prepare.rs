@@ -332,6 +332,35 @@ fn strict_options_and_hard_target_fail_without_receipt_payload_leaks() {
 }
 
 #[test]
+fn an_estimate_never_produces_a_met_sdk_budget_receipt() {
+    let raw = r#"{"model":"claude-sonnet-test","messages":[{"role":"user","content":"hello"}]}"#;
+    for mode in ["optimize", "observe", "passthrough"] {
+        for required in [false, true] {
+            let reply = run(&serde_json::json!({
+                "input":{"kind":"text","text":raw},
+                "options":{"mode":mode,"target_tokens":4096,"require_target":required}
+            })
+            .to_string());
+            let receipt = if required {
+                assert_eq!(reply["error"]["code"], "unknown");
+                assert!(reply.get("output").is_none());
+                &reply["error"]["receipt"]
+            } else {
+                assert_eq!(reply["budget_status"], "unknown");
+                &reply["receipt"]
+            };
+            assert_eq!(receipt["estimator"]["is_exact"], false);
+            let budget = &receipt["budget"];
+            assert!(budget["achieved_tokens"].as_u64().unwrap() < 4096);
+            assert_eq!(
+                budget["status"], "best_effort",
+                "mode={mode}, required={required}"
+            );
+        }
+    }
+}
+
+#[test]
 fn observe_projects_savings_without_releasing_projected_bytes_or_claiming_actual_savings() {
     let raw = "{ \"items\" : [ 1, 2, 3, 4 ] }";
     let call = |options: serde_json::Value| {

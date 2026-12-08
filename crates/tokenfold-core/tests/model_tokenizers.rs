@@ -64,6 +64,24 @@ fn calibration_holdout() -> Vec<(&'static str, String, usize)> {
 }
 
 #[test]
+fn an_exhausted_model_reserve_is_unreachable_even_with_an_estimator() {
+    let payload = br#"{"model":"claude-sonnet-4-6","system":"keep","messages":[]}"#;
+    let policy = CompressionPolicy::builder()
+        .reserve_output_tokens(1_000_000)
+        .build()
+        .unwrap();
+    let output = compress(CompressionInput::anthropic_json(payload), &policy).unwrap();
+    assert!(!output.report.estimator.is_exact);
+    let budget = output.report.budget.unwrap();
+    assert_eq!(budget.target_tokens, Some(0));
+    assert_eq!(
+        budget.status,
+        tokenfold_core::report::BudgetStatus::Unreachable
+    );
+    assert_eq!(output.bytes, payload);
+}
+
+#[test]
 fn registry_and_compression_report_the_actual_smollm2_count_basis() {
     let model = model_for_id(ModelProvider::OpenAi, MODEL_ID)
         .unwrap()

@@ -719,8 +719,8 @@ max_output_tokens = 32
     .unwrap();
     let counter = TiktokenEstimator::cl100k_base().unwrap();
     for (model, explicit, expected, status) in [
-        ("local-chat", Some(80), Some(6), "unreachable"),
-        ("local-chat", Some(4), Some(4), "unreachable"),
+        ("local-chat", Some(80), Some(6), "best_effort"),
+        ("local-chat", Some(4), Some(4), "best_effort"),
         ("local-chat-missing", None, None, "not_requested"),
     ] {
         std::fs::write(&input, serde_json::json!({
@@ -2510,6 +2510,7 @@ fn hard_target_refuses_an_unregistered_openai_model_with_no_payload() {
         .unwrap();
     let report: serde_json::Value = serde_json::from_str(receipt).unwrap();
     assert_eq!(report["estimator"]["is_exact"], false);
+    assert_eq!(report["budget"]["status"], "best_effort");
     assert!(report["compressed_tokens"].as_u64().unwrap() < 4096);
 }
 

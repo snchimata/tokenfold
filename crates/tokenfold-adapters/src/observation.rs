@@ -47,7 +47,7 @@ use std::time::{Duration, Instant};
 use tokenfold_core::codec::{DecodeFormat, OutputEncoding};
 use tokenfold_core::models::{self, ModelProvider};
 use tokenfold_core::pipeline;
-use tokenfold_core::report::{BudgetStatus, UnitReport};
+use tokenfold_core::report::UnitReport;
 use tokenfold_core::retrieval_store::hex_sha256;
 use tokenfold_core::safety::parse_unambiguous_json;
 use tokenfold_core::token_estimator::{self, ByteHeuristicEstimator, TokenEstimator};
@@ -275,7 +275,10 @@ pub fn compress_local(
     let mut output = pipeline::provider_baseline(input, compression, start)?;
     if output.report.bypass.is_some()
         || output.report.budget.as_ref().is_some_and(|budget| {
-            matches!(budget.status, BudgetStatus::Met | BudgetStatus::Unreachable)
+            // Estimates can still guide optional work without certifying the target.
+            budget.target_tokens.is_some_and(|target| {
+                target < budget.protected_floor || budget.achieved_tokens <= target
+            })
         })
     {
         return Ok(output);
@@ -1439,6 +1442,7 @@ mod tests {
     use serde_json::json;
     use std::time::Duration;
     use tokenfold_core::pipeline::configured_estimator;
+    use tokenfold_core::report::BudgetStatus;
 
     fn compression_policy() -> CompressionPolicy {
         CompressionPolicy::builder().build().unwrap()
@@ -1508,7 +1512,7 @@ mod tests {
     }
 
     #[test]
-    fn local_provider_units_can_meet_a_budget_with_a_tool_result_in_an_anthropic_user_turn() {
+    fn local_provider_units_can_reach_an_estimated_budget_in_an_anthropic_user_turn() {
         let content = shrinkable_result();
         let payload = json!({
             "system":"keep it short",
@@ -1526,9 +1530,26 @@ mod tests {
             compress_local(input.clone(), &policy.clone().build().unwrap(), "cli").unwrap();
         let target = no_target.report.compressed_tokens;
         assert!(target < no_target.report.original_tokens);
+        let covered = compress_local(
+            input.clone(),
+            &policy
+                .clone()
+                .target_tokens(no_target.report.original_tokens)
+                .build()
+                .unwrap(),
+            "cli",
+        )
+        .unwrap();
+        assert_eq!(covered.bytes, input.bytes);
+        assert_eq!(
+            covered.report.budget.unwrap().status,
+            BudgetStatus::BestEffort
+        );
         let bounded =
             compress_local(input, &policy.target_tokens(target).build().unwrap(), "cli").unwrap();
-        assert_eq!(bounded.report.budget.unwrap().status, BudgetStatus::Met);
+        let budget = bounded.report.budget.unwrap();
+        assert_eq!(budget.achieved_tokens, target);
+        assert_eq!(budget.status, BudgetStatus::BestEffort);
         assert!(bounded.bytes == no_target.bytes);
     }
 

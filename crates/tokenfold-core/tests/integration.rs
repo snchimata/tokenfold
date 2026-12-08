@@ -877,7 +877,8 @@ fn git_status_bypasses_compressors_even_below_the_protected_floor() {
     assert_eq!(output.report.transforms.len(), 1);
     assert_eq!(output.report.transforms[0].id, "secret_redaction");
     let budget = output.report.budget.unwrap();
-    assert_eq!(budget.status, BudgetStatus::Unreachable);
+    assert_eq!(budget.status, BudgetStatus::BestEffort);
+    assert!(budget.achieved_tokens > budget.target_tokens.unwrap());
     assert_eq!(budget.protected_floor, budget.achieved_tokens);
     assert_eq!(budget.protected_floor, preflight_floor);
 }

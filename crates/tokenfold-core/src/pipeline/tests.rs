@@ -131,7 +131,7 @@ fn budget_receipt_never_counts_inherited_refs_as_new_pruning_evidence() {
             preserve_paths: Vec::new(),
             retrieval_namespace: None,
         });
-    for (target, status) in [(original, BudgetStatus::Met), (1, BudgetStatus::BestEffort)] {
+    for target in [original, 1] {
         let output = compress_with_estimator(
             input.clone(),
             &policy
@@ -144,7 +144,10 @@ fn budget_receipt_never_counts_inherited_refs_as_new_pruning_evidence() {
         )
         .unwrap();
         assert_eq!(output.bytes, input.bytes);
-        assert_eq!(output.report.budget.unwrap().status, status);
+        let budget = output.report.budget.unwrap();
+        assert_eq!(budget.target_tokens, Some(target));
+        assert_eq!(budget.achieved_tokens, original);
+        assert_eq!(budget.status, BudgetStatus::BestEffort);
         let prune = output.report.pruning.unwrap();
         assert!(!prune.applied);
         assert_eq!((prune.pruned_items, prune.evidence_refs), (0, 0));
