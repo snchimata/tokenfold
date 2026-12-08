@@ -306,6 +306,16 @@ target cannot be verified from the local estimate, the adapter keeps the
 baseline. No generation parameters are modified, and this does not enable
 Gemini forwarding in the proxy.
 
+For OpenAI-compatible local requests that name
+`HuggingFaceTB/SmolLM2-135M-Instruct`, an opt-in Rust build can use the
+[pinned SmolLM2 tokenizer](../crates/tokenfold-core/tokenizers/README.md).
+For example, build the CLI with
+`cargo build --locked -p tokenfold-cli --features tokenfold-core/hf-tokenizer`.
+It counts UTF-8 text with the tokenizer's full vocabulary, without added tokens,
+padding, truncation, or a chat template. The serialized request count is not the
+serving engine's prompt count. Default builds use an approximate fallback, which
+cannot pass a required target. Token counting never downloads model assets.
+
 ## Compressor controls
 
 ```toml

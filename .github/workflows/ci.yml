@@ -90,6 +90,8 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo test -p tokenfold-core -p tokenfold-adapters -p tokenfold-cli -p tokenfold-proxy --locked
+      - name: Pinned tokenizer reference
+        run: cargo test -p tokenfold-core --locked --features hf-tokenizer --test model_tokenizers -j 1
 
   sdk-artifacts:
     uses: ./.github/workflows/sdk-artifacts.yml
@@ -188,6 +190,8 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo test --workspace --locked -- golden
+      - name: Pinned tokenizer reference
+        run: cargo test -p tokenfold-core --locked --features hf-tokenizer --test model_tokenizers -j 1
       - name: Alpha 1 proxy, ledger and schema tests
         if: runner.os == 'macOS'
         run: cargo test -p tokenfold-core -p tokenfold-adapters -p tokenfold-cli -p tokenfold-proxy --locked

@@ -56,3 +56,13 @@ tokenizer = "estimated"
 is_exact = false
 context_tokens = 1048576
 max_output_tokens = 65536
+
+# OpenAI-compatible local serving. The decoder's architectural window is the
+# upper bound; the serving host can set a lower generation cap.
+# https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/blob/e682e54cd28bfbd993ed4549dbab7aafbd3e44b7/config.json
+[models."HuggingFaceTB/SmolLM2-135M-Instruct"]
+provider = "openai"
+tokenizer = "smollm2"
+is_exact = true
+context_tokens = 8192
+max_output_tokens = 8192

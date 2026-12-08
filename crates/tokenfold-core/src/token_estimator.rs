@@ -3,10 +3,11 @@ use serde_json::Value;
 use std::sync::OnceLock;
 
 use crate::input::InputFormat;
-use crate::models::ModelSpec;
-#[cfg(feature = "tiktoken")]
-use crate::models::ModelTokenizer;
+use crate::models::{ModelSpec, ModelTokenizer};
 use crate::report::EstimatorInfo;
+
+#[cfg(feature = "hf-tokenizer")]
+mod huggingface;
 
 pub trait TokenEstimator {
     /// Estimator provenance for `CompressionReport.estimator`.
@@ -38,6 +39,8 @@ pub fn configured_estimator() -> &'static dyn TokenEstimator {
 pub fn matching_estimator(info: &EstimatorInfo) -> Option<&'static dyn TokenEstimator> {
     match (info.backend.as_str(), info.model.as_deref()) {
         ("heuristic", None) => Some(&ByteHeuristicEstimator),
+        #[cfg(feature = "hf-tokenizer")]
+        ("huggingface", Some(huggingface::SMOLLM2_REVISION)) => huggingface::smollm2(),
         #[cfg(feature = "tiktoken")]
         ("tiktoken", Some(name)) => {
             bundled_encoding(name).map(|encoder| encoder as &dyn TokenEstimator)
@@ -50,12 +53,17 @@ pub fn matching_estimator(info: &EstimatorInfo) -> Option<&'static dyn TokenEsti
 /// Estimated models keep the default encoding as a labelled approximation.
 pub fn for_model(model: Option<&ModelSpec>) -> impl TokenEstimator + use<> {
     struct Selected {
-        #[cfg(feature = "tiktoken")]
         tokenizer: ModelTokenizer,
         approximate: bool,
     }
     impl Selected {
         fn encoder(&self) -> &'static dyn TokenEstimator {
+            #[cfg(feature = "hf-tokenizer")]
+            if self.tokenizer == ModelTokenizer::Smollm2
+                && let Some(encoder) = huggingface::smollm2()
+            {
+                return encoder;
+            }
             #[cfg(feature = "tiktoken")]
             if self.tokenizer == ModelTokenizer::Cl100kBase {
                 return bundled_encoding("cl100k_base")
@@ -69,7 +77,8 @@ pub fn for_model(model: Option<&ModelSpec>) -> impl TokenEstimator + use<> {
     impl TokenEstimator for Selected {
         fn info(&self) -> EstimatorInfo {
             let mut info = self.encoder().info();
-            info.is_exact &= !self.approximate;
+            info.is_exact &= !self.approximate
+                && (self.tokenizer != ModelTokenizer::Smollm2 || info.backend == "huggingface");
             info
         }
 
@@ -86,7 +95,6 @@ pub fn for_model(model: Option<&ModelSpec>) -> impl TokenEstimator + use<> {
         }
     }
     Selected {
-        #[cfg(feature = "tiktoken")]
         tokenizer: model.map_or(ModelTokenizer::O200kBase, |model| model.tokenizer),
         approximate: model.is_some_and(|model| !model.is_exact),
     }

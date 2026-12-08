@@ -21,6 +21,7 @@ pub enum ModelProvider {
 pub enum ModelTokenizer {
     O200kBase,
     Cl100kBase,
+    Smollm2,
     Estimated,
 }
 
