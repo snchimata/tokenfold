@@ -579,6 +579,12 @@ fn parse_measurement_event(py: Python<'_>, bytes: &[u8]) -> PyResult<Py<PyAny>> 
     json_to_py(py, &value)
 }
 
+#[pyfunction(name = "_sdk_prepare_json")]
+fn sdk_prepare_json(py: Python<'_>, wire: String) -> PyResult<String> {
+    py.detach(move || tokenfold_core::sdk::prepare_json(&wire))
+        .map_err(|_| InternalError::new_err("native preparation failed"))
+}
+
 /// Classify text or bytes without changing the input.
 #[pyfunction]
 fn detect(payload: &Bound<'_, PyAny>) -> PyResult<String> {
@@ -1164,6 +1170,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(inspect, m)?)?;
     m.add_function(wrap_pyfunction!(parse_report, m)?)?;
     m.add_function(wrap_pyfunction!(parse_measurement_event, m)?)?;
+    m.add_function(wrap_pyfunction!(sdk_prepare_json, m)?)?;
     m.add_function(wrap_pyfunction!(detect, m)?)?;
     m.add_function(wrap_pyfunction!(decode, m)?)?;
     m.add_function(wrap_pyfunction!(retrieve, m)?)?;

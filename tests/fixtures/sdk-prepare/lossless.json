@@ -1,0 +1,22 @@
+[
+  {
+    "name": "raw-large-integers-and-business-messages",
+    "call": {"input":{"kind":"text","text":"{ \"messages\": [{\"role\":\"business\"}], \"ids\":[100000000000000001,100000000000000002] }"}},
+    "expected": {"output":"{\"messages\":[{\"role\":\"business\"}],\"ids\":[100000000000000001,100000000000000002]}","kind":"json","mode":"optimize","fidelity":"lossless","changed":true,"reason":null}
+  },
+  {
+    "name": "typed-object-stays-data",
+    "call": {"input":{"kind":"json","value":{"messages":[{"role":"user","content":"business data"}],"n":1}}},
+    "expected": {"output":"{\"messages\":[{\"role\":\"user\",\"content\":\"business data\"}],\"n\":1}","kind":"json","mode":"optimize","fidelity":"lossless","changed":false,"reason":"already_compact"}
+  },
+  {
+    "name": "explicit-text-does-not-minify",
+    "call": {"input":{"kind":"text","text":"{ \"s\": \"a\\u0062\" }"},"options":{"format":"text"}},
+    "expected": {"output":"{ \"s\": \"a\\u0062\" }","kind":"text","mode":"optimize","fidelity":"lossless","changed":false,"reason":"unchanged"}
+  },
+  {
+    "name": "folded-values-stay-inline",
+    "call": {"input":{"kind":"text","text":"[{\"long_inventory_identifier\":1,\"long_processing_state\":\"ready\"},{\"long_inventory_identifier\":2,\"long_processing_state\":\"ready\"},{\"long_inventory_identifier\":3,\"long_processing_state\":\"ready\"}]"},"options":{"representation":"folded"}},
+    "expected": {"output":"{\"__tf_cols__\":[\"long_inventory_identifier\",\"long_processing_state\"],\"__tf_rows__\":[[1,\"ready\"],[2,\"ready\"],[3,\"ready\"]]}","kind":"json","mode":"optimize","fidelity":"lossless","changed":true,"reason":null}
+  }
+]

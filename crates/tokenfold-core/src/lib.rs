@@ -19,6 +19,8 @@ pub mod report;
 pub mod retrieval_store;
 pub mod router;
 pub mod safety;
+#[doc(hidden)]
+pub mod sdk;
 pub mod stats;
 pub mod status;
 pub mod token_estimator;

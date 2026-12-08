@@ -66,6 +66,25 @@ pub fn detect(payload: Buffer) -> String {
     tokenfold_core::router::detect(&payload).to_string()
 }
 
+pub struct SdkPrepare(String);
+impl Task for SdkPrepare {
+    type Output = String;
+    type JsValue = String;
+
+    fn compute(&mut self) -> Result<String> {
+        tokenfold_core::sdk::prepare_json(&self.0).map_err(|_| error("InternalError"))
+    }
+
+    fn resolve(&mut self, _: Env, output: String) -> Result<String> {
+        Ok(output)
+    }
+}
+
+#[napi(js_name = "_sdkPrepareJson")]
+pub fn sdk_prepare_json(wire: String) -> AsyncTask<SdkPrepare> {
+    AsyncTask::new(SdkPrepare(wire))
+}
+
 #[derive(Default)]
 struct Cancel {
     cancelled: AtomicBool,
