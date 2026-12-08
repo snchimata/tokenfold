@@ -1,7 +1,7 @@
 //! Shared on-disk discovery record and /health identity for native proxies.
 
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -9,6 +9,9 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use crate::{Preset, paths};
+
+/// Maximum size of local registry records and identity responses.
+pub const MAX_RECORD_BYTES: u64 = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyIdentity {
@@ -19,6 +22,9 @@ pub struct ProxyIdentity {
     pub instance_id: String,
     pub upstream_sha256: String,
     pub registered: bool,
+    /// Old records and parent-owned or otherwise incompatible proxies cannot be borrowed.
+    #[serde(default)]
+    pub reusable: bool,
 }
 
 impl ProxyIdentity {
@@ -37,6 +43,7 @@ impl ProxyIdentity {
             instance_id: format!("{pid}-{started:x}"),
             upstream_sha256,
             registered,
+            reusable: false,
         }
     }
 }
@@ -46,6 +53,60 @@ pub struct ProxyRun {
     pub bind: SocketAddr,
     #[serde(flatten)]
     pub identity: ProxyIdentity,
+}
+
+/// Enumerate a bounded set of registered ports, without opening arbitrary registry entries.
+pub fn registered_ports() -> Vec<u16> {
+    let Some(dir) = paths::proxy_run_dir().and_then(|path| fs::read_dir(path).ok()) else {
+        return Vec::new();
+    };
+    let mut ports: Vec<u16> = dir
+        .filter_map(|entry| {
+            let name = entry.ok()?.file_name();
+            let name = name
+                .to_str()?
+                .strip_prefix("proxy-")?
+                .strip_suffix(".json")?;
+            name.parse()
+                .ok()
+                .filter(|port: &u16| *port != 0 && port.to_string() == name)
+        })
+        // Closed ports keep their lock files; bound the candidates, not those directory entries.
+        .take(128)
+        .collect();
+    ports.sort_unstable();
+    ports
+}
+
+/// Read only a regular, size-limited record with a held registration lock.
+/// This is local discovery, not authentication: callers must check the live endpoint too.
+pub fn read_held_run(port: u16) -> Option<ProxyRun> {
+    let path = paths::proxy_run_dir()?.join(format!("proxy-{port}.json"));
+    let lock_path = path.with_extension("lock");
+    for file in [&path, &lock_path] {
+        if !fs::symlink_metadata(file).ok()?.file_type().is_file() {
+            return None;
+        }
+    }
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .ok()?;
+    if !matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)) {
+        return None;
+    }
+    let mut record = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(MAX_RECORD_BYTES + 1)
+        .read_to_end(&mut record)
+        .ok()?;
+    if record.len() as u64 > MAX_RECORD_BYTES {
+        return None;
+    }
+    let run: ProxyRun = serde_json::from_slice(&record).ok()?;
+    (run.bind.port() == port && port != 0 && run.identity.registered).then_some(run)
 }
 
 /// Holds the port-specific lock until the owner stops serving.

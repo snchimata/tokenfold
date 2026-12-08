@@ -25,6 +25,8 @@ http = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
+ureq = { version = "3", default-features = false }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+tiny_http = "0.12"

@@ -1014,6 +1014,10 @@ fn launcher_stdio_publishes_the_owned_address_and_closing_stdin_shuts_down() {
         assert_ne!(run.bind.port(), 0);
         assert_eq!(run.identity.pid, child.id());
         assert_eq!(run.identity.registered, !stateless);
+        assert!(
+            !run.identity.reusable,
+            "parent-owned proxy must not advertise reuse"
+        );
         let health: tokenfold_core::proxy_registry::ProxyIdentity =
             serde_json::from_str(&body_text(
                 ureq::get(format!("http://{}/health", run.bind))
@@ -1145,6 +1149,7 @@ fn registers_the_actual_bound_proxy_under_the_explicit_data_root() {
     assert_eq!(record["preset"], "conservative");
     assert_eq!(record["service"], "tokenfold-proxy");
     assert_eq!(record["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(record["reusable"], true);
     assert_eq!(
         record["upstream_sha256"],
         tokenfold_core::retrieval_store::hex_sha256(
@@ -1161,6 +1166,7 @@ fn registers_the_actual_bound_proxy_under_the_explicit_data_root() {
         "pid",
         "instance_id",
         "upstream_sha256",
+        "reusable",
     ] {
         assert_eq!(health[key], record[key], "{key}");
     }
@@ -1186,6 +1192,22 @@ fn registers_the_actual_bound_proxy_under_the_explicit_data_root() {
     std::fs::remove_file(lock).unwrap();
     std::fs::remove_dir(registry).unwrap();
     std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn redirected_or_idling_proxies_do_not_offer_launcher_reuse() {
+    for args in [
+        ["--route", "/v1=https://other.invalid"],
+        ["--idle-exit-secs", "60"],
+        ["--cache-mode", "token"],
+    ] {
+        let proxy = ProxyProcess::start("https://example.invalid", &args);
+        let health: tokenfold_core::proxy_registry::ProxyIdentity =
+            serde_json::from_str(&body_text(ureq::get(proxy.url("/health")).call().unwrap()))
+                .unwrap();
+        assert!(health.registered);
+        assert!(!health.reusable, "{args:?}");
+    }
 }
 
 #[test]

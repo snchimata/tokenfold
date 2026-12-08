@@ -249,12 +249,14 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
     std::fs::copy(&agent, &proxy).unwrap();
     let ended = root.join("proxy-exited");
 
-    let run = |version: &str| {
-        Command::new(&launcher)
+    let run = |version: &str, port: u16, stateless: bool| {
+        let mut command = Command::new(&launcher);
+        command.args(["launch", "claude"]);
+        if stateless {
+            command.arg("--stateless");
+        }
+        command
             .args([
-                "launch",
-                "claude",
-                "--stateless",
                 "--1m",
                 "--tool-search",
                 "auto:5",
@@ -263,7 +265,13 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
                 "spaces & | ; keep literal",
             ])
             .env("PATH", &root)
-            .env("TOKENFOLD_PORT", "0")
+            .env("TOKENFOLD_PORT", port.to_string())
+            .env("TOKENFOLD_DATA_DIR", &scratch)
+            .env("TOKENFOLD_CONFIG_DIR", &scratch)
+            .env("TOKENFOLD_PROXY_PRESET", "balanced")
+            .env_remove("TOKENFOLD_PROXY_CONFIG")
+            .env_remove("TOKENFOLD_CONFIG")
+            .env_remove("TOKENFOLD_PROXY_STATELESS")
             .env("TOKENFOLD_TEST_PROXY_VERSION", version)
             .env("TOKENFOLD_TEST_PROXY_EXITED", &ended)
             .env(
@@ -275,7 +283,7 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
             .output()
             .unwrap()
     };
-    let success = run(env!("CARGO_PKG_VERSION"));
+    let success = run(env!("CARGO_PKG_VERSION"), 0, true);
     assert_eq!(success.status.code(), Some(47), "{success:?}");
     let text = String::from_utf8(success.stdout).unwrap();
     let addr = text.trim().strip_prefix("agent reached ").unwrap();
@@ -284,12 +292,13 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
     assert_eq!(std::fs::read(&ended).unwrap(), b"closed");
     std::fs::remove_file(&ended).unwrap();
 
-    let mismatch = run("wrong-version");
+    let mismatch = run("wrong-version", 0, true);
     assert_eq!(mismatch.status.code(), Some(6), "{mismatch:?}");
     assert!(mismatch.stdout.is_empty());
     assert!(String::from_utf8_lossy(&mismatch.stderr).contains("proxy identity"));
     assert_eq!(std::fs::read(&ended).unwrap(), b"closed");
-    std::fs::remove_file(ended).unwrap();
+    std::fs::remove_file(&ended).unwrap();
+    launch_reuse_checks(&scratch, &ended, run);
     std::fs::remove_file(proxy).unwrap();
     std::fs::remove_file(agent).unwrap();
     std::fs::remove_file(launcher).unwrap();
@@ -298,6 +307,120 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
     }
     std::fs::remove_dir(scratch).unwrap();
     std::fs::remove_dir(root).unwrap();
+}
+
+fn launch_reuse_checks(
+    data: &std::path::Path,
+    ended: &std::path::Path,
+    run: impl Fn(&str, u16, bool) -> std::process::Output,
+) {
+    use std::net::TcpStream;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+
+    let listener = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = listener.server_addr().to_ip().unwrap();
+    let identity = serde_json::json!({
+        "service": "tokenfold-proxy", "version": env!("CARGO_PKG_VERSION"),
+        "preset": "balanced", "pid": std::process::id(), "instance_id": "independent-fixture",
+        "upstream_sha256": tokenfold_core::retrieval_store::hex_sha256(b"https://api.anthropic.com"),
+        "registered": true, "reusable": true,
+    });
+    let health = Arc::new(Mutex::new(identity.clone()));
+    let stopping = Arc::new(AtomicBool::new(false));
+    let serve = |health: Arc<Mutex<serde_json::Value>>, stopping: Arc<AtomicBool>| {
+        move || {
+            while !stopping.load(Ordering::Relaxed) {
+                let Some(request) = listener.recv_timeout(Duration::from_millis(30)).unwrap()
+                else {
+                    continue;
+                };
+                assert_eq!(request.method(), &tiny_http::Method::Get);
+                assert_eq!(request.url(), "/health");
+                let body = serde_json::to_string(&*health.lock().unwrap()).unwrap();
+                request.respond(tiny_http::Response::from_string(body)).ok();
+            }
+        }
+    };
+    let server = std::thread::spawn(serve(health.clone(), stopping.clone()));
+    let dir = data.join("run");
+    std::fs::create_dir(&dir).unwrap();
+    for retired in 1000..1140 {
+        std::fs::File::create_new(dir.join(format!("proxy-{retired}.lock"))).unwrap();
+    }
+    let record = dir.join(format!("proxy-{}.json", addr.port()));
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(record.with_extension("lock"))
+        .unwrap();
+    let publish = |value: &serde_json::Value| {
+        let mut value = value.clone();
+        value["bind"] = serde_json::json!(addr);
+        std::fs::write(&record, serde_json::to_vec(&value).unwrap()).unwrap();
+    };
+    publish(&identity);
+    let stale = run(env!("CARGO_PKG_VERSION"), addr.port(), false);
+
+    lock.try_lock().unwrap();
+    let borrowed = run(env!("CARGO_PKG_VERSION"), addr.port(), false);
+    let discovered = run(env!("CARGO_PKG_VERSION"), 0, false);
+    let net_open = TcpStream::connect(addr).is_ok();
+    let unchanged = !ended.exists();
+
+    let fresh = run(env!("CARGO_PKG_VERSION"), 0, true);
+    let stateless_created = ended.exists();
+    if stateless_created {
+        std::fs::remove_file(ended).unwrap();
+    }
+    let mut rejected = Vec::new();
+    for (key, value) in [
+        ("reusable", serde_json::json!(false)),
+        ("registered", serde_json::json!(false)),
+        ("preset", serde_json::json!("aggressive")),
+        ("upstream_sha256", serde_json::json!("different-origin")),
+    ] {
+        let mut incompatible = identity.clone();
+        incompatible[key] = value;
+        publish(&incompatible);
+        rejected.push(run(env!("CARGO_PKG_VERSION"), addr.port(), false));
+    }
+    publish(&identity);
+    health.lock().unwrap()["instance_id"] = serde_json::json!("different-incarnation");
+    rejected.push(run(env!("CARGO_PKG_VERSION"), addr.port(), false));
+    stopping.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+    drop(lock);
+    std::fs::remove_file(record.with_extension("lock")).unwrap();
+    std::fs::remove_file(&record).unwrap();
+    for retired in 1000..1140 {
+        std::fs::remove_file(dir.join(format!("proxy-{retired}.lock"))).unwrap();
+    }
+    std::fs::remove_dir(dir).unwrap();
+
+    assert_eq!(borrowed.status.code(), Some(47), "{borrowed:?}");
+    assert_eq!(discovered.status.code(), Some(47), "{discovered:?}");
+    let expected = format!("agent reached {addr}");
+    for output in [borrowed, discovered] {
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), expected);
+    }
+    assert!(
+        net_open && unchanged,
+        "borrowed proxy must survive without an owned child"
+    );
+    assert_eq!(fresh.status.code(), Some(47), "{fresh:?}");
+    assert!(stateless_created);
+    assert!(!String::from_utf8_lossy(&fresh.stdout).contains(&expected));
+    for output in std::iter::once(stale).chain(rejected) {
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{output:?}"
+        );
+    }
 }
 
 #[test]

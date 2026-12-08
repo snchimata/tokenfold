@@ -393,7 +393,8 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
                 "version": config.identity.version, "feature_digest": host_feature_digest(config),
                 "service": config.identity.service, "preset": config.identity.preset,
                 "pid": config.identity.pid, "instance_id": config.identity.instance_id,
-                "upstream_sha256": config.identity.upstream_sha256, "registered": config.identity.registered
+                "upstream_sha256": config.identity.upstream_sha256, "registered": config.identity.registered,
+                "reusable": config.identity.reusable
             }),
         ),
         (Method::Post, "/v1/compress") => handle_compress(config, &headers, &body),

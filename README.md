@@ -263,10 +263,14 @@ launcher flag. The Codex preview shows the built-in OpenAI API route, not a
 custom provider or a ChatGPT sign-in route. Live Codex routing is not available yet.
 
 Claude live launch requires the native `claude` executable on `PATH` and
-`tokenfold-proxy` beside `tokenfold` or on `PATH`. It starts one owned loopback
-proxy and closes it when the agent exits, without editing Claude settings.
-`--stateless` keeps proxy state in memory. `--upstream` explicitly selects an
-alternate origin; plain HTTP is accepted only for numeric loopback addresses.
+`tokenfold-proxy` beside `tokenfold` or on `PATH` when starting a new proxy.
+The launcher closes its own proxy when the agent exits, without editing Claude
+settings. It can instead reuse an independently running proxy when its locked
+run record and live `/health` agree on identity, version, preset, and exact
+upstream. A reused proxy keeps its own settings and stays running. Without a
+match, the launcher asks the OS for a port unless `TOKENFOLD_PORT` pins one.
+`--stateless` skips reuse and keeps proxy state in memory. `--upstream` selects
+an alternate origin; plain HTTP is accepted only for numeric loopback addresses.
 Only select an upstream you trust with your provider credentials.
 Live launch currently supports Claude's direct API mode, not its alternate
 cloud-provider backends.

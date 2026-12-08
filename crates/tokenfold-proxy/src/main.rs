@@ -102,7 +102,7 @@ fn main() {
         eprintln!("error: launcher-owned proxy requires a loopback bind and one upstream");
         std::process::exit(5);
     }
-    let direct_loopback = cli.launch_stdio && routes.upstream("/").is_numeric_loopback();
+    let direct_loopback = cli.routes.is_empty() && routes.upstream("/").is_numeric_loopback();
     if cli.launch_stdio && upstream.starts_with("http://") && !direct_loopback {
         eprintln!("error: launcher-owned proxy requires numeric loopback for a plaintext upstream");
         std::process::exit(5);
@@ -188,12 +188,22 @@ fn main() {
             eprintln!("error: {error}");
             std::process::exit(error.exit_code());
         });
-    let identity = ProxyIdentity::new(
+    let mut identity = ProxyIdentity::new(
         env!("CARGO_PKG_VERSION"),
         preset,
         routes.default_fingerprint(),
         !cli.stateless,
     );
+    identity.reusable = identity.registered
+        && !cli.launch_stdio
+        && !remote_bind
+        && cli.routes.is_empty()
+        && cli.idle_exit_secs.is_none()
+        && !cli.no_compress
+        && !cli.observe
+        && cli.cache_mode == "stable"
+        && cli.fidelity == "lossless"
+        && (upstream.starts_with("https://") || direct_loopback);
     let config = server::ProxyConfig {
         identity,
         idle_exit: cli.idle_exit_secs.map(Duration::from_secs),

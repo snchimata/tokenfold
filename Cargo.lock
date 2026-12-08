@@ -1986,12 +1986,14 @@ dependencies = [
  "http",
  "serde",
  "serde_json",
+ "tiny_http",
  "tokenfold-adapters",
  "tokenfold-core",
  "tokenfold-learn",
  "tokenfold-output",
  "tokenfold-rag",
  "toml",
+ "ureq",
 ]
 
 [[package]]

@@ -1,0 +1,80 @@
+use std::ffi::OsString;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::time::Duration;
+
+use tokenfold_core::config::proxy::{proxy_preset, resolve_proxy_args};
+use tokenfold_core::proxy_registry::{
+    MAX_RECORD_BYTES, ProxyIdentity, read_held_run, registered_ports,
+};
+use tokenfold_core::retrieval_store::hex_sha256;
+
+pub(super) fn find(port: u16, upstream: &str, options: &[OsString]) -> Option<SocketAddr> {
+    let resolved = resolve_proxy_args(
+        std::iter::once(OsString::from("tokenfold-proxy"))
+            .chain(options.iter().cloned())
+            .collect(),
+    )
+    .ok()?;
+    let args = resolved.args;
+    if args.stateless
+        || !args.routes.is_empty()
+        || args.idle_exit_secs.is_some()
+        || args.no_compress
+        || args.observe
+        || args.cache_mode != "stable"
+        || args.fidelity != "lossless"
+    {
+        return None;
+    }
+    let preset = proxy_preset(&args.preset, resolved.sources["preset"]).ok()?;
+    let upstream_sha256 = hex_sha256(upstream.as_bytes());
+    let ports = if port == 0 {
+        registered_ports()
+    } else {
+        vec![port]
+    };
+    let local: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(1)))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .build()
+        .into();
+
+    ports
+        .into_iter()
+        .filter_map(read_held_run)
+        .filter(|run| {
+            let id = &run.identity;
+            run.bind.ip() == Ipv4Addr::LOCALHOST
+                && id.reusable
+                && id.service == "tokenfold-proxy"
+                && id.version == env!("CARGO_PKG_VERSION")
+                && id.preset == preset
+                && id.pid != 0
+                && !id.instance_id.is_empty()
+                && id.upstream_sha256 == upstream_sha256
+        })
+        .take(4)
+        .find_map(|run| {
+            if health(&local, run.bind)? != run.identity {
+                return None;
+            }
+            // Do not use a record replaced, or unlocked, during the health request.
+            (read_held_run(run.bind.port()).as_ref() == Some(&run)).then_some(run.bind)
+        })
+}
+
+fn health(local: &ureq::Agent, addr: SocketAddr) -> Option<ProxyIdentity> {
+    let mut response = local.get(format!("http://{addr}/health")).call().ok()?;
+    if response.status() != 200 {
+        return None;
+    }
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_RECORD_BYTES)
+        .read_to_vec()
+        .ok()?;
+    serde_json::from_slice(&body).ok()
+}

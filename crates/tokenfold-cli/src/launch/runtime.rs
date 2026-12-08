@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
@@ -8,7 +9,7 @@ use std::time::{Duration, Instant};
 use std::{env, thread};
 
 use tokenfold_core::TokenFoldError;
-use tokenfold_core::proxy_registry::ProxyRun;
+use tokenfold_core::proxy_registry::{MAX_RECORD_BYTES, ProxyRun};
 use tokenfold_core::retrieval_store::hex_sha256;
 use tokenfold_core::transforms::redaction::contains_secret;
 
@@ -93,6 +94,67 @@ pub(super) fn run(
     let signal = Arc::clone(&interrupted);
     ctrlc::set_handler(move || signal.store(true, Ordering::SeqCst))
         .map_err(|_| internal("could not install launcher shutdown handler"))?;
+    let bind = format!("127.0.0.1:{port}");
+    let shutdown = SHUTDOWN_SECS.to_string();
+    let mut options: Vec<OsString> = [
+        "--launch-stdio",
+        "--bind",
+        &bind,
+        "--upstream",
+        upstream,
+        "--shutdown-timeout-secs",
+        &shutdown,
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    if let Some(config) = config {
+        options.extend([OsString::from("--config"), config.as_os_str().to_owned()]);
+    }
+    if upstream.starts_with("http://") {
+        options.push("--insecure-upstream".into());
+    }
+    if stateless {
+        options.push("--stateless".into());
+    }
+    let borrowed = if stateless {
+        None
+    } else {
+        super::reuse::find(port, upstream, &options)
+    };
+    if interrupted.load(Ordering::SeqCst) {
+        return Ok(130);
+    }
+    let mut owned = None;
+    let address = if let Some(address) = borrowed {
+        eprintln!("Reusing Tokenfold proxy at {address}");
+        address
+    } else {
+        let mut proxy = OwnedProxy(start_proxy(&options)?);
+        let Some(address) = proxy.ready(upstream, port, stateless, &interrupted)? else {
+            return Ok(130);
+        };
+        owned = Some(proxy);
+        address
+    };
+    if interrupted.load(Ordering::SeqCst) {
+        return Ok(130);
+    }
+    let mut agent = agent
+        .env("ANTHROPIC_BASE_URL", format!("http://{address}"))
+        .spawn()?;
+    let result = supervise(
+        &mut agent,
+        owned.as_mut().map(|proxy| &mut proxy.0),
+        &interrupted,
+    );
+    if !matches!(agent.try_wait(), Ok(Some(_))) {
+        kill_and_wait(&mut agent);
+    }
+    result
+}
+
+fn start_proxy(options: &[OsString]) -> Result<Child, TokenFoldError> {
     let exe = format!("tokenfold-proxy{}", env::consts::EXE_SUFFIX);
     let path = env::current_exe()
         .ok()
@@ -104,52 +166,16 @@ pub(super) fn run(
                 "native tokenfold-proxy executable not found beside tokenfold or on PATH".into(),
             )
         })?;
-    let bind = format!("127.0.0.1:{port}");
-    let shutdown = SHUTDOWN_SECS.to_string();
-    let mut command = Command::new(path);
-    command.args([
-        "--launch-stdio",
-        "--bind",
-        &bind,
-        "--upstream",
-        upstream,
-        "--shutdown-timeout-secs",
-        &shutdown,
-    ]);
-    if let Some(config) = config {
-        command.arg("--config").arg(config);
-    }
-    if upstream.starts_with("http://") {
-        command.arg("--insecure-upstream");
-    }
-    if stateless {
-        command.arg("--stateless");
-    }
-    let mut proxy = OwnedProxy(
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?,
-    );
-    let Some(address) = proxy.ready(upstream, port, stateless, &interrupted)? else {
-        return Ok(130);
-    };
-    if interrupted.load(Ordering::SeqCst) {
-        return Ok(130);
-    }
-    let mut agent = agent
-        .env("ANTHROPIC_BASE_URL", format!("http://{address}"))
-        .spawn()?;
-    let result = supervise(&mut agent, &mut proxy.0, &interrupted);
-    if !matches!(agent.try_wait(), Ok(Some(_))) {
-        kill_and_wait(&mut agent);
-    }
-    result
+    Ok(Command::new(path)
+        .args(options)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?)
 }
 
 fn supervise(
     agent: &mut Child,
-    proxy: &mut Child,
+    mut proxy: Option<&mut Child>,
     interrupted: &AtomicBool,
 ) -> Result<i32, TokenFoldError> {
     loop {
@@ -159,7 +185,9 @@ fn supervise(
         if let Some(status) = agent.try_wait()? {
             return Ok(exit_code(status));
         }
-        if proxy.try_wait()?.is_some() {
+        if let Some(proxy) = proxy.as_mut()
+            && proxy.try_wait()?.is_some()
+        {
             return Err(internal("owned proxy exited while the agent was running"));
         }
         thread::sleep(POLL);
@@ -195,7 +223,7 @@ impl OwnedProxy {
         let (send, recv) = mpsc::channel();
         thread::spawn(move || {
             let mut line = Vec::new();
-            if BufReader::new(stdout.take(4096))
+            if BufReader::new(stdout.take(MAX_RECORD_BYTES))
                 .read_until(b'\n', &mut line)
                 .is_ok()
                 && line.ends_with(b"\n")
@@ -223,6 +251,7 @@ impl OwnedProxy {
             || run.identity.pid != self.0.id()
             || run.identity.instance_id.is_empty()
             || run.identity.upstream_sha256 != hex_sha256(upstream.as_bytes())
+            || run.identity.reusable
             || (stateless && run.identity.registered)
             || self.0.try_wait()?.is_some()
         {
