@@ -96,28 +96,49 @@ impl Startup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     #[test]
-    fn an_expired_wait_does_not_restart_tokenizer_initialization() {
+    fn cold_callers_share_one_initialization() {
         static STARTUP: Startup = Startup::new();
+        static INITIALIZATIONS: AtomicUsize = AtomicUsize::new(0);
         let (stop, unblock) = std::sync::mpsc::channel();
         let (started, running) = std::sync::mpsc::channel();
         assert_eq!(
             STARTUP.wait_for(Duration::ZERO, || panic!("expired caller started a worker")),
             None
         );
-        assert_eq!(
-            STARTUP.wait_for(Duration::from_millis(5), move || {
-                started.send(()).unwrap();
-                unblock.recv().unwrap();
-            }),
-            None
-        );
+        let unblock = std::sync::Arc::new(Mutex::new(unblock));
+        let callers = Barrier::new(3);
+        std::thread::scope(|scope| {
+            let lanes: Vec<_> = (0..3)
+                .map(|_| {
+                    let callers = &callers;
+                    let started = started.clone();
+                    let unblock = unblock.clone();
+                    scope.spawn(move || {
+                        callers.wait();
+                        STARTUP.wait_for(Duration::from_millis(5), move || {
+                            assert_eq!(INITIALIZATIONS.fetch_add(1, Ordering::Relaxed), 0);
+                            started.send(()).unwrap();
+                            unblock.lock().unwrap().recv().unwrap();
+                        })
+                    })
+                })
+                .collect();
+            for lane in lanes {
+                assert_eq!(lane.join().unwrap(), None);
+            }
+        });
         running.recv_timeout(Duration::from_secs(5)).unwrap();
         stop.send(()).unwrap();
         assert_eq!(
             STARTUP.wait_for(Duration::from_secs(5), || panic!("started twice")),
             Some(true)
         );
+        assert_eq!(INITIALIZATIONS.load(Ordering::Relaxed), 1);
     }
 }

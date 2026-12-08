@@ -218,6 +218,73 @@ fn sdk_native_cold_deadline_gate() {
 }
 
 #[test]
+#[ignore = "manual parallel SDK cold deadline gate; run alone in an optimized process"]
+fn sdk_parallel_cold_deadline_gate() {
+    use std::sync::Barrier;
+    use tokenfold_adapters::sdk::{SdkClient, client_prepare_request_json};
+
+    let fixture: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/sdk-prepare/requests.json"
+    ))
+    .unwrap();
+    let body = fixture[0]["call"]["request"].as_str().unwrap();
+    let expected = fixture[0]["expected"]["output"].as_str().unwrap();
+    let client = SdkClient::open("{}").unwrap();
+    let callers = Barrier::new(4);
+    let (optional_fallbacks, hard_refusals) = std::thread::scope(|scope| {
+        let lanes: Vec<_> = [false, true, false, true]
+            .into_iter()
+            .map(|hard| {
+                let client = &client;
+                let callers = &callers;
+                scope.spawn(move || {
+                    let mut call: Value =
+                        serde_json::from_str(&request("openai_chat", body, 25)).unwrap();
+                    if hard {
+                        call["options"]["require_target"] = json!(true);
+                        call["options"]["target_tokens"] = json!(10_000);
+                    }
+                    let wire = call.to_string();
+                    callers.wait();
+                    let start = Instant::now();
+                    let result = client_prepare_request_json(client, &wire).unwrap();
+                    let elapsed = start.elapsed();
+                    let reply: Value = serde_json::from_str(&result).unwrap();
+                    println!("hard={hard},elapsed_us={}", elapsed.as_micros());
+                    assert!(elapsed <= Duration::from_micros(27_500), "{elapsed:?}");
+                    if hard && reply["error"]["code"] == "unknown" {
+                        assert!(reply.get("output").is_none());
+                        assert!(!result.contains("Keep  this"));
+                        (0, 1)
+                    } else if !hard && reply["reason"] == "deadline" {
+                        assert_eq!(reply["output"], body);
+                        assert!(reply["tokens_before"].is_null());
+                        assert!(reply["tokens_after"].is_null());
+                        (1, 0)
+                    } else {
+                        assert_eq!(reply["exact"], true, "{reply}");
+                        assert_eq!(reply["output"], expected, "{reply}");
+                        (0, 0)
+                    }
+                })
+            })
+            .collect();
+        lanes
+            .into_iter()
+            .map(|lane| lane.join().unwrap())
+            .fold((0, 0), |(fallbacks, refusals), (fallback, refusal)| {
+                (fallbacks + fallback, refusals + refusal)
+            })
+    });
+    assert!(optional_fallbacks > 0 && hard_refusals > 0);
+    let _ = tokenfold_core::token_estimator::configured_estimator();
+    let warm = client_prepare_request_json(&client, &request("openai_chat", body, 25)).unwrap();
+    let warm = checked_reply(&warm, body);
+    assert_eq!(warm["output"], expected);
+    assert_eq!(warm["exact"], true);
+}
+
+#[test]
 #[ignore = "manual direct adapter cold deadline gate; run alone in an optimized process"]
 fn direct_observation_cold_deadline_gate() {
     let body = first_chat(fixture_bodies().0);
