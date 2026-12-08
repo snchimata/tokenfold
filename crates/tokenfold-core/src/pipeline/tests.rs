@@ -3,6 +3,53 @@ use crate::budget::{CompressionPolicy, SizeThresholds};
 use crate::token_estimator::ByteHeuristicEstimator;
 
 #[test]
+fn toon_literal_proof_preserves_the_untimed_and_timed_contract() {
+    let value = serde_json::json!({"__tf_cols__":["label"],"__tf_rows__":[["Ada"],["Lin"]]});
+    let original = br#"[ { "label" : "Ada" }, { "label" : "Lin" } ]"#;
+    let live = Deadline::new(Some(1000), None);
+    for deadline in [None, Some(&live)] {
+        verify_toon_literals(original, &value, deadline).unwrap();
+        assert!(matches!(
+            verify_toon_literals(b"[]", &value, deadline),
+            Err(TokenFoldError::InvalidInput(message)) if message.contains("changing its literals")
+        ));
+    }
+    let spent = Deadline::new(Some(1), Some(Instant::now() - Duration::from_millis(10)));
+    assert!(matches!(
+        verify_toon_literals(original, &value, Some(&spent)),
+        Err(TokenFoldError::InvalidInput(message)) if message.contains("deadline")
+    ));
+}
+
+#[test]
+#[ignore = "manual optimized timing of the production TOON proof clock"]
+fn timed_toon_proof_headroom_probe() {
+    let value = serde_json::json!({
+        "__tf_dict__": ["x".repeat(1024)],
+        "__tf_data__": (0..16_384).map(|_| serde_json::json!({"__tf_ref__": 0})).collect::<Vec<_>>()
+    });
+    let mut met_limit = true;
+    for _ in 0..3 {
+        let started = Instant::now();
+        let deadline = Deadline::new(Some(2), Some(started));
+        assert!(matches!(
+            verify_toon_literals(b"[]", &value, Some(&deadline)),
+            Err(TokenFoldError::InvalidInput(message)) if message.contains("deadline")
+        ));
+        let elapsed = started.elapsed();
+        println!(
+            "production frame proof: refused in {} us",
+            elapsed.as_micros()
+        );
+        met_limit &= elapsed <= Duration::from_micros(2200);
+    }
+    assert!(
+        met_limit,
+        "frame proof exceeded the 2 ms allowance plus 10%"
+    );
+}
+
+#[test]
 fn byte_identical_transform_does_not_need_another_count() {
     struct BaselineOnly;
     impl TokenEstimator for BaselineOnly {

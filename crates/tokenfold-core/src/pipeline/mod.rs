@@ -647,6 +647,29 @@ fn toon_format_error() -> TokenFoldError {
     TokenFoldError::InvalidInput("TOON encoding is only valid for generic JSON input".into())
 }
 
+fn verify_toon_literals(
+    original: &[u8],
+    value: &Value,
+    deadline: Option<&Deadline>,
+) -> Result<(), TokenFoldError> {
+    // Leave room for buffer growth between polls and for discarding unfinished output.
+    let mut proof_clock = deadline.map(Deadline::json_tree_expired);
+    let mut expired = || proof_clock.as_mut().is_some_and(|check| check());
+    let decoded =
+        crate::codec::toon_literal_json(value, deadline.is_some().then_some(&mut expired))?
+            .ok_or_else(toon_deadline_error)?;
+    let literals_match = safety::validated_json_matches_minified(original, &decoded, &mut expired);
+    if expired() {
+        return Err(toon_deadline_error());
+    }
+    if !literals_match {
+        return Err(TokenFoldError::InvalidInput(
+            "TOON cannot round-trip this JSON without changing its literals".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn apply_output_encoding(
     output: &mut CompressionOutput,
     format: InputFormat,
@@ -671,18 +694,7 @@ fn apply_output_encoding(
         )?
         .ok_or_else(toon_deadline_error)?;
         if policy.fidelity.is_some() {
-            let decoded = crate::codec::toon_literal_json(&decoded, timed.then_some(&mut expired))?
-                .ok_or_else(toon_deadline_error)?;
-            let literals_match =
-                safety::validated_json_matches_minified(&output.bytes, &decoded, &mut expired);
-            if expired() {
-                return Err(toon_deadline_error());
-            }
-            if !literals_match {
-                return Err(TokenFoldError::InvalidInput(
-                    "TOON cannot round-trip this JSON without changing its literals".into(),
-                ));
-            }
+            verify_toon_literals(&output.bytes, &decoded, timed.then_some(deadline))?;
         }
         let tokens_after = if timed {
             deadline

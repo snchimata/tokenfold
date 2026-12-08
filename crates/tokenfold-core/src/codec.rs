@@ -421,15 +421,26 @@ mod tests {
         let value = repeated_toon_dictionary(16_384);
         for _ in 0..3 {
             let started = std::time::Instant::now();
+            let mut first_expiry = None;
             let decoded = toon_literal_json(
                 &value,
-                Some(&mut || started.elapsed() >= std::time::Duration::from_millis(2)),
+                Some(&mut || {
+                    let elapsed = started.elapsed();
+                    if elapsed >= std::time::Duration::from_millis(2) {
+                        first_expiry.get_or_insert(elapsed);
+                        true
+                    } else {
+                        false
+                    }
+                }),
             )
             .unwrap();
+            let returned = started.elapsed();
             println!(
-                "frame proof: decoded={}, us={}",
+                "frame proof: decoded={}, returned_us={}, after_expiry_us={:?}",
                 decoded.is_some(),
-                started.elapsed().as_micros()
+                returned.as_micros(),
+                first_expiry.map(|when| (returned - when).as_micros())
             );
         }
     }
