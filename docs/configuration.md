@@ -199,6 +199,9 @@ Mandatory secret redaction runs in every mode.
 Payload redaction uses compact masks when a descriptive marker would increase
 byte size or the local token count. An unsafe mask is refused rather than
 releasing the original credential.
+Optional compression candidates must not increase payload byte size, even if
+they save tokens. Byte-growing prune candidates are refused before publishing
+per-item retrieval evidence. Explicit output encodings remain a separate contract.
 
 | CLI mode | What can leave the payload |
 | --- | --- |

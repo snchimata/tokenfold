@@ -1148,6 +1148,11 @@ fn run_transform_entry(
             return;
         }
     };
+    if candidate.len() > bytes.len() {
+        transform_reports.push(rolled_back(entry, tokens_before));
+        warnings.push(byte_growth_warning(entry.transform_id.as_str()));
+        return;
+    }
 
     let Some(tokens_after_candidate) = deadline.count_candidate(estimator, &candidate) else {
         transform_reports.push(rolled_back(entry, tokens_before));
@@ -1325,6 +1330,13 @@ fn apply_lossy_reduction(
             (Vec::new(), tokens_before, report)
         }
     };
+    let byte_regression = || {
+        let mut report = noop(TransformStatus::RolledBack, None);
+        report
+            .warnings
+            .push(byte_growth_warning(transforms::json_prune::TRANSFORM_ID));
+        (bytes.to_vec(), tokens_before, report)
+    };
     let count = |bytes: &[u8]| deadline.count_candidate(estimator, bytes);
 
     // json_prune has no concept of message roles: it treats a `messages`/`system` array the
@@ -1449,6 +1461,9 @@ fn apply_lossy_reduction(
     let best_case_bytes = serde_json::to_vec(&outcome.json).map_err(|e| {
         TokenFoldError::InternalError(format!("failed to serialize pruned json: {e}"))
     })?;
+    if best_case_bytes.len() > bytes.len() {
+        return Ok(byte_regression());
+    }
     let Some(best_case_tokens) = count(&best_case_bytes) else {
         return Ok(uncounted());
     };
@@ -1460,7 +1475,7 @@ fn apply_lossy_reduction(
         || (policy.require_target
             && (!estimator.info().is_exact
                 || target.is_none_or(|target| best_case_tokens > target)))
-        || (policy.fidelity.is_some() && best_case_bytes.len() >= bytes.len())
+        || (policy.fidelity.is_some() && best_case_bytes.len() == bytes.len())
         || !best_case_safe
     {
         let mut report = noop(TransformStatus::RolledBack, None);
@@ -1614,6 +1629,9 @@ fn apply_lossy_reduction(
         let final_bytes = serde_json::to_vec(&final_json).map_err(|e| {
             TokenFoldError::InternalError(format!("failed to serialize pruned json: {e}"))
         })?;
+        if final_bytes.len() > bytes.len() {
+            return Ok(byte_regression());
+        }
         let Some(tokens) = count(&final_bytes) else {
             return Ok(uncounted());
         };
@@ -1852,6 +1870,15 @@ fn uncounted_candidate_warning(transform_id: &str) -> Warning {
         severity: Severity::Warn,
         transform: Some(transform_id.into()),
         message: "could not verify candidate token count within the bounded work policy".into(),
+    }
+}
+
+fn byte_growth_warning(transform_id: &str) -> Warning {
+    Warning {
+        code: WarningCode::SafetyDowngrade,
+        severity: Severity::Warn,
+        transform: Some(transform_id.into()),
+        message: "candidate would increase payload byte size".into(),
     }
 }
 

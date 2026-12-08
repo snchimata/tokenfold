@@ -2,6 +2,172 @@ use super::*;
 use crate::budget::{CompressionPolicy, SizeThresholds};
 use crate::token_estimator::ByteHeuristicEstimator;
 
+#[cfg(feature = "tiktoken")]
+#[test]
+fn optional_diff_candidate_cannot_trade_more_bytes_for_fewer_tokens() {
+    let raw = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,2 +1,2 @@\n a1b2c3d4e5\n-old\n+new\n";
+    let candidate = transforms::diff::compact_diff(raw, true);
+    let estimator = configured_estimator();
+    assert!(candidate.len() > raw.len());
+    let before = estimator.count_bytes(raw.as_bytes());
+    let after = estimator.count_bytes(candidate.as_bytes());
+    assert!(
+        after < before,
+        "{after} tokens should be fewer than {before}"
+    );
+    eprintln!(
+        "diff: {before} -> {after} tokens, {} -> {} bytes",
+        raw.len(),
+        candidate.len()
+    );
+    let policy = CompressionPolicy::builder()
+        .experimental(true)
+        .enable("diff_compaction")
+        .task_scope(crate::TaskScope::CodeReview)
+        .build()
+        .unwrap();
+    let output = compress_with_estimator(
+        CompressionInput {
+            format: InputFormat::GitDiff,
+            bytes: raw.as_bytes().to_vec(),
+        },
+        &policy,
+        estimator,
+    )
+    .unwrap();
+    assert_eq!(output.bytes, raw.as_bytes());
+    assert_eq!(output.report.compressed_tokens, before);
+    assert!(output.report.transforms.iter().any(
+        |report| report.id == "diff_compaction" && report.status == TransformStatus::RolledBack
+    ));
+}
+
+#[cfg(feature = "tiktoken")]
+#[test]
+fn optional_prune_cannot_publish_a_byte_growing_marker_candidate() {
+    let dense = "q1w2e3r4t5y6u7i8o9p0".repeat(3);
+    let bytes = serde_json::to_vec(&vec![dense; 4]).unwrap();
+    let estimator = configured_estimator();
+    let original_tokens = estimator.count_bytes(&bytes);
+    let proposal = transforms::json_prune::prune(
+        &bytes,
+        &transforms::json_prune::LossyOptions {
+            preserve_paths: Vec::new(),
+            ratio: 0.0,
+            namespace: "default".into(),
+        },
+        estimator,
+    )
+    .unwrap()
+    .expect("fixture must offer a real pruning candidate");
+    let candidate = serde_json::to_vec(&proposal.json).unwrap();
+    let after = estimator.count_bytes(&candidate);
+    eprintln!(
+        "prune: {original_tokens} -> {after} tokens, {} -> {} bytes",
+        bytes.len(),
+        candidate.len()
+    );
+    assert!(after < original_tokens && candidate.len() > bytes.len());
+
+    let temp = std::env::temp_dir().canonicalize().unwrap();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = temp.join(format!(
+        "tokenfold-prune-byte-guard-{}-{nonce}",
+        std::process::id()
+    ));
+    let policy = CompressionPolicy::builder()
+        .lossy(crate::budget::LossyPath::Heuristic)
+        .lossy_ratio(0.0)
+        .retrieval_store_path(Some(root.clone()))
+        .build()
+        .unwrap();
+    let mut retrieval = None;
+    let mut pruning = None;
+    let (output, count, report) = apply_lossy_reduction(
+        &bytes,
+        original_tokens,
+        original_tokens,
+        &policy,
+        InputFormat::Json,
+        estimator,
+        &[],
+        &mut retrieval,
+        &mut pruning,
+        None,
+        &Deadline::new(None, None),
+    )
+    .unwrap();
+    let published = root.exists();
+    if published {
+        assert_eq!(root.canonicalize().unwrap().parent(), Some(temp.as_path()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    assert!(
+        !published,
+        "a byte-growing candidate must be refused before opening storage"
+    );
+    assert_eq!(output, bytes);
+    assert_eq!(count, original_tokens);
+    assert_eq!(report.status, TransformStatus::RolledBack);
+    assert!(retrieval.is_none() && pruning.is_none());
+}
+
+#[test]
+fn optional_prune_rechecks_byte_size_after_restoring_refused_items() {
+    struct LiteralCounter;
+    impl TokenEstimator for LiteralCounter {
+        fn info(&self) -> EstimatorInfo {
+            ByteHeuristicEstimator.info()
+        }
+
+        fn count_bytes(&self, bytes: &[u8]) -> usize {
+            if bytes.starts_with(b"{\"scale\":1000000.0,")
+                && !bytes.windows(7).any(|window| window == b"$tf_ref")
+            {
+                bytes.len().saturating_sub(32)
+            } else {
+                bytes.len()
+            }
+        }
+    }
+
+    let items = serde_json::to_string(&vec!["fixture text ".repeat(30); 4]).unwrap();
+    let original = format!(r#"{{"scale":1e6,"items":{items}}}"#);
+    let restored = serde_json::to_vec(&serde_json::from_str::<Value>(&original).unwrap()).unwrap();
+    assert!(restored.len() > original.len());
+    assert!(LiteralCounter.count_bytes(&restored) < original.len());
+    let policy = CompressionPolicy::builder()
+        .lossy(crate::budget::LossyPath::Heuristic)
+        .lossy_ratio(0.0)
+        .preview(true)
+        .retrieval_max_store_bytes(Some(0))
+        .build()
+        .unwrap();
+    let mut retrieval = None;
+    let mut pruning = None;
+    let (bytes, count, report) = apply_lossy_reduction(
+        original.as_bytes(),
+        original.len(),
+        original.len(),
+        &policy,
+        InputFormat::Json,
+        &LiteralCounter,
+        &[],
+        &mut retrieval,
+        &mut pruning,
+        None,
+        &Deadline::new(None, None),
+    )
+    .unwrap();
+    assert_eq!(report.status, TransformStatus::RolledBack);
+    assert_eq!(bytes, original.as_bytes());
+    assert_eq!(count, original.len());
+    assert!(retrieval.is_none() && pruning.is_none());
+}
+
 #[test]
 fn workflow_tags_keep_the_admitted_unit_byte_exact() {
     let policy = CompressionPolicy::builder().build().unwrap();
