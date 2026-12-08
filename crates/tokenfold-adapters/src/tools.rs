@@ -29,6 +29,11 @@ use serde_json::{Value, json};
 use crate::AdapterFormat;
 
 pub const RETRIEVE_TOOL_NAME: &str = "tokenfold_retrieve";
+const RETRIEVE_MCP_ALIAS: &str = "mcp__tokenfold__tokenfold_retrieve";
+
+pub(crate) fn is_retrieve_name(name: &str) -> bool {
+    matches!(name, RETRIEVE_TOOL_NAME | RETRIEVE_MCP_ALIAS)
+}
 
 /// Build a tool definition, not an invocation or an instruction to modify a request.
 pub fn retrieve_tool(format: AdapterFormat) -> Option<Value> {
@@ -64,9 +69,14 @@ pub fn retrieve_tool(format: AdapterFormat) -> Option<Value> {
 
 pub(crate) fn catalog_declares_retrieve(body: &Value) -> bool {
     body["tools"].as_array().is_some_and(|tools| {
-        tools
-            .iter()
-            .any(|tool| tool_name(tool).as_deref() == Some(RETRIEVE_TOOL_NAME))
+        tools.iter().any(|tool| {
+            tool_name(tool).as_deref().is_some_and(is_retrieve_name)
+                || (tool["type"] == "namespace"
+                    && matches!(tool["name"].as_str(), Some("tokenfold" | "mcp__tokenfold"))
+                    && tool["tools"].as_array().is_some_and(|nested| {
+                        nested.iter().any(|tool| tool["name"] == RETRIEVE_TOOL_NAME)
+                    }))
+        })
     })
 }
 

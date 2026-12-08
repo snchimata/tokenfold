@@ -155,6 +155,136 @@ fn native_wire(wire: &Value) -> Value {
 }
 
 #[test]
+fn proxy_retrieval_tool_is_part_of_the_admitted_reversible_wire_candidate() {
+    use std::time::Instant;
+    use tokenfold_adapters::{observation::plan_reversible_forwarding, tools::retrieve_tool};
+    use tokenfold_core::{Fidelity, budget::PruningPolicy};
+
+    let root =
+        std::env::temp_dir().join(format!("tokenfold-proxy-tool-plan-{}", std::process::id()));
+    let policy = CompressionPolicy::builder()
+        .fidelity(Fidelity::Reversible)
+        .representation(Representation::Json)
+        .retrieval_store_path(Some(root.clone()))
+        .pruning(PruningPolicy {
+            keep_ratio: Some(0.4),
+            preserve_paths: Vec::new(),
+            retrieval_store: None,
+            retrieval_namespace: None,
+        })
+        .build()
+        .unwrap();
+    let original = reversible_rows().to_string();
+
+    for (index, fixture) in FIXTURES[..3].iter().enumerate() {
+        let body = fixture.render("queue-1", "queue-1", &fixture.wire(&original));
+        let prefix_catalog =
+            r#"[ {"name":"queue","description":"keep  this","input_schema":{"type":"object"}} ]"#;
+        let body = if index == 1 {
+            catalog_prefix(&body, prefix_catalog)
+        } else {
+            body
+        };
+        let plan = |input: &str| {
+            plan_reversible_forwarding(fixture.format, input.as_bytes(), &policy, Instant::now())
+                .unwrap_or_else(|_| panic!("failed to plan {:?}", fixture.format))
+        };
+        let prepared = plan(&body);
+        assert!(
+            !prepared.originals.is_empty(),
+            "{:?}: {:?}, {:?}",
+            fixture.format,
+            prepared.reason,
+            prepared.units,
+        );
+        let (bytes, tokens) = prepared.candidate.unwrap();
+        assert!(bytes.len() <= body.len());
+        assert!(tokens <= prepared.original_tokens.unwrap());
+        let text = std::str::from_utf8(&bytes).unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        let tool = retrieve_tool(fixture.format).unwrap();
+        assert_eq!(parsed["tools"].as_array().unwrap().last(), Some(&tool));
+        let marked = parsed.pointer(fixture.unit_path).unwrap().as_str().unwrap();
+        assert!(marked.contains("$tf_ref"));
+        let expected = fixture.render("queue-1", "queue-1", &fixture.wire(marked));
+        let expected = if index == 1 {
+            catalog_prefix(
+                &expected,
+                &format!("{},{tool}]", prefix_catalog.strip_suffix(']').unwrap()),
+            )
+        } else {
+            format!(
+                "{},\"tools\":[{tool}]}}",
+                expected.strip_suffix('}').unwrap()
+            )
+        };
+        assert_eq!(text, expected, "{:?}", fixture.format);
+        assert!(!root.exists(), "planning published an original");
+
+        let alias = tool.to_string().replace(
+            "\"tokenfold_retrieve\"",
+            "\"mcp__tokenfold__tokenfold_retrieve\"",
+        );
+        let original_wire = fixture.render("queue-1", "queue-1", &fixture.wire(&original));
+        let declared = catalog_prefix(&original_wire, &format!("[ {tool} ]"));
+        let declared = plan(&declared);
+        let (declared_wire, _) = declared.candidate.unwrap();
+        assert!(!declared.originals.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&declared_wire).unwrap()["tools"],
+            json!([tool]),
+        );
+        let aliased = catalog_prefix(&original_wire, &format!("[{alias}]"));
+        let forced = catalog_prefix(&original_wire, r#"[],"tool_choice":"none""#);
+        let small = fixture.render(
+            "queue-1",
+            "queue-1",
+            &fixture.wire(r#"{ "rows": [ 1, 2 ] }"#),
+        );
+        let mut inline = vec![aliased, forced, small];
+        if fixture.format == AdapterFormat::OpenAiResponses {
+            inline.push(catalog_prefix(
+                &original_wire,
+                &json!([{"type":"namespace","name":"mcp__tokenfold","tools":[tool]}]).to_string(),
+            ));
+        }
+        for input in inline {
+            let refused = plan(&input);
+            assert!(refused.originals.is_empty(), "{:?}", fixture.format);
+            if let Some((bytes, _)) = refused.candidate {
+                let before: Value = serde_json::from_str(&input).unwrap();
+                let after: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(after.get("tools"), before.get("tools"));
+            }
+        }
+    }
+
+    let fixture = &FIXTURES[0];
+    let marginal = json!({"rows": (0..5).map(|id| json!({
+        "id":id, "detail":"marginal original detail ".repeat(19)
+    })).collect::<Vec<_>>()})
+    .to_string();
+    let raw = fixture.render("queue-1", "queue-1", &fixture.wire(&marginal));
+    let staged =
+        plan_reversible_forwarding(fixture.format, raw.as_bytes(), &policy, Instant::now())
+            .unwrap_or_else(|_| panic!("failed to check retrieval tool overhead"));
+    assert_eq!(staged.reason, Some("retrieve_tool_overhead"));
+    assert!(staged.candidate.is_none() && staged.originals.is_empty());
+    let mut timed = policy;
+    timed.deadline_ms = Some(1);
+    let spent = plan_reversible_forwarding(
+        fixture.format,
+        raw.as_bytes(),
+        &timed,
+        Instant::now() - std::time::Duration::from_secs(1),
+    )
+    .unwrap_or_else(|_| panic!("failed to check retrieval deadline"));
+    assert_eq!(spent.reason, Some("deadline"));
+    assert!(spent.candidate.is_none() && spent.originals.is_empty());
+    assert!(!root.exists(), "planning published an original");
+}
+
+#[test]
 fn reversible_request_requires_an_available_app_tool() {
     let root = std::env::temp_dir().join(format!(
         "tokenfold-sdk-no-retrieve-tool-{}",

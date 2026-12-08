@@ -61,7 +61,9 @@ use tokenfold_core::{
 };
 
 use crate::session::SessionLedger;
-use crate::tools::RETRIEVE_TOOL_NAME;
+use crate::tools::{
+    RETRIEVE_TOOL_NAME, catalog_declares_retrieve, is_retrieve_name, retrieve_tool,
+};
 use crate::{AdapterFormat, verify_shape_parity_until};
 
 mod provider;
@@ -589,6 +591,37 @@ fn observe_with_receipts(
     })
 }
 
+/// Propose a reversible forwarding body without publishing any planned originals.
+/// Accepts only a post-mask baseline. A caller must durably publish every planned original
+/// before it sends a body containing new markers.
+#[doc(hidden)]
+pub fn plan_reversible_forwarding(
+    format: AdapterFormat,
+    payload: &[u8],
+    policy: &CompressionPolicy,
+    start: Instant,
+) -> Result<tokenfold_core::sdk::ProviderPreparation, tokenfold_core::sdk::ProviderError> {
+    use tokenfold_core::sdk::ProviderError;
+    if policy.fidelity != Some(Fidelity::Reversible) || redaction::contains_secret(payload) {
+        return Err(ProviderError::BadOption);
+    }
+    let protocol = match format {
+        AdapterFormat::OpenAiChat => "openai_chat",
+        AdapterFormat::OpenAiResponses => "openai_responses",
+        AdapterFormat::AnthropicMessages => "anthropic_messages",
+        _ => return Err(ProviderError::BadOption),
+    };
+    prepare_provider_request(
+        protocol,
+        payload,
+        policy,
+        tokenfold_core::report::SupportMode::Optimize,
+        false,
+        start,
+        true,
+    )
+}
+
 pub(crate) fn prepare_sdk_request(
     protocol: &str,
     payload: &[u8],
@@ -596,6 +629,18 @@ pub(crate) fn prepare_sdk_request(
     mode: tokenfold_core::report::SupportMode,
     stepped: bool,
     start: Instant,
+) -> Result<tokenfold_core::sdk::ProviderPreparation, tokenfold_core::sdk::ProviderError> {
+    prepare_provider_request(protocol, payload, policy, mode, stepped, start, false)
+}
+
+fn prepare_provider_request(
+    protocol: &str,
+    payload: &[u8],
+    policy: &CompressionPolicy,
+    mode: tokenfold_core::report::SupportMode,
+    stepped: bool,
+    start: Instant,
+    inject_tool: bool,
 ) -> Result<tokenfold_core::sdk::ProviderPreparation, tokenfold_core::sdk::ProviderError> {
     use tokenfold_core::report::SupportMode;
     use tokenfold_core::sdk::{ProviderError, ProviderPreparation};
@@ -663,7 +708,12 @@ pub(crate) fn prepare_sdk_request(
     if !valid {
         return Err(ProviderError::NotJson);
     }
-    let retrieve = reversible && sdk_retrieve_tool(format, &wire);
+    let inject_tool = inject_tool
+        && policy.pruning.is_some()
+        && wire.get("tools").is_none_or(Value::is_array)
+        && !catalog_declares_retrieve(&wire)
+        && retrieve_choice_allows(format, &wire);
+    let retrieve = reversible && (inject_tool || sdk_retrieve_tool(format, &wire));
     let last_assistant = if reversible && policy.target_tokens.is_some() {
         let items = if format == AdapterFormat::OpenAiResponses {
             &wire["input"]
@@ -778,10 +828,27 @@ pub(crate) fn prepare_sdk_request(
         receipts.revert();
         prepared.reason = Some("deadline");
     } else if let Some(tokens) = tokens {
-        if let Some(sdk) = sdk {
-            prepared.originals = sdk.originals;
+        let originals = sdk.map(|sdk| sdk.originals).unwrap_or_default();
+        let mut bytes = outcome.bytes;
+        let admitted = if inject_tool && !originals.is_empty() {
+            append_retrieve_tool(format, &mut bytes, &expired)
+                .filter(|_| bytes.len() <= payload.len())
+                .and_then(|_| candidate_count(&estimator, policy, start, &bytes))
+                .filter(|&count| count <= original_tokens)
+        } else {
+            Some(tokens)
+        };
+        if let Some(tokens) = admitted {
+            prepared.originals = originals;
+            prepared.candidate = Some((bytes, tokens));
+        } else {
+            receipts.revert();
+            prepared.reason = Some(if expired() {
+                "deadline"
+            } else {
+                "retrieve_tool_overhead"
+            });
         }
-        prepared.candidate = Some((outcome.bytes, tokens));
     } else {
         receipts.revert();
         prepared.reason = Some(match outcome.disposition {
@@ -796,6 +863,41 @@ pub(crate) fn prepare_sdk_request(
     prepared.reverted_units = receipts.reverted_count();
     prepared.units = receipts.units;
     Ok(prepared)
+}
+
+fn append_retrieve_tool(
+    format: AdapterFormat,
+    body: &mut Vec<u8>,
+    expired: &dyn Fn() -> bool,
+) -> Option<()> {
+    // The candidate already passed strict JSON validation and exact envelope checks. Splice
+    // only at the end of the tool array (or object), never reserialize caller-owned fields.
+    let text = std::str::from_utf8(body).ok()?;
+    let [tools] = wire::object(text, ["tools"], expired)?;
+    let (offset, prefix, suffix) = if let Some(tools) = tools {
+        let content = tools.strip_prefix('[')?.strip_suffix(']')?;
+        let end = (tools.as_ptr() as usize)
+            .checked_sub(text.as_ptr() as usize)?
+            .checked_add(tools.len() - 1)?;
+        let comma = if content.trim_ascii().is_empty() {
+            ""
+        } else {
+            ","
+        };
+        (end, comma, "")
+    } else {
+        (
+            text.trim_ascii_end().strip_suffix('}')?.len(),
+            ",\"tools\":[",
+            "]",
+        )
+    };
+    let tool = serde_json::to_vec(&retrieve_tool(format)?).ok()?;
+    body.splice(
+        offset..offset,
+        prefix.bytes().chain(tool).chain(suffix.bytes()),
+    );
+    (!expired()).then_some(())
 }
 
 fn sdk_retrieve_tool(format: AdapterFormat, wire: &Value) -> bool {
@@ -829,6 +931,10 @@ fn sdk_retrieve_tool(format: AdapterFormat, wire: &Value) -> bool {
     {
         return false;
     }
+    retrieve_choice_allows(format, wire)
+}
+
+fn retrieve_choice_allows(format: AdapterFormat, wire: &Value) -> bool {
     let Some(choice) = wire.get("tool_choice") else {
         return true;
     };
@@ -1669,7 +1775,7 @@ fn splice_unit(
     estimator: &dyn TokenEstimator,
 ) -> Result<UnitEdit, String> {
     let wire = item.wire.as_bytes();
-    if item.role == "tool" && item.tool == Some(RETRIEVE_TOOL_NAME) {
+    if item.role == "tool" && item.tool.is_some_and(is_retrieve_name) {
         candidate.extend_from_slice(wire);
         return Ok(UnitEdit::Inline("retrieve_loop_guard"));
     }
