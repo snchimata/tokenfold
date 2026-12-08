@@ -3,6 +3,79 @@ use crate::budget::{CompressionPolicy, SizeThresholds};
 use crate::token_estimator::ByteHeuristicEstimator;
 
 #[test]
+fn expired_shell_transforms_do_not_produce_candidates() {
+    let policy = CompressionPolicy::builder().build().unwrap();
+    for id in [TransformId::LogCompaction, TransformId::DiffCompaction] {
+        let expired = Deadline::new(Some(0), None);
+        assert!(
+            apply_single_transform(id, b"x\nx\nx\n", &policy, &expired).is_err(),
+            "{id:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "wall-clock qualification; run serially on a quiet host"]
+fn running_shell_transform_deadlines_keep_the_last_verified_bytes_within_tolerance() {
+    let input = b"x\n".repeat(2_000_000);
+    let policy = CompressionPolicy::builder().build().unwrap();
+    let expected = ByteHeuristicEstimator.count_bytes(&input);
+    let budget_ms = 25;
+    let limit = Duration::from_micros(budget_ms * 1_100);
+    let mut cases = Vec::new();
+    for id in [TransformId::LogCompaction, TransformId::DiffCompaction] {
+        let entry = modes::ALL_ENTRIES
+            .iter()
+            .find(|entry| entry.transform_id == id)
+            .unwrap();
+        for _ in 0..3 {
+            let mut bytes = input.clone();
+            let mut tokens = expected;
+            let mut reports = Vec::new();
+            let mut warnings = Vec::new();
+            let start = Instant::now();
+            let deadline = Deadline::new(Some(budget_ms), Some(start));
+            run_transform_entry(
+                entry,
+                &policy,
+                InputFormat::CommandOutput,
+                &ByteHeuristicEstimator,
+                &[],
+                None,
+                &mut bytes,
+                &mut tokens,
+                &mut reports,
+                &mut warnings,
+                &deadline,
+            );
+            let elapsed = start.elapsed();
+            cases.push((
+                id,
+                elapsed,
+                deadline.reached.get(),
+                reports.first().map(|r| r.status.clone()),
+            ));
+            assert_eq!(tokens, expected);
+            assert!(bytes == input, "{id:?} replaced the last verified output");
+        }
+    }
+    for (id, elapsed, expired, status) in &cases {
+        eprintln!(
+            "{id:?}: {:.3} ms (limit {:.3} ms), expired={expired}, {status:?}",
+            elapsed.as_secs_f64() * 1000.0,
+            limit.as_secs_f64() * 1000.0
+        );
+    }
+    for (id, elapsed, expired, status) in cases {
+        assert!(expired && status == Some(TransformStatus::RolledBack));
+        assert!(
+            elapsed <= limit,
+            "{id:?} exceeded deadline +10%: {elapsed:?} > {limit:?}"
+        );
+    }
+}
+
+#[test]
 fn mandatory_redaction_preserves_unrelated_invalid_utf8() {
     let estimator = configured_estimator();
     for deadline in [None, Some(0)] {

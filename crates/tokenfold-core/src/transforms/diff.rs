@@ -78,6 +78,18 @@ fn flush_dropped_run(out: &mut Vec<String>, dropped_run: &mut usize, marker_noun
 /// Relative order of everything that survives is preserved. Empty input produces empty
 /// output. Output lines are joined with `"\n"` with no trailing newline.
 pub fn compact_diff(input: &str, keep_line_bodies: bool) -> String {
+    compact_diff_checked(input, keep_line_bodies, || false).unwrap_or_default()
+}
+
+/// Discard the entire candidate if its deadline expires during the scan.
+pub(crate) fn compact_diff_checked(
+    input: &str,
+    keep_line_bodies: bool,
+    mut expired: impl FnMut() -> bool,
+) -> Option<String> {
+    if expired() {
+        return None;
+    }
     let marker_noun = if keep_line_bodies {
         "context lines"
     } else {
@@ -87,7 +99,10 @@ pub fn compact_diff(input: &str, keep_line_bodies: bool) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut dropped_run: usize = 0;
 
-    for line in input.lines() {
+    for (index, line) in input.lines().enumerate() {
+        if index % 64 == 0 && expired() {
+            return None;
+        }
         match classify_line(line) {
             LineKind::Structural => {
                 flush_dropped_run(&mut out, &mut dropped_run, marker_noun);
@@ -106,14 +121,30 @@ pub fn compact_diff(input: &str, keep_line_bodies: bool) -> String {
             }
         }
     }
+    if expired() {
+        return None;
+    }
     flush_dropped_run(&mut out, &mut dropped_run, marker_noun);
 
-    out.join("\n")
+    Some(out.join("\n"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_scan_never_returns_a_partial_diff() {
+        let input = SAMPLE_DIFF.repeat(64);
+        let mut calls = 0;
+        assert!(
+            compact_diff_checked(&input, true, || {
+                calls += 1;
+                calls == 4
+            })
+            .is_none()
+        );
+    }
 
     /// A small realistic unified diff for one file: header lines, 3 leading context lines,
     /// one removed line, one added line, then 3 trailing context lines. Matches

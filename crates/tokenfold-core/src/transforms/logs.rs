@@ -89,32 +89,35 @@ fn strip_timestamp(line: &str) -> &str {
 ///   is what appears in the output. When `false` (the default), timestamps are never
 ///   touched, so two lines identical except for their timestamp are treated as distinct.
 pub fn compact(input: &str, remove_timestamps: bool) -> String {
-    if input.is_empty() {
-        return String::new();
-    }
-
-    let lines: Vec<&str> = input.lines().collect();
-
-    if remove_timestamps {
-        let stripped: Vec<&str> = lines.iter().map(|line| strip_timestamp(line)).collect();
-        collapse_adjacent_runs(&stripped)
-    } else {
-        collapse_adjacent_runs(&lines)
-    }
+    compact_checked(input, remove_timestamps, || false).unwrap_or_default()
 }
 
-/// Walks `lines` once, grouping adjacent identical lines into runs and handing each
-/// complete run to [`push_run`]. See [`compact`] for the full behavioral contract.
-fn collapse_adjacent_runs(lines: &[&str]) -> String {
-    let mut out: Vec<String> = Vec::new();
-    let mut iter = lines.iter();
-    let Some(&first) = iter.next() else {
-        return String::new();
+/// Discard the entire candidate if its deadline expires during the scan.
+pub(crate) fn compact_checked(
+    input: &str,
+    remove_timestamps: bool,
+    mut expired: impl FnMut() -> bool,
+) -> Option<String> {
+    if expired() {
+        return None;
+    }
+    let mut lines = input.lines().map(|line| {
+        if remove_timestamps {
+            strip_timestamp(line)
+        } else {
+            line
+        }
+    });
+    let Some(mut current) = lines.next() else {
+        return Some(String::new());
     };
-    let mut current = first;
+    let mut out: Vec<String> = Vec::new();
     let mut count = 1usize;
 
-    for &line in iter {
+    for (index, line) in lines.enumerate() {
+        if index % 64 == 0 && expired() {
+            return None;
+        }
         if line == current {
             count += 1;
         } else {
@@ -123,9 +126,12 @@ fn collapse_adjacent_runs(lines: &[&str]) -> String {
             count = 1;
         }
     }
+    if expired() {
+        return None;
+    }
     push_run(&mut out, current, count);
 
-    out.join("\n")
+    Some(out.join("\n"))
 }
 
 /// Emits one run of `count` adjacent copies of `line` into `out`: collapsed into the
@@ -146,6 +152,19 @@ fn push_run(out: &mut Vec<String>, line: &str, count: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_scan_never_returns_a_partial_log() {
+        let input = "A\nA\nA\nB\n".repeat(128);
+        let mut calls = 0;
+        assert!(
+            compact_checked(&input, false, || {
+                calls += 1;
+                calls == 4
+            })
+            .is_none()
+        );
+    }
 
     #[test]
     fn run_of_four_collapses_to_first_marker_last() {

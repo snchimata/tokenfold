@@ -1185,12 +1185,16 @@ fn apply_single_transform(
         }
         TransformId::LogCompaction => {
             let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
-            Ok(transforms::logs::compact(text, false).into_bytes())
+            transforms::logs::compact_checked(text, false, || deadline.expired())
+                .map(String::into_bytes)
+                .ok_or_else(|| "compression deadline reached".into())
         }
         TransformId::DiffCompaction => {
             let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
             let keep_line_bodies = policy.task_scope != TaskScope::ChangeSummary;
-            Ok(transforms::diff::compact_diff(text, keep_line_bodies).into_bytes())
+            transforms::diff::compact_diff_checked(text, keep_line_bodies, || deadline.expired())
+                .map(String::into_bytes)
+                .ok_or_else(|| "compression deadline reached".into())
         }
     }
 }
