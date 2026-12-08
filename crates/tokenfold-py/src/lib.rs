@@ -23,7 +23,7 @@ use pyo3::IntoPyObjectExt;
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyOSError, PyUnicodeDecodeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList};
+use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 
 use tokenfold_core::retrieval_store::{RetrievalOutcome, RetrievalStore};
 use tokenfold_core::{
@@ -577,6 +577,23 @@ fn parse_measurement_event(py: Python<'_>, bytes: &[u8]) -> PyResult<Py<PyAny>> 
         .map_err(|error| InvalidInputError::new_err(error.to_string()))?;
     let value = serde_json::to_value(event).map_err(|e| InternalError::new_err(e.to_string()))?;
     json_to_py(py, &value)
+}
+
+/// Classify text or bytes without changing the input.
+#[pyfunction]
+fn detect(payload: &Bound<'_, PyAny>) -> PyResult<String> {
+    let bytes = if let Ok(bytes) = payload.cast::<PyBytes>() {
+        bytes.as_bytes()
+    } else if let Ok(text) = payload.cast::<PyString>() {
+        text.to_str()
+            .map_err(|_| InvalidInputError::new_err("detector text is not well-formed Unicode"))?
+            .as_bytes()
+    } else {
+        return Err(InvalidInputError::new_err(
+            "detector input must be str or bytes",
+        ));
+    };
+    Ok(tokenfold_core::router::detect(bytes).to_string())
 }
 
 fn report_to_py(
@@ -1147,6 +1164,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(inspect, m)?)?;
     m.add_function(wrap_pyfunction!(parse_report, m)?)?;
     m.add_function(wrap_pyfunction!(parse_measurement_event, m)?)?;
+    m.add_function(wrap_pyfunction!(detect, m)?)?;
     m.add_function(wrap_pyfunction!(decode, m)?)?;
     m.add_function(wrap_pyfunction!(retrieve, m)?)?;
     fit::register(py, m)?;

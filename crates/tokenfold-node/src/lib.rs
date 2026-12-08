@@ -61,6 +61,11 @@ pub fn measurement_event_json(source: String) -> Result<String> {
     serde_json::to_string(&event).map_err(|_| error("InternalError"))
 }
 
+#[napi]
+pub fn detect(payload: Buffer) -> String {
+    tokenfold_core::router::detect(&payload).to_string()
+}
+
 #[derive(Default)]
 struct Cancel {
     cancelled: AtomicBool,

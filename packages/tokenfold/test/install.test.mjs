@@ -43,10 +43,12 @@ test('fresh packed install outside checkout: native Core, fake worker, missing a
     const runtimeURL=pathToFileURL(join(facade,'test/runtime-fixture.mjs')).href;
     writeFileSync(script,`
       import assert from 'node:assert/strict';
-      import {fit,Tokenfold,Receipt} from 'tokenfold';
+      import {fit,detect,Tokenfold,Receipt} from 'tokenfold';
       import {binaryPath,run} from 'tokenfold/cli';
       import {runtimeFixture,context} from ${JSON.stringify(runtimeURL)};
       assert.equal(typeof binaryPath,'function');assert.equal(typeof run,'function');
+      assert.equal(detect('{"x":1}'),'json');
+      assert.equal(detect(Uint8Array.of(0,255)),'binary');
       const result=await fit('fresh native install',{targetTokens:100});
       assert.equal(result.requireMet(),'fresh native install');
       assert.deepEqual(Receipt.fromJSON(result.receipt.toJSON()).toJSON(),result.receipt.toJSON());

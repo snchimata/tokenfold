@@ -45,6 +45,8 @@
   Observed rows keep projected and realized savings separate.
 - Run installed `tokenfold-<name>` executables on `PATH` for external CLI
   commands, without shadowing built-ins or rewriting extension arguments.
+- Expose the shared, read-only content detector in Python and Node as `detect()`,
+  with the same content labels as `tokenfold detect`.
 - Validate proxy request targets before routing and reject invalid upstream base URLs at startup.
 - Return upstream error and redirect responses without following redirects, and record
   the original HTTP status in measurement events (schema 1.1; readers accept 1.x).

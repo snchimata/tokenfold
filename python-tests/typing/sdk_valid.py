@@ -1,7 +1,8 @@
 from typing import assert_type
-from tokenfold import (fit, Tokenfold, Data, Context, Group, Request, FitResult,
+from tokenfold import (fit, detect, Tokenfold, Data, Context, Group, Request, FitResult,
                        JsonObject, BudgetMode, TokenCount, RenderedRequest)
 assert_type(fit("text", target_tokens=1), FitResult[str])
+assert_type(detect(b"{}"), str)
 assert_type(fit(Data({"x": 1}), target_tokens=1).payload, str)
 assert_type(fit(Context("query", (Group("a", "text"),)), target_tokens=1).require_fit(), str)
 payload: JsonObject = {"model": "model", "messages": [{"role": "user", "content": "hi"}]}

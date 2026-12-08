@@ -11,6 +11,10 @@ result = fit("Keep this text unchanged.", target_tokens=32)
 text = result.require_met()
 ```
 
+In 0.7, `from tokenfold import detect` classifies `str` or `bytes` in-process.
+`detect('{"x":1}')` returns the same `"json"` label as `tokenfold detect`.
+Pass binary data as `bytes`; detection never rewrites or stores it.
+
 Advanced compression, decoding, retrieval and historical compression report readers
 are available under `tokenfold.lowlevel`. Fit receipts are a separate schema.
 

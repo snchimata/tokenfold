@@ -22,6 +22,7 @@ interface Addon {
   NativeClient: new (config: string | undefined, capacity: number, timeout: number) => NativeClient;
   receiptJson(source: string): string;
   measurementEventJson(source: string): string;
+  detect(payload: Buffer): string;
   count(kind: string, value: string, source: string): Promise<string>;
 }
 let addon: Addon | undefined;

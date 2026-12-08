@@ -25,6 +25,8 @@ sys.addaudithook(offline)
 import tokenfold
 from tokenfold import lowlevel
 assert not hasattr(tokenfold, "compress")
+assert tokenfold.detect('{"x":1}') == "json"
+assert tokenfold.detect(b"\x00\xff") == "binary"
 assert tokenfold.fit("offline text", target_tokens=20).require_met() == "offline text"
 assert lowlevel.compress("{\"x\":1}", format="json").report.schema_version == "2.0"
 print(tokenfold.__file__)

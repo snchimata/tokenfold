@@ -24,6 +24,11 @@ const text: string = result.requireMet(); // throws if not exactly within the ce
 console.log(result.receipt.accounting.counterId, result.tokensSaved);
 ```
 
+In 0.7, `import { detect } from "tokenfold"` exposes the same read-only
+classification as `tokenfold detect`. It returns a label such as `"json"` or
+`"binary"` from a string or `Uint8Array` (including a Node `Buffer`), without
+changing the input or spawning the CLI.
+
 Inputs are plain discriminated objects, including nested groups; no wrapper classes
 or manual payload unwrapping are needed. `kind: "json_data"` renders compact JSON
 (or explicitly reversible `representation: "folded"`). Provider inputs use
