@@ -231,7 +231,9 @@ allowlist.
 
 Native compression receipts use schema 2.2. The `fidelity` field records
 the permission requested, not proof that pruning ran; check `pruning.applied`
-and `pruning.evidence_refs` for the result. In `wrap`, the field describes
+and `pruning.evidence_refs` for the result. The evidence count includes only
+references published by this run, not existing input markers. A preview
+reports projected drops, but it publishes no evidence. In `wrap`, the field describes
 Tokenfold's core compression stage, not an external filter or command capture.
 
 ### Named savings profiles

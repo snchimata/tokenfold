@@ -1030,25 +1030,26 @@ fn apply_transforms(
     report.pruning = committed_pruning.or_else(|| {
         (policy.pruning_enabled() && !deadline.expired()).then(|| {
             let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-            pruning_report(policy, &value, lossy_applied)
+            pruning_report(policy, count_array_slots(&value), 0, lossy_applied)
         })
     });
     Ok(CompressionOutput { bytes, report })
 }
 
-fn pruning_report(policy: &CompressionPolicy, value: &Value, applied: bool) -> PruningReport {
-    fn counts(value: &Value) -> (usize, usize) {
-        let add = |(a, b), (c, d)| (a + c, b + d);
-        match value {
-            Value::Object(map) => map
-                .values()
-                .map(counts)
-                .fold((0, usize::from(map.contains_key("$tf_ref"))), add),
-            Value::Array(items) => items.iter().map(counts).fold((items.len(), 0), add),
-            _ => (0, 0),
-        }
+fn count_array_slots(value: &Value) -> usize {
+    match value {
+        Value::Object(map) => map.values().map(count_array_slots).sum(),
+        Value::Array(items) => items.len() + items.iter().map(count_array_slots).sum::<usize>(),
+        _ => 0,
     }
-    let (candidate_items, pruned_items) = counts(value);
+}
+
+fn pruning_report(
+    policy: &CompressionPolicy,
+    candidate_items: usize,
+    pruned_items: usize,
+    applied: bool,
+) -> PruningReport {
     PruningReport {
         requested: true,
         applied,
@@ -1056,7 +1057,11 @@ fn pruning_report(policy: &CompressionPolicy, value: &Value, applied: bool) -> P
         candidate_items,
         retained_items: candidate_items.saturating_sub(pruned_items),
         pruned_items,
-        evidence_refs: if policy.preview { 0 } else { pruned_items },
+        evidence_refs: if policy.preview || policy.fidelity == Some(Fidelity::Lossy) {
+            0
+        } else {
+            pruned_items
+        },
         preserve_paths: policy.lossy_preserve.clone(),
     }
 }
@@ -1495,16 +1500,12 @@ fn apply_lossy_reduction(
     }
     if irreversible {
         let counts = outcome.report;
-        *committed_pruning = Some(PruningReport {
-            requested: true,
-            applied: true,
-            preview: policy.preview,
-            candidate_items: counts.total_candidates,
-            retained_items: counts.total_candidates - counts.dropped_candidates,
-            pruned_items: counts.dropped_candidates,
-            evidence_refs: 0,
-            preserve_paths: policy.lossy_preserve.clone(),
-        });
+        *committed_pruning = Some(pruning_report(
+            policy,
+            counts.total_candidates,
+            counts.dropped_candidates,
+            true,
+        ));
         return Ok((
             best_case_bytes,
             best_case_tokens,
@@ -1581,7 +1582,6 @@ fn apply_lossy_reduction(
                 )
             })
             .collect();
-        let candidate_pruning = pruning_report(policy, &outcome.json, true);
         if deadline.expired() {
             return Ok(deadline_hit());
         }
@@ -1600,7 +1600,6 @@ fn apply_lossy_reduction(
             return Ok(deadline_hit());
         }
         if matches!(stored, Some(Ok(Some(_)))) {
-            *committed_pruning = Some(candidate_pruning);
             persisted_bytes = outcome.dropped.iter().map(|item| item.bytes.len()).sum();
             marker_count = outcome.dropped.len();
         } else {
@@ -1667,6 +1666,19 @@ fn apply_lossy_reduction(
     } else {
         TransformStatus::Applied
     };
+    if status == TransformStatus::Applied {
+        let pruned = if policy.preview {
+            outcome.dropped.len() - restore.len()
+        } else {
+            marker_count
+        };
+        *committed_pruning = Some(pruning_report(
+            policy,
+            outcome.report.total_candidates,
+            pruned,
+            true,
+        ));
+    }
     let bytes_out = if status == TransformStatus::RolledBack {
         bytes.to_vec()
     } else {

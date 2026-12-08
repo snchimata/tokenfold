@@ -2,6 +2,183 @@ use super::*;
 use crate::budget::{CompressionPolicy, SizeThresholds};
 use crate::token_estimator::ByteHeuristicEstimator;
 
+#[test]
+fn budget_receipt_never_counts_inherited_refs_as_new_pruning_evidence() {
+    let rows: Vec<_> = (0..20)
+        .map(|id| serde_json::json!({"id":id,"detail":"keep the original record in the evidence store ".repeat(12)}))
+        .collect();
+    let marker =
+        serde_json::json!({"$tf_ref":{"hash":"a".repeat(64),"alg":"sha256","namespace":"default"}});
+    let payload = serde_json::json!({"inherited":marker,"rows":rows});
+    let input = CompressionInput::json(serde_json::to_vec(&payload).unwrap());
+    let estimator = ByteHeuristicEstimator;
+    let original = estimator.count_bytes(&input.bytes);
+    let temp = std::env::temp_dir().canonicalize().unwrap();
+    let root = temp.join(format!("tokenfold-c49-inherited-{}", std::process::id()));
+    let policy = CompressionPolicy::builder()
+        .representation(Representation::Json)
+        .pruning(crate::PruningPolicy {
+            keep_ratio: Some(0.4),
+            retrieval_store: Some(root.clone()),
+            preserve_paths: Vec::new(),
+            retrieval_namespace: None,
+        });
+    for (target, status) in [(original, BudgetStatus::Met), (1, BudgetStatus::BestEffort)] {
+        let output = compress_with_estimator(
+            input.clone(),
+            &policy
+                .clone()
+                .fidelity(Fidelity::Reversible)
+                .target_tokens(target)
+                .build()
+                .unwrap(),
+            &estimator,
+        )
+        .unwrap();
+        assert_eq!(output.bytes, input.bytes);
+        assert_eq!(output.report.budget.unwrap().status, status);
+        let prune = output.report.pruning.unwrap();
+        assert!(!prune.applied);
+        assert_eq!((prune.pruned_items, prune.evidence_refs), (0, 0));
+        assert!(output.report.retrieval.is_none());
+        assert!(!root.exists());
+    }
+    let output = compress_with_estimator(input, &policy.build().unwrap(), &estimator).unwrap();
+    let emitted: Value = serde_json::from_slice(&output.bytes).unwrap();
+    assert_eq!(emitted["inherited"], payload["inherited"]);
+    let new_refs = emitted["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row.get("$tf_ref").is_some())
+        .count();
+    let prune = output.report.pruning.unwrap();
+    assert_eq!(root.canonicalize().unwrap().parent(), Some(temp.as_path()));
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(new_refs > 0 && prune.applied);
+    assert_eq!(
+        (prune.pruned_items, prune.evidence_refs),
+        (new_refs, new_refs)
+    );
+}
+
+#[cfg(feature = "tiktoken")]
+#[test]
+fn exact_budget_pressure_uses_reversible_storage_only_after_a_lossless_miss() {
+    use crate::retrieval_store::{RetrievalOutcome, resolve_markers};
+    let rows: Vec<_> = (0..20)
+        .map(|id| serde_json::json!({"id":id,"detail":"keep the original record in the evidence store ".repeat(12)}))
+        .collect();
+    let value = serde_json::json!({"rows":rows});
+    let input = CompressionInput::json(serde_json::to_vec_pretty(&value).unwrap());
+    let estimator = crate::token_estimator::TiktokenEstimator::o200k_base().unwrap();
+    let count = |bytes: &[u8]| estimator.count_bytes(bytes);
+    let lossless_bytes = serde_json::to_vec(&value).unwrap();
+    let roomy = count(&lossless_bytes);
+    let tight = 1850;
+    assert!(count(&input.bytes) > roomy && roomy > tight);
+
+    let temp = std::env::temp_dir().canonicalize().unwrap();
+    let root = temp.join(format!("tokenfold-c49-pressure-{}", std::process::id()));
+    let authorized = CompressionPolicy::builder()
+        .fidelity(Fidelity::Reversible)
+        .representation(Representation::Json)
+        .require_target(true)
+        .pruning(crate::PruningPolicy {
+            keep_ratio: Some(0.4),
+            retrieval_store: Some(root.clone()),
+            preserve_paths: Vec::new(),
+            retrieval_namespace: None,
+        });
+    let lossless = compress_with_estimator(
+        input.clone(),
+        &authorized.clone().target_tokens(roomy).build().unwrap(),
+        &estimator,
+    )
+    .unwrap();
+    assert_eq!(lossless.bytes, lossless_bytes);
+    assert!(lossless.report.meets_exact_target());
+    let skipped = lossless.report.pruning.unwrap();
+    assert!(!skipped.applied && skipped.evidence_refs == 0);
+    assert!(!root.exists());
+
+    let best = compress_with_estimator(
+        input.clone(),
+        &CompressionPolicy::builder()
+            .fidelity(Fidelity::Lossless)
+            .representation(Representation::Json)
+            .target_tokens(tight)
+            .build()
+            .unwrap(),
+        &estimator,
+    )
+    .unwrap();
+    assert_eq!(best.bytes, lossless_bytes);
+    assert_eq!(best.report.budget.unwrap().status, BudgetStatus::BestEffort);
+    assert!(!root.exists());
+
+    let preview = compress_with_estimator(
+        input.clone(),
+        &authorized
+            .clone()
+            .target_tokens(tight)
+            .preview(true)
+            .build()
+            .unwrap(),
+        &estimator,
+    )
+    .unwrap();
+    assert!(preview.report.meets_exact_target());
+    let projected = preview.report.pruning.unwrap();
+    assert!(projected.applied && projected.pruned_items > 0 && projected.evidence_refs == 0);
+    assert!(!root.exists());
+
+    let reversible = compress_with_estimator(
+        input,
+        &authorized.target_tokens(tight).build().unwrap(),
+        &estimator,
+    )
+    .unwrap();
+    assert!(reversible.report.meets_exact_target());
+    assert_eq!(
+        reversible.report.budget.unwrap().achieved_tokens,
+        count(&reversible.bytes)
+    );
+    let store = RetrievalStore::filesystem(&root);
+    let restored = resolve_markers(&reversible.bytes, Some(&store), "default", &[], None).unwrap();
+    assert_eq!(root.canonicalize().unwrap().parent(), Some(temp.as_path()));
+    std::fs::remove_dir_all(root).unwrap();
+    let RetrievalOutcome::Found(restored) = restored else {
+        panic!("failed to resolve stored markers");
+    };
+    let pruning = reversible.report.pruning.unwrap();
+    assert!(pruning.applied && pruning.evidence_refs > 0);
+    assert_eq!(pruning.evidence_refs, restored.marker_count);
+    assert_eq!(pruning.pruned_items, projected.pruned_items);
+    assert_eq!(
+        pruning.candidate_items,
+        pruning.pruned_items + pruning.retained_items
+    );
+    assert_eq!(restored.bytes, lossless_bytes);
+
+    let protected = b"<system-reminder>preserve the complete workflow bytes</system-reminder>";
+    let kept = compress_with_estimator(
+        CompressionInput::plain_text(protected),
+        &CompressionPolicy::builder()
+            .fidelity(Fidelity::Lossless)
+            .target_tokens(1)
+            .build()
+            .unwrap(),
+        &estimator,
+    )
+    .unwrap();
+    assert_eq!(kept.bytes, protected);
+    let budget = kept.report.budget.unwrap();
+    assert_eq!(budget.status, BudgetStatus::Unreachable);
+    assert_eq!(budget.protected_floor, count(protected));
+    assert_eq!(budget.achieved_tokens, count(protected));
+}
+
 #[cfg(feature = "tiktoken")]
 #[test]
 fn optional_diff_candidate_cannot_trade_more_bytes_for_fewer_tokens() {
