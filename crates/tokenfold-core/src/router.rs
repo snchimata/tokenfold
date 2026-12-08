@@ -93,6 +93,14 @@ pub(crate) fn validate_json(bytes: &[u8]) -> Result<(), serde_json::Error> {
     serde_json::from_slice::<JsonShape>(bytes).map(drop)
 }
 
+pub(crate) fn validate_json_checked(
+    bytes: &[u8],
+    expired: impl FnMut() -> bool,
+) -> serde_json::Result<Option<()>> {
+    crate::transforms::json::read_json_checked::<JsonShape>(bytes, expired)
+        .map(|shape| shape.map(drop))
+}
+
 /// Protect workflow markers without classifying ordinary HTML or XML as workflow content.
 pub fn has_workflow_tags(bytes: &[u8]) -> bool {
     has_literals_or_decoded_workflow_tags(bytes, None)

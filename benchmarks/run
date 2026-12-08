@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the bounded, seeded Core benchmark and write JSON to stdout."""
+"""Run a seeded Core benchmark profile and write JSON to stdout."""
 
 import argparse
 from pathlib import Path
@@ -19,10 +19,12 @@ def unsigned_seed(text):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", required=True, type=unsigned_seed)
+    parser.add_argument("--profile", choices=("seeded_smoke", "c10"), default="seeded_smoke")
     args = parser.parse_args()
+    flag = "--c10" if args.profile == "c10" else "--seed"
     return subprocess.call(
         ["cargo", "bench", "--offline", "--locked", "-j", "1", "-p", "tokenfold-core",
-         "--bench", "compression_bench", "--", "--seed", str(args.seed)],
+         "--bench", "compression_bench", "--", flag, str(args.seed)],
         cwd=Path(__file__).resolve().parents[1],
     )
 

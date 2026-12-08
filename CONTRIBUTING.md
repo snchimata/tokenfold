@@ -47,6 +47,15 @@ gh pr merge --squash --delete-branch    # once CI is green
 Run the checks in [AGENTS.md](AGENTS.md) before opening the PR; CI runs the
 same ones.
 
+For the 0.7 large-JSON (C10) check, run
+`python benchmarks/run --seed 42 --profile c10` on an otherwise idle machine.
+It uses one build job and writes the exact 2 MB fixture's digests, raw warm
+latency samples, and live allocations to stdout. It fails if compact output or
+exact token accounting changes, p95 exceeds 300 ms, or peak live allocation
+(including the input) exceeds 10× input size. This is distinct from the default
+seeded smoke and the legacy performance regression check. Run the same profile
+on the designated CI runner before recording release qualification.
+
 ## Cutting a release
 
 Release commits go through a PR like everything else.

@@ -11,6 +11,7 @@
 //! `benches/THRESHOLDS.toml`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::fmt::Write;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -18,7 +19,9 @@ use serde_json::json;
 use tokenfold_core::report::CompressionReport;
 use tokenfold_core::retrieval_store::hex_sha256;
 use tokenfold_core::token_estimator::configured_estimator;
-use tokenfold_core::{CompressionInput, CompressionPolicy, Preset, compress_with_estimator};
+use tokenfold_core::{
+    CompressionInput, CompressionPolicy, Fidelity, Preset, Representation, compress_with_estimator,
+};
 
 struct CountingAllocator;
 
@@ -44,6 +47,18 @@ unsafe impl GlobalAlloc for CountingAllocator {
             LIVE_CHANGE.fetch_sub(layout.size() as isize, Ordering::Relaxed);
         }
         unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // Use the production allocator's realloc rather than forcing allocate-copy-free.
+        let ptr = unsafe { System.realloc(ptr, layout, new_size) };
+        if RECORD_MEMORY.load(Ordering::Relaxed) && !ptr.is_null() {
+            BYTES_ALLOCATED.fetch_add(new_size, Ordering::Relaxed);
+            let delta = new_size as isize - layout.size() as isize;
+            let live = LIVE_CHANGE.fetch_add(delta, Ordering::Relaxed) + delta;
+            PEAK_LIVE_CHANGE.fetch_max(live, Ordering::Relaxed);
+        }
+        ptr
     }
 }
 
@@ -125,17 +140,14 @@ fn measure(
     input_bytes: &[u8],
     format_ctor: impl Fn(Vec<u8>) -> CompressionInput,
     iterations: usize,
+    policy: &CompressionPolicy,
 ) -> (Timing, CompressionReport) {
-    let policy = CompressionPolicy::builder()
-        .preset(Preset::Balanced)
-        .build()
-        .expect("valid policy");
     // Pin the bundled encoding rather than reading a host's models.toml for these fixtures.
     let estimator = configured_estimator();
 
     for _ in 0..3 {
         let input = format_ctor(input_bytes.to_vec());
-        let _ = compress_with_estimator(input, &policy, estimator).expect("compress succeeds");
+        let _ = compress_with_estimator(input, policy, estimator).expect("compress succeeds");
     }
 
     let mut millis = Vec::with_capacity(iterations);
@@ -143,7 +155,7 @@ fn measure(
     for _ in 0..iterations {
         let input = format_ctor(input_bytes.to_vec());
         let start = Instant::now();
-        let output = compress_with_estimator(input, &policy, estimator).expect("compress succeeds");
+        let output = compress_with_estimator(input, policy, estimator).expect("compress succeeds");
         millis.push(start.elapsed().as_secs_f64() * 1000.0);
         last_report = Some(output.report);
     }
@@ -166,11 +178,14 @@ struct Memory {
 }
 
 fn measure_memory(input_bytes: &[u8], format_ctor: impl Fn(Vec<u8>) -> CompressionInput) -> Memory {
-    let policy = CompressionPolicy::builder()
+    measure_memory_for_policy(format_ctor(input_bytes.to_vec()), &balanced_policy())
+}
+
+fn balanced_policy() -> CompressionPolicy {
+    CompressionPolicy::builder()
         .preset(Preset::Balanced)
         .build()
-        .expect("valid policy");
-    measure_memory_for_policy(format_ctor(input_bytes.to_vec()), &policy)
+        .expect("valid policy")
 }
 
 fn measure_memory_for_policy(input: CompressionInput, policy: &CompressionPolicy) -> Memory {
@@ -193,6 +208,15 @@ fn measure_memory_for_policy(input: CompressionInput, policy: &CompressionPolicy
 struct Thresholds {
     thresholds: ThresholdValues,
     seeded_smoke: SmokeConfig,
+    c10: C10Config,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct C10Config {
+    input_bytes: usize,
+    samples: usize,
+    p95_ms: f64,
+    max_peak_live_ratio: usize,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -221,7 +245,7 @@ fn seeded_case(
     input: fn(Vec<u8>) -> CompressionInput,
     samples: usize,
 ) -> (serde_json::Value, bool, f64) {
-    let (timing, report) = measure(bytes, input, samples);
+    let (timing, report) = measure(bytes, input, samples, &balanced_policy());
     let memory = measure_memory(bytes, input);
     let value = json!({
         "input_bytes": bytes.len(),
@@ -265,6 +289,110 @@ fn run_seeded(seed: u64, config: Thresholds) {
     println!("{output:#}");
     if !passed {
         eprintln!("seeded smoke requires exact token counts and the JSON savings floor");
+        std::process::exit(1);
+    }
+}
+
+fn c10_fixture(target: usize, seed: u64) -> Vec<u8> {
+    const START: &str = "{\n  \"events\": [\n";
+    let mut out = String::with_capacity(target);
+    out.push_str(START);
+    let mut state = seed;
+    let end = "\n  ]\n}";
+    loop {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let before = out.len();
+        if before > START.len() {
+            out.push_str(",\n");
+        }
+        let region = ["east", "west", "north"][((state >> 32) % 3) as usize];
+        write!(
+            out,
+            "    {{ \"event_id\": {}, \"region\": \"{region}\", \"status\": \"ready\", \"timing\": {{ \"wait_ms\": {}, \"retry\": false }} }}",
+            state >> 16,
+            state % 500,
+        )
+        .unwrap();
+        if out.len() + end.len() > target {
+            out.truncate(before);
+            break;
+        }
+    }
+    out.push_str(end);
+    out.extend(std::iter::repeat_n(' ', target - out.len()));
+    out.into_bytes()
+}
+
+fn run_c10(seed: u64, config: C10Config) {
+    let input = c10_fixture(config.input_bytes, seed);
+    let policy = CompressionPolicy::builder()
+        .preset(Preset::Balanced)
+        .fidelity(Fidelity::Lossless)
+        .representation(Representation::Json)
+        .build()
+        .expect("valid C10 policy");
+    let (timing, report) = measure(&input, CompressionInput::json, config.samples, &policy);
+    let memory = measure_memory_for_policy(CompressionInput::json(input.clone()), &policy);
+    // Scope the oracle and its tree outside the recorded allocator and time samples.
+    let oracle: serde_json::Value = serde_json::from_slice(&input).expect("valid C10 fixture");
+    let compact = serde_json::to_vec(&oracle).unwrap();
+    let output = compress_with_estimator(
+        CompressionInput::json(input.clone()),
+        &policy,
+        configured_estimator(),
+    )
+    .unwrap();
+    let compact_output = output.bytes == compact && output.bytes.len() < input.len();
+    #[cfg(feature = "tiktoken")]
+    let reference_tokens = {
+        let exact = tiktoken_rs::o200k_base().expect("pinned C10 reference encoding");
+        let count = |bytes| {
+            exact
+                .encode_with_special_tokens(std::str::from_utf8(bytes).unwrap())
+                .len()
+        };
+        Some((count(&input), count(&compact)))
+    };
+    #[cfg(not(feature = "tiktoken"))]
+    let reference_tokens = None;
+    let exact_accounting = report.estimator.is_exact
+        && report.original_tokens == output.report.original_tokens
+        && report.compressed_tokens == output.report.compressed_tokens
+        && reference_tokens == Some((report.original_tokens, report.compressed_tokens))
+        && report.compressed_tokens < report.original_tokens;
+    // measure_memory starts with the owned input buffer already allocated.
+    let peak = input.len() + memory.peak_additional_live_bytes;
+    let limit = input.len() * config.max_peak_live_ratio;
+    let passed =
+        compact_output && exact_accounting && timing.p95_ms <= config.p95_ms && peak <= limit;
+    let value = json!({
+        "schema_version": "1.0",
+        "profile": "c10",
+        "seed": seed,
+        "input_bytes": input.len(),
+        "input_sha256": hex_sha256(&input),
+        "output_bytes": output.bytes.len(),
+        "output_sha256": hex_sha256(&output.bytes),
+        "compact_output": compact_output,
+        "exact_accounting": exact_accounting,
+        "estimator": report.estimator,
+        "reference_tokens": reference_tokens,
+        "original_tokens": report.original_tokens,
+        "compressed_tokens": report.compressed_tokens,
+        "samples": config.samples,
+        "latency_samples_ms": timing.latency_samples_ms,
+        "p50_ms": timing.p50_ms,
+        "p95_ms": timing.p95_ms,
+        "p95_limit_ms": config.p95_ms,
+        "allocated_bytes": memory.allocated_bytes,
+        "peak_additional_live_bytes": memory.peak_additional_live_bytes,
+        "peak_including_input_bytes": peak,
+        "peak_limit_bytes": limit,
+        "passed": passed,
+    });
+    println!("{value:#}");
+    if !passed {
+        eprintln!("C10 did not meet the exact-output, latency, or peak-allocation gate");
         std::process::exit(1);
     }
 }
@@ -358,21 +486,33 @@ fn main() {
             return;
         }
         if let [flag, seed] = args.as_slice()
-            && flag == "--seed"
             && let Ok(seed) = seed.parse()
         {
-            run_seeded(seed, thresholds);
-            return;
+            if flag == "--seed" {
+                run_seeded(seed, thresholds);
+                return;
+            }
+            if flag == "--c10" {
+                run_c10(seed, thresholds.c10);
+                return;
+            }
         }
-        eprintln!("usage: compression_bench [--seed <unsigned 64-bit seed> | --deadline-probe]");
+        eprintln!("usage: compression_bench [--seed <n> | --c10 <n> | --deadline-probe]");
         std::process::exit(2);
     }
 
     let command_output = command_output_fixture(900_000, 0);
     let structured_json = structured_json_fixture(1_800_000, 0);
 
-    let (command, _) = measure(&command_output, CompressionInput::command_output, 15);
-    let (structured, report) = measure(&structured_json, CompressionInput::openai_json, 15);
+    let policy = balanced_policy();
+    let (command, _) = measure(
+        &command_output,
+        CompressionInput::command_output,
+        15,
+        &policy,
+    );
+    let (structured, report) =
+        measure(&structured_json, CompressionInput::openai_json, 15, &policy);
     let command_p95 = command.p95_ms;
     let json_p95 = structured.p95_ms;
     let json_savings_ratio = report.savings_ratio;

@@ -20,3 +20,10 @@ min_exact_token_savings_ratio = 0.40 # measured 0.4563
 command_output_bytes = 16384
 structured_json_bytes = 32768
 samples = 5
+
+[c10]
+# W3 / RC1 qualification target; independent of the legacy gross-regression gate.
+input_bytes = 2000000
+samples = 21
+p95_ms = 300.0
+max_peak_live_ratio = 10

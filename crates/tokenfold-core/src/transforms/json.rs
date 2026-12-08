@@ -17,9 +17,8 @@
 //! are still true.
 //!
 //! Instead, this transform:
-//! 1. Validates the input by parsing it into a `serde_json::Value` and immediately
-//!    discarding it. This enforces valid UTF-8 and valid JSON grammar (rejecting things
-//!    like unterminated strings) without ever using the parsed value for output.
+//! 1. Validates UTF-8 and JSON grammar with the router's streaming visitor, without
+//!    building a value tree.
 //! 2. Performs a single lexical pass over the original bytes, tracking whether the
 //!    cursor is inside a string literal (so whitespace inside strings is never touched)
 //!    and whether the current byte is escaped (so an escaped quote `\"` does not
@@ -44,10 +43,7 @@ pub fn minify_json(input: &[u8]) -> Result<Vec<u8>, JsonMinifyError> {
         return Ok(Vec::new());
     }
 
-    // Validate only; the parsed `Value` is discarded. This is what rejects invalid
-    // UTF-8, malformed JSON, and unterminated strings before the lexical pass below
-    // ever runs.
-    serde_json::from_slice::<serde_json::Value>(input)?;
+    crate::router::validate_json(input)?;
     Ok(strip_whitespace(input, || false).unwrap_or_default())
 }
 
@@ -60,7 +56,7 @@ pub(crate) fn minify_json_checked(
     let Some(out) = strip_whitespace(input, &mut expired) else {
         return Ok(None);
     };
-    if !input.is_empty() && parse_json_checked(input, expired)?.is_none() {
+    if !input.is_empty() && crate::router::validate_json_checked(input, expired)?.is_none() {
         return Ok(None);
     }
     Ok(Some(out))
@@ -257,8 +253,20 @@ mod tests {
     }
 
     #[test]
-    fn budgeted_minification_never_repairs_invalid_input() {
-        for invalid in [b"1 2".as_slice(), b"{\"s\":\"\xff\"}", br#"{"s":""#] {
+    fn minification_never_repairs_invalid_input() {
+        for invalid in [
+            b"1 2".as_slice(),
+            b"{\"s\":\"\xff\"}",
+            br#"{"s":""#,
+            br#"{"s":"\uD800"}"#,
+            br#"{"\uD800":0}"#,
+            br#"{"n":1e999}"#,
+            b"[1,]",
+        ] {
+            assert!(matches!(
+                minify_json(invalid),
+                Err(JsonMinifyError::Invalid(_))
+            ));
             for spaces in [0, SCAN_CHUNK_BYTES + 1] {
                 let mut input = vec![b' '; spaces];
                 input.extend_from_slice(invalid);
