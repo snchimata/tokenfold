@@ -128,15 +128,11 @@ fn toon_compression_legacy_refusal_never_creates_the_original_store() {
 
 #[test]
 fn candidate_that_finishes_late_keeps_the_last_verified_transform() {
-    use std::{
-        cell::Cell,
-        time::{Duration, Instant},
-    };
+    use std::time::{Duration, Instant};
     use tokenfold_core::report::{EstimatorInfo, TransformStatus};
     use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TokenEstimator};
 
     struct SlowSecondCandidate {
-        counts: Cell<usize>,
         stop_at: Instant,
     }
     impl TokenEstimator for SlowSecondCandidate {
@@ -144,10 +140,7 @@ fn candidate_that_finishes_late_keeps_the_last_verified_transform() {
             ByteHeuristicEstimator.info()
         }
         fn count_bytes(&self, bytes: &[u8]) -> usize {
-            let call = self.counts.get() + 1;
-            self.counts.set(call);
-            // Original, redacted, protected floor, minify, then field folding.
-            if call == 5 {
+            if bytes.starts_with(br#"{"__tf_cols__":"#) {
                 std::thread::sleep(self.stop_at.saturating_duration_since(Instant::now()));
             }
             bytes.len()
@@ -163,7 +156,6 @@ fn candidate_that_finishes_late_keeps_the_last_verified_transform() {
         .build()
         .unwrap();
     let estimator = SlowSecondCandidate {
-        counts: Cell::new(0),
         stop_at: Instant::now() + Duration::from_millis(110),
     };
     let output = tokenfold_core::compress_with_estimator(

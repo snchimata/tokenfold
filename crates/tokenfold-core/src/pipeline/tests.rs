@@ -2,6 +2,54 @@ use super::*;
 use crate::budget::{CompressionPolicy, SizeThresholds};
 use crate::token_estimator::ByteHeuristicEstimator;
 
+#[test]
+fn unchanged_redaction_reuses_the_admitted_input_count() {
+    struct CountingEstimator<'a> {
+        input: &'a [u8],
+        matching_calls: Cell<usize>,
+    }
+    impl TokenEstimator for CountingEstimator<'_> {
+        fn info(&self) -> EstimatorInfo {
+            ByteHeuristicEstimator.info()
+        }
+
+        fn count_bytes(&self, bytes: &[u8]) -> usize {
+            if bytes == self.input {
+                self.matching_calls.set(self.matching_calls.get() + 1);
+            }
+            ByteHeuristicEstimator.count_bytes(bytes)
+        }
+    }
+    let policy = CompressionPolicy::builder().deadline_ms(0).build().unwrap();
+    for raw in [
+        b"plain log without a secret".as_slice(),
+        b"opaque \xff suffix",
+    ] {
+        let estimator = CountingEstimator {
+            input: raw,
+            matching_calls: Cell::new(0),
+        };
+        let output =
+            compress_with_estimator(CompressionInput::plain_text(raw), &policy, &estimator)
+                .unwrap();
+        assert_eq!(output.bytes, raw);
+        assert_eq!(
+            output.report.original_tokens,
+            ByteHeuristicEstimator.count_bytes(raw)
+        );
+        assert_eq!(
+            output.report.compressed_tokens,
+            output.report.original_tokens
+        );
+        assert_eq!(output.report.bypass.unwrap().reason, "deadline");
+        assert_eq!(
+            estimator.matching_calls.get(),
+            1,
+            "the unchanged baseline was recounted"
+        );
+    }
+}
+
 #[cfg(feature = "tiktoken")]
 #[test]
 fn wrap_candidate_proof_requires_both_size_and_token_safety_before_the_deadline() {

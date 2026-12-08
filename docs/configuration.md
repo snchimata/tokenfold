@@ -86,6 +86,8 @@ deadline_ms = 250
 
 The budget stops optional compression at checkpoints and keeps the last verified
 output. Zero runs no optional transforms; mandatory redaction still applies.
+This is not a whole-request timeout: admission, mandatory screening and baseline
+token counting, and explicit codec work can still take longer than this budget.
 For optional lossless candidates and pruning, the bundled tokenizer only splits
 work at boundaries that preserve its exact token count. If an input cannot be
 split safely, the pipeline keeps the last verified bytes rather than estimating

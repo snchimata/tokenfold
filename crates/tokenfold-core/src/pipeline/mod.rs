@@ -261,6 +261,9 @@ fn verify_payload_redaction(
     estimator: &dyn TokenEstimator,
     original_tokens: usize,
 ) -> Result<(transforms::redaction::RedactionOutcome, usize), TokenFoldError> {
+    if redacted.redacted_count == 0 && redacted.bytes == bytes {
+        return Ok((redacted, original_tokens));
+    }
     let mut tokens = estimator.count_bytes(&redacted.bytes);
     if redacted.redacted_count != 0
         && (tokens > original_tokens || redacted.bytes.len() > bytes.len())

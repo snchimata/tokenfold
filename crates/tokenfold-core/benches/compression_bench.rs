@@ -266,6 +266,50 @@ fn run_seeded(seed: u64, config: Thresholds) {
     }
 }
 
+/// Diagnostic, not a release gate: includes admission and mandatory work after a warmup.
+fn run_deadline_probe() {
+    let deadline_ms = 25;
+    let ceiling_ms = deadline_ms as f64 * 11.0 / 10.0;
+    let policy = CompressionPolicy::builder()
+        .representation(tokenfold_core::Representation::Json)
+        .fidelity(tokenfold_core::Fidelity::Lossless)
+        .deadline_ms(deadline_ms)
+        .build()
+        .expect("valid deadline policy");
+    let estimator = configured_estimator();
+    let mut cases = Vec::new();
+    for target_bytes in [8_192, 524_288] {
+        let bytes = structured_json_fixture(target_bytes, 0);
+        let run =
+            |input| compress_with_estimator(input, &policy, estimator).expect("compress succeeds");
+        let _ = run(CompressionInput::json(bytes.clone()));
+        let samples: Vec<_> = (0..3)
+            .map(|_| {
+                let input = CompressionInput::json(bytes.clone());
+                let start = Instant::now();
+                let output = run(input);
+                let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                assert!(output.report.estimator.is_exact);
+                assert!(output.bytes.len() <= bytes.len());
+                assert!(output.report.compressed_tokens <= output.report.original_tokens);
+                json!({
+                    "elapsed_ms": elapsed_ms,
+                    "within_tolerance": elapsed_ms <= ceiling_ms,
+                    "bypass": output.report.bypass.map(|b| b.reason),
+                    "output_bytes": output.bytes.len(),
+                    "original_tokens": output.report.original_tokens,
+                    "output_tokens": output.report.compressed_tokens,
+                })
+            })
+            .collect();
+        cases.push(json!({"input_bytes": bytes.len(), "input_sha256": hex_sha256(&bytes), "samples": samples}));
+    }
+    println!(
+        "{}",
+        json!({"deadline_ms": deadline_ms, "ceiling_ms": ceiling_ms, "cases": cases})
+    );
+}
+
 fn main() {
     let thresholds = load_thresholds();
     let args: Vec<_> = std::env::args()
@@ -273,6 +317,10 @@ fn main() {
         .filter(|arg| !matches!(arg.as_str(), "--bench" | "--test"))
         .collect();
     if !args.is_empty() {
+        if args.as_slice() == ["--deadline-probe"] {
+            run_deadline_probe();
+            return;
+        }
         if let [flag, seed] = args.as_slice()
             && flag == "--seed"
             && let Ok(seed) = seed.parse()
@@ -280,7 +328,7 @@ fn main() {
             run_seeded(seed, thresholds);
             return;
         }
-        eprintln!("usage: compression_bench [--seed <unsigned 64-bit seed>]");
+        eprintln!("usage: compression_bench [--seed <unsigned 64-bit seed> | --deadline-probe]");
         std::process::exit(2);
     }
 
