@@ -2,6 +2,47 @@ use super::*;
 use crate::budget::{CompressionPolicy, SizeThresholds};
 use crate::token_estimator::ByteHeuristicEstimator;
 
+#[cfg(feature = "tiktoken")]
+#[test]
+fn lossless_candidate_without_bounded_exact_count_keeps_verified_bytes_and_receipt() {
+    let raw = format!(r#"{{  "message"   :   "{}"  }}"#, "x".repeat(768));
+    let estimator = configured_estimator();
+    let expected = estimator.count_bytes(raw.as_bytes());
+    for budget in [None, Some(1_000)] {
+        let mut bytes = raw.as_bytes().to_vec();
+        let mut tokens = expected;
+        let mut reports = Vec::new();
+        let mut warnings = Vec::new();
+        let deadline = Deadline::new(budget, None);
+        let entry = &modes::ALL_ENTRIES[0];
+        assert_eq!(entry.transform_id, TransformId::JsonMinify);
+        run_transform_entry(
+            entry,
+            &CompressionPolicy::builder().build().unwrap(),
+            InputFormat::Json,
+            estimator,
+            &[],
+            None,
+            &mut bytes,
+            &mut tokens,
+            &mut reports,
+            &mut warnings,
+            &deadline,
+        );
+        if budget.is_some() {
+            assert_eq!(reports[0].status, TransformStatus::RolledBack);
+            assert!(bytes == raw.as_bytes());
+            assert_eq!(tokens, expected);
+            assert_eq!(reports[0].tokens_after, expected);
+            assert!(!deadline.reached.get(), "unsafe cut is not a clock overrun");
+        } else {
+            assert_eq!(reports[0].status, TransformStatus::Applied);
+            assert_ne!(bytes, raw.as_bytes());
+            assert!(tokens < expected);
+        }
+    }
+}
+
 #[test]
 fn expired_shell_transforms_do_not_produce_candidates() {
     let policy = CompressionPolicy::builder().build().unwrap();

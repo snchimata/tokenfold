@@ -12,6 +12,16 @@ pub trait TokenEstimator {
     /// Estimator provenance for `CompressionReport.estimator`.
     fn info(&self) -> EstimatorInfo;
     fn count_bytes(&self, bytes: &[u8]) -> usize;
+
+    /// Count on the same basis or return `None` if optional accounting cannot finish.
+    /// Custom estimators keep their count implementation with cooperative outer checks.
+    fn count_bytes_until(&self, bytes: &[u8], expired: &mut dyn FnMut() -> bool) -> Option<usize> {
+        if expired() {
+            return None;
+        }
+        let tokens = self.count_bytes(bytes);
+        (!expired()).then_some(tokens)
+    }
 }
 
 /// Default encoding for text and requests without a registered model.
@@ -65,6 +75,14 @@ pub fn for_model(model: Option<&ModelSpec>) -> impl TokenEstimator + use<> {
 
         fn count_bytes(&self, bytes: &[u8]) -> usize {
             self.encoder().count_bytes(bytes)
+        }
+
+        fn count_bytes_until(
+            &self,
+            bytes: &[u8],
+            expired: &mut dyn FnMut() -> bool,
+        ) -> Option<usize> {
+            self.encoder().count_bytes_until(bytes, expired)
         }
     }
     Selected {
@@ -194,6 +212,39 @@ impl TokenEstimator for TiktokenEstimator {
         let text = String::from_utf8_lossy(bytes);
         self.bpe.encode_with_special_tokens(&text).len()
     }
+
+    fn count_bytes_until(
+        &self,
+        mut bytes: &[u8],
+        expired: &mut dyn FnMut() -> bool,
+    ) -> Option<usize> {
+        let mut tokens = 0;
+        const CHUNK_BYTES: usize = 512;
+        while bytes.len() > CHUNK_BYTES {
+            if expired() {
+                return None;
+            }
+            let end = (1..=CHUNK_BYTES)
+                .rev()
+                .find(|&i| exact_split(bytes[i - 1], bytes[i]))?;
+            tokens += self.count_bytes(&bytes[..end]);
+            bytes = &bytes[end..];
+        }
+        if expired() {
+            return None;
+        }
+        tokens += self.count_bytes(bytes);
+        (!expired()).then_some(tokens)
+    }
+}
+
+#[cfg(feature = "tiktoken")]
+fn exact_split(left: u8, right: u8) -> bool {
+    // Neither pinned pre-tokenizer spans ASCII alphanumerics followed by these
+    // delimiters, nor LF followed by ASCII alphanumerics. No special token spans
+    // these cuts, and both adjacent bytes are ASCII (including for lossy UTF-8).
+    (left.is_ascii_alphanumeric() && matches!(right, b'"' | b',' | b':' | b']' | b'}'))
+        || (left == b'\n' && right.is_ascii_alphanumeric())
 }
 
 #[cfg(test)]
@@ -228,5 +279,58 @@ mod tests {
 
         assert_eq!(est.count_bytes(b""), 0);
         assert!(est.count_bytes(b"hello world") > 0);
+    }
+
+    #[cfg(feature = "tiktoken")]
+    #[test]
+    #[ignore = "wall-clock qualification; run serially on a quiet host"]
+    fn running_exact_candidate_count_stays_within_deadline_tolerance() {
+        use std::time::{Duration, Instant};
+        let candidate = [
+            b"[".as_slice(),
+            &br#"{"id":123,"name":"ready"},"#.repeat(20_000),
+            b"null]",
+        ]
+        .concat();
+        for encoding in ["o200k_base", "cl100k_base"] {
+            let estimator = bundled_encoding(encoding).unwrap();
+            let start = Instant::now();
+            let count = estimator.count_bytes_until(&candidate, &mut || {
+                start.elapsed() >= Duration::from_millis(25)
+            });
+            let elapsed = start.elapsed();
+            eprintln!("{encoding}: {elapsed:?} for {count:?} tokens");
+            assert!(
+                elapsed <= Duration::from_micros(27_500),
+                "{encoding}: exceeded 25 ms +10%"
+            );
+            assert!(count.is_none(), "{encoding}: partial count must not escape");
+        }
+    }
+
+    #[cfg(feature = "tiktoken")]
+    #[test]
+    fn budgeted_bpe_preserves_exact_counts_at_supported_boundaries() {
+        let row = "{\"id\":12345,\"name\":\"ready\",\"text\":\"한글 café ১২৩ <|endoftext|> <|fim_prefix|> and can't\",\"ok\":true}\nStartup\r\nA123, B234\n34567: x\n";
+        for encoding in ["o200k_base", "cl100k_base"] {
+            let estimator = bundled_encoding(encoding).unwrap();
+            for shift in 0..24 {
+                let mut input = vec![b' '; shift];
+                for _ in 0..13 {
+                    input.extend_from_slice(row.as_bytes());
+                    input.extend_from_slice(b"\xff\nnext\r\n");
+                }
+                assert_eq!(
+                    estimator.count_bytes_until(&input, &mut || false),
+                    Some(estimator.count_bytes(&input)),
+                    "{encoding}, shift {shift}"
+                );
+            }
+            assert_eq!(
+                estimator.count_bytes_until(&vec![b'x'; 513], &mut || false),
+                None,
+                "{encoding}: no provable cut"
+            );
+        }
     }
 }

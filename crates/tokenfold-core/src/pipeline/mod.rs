@@ -1081,11 +1081,24 @@ fn run_transform_entry(
         }
     };
 
-    let tokens_after_candidate = estimator.count_bytes(&candidate);
-    if deadline.expired() {
+    let candidate_tokens = if deadline.clock.is_some() {
+        estimator.count_bytes_until(&candidate, &mut || deadline.expired())
+    } else {
+        Some(estimator.count_bytes(&candidate))
+    };
+    let Some(tokens_after_candidate) = candidate_tokens.filter(|_| !deadline.expired()) else {
         transform_reports.push(rolled_back(entry, tokens_before));
+        if !deadline.expired() {
+            warnings.push(Warning {
+                code: WarningCode::SafetyDowngrade,
+                severity: Severity::Warn,
+                transform: Some(entry.transform_id.as_str().into()),
+                message: "could not verify candidate token count within the bounded work policy"
+                    .into(),
+            });
+        }
         return;
-    }
+    };
     if tokens_after_candidate > tokens_before {
         // A genuine regression: never adopt a transform that costs more tokens than it saves.
         transform_reports.push(skipped(

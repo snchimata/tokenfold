@@ -57,6 +57,7 @@
 - Stop unfinished log and diff compaction at deadline checkpoints during line scans.
 - Stop budgeted JSON minification during whitespace scanning or strict input validation.
 - Verify minified JSON against the original literal bytes, with deadline checks and no reparsing.
+- Bound bundled token counting for optional lossless candidates without substituting an estimate.
 - Validate proxy request targets before routing and reject invalid upstream base URLs at startup.
 - Return upstream error and redirect responses without following redirects, and record
   the original HTTP status in measurement events (schema 1.1; readers accept 1.x).

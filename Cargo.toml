@@ -28,7 +28,7 @@ thiserror = "1"
 regex = "1"
 clap = { version = "4", features = ["derive"] }
 
-tiktoken-rs = "0.7"
+tiktoken-rs = "=0.7.0" # Budgeted counts depend on these pre-tokenizer boundaries.
 sha2 = "0.10"
 toon-format = { version = "0.5", default-features = false }
 
