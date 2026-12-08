@@ -190,7 +190,7 @@ fn main() {
     // Budgeted forwarding needs the default counter for mandatory redaction
     // or accounting even when no optional rewrite can run.
     if config.compress && config.deadline_ms.is_some() {
-        tokenfold_core::token_estimator::configured_estimator();
+        tokenfold_core::models::prepare_forwarding_estimators();
     }
 
     let http_server = match tiny_http::Server::http(bind_addr) {

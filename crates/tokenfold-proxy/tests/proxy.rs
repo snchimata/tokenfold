@@ -1758,7 +1758,7 @@ fn compression_deadline_forwards_a_redacted_baseline_on_both_provider_paths() {
 #[test]
 #[ignore = "warm release loopback timing; run on a controlled machine"]
 fn warm_forwarding_compression_deadline_probe() {
-    forwarding_compression_deadline_probe(false);
+    forwarding_compression_deadline_probe(false, None);
 }
 
 #[test]
@@ -1771,23 +1771,50 @@ fn cold_forwarding_compression_deadline_probe() {
         start.elapsed(),
         estimator.info().backend
     );
-    forwarding_compression_deadline_probe(true);
+    forwarding_compression_deadline_probe(true, None);
 }
 
-fn forwarding_compression_deadline_probe(first_request_only: bool) {
+#[test]
+#[ignore = "cold configured-tokenizer release timing; run on a controlled machine"]
+fn configured_tokenizer_forwarding_compression_deadline_probe() {
+    let dir = unique_temp_path("deadline_configured_encoder");
+    std::fs::create_dir(&dir).unwrap();
+    let table = dir.join("models.toml");
+    std::fs::write(
+        &table,
+        r#"[models."deadline-alternate"]
+provider = "openai"
+tokenizer = "cl100k_base"
+is_exact = true
+context_tokens = 128000
+max_output_tokens = 16384
+"#,
+    )
+    .unwrap();
+    forwarding_compression_deadline_probe(true, Some(dir.to_str().unwrap()));
+    std::fs::remove_file(table).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+fn forwarding_compression_deadline_probe(first_request_only: bool, model_dir: Option<&str>) {
     const SECRET: &str = "sk-TESTONLY0123456789abcdefghijkl";
     const CEILING_MICROS: u64 = 27_500;
     let samples = if first_request_only { 1 } else { 4 };
     let mut over = Vec::new();
     for flags in [&[][..], &["--observations"][..]] {
-        for (count, varied) in [(128, false), (1400, false), (1300, true)] {
+        let cases = if model_dir.is_some() {
+            &[(1300, true)][..]
+        } else {
+            &[(128, false), (1400, false), (1300, true)][..]
+        };
+        for &(count, varied) in cases {
             let (upstream, received) = spawn_echo_upstream_for(samples);
             let start = Instant::now();
-            let proxy = ProxyProcess::start_with_env(
-                &format!("http://{upstream}"),
-                flags,
-                &[("TOKENFOLD_POLICY_DEADLINE_MS", "25")],
-            );
+            let mut env = vec![("TOKENFOLD_POLICY_DEADLINE_MS", "25")];
+            if let Some(dir) = model_dir {
+                env.push(("TOKENFOLD_CONFIG_DIR", dir));
+            }
+            let proxy = ProxyProcess::start_with_env(&format!("http://{upstream}"), flags, &env);
             let startup = start.elapsed();
             let row = serde_json::json!({
                 "id": 501,
@@ -1820,6 +1847,9 @@ fn forwarding_compression_deadline_probe(first_request_only: bool) {
                 vec![row; count]
             };
             let mut request = chat_with_one_tool_result();
+            if model_dir.is_some() {
+                request["model"] = "deadline-alternate".into();
+            }
             request["messages"][0]["content"] = SECRET.into();
             request["messages"][2]["content"] = serde_json::to_string_pretty(&rows).unwrap().into();
             let raw = serde_json::to_string_pretty(&request).unwrap();
@@ -1867,7 +1897,13 @@ fn forwarding_compression_deadline_probe(first_request_only: bool) {
                 }
                 let event_count = sample + 1;
                 let events = wait_for_events(&proxy, event_count);
-                let micros = events[event_count - 1].local_transform_micros.unwrap();
+                let event = &events[event_count - 1];
+                if model_dir.is_some() && flags.is_empty() {
+                    let basis = event.estimator.as_ref().unwrap();
+                    assert_eq!(basis.model.as_deref(), Some("cl100k_base"));
+                    assert!(basis.is_exact);
+                }
+                let micros = event.local_transform_micros.unwrap();
                 if first_request_only || sample != 0 {
                     measured.push(micros);
                     if micros > CEILING_MICROS {
@@ -1876,8 +1912,9 @@ fn forwarding_compression_deadline_probe(first_request_only: bool) {
                 }
             }
             eprintln!(
-                "{flags:?}, {} bytes, varied={varied}, startup {startup:?}, local micros: {measured:?}",
-                raw.len()
+                "{flags:?}, {} bytes, varied={varied}, alternate={}, startup {startup:?}, local micros: {measured:?}",
+                raw.len(),
+                model_dir.is_some()
             );
         }
     }
@@ -2495,7 +2532,10 @@ fn invalid_model_override_never_forwards_the_unredacted_provider_request() {
     let proxy = ProxyProcess::start_with_env(
         &format!("http://{address}"),
         &["--config", config.to_str().unwrap(), "--workers", "1"],
-        &[("TOKENFOLD_CONFIG_DIR", root.to_str().unwrap())],
+        &[
+            ("TOKENFOLD_CONFIG_DIR", root.to_str().unwrap()),
+            ("TOKENFOLD_POLICY_DEADLINE_MS", "25"),
+        ],
     );
     let captured = thread::spawn(move || {
         if let Some(request) = upstream.recv_timeout(Duration::from_secs(2)).unwrap() {

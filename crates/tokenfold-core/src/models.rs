@@ -164,8 +164,28 @@ pub fn model_for_id(
     provider: ModelProvider,
     name: &str,
 ) -> Result<Option<&'static ModelSpec>, TokenFoldError> {
+    Ok(configured_registry()?
+        .get(name)
+        .filter(|model| model.provider == provider))
+}
+
+/// Prepare the bundled BPE encoders needed by deadline-enabled forwarding.
+pub fn prepare_forwarding_estimators() {
+    crate::token_estimator::configured_estimator();
+    #[cfg(feature = "tiktoken")]
+    if configured_registry().is_ok_and(|registry| {
+        registry
+            .models
+            .values()
+            .any(|model| model.tokenizer == ModelTokenizer::Cl100kBase)
+    }) {
+        crate::token_estimator::bundled_encoding("cl100k_base");
+    }
+}
+
+fn configured_registry() -> Result<&'static ModelRegistry, TokenFoldError> {
     static REGISTRY: OnceLock<Result<ModelRegistry, String>> = OnceLock::new();
-    let registry = REGISTRY
+    REGISTRY
         .get_or_init(|| {
             ModelRegistry::load(crate::paths::config_dir().as_deref()).map_err(
                 |error| match error {
@@ -175,10 +195,7 @@ pub fn model_for_id(
             )
         })
         .as_ref()
-        .map_err(|message| TokenFoldError::ConfigError(message.clone()))?;
-    Ok(registry
-        .get(name)
-        .filter(|model| model.provider == provider))
+        .map_err(|message| TokenFoldError::ConfigError(message.clone()))
 }
 
 #[cfg(test)]

@@ -97,9 +97,10 @@ and the observation adapter's envelope and requested receipt counts. Expiry
 still permits mandatory redaction. An unverified rewrite is not sent or
 recorded in the session ledger.
 When forwarding compression has a configured deadline, the proxy initializes
-its default tokenizer before listening. This adds startup work once rather
-than making the first request pay for tokenizer initialization. Other local
-tokenizer backends are still lazy.
+its default tokenizer before listening. With bundled tokenizers enabled, it
+also loads the trusted model table at startup and initializes CL100k if a model
+selects it. Invalid overrides still fail when a compression request needs the
+table. Other local tokenizer backends are still lazy.
 `wrap` defaults to 250 ms for local work after the child returns. The CLI,
 MCP, and proxy otherwise have no compression deadline unless configured.
 MCP and proxy use only host configuration and environment, not project discovery.

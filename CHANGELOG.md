@@ -40,8 +40,8 @@
   rewrites, retaining the verified baseline and local timing on expiry.
 - Reuse exact token counts for repeated fragments in provider JSON that mixes
   physical newlines with escaped tool content.
-- Initialize the default tokenizer before a deadline-enabled forwarding proxy
-  starts listening, avoiding its one-time cost on the first request.
+- Initialize the default tokenizer and any configured CL100k encoder before a
+  deadline-enabled forwarding proxy starts listening.
 - Reuse exact counting fragments before JSON backslash escapes in varied provider requests.
 - Report the producing strategy and version on successful retrieval of reversible pruning
   and wrap originals, without changing marker syntax or the CLI's restored bytes.
