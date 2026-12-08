@@ -1297,7 +1297,22 @@ fn apply_single_transform(
         }
         TransformId::JsonMinify => transforms::json::minify_json(bytes).map_err(|e| e.to_string()),
         TransformId::JsonFieldFold => {
-            transforms::json_fold::fold_json(bytes).map_err(|e| e.to_string())
+            if let Some((start, limit)) = deadline.clock {
+                let stage_start = Instant::now();
+                let remaining = limit.saturating_sub(stage_start.saturating_duration_since(start));
+                // Leave time to drop a partially allocated JSON tree on cancellation.
+                let work = remaining - remaining / 3;
+                transforms::json_fold::fold_json_checked(bytes, || {
+                    if stage_start.elapsed() >= work {
+                        deadline.reached.set(true);
+                    }
+                    deadline.reached.get()
+                })
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "compression deadline reached".into())
+            } else {
+                transforms::json_fold::fold_json(bytes).map_err(|e| e.to_string())
+            }
         }
         TransformId::JsonValueDict => {
             transforms::json_dict::dict_json(bytes).map_err(|e| e.to_string())

@@ -836,24 +836,28 @@ fn running_json_candidate_proof_stays_within_deadline_tolerance() {
     ];
     let mut measurements = Vec::new();
     for format in cases {
-        for _ in 0..3 {
-            let start = Instant::now();
-            let deadline = Deadline::new(Some(25), Some(start));
-            let safe = validate_safety(
-                TransformId::JsonMinify,
-                format,
-                before.as_bytes(),
-                after.as_bytes(),
-                &[],
-                &deadline,
-                None,
-            );
-            let elapsed = start.elapsed();
-            let expired = deadline.reached.get();
-            eprintln!(
-                "{format:?} candidate proof: {elapsed:?}, expired={expired}, approved={safe}"
-            );
-            measurements.push((elapsed, expired, safe));
+        // A fast host can complete the nominal proof. Also start with prior work
+        // charged to the same deadline so the scan can expire while comparing bytes.
+        for prior_ms in [0, 24] {
+            for _ in 0..3 {
+                let start = Instant::now() - Duration::from_millis(prior_ms);
+                let deadline = Deadline::new(Some(25), Some(start));
+                let safe = validate_safety(
+                    TransformId::JsonMinify,
+                    format,
+                    before.as_bytes(),
+                    after.as_bytes(),
+                    &[],
+                    &deadline,
+                    None,
+                );
+                let elapsed = start.elapsed();
+                let expired = deadline.reached.get();
+                eprintln!(
+                    "{format:?} candidate proof ({prior_ms} ms prior): {elapsed:?}, expired={expired}, approved={safe}"
+                );
+                measurements.push((elapsed, expired, safe));
+            }
         }
     }
     for (elapsed, expired, safe) in measurements {
@@ -861,7 +865,10 @@ fn running_json_candidate_proof_stays_within_deadline_tolerance() {
             elapsed <= Duration::from_micros(27_500),
             "proof exceeded 25 ms +10%: {elapsed:?}"
         );
-        assert!(expired && !safe, "cancelled proof authorized an output");
+        assert_eq!(
+            safe, !expired,
+            "matching literals require a completed proof"
+        );
     }
 }
 
@@ -879,11 +886,40 @@ fn running_shell_transform_deadlines_keep_the_last_verified_bytes_within_toleran
 #[test]
 #[ignore = "wall-clock qualification; run serially on a quiet host"]
 fn running_json_minification_deadline_keeps_the_last_verified_bytes_within_tolerance() {
-    let input = format!(r#"{{ "value" : "{}" }}"#, "x".repeat(4_000_000));
+    let input = format!(r#"{{ "value" : "{}" }}"#, "x".repeat(8_000_000));
     assert_stage_deadline(
         input.as_bytes(),
         InputFormat::Json,
         &[TransformId::JsonMinify],
+    );
+}
+
+#[test]
+#[ignore = "wall-clock qualification; run serially on a quiet host"]
+fn running_json_field_fold_deadline_keeps_the_last_verified_bytes_within_tolerance() {
+    let row = r#"{"inventory_item_identifier":12345,"processing_state":"ready","attempt":1}"#;
+    let repeated = format!("{row},").repeat(90_000);
+    let input = format!("[{repeated}{row}]");
+    let start = Instant::now();
+    let mut stopped = None;
+    let parsed = transforms::json::parse_json_checked(input.as_bytes(), || {
+        let elapsed = start.elapsed();
+        if elapsed >= Duration::from_millis(25) {
+            stopped.get_or_insert(elapsed);
+        }
+        stopped.is_some()
+    })
+    .unwrap();
+    let elapsed = start.elapsed();
+    if let Some(stopped) = stopped {
+        assert!(parsed.is_none());
+        eprintln!("standalone fold parser: stopped at {stopped:?}, returned in {elapsed:?}");
+    }
+    drop(parsed);
+    assert_stage_deadline(
+        input.as_bytes(),
+        InputFormat::Json,
+        &[TransformId::JsonFieldFold],
     );
 }
 

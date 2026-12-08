@@ -44,6 +44,8 @@
   deadline-enabled forwarding proxy starts listening.
 - Use the Anthropic model registry for whole-body `/v1/messages` requests without
   a system prompt.
+- Cancel unfinished JSON column folds before their deadline, leaving time to
+  discard the candidate and retain the last verified bytes.
 - Reuse exact counting fragments before JSON backslash escapes in varied provider requests.
 - Report the producing strategy and version on successful retrieval of reversible pruning
   and wrap originals, without changing marker syntax or the CLI's restored bytes.

@@ -25,7 +25,7 @@
 //!    and whether the current byte is escaped (so an escaped quote `\"` does not
 //!    prematurely end the string).
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 
 /// Canonical transform id, as registered with the pipeline.
 pub const TRANSFORM_ID: &str = "json_minify";
@@ -96,6 +96,26 @@ pub(crate) fn parse_json_checked(
     parsed.map(Some)
 }
 
+pub(crate) fn write_json_checked(
+    value: &serde_json::Value,
+    mut expired: impl FnMut() -> bool,
+) -> serde_json::Result<Option<Vec<u8>>> {
+    let mut writer = CheckedWriter {
+        bytes: Vec::new(),
+        until_poll: 0,
+        expired: &mut expired,
+    };
+    let result = serde_json::to_writer(&mut writer, value);
+    if (writer.expired)()
+        || result
+            .as_ref()
+            .is_err_and(|error| error.io_error_kind() == Some(io::ErrorKind::TimedOut))
+    {
+        return Ok(None);
+    }
+    result.map(|()| Some(writer.bytes))
+}
+
 struct CheckedReader<'a, F> {
     input: &'a [u8],
     until_poll: usize,
@@ -114,6 +134,31 @@ impl<F: FnMut() -> bool> Read for CheckedReader<'_, F> {
         let count = self.input.read(&mut buf[..len])?;
         self.until_poll -= count;
         Ok(count)
+    }
+}
+
+struct CheckedWriter<F> {
+    bytes: Vec<u8>,
+    until_poll: usize,
+    expired: F,
+}
+
+impl<F: FnMut() -> bool> Write for CheckedWriter<F> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.until_poll == 0 {
+            if (self.expired)() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.until_poll = SCAN_CHUNK_BYTES;
+        }
+        let count = buf.len().min(self.until_poll);
+        self.bytes.extend_from_slice(&buf[..count]);
+        self.until_poll -= count;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -164,6 +209,23 @@ pub enum JsonMinifyError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_writer_does_not_finish_a_single_large_literal_after_cancellation() {
+        let long = vec![b'x'; 3 * SCAN_CHUNK_BYTES];
+        let mut polls = 0;
+        let mut writer = CheckedWriter {
+            bytes: Vec::new(),
+            until_poll: 0,
+            expired: || {
+                polls += 1;
+                polls > 1
+            },
+        };
+        let result = writer.write_all(&long);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(writer.bytes, long[..SCAN_CHUNK_BYTES]);
+    }
 
     #[test]
     fn budgeted_minification_keeps_literal_bytes_across_scan_chunks() {

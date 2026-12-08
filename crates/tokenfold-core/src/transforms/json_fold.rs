@@ -50,8 +50,25 @@ pub fn fold_json(input: &[u8]) -> Result<Vec<u8>, JsonFoldError> {
         return Ok(Vec::new());
     }
     let value: Value = serde_json::from_slice(input)?;
-    let folded = fold_value(&value);
+    let folded = fold_value(value, &mut || false).expect("unbounded fold cannot expire");
     Ok(serde_json::to_vec(&folded)?)
+}
+
+/// Cancel at the parse, rewrite or serialization stage instead of returning a partial frame.
+pub(crate) fn fold_json_checked(
+    input: &[u8],
+    mut expired: impl FnMut() -> bool,
+) -> Result<Option<Vec<u8>>, JsonFoldError> {
+    if input.is_empty() {
+        return Ok((!expired()).then(Vec::new));
+    }
+    let Some(value) = super::json::parse_json_checked(input, &mut expired)? else {
+        return Ok(None);
+    };
+    let Some(folded) = fold_value(value, &mut expired) else {
+        return Ok(None);
+    };
+    Ok(super::json::write_json_checked(&folded, expired)?)
 }
 
 /// Inverse of [`fold_json`]: expands every `{__tf_cols__, __tf_rows__}` node back into an
@@ -77,26 +94,53 @@ pub fn round_trips(before: &[u8], after: &[u8]) -> bool {
     unfold_value(&after_v) == before_v
 }
 
-fn fold_value(v: &Value) -> Value {
-    match v {
-        Value::Array(items) => {
-            let folded: Vec<Value> = items.iter().map(fold_value).collect();
-            try_fold_array(&folded).unwrap_or(Value::Array(folded))
-        }
-        Value::Object(map) => {
-            let mut out = Map::new();
-            for (k, val) in map {
-                out.insert(k.clone(), fold_value(val));
-            }
-            Value::Object(out)
-        }
-        _ => v.clone(),
+fn fold_value(value: Value, expired: &mut impl FnMut() -> bool) -> Option<Value> {
+    if expired() {
+        return None;
     }
+    Some(match value {
+        Value::Array(mut items) => {
+            for item in &mut items {
+                *item = fold_value(item.take(), expired)?;
+            }
+            let Some(cols) = array_columns(&items, expired) else {
+                return (!expired()).then_some(Value::Array(items));
+            };
+            let mut rows = Vec::with_capacity(items.len());
+            for item in items {
+                let Value::Object(mut obj) = item else {
+                    unreachable!("columns already checked");
+                };
+                let mut values = Vec::with_capacity(cols.len());
+                for col in &cols {
+                    if expired() {
+                        return None;
+                    }
+                    values.push(obj.remove(col).expect("column already checked"));
+                }
+                rows.push(Value::Array(values));
+            }
+            let mut folded = Map::new();
+            folded.insert(
+                COLS.to_string(),
+                Value::Array(cols.into_iter().map(Value::String).collect()),
+            );
+            folded.insert(ROWS.to_string(), Value::Array(rows));
+            Value::Object(folded)
+        }
+        Value::Object(mut map) => {
+            for val in map.values_mut() {
+                *val = fold_value(val.take(), expired)?;
+            }
+            Value::Object(map)
+        }
+        _ => value,
+    })
 }
 
-/// Returns the columnar node if `items` is a foldable array (>= MIN_ROWS objects sharing the
+/// Returns the column names if `items` is a foldable array (>= MIN_ROWS objects sharing the
 /// same key set, none empty, none already using the reserved markers), else `None`.
-fn try_fold_array(items: &[Value]) -> Option<Value> {
+fn array_columns(items: &[Value], expired: &mut impl FnMut() -> bool) -> Option<Vec<String>> {
     if items.len() < MIN_ROWS {
         return None;
     }
@@ -107,27 +151,20 @@ fn try_fold_array(items: &[Value]) -> Option<Value> {
     // Column order is the first object's key order; membership is a set check so objects that
     // carry the same keys in a different order still fold (values are placed by key, so this
     // stays lossless).
-    let cols: Vec<String> = first.keys().cloned().collect();
+    let mut cols = Vec::with_capacity(first.len());
+    for key in first.keys() {
+        if expired() {
+            return None;
+        }
+        cols.push(key.clone());
+    }
     for item in items {
         let obj = item.as_object()?;
-        if obj.len() != cols.len() || !cols.iter().all(|k| obj.contains_key(k)) {
+        if obj.len() != cols.len() || !cols.iter().all(|k| !expired() && obj.contains_key(k)) {
             return None;
         }
     }
-    let rows: Vec<Value> = items
-        .iter()
-        .map(|item| {
-            let obj = item.as_object().expect("checked above");
-            Value::Array(cols.iter().map(|k| obj[k].clone()).collect())
-        })
-        .collect();
-    let mut folded = Map::new();
-    folded.insert(
-        COLS.to_string(),
-        Value::Array(cols.into_iter().map(Value::String).collect()),
-    );
-    folded.insert(ROWS.to_string(), Value::Array(rows));
-    Some(Value::Object(folded))
+    Some(cols)
 }
 
 fn unfold_value(v: &Value) -> Value {
@@ -179,6 +216,32 @@ mod tests {
 
     fn parse(b: &[u8]) -> Value {
         serde_json::from_slice(b).unwrap()
+    }
+
+    #[test]
+    fn checked_fold_matches_the_unbounded_frame_or_discards_the_candidate() {
+        let input = br#"[{"id":1,"entries":[{"name":"a"},{"name":"b"}]},{"id":2,"entries":[{"name":"c"},{"name":"d"}]}]"#;
+        let mut polls = 0usize;
+        let folded = fold_json_checked(input, || {
+            polls += 1;
+            false
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(folded, fold_json(input).unwrap());
+        assert!(round_trips(input, &folded));
+        for cutoff in 1..=polls {
+            let mut remaining = cutoff;
+            assert!(
+                fold_json_checked(input, || {
+                    remaining = remaining.saturating_sub(1);
+                    remaining == 0
+                })
+                .unwrap()
+                .is_none(),
+                "emitted a candidate after poll {cutoff}"
+            );
+        }
     }
 
     #[test]
