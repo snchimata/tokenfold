@@ -266,6 +266,11 @@ impl CompressionPolicy {
         self.retrieval_max_store_bytes
     }
 
+    /// Whether compression may compute a candidate but must not publish state.
+    pub fn is_preview(&self) -> bool {
+        self.preview
+    }
+
     pub fn builder() -> CompressionPolicyBuilder {
         CompressionPolicyBuilder::default()
     }

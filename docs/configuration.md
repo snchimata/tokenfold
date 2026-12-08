@@ -777,8 +777,13 @@ requests using the path suffix:
 
 An upstream prefix can precede the suffix. Query parameters and request-body
 fields do not choose an adapter. The adapter rewrites only eligible units;
-unrelated routes, look-alike paths, and `/v1/messages/count_tokens` do not
-activate it. Disabling observations leaves the existing forwarding policy intact.
+unrelated routes and look-alike paths do not activate it. Disabling observations
+keeps the legacy Messages compression policy.
+
+Anthropic `POST /v1/messages/count_tokens` uses the matching Messages route's
+compression policy and reads the same session context. It forwards to the count
+endpoint, not the generation endpoint, and never publishes observation commitments
+or stored originals. A provider count response is not billed generation usage.
 
 ### Restart-safe observation commitments
 

@@ -450,7 +450,7 @@ pub fn compress_observations(
 ///   grows the body and breaks the very prefix the session is meant to keep stable.
 /// * **Commitment.** Every emitted observation body is recorded, so a later turn can
 ///   be compared against what was actually sent rather than against what a stateless
-///   proxy hopes it sent.
+///   proxy hopes it sent. A preview consults the ledger but publishes nothing.
 ///
 /// With `session_id` of `None` this is exactly the stateless path, byte for byte: no
 /// ledger entry is consulted and none is written.
@@ -1210,7 +1210,9 @@ fn observe_since(
             }
             // Commit only what was actually emitted and verified, read back out of the
             // candidate the caller is about to forward -- never the input we were given.
-            if let Some((ledger, Some(id))) = session {
+            if !compression.is_preview()
+                && let Some((ledger, Some(id))) = session
+            {
                 let mut contents = tool_result_contents(format, &candidate_bytes, &expired);
                 contents.extend(role_replacements);
                 if expired() {

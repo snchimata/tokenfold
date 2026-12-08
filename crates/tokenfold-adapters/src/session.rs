@@ -129,17 +129,13 @@ impl SessionLedger {
 
     /// True when this exact content was already emitted for this session.
     ///
-    /// An unknown session is `false`: with no ledger entry there is nothing
-    /// committed, which is the honest answer, not a claim of idempotence.
+    /// An expired or unknown session is `false`. This read does not refresh or sweep sessions.
     pub fn is_committed(&self, session_id: Option<&str>, content: &str, now: Instant) -> bool {
         let Some(id) = session_key(session_id) else {
             return false;
         };
-        let mut state = self.state.lock().expect("session ledger mutex poisoned");
-        self.sweep(&mut state, now);
-        state
-            .committed
-            .get(&id)
+        let state = self.state.lock().expect("session ledger mutex poisoned");
+        self.live_digests(&state, &id, now)
             .is_some_and(|set| set.contains(&hex_sha256(content.as_bytes())))
     }
 

@@ -1720,7 +1720,7 @@ fn owned_provider_routes_forward_the_exact_unit_goldens() {
         ("/v1/responses", 2, true),
         ("/backend-api/codex/responses", 2, true),
         ("/v1/mail/messages", 1, false),
-        ("/v1/messages/count_tokens", 1, false),
+        ("/v1/messages/count_tokens/extra", 1, false),
         ("/v1/responses/retrieve", 2, false),
         ("/v1/other?route=/v1/responses", 2, false),
     ];
@@ -1760,6 +1760,151 @@ fn owned_provider_routes_forward_the_exact_unit_goldens() {
     assert_ne!(chat, anthropic);
     assert_ne!(chat, responses);
     assert_ne!(anthropic, responses);
+}
+
+#[test]
+fn anthropic_count_tokens_uses_generation_policy_without_publishing() {
+    let fixtures: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/sdk-prepare/requests.json"
+    ))
+    .unwrap();
+    let fixture = fixtures
+        .iter()
+        .find(|item| item["call"]["protocol"] == "anthropic_messages")
+        .unwrap();
+    let raw = fixture["call"]["request"].as_str().unwrap();
+    let golden = fixture["expected"]["output"].as_str().unwrap();
+    let count_body = |body: &str| body.replace(r#""max_tokens":256,"#, "");
+    let baseline: serde_json::Value = serde_json::from_str(raw).unwrap();
+    let original_result = baseline["messages"][1]["content"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+
+    for observations in [true, false] {
+        let root = unique_temp_path("count-tokens-parity");
+        let path = root.join("commitments.json");
+        let store_path = root.join("originals");
+        std::fs::create_dir_all(&root).unwrap();
+        let ledger = tokenfold_adapters::session::SessionLedger::open_persistent(
+            &path,
+            Duration::from_secs(3600),
+            128,
+        )
+        .unwrap();
+        ledger.commit(Some("prior"), &[original_result.to_owned()], Instant::now());
+        drop(ledger);
+        let initial = std::fs::read(&path).unwrap();
+
+        let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = upstream.server_addr().to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let request_count = if observations { 4 } else { 2 };
+        let upstream_worker = thread::spawn(move || {
+            for _ in 0..request_count {
+                let mut request = upstream
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap()
+                    .unwrap();
+                let mut body = String::new();
+                request.as_reader().read_to_string(&mut body).unwrap();
+                let target = request.url().to_owned();
+                let input: serde_json::Value = serde_json::from_str(&body).unwrap();
+                let messages = serde_json::to_vec(&input["messages"]).unwrap();
+                let tokens =
+                    tokenfold_core::token_estimator::configured_estimator().count_bytes(&messages);
+                let reply = if target.ends_with("/count_tokens") {
+                    serde_json::json!({"input_tokens":tokens})
+                } else {
+                    serde_json::json!({"usage":{"input_tokens":tokens,"output_tokens":1}})
+                };
+                tx.send((target, body)).unwrap();
+                request
+                    .respond(Response::from_string(reply.to_string()).with_header(
+                        Header::from_bytes("Content-Type", "application/json").unwrap(),
+                    ))
+                    .unwrap();
+            }
+        });
+        let mut args = vec![
+            "--workers",
+            "1",
+            "--retrieval-store-path",
+            store_path.to_str().unwrap(),
+        ];
+        let base = if observations {
+            args.extend([
+                "--observations",
+                "--observation-ledger-path",
+                path.to_str().unwrap(),
+            ]);
+            "/gateway/v1/messages"
+        } else {
+            "/v1/messages"
+        };
+        let count_route = format!("{base}/count_tokens");
+        let proxy = ProxyProcess::start(&format!("http://{addr}"), &args);
+        let post = |route: &str, body: &str, session: &str, store: bool| {
+            let request = ureq::post(proxy.url(route))
+                .header("Content-Type", "application/json")
+                .header("X-TokenFold-Session-Id", session);
+            let request = if store {
+                request
+                    .header("X-TokenFold-Store-Originals", "true")
+                    .header("X-TokenFold-Retrieve-Store", "count-test")
+            } else {
+                request
+            };
+            let response = request.send(body.as_bytes()).unwrap();
+            let digest = response.headers()["x-tokenfold-feature-digest"].clone();
+            let reply: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+            let (actual_path, bytes) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(actual_path, route);
+            (reply, bytes, digest)
+        };
+        let count_input = count_body(raw);
+        let (counted, counted_bytes, count_digest) =
+            post(&count_route, &count_input, "fresh", true);
+        assert_eq!(std::fs::read(&path).unwrap(), initial);
+        let store = tokenfold_core::retrieval_store::RetrievalStore::filesystem(&store_path);
+        let hash = tokenfold_core::retrieval_store::hex_sha256(count_input.as_bytes());
+        assert!(matches!(
+            store.retrieve(&hash, "count-test"),
+            tokenfold_core::retrieval_store::RetrievalOutcome::Missing
+        ));
+        let (generated, generated_bytes, generation_digest) = post(base, raw, "fresh", false);
+        assert_eq!(count_digest, generation_digest);
+        assert_ne!(generated_bytes, raw, "fixture must exercise a rewrite");
+        if observations {
+            assert_eq!(generated_bytes, golden);
+            assert_eq!(counted_bytes, count_body(golden));
+            let committed = std::fs::read(&path).unwrap();
+            assert_ne!(committed, initial);
+            let (recounted, replay_count, _) = post(&count_route, &count_body(raw), "prior", false);
+            let (regenerated, replay_generation, _) = post(base, raw, "prior", false);
+            assert_eq!(replay_count, count_body(raw));
+            assert_eq!(replay_generation, raw);
+            assert_eq!(
+                recounted["input_tokens"],
+                regenerated["usage"]["input_tokens"]
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), committed);
+        } else {
+            assert_eq!(counted_bytes, count_body(&generated_bytes));
+        }
+        assert_eq!(counted["input_tokens"], generated["usage"]["input_tokens"]);
+        let events = wait_for_events(&proxy, request_count);
+        assert_eq!(events.len(), request_count);
+        assert_eq!(events[0].completion, CompletionState::Completed);
+        assert_eq!(events[0].usage_disposition, UsageDisposition::Absent);
+        assert_eq!(events[0].provider_usage, None);
+        assert_eq!(
+            events[1].provider_usage.unwrap().prompt_tokens,
+            counted["input_tokens"].as_u64().map(|n| n as usize)
+        );
+        upstream_worker.join().unwrap();
+        drop(proxy);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[test]

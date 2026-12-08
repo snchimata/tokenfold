@@ -55,7 +55,7 @@ use ureq::http::{Uri, uri::PathAndQuery};
 
 use crate::{
     guard,
-    routes::{Routes, provider_adapter},
+    routes::{Routes, count_generation_path, provider_adapter},
 };
 
 type BodyReader = Box<dyn Read>;
@@ -896,10 +896,14 @@ fn handle_passthrough(
     body: Vec<u8>,
     accounting: &mut Option<ProxyLedgerAttempt>,
 ) -> (u16, Response<BodyReader>) {
-    let route = target.path();
-    let Some(uri) = config.routes.upstream(route).request_uri(target) else {
+    let path = target.path();
+    let Some(uri) = config.routes.upstream(path).request_uri(target) else {
         return error_response(400, "invalid HTTP request target");
     };
+    // Count uses the generation policy, not its upstream URI or its publication rights.
+    let generation = count_generation_path(&method, path);
+    let count_only = generation.is_some();
+    let route = generation.unwrap_or(path);
     let (preset, target_tokens) = match effective_request_policy(config, headers, None, None) {
         Ok(defaults) => defaults,
         Err(message) => return error_response(400, &message),
@@ -1020,8 +1024,8 @@ fn handle_passthrough(
                     return error_response(500, "compression safety fallback failed");
                 }
             }
-            let mut builder =
-                compression_builder(config, preset, target_tokens).preview(config.observe);
+            let mut builder = compression_builder(config, preset, target_tokens)
+                .preview(config.observe || count_only);
             let namespace = retrieval_namespace_header(headers);
             let allowed = authorized_namespaces_from_env();
             if allowed.is_empty() || allowed.contains(&namespace) {
@@ -1088,11 +1092,14 @@ fn handle_passthrough(
                 .and_then(Option::as_ref)
                 .and_then(|shape| shape.format)
         {
-            let mut builder =
-                compression_builder(config, preset, target_tokens).preview(config.observe);
+            let mut builder = compression_builder(config, preset, target_tokens)
+                .preview(config.observe || count_only);
             if chat_route {
                 if !config.observe {
                     builder = apply_retrieval_overrides(builder, config, headers);
+                    if count_only {
+                        builder = builder.store_originals(false);
+                    }
                 }
             } else {
                 // Preserve mandatory redaction for previously eligible bodies, but no other
@@ -1197,7 +1204,7 @@ fn handle_passthrough(
         &method,
         route,
         bypassed,
-        original_storage_requested(headers),
+        !count_only && original_storage_requested(headers),
     );
     if let Some(report) = &mut report {
         report.feature_digest = Some(feature_digest.clone());
@@ -1283,7 +1290,13 @@ fn handle_passthrough(
         }
     });
     let sink = terminal_sink(accounting.as_ref());
-    let head_request = method == Method::Head;
+    let response_mode = if method == Method::Head {
+        ResponseMode::Head
+    } else if count_only {
+        ResponseMode::TokenCount
+    } else {
+        ResponseMode::Standard
+    };
     let (status, mut response) =
         match send_upstream(&config.upstream_agent, uri, method, headers, &forward_body) {
             Ok(response) => {
@@ -1294,7 +1307,7 @@ fn handle_passthrough(
                     &request_id,
                     spec,
                     sink,
-                    head_request,
+                    response_mode,
                 )
             }
             Err(e) => {
@@ -1517,13 +1530,20 @@ fn with_headers<B>(
     builder
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResponseMode {
+    Standard,
+    Head,
+    TokenCount,
+}
+
 fn build_upstream_response(
     response: ureq::http::Response<ureq::Body>,
     report: Option<&CompressionReport>,
     request_id: &str,
     spec: MeasurementSpec,
     sink: EventSink,
-    head_request: bool,
+    mode: ResponseMode,
 ) -> (u16, Response<BodyReader>) {
     let (parts, body) = response.into_parts();
     let content_length = body
@@ -1536,7 +1556,7 @@ fn build_upstream_response(
         request_id,
         spec,
         sink,
-        head_request,
+        mode,
     )
 }
 
@@ -1547,7 +1567,7 @@ fn build_response_from_reader(
     request_id: &str,
     mut spec: MeasurementSpec,
     sink: EventSink,
-    head_request: bool,
+    mode: ResponseMode,
 ) -> (u16, Response<BodyReader>) {
     let status = parts.status.as_u16();
     spec.upstream_status = Some(status);
@@ -1582,7 +1602,7 @@ fn build_response_from_reader(
         out_headers.extend(report_headers(report, request_id));
     }
 
-    if head_request || matches!(status, 100..=199 | 204 | 304) {
+    if mode == ResponseMode::Head || matches!(status, 100..=199 | 204 | 304) {
         // These responses end at the headers regardless of what Content-Length advertises.
         sink(spec.finish(CompletionState::Completed, None, UsageDisposition::Absent));
         let content_length = if status >= 200 && status != 204 {
@@ -1608,7 +1628,7 @@ fn build_response_from_reader(
     }
     // Forward every byte while measuring the stream without changing its framing.
     let measured = MeasurementReader::new(body, spec, sink);
-    let mut measured: BodyReader = Box::new(if encoded {
+    let mut measured: BodyReader = Box::new(if encoded || mode == ResponseMode::TokenCount {
         measured.without_usage_scan()
     } else {
         measured
@@ -2268,7 +2288,7 @@ mod response_tests {
             "tc-short-test",
             MeasurementSpec::new("tc-short-test"),
             Box::new(move |event| send.send(event).unwrap()),
-            false,
+            ResponseMode::Standard,
         );
         assert_eq!(status, 502);
         let error: Value = serde_json::from_reader(response.into_reader()).unwrap();
@@ -2292,7 +2312,7 @@ mod response_tests {
             "tc-large-test",
             MeasurementSpec::new("tc-large-test"),
             terminal_sink(None),
-            false,
+            ResponseMode::Standard,
         );
         assert_eq!(status, 429);
         assert_eq!(response.data_length(), Some(bytes.len()));

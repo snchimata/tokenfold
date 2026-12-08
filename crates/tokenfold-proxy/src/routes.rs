@@ -16,6 +16,12 @@ pub(crate) fn provider_adapter(method: &Method, path: &str) -> Option<AdapterFor
     }
 }
 
+pub(crate) fn count_generation_path<'a>(method: &Method, path: &'a str) -> Option<&'a str> {
+    let generation = path.strip_suffix("/count_tokens")?;
+    (provider_adapter(method, generation) == Some(AdapterFormat::AnthropicMessages))
+        .then_some(generation)
+}
+
 pub struct Routes {
     default: Upstream,
     by_prefix: Vec<(String, Upstream)>,
@@ -94,6 +100,22 @@ mod tests {
         );
         assert_eq!(
             provider_adapter(&Method::Get, "/backend-api/codex/responses"),
+            None
+        );
+    }
+
+    #[test]
+    fn count_route_selects_only_its_anthropic_post_peer() {
+        assert_eq!(
+            count_generation_path(&Method::Post, "/gateway/v1/messages/count_tokens"),
+            Some("/gateway/v1/messages")
+        );
+        assert_eq!(
+            count_generation_path(&Method::Get, "/v1/messages/count_tokens"),
+            None
+        );
+        assert_eq!(
+            count_generation_path(&Method::Post, "/v1/mail/messages/count_tokens"),
             None
         );
     }
