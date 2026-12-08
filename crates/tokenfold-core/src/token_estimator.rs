@@ -217,7 +217,6 @@ impl TiktokenEstimator {
 
     fn count_independent_lines(&self, bytes: &[u8]) -> Option<usize> {
         const MAX_LINE: usize = 512;
-        const CACHE_ENTRIES: usize = 512;
         if bytes.len() < 4096 || !bytes[..MAX_LINE].contains(&b'\n') {
             return None;
         }
@@ -239,21 +238,49 @@ impl TiktokenEstimator {
         // Both pinned pre-tokenizers stop at LF before these nonblank lines. In
         // particular, don't split before a slash (o200k can consume it after LF).
         // Neither supported encoder has special tokens that span a newline.
+        Some(self.count_repeated_parts(lines))
+    }
+
+    fn count_compact_json_parts(&self, bytes: &[u8]) -> Option<usize> {
+        if bytes.len() < 4096
+            || !matches!(bytes.trim_ascii_start().first(), Some(b'{' | b'['))
+            || bytes.contains(&b'\n')
+        {
+            return None;
+        }
+        // Reuse the proven budgeted boundaries. Stable punctuation cuts line up
+        // with repeated keys and values even when the payload has no newlines.
+        let ends = bytes
+            .windows(2)
+            .enumerate()
+            .filter_map(|(i, pair)| exact_split(pair[0], pair[1]).then_some(i + 1))
+            .chain(std::iter::once(bytes.len()));
+        let mut start = 0;
+        Some(self.count_repeated_parts(ends.map(|end| {
+            let part = &bytes[start..end];
+            start = end;
+            part
+        })))
+    }
+
+    fn count_repeated_parts<'a>(&self, parts: impl Iterator<Item = &'a [u8]>) -> usize {
+        const CACHE_ENTRIES: usize = 512;
         let mut cache = std::collections::HashMap::<&[u8], usize>::new();
-        Some(
-            lines
-                .map(|line| {
-                    if let Some(&count) = cache.get(line) {
-                        return count;
-                    }
-                    let count = self.count_uncached(line);
-                    if cache.len() < CACHE_ENTRIES {
-                        cache.insert(line, count);
-                    }
-                    count
-                })
-                .sum(),
-        )
+        parts
+            .map(|line| {
+                if line.len() > 512 {
+                    return self.count_uncached(line);
+                }
+                if let Some(&count) = cache.get(line) {
+                    return count;
+                }
+                let count = self.count_uncached(line);
+                if cache.len() < CACHE_ENTRIES {
+                    cache.insert(line, count);
+                }
+                count
+            })
+            .sum()
     }
 }
 
@@ -269,6 +296,7 @@ impl TokenEstimator for TiktokenEstimator {
 
     fn count_bytes(&self, bytes: &[u8]) -> usize {
         self.count_independent_lines(bytes)
+            .or_else(|| self.count_compact_json_parts(bytes))
             .unwrap_or_else(|| self.count_uncached(bytes))
     }
 
@@ -391,6 +419,30 @@ mod tests {
                         "{encoding}: {left:?} + {right:?}"
                     );
                 }
+            }
+        }
+    }
+
+    #[cfg(feature = "tiktoken")]
+    #[test]
+    fn compact_json_part_counts_match_both_unpartitioned_encoders() {
+        let cases = [
+            format!(r#"[{}{{"id":123456,"tag":"<|endoftext|> <|fim_prefix|>","p":"café 日本語 ১২৩ can't"}}]"#,
+                r#"{"id":49,"tag":"ready","p":"alpha"}, "#.repeat(300)
+            ).into_bytes(),
+            [b" [".as_slice(), &b"{\"id\":1e+3,\"d\":\"\xff\xc3(:\",\"tag\":\"<|endofprompt|>\"},".repeat(300), b"null]"].concat(),
+            format!("[\"{}\"]", "a".repeat(4096)).into_bytes(),
+        ];
+        for name in ["o200k_base", "cl100k_base"] {
+            let estimator = bundled_encoding(name).unwrap();
+            for bytes in &cases {
+                let exact = estimator.count_uncached(bytes);
+                assert_eq!(
+                    estimator.count_compact_json_parts(bytes),
+                    Some(exact),
+                    "{name}"
+                );
+                assert_eq!(estimator.count_bytes(bytes), exact, "{name}");
             }
         }
     }

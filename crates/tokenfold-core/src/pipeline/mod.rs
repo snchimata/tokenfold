@@ -1200,7 +1200,12 @@ fn run_transform_entry(
         return;
     }
 
-    let Some(tokens_after_candidate) = deadline.count_candidate(estimator, &candidate) else {
+    let candidate_count = if candidate == *bytes {
+        (!deadline.expired()).then_some(tokens_before)
+    } else {
+        deadline.count_candidate(estimator, &candidate)
+    };
+    let Some(tokens_after_candidate) = candidate_count else {
         transform_reports.push(rolled_back(entry, tokens_before));
         if !deadline.expired() {
             warnings.push(uncounted_candidate_warning(entry.transform_id.as_str()));

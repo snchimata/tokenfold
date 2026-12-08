@@ -280,9 +280,21 @@ fn run_deadline_probe() {
         .build()
         .expect("valid deadline policy");
     let estimator = configured_estimator();
+    let large = structured_json_fixture(524_288, 0);
+    let compact =
+        serde_json::to_vec(&serde_json::from_slice::<serde_json::Value>(&large).unwrap()).unwrap();
+    let credential = "sk-proj-ALPHA2_SYNTHETIC_FIXTURE_013579";
+    let with_credential = String::from_utf8(large.clone())
+        .unwrap()
+        .replacen('{', &format!("{{\n  \"audit\": \"{credential}\","), 1)
+        .into_bytes();
     let mut cases = Vec::new();
-    for target_bytes in [8_192, 524_288] {
-        let bytes = structured_json_fixture(target_bytes, 0);
+    for (name, bytes) in [
+        ("small_pretty", structured_json_fixture(8_192, 0)),
+        ("large_pretty", large),
+        ("large_compact", compact),
+        ("large_pretty_redaction", with_credential),
+    ] {
         let run =
             |input| compress_with_estimator(input, &policy, estimator).expect("compress succeeds");
         let _ = run(CompressionInput::json(bytes.clone()));
@@ -295,6 +307,13 @@ fn run_deadline_probe() {
                 assert!(output.report.estimator.is_exact);
                 assert!(output.bytes.len() <= bytes.len());
                 assert!(output.report.compressed_tokens <= output.report.original_tokens);
+                assert!(
+                    !output
+                        .bytes
+                        .windows(credential.len())
+                        .any(|part| part == credential.as_bytes())
+                );
+                assert!(serde_json::from_slice::<serde_json::Value>(&output.bytes).is_ok());
                 json!({
                     "elapsed_ms": elapsed_ms,
                     "within_tolerance": elapsed_ms <= ceiling_ms,
@@ -311,6 +330,7 @@ fn run_deadline_probe() {
         let input_count_ms = count_start.elapsed().as_secs_f64() * 1000.0;
         let memory = measure_memory_for_policy(CompressionInput::json(bytes.clone()), &policy);
         cases.push(json!({
+            "layout": name,
             "input_bytes": bytes.len(),
             "input_sha256": hex_sha256(&bytes),
             "input_count_ms": input_count_ms,

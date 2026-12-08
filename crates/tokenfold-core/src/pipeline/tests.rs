@@ -3,6 +3,46 @@ use crate::budget::{CompressionPolicy, SizeThresholds};
 use crate::token_estimator::ByteHeuristicEstimator;
 
 #[test]
+fn byte_identical_transform_does_not_need_another_count() {
+    struct BaselineOnly;
+    impl TokenEstimator for BaselineOnly {
+        fn info(&self) -> EstimatorInfo {
+            ByteHeuristicEstimator.info()
+        }
+
+        fn count_bytes(&self, bytes: &[u8]) -> usize {
+            ByteHeuristicEstimator.count_bytes(bytes)
+        }
+
+        fn count_bytes_until(&self, _: &[u8], _: &mut dyn FnMut() -> bool) -> Option<usize> {
+            None
+        }
+    }
+    let raw = br#"{"items":[1,2,3],"label":"already compact"}"#;
+    let policy = CompressionPolicy::builder()
+        .representation(Representation::Json)
+        .fidelity(Fidelity::Lossless)
+        .deadline_ms(1000)
+        .build()
+        .unwrap();
+    let output =
+        compress_with_estimator(CompressionInput::json(raw), &policy, &BaselineOnly).unwrap();
+    assert_eq!(output.bytes, raw);
+    let minifier = output
+        .report
+        .transforms
+        .iter()
+        .find(|step| step.id == "json_minify")
+        .unwrap();
+    assert_eq!(minifier.status, TransformStatus::NoOp);
+    assert_eq!(
+        (minifier.tokens_before, minifier.tokens_after),
+        (output.report.original_tokens, output.report.original_tokens)
+    );
+    assert!(output.report.bypass.is_none());
+}
+
+#[test]
 fn unchanged_redaction_reuses_the_admitted_input_count() {
     struct CountingEstimator<'a> {
         input: &'a [u8],
