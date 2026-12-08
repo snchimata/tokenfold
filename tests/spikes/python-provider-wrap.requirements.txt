@@ -1,0 +1,4 @@
+# Manual compatibility spike only; not installed by Tokenfold or normal tests.
+openai==3.65.0
+anthropic==2.18.0
+httpx2==2.18.1
