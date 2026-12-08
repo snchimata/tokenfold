@@ -284,12 +284,13 @@ fn verify_payload_redaction(
     if redacted.redacted_count == 0 && redacted.bytes == bytes {
         return Ok((redacted, original_tokens));
     }
-    let mut tokens = estimator.count_bytes(&redacted.bytes);
+    let mut tokens =
+        estimator.count_bytes_after_replacement(bytes, &redacted.bytes, original_tokens);
     if redacted.redacted_count != 0
         && (tokens > original_tokens || redacted.bytes.len() > bytes.len())
     {
         redacted = transforms::redaction::redact_payload(bytes, true);
-        tokens = estimator.count_bytes(&redacted.bytes);
+        tokens = estimator.count_bytes_after_replacement(bytes, &redacted.bytes, original_tokens);
         if tokens > original_tokens || redacted.bytes.len() > bytes.len() {
             return Err(TokenFoldError::SafetyViolation(
                 "redaction would enlarge the payload".into(),

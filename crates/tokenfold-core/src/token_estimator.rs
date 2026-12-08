@@ -34,6 +34,18 @@ pub trait TokenEstimator {
     fn info(&self) -> EstimatorInfo;
     fn count_bytes(&self, bytes: &[u8]) -> usize;
 
+    /// Count the replacement on the same basis. The supplied baseline must be this estimator's
+    /// count of `before`. Estimators without proven independent cuts recount in full.
+    #[doc(hidden)]
+    fn count_bytes_after_replacement(
+        &self,
+        _before: &[u8],
+        after: &[u8],
+        _original_tokens: usize,
+    ) -> usize {
+        self.count_bytes(after)
+    }
+
     /// Count on the same basis or return `None` if optional accounting cannot finish.
     /// Custom estimators keep their count implementation with cooperative outer checks.
     fn count_bytes_until(&self, bytes: &[u8], expired: &mut dyn FnMut() -> bool) -> Option<usize> {
@@ -117,6 +129,16 @@ pub fn for_request_model(
 
         fn count_bytes(&self, bytes: &[u8]) -> usize {
             self.encoder().count_bytes(bytes)
+        }
+
+        fn count_bytes_after_replacement(
+            &self,
+            before: &[u8],
+            after: &[u8],
+            original_tokens: usize,
+        ) -> usize {
+            self.encoder()
+                .count_bytes_after_replacement(before, after, original_tokens)
         }
 
         fn count_bytes_until(
@@ -344,6 +366,47 @@ impl TokenEstimator for TiktokenEstimator {
             .unwrap_or_else(|| self.count_uncached(bytes))
     }
 
+    fn count_bytes_after_replacement(
+        &self,
+        before: &[u8],
+        after: &[u8],
+        original_tokens: usize,
+    ) -> usize {
+        if after.len() < 4096 {
+            return self.count_bytes(after);
+        }
+
+        // Both bytes on each cut must be common, not just the byte on the unchanged side.
+        let prefix = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+        let start = (1..prefix)
+            .rev()
+            .find(|&i| exact_split(before[i - 1], before[i]))
+            .unwrap_or(0);
+        let suffix = before[prefix..]
+            .iter()
+            .rev()
+            .zip(after[prefix..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let tail = (1..suffix)
+            .rev()
+            .find(|&len| {
+                let cut = before.len() - len;
+                exact_split(before[cut - 1], before[cut])
+            })
+            .unwrap_or(0);
+        let old_middle = &before[start..before.len() - tail];
+        let new_middle = &after[start..after.len() - tail];
+        if old_middle.len().saturating_add(new_middle.len()) >= after.len() {
+            return self.count_bytes(after);
+        }
+
+        original_tokens
+            .checked_sub(self.count_bytes(old_middle))
+            .and_then(|shared| shared.checked_add(self.count_bytes(new_middle)))
+            .unwrap_or_else(|| self.count_bytes(after))
+    }
+
     fn count_bytes_until(
         &self,
         mut bytes: &[u8],
@@ -382,6 +445,44 @@ fn exact_split(left: u8, right: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "tiktoken")]
+    #[test]
+    fn replacement_counts_match_both_full_encoders() {
+        let context = r#"{"line":"résumé\n<|endoftext|>","n":2},"#.repeat(768);
+        let cases = [
+            (
+                format!(r#"[{context}"before"]"#).into_bytes(),
+                format!(r#"[{context}"*"]"#).into_bytes(),
+            ),
+            (
+                format!(r#"["before",{context}null]"#).into_bytes(),
+                format!(r#"["*",{context}null]"#).into_bytes(),
+            ),
+            (
+                format!(r#"[{context}"before",{context}"end"]"#).into_bytes(),
+                format!(r#"[{context}"*",{context}"end"]"#).into_bytes(),
+            ),
+            (vec![b'a'; 5000], vec![b'z'; 5000]),
+            (
+                [vec![0xff; 400], context.as_bytes().to_vec(), b"1]".to_vec()].concat(),
+                [vec![0xff; 400], context.as_bytes().to_vec(), b"9]".to_vec()].concat(),
+            ),
+        ];
+        for encoding in ["o200k_base", "cl100k_base"] {
+            let estimator = bundled_encoding(encoding).unwrap();
+            for (before, after) in &cases {
+                let original = estimator.count_uncached(before);
+                assert_eq!(
+                    estimator.count_bytes_after_replacement(before, after, original),
+                    estimator.count_uncached(after),
+                    "{encoding}; {} bytes -> {} bytes",
+                    before.len(),
+                    after.len()
+                );
+            }
+        }
+    }
 
     #[test]
     fn heuristic_rounds_up_for_dense_input() {

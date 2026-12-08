@@ -22,6 +22,62 @@ fn toon_literal_proof_preserves_the_untimed_and_timed_contract() {
 }
 
 #[test]
+#[ignore = "manual optimized timing of mandatory redaction stages"]
+fn mandatory_redaction_stage_probe() {
+    let estimator = configured_estimator();
+    assert!(estimator.info().is_exact);
+    let fixture = serde_json::to_vec(&serde_json::json!({
+        "rows": (0..8192)
+            .map(|i| serde_json::json!({
+                "id": i,
+                "detail": "The deployment record includes an independent verification step."
+            }))
+            .collect::<Vec<_>>(),
+        "audit": "sk-proj-ALPHA2_SYNTHETIC_FIXTURE_013579"
+    }))
+    .unwrap();
+    let _ = estimator.count_bytes(&fixture);
+    let _ = transforms::redaction::redact_payload(&fixture, false);
+    for _ in 0..3 {
+        let started = Instant::now();
+        let before = estimator.count_bytes(&fixture);
+        let input_count = started.elapsed();
+        let started = Instant::now();
+        let redacted = transforms::redaction::redact_payload(&fixture, false);
+        let scan = started.elapsed();
+        assert_eq!(redacted.redacted_count, 1);
+        let started = Instant::now();
+        let after = estimator.count_bytes_after_replacement(&fixture, &redacted.bytes, before);
+        let output_count = started.elapsed();
+        assert!(after <= before);
+        assert_eq!(after, estimator.count_bytes(&redacted.bytes));
+        let started = Instant::now();
+        assert!(!crate::router::json_is_invalid(InputFormat::Json, &fixture));
+        let original_validation = started.elapsed();
+        let started = Instant::now();
+        assert!(!crate::router::json_is_invalid(
+            InputFormat::Json,
+            &redacted.bytes
+        ));
+        let output_validation = started.elapsed();
+        let started = Instant::now();
+        assert!(json_envelope(&fixture).eq(json_envelope(&redacted.bytes)));
+        let envelope = started.elapsed();
+        assert!(!transforms::redaction::contains_secret(&redacted.bytes));
+        println!(
+            "input_bytes={} input_count_us={} mask_us={} output_count_us={} input_json_us={} output_json_us={} envelope_us={}",
+            fixture.len(),
+            input_count.as_micros(),
+            scan.as_micros(),
+            output_count.as_micros(),
+            original_validation.as_micros(),
+            output_validation.as_micros(),
+            envelope.as_micros(),
+        );
+    }
+}
+
+#[test]
 #[ignore = "manual optimized timing of the production TOON proof clock"]
 fn timed_toon_proof_headroom_probe() {
     let value = serde_json::json!({
@@ -135,6 +191,47 @@ fn unchanged_redaction_reuses_the_admitted_input_count() {
             "the unchanged baseline was recounted"
         );
     }
+}
+
+#[test]
+fn changed_redaction_uses_the_same_estimators_replacement_count() {
+    let raw = br#"{"audit":"sk-proj-ALPHA2_SYNTHETIC_FIXTURE_013579","note":"unchanged"}"#;
+    struct ReplacementEstimator<'a>(&'a [u8]);
+    impl TokenEstimator for ReplacementEstimator<'_> {
+        fn info(&self) -> EstimatorInfo {
+            ByteHeuristicEstimator.info()
+        }
+
+        fn count_bytes(&self, bytes: &[u8]) -> usize {
+            assert!(
+                bytes == self.0 || bytes.is_empty(),
+                "discarded the admitted count after masking"
+            );
+            bytes.len()
+        }
+
+        fn count_bytes_after_replacement(
+            &self,
+            before: &[u8],
+            after: &[u8],
+            original_tokens: usize,
+        ) -> usize {
+            assert_eq!(before, self.0);
+            assert_eq!(original_tokens, before.len());
+            assert_ne!(before, after);
+            after.len()
+        }
+    }
+    let policy = CompressionPolicy::builder().deadline_ms(0).build().unwrap();
+    let output = compress_with_estimator(
+        CompressionInput::json(raw),
+        &policy,
+        &ReplacementEstimator(raw),
+    )
+    .unwrap();
+    assert!(output.bytes.len() < raw.len());
+    assert_eq!(output.report.compressed_tokens, output.bytes.len());
+    assert!(!transforms::redaction::contains_secret(&output.bytes));
 }
 
 #[cfg(feature = "tiktoken")]
