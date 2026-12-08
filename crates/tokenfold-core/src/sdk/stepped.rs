@@ -66,10 +66,11 @@ impl PrepareSession {
             &[u8],
             &crate::CompressionPolicy,
             SupportMode,
+            bool,
         ) -> Result<ProviderPreparation, ProviderError>,
     ) -> Result<Self, &'static str> {
         Self::open(counter_id, AccountingScope::ProviderRequest, || {
-            super::plan_provider(wire, adapter)
+            super::plan_provider(wire, true, adapter)
         })
     }
 

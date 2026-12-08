@@ -102,6 +102,26 @@ test('private reversible prepare publishes restorable markers', async () => {
     assert.ok(decision.receipt.retrieval.marker_count > 1);
     const restored = await native()._sdkRestoreJson(JSON.stringify({text: decision.output, store}));
     assert.deepEqual(JSON.parse(restored), {output: text});
+
+    const request = JSON.stringify({
+      model: 'gpt-4o-2024-08-06',
+      messages: [
+        {role: 'assistant', tool_calls: [{id: 'result-1', type: 'function', function: {name: 'queue', arguments: '{}'}}]},
+        {role: 'tool', tool_call_id: 'result-1', content: text},
+      ],
+      tools: [{type: 'function', function: {name: 'tokenfold_retrieve',
+        parameters: {type: 'object', properties: {ref: {type: 'string'}}}}}],
+    });
+    const requestStore = {...store, data_dir: join(dataDir, 'request')};
+    const prepared = JSON.parse(await native()._sdkPrepareRequestJson(JSON.stringify({
+      protocol: 'openai_chat', request, store: requestStore,
+      options: {fidelity: 'reversible', policy: {keep_ratio: 0.4}},
+    })));
+    assert.ok(prepared.receipt.retrieval.marker_count > 1);
+    const marked = JSON.parse(prepared.output).messages[1].content;
+    assert.equal(prepared.output, request.replace(JSON.stringify(text), JSON.stringify(marked)));
+    assert.deepEqual(JSON.parse(await native()._sdkRestoreJson(
+      JSON.stringify({text: marked, store: requestStore}))), {output: text});
   } finally {
     rmSync(dataDir, {recursive: true});
   }

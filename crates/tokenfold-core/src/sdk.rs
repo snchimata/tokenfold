@@ -17,6 +17,8 @@ use crate::{
 
 mod restore;
 mod stepped;
+#[doc(hidden)]
+pub use restore::MAX_RESTORE_BYTES;
 pub use restore::restore_json;
 pub use stepped::PrepareSession;
 
@@ -385,7 +387,7 @@ fn prepare(call: PrepareCall, stepped: bool) -> Result<Draft, ErrorData> {
         };
         let working = working_policy.as_ref().unwrap_or(&policy);
         let output = if working.pruning_enabled() {
-            crate::pipeline::plan_sdk_pruning(input, working, start, &mut originals)
+            crate::pipeline::plan_sdk_pruning(input, working, start, None, &mut originals)
         } else {
             crate::compress(input, working)
         }
@@ -454,7 +456,8 @@ fn prepare(call: PrepareCall, stepped: bool) -> Result<Draft, ErrorData> {
     })
 }
 
-fn untargeted(policy: &CompressionPolicy) -> CompressionPolicy {
+#[doc(hidden)]
+pub fn untargeted(policy: &CompressionPolicy) -> CompressionPolicy {
     let mut working = policy.clone();
     working.target_tokens = None;
     working.require_target = false;
@@ -534,6 +537,8 @@ fn finish(draft: Draft) -> Result<Decision, ErrorData> {
         let mut error = ErrorData::new(if exact { Code::Unmet } else { Code::Unknown });
         if publication.is_some() {
             report.pruning = None;
+            report.units.clear();
+            report.reverted_units = None;
         }
         error.receipt = Some(Box::new(report));
         return Err(error);
@@ -619,6 +624,7 @@ pub struct ProviderPreparation {
     pub reason: Option<&'static str>,
     pub units: Vec<UnitReport>,
     pub reverted_units: usize,
+    pub originals: Vec<json_prune::DroppedItem>,
 }
 
 #[doc(hidden)]
@@ -637,18 +643,21 @@ pub fn prepare_provider_json(
         &[u8],
         &CompressionPolicy,
         SupportMode,
+        bool,
     ) -> Result<ProviderPreparation, ProviderError>,
 ) -> serde_json::Result<String> {
-    serialize_reply(plan_provider(wire, adapter).and_then(finish))
+    serialize_reply(plan_provider(wire, false, adapter).and_then(finish))
 }
 
 fn plan_provider(
     wire: &str,
+    stepped: bool,
     adapter: impl FnOnce(
         &str,
         &[u8],
         &CompressionPolicy,
         SupportMode,
+        bool,
     ) -> Result<ProviderPreparation, ProviderError>,
 ) -> Result<Draft, ErrorData> {
     #[derive(Deserialize)]
@@ -658,25 +667,37 @@ fn plan_provider(
         request: String,
         #[serde(default)]
         options: PrepareOptions,
+        store: Option<restore::StoreOptions>,
     }
 
+    let start = Instant::now();
     let Call {
         protocol,
         request,
         options,
+        store,
     } = serde_json::from_str(wire).map_err(|_| ErrorData::new(Code::BadOption))?;
     if options.format.is_some() {
         return Err(ErrorData::new(Code::BadOption));
     }
     let (mode, off) = effective_mode(options.mode);
-    let policy = prepare_policy(&options, mode, None)?;
-    let preparation = adapter(&protocol, request.as_bytes(), &policy, mode).map_err(|error| {
-        ErrorData::new(match error {
-            ProviderError::BadOption => Code::BadOption,
-            ProviderError::NotJson => Code::NotJson,
-            ProviderError::Internal => Code::Internal,
-        })
-    })?;
+    let store = store
+        .map(restore::StoreOptions::resolve)
+        .transpose()
+        .map_err(ErrorData::new)?;
+    let policy = prepare_policy(
+        &options,
+        mode,
+        store.as_ref().map(|(namespace, _)| namespace.as_str()),
+    )?;
+    let preparation =
+        adapter(&protocol, request.as_bytes(), &policy, mode, stepped).map_err(|error| {
+            ErrorData::new(match error {
+                ProviderError::BadOption => Code::BadOption,
+                ProviderError::NotJson => Code::NotJson,
+                ProviderError::Internal => Code::Internal,
+            })
+        })?;
     let reason = match mode {
         SupportMode::Passthrough => Some(if off { "env_off" } else { "passthrough" }),
         SupportMode::Observe => preparation.reason.or(Some("observed")),
@@ -711,12 +732,20 @@ fn plan_provider(
         report,
     };
     let mut rendered = None;
+    let mut publication = None;
     if mode == SupportMode::Optimize {
         if !preparation.units.is_empty() {
             output.report.units = preparation.units;
             output.report.reverted_units = Some(preparation.reverted_units);
         }
         if let Some((bytes, tokens)) = preparation.candidate {
+            if !preparation.originals.is_empty() {
+                publication = store.map(|(_, store)| Publication {
+                    store,
+                    originals: preparation.originals,
+                    start,
+                });
+            }
             crate::pipeline::commit_provider_candidate(&mut output, bytes, tokens);
             rendered =
                 Some(String::from_utf8(output.bytes).map_err(|_| ErrorData::new(Code::Internal))?);
@@ -734,7 +763,7 @@ fn plan_provider(
         mode,
         policy,
         report: output.report,
-        publication: None,
+        publication,
     })
 }
 

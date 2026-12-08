@@ -106,6 +106,259 @@ fn native_request(protocol: &str, request: &str, options: Value) -> Value {
         .unwrap()
 }
 
+fn retrieve_catalog(protocol: &str) -> String {
+    let schema = json!({"type":"object","properties":{"ref":{"type":"string"}},"required":["ref"]});
+    let tool = match protocol {
+        "openai_chat" => {
+            json!({"type":"function","function":{"name":"tokenfold_retrieve","parameters":schema}})
+        }
+        "openai_responses" => {
+            json!({"type":"function","name":"tokenfold_retrieve","parameters":schema})
+        }
+        _ => json!({"name":"tokenfold_retrieve","input_schema":schema}),
+    };
+    format!(r#"[ {tool} ]"#)
+}
+
+fn catalog_prefix(body: &str, catalog: &str) -> String {
+    format!("{{\"tools\":{catalog},{}", body.strip_prefix('{').unwrap())
+}
+
+fn reversible_rows() -> Value {
+    json!({"rows": (0..20).map(|id| json!({
+        "id": u64::MAX - id,
+        "detail": "Keep this complete original tool record in the evidence store. ".repeat(12)
+    })).collect::<Vec<_>>()})
+}
+
+fn reversible_wire(protocol: &str, request: &str, store: &Value) -> Value {
+    json!({"protocol":protocol,"request":request,"store":store,
+        "options":{"fidelity":"reversible","policy":{"keep_ratio":0.4}}})
+}
+
+fn native_wire(wire: &Value) -> Value {
+    serde_json::from_str(&tokenfold_adapters::sdk::prepare_request_json(&wire.to_string()).unwrap())
+        .unwrap()
+}
+
+#[test]
+fn reversible_request_requires_an_available_app_tool() {
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold-sdk-no-retrieve-tool-{}",
+        std::process::id()
+    ));
+    let store = json!({"data_dir":root});
+    let protocol = "openai_chat";
+    let fixture = &FIXTURES[0];
+    let original = fixture.render(
+        "queue-1",
+        "queue-1",
+        &fixture.wire(r#"{ "rows" : [ 1, 2 ] }"#),
+    );
+    let compact = fixture.render("queue-1", "queue-1", &fixture.wire(r#"{"rows":[1,2]}"#));
+    let wrong_shape = r#"[ {"type":"function","name":"tokenfold_retrieve"} ]"#;
+    let disabled_catalog = format!("{},\"tool_choice\":\"none\"", retrieve_catalog(protocol));
+    for (body, expected) in [
+        (original.clone(), compact.clone()),
+        (
+            catalog_prefix(&original, wrong_shape),
+            catalog_prefix(&compact, wrong_shape),
+        ),
+        (
+            catalog_prefix(&original, &disabled_catalog),
+            catalog_prefix(&compact, &disabled_catalog),
+        ),
+    ] {
+        let reply = native_wire(&reversible_wire(protocol, &body, &store));
+        assert_eq!(reply["reason"], "no_retrieve_tool", "{reply}");
+        assert_eq!(reply["output"], expected);
+        assert!(reply["receipt"]["retrieval"].is_null());
+        assert!(!root.exists());
+    }
+}
+
+#[test]
+fn reversible_request_restores_tool_results_without_rewriting_the_envelope() {
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold-sdk-provider-reversible-{}",
+        std::process::id()
+    ));
+    let store = json!({"namespace":"sdk","data_dir":root});
+    let original = reversible_rows().to_string();
+    for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
+        .into_iter()
+        .zip(&FIXTURES)
+    {
+        let catalog = retrieve_catalog(protocol);
+        let body = catalog_prefix(
+            &fixture.render("queue-1", "queue-1", &fixture.wire(&original)),
+            &catalog,
+        );
+        let reply = native_wire(&reversible_wire(protocol, &body, &store));
+        assert_eq!(reply["fidelity"], "reversible", "{protocol}");
+        assert!(
+            reply["receipt"]["retrieval"]["marker_count"]
+                .as_u64()
+                .unwrap()
+                > 1,
+            "{protocol}"
+        );
+        let output = reply["output"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(output).unwrap();
+        let marked = parsed.pointer(fixture.unit_path).unwrap().as_str().unwrap();
+        assert!(marked.contains("$tf_ref"));
+        let expected = catalog_prefix(
+            &fixture.render("queue-1", "queue-1", &fixture.wire(marked)),
+            &catalog,
+        );
+        assert_eq!(output, expected, "{protocol}");
+        assert!(reply["receipt"]["units"][0].get("lossless_proof").is_none());
+        let restored =
+            tokenfold_core::sdk::restore_json(&json!({"text":marked,"store":store}).to_string())
+                .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&restored).unwrap()["output"],
+            original
+        );
+
+        let replay = native_wire(&reversible_wire(protocol, output, &store));
+        assert_eq!(replay["output"], output);
+        assert!(replay["receipt"]["retrieval"].is_null());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn reversible_request_publishes_nothing_for_observe_hard_or_host_refusal() {
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold-provider-no-publication-{}",
+        std::process::id()
+    ));
+    let store = json!({"data_dir":root});
+    let protocol = "openai_chat";
+    let fixture = &FIXTURES[0];
+    let body = catalog_prefix(
+        &fixture.render(
+            "queue-1",
+            "queue-1",
+            &fixture.wire(&reversible_rows().to_string()),
+        ),
+        &retrieve_catalog(protocol),
+    )
+    .replace("\"fixture\"", "\"gpt-4o-2024-08-06\"");
+    let mut wire = reversible_wire(protocol, &body, &store);
+    wire["options"]["mode"] = json!("observe");
+    let preview = native_wire(&wire);
+    assert_eq!(preview["output"], body);
+    assert!(preview["would_save"].as_u64().unwrap() > 0);
+    assert!(preview["receipt"]["retrieval"].is_null());
+    assert!(!root.exists());
+
+    wire["options"]["mode"] = json!("optimize");
+    wire["options"]["require_target"] = json!(true);
+    wire["options"]["target_tokens"] = json!(1);
+    let refusal = native_wire(&wire);
+    assert_eq!(refusal["error"]["code"], "unmet");
+    assert!(refusal.get("output").is_none());
+    assert!(refusal["error"]["receipt"]["retrieval"].is_null());
+    assert!(!root.exists());
+
+    wire["options"]["target_tokens"] = json!(2500);
+    let mut session =
+        tokenfold_adapters::sdk::begin_prepare(&wire.to_string(), "test", true).unwrap();
+    let candidate: Value = serde_json::from_str(
+        &session
+            .step(r#"{"candidate_id":1,"counter_id":"test","tokens":3000,"basis":"exact"}"#)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(candidate["payload"].as_str().unwrap().contains("$tf_ref"));
+    session
+        .step(r#"{"candidate_id":2,"counter_id":"test","tokens":2600,"basis":"exact"}"#)
+        .unwrap();
+    assert!(!root.exists());
+    let refusal: Value = serde_json::from_str(&session.finish().unwrap()).unwrap();
+    assert_eq!(refusal["error"]["code"], "unmet");
+    assert!(refusal.get("output").is_none());
+    assert!(refusal["error"]["receipt"]["retrieval"].is_null());
+    assert!(!root.exists());
+}
+
+#[test]
+fn reversible_request_keeps_screened_tool_bytes_inline() {
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold-provider-secret-inline-{}",
+        std::process::id()
+    ));
+    let store = json!({"data_dir":root});
+    let protocol = "openai_chat";
+    let fixture = &FIXTURES[0];
+    let mut original = reversible_rows();
+    let canary = format!("ghp_{}", "A".repeat(36));
+    original["credential"] = json!(canary);
+    let body = catalog_prefix(
+        &fixture.render("queue-1", "queue-1", &fixture.wire(&original.to_string())),
+        &retrieve_catalog(protocol),
+    );
+    let reply = native_wire(&reversible_wire(protocol, &body, &store));
+    assert!(
+        reply["output"].as_str() == Some(&body),
+        "screened tool bytes changed"
+    );
+    assert_eq!(
+        reply["receipt"]["units"][0]["skip_reason"],
+        "secret_detected"
+    );
+    assert!(reply["receipt"]["retrieval"].is_null());
+    assert!(!reply["receipt"].to_string().contains(&canary));
+    assert!(!root.exists());
+}
+
+#[test]
+fn reversible_request_target_does_not_prune_earlier_turns() {
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold-sdk-provider-target-prefix-{}",
+        std::process::id()
+    ));
+    let store = json!({"data_dir":root});
+    let protocol = "openai_chat";
+    let original = reversible_rows().to_string();
+    let mut latest = reversible_rows();
+    latest["rows"][0]["detail"] = json!("new result body ".repeat(44));
+    let recent = latest.to_string();
+    let body = json!({
+        "model":"gpt-4o-2024-08-06",
+        "tools":serde_json::from_str::<Value>(&retrieve_catalog(protocol)).unwrap(),
+        "messages":[
+            {"role":"assistant","tool_calls":[{"id":"old","type":"function","function":{"name":"queue","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"old","content":original},
+            {"role":"assistant","tool_calls":[{"id":"new","type":"function","function":{"name":"queue","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"new","content":recent},
+        ]
+    }).to_string();
+    let mut wire = reversible_wire(protocol, &body, &store);
+    wire["options"] = json!({"fidelity":"reversible","target_tokens":1});
+    let decision = native_wire(&wire);
+    let value: Value = serde_json::from_str(decision["output"].as_str().unwrap()).unwrap();
+    assert_eq!(value["messages"][1]["content"], original);
+    let candidate = value["messages"][3]["content"].as_str().unwrap();
+    assert!(candidate.contains("$tf_ref"));
+    assert!(
+        decision["receipt"]["retrieval"]["marker_count"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    let restored =
+        tokenfold_core::sdk::restore_json(&json!({"text":candidate,"store":store}).to_string())
+            .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&restored).unwrap()["output"],
+        recent
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn native_prepare_request_changes_only_the_explicit_tool_span_and_replays() {
     for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]

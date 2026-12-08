@@ -9,7 +9,7 @@ use crate::retrieval_store::{RetrievalOutcome, RetrievalStore, resolve_markers};
 use crate::transforms::{json_dict, json_fold, log_fold};
 
 // Bound compressed input, cumulative store reads, and each representation on restore.
-pub(super) const MAX_RESTORE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_RESTORE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

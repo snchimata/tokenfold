@@ -80,3 +80,24 @@ def test_private_reversible_prepare_publishes_restorable_markers(tmp_path):
     assert decision["receipt"]["retrieval"]["marker_count"] > 1
     assert json.loads(_native._sdk_restore_json(json.dumps(
         dict(text=decision["output"], store=store)))) == {"output": original}
+
+    schema = {"type": "object", "properties": {"ref": {"type": "string"}}}
+    request = json.dumps({
+        "model": "gpt-4o-2024-08-06",
+        "messages": [
+            {"role": "assistant", "tool_calls": [{"id": "result-1", "type": "function",
+                                                "function": {"name": "queue", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "result-1", "content": original},
+        ],
+        "tools": [{"type": "function", "function": {"name": "tokenfold_retrieve",
+                                                   "parameters": schema}}],
+    })
+    store = dict(store, data_dir=str(tmp_path / "request"))
+    provider_call = dict(protocol="openai_chat", request=request, store=store,
+                         options=call["options"])
+    provider_decision = json.loads(_native._sdk_prepare_request_json(json.dumps(provider_call)))
+    assert provider_decision["receipt"]["retrieval"]["marker_count"] > 1
+    marked = json.loads(provider_decision["output"])["messages"][1]["content"]
+    assert provider_decision["output"] == request.replace(json.dumps(original), json.dumps(marked), 1)
+    assert json.loads(_native._sdk_restore_json(json.dumps(
+        dict(text=marked, store=store)))) == {"output": original}

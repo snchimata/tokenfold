@@ -339,10 +339,12 @@ fn compress_configured(
 
 /// Run the SDK's reversible proposal entirely as a preview. Originals remain in memory
 /// until the SDK can compare all counts and decide which payload it will actually return.
-pub(crate) fn plan_sdk_pruning(
+#[doc(hidden)]
+pub fn plan_sdk_pruning(
     input: CompressionInput,
     policy: &CompressionPolicy,
     start: Instant,
+    estimator: Option<&dyn TokenEstimator>,
     originals: &mut Vec<transforms::json_prune::DroppedItem>,
 ) -> Result<CompressionOutput, TokenFoldError> {
     let mut preview = policy.clone();
@@ -350,7 +352,7 @@ pub(crate) fn plan_sdk_pruning(
     compress_inner(
         input,
         &preview,
-        None,
+        estimator,
         CompressionPath::Detect(InputFormat::PlainText, Some(start)),
         Some(originals),
     )
