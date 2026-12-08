@@ -476,7 +476,7 @@ fn compress_inner(
     let estimator = match estimator {
         Some(estimator) => estimator,
         None => {
-            selected = crate::token_estimator::for_model(model);
+            selected = crate::token_estimator::for_request_model(model, input.format);
             &selected
         }
     };

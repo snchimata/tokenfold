@@ -316,6 +316,8 @@ its top-level date. Model overrides are read once per process when needed.
 For a matched provider request, the selected local encoding also drives
 compression and unit counts, even when the reserve is off. Approximate
 models and overrides with `is_exact = false` are reported as estimates.
+Provider envelopes without an unambiguous registered model also report a
+local fallback estimate; it cannot satisfy a required exact target.
 These counts describe the serialized input, not provider framing or billing.
 
 The explicit Rust Gemini GenerateContent adapter can take the model ID from

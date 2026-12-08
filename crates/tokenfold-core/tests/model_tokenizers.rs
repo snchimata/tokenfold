@@ -8,6 +8,56 @@ const MODEL_ID: &str = "HuggingFaceTB/SmolLM2-135M-Instruct";
 const REQUEST: &[u8] =
     br#"{"model":"HuggingFaceTB/SmolLM2-135M-Instruct","messages":[{"role":"user","content":"Hello 00012345!"}]}"#;
 
+#[cfg(feature = "tiktoken")]
+#[test]
+fn provider_default_counter_does_not_certify_an_unidentified_model() {
+    use tokenfold_core::token_estimator::configured_estimator;
+    use tokenfold_core::{InputFormat, compress_with_estimator};
+
+    let policy = CompressionPolicy::builder()
+        .target_tokens(4096)
+        .require_target(true)
+        .build()
+        .unwrap();
+    let fallback = configured_estimator();
+    for payload in [
+        br#"{"model":"unregistered-tokenizer","messages":[{"role":"user","content":"hello"}]}"#
+            .as_slice(),
+        br#"{"messages":[{"role":"user","content":"hello"}]}"#,
+        br#"{"model":"gpt-4o","model":"gpt-4.1","messages":[{"role":"user","content":"hello"}]}"#,
+    ] {
+        for format in [InputFormat::Auto, InputFormat::OpenAiJson] {
+            let report = compress(
+                CompressionInput {
+                    format,
+                    bytes: payload.to_vec(),
+                },
+                &policy,
+            )
+            .unwrap()
+            .report;
+            assert_eq!(report.original_tokens, fallback.count_bytes(payload));
+            assert_eq!(report.estimator.backend, fallback.info().backend);
+            assert!(!report.estimator.is_exact, "{payload:?}");
+            assert!(!report.meets_exact_target());
+        }
+        for output in [
+            compress(CompressionInput::json(payload), &policy).unwrap(),
+            compress_with_estimator(CompressionInput::openai_json(payload), &policy, fallback)
+                .unwrap(),
+        ] {
+            assert!(output.report.meets_exact_target());
+        }
+    }
+    let registered = br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hello"}]}"#;
+    assert!(
+        compress(CompressionInput::openai_json(registered), &policy)
+            .unwrap()
+            .report
+            .meets_exact_target()
+    );
+}
+
 #[cfg(any(feature = "tiktoken", feature = "hf-tokenizer"))]
 fn calibration_holdout() -> Vec<(&'static str, String, usize)> {
     serde_json::from_str(include_str!("fixtures/smollm2-calibration.json")).unwrap()

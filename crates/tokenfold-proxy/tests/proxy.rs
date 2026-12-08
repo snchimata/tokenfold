@@ -2637,6 +2637,25 @@ fn invalid_model_override_never_forwards_the_unredacted_provider_request() {
 }
 
 #[test]
+fn proxy_local_unregistered_provider_count_is_approximate() {
+    let proxy = ProxyProcess::start("http://127.0.0.1:1", &["--workers", "1"]);
+    let payload =
+        br#"{"model":"unregistered-tokenizer","messages":[{"role":"user","content":"hello"}]}"#;
+    let response = ureq::post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .send(
+            serde_json::json!({"content": std::str::from_utf8(payload).unwrap()})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    let result: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+    assert_eq!(result["report"]["format"], "openai_json");
+    assert_eq!(result["report"]["estimator"]["is_exact"], false);
+    assert_eq!(result["content"], std::str::from_utf8(payload).unwrap());
+}
+
+#[test]
 fn proxy_local_reserved_output_tokens_report_the_provider_input_budget() {
     let config = unique_temp_path("proxy_reserved_output").with_extension("toml");
     std::fs::write(&config, "[policy]\nreserve_output_tokens = 127994\n").unwrap();

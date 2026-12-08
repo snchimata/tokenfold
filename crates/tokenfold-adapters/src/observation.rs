@@ -268,10 +268,10 @@ pub fn compress_local(
     };
     input.format = input_format;
     // Use the original model choice even if mandatory redaction changed its wire spelling.
-    let estimator = token_estimator::for_model(tokenfold_core::models::model_for_request(
+    let estimator = token_estimator::for_request_model(
+        tokenfold_core::models::model_for_request(input_format, &input.bytes)?,
         input_format,
-        &input.bytes,
-    )?);
+    );
     let mut output = pipeline::provider_baseline(input, compression, start)?;
     if output.report.bypass.is_some()
         || output.report.budget.as_ref().is_some_and(|budget| {
@@ -739,7 +739,7 @@ fn observe_since(
     } else {
         None
     };
-    let selected = token_estimator::for_model(model);
+    let selected = token_estimator::for_request_model(model, model_format);
     let estimator =
         known_baseline.map_or(&selected as &dyn TokenEstimator, |(estimator, _)| estimator);
     let count = |bytes: &[u8]| candidate_count(estimator, compression, start, bytes);

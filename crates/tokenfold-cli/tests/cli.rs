@@ -2497,6 +2497,23 @@ fn fidelity_hard_target_does_not_publish_evidence_for_suppressed_output() {
 }
 
 #[test]
+fn hard_target_refuses_an_unregistered_openai_model_with_no_payload() {
+    let out = run_stdin(
+        &["compress", "--target-tokens", "4096", "--require-target"],
+        br#"{"model":"unregistered-tokenizer","messages":[{"role":"user","content":"hello"}]}"#,
+    );
+    assert_eq!(out.status.code(), Some(7));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let (receipt, _) = stderr
+        .rsplit_once("tokenfold: budget cannot be verified")
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_str(receipt).unwrap();
+    assert_eq!(report["estimator"]["is_exact"], false);
+    assert!(report["compressed_tokens"].as_u64().unwrap() < 4096);
+}
+
+#[test]
 fn fidelity_hard_target_cannot_be_verified_by_an_approximate_counter() {
     let out = run_stdin(
         &["compress", "--target-tokens", "1000", "--require-target"],

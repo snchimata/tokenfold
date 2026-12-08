@@ -53,9 +53,16 @@ pub fn matching_estimator(info: &EstimatorInfo) -> Option<&'static dyn TokenEsti
     }
 }
 
-/// The registry chooses the tokenizer for all local counts on a provider request.
-/// Estimated models keep the default encoding as a labelled approximation.
+/// Select a registered encoding or the default count for local data.
 pub fn for_model(model: Option<&ModelSpec>) -> impl TokenEstimator + use<> {
+    for_request_model(model, InputFormat::Json)
+}
+
+/// A provider envelope with no trusted model match uses a labelled fallback.
+pub fn for_request_model(
+    model: Option<&ModelSpec>,
+    format: InputFormat,
+) -> impl TokenEstimator + use<> {
     struct Selected {
         tokenizer: ModelTokenizer,
         approximate: bool,
@@ -104,7 +111,10 @@ pub fn for_model(model: Option<&ModelSpec>) -> impl TokenEstimator + use<> {
     }
     Selected {
         tokenizer: model.map_or(ModelTokenizer::O200kBase, |model| model.tokenizer),
-        approximate: model.is_some_and(|model| !model.is_exact),
+        approximate: model.map_or(
+            matches!(format, InputFormat::OpenAiJson | InputFormat::AnthropicJson),
+            |model| !model.is_exact,
+        ),
     }
 }
 
