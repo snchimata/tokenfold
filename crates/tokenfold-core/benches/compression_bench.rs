@@ -11,23 +11,38 @@
 //! `benches/THRESHOLDS.toml`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use serde_json::json;
-use tokenfold_core::{CompressionInput, CompressionPolicy, Preset, compress};
+use tokenfold_core::report::CompressionReport;
+use tokenfold_core::retrieval_store::hex_sha256;
+use tokenfold_core::token_estimator::configured_estimator;
+use tokenfold_core::{CompressionInput, CompressionPolicy, Preset, compress_with_estimator};
 
 struct CountingAllocator;
 
 static BYTES_ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+static RECORD_MEMORY: AtomicBool = AtomicBool::new(false);
+static LIVE_CHANGE: AtomicIsize = AtomicIsize::new(0);
+static PEAK_LIVE_CHANGE: AtomicIsize = AtomicIsize::new(0);
 
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        BYTES_ALLOCATED.fetch_add(layout.size(), Ordering::Relaxed);
-        unsafe { System.alloc(layout) }
+        let ptr = unsafe { System.alloc(layout) };
+        if RECORD_MEMORY.load(Ordering::Relaxed) && !ptr.is_null() {
+            BYTES_ALLOCATED.fetch_add(layout.size(), Ordering::Relaxed);
+            let size = layout.size() as isize;
+            let live = LIVE_CHANGE.fetch_add(size, Ordering::Relaxed) + size;
+            PEAK_LIVE_CHANGE.fetch_max(live, Ordering::Relaxed);
+        }
+        ptr
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if RECORD_MEMORY.load(Ordering::Relaxed) {
+            LIVE_CHANGE.fetch_sub(layout.size() as isize, Ordering::Relaxed);
+        }
         unsafe { System.dealloc(ptr, layout) }
     }
 }
@@ -35,11 +50,11 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
-fn command_output_fixture(target_bytes: usize) -> Vec<u8> {
+fn command_output_fixture(target_bytes: usize, seed: u64) -> Vec<u8> {
     let mut out = String::with_capacity(target_bytes + 4096);
-    let mut i: u64 = 0;
+    let mut i = seed;
     while out.len() < target_bytes {
-        i += 1;
+        i = i.wrapping_add(1);
         if i.is_multiple_of(37) {
             // Sprinkle in secret-shaped lines so `secret_redaction` does real work, not a no-op.
             out.push_str(&format!(
@@ -62,12 +77,12 @@ fn command_output_fixture(target_bytes: usize) -> Vec<u8> {
     out.into_bytes()
 }
 
-fn structured_json_fixture(target_bytes: usize) -> Vec<u8> {
+fn structured_json_fixture(target_bytes: usize, seed: u64) -> Vec<u8> {
     let mut tools = Vec::new();
     let mut approx_len = 2; // "[]"
-    let mut n: u64 = 0;
+    let mut n = seed;
     while approx_len < target_bytes {
-        n += 1;
+        n = n.wrapping_add(1);
         let tool = json!({
             "type": "function",
             "function": {
@@ -99,55 +114,89 @@ fn structured_json_fixture(target_bytes: usize) -> Vec<u8> {
     serde_json::to_vec_pretty(&json!({ "model": "gpt-4o", "tools": tools })).unwrap()
 }
 
-/// `iterations` timed runs after 3 untimed warmup runs; returns (p95_millis, last_saved_ratio).
+struct Timing {
+    p50_ms: f64,
+    p95_ms: f64,
+    latency_samples_ms: Vec<f64>,
+}
+
+/// Timed runs follow three untimed warmups; the memory counters are off during timing.
 fn measure(
     input_bytes: &[u8],
     format_ctor: impl Fn(Vec<u8>) -> CompressionInput,
     iterations: usize,
-) -> (f64, f64) {
+) -> (Timing, CompressionReport) {
     let policy = CompressionPolicy::builder()
         .preset(Preset::Balanced)
         .build()
         .expect("valid policy");
+    // Pin the bundled encoding rather than reading a host's models.toml for these fixtures.
+    let estimator = configured_estimator();
 
     for _ in 0..3 {
         let input = format_ctor(input_bytes.to_vec());
-        let _ = compress(input, &policy).expect("compress succeeds");
+        let _ = compress_with_estimator(input, &policy, estimator).expect("compress succeeds");
     }
 
     let mut millis = Vec::with_capacity(iterations);
-    let mut last_ratio = 0.0;
+    let mut last_report = None;
     for _ in 0..iterations {
         let input = format_ctor(input_bytes.to_vec());
         let start = Instant::now();
-        let output = compress(input, &policy).expect("compress succeeds");
+        let output = compress_with_estimator(input, &policy, estimator).expect("compress succeeds");
         millis.push(start.elapsed().as_secs_f64() * 1000.0);
-        last_ratio = output.report.savings_ratio;
+        last_report = Some(output.report);
     }
-    millis.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let p95_index = ((millis.len() as f64) * 0.95).ceil() as usize - 1;
-    (millis[p95_index.min(millis.len() - 1)], last_ratio)
+    let mut sorted = millis.clone();
+    sorted.sort_by(f64::total_cmp);
+    let quantile = |pct: usize| sorted[(sorted.len() * pct).div_ceil(100) - 1];
+    (
+        Timing {
+            p50_ms: quantile(50),
+            p95_ms: quantile(95),
+            latency_samples_ms: millis,
+        },
+        last_report.expect("at least one sample"),
+    )
 }
 
-fn measure_bytes_allocated(
-    input_bytes: &[u8],
-    format_ctor: impl Fn(Vec<u8>) -> CompressionInput,
-) -> usize {
+struct Memory {
+    allocated_bytes: usize,
+    peak_additional_live_bytes: usize,
+}
+
+fn measure_memory(input_bytes: &[u8], format_ctor: impl Fn(Vec<u8>) -> CompressionInput) -> Memory {
     let policy = CompressionPolicy::builder()
         .preset(Preset::Balanced)
         .build()
         .expect("valid policy");
     let input = format_ctor(input_bytes.to_vec());
+    let estimator = configured_estimator();
     BYTES_ALLOCATED.store(0, Ordering::Relaxed);
-    let output = compress(input, &policy).expect("compress succeeds");
-    let bytes = BYTES_ALLOCATED.load(Ordering::Relaxed);
+    LIVE_CHANGE.store(0, Ordering::Relaxed);
+    PEAK_LIVE_CHANGE.store(0, Ordering::Relaxed);
+    RECORD_MEMORY.store(true, Ordering::Relaxed);
+    let output = compress_with_estimator(input, &policy, estimator).expect("compress succeeds");
+    RECORD_MEMORY.store(false, Ordering::Relaxed);
     std::hint::black_box(output);
-    bytes
+    Memory {
+        allocated_bytes: BYTES_ALLOCATED.load(Ordering::Relaxed),
+        // Signed because compress can free allocations already live when the pass started.
+        peak_additional_live_bytes: PEAK_LIVE_CHANGE.load(Ordering::Relaxed) as usize,
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]
 struct Thresholds {
     thresholds: ThresholdValues,
+    seeded_smoke: SmokeConfig,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SmokeConfig {
+    command_output_bytes: usize,
+    structured_json_bytes: usize,
+    samples: usize,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -164,16 +213,87 @@ fn load_thresholds() -> Thresholds {
     toml::from_str(&text).expect("THRESHOLDS.toml parses")
 }
 
+fn seeded_case(
+    bytes: &[u8],
+    input: fn(Vec<u8>) -> CompressionInput,
+    samples: usize,
+) -> (serde_json::Value, bool, f64) {
+    let (timing, report) = measure(bytes, input, samples);
+    let memory = measure_memory(bytes, input);
+    let value = json!({
+        "input_bytes": bytes.len(),
+        "input_sha256": hex_sha256(bytes),
+        "estimator": report.estimator,
+        "original_tokens": report.original_tokens,
+        "compressed_tokens": report.compressed_tokens,
+        "savings_ratio": report.savings_ratio,
+        "p50_ms": timing.p50_ms,
+        "p95_ms": timing.p95_ms,
+        "latency_samples_ms": timing.latency_samples_ms,
+        "allocated_bytes": memory.allocated_bytes,
+        "peak_additional_live_bytes": memory.peak_additional_live_bytes,
+    });
+    (value, report.estimator.is_exact, report.savings_ratio)
+}
+
+fn run_seeded(seed: u64, config: Thresholds) {
+    let smoke = config.seeded_smoke;
+    let (command, command_exact, _) = seeded_case(
+        &command_output_fixture(smoke.command_output_bytes, seed),
+        CompressionInput::command_output,
+        smoke.samples,
+    );
+    let (structured, json_exact, json_savings_ratio) = seeded_case(
+        &structured_json_fixture(smoke.structured_json_bytes, seed),
+        CompressionInput::openai_json,
+        smoke.samples,
+    );
+    let floor = config.thresholds.min_exact_token_savings_ratio;
+    let passed = command_exact && json_exact && json_savings_ratio >= floor;
+    let output = json!({
+        "schema_version": "1.0",
+        "profile": "seeded_smoke",
+        "seed": seed,
+        "samples": smoke.samples,
+        "min_exact_json_savings_ratio": floor,
+        "passed": passed,
+        "cases": { "command_output": command, "structured_json": structured },
+    });
+    println!("{output:#}");
+    if !passed {
+        eprintln!("seeded smoke requires exact token counts and the JSON savings floor");
+        std::process::exit(1);
+    }
+}
+
 fn main() {
     let thresholds = load_thresholds();
+    let args: Vec<_> = std::env::args()
+        .skip(1)
+        .filter(|arg| !matches!(arg.as_str(), "--bench" | "--test"))
+        .collect();
+    if !args.is_empty() {
+        if let [flag, seed] = args.as_slice()
+            && flag == "--seed"
+            && let Ok(seed) = seed.parse()
+        {
+            run_seeded(seed, thresholds);
+            return;
+        }
+        eprintln!("usage: compression_bench [--seed <unsigned 64-bit seed>]");
+        std::process::exit(2);
+    }
 
-    let command_output = command_output_fixture(900_000);
-    let structured_json = structured_json_fixture(1_800_000);
+    let command_output = command_output_fixture(900_000, 0);
+    let structured_json = structured_json_fixture(1_800_000, 0);
 
-    let (command_p95, _) = measure(&command_output, CompressionInput::command_output, 15);
-    let (json_p95, json_savings_ratio) =
-        measure(&structured_json, CompressionInput::openai_json, 15);
-    let bytes_allocated = measure_bytes_allocated(&structured_json, CompressionInput::openai_json);
+    let (command, _) = measure(&command_output, CompressionInput::command_output, 15);
+    let (structured, report) = measure(&structured_json, CompressionInput::openai_json, 15);
+    let command_p95 = command.p95_ms;
+    let json_p95 = structured.p95_ms;
+    let json_savings_ratio = report.savings_ratio;
+    let bytes_allocated =
+        measure_memory(&structured_json, CompressionInput::openai_json).allocated_bytes;
 
     println!(
         "command_output_under_1mb_p95_ms = {command_p95:.3} (threshold {})",

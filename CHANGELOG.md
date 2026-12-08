@@ -51,6 +51,8 @@
   with the same content labels as `tokenfold detect`.
 - Leave orphaned or ambiguously linked Chat tool results unchanged. The
   observation adapter rewrites only complete, ordered call/result batches.
+- Add an offline, bounded `benchmarks/run --seed N` smoke report with exact
+  token counts, latency percentiles, and separate allocator measurements.
 - Validate proxy request targets before routing and reject invalid upstream base URLs at startup.
 - Return upstream error and redirect responses without following redirects, and record
   the original HTTP status in measurement events (schema 1.1; readers accept 1.x).

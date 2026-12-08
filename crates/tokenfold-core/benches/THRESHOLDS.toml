@@ -13,3 +13,10 @@ structured_json_under_2mb_p95_ms = 2500.0 # measured 1693.855
 max_bytes_allocated_per_call = 2300000000 # measured 1787517707
 # Token savings (structured_json fixture: pretty-printed OpenAI tool schema, Balanced mode, exact tiktoken backend)
 min_exact_token_savings_ratio = 0.40 # measured 0.4563
+
+[seeded_smoke]
+# Bounded fixture targets for the opt-in runner. Gate only exact counts and the
+# JSON savings floor above; latency and allocator results are reported, not qualified.
+command_output_bytes = 16384
+structured_json_bytes = 32768
+samples = 5

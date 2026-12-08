@@ -1027,7 +1027,10 @@ their own representative task evaluation before enabling lossy pruning.
 # 96.3% maximum-compression showcase, mixed-feed curve, retrieval, and preserve
 python examples/lossy_pruning.py
 
-# Lossless transform benchmarks
+# Bounded seeded smoke (on Windows: python benchmarks/run --seed 42)
+benchmarks/run --seed 42
+
+# Full transform regression benchmarks, including the detector
 cargo bench -p tokenfold-core
 
 # Head-to-head provider benchmark (setup and pinned dependency command)
@@ -1043,6 +1046,17 @@ the native 0.7 default, a **37.9% lossless reduction**. The saved 0.6 folding
 experiment reported 3,812 -> 1,376; it is not the current default.
 Benchmark sources and thresholds live in [CHANGELOG.md](https://github.com/snchimata/tokenfold/blob/main/CHANGELOG.md)
 and [`crates/tokenfold-core/benches/THRESHOLDS.toml`](https://github.com/snchimata/tokenfold/blob/main/crates/tokenfold-core/benches/THRESHOLDS.toml).
+
+The seeded smoke uses one Cargo job and runs offline after dependency setup
+(`cargo fetch --locked`). Its JSON report includes input hashes, exact local
+token counts (bundled `o200k_base`, no local model overrides), compression
+savings, and p50/p95 latency. It measures memory
+separately: total allocator requests and peak additional live requested bytes
+above the pre-call baseline, **not** process RSS. The seed controls the inputs,
+not the timing or allocation results. The smoke checks exact accounting and
+the JSON savings floor; it does not qualify the 2 MB performance target.
+Run `python benchmarks/check_seeded.py` to verify same-seed replay and the
+report contract against real runs.
 
 <br />
 
