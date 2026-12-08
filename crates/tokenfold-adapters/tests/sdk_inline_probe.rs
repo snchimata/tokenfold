@@ -64,7 +64,16 @@ fn checked_reply(output: &str, original: &str) -> Value {
         .as_str()
         .unwrap_or_else(|| panic!("{reply}"));
     assert!(rendered.len() <= original.len());
-    assert!(reply["tokens_after"].as_u64().unwrap() <= reply["tokens_before"].as_u64().unwrap());
+    if let (Some(before), Some(after)) = (
+        reply["tokens_before"].as_u64(),
+        reply["tokens_after"].as_u64(),
+    ) {
+        assert!(after <= before);
+    } else {
+        assert!(reply["tokens_before"].is_null() && reply["tokens_after"].is_null());
+        assert!(reply["would_save"].is_null());
+        assert_eq!(reply["changed"], false);
+    }
     if reply["changed"] == false {
         assert_eq!(rendered, original);
     }

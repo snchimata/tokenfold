@@ -19,7 +19,8 @@ pub fn parse_unambiguous_json(bytes: &[u8]) -> serde_json::Result<Value> {
     serde_json::from_slice::<UniqueValue>(bytes).map(|parsed| parsed.0)
 }
 
-pub(crate) fn parse_unambiguous_json_checked(
+#[doc(hidden)]
+pub fn parse_unambiguous_json_checked(
     bytes: &[u8],
     expired: impl FnMut() -> bool,
 ) -> serde_json::Result<Option<Value>> {

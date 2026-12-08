@@ -64,7 +64,8 @@ pub(crate) fn minify_json_checked(
 
 const SCAN_CHUNK_BYTES: usize = 4096;
 
-pub(crate) fn parse_json_checked(
+#[doc(hidden)]
+pub fn parse_json_checked(
     input: &[u8],
     expired: impl FnMut() -> bool,
 ) -> serde_json::Result<Option<serde_json::Value>> {

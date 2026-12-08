@@ -655,7 +655,7 @@ fn finish(draft: Draft) -> Result<Decision, ErrorData> {
 #[doc(hidden)]
 pub struct ProviderPreparation {
     pub format: InputFormat,
-    pub original_tokens: usize,
+    pub original_tokens: Option<usize>,
     pub estimator: EstimatorInfo,
     pub candidate: Option<(Vec<u8>, usize)>,
     pub reason: Option<&'static str>,
@@ -677,6 +677,7 @@ pub type ProviderAdapter = fn(
     &CompressionPolicy,
     SupportMode,
     bool,
+    Instant,
 ) -> Result<ProviderPreparation, ProviderError>;
 
 /// Provider wire dispatch is injected by `tokenfold-adapters` to avoid a Core dependency on it.
@@ -720,8 +721,8 @@ fn plan_provider(
         None => resolve_store(store)?,
     };
     let policy = prepare_policy(&options, mode, store.as_ref())?;
-    let preparation =
-        adapter(&protocol, request.as_bytes(), &policy, mode, stepped).map_err(|error| {
+    let preparation = adapter(&protocol, request.as_bytes(), &policy, mode, stepped, start)
+        .map_err(|error| {
             ErrorData::new(match error {
                 ProviderError::BadOption => Code::BadOption,
                 ProviderError::NotJson => Code::NotJson,
@@ -733,23 +734,40 @@ fn plan_provider(
         SupportMode::Observe => preparation.reason.or(Some("observed")),
         SupportMode::Optimize => preparation.reason,
     };
-    let projected = (mode == SupportMode::Observe
-        && reason != Some("deadline")
-        && reason != Some("unsupported_protocol"))
-    .then(|| {
-        preparation.candidate.as_ref().map_or(0, |(_, after)| {
-            preparation.original_tokens.saturating_sub(*after)
+    let projected = preparation
+        .original_tokens
+        .filter(|_| {
+            mode == SupportMode::Observe
+                && reason != Some("deadline")
+                && reason != Some("unsupported_protocol")
         })
-    });
+        .map(|before| {
+            preparation
+                .candidate
+                .as_ref()
+                .map_or(0, |(_, after)| before.saturating_sub(*after))
+        });
     let mut report = baseline_receipt(
         preparation.format,
         &policy,
-        preparation.original_tokens,
+        preparation.original_tokens.unwrap_or_default(),
         preparation.estimator,
         mode,
         reason,
         projected,
     );
+    if preparation.original_tokens.is_none() {
+        // The numeric fields in the shared legacy receipt cannot express unknown counts.
+        report.budget = None;
+        report.sdk_accounting = Some(crate::report::SdkAccounting {
+            counter_id: "tokenfold:native".into(),
+            original: crate::fit::TokenCount::unavailable(),
+            output: crate::fit::TokenCount::unavailable(),
+            target_tokens: policy.target_tokens.map(|tokens| tokens as u64),
+            require_target: policy.require_target,
+            would_save: None,
+        });
+    }
     let digest = serde_json::to_vec(&(
         "sdk-provider-feature-policy:1",
         &protocol,

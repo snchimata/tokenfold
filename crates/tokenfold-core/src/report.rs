@@ -43,8 +43,9 @@ pub struct CompressionReport {
     /// Candidate savings, separate from the accounting of bytes actually returned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub would_save: Option<usize>,
-    /// Host accounting for the original and returned text on one caller-owned counter.
-    /// Ordinary token fields still describe the native accounting of those bytes.
+    /// Host accounting for the original and returned text, or explicit unavailability
+    /// when the SDK cannot complete native counting. An unavailable estimator means the
+    /// required numeric receipt fields are placeholders, not measured token counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sdk_accounting: Option<SdkAccounting>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

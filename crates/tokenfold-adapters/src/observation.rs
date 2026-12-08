@@ -315,6 +315,7 @@ pub fn compress_local(
             start,
             receipts: &mut receipts,
             known_baseline: Some((&estimator, output.report.compressed_tokens)),
+            parsed: None,
             gemini_model: None,
             sdk: None,
         },
@@ -469,6 +470,7 @@ pub fn compress_observations_in_session_since(
             start,
             receipts: &mut UnitReceipts::default(),
             known_baseline: None,
+            parsed: None,
             gemini_model: None,
             sdk: None,
         },
@@ -543,6 +545,7 @@ fn observe_with_receipts(
             start: Instant::now(),
             receipts: &mut receipts,
             known_baseline: None,
+            parsed: None,
             gemini_model,
             sdk: None,
         },
@@ -572,11 +575,11 @@ pub(crate) fn prepare_sdk_request(
     policy: &CompressionPolicy,
     mode: tokenfold_core::report::SupportMode,
     stepped: bool,
+    start: Instant,
 ) -> Result<tokenfold_core::sdk::ProviderPreparation, tokenfold_core::sdk::ProviderError> {
     use tokenfold_core::report::SupportMode;
     use tokenfold_core::sdk::{ProviderError, ProviderPreparation};
 
-    let start = Instant::now();
     let (format, model_format, route) = match protocol {
         "openai_chat" => (
             AdapterFormat::OpenAiChat,
@@ -600,13 +603,38 @@ pub(crate) fn prepare_sdk_request(
         ),
         _ => return Err(ProviderError::BadOption),
     };
+    let unavailable = |reason| ProviderPreparation {
+        format: model_format,
+        original_tokens: None,
+        estimator: tokenfold_core::report::EstimatorInfo {
+            backend: "unavailable".into(),
+            model: None,
+            is_exact: false,
+        },
+        candidate: None,
+        reason: Some(reason),
+        units: Vec::new(),
+        reverted_units: 0,
+        originals: Vec::new(),
+    };
     let reversible = policy.fidelity == Some(Fidelity::Reversible);
-    let wire: Value = if reversible && mode != SupportMode::Passthrough {
-        parse_unambiguous_json(payload)
+    let strict = reversible && mode != SupportMode::Passthrough;
+    // Zero disables optional work while retaining the validated baseline and its count.
+    let timed = policy.deadline_ms.is_some_and(|ms| ms > 0);
+    let expired = || deadline_elapsed(policy, start);
+    let parsed = if timed && strict {
+        tokenfold_core::safety::parse_unambiguous_json_checked(payload, expired)
+    } else if timed {
+        tokenfold_core::transforms::json::parse_json_checked(payload, expired)
+    } else if strict {
+        parse_unambiguous_json(payload).map(Some)
     } else {
-        serde_json::from_slice(payload)
+        serde_json::from_slice(payload).map(Some)
     }
     .map_err(|_| ProviderError::NotJson)?;
+    let Some(wire): Option<Value> = parsed else {
+        return Ok(unavailable("deadline"));
+    };
     let valid = match format {
         AdapterFormat::OpenAiResponses => wire["input"].is_array() || wire["input"].is_string(),
         AdapterFormat::GeminiGenerateContent => wire["contents"].is_array(),
@@ -635,17 +663,38 @@ pub(crate) fn prepare_sdk_request(
     } else {
         None
     };
-    drop(wire);
-    let model =
-        models::model_for_request(model_format, payload).map_err(|_| ProviderError::Internal)?;
+    let model = if timed {
+        let Some(model) = models::model_for_request_checked(model_format, payload, expired)
+            .map_err(|_| ProviderError::Internal)?
+        else {
+            return Ok(unavailable("deadline"));
+        };
+        model
+    } else {
+        models::model_for_request(model_format, payload).map_err(|_| ProviderError::Internal)?
+    };
     let estimator = token_estimator::for_model(model);
+    let original_tokens = if timed {
+        if expired() {
+            return Ok(unavailable("deadline"));
+        }
+        let Some(tokens) = candidate_count(&estimator, policy, start, payload) else {
+            return Ok(unavailable(if expired() {
+                "deadline"
+            } else {
+                "count_unavailable"
+            }));
+        };
+        tokens
+    } else {
+        estimator.count_bytes(payload)
+    };
     let mut info = estimator.info();
     // Without an identified provider model, a local count cannot certify its tokenizer basis.
     info.is_exact &= model.is_some_and(|m| m.is_exact);
-    let original_tokens = estimator.count_bytes(payload);
     let mut prepared = ProviderPreparation {
         format: model_format,
-        original_tokens,
+        original_tokens: Some(original_tokens),
         estimator: info,
         candidate: None,
         reason: None,
@@ -691,6 +740,7 @@ pub(crate) fn prepare_sdk_request(
             start,
             receipts: &mut receipts,
             known_baseline: Some((&estimator, original_tokens)),
+            parsed: Some(wire),
             gemini_model: None,
             sdk: sdk.as_mut(),
         },
@@ -782,6 +832,7 @@ struct ObservationScope<'a, 'policy> {
     start: Instant,
     receipts: &'a mut UnitReceipts,
     known_baseline: Option<(&'a dyn TokenEstimator, usize)>,
+    parsed: Option<Value>,
     gemini_model: Option<&'a str>,
     sdk: Option<&'a mut SdkTools<'policy>>,
 }
@@ -796,6 +847,7 @@ fn observe_since(
         start,
         receipts,
         known_baseline,
+        parsed,
         gemini_model,
         mut sdk,
     }: ObservationScope<'_, '_>,
@@ -841,8 +893,14 @@ fn observe_since(
         return Ok(keep(Disposition::Deadline));
     }
 
-    let Ok(baseline) = serde_json::from_slice::<Value>(payload) else {
-        return Ok(keep(Disposition::NotAChatRequest));
+    let baseline = match parsed {
+        Some(baseline) => baseline,
+        None => {
+            let Ok(baseline) = serde_json::from_slice::<Value>(payload) else {
+                return Ok(keep(Disposition::NotAChatRequest));
+            };
+            baseline
+        }
     };
     if format == AdapterFormat::GeminiGenerateContent && !baseline["contents"].is_array() {
         return Ok(keep(Disposition::NotAChatRequest));
@@ -1640,6 +1698,27 @@ fn proves_role_replacement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timed_provider_admission_uses_the_clock_before_parsing() {
+        use tokenfold_core::report::SupportMode;
+
+        let policy = CompressionPolicy::builder().deadline_ms(1).build().unwrap();
+        let start = Instant::now() - Duration::from_millis(2);
+        // If the adapter restarted the clock, it would reject this body as malformed instead.
+        let reply = prepare_sdk_request(
+            "openai_chat",
+            b"{",
+            &policy,
+            SupportMode::Optimize,
+            false,
+            start,
+        )
+        .unwrap_or_else(|_| panic!("expired admission should not parse the envelope"));
+        assert_eq!(reply.reason, Some("deadline"));
+        assert!(reply.original_tokens.is_none());
+        assert!(reply.candidate.is_none() && reply.units.is_empty() && reply.originals.is_empty());
+    }
     use crate::session::SessionLedger;
     use serde_json::json;
     use std::time::Duration;

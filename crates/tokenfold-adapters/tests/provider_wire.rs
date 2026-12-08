@@ -692,6 +692,60 @@ fn native_prepare_request_validates_shape_and_admits_only_exact_required_budgets
 }
 
 #[test]
+fn timed_native_provider_retains_the_baseline_when_its_count_is_unavailable() {
+    let body = FIXTURES[0]
+        .render(
+            "queue-1",
+            "queue-1",
+            &FIXTURES[0].wire(&format!(r#"{{ "row" : "{}" }}"#, "x".repeat(2048))),
+        )
+        .replace("\"fixture\"", "\"gpt-4o-2024-08-06\"");
+    for mode in ["optimize", "observe"] {
+        let options = json!({"mode":mode,"policy":{"deadline_ms":5000},"target_tokens":10000});
+        let decision = native_request("openai_chat", &body, options.clone());
+        assert_eq!(decision["output"], body);
+        assert_eq!(decision["reason"], "count_unavailable");
+        assert_eq!(decision["changed"], false);
+        assert_eq!(decision["exact"], false);
+        assert_eq!(decision["budget_status"], "unknown");
+        for key in ["tokens_before", "tokens_after", "saved", "would_save"] {
+            assert!(decision[key].is_null(), "{key} must not look measured");
+        }
+        assert!(decision["receipt"]["sdk_accounting"]["original"]["tokens"].is_null());
+        assert!(decision["receipt"]["units"].is_null());
+        let mut required = options;
+        required["require_target"] = json!(true);
+        let refusal = native_request("openai_chat", &body, required);
+        assert_eq!(refusal["error"]["code"], "unknown");
+        assert!(refusal.get("output").is_none());
+    }
+    let invalid = native_request(
+        "openai_chat",
+        r#"{"messages":["#,
+        json!({"policy":{"deadline_ms":5000}}),
+    );
+    assert_eq!(invalid["error"]["code"], "not_json");
+    let wire = json!({"protocol":"openai_chat","request":body,
+        "options":{"policy":{"deadline_ms":5000},"target_tokens":512,"require_target":true}});
+    let mut host = tokenfold_adapters::sdk::begin_prepare(&wire.to_string(), "host", true).unwrap();
+    let action: Value = serde_json::from_str(&host.action().unwrap()).unwrap();
+    assert_eq!(action["purpose"], "original");
+    assert_eq!(action["payload"], body);
+    let done: Value = serde_json::from_str(
+        &host
+            .step(r#"{"candidate_id":1,"counter_id":"host","tokens":512,"basis":"exact"}"#)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(done["action"], "done");
+    let baseline: Value = serde_json::from_str(&host.finish().unwrap()).unwrap();
+    assert_eq!(baseline["output"], body);
+    assert_eq!(baseline["budget_status"], "met");
+    assert_eq!(baseline["tokens_after"], 512);
+    assert_eq!(baseline["receipt"]["sdk_accounting"]["counter_id"], "host");
+}
+
+#[test]
 fn native_prepare_request_keeps_secret_bearing_units_and_unactivated_gemini_inline() {
     let secret = "sk-TESTONLY0123456789abcdefghijkl";
     let content = format!(r#"{{ "secret": "{secret}", "rows": [1, 2, 3] }}"#);

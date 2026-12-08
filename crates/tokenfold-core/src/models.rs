@@ -1,6 +1,6 @@
 //! Dated model limits and tokenizer metadata. Unknown IDs are never guessed.
 
-use std::{borrow::Cow, collections::BTreeMap, path::Path, sync::OnceLock};
+use std::{collections::BTreeMap, path::Path, sync::OnceLock};
 
 use serde::Deserialize;
 
@@ -139,24 +139,47 @@ pub fn model_for_request(
     format: InputFormat,
     body: &[u8],
 ) -> Result<Option<&'static ModelSpec>, TokenFoldError> {
-    let provider = match format {
-        InputFormat::OpenAiJson => ModelProvider::OpenAi,
-        InputFormat::AnthropicJson => ModelProvider::Anthropic,
-        _ => return Ok(None),
+    let Some(provider) = request_provider(format) else {
+        return Ok(None);
     };
     if !body.trim_ascii_start().starts_with(b"{") {
         return Ok(None);
-    }
-    // A typed root field rejects duplicate model keys instead of assuming which one wins.
-    #[derive(Deserialize)]
-    struct NamedModel<'a> {
-        #[serde(borrow)]
-        model: Option<Cow<'a, str>>,
     }
     let Ok(NamedModel { model: Some(name) }) = serde_json::from_slice(body) else {
         return Ok(None);
     };
     model_for_id(provider, &name)
+}
+
+fn request_provider(format: InputFormat) -> Option<ModelProvider> {
+    match format {
+        InputFormat::OpenAiJson => Some(ModelProvider::OpenAi),
+        InputFormat::AnthropicJson => Some(ModelProvider::Anthropic),
+        _ => None,
+    }
+}
+
+// A typed root field rejects duplicate model keys instead of assuming which one wins.
+#[derive(Deserialize)]
+struct NamedModel {
+    model: Option<String>,
+}
+
+/// Bounded model lookup for an already validated JSON object. Outer `None` means interrupted.
+#[doc(hidden)]
+pub fn model_for_request_checked(
+    format: InputFormat,
+    body: &[u8],
+    expired: impl FnMut() -> bool,
+) -> Result<Option<Option<&'static ModelSpec>>, TokenFoldError> {
+    let Some(provider) = request_provider(format) else {
+        return Ok(Some(None));
+    };
+    match crate::transforms::json::read_json_checked::<NamedModel>(body, expired) {
+        Ok(None) => Ok(None),
+        Ok(Some(NamedModel { model: Some(name) })) => model_for_id(provider, &name).map(Some),
+        _ => Ok(Some(None)),
+    }
 }
 
 /// Resolve an exact model ID already selected by the caller's provider protocol.
@@ -202,6 +225,36 @@ fn configured_registry() -> Result<&'static ModelRegistry, TokenFoldError> {
 mod tests {
     use super::*;
     use crate::token_estimator::{TokenEstimator, for_model};
+
+    #[test]
+    fn bounded_provider_model_lookup_distinguishes_ambiguity_from_interruption() {
+        let format = InputFormat::OpenAiJson;
+        let overlap = br#"{"model":"unknown","m\u006fdel":"gpt-4o-2024-08-06","messages":[]}"#;
+        assert!(matches!(
+            model_for_request_checked(format, overlap, || false).unwrap(),
+            Some(None)
+        ));
+        let valid = br#"{"model":"gpt-4o-2024-08-06","messages":[]}"#;
+        assert!(
+            model_for_request_checked(format, valid, || false)
+                .unwrap()
+                .flatten()
+                .is_some_and(|model| model.is_exact)
+        );
+        let long = format!(
+            r#"{{"model":"gpt-4o-2024-08-06","messages":[{{"content":"{}"}}]}}"#,
+            "x".repeat(16_384)
+        );
+        let mut polls = 0;
+        assert!(
+            model_for_request_checked(format, long.as_bytes(), || {
+                polls += 1;
+                polls > 3
+            })
+            .unwrap()
+            .is_none()
+        );
+    }
 
     #[test]
     fn bundled_model_limits_are_dated_and_only_match_known_ids() {
