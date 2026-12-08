@@ -2110,7 +2110,14 @@ mod tests {
 
     #[test]
     fn uncounted_wire_receipt_prevents_observation_commitment() {
-        let content = serde_json::to_string_pretty(&vec!["ready"; 100]).unwrap();
+        // Decoded JSON can split at newline-to-letter. Those newlines become
+        // escapes on the wire, and the spaces before commas leave no safe cut.
+        let content = format!("[\n{}false \n]", "true ,\n".repeat(120));
+        assert!(
+            configured_estimator()
+                .count_bytes_until(content.as_bytes(), &mut || false)
+                .is_some()
+        );
         let body = serde_json::to_vec(&chat_with_results(vec![content])).unwrap();
         let control = compress_observations_with_receipts(
             AdapterFormat::OpenAiChat,

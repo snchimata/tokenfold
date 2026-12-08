@@ -1780,7 +1780,7 @@ fn forwarding_compression_deadline_probe(first_request_only: bool) {
     let samples = if first_request_only { 1 } else { 4 };
     let mut over = Vec::new();
     for flags in [&[][..], &["--observations"][..]] {
-        for (case, count) in [128, 1400].into_iter().enumerate() {
+        for (count, varied) in [(128, false), (1400, false), (1300, true)] {
             let (upstream, received) = spawn_echo_upstream_for(samples);
             let start = Instant::now();
             let proxy = ProxyProcess::start_with_env(
@@ -1794,15 +1794,38 @@ fn forwarding_compression_deadline_probe(first_request_only: bool) {
                 "status": "ready",
                 "note": "The scheduler processed a complete inventory record."
             });
+            let rows: Vec<_> = if varied {
+                (0..count)
+                    .map(|i| {
+                        let site = ["Oslo", "東京", "São Paulo", "Sydney", "Zürich"][i % 5];
+                        let detail = [
+                            "verified manifests",
+                            "awaited approval",
+                            "retry scheduled",
+                            "completed snapshot",
+                            "checksum unchanged",
+                            "released lock",
+                            "validated input",
+                        ][i / 5 % 7];
+                        let queue = ["index", "search", "backup", "catalog", "notifications", "files"][i / 35 % 6];
+                        let status = ["ready", "pending", "complete"][i % 3];
+                        serde_json::json!({
+                            "id": 500 + i,
+                            "status": status,
+                            "note": format!("At {site} the scheduler {detail} for the {queue} queue."),
+                        })
+                    })
+                    .collect()
+            } else {
+                vec![row; count]
+            };
             let mut request = chat_with_one_tool_result();
             request["messages"][0]["content"] = SECRET.into();
-            request["messages"][2]["content"] = serde_json::to_string_pretty(&vec![row; count])
-                .unwrap()
-                .into();
+            request["messages"][2]["content"] = serde_json::to_string_pretty(&rows).unwrap().into();
             let raw = serde_json::to_string_pretty(&request).unwrap();
             assert!(raw.len() < 256 * 1024);
             let baseline = raw.replace(SECRET, "[REDACTED:api_key]");
-            if !first_request_only && flags.is_empty() && case == 1 {
+            if !first_request_only && flags.is_empty() && count > 128 {
                 let estimator = tokenfold_core::pipeline::configured_estimator();
                 estimator.count_bytes(raw.as_bytes());
                 let t = Instant::now();
@@ -1821,7 +1844,7 @@ fn forwarding_compression_deadline_probe(first_request_only: bool) {
                 assert!(parsed["messages"].is_array());
                 assert_eq!(masked.bytes, baseline.as_bytes());
                 eprintln!(
-                    "large fixture local diagnostic (µs): parse={parse_us}, count={count_us}, masked_count={masked_us}, redaction_with_proof={redact_us}; tokens={before}->{after}"
+                    "large fixture varied={varied} diagnostic (µs): parse={parse_us}, count={count_us}, masked_count={masked_us}, redaction_with_proof={redact_us}; tokens={before}->{after}"
                 );
             }
             let mut measured = Vec::new();
@@ -1853,7 +1876,7 @@ fn forwarding_compression_deadline_probe(first_request_only: bool) {
                 }
             }
             eprintln!(
-                "{flags:?}, {} bytes, startup {startup:?}, local micros: {measured:?}",
+                "{flags:?}, {} bytes, varied={varied}, startup {startup:?}, local micros: {measured:?}",
                 raw.len()
             );
         }

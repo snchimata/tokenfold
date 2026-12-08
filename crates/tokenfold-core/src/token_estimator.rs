@@ -343,7 +343,8 @@ fn exact_split(left: u8, right: u8) -> bool {
     // Neither pinned pre-tokenizer spans ASCII alphanumerics followed by these
     // delimiters, nor LF followed by ASCII alphanumerics. No special token spans
     // these cuts, and both adjacent bytes are ASCII (including for lossy UTF-8).
-    (left.is_ascii_alphanumeric() && matches!(right, b'"' | b',' | b':' | b']' | b'}'))
+    // A backslash can prefix the next pre-token but cannot extend the preceding one.
+    (left.is_ascii_alphanumeric() && matches!(right, b'"' | b',' | b':' | b']' | b'}' | b'\\'))
         || (left == b'\n' && right.is_ascii_alphanumeric())
 }
 
@@ -478,6 +479,49 @@ mod tests {
             assert_eq!(estimator.count_independent_lines(&request), None);
             assert_eq!(estimator.count_json_parts(&request), Some(exact), "{name}");
             assert_eq!(estimator.count_bytes(&request), exact, "{name}");
+        }
+    }
+
+    #[cfg(feature = "tiktoken")]
+    #[test]
+    fn ascii_alphanumerics_before_backslashes_are_exact_cut_points() {
+        assert!(exact_split(b'a', b'\\'));
+        assert!(exact_split(b'0', b'\\'));
+        for name in ["o200k_base", "cl100k_base"] {
+            let estimator = bundled_encoding(name).unwrap();
+            assert!(
+                estimator
+                    .bpe
+                    .special_tokens()
+                    .iter()
+                    .all(|token| !token.contains('\\'))
+            );
+            for left in [
+                "plain word",
+                "0024",
+                "don't",
+                "9.130",
+                "<|endoftext|> Énergie",
+                "東京a",
+                "a\r\n 9",
+            ] {
+                for right in [
+                    r#"\",\n"#,
+                    r"\u00e9β",
+                    r"\\\x123",
+                    r"\n   ",
+                    r"\<|endoftext|>",
+                    "\\\r\nnext",
+                ] {
+                    let joined = format!("{left}{right}");
+                    assert_eq!(
+                        estimator.count_uncached(joined.as_bytes()),
+                        estimator.count_uncached(left.as_bytes())
+                            + estimator.count_uncached(right.as_bytes()),
+                        "{name}: {left:?} + {right:?}"
+                    );
+                }
+            }
         }
     }
 
