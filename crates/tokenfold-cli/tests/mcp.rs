@@ -267,6 +267,85 @@ fn run_mcp(requests: &str) -> Vec<serde_json::Value> {
 }
 
 #[test]
+fn cli_and_mcp_match_the_lossless_sdk_goldens_and_receipts() {
+    let fixtures: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/sdk-prepare/lossless.json"
+    ))
+    .unwrap();
+    let config = unique_temp_path("lossless_parity_config");
+    let config_env = ("TOKENFOLD_CONFIG_DIR", config.to_str().unwrap());
+    let mut requests = String::new();
+    let mut expected = Vec::new();
+    for (id, fixture) in fixtures.iter().enumerate() {
+        let call = &fixture["call"];
+        let label = fixture["name"].as_str().unwrap();
+        let input = &call["input"];
+        // These transports accept text; typed fixtures enter as compact data, not messages.
+        let text = input["text"]
+            .as_str()
+            .map_or_else(|| input["value"].to_string(), str::to_owned);
+        let format = call["options"]["format"].as_str().unwrap_or("json");
+        let representation = call["options"]["representation"].as_str().unwrap_or("json");
+        let oracle: serde_json::Value =
+            serde_json::from_str(&tokenfold_core::sdk::prepare_json(&call.to_string()).unwrap())
+                .unwrap();
+        assert_eq!(oracle["output"], fixture["expected"]["output"], "{label}");
+
+        let mut cli = Command::new(bin())
+            .args([
+                "compress",
+                "--format",
+                format,
+                "--representation",
+                representation,
+                "--fidelity",
+                "lossless",
+            ])
+            .env_remove("TOKENFOLD_CONFIG")
+            .env(config_env.0, config_env.1)
+            .env("TOKENFOLD_ANALYTICS_ENABLED", "false")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        cli.stdin
+            .take()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        let cli = cli.wait_with_output().unwrap();
+        assert!(cli.status.success(), "{label}: {:?}", cli.status);
+        assert_eq!(
+            cli.stdout,
+            oracle["output"].as_str().unwrap().as_bytes(),
+            "{label}"
+        );
+        let report: serde_json::Value = serde_json::from_slice(&cli.stderr).unwrap();
+        assert_eq!(report, oracle["receipt"], "{label}: CLI");
+
+        requests.push_str(
+            &json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+                "name":"tokenfold_compress",
+                "arguments":{"content":text,"format":format,"representation":representation,
+                             "fidelity":"lossless"}
+            }})
+            .to_string(),
+        );
+        requests.push('\n');
+        expected.push((label, oracle));
+    }
+    let replies = run_mcp_with_env(&requests, &[config_env]);
+    assert_eq!(replies.len(), expected.len());
+    for (id, (reply, (label, oracle))) in replies.iter().zip(expected).enumerate() {
+        assert_eq!(reply["id"], id, "{label}");
+        let result = &reply["result"]["structuredContent"];
+        assert_eq!(result["content"], oracle["output"], "{label}: MCP");
+        assert_eq!(result["report"], oracle["receipt"], "{label}: MCP");
+    }
+}
+
+#[test]
 fn mcp_shared_roots_supply_host_configuration_and_retrieval() {
     let root = unique_temp_path("mcp_shared_roots");
     let config = root.join("config");

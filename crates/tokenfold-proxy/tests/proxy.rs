@@ -1002,6 +1002,58 @@ fn health_and_startup_hide_a_secret_shaped_upstream_host() {
 // ---- /v1/compress ----
 
 #[test]
+fn compress_route_matches_the_lossless_sdk_goldens_and_receipts() {
+    let fixtures: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/sdk-prepare/lossless.json"
+    ))
+    .unwrap();
+    let config = unique_temp_path("lossless_parity_config");
+    let proxy = ProxyProcess::start_with_env(
+        "https://example.invalid",
+        &[],
+        &[("TOKENFOLD_CONFIG_DIR", config.to_str().unwrap())],
+    );
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    for fixture in fixtures {
+        let call = &fixture["call"];
+        let label = fixture["name"].as_str().unwrap();
+        let input = &call["input"];
+        let text = input["text"]
+            .as_str()
+            .map_or_else(|| input["value"].to_string(), str::to_owned);
+        let body = serde_json::json!({
+            "content": text,
+            "format": call["options"]["format"].as_str().unwrap_or("json"),
+            "representation": call["options"]["representation"].as_str().unwrap_or("json"),
+            "fidelity": "lossless"
+        });
+        let oracle: serde_json::Value =
+            serde_json::from_str(&tokenfold_core::sdk::prepare_json(&call.to_string()).unwrap())
+                .unwrap();
+        assert_eq!(oracle["output"], fixture["expected"]["output"], "{label}");
+        let reply = client
+            .post(proxy.url("/v1/compress"))
+            .header("Content-Type", "application/json")
+            .send(body.to_string().as_bytes())
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert_eq!(reply.status(), 200, "{label}");
+        assert_eq!(
+            reply.headers()["x-tokenfold-feature-digest"]
+                .to_str()
+                .unwrap(),
+            oracle["receipt"]["feature_digest"].as_str().unwrap(),
+            "{label}"
+        );
+        let result: serde_json::Value = serde_json::from_str(&body_text(reply)).unwrap();
+        assert_eq!(result["content"], oracle["output"], "{label}");
+        assert_eq!(result["report"], oracle["receipt"], "{label}");
+    }
+}
+
+#[test]
 fn compress_route_shrinks_repetitive_content_and_reports_savings() {
     let proxy = ProxyProcess::start("https://example.invalid", &[]);
     let long_text = "the quick brown fox jumps over the lazy dog. ".repeat(200);
