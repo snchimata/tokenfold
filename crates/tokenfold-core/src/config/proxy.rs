@@ -79,6 +79,12 @@ pub struct ProxyArgs {
     /// Project compression savings but send admitted provider request bytes unchanged.
     #[arg(long)]
     pub observe: bool,
+    /// Stable pins per-session unit policy; token applies the current policy without a pin.
+    #[arg(long, default_value = "stable", value_parser = ["stable", "token"])]
+    pub cache_mode: String,
+    /// Opt into legacy whole-envelope JSON minification on Chat and Messages (token mode only).
+    #[arg(long)]
+    pub envelope_minify: bool,
     /// Restrict optional compressors to these comma-separated IDs.
     #[arg(long, value_delimiter = ',')]
     pub compressors: Vec<String>,
@@ -107,8 +113,7 @@ pub struct ProxyArgs {
     /// Seconds between background retrieval-store sweeps (default: 3600; 0 disables).
     #[arg(long)]
     pub retrieval_gc_interval_secs: Option<u64>,
-    /// Enable lossless tool-result compression on supported Chat Completions, Anthropic
-    /// Messages, and Responses POST routes. Off by default because it rewrites request bodies.
+    /// Compatibility switch for the provider unit adapter, now enabled by default.
     #[arg(long)]
     pub observations: bool,
     /// Skip tool results smaller than this many bytes. Below the threshold, re-encoding and
@@ -224,6 +229,8 @@ impl ResolvedProxyArgs {
                 ),
             ),
             ("observations", json!(a.observations)),
+            ("cache_mode", json!(a.cache_mode)),
+            ("envelope_minify", json!(a.envelope_minify)),
             ("fidelity", json!(a.fidelity)),
             (
                 "observation_min_content_bytes",
@@ -440,6 +447,19 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
         sources.insert("target_tokens".into(), ProxySource::SavingsProfile);
     }
     for (invalid, id, message) in [
+        (
+            args.envelope_minify && args.cache_mode != "token",
+            "envelope_minify",
+            "--envelope-minify requires --cache-mode token",
+        ),
+        (
+            args.envelope_minify
+                && (args.observations
+                    || args.fidelity == "reversible"
+                    || file.policy.role_policy.frozen_prefix_messages != 0),
+            "envelope_minify",
+            "--envelope-minify cannot be combined with --observations, reversible fidelity or a frozen prefix",
+        ),
         (
             args.observe && args.no_compress,
             "observe",

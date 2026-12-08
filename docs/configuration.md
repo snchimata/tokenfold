@@ -215,7 +215,7 @@ use the default JSON representation to treat those fields as literal data.
 
 The local proxy's `/v1/compress` endpoint and MCP accept
 `"representation":"folded"` in their arguments. On the forwarding path,
-the proxy operator must opt in with `--observations --representation folded`;
+the proxy operator must opt in with `--representation folded`;
 this only changes eligible text, not the provider envelope.
 
 ## Compression fidelity
@@ -601,9 +601,8 @@ Look for `"status":"observed"` in the proxy's terminal measurement log and
 in `recent_requests` from `GET /stats` when analytics is enabled.
 `projected_saved_tokens`, when present, is an estimate from the dry run,
 not a reduction in billed or transmitted tokens. The run records zero actual
-savings in the ledger and does not alter provider usage. If the observation
-adapter is enabled with `--observations`, its projection uses a byte-based
-estimate and runs without session history.
+savings in the ledger and does not alter provider usage. The provider unit
+adapter projects a byte-based estimate without using session history.
 
 ### Trusted upstream routing
 
@@ -776,18 +775,43 @@ The proxy identifies supported JSON `POST` routes using the path suffix:
 
 An upstream prefix can precede the suffix. Query parameters and request-body
 fields do not select a provider; the requested model is resolved within the
-selected provider. By default, Chat Completions
-and Messages can use the existing whole-body minifier. Responses forward without
-optional rewrites. With `--observations`, the selected adapter instead rewrites
-only eligible units. Unrelated routes and look-alike paths do not enable optional
-compression. Mandatory masking remains separate from route selection.
+selected provider. In the default `--cache-mode stable`, the adapter rewrites
+only eligible units and leaves the surrounding JSON untouched. Recognized
+sessions pin their first accepted lossless policy. Unit rewrites report a
+local byte-based estimate, not an exact provider token count. Unrelated routes
+and look-alike paths do not enable optional compression. Mandatory masking
+remains separate from route selection.
+
+`--cache-mode token` uses the current unit policy without reading or writing
+stable forwarding commitments. For the previous whole-envelope minifier on
+Chat Completions and Messages, use `--cache-mode token --envelope-minify`.
+Responses still uses its unit adapter. The old `--observations` switch is
+accepted but no longer required. Whole-envelope minification cannot be combined
+with that switch, reversible fidelity or a frozen prefix. The old whole-body
+compression receipt headers (such as `X-TokenFold-Status` and
+`X-TokenFold-Original-Tokens`) are not emitted for unit-only rewrites. To
+retain an entire forwarded Chat or Messages request with
+`X-TokenFold-Store-Originals: true`, use the explicit envelope mode. Lossless
+unit mode does not store whole requests; reversible forwarding can store
+selected originals only under its separate consent rules.
+
+A best-effort token target applies to the whole provider request, not each tool
+result. A new stable session can leave eligible results inline when it already
+meets its target, recording only fingerprints. After that, the stable session
+prioritizes the pinned representation over the soft target, even if a later
+turn becomes shorter. Previously sent inline results stay inline; new results
+can still compress.
+
+Set the same options with `cache_mode` and `envelope_minify` in trusted
+`[proxy]` settings, or use `TOKENFOLD_PROXY_CACHE_MODE` and
+`TOKENFOLD_PROXY_ENVELOPE_MINIFY`.
 
 ### Freeze the provider prefix
 
 Set `frozen_prefix_messages` under `[policy]` to leave the first N entries in
 `messages` (or provider `input`/`contents`) unchanged by optional rewrites.
-The default is `0`. On the proxy, a nonzero value selects provider observation
-instead of whole-body minification. A parallel result batch that crosses the
+The default is `0`. A nonzero value is incompatible with whole-envelope
+minification. A parallel result batch that crosses the
 boundary stays entirely inline. Top-level system instructions and the tool
 catalog also stay unchanged; to prune reversibly with a frozen prefix, declare
 the compatible retrieval tool before freezing it.
@@ -856,9 +880,8 @@ this with `frozen_prefix_messages` when the caller knows the prefix boundary.
 ### Restart-safe observation commitments
 
 Set `--observation-ledger-path <host-owned-file>` to retain explicit session
-commitments across restarts. `--observations` is only needed to opt into upstream
-lossless observation forwarding, not to use local compression sessions. The
-default remains in-memory. The snapshot contains SHA-256 session/content
+commitments across restarts for local compression sessions and stable provider
+forwarding. The default remains in-memory. The snapshot contains SHA-256 session/content
 fingerprints, expiry metadata and, for lossless upstream observations, the
 pinned compression settings. It never contains raw session IDs or observation
 text. The host must protect this file and its directory with service-account
@@ -878,7 +901,7 @@ synchronous disk flush and replacement. The deadline is checked again before rep
 previous snapshot; a canceled write leaves that snapshot intact. Individual disk operations
 can still add latency; the compression deadline does not bound filesystem or network I/O.
 
-For enabled upstream observations, the proxy can also recognize replay without an
+In stable mode, the proxy can also recognize replay without an
 explicit session ID. It requires a supported bearer/API-key credential, the same
 upstream route and model, and a usable provider conversation ID or first visible
 assistant tool-call ID. A changing `previous_response_id` alone is not a lineage.

@@ -644,7 +644,7 @@ pub fn compress_observations_with_pin_since(
             parsed: None,
             gemini_model: None,
             sdk: None,
-            pin: Some(&pin),
+            pin: Some((&pin, !new_pin)),
         },
     )?;
     if new_pin
@@ -1192,7 +1192,8 @@ struct ObservationScope<'a, 'policy> {
     parsed: Option<Value>,
     gemini_model: Option<&'a str>,
     sdk: Option<&'a mut SdkTools<'policy>>,
-    pin: Option<&'a ObservationPin>,
+    /// The proposed recipe and whether the session already has that recipe.
+    pin: Option<(&'a ObservationPin, bool)>,
 }
 
 fn observe_since(
@@ -1211,6 +1212,8 @@ fn observe_since(
         pin,
     }: ObservationScope<'_, '_>,
 ) -> Result<(ObservationOutcome, Option<usize>), TokenFoldError> {
+    let (pin, established) =
+        pin.map_or((None, false), |(pin, established)| (Some(pin), established));
     let expired = || deadline_elapsed(compression, start);
     let original_bytes = payload.len();
     let keep = |disposition: Disposition| {
@@ -1311,8 +1314,14 @@ fn observe_since(
             reason: "Gemini hard target cannot be verified with a local estimate".into(),
         }));
     }
+    let envelope_target = reserved_target.or(compression
+        .target_tokens
+        .filter(|_| !compression.require_target));
+    // Once a stable lineage has made commitments, a shortened request cannot
+    // use the soft target to send a previously transformed prefix inline.
+    let target_may_skip = !established && envelope_target.is_some();
     let minimum = compression.thresholds.min_unit_tokens;
-    let prepares_for_selection = reserved_target.is_some() || minimum != 0;
+    let prepares_for_selection = target_may_skip || minimum != 0;
     let prepare_counting = || {
         let ms = compression.deadline_ms.filter(|&ms| ms > 0)?;
         if known_baseline.is_some() {
@@ -1328,19 +1337,25 @@ fn observe_since(
     if prepares_for_selection && let Some(outcome) = prepare_counting() {
         return Ok(outcome);
     }
-    let reserved_before = if let Some(target) = reserved_target {
+    let before_with_target = if target_may_skip {
         let Some(tokens) = count(payload) else {
             return Ok(uncounted());
         };
-        if tokens <= target {
-            return Ok(keep(Disposition::KeptBaseline {
-                reason: "reserved input target already met".into(),
-            }));
-        }
         Some(tokens)
     } else {
         None
     };
+    let target_already_met = before_with_target
+        .zip(envelope_target)
+        .is_some_and(|(tokens, target)| tokens <= target);
+    let target_met = || {
+        keep(Disposition::KeptBaseline {
+            reason: "provider input target already met".into(),
+        })
+    };
+    if target_already_met && (pin.is_none() || compression.is_preview()) {
+        return Ok(target_met());
+    }
     let ledger_unavailable = std::cell::Cell::new(false);
     let timed = compression.deadline_ms.is_some();
     let skip = |content: &str| {
@@ -1444,6 +1459,25 @@ fn observe_since(
     if eligible.is_empty() {
         return Ok(keep(Disposition::NoEligibleResult));
     }
+    if target_already_met && let (Some(pin), Some((ledger, Some(id)))) = (pin, session) {
+        // These units were sent inline; crossing the whole-request target next turn
+        // must not make them eligible to change.
+        let unchanged: Vec<_> = eligible
+            .iter()
+            .map(|unit| unit.content.to_owned())
+            .collect();
+        let headroom = |margin| deadline_elapsed_with_headroom(compression, start, margin);
+        if !ledger.commit_pinned(
+            Some(id),
+            &unchanged,
+            pin,
+            Instant::now(),
+            timed.then_some(&headroom as &dyn Fn(Duration) -> bool),
+        ) {
+            return Ok(unverified_session());
+        }
+        return Ok(target_met());
+    }
     if !prepares_for_selection && let Some(outcome) = prepare_counting() {
         return Ok(outcome);
     }
@@ -1454,7 +1488,7 @@ fn observe_since(
     lossless.store_originals = false;
     lossless.pruning = None;
     lossless.lossy = None;
-    if reserved_target.is_some() {
+    if envelope_target.is_some() {
         lossless.target_tokens = None;
         lossless.require_target = false;
         lossless.reserve_output_tokens = 0;
@@ -1525,7 +1559,7 @@ fn observe_since(
                     ),
                 }));
             }
-            let Some(before) = reserved_before
+            let Some(before) = before_with_target
                 .or(known_baseline.map(|(_, tokens)| tokens))
                 .or_else(|| count(payload))
             else {
@@ -3415,9 +3449,9 @@ mod tests {
         assert_eq!(reported.outcome.disposition, old.disposition);
         assert_ne!(reported.feature_digest, observed.feature_digest);
         assert_eq!(reported.reverted_units, 0);
-        assert_eq!(
-            reported.units[0].skip_reason.as_deref(),
-            Some("unit_rejected")
+        assert!(
+            reported.units.is_empty(),
+            "the envelope already met the target"
         );
     }
 
@@ -3477,6 +3511,99 @@ mod tests {
                 "target {target}"
             );
         }
+    }
+
+    #[test]
+    fn whole_request_target_preserves_prior_inline_results_as_the_session_grows() {
+        let format = AdapterFormat::OpenAiChat;
+        let pretty = |content: &str| {
+            let value: Value = serde_json::from_str(content).unwrap();
+            serde_json::to_string_pretty(&value).unwrap()
+        };
+        let first_result = pretty(&shrinkable_result());
+        let next_result = first_result.replace("worker-07", "worker-08");
+        let mut first = chat_with_results(vec![first_result.clone()]);
+        first["model"] = json!("gpt-4o-2024-08-06");
+        let first_wire = serde_json::to_vec(&first).unwrap();
+        let target = configured_estimator().count_bytes(&first_wire);
+        let policy = CompressionPolicy::builder()
+            .target_tokens(target)
+            .build()
+            .unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "tf-target-replay-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::UNIX_EPOCH
+                .elapsed()
+                .unwrap()
+                .as_nanos()
+        ));
+        let open_ledger =
+            || SessionLedger::open_persistent(&path, Duration::from_secs(300), 8).unwrap();
+        let stable = |ledger: &SessionLedger, wire: &[u8], policy: &CompressionPolicy| {
+            compress_observations_with_pin_since(
+                format,
+                wire,
+                &enabled(),
+                policy,
+                Some((ledger, Some("session"))),
+                Instant::now(),
+            )
+            .unwrap()
+            .0
+        };
+        let ledger = open_ledger();
+        assert_eq!(stable(&ledger, &first_wire, &policy).bytes, first_wire);
+        drop(ledger);
+
+        let mut next = chat_with_results(vec![next_result.clone()]);
+        next["messages"][1]["tool_calls"][0]["id"] = json!("new_call");
+        next["messages"][2]["tool_call_id"] = json!("new_call");
+        first["messages"]
+            .as_array_mut()
+            .unwrap()
+            .extend(next["messages"].as_array().unwrap().iter().skip(1).cloned());
+        let extended_wire = serde_json::to_vec(&first).unwrap();
+        let stateless = compress_observations(format, &extended_wire, &enabled(), &policy).unwrap();
+        assert!(
+            stateless.disposition.is_compressed(),
+            "target applies to the whole request"
+        );
+        let prefix = first_wire.strip_suffix(b"]}").unwrap();
+        assert!(!stateless.bytes.starts_with(prefix));
+        let ledger = open_ledger();
+        let initial_snapshot = std::fs::read(&path).unwrap();
+        let preview = CompressionPolicy::builder()
+            .target_tokens(target)
+            .preview(true)
+            .build()
+            .unwrap();
+        let projected = stable(&ledger, &extended_wire, &preview);
+        assert_eq!(std::fs::read(&path).unwrap(), initial_snapshot);
+        let replay = stable(&ledger, &extended_wire, &policy);
+
+        // Regenerating a shorter tail must not change the representation of a
+        // result that was already sent in compressed form.
+        let messages = first["messages"].as_array_mut().unwrap();
+        messages.drain(1..3);
+        messages[0]["content"] = json!("");
+        let shorter_wire = serde_json::to_vec(&first).unwrap();
+        assert!(configured_estimator().count_bytes(&shorter_wire) <= target);
+        let shorter = stable(&ledger, &shorter_wire, &policy);
+        let replay_after_shorter = stable(&ledger, &extended_wire, &policy);
+        drop(ledger);
+        std::fs::remove_file(path.with_extension("ledger-lock")).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            replay.disposition.is_compressed(),
+            "new units can still shrink"
+        );
+        assert_eq!(projected.bytes, replay.bytes);
+        assert!(shorter.disposition.is_compressed());
+        assert_eq!(replay_after_shorter.bytes, replay.bytes);
+        assert!(replay.bytes.starts_with(prefix));
+        let replay: Value = serde_json::from_slice(&replay.bytes).unwrap();
+        assert_ne!(replay["messages"][4]["content"], next_result);
     }
 
     #[test]

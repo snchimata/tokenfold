@@ -179,10 +179,10 @@ fn main() {
         retrieval_activity: Default::default(),
         retrieval_retention,
         reversible_forwarding: cli.fidelity == "reversible",
+        stable_cache: cli.cache_mode == "stable",
+        envelope_minify: cli.envelope_minify,
         observations: ObservationPolicy {
-            enabled: cli.observations
-                || cli.fidelity == "reversible"
-                || host_policy.role_policy.frozen_prefix_messages != 0,
+            enabled: true,
             min_content_tokens: cli.observation_min_content_bytes,
         },
         sessions,

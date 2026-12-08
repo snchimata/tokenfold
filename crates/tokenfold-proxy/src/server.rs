@@ -131,11 +131,13 @@ pub struct ProxyConfig {
     pub retrieval_activity: RetrievalActivity,
     pub retrieval_retention: RetrievalRetention,
     pub reversible_forwarding: bool,
-    /// Tool-result observation compression. Disabled unless the operator opts in.
+    pub stable_cache: bool,
+    pub envelope_minify: bool,
+    /// Tool-result observation policy for routes owned by the adapter.
     pub observations: ObservationPolicy,
     /// What each session has already been sent, so a committed observation is never
     /// folded a second time and cross-turn stability is evidenced rather than assumed.
-    /// Requests with no `X-TokenFold-Session-Id` never touch it.
+    /// Stable forwarding can infer a lineage when no explicit session was supplied.
     pub sessions: SessionLedger,
     #[cfg(test)]
     pub(crate) panic_next_compression: AtomicBool,
@@ -812,7 +814,9 @@ fn observation_format(
     config: &ProxyConfig,
     adapter: Option<AdapterFormat>,
 ) -> Option<AdapterFormat> {
-    if config.observations.enabled {
+    if config.observations.enabled
+        && !(config.envelope_minify && legacy_input_format(adapter).is_some())
+    {
         adapter
     } else {
         None
@@ -854,10 +858,11 @@ fn forwarding_feature_digest(
             _ => OBSERVATION_POLICY_REVISION.to_owned(),
         };
         (
-            if reversible {
-                "reversible_observation"
-            } else {
-                "observation"
+            match (config.stable_cache, reversible) {
+                (true, true) => "reversible_observation",
+                (false, true) => "reversible_token_observation",
+                (true, false) => "observation",
+                (false, false) => "token_observation",
             },
             Some((
                 revision,
@@ -872,11 +877,14 @@ fn forwarding_feature_digest(
     } else {
         ("redaction_only", None)
     };
-    let mut builder = compression_builder(config, preset, target).store_originals(
-        (mode == "compression" && storage_requested && !config.observe)
-            || mode == "reversible_observation",
+    let reversible_mode = matches!(
+        mode,
+        "reversible_observation" | "reversible_token_observation"
     );
-    if mode == "reversible_observation" {
+    let mut builder = compression_builder(config, preset, target).store_originals(
+        (mode == "compression" && storage_requested && !config.observe) || reversible_mode,
+    );
+    if reversible_mode {
         builder = builder
             .fidelity(Fidelity::Reversible)
             .pruning(reversible_pruning(config));
@@ -1217,7 +1225,8 @@ fn handle_passthrough(
     // reject an already admitted body, and the forwarded bytes must stay untouched.
     let oversized = body.len() > config.max_compress_bytes;
     let explicit_session = header_value(headers, "x-tokenfold-session-id");
-    let credential_scope = if config.compress
+    let credential_scope = if config.stable_cache
+        && config.compress
         && !config.observe
         && !encoded
         && !oversized
@@ -1249,7 +1258,8 @@ fn handle_passthrough(
     });
     let session_id = explicit_session
         .filter(|id| !id.chars().any(char::is_control))
-        .or(inferred_session.as_deref());
+        .or(inferred_session.as_deref())
+        .filter(|_| config.stable_cache);
     let has_provider_body = original_metadata
         .as_ref()
         .ok()
@@ -1278,9 +1288,7 @@ fn handle_passthrough(
     };
 
     let ledger = config.analytics.store();
-    let estimated_before = ledger
-        .as_ref()
-        .map(|_| ByteHeuristicEstimator.count_bytes(&body));
+    let estimated_before = ByteHeuristicEstimator.count_bytes(&body);
     let mut forward_body = body;
     let original = (config.observe && can_compress_json && !invalid_json && !inspection_timed_out)
         .then(|| forward_body.clone());
@@ -1321,10 +1329,7 @@ fn handle_passthrough(
             eprintln!("warning: invalid JSON provider request forwarded without compression");
         }
     } else if can_compress_json {
-        // The observation path replaces the whole-body path *only* on a route it owns AND only
-        // when switched on. Both conditions matter: dropping the second would silently remove the
-        // pre-existing chat/completions compression, and dropping the first would let a body-sniffing
-        // rewrite of an unvalidated route.
+        // Only the provider route may authorize optional unit or envelope rewrites.
         if let Some(format) = observation_route {
             // Core's transforms apply to eligible tool results and explicitly approved role
             // text; the provider envelope is never folded. The adapter requires an already-redacted
@@ -1392,10 +1397,8 @@ fn handle_passthrough(
             } else if skip_reason.is_none()
                 && let Ok(policy) = builder.build()
             {
-                // The session id is caller-supplied and therefore untrusted input, but it is
-                // only ever an opaque key: the ledger hashes content, and the id itself is
-                // never logged. With no id the ledger is neither consulted nor written, so a
-                // caller that does not opt in keeps byte-identical stateless behaviour.
+                // Token mode has no session key. Stable can use an explicit or inferred key;
+                // either way the adapter treats it only as an opaque ledger identity.
                 let session = session_id
                     .filter(|_| !config.observe)
                     .map(|id| (&config.sessions, Some(id)));
@@ -1423,8 +1426,8 @@ fn handle_passthrough(
                                 config.observations.min_content_tokens,
                                 |(_, threshold)| *threshold,
                             ),
-                            original_bytes: outcome.original_bytes,
-                            compressed_bytes: outcome.compressed_bytes,
+                            original_tokens: estimated_before,
+                            compressed_tokens: ByteHeuristicEstimator.count_bytes(&outcome.bytes),
                         });
                         forward_body = outcome.bytes;
                     }
@@ -1445,6 +1448,17 @@ fn handle_passthrough(
                         }
                         disposition => eprintln!("observation kept baseline: {disposition:?}"),
                     },
+                    Some(Err(
+                        TokenFoldError::SafetyViolation(_) | TokenFoldError::ConfigError(_),
+                    )) if config.observe => {
+                        skip_reason = Some("observation_unavailable");
+                    }
+                    Some(Err(TokenFoldError::SafetyViolation(_))) => {
+                        return error_response(500, "compression safety fallback failed");
+                    }
+                    Some(Err(TokenFoldError::ConfigError(_))) => {
+                        return error_response(500, "compression configuration unavailable");
+                    }
                     Some(Err(_)) => eprintln!("observation error, forwarding baseline"),
                     None => compression_panicked = true,
                 }
@@ -1466,7 +1480,7 @@ fn handle_passthrough(
                     }
                 }
             } else {
-                // Unrelated routes and Responses without observations can mask, not compress.
+                // A route without a compression adapter can mask, not compress.
                 for entry in tokenfold_core::modes::ALL_ENTRIES {
                     builder = builder.disable(entry.transform_id.as_str());
                 }
@@ -1592,7 +1606,7 @@ fn handle_passthrough(
         }
         spec.local_after_tokens = spec.local_before_tokens;
     }
-    *accounting = ledger.zip(estimated_before).map(|(store, before)| {
+    *accounting = ledger.map(|store| {
         // Client-supplied values never become raw IDs in persistent telemetry.
         let id = client_request_id
             .map_or_else(|| request_id.clone(), |id| format!("tc-{}", opaque_id(id)));
@@ -1602,6 +1616,7 @@ fn handle_passthrough(
             record.estimator_is_exact = Some(report.estimator.is_exact);
             record
         } else {
+            let before = estimated_before;
             let after = ByteHeuristicEstimator.count_bytes(&forward_body);
             let saved = before.saturating_sub(after);
             LedgerRecord {
@@ -1728,16 +1743,15 @@ fn measurement_spec(
         .map(resolve_model);
     spec.estimator = report.map(|report| report.estimator.clone());
     if let Some(run) = observation {
-        // Byte counts, not token counts: the observation path runs Core per inner result string, so
-        // there is no single whole-payload token figure to report. They are counted with the
-        // same byte heuristic the adapter used for its own reduction check, which keeps the two
-        // numbers comparable instead of mixing units.
+        // The route does not expose its verified envelope counts here; report only the
+        // explicitly labeled whole-body byte heuristic, never the raw bytes as tokens.
         spec.policy_revision = Some(format!(
             "observation:{OBSERVATION_POLICY_REVISION}:min_content_bytes={}",
             run.min_content_tokens
         ));
-        spec.local_before_tokens = Some(run.original_bytes);
-        spec.local_after_tokens = Some(run.compressed_bytes);
+        spec.estimator = Some(ByteHeuristicEstimator.info());
+        spec.local_before_tokens = Some(run.original_tokens);
+        spec.local_after_tokens = Some(run.compressed_tokens);
     } else {
         spec.policy_revision = report
             .map(applied_versions)
@@ -1780,8 +1794,8 @@ fn provider_auth_kind(headers: &[Header]) -> AuthKind {
 /// is identical for every request, while this is a per-attempt fact.
 struct ObservationRun {
     min_content_tokens: usize,
-    original_bytes: usize,
-    compressed_bytes: usize,
+    original_tokens: usize,
+    compressed_tokens: usize,
 }
 
 /// Writes the one terminal event per attempt as a single JSON line on stderr, beside the access
@@ -2594,8 +2608,10 @@ mod response_tests {
                 retrieval_activity: RetrievalActivity::default(),
                 retrieval_retention: RetrievalRetention::default(),
                 reversible_forwarding: false,
+                stable_cache: observations,
+                envelope_minify: !observations,
                 observations: ObservationPolicy {
-                    enabled: observations,
+                    enabled: true,
                     min_content_tokens: 0,
                 },
                 sessions: SessionLedger::new(timeout, 1),

@@ -612,10 +612,11 @@ selection is explicitly enabled.
 | `aggressive` | Also tries lossless folding on eligible two-line logs, but accepts it only if it round-trips byte for byte without increasing bytes or locally counted tokens. Higher savings caps for certain opt-in transforms: explicitly enabled `log_compaction` accepts up to 75% savings versus 65% at `balanced`, and still requires lossy fidelity and consent. |
 
 Provider message formats (`openai_json`, `anthropic_json`) use minification
-only; explicit column folding applies to generic JSON (`--format json`). The default
-proxy path follows this rule. Explicit `--observations` enables lossless
-compression of eligible tool results on supported Chat Completions, Anthropic
-Messages, and OpenAI Responses routes without folding the provider envelope;
+only; explicit column folding applies to generic JSON (`--format json`). By
+default, the proxy compresses eligible tool results on supported Chat Completions,
+Anthropic Messages, and OpenAI Responses routes without minifying the provider
+envelope. The previous Chat and Messages envelope minifier is opt-in with
+`--cache-mode token --envelope-minify`;
 see [observation compression](docs/configuration.md#provider-observation-routes).
 
 > [!NOTE]

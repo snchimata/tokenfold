@@ -4,6 +4,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -13,6 +14,8 @@ use tiny_http::{Header, Response, StatusCode};
 use tokenfold_core::measurement::{
     CompletionState, MeasurementEvent, ModelResolution, UsageDisposition, opaque_id,
 };
+
+const LEGACY_ENVELOPE: &[&str] = &["--cache-mode", "token", "--envelope-minify"];
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_tokenfold-proxy")
@@ -113,6 +116,8 @@ impl ProxyProcess {
             .env_remove("TOKENFOLD_PROXY_TOKEN")
             .env_remove("TOKENFOLD_PROXY_ROUTE")
             .env_remove("TOKENFOLD_PROXY_CA_BUNDLE")
+            .env_remove("TOKENFOLD_PROXY_CACHE_MODE")
+            .env_remove("TOKENFOLD_PROXY_ENVELOPE_MINIFY")
             .env_remove("TOKENFOLD_CONFIG")
             .env_remove("TOKENFOLD_ANALYTICS_LEDGER_DB")
             .env_remove("TOKENFOLD_RETRIEVAL_TTL_SECONDS")
@@ -976,9 +981,13 @@ fn proxy_feature_digest_tracks_host_policy_not_upstream() {
         default,
         digest("https://example.invalid", &["--no-compress"])
     );
-    assert_ne!(
+    assert_eq!(
         default,
         digest("https://example.invalid", &["--observations"])
+    );
+    assert_ne!(
+        default,
+        digest("https://example.invalid", &["--cache-mode", "token"])
     );
     assert_ne!(
         default,
@@ -1278,7 +1287,10 @@ fn request_policy_headers_supply_compress_defaults_without_overriding_json() {
 #[test]
 fn request_policy_headers_change_provider_receipt_but_do_not_leave_proxy() {
     let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
-    let proxy = ProxyProcess::start(&format!("http://{}", upstream.server_addr()), &[]);
+    let proxy = ProxyProcess::start(
+        &format!("http://{}", upstream.server_addr()),
+        LEGACY_ENVELOPE,
+    );
     let handled = thread::spawn(move || {
         let mut received = Vec::new();
         for _ in 0..2 {
@@ -1467,7 +1479,7 @@ fn anchored_provider_replay_keeps_automatic_lineage_across_restart() {
 
     let root = unique_temp_path("automatic-provider-lineage");
     let path = root.join("ledger.json");
-    let (upstream, received) = spawn_echo_upstream_for(8);
+    let (upstream, received) = spawn_echo_upstream_for(9);
     let mut input = chat_with_one_tool_result();
     input["model"] = "gpt-4o".into();
     let first_call = "call_0123456789abcdef012345";
@@ -1495,21 +1507,19 @@ fn anchored_provider_replay_keeps_automatic_lineage_across_restart() {
                 .to_owned(),
         )
     };
-    let boot = |representation| {
-        ProxyProcess::start(
-            &format!("http://{upstream}"),
-            &[
-                "--workers",
-                "1",
-                "--observations",
-                "--representation",
-                representation,
-                "--observation-ledger-path",
-                path.to_str().unwrap(),
-            ],
-        )
+    let boot = |representation, extra: &[&str]| {
+        let mut args = vec![
+            "--workers",
+            "1",
+            "--representation",
+            representation,
+            "--observation-ledger-path",
+            path.to_str().unwrap(),
+        ];
+        args.extend_from_slice(extra);
+        ProxyProcess::start(&format!("http://{upstream}"), &args)
     };
-    let first = boot("json");
+    let first = boot("json", &[]);
     let (committed, first_digest) = submit(&first, &raw, Some(auth));
     assert_ne!(committed, raw, "first request must exercise optional work");
     let baseline_auth = "Bearer synthetic-first-baseline";
@@ -1526,7 +1536,7 @@ fn anchored_provider_replay_keeps_automatic_lineage_across_restart() {
     );
     drop(first);
 
-    let second = boot("folded");
+    let second = boot("folded", &[]);
     assert_eq!(
         submit(&second, &committed, Some(auth)).0,
         committed,
@@ -1564,6 +1574,20 @@ fn anchored_provider_replay_keeps_automatic_lineage_across_restart() {
         "anonymous request borrowed a commitment"
     );
     drop(second);
+    let pinned_snapshot = std::fs::read(&path).unwrap();
+    let token = boot("folded", &["--cache-mode", "token"]);
+    let (token_wire, token_digest) = submit(&token, &raw, Some(auth));
+    assert!(
+        token_wire != committed,
+        "token mode must use the current unpinned representation"
+    );
+    assert_ne!(token_digest, first_digest);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        pinned_snapshot,
+        "token mode must not renew stable state"
+    );
+    drop(token);
     assert_eq!(
         root.canonicalize().unwrap().parent(),
         Some(std::env::temp_dir().canonicalize().unwrap().as_path())
@@ -2050,23 +2074,96 @@ fn reversible_forwarding_refusals_publish_neither_markers_nor_originals() {
 }
 
 #[test]
-fn observations_are_off_unless_the_operator_opts_in() {
+fn envelope_minification_requires_token_mode_and_rejects_incompatible_policy() {
+    let verify = |args: &[&str], expected| {
+        let output = Command::new(bin())
+            .args(["--upstream", "https://example.invalid"])
+            .args(args)
+            .env_remove("TOKENFOLD_CONFIG")
+            .env_remove("TOKENFOLD_PROXY_CONFIG")
+            .env_remove("TOKENFOLD_PROXY_CACHE_MODE")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+    };
+    verify(&["--envelope-minify"], "requires --cache-mode token");
+    verify(
+        &[
+            "--cache-mode",
+            "token",
+            "--envelope-minify",
+            "--fidelity",
+            "reversible",
+        ],
+        "cannot be combined",
+    );
+    verify(
+        &[
+            "--cache-mode",
+            "token",
+            "--envelope-minify",
+            "--observations",
+        ],
+        "cannot be combined",
+    );
+    let file = unique_temp_path("envelope_frozen_prefix").with_extension("toml");
+    std::fs::write(
+        &file,
+        "[proxy]\nenvelope_minify = true\n[policy]\nfrozen_prefix_messages = 1\n",
+    )
+    .unwrap();
+    let output = Command::new(bin())
+        .args(["--upstream", "https://example.invalid", "--config"])
+        .arg(&file)
+        .env("TOKENFOLD_PROXY_CACHE_MODE", "token")
+        .env_remove("TOKENFOLD_PROXY_ENVELOPE_MINIFY")
+        .output()
+        .unwrap();
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(output.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be combined"));
+}
+
+#[test]
+fn stable_default_preserves_the_envelope_and_rewrites_only_an_eligible_unit() {
     let (upstream_addr, received) = spawn_echo_upstream();
-    // No --observations: the default must be a byte-for-byte forward, because the feature rewrites
-    // request bodies and must never activate itself.
-    let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), &[]);
-    let raw_body = serde_json::to_vec(&chat_with_one_tool_result()).unwrap();
+    let proxy = ProxyProcess::start(
+        &format!("http://{upstream_addr}"),
+        &["--retrieval-backend", "memory"],
+    );
+    let mut body = chat_with_one_tool_result();
+    let original = body["messages"][2]["content"].as_str().unwrap().to_owned();
+    let value: serde_json::Value = serde_json::from_str(&original).unwrap();
+    let pretty = serde_json::to_string_pretty(&value).unwrap();
+    body["messages"][2]["content"] = pretty.clone().into();
+    let raw_body = serde_json::to_string_pretty(&body).unwrap();
+    let expected = raw_body.replace(
+        &serde_json::to_string(&pretty).unwrap(),
+        &serde_json::to_string(&original).unwrap(),
+    );
 
     let _ = ureq::post(proxy.url("/v1/chat/completions"))
         .header("Content-Type", "application/json")
-        .send(&raw_body[..])
+        .header("X-TokenFold-Store-Originals", "true")
+        .send(raw_body.as_bytes())
         .unwrap();
 
     let forwarded = received.lock().unwrap().clone();
-    assert_eq!(
-        forwarded, raw_body,
-        "observations rewrote a request without being enabled"
+    assert!(
+        forwarded == expected.as_bytes(),
+        "stable default must rewrite only the tool result, not the envelope"
     );
+    let events = wait_for_events(&proxy, 1);
+    let event = &events[0];
+    assert!(!event.estimator.as_ref().unwrap().is_exact);
+    assert_eq!(event.local_before_tokens, Some(raw_body.len().div_ceil(4)));
+    assert_eq!(event.local_after_tokens, Some(forwarded.len().div_ceil(4)));
+    let hash = tokenfold_core::retrieval_store::hex_sha256(raw_body.as_bytes());
+    assert!(matches!(
+        ureq::get(proxy.url(&format!("/v1/retrieve/{hash}"))).call(),
+        Err(ureq::Error::StatusCode(404))
+    ));
 }
 
 #[test]
@@ -2559,6 +2656,7 @@ fn anthropic_count_tokens_uses_generation_policy_without_publishing() {
             ]);
             "/gateway/v1/messages"
         } else {
+            args.extend(LEGACY_ENVELOPE);
             "/v1/messages"
         };
         let count_route = format!("{base}/count_tokens");
@@ -2655,7 +2753,7 @@ fn an_unactivated_route_never_consults_the_observation_adapter() {
 }
 
 #[test]
-fn default_forwarding_uses_the_route_without_reinterpreting_the_body() {
+fn legacy_envelope_forwarding_uses_the_route_without_reinterpreting_the_body() {
     let chat = r#"{ "model":"gpt-4o", "system":"an opaque extra field", "messages":[{ "role":"user", "content":"keep  this" }] }"#;
     let messages = r#"{ "model":"claude-sonnet-4-6", "max_tokens":64, "messages":[{ "role":"user", "content":"keep  this" }] }"#;
     let plain = r#"{ "model":"gpt-4o", "data":[1,2], "system":"not a message request" }"#;
@@ -2688,11 +2786,11 @@ fn default_forwarding_uses_the_route_without_reinterpreting_the_body() {
             "/v1/responses",
             &responses,
             responses.replace(key, "[REDACTED:api_key]"),
-            Some(true),
+            None,
         ),
     ];
     let (upstream, received) = spawn_echo_upstream_for(cases.len());
-    let proxy = ProxyProcess::start(&format!("http://{upstream}"), &[]);
+    let proxy = ProxyProcess::start(&format!("http://{upstream}"), LEGACY_ENVELOPE);
     for (index, (route, input, expected, exact)) in cases.into_iter().enumerate() {
         let response = ureq::post(proxy.url(route))
             .header("Content-Type", "application/json")
@@ -2827,7 +2925,7 @@ fn spawn_echo_upstream_for(requests: usize) -> (String, Arc<Mutex<Vec<u8>>>) {
 #[test]
 fn truncated_provider_json_is_forwarded_unchanged_and_explained() {
     let raw = b"{\r\n  \"model\": \"fixture\",\r\n  \"messages\": [{\"role\":\"tool\",\"content\":\"incomplete";
-    for flags in [&[][..], &["--observations"][..]] {
+    for flags in [&[][..], LEGACY_ENVELOPE] {
         let (upstream_addr, received) = spawn_echo_upstream();
         let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), flags);
         let response = ureq::post(proxy.url("/v1/chat/completions"))
@@ -2905,7 +3003,7 @@ fn expired_request_inspection_preserves_the_redaction_boundary() {
 
 #[test]
 fn compression_deadline_forwards_a_redacted_baseline_on_both_provider_paths() {
-    for flags in [&[][..], &["--observations"][..]] {
+    for flags in [LEGACY_ENVELOPE, &[][..]] {
         let (upstream_addr, received) = spawn_echo_upstream();
         let proxy = ProxyProcess::start_with_env(
             &format!("http://{upstream_addr}"),
@@ -3004,15 +3102,9 @@ fn forwarding_compression_deadline_probe(
     const SECRET: &str = "sk-TESTONLY0123456789abcdefghijkl";
     const CEILING_MICROS: u64 = 27_500;
     let anthropic = route == "/v1/messages";
-    // The Anthropic observation route is not activated in Alpha 2.
-    let modes: &[&[&str]] = if anthropic {
-        &[&[]]
-    } else {
-        &[&[], &["--observations"]]
-    };
     let samples = if first_request_only { 1 } else { 4 };
     let mut over = Vec::new();
-    for &flags in modes {
+    for flags in [&[][..], LEGACY_ENVELOPE] {
         let cases = if model_dir.is_some() || anthropic {
             &[(1300, true)][..]
         } else {
@@ -3421,7 +3513,11 @@ fn proxy_retrieval_shares_memory_originals_across_requests() {
     let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let proxy = ProxyProcess::start(
         &format!("http://{}", upstream.server_addr()),
-        &["--retrieval-backend", "memory", "--workers", "2"],
+        &[
+            LEGACY_ENVELOPE,
+            &["--retrieval-backend", "memory", "--workers", "2"],
+        ]
+        .concat(),
     );
     let original = r#"{"rows":[1,2,3],"note":"shared retrieval original"}"#;
     let request = serde_json::json!({"content":original}).to_string();
@@ -3889,11 +3985,24 @@ fn invalid_model_override_never_forwards_the_unredacted_provider_request() {
     let models = root.join("models.toml");
     std::fs::write(&config, "[policy]\nreserve_output_tokens = 0\n").unwrap();
     std::fs::write(&models, "[broken-model-table\n").unwrap();
+    for mode in [&[][..], LEGACY_ENVELOPE] {
+        verify_invalid_model_override(&config, &root, mode);
+    }
+    std::fs::remove_file(config).unwrap();
+    std::fs::remove_file(models).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+fn verify_invalid_model_override(config: &Path, root: &Path, mode: &[&str]) {
     let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let address = upstream.server_addr().to_string();
     let proxy = ProxyProcess::start_with_env(
         &format!("http://{address}"),
-        &["--config", config.to_str().unwrap(), "--workers", "1"],
+        &[
+            mode,
+            &["--config", config.to_str().unwrap(), "--workers", "1"],
+        ]
+        .concat(),
         &[
             ("TOKENFOLD_CONFIG_DIR", root.to_str().unwrap()),
             ("TOKENFOLD_POLICY_DEADLINE_MS", "25"),
@@ -3932,9 +4041,6 @@ fn invalid_model_override_never_forwards_the_unredacted_provider_request() {
                 .as_bytes(),
         )
         .unwrap();
-    std::fs::remove_file(config).unwrap();
-    std::fs::remove_file(models).unwrap();
-    std::fs::remove_dir(root).unwrap();
     assert_eq!(status, 500);
     assert!(
         !forwarded,
@@ -3997,12 +4103,13 @@ fn proxy_local_reserved_output_tokens_report_the_provider_input_budget() {
 
 #[test]
 fn compressor_controls_restrict_local_and_provider_paths_without_disabling_redaction() {
-    for observations in [false, true] {
+    for mode in [&[][..], LEGACY_ENVELOPE] {
         let (upstream, received) = spawn_echo_upstream();
-        let mut flags = vec!["--workers", "1", "--compressors", "secret_redaction"];
-        if observations {
-            flags.push("--observations");
-        }
+        let flags = [
+            mode,
+            &["--workers", "1", "--compressors", "secret_redaction"],
+        ]
+        .concat();
         let proxy = ProxyProcess::start(&format!("http://{upstream}"), &flags);
         let plain = r#"{ "items": [1, 2] }"#;
         let local = ureq::post(proxy.url("/v1/compress"))
@@ -4191,6 +4298,8 @@ fn observe_mode_projects_savings_without_rewriting_or_retaining_request_bodies()
         ];
         if adapter {
             args.extend(["--observations", "--representation", "folded"]);
+        } else {
+            args.extend(LEGACY_ENVELOPE);
         }
         let fixture = "sk-TESTONLY0123456789abcdefghijkl";
         let body = serde_json::to_vec_pretty(&chat_with_one_tool_result()).unwrap();
@@ -4297,12 +4406,12 @@ fn observe_mode_projects_savings_without_rewriting_or_retaining_request_bodies()
 }
 
 #[test]
-fn passthrough_compresses_chat_json_before_forwarding_upstream() {
+fn explicit_token_envelope_mode_minifies_chat_json_before_forwarding_upstream() {
     let (upstream_addr, received) = spawn_echo_upstream();
     // No --target-tokens: an unreachable target short-circuits the pipeline before any
     // transform runs (see pipeline.rs), which isn't what this test is exercising — this test
-    // wants the default no-target path, which runs lossless transforms to the safe floor.
-    let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), &[]);
+    // wants explicit envelope mode without a target so it can minify to the safe floor.
+    let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), LEGACY_ENVELOPE);
 
     let filler = "restate this exact background context every single turn please. ".repeat(100);
     let payload = serde_json::json!({
@@ -4737,6 +4846,9 @@ fn compression_size_cap_forwards_admitted_chunked_bytes_without_inspection() {
     let proxy = ProxyProcess::start_with_env(
         &format!("http://{}", upstream.server_addr()),
         &[
+            "--cache-mode",
+            "token",
+            "--envelope-minify",
             "--max-compress-bytes",
             &at_cap.len().to_string(),
             "--max-body-bytes",
@@ -6024,7 +6136,7 @@ fn streamed_sse_usage_emits_exactly_one_measurement_event() {
         "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n",
         "data: [DONE]\n\n",
     ]);
-    let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), &[]);
+    let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), LEGACY_ENVELOPE);
     let expected = host_feature_digest(&proxy);
     let response = ureq::post(proxy.url("/v1/chat/completions"))
         .header("Content-Type", "application/json")
@@ -6142,7 +6254,7 @@ fn non_streaming_json_usage_is_measured_with_local_counts_and_a_signed_delta() {
          \"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15}}",
         "application/json",
     );
-    let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), &[]);
+    let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), LEGACY_ENVELOPE);
     let response = ureq::post(proxy.url("/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .send(&chat_request("gpt-4.1", false))
@@ -6179,7 +6291,7 @@ max_output_tokens = 128000
     let (upstream, received) = spawn_echo_upstream();
     let proxy = ProxyProcess::start_with_env(
         &format!("http://{upstream}"),
-        &[],
+        LEGACY_ENVELOPE,
         &[
             ("TOKENFOLD_POLICY_DEADLINE_MS", "0"),
             ("TOKENFOLD_CONFIG_DIR", dir.to_str().unwrap()),
@@ -6217,7 +6329,10 @@ max_output_tokens = 128000
 #[test]
 fn claude_and_gemini_local_usage_is_estimated_but_provider_usage_is_untouched() {
     let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
-    let proxy = ProxyProcess::start(&format!("http://{}", upstream.server_addr()), &[]);
+    let proxy = ProxyProcess::start(
+        &format!("http://{}", upstream.server_addr()),
+        LEGACY_ENVELOPE,
+    );
     let provider = thread::spawn(move || {
         for _ in 0..2 {
             let mut request = upstream
@@ -6287,7 +6402,7 @@ fn a_malformed_usage_payload_disables_accounting_without_breaking_the_stream() {
 
 #[test]
 fn an_upstream_connect_failure_still_emits_one_terminal_event() {
-    let proxy = ProxyProcess::start(&format!("http://{}", free_addr()), &[]);
+    let proxy = ProxyProcess::start(&format!("http://{}", free_addr()), LEGACY_ENVELOPE);
     let result = ureq::post(proxy.url("/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .send(&chat_request("qwen2.5:7b", false));
