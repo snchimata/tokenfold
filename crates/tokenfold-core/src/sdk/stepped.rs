@@ -54,10 +54,10 @@ pub struct PrepareSession {
 
 impl PrepareSession {
     pub fn begin(wire: &str, counter_id: &str) -> Result<Self, &'static str> {
-        Self::open(counter_id, AccountingScope::RenderedText, || {
+        Self::open(counter_id, AccountingScope::RenderedText, |start| {
             serde_json::from_str(wire)
                 .map_err(|_| ErrorData::new(Code::BadOption))
-                .and_then(|call| super::prepare(call, true, None))
+                .and_then(|call| super::prepare(call, true, None, start))
         })
     }
 
@@ -67,7 +67,7 @@ impl PrepareSession {
         counter_id: &str,
         adapter: ProviderAdapter,
     ) -> Result<Self, &'static str> {
-        Self::open(counter_id, AccountingScope::ProviderRequest, || {
+        Self::open(counter_id, AccountingScope::ProviderRequest, |_| {
             super::plan_provider(wire, true, adapter, None)
         })
     }
@@ -75,11 +75,11 @@ impl PrepareSession {
     pub(super) fn open(
         counter_id: &str,
         scope: AccountingScope,
-        plan: impl FnOnce() -> Result<Draft, ErrorData>,
+        plan: impl FnOnce(Instant) -> Result<Draft, ErrorData>,
     ) -> Result<Self, &'static str> {
         crate::fit::validate_id(counter_id, false).map_err(|_| PROTOCOL)?;
         let start = Instant::now();
-        let draft = plan().and_then(|draft| {
+        let draft = plan(start).and_then(|draft| {
             if draft.mode == SupportMode::Optimize
                 && draft.report.transforms.iter().any(|entry| {
                     entry.id == crate::modes::REDACTION_ID

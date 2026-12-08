@@ -172,10 +172,11 @@ struct Decision {
 
 /// One-shot lossless preparation and dry runs with the built-in counter.
 pub fn prepare_json(wire: &str) -> serde_json::Result<String> {
+    let start = Instant::now();
     serialize_reply(
         serde_json::from_str(wire)
             .map_err(|_| ErrorData::new(Code::BadOption))
-            .and_then(|call| prepare(call, false, None))
+            .and_then(|call| prepare(call, false, None, start))
             .and_then(finish),
     )
 }
@@ -324,8 +325,8 @@ fn prepare(
     call: PrepareCall,
     stepped: bool,
     client: Option<&SdkClient>,
+    start: Instant,
 ) -> Result<Draft, ErrorData> {
-    let start = Instant::now();
     let PrepareCall {
         input,
         options,
@@ -424,7 +425,7 @@ fn prepare(
         let output = if working.pruning_enabled() {
             crate::pipeline::plan_sdk_pruning(input, working, start, None, &mut originals)
         } else {
-            crate::compress(input, working)
+            crate::pipeline::compress_since(input, working, start)
         }
         .map_err(|error| {
             ErrorData::new(match error {
@@ -869,4 +870,41 @@ fn baseline_receipt(
         achieved_tokens: tokens,
     });
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sdk_data_preparation_spends_only_one_deadline() {
+        fn decide(text: &str, start: Instant) -> serde_json::Value {
+            let call = serde_json::from_value(serde_json::json!({
+                "input": {"kind": "text", "text": text},
+                "options": {"format": "json", "policy": {"deadline_ms": 1000}}
+            }))
+            .unwrap();
+            let reply =
+                serialize_reply(prepare(call, false, None, start).and_then(finish)).unwrap();
+            serde_json::from_str(&reply).unwrap()
+        }
+
+        let _ = crate::token_estimator::configured_estimator();
+        let original = r#"{ "items": [1, 2] }"#;
+        let fresh = decide(original, Instant::now());
+        assert_eq!(fresh["output"], r#"{"items":[1,2]}"#);
+
+        let expired = Instant::now() - Duration::from_secs(2);
+        let late = decide(original, expired);
+        assert_eq!(late["output"], original);
+        assert_eq!(late["reason"], "deadline");
+
+        let credential = r#"{ "key": "sk-TESTONLY0123456789abcdefghijkl", "items": [1,2] }"#;
+        let late = decide(credential, expired);
+        assert_eq!(
+            late["output"],
+            r#"{ "key": "[REDACTED:api_key]", "items": [1,2] }"#
+        );
+        assert_eq!(late["reason"], "deadline");
+    }
 }

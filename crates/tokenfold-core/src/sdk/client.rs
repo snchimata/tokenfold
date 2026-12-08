@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -77,9 +78,10 @@ impl SdkClient {
     }
 
     pub fn prepare_json(&self, wire: &str) -> serde_json::Result<String> {
+        let start = Instant::now();
         let result = self
             .decode(wire, CallKind::Prepare)
-            .and_then(|call| prepare(call, false, Some(self)))
+            .and_then(|call| prepare(call, false, Some(self), start))
             .and_then(finish);
         self.preparation.record(&result);
         serialize_reply(result)
@@ -100,9 +102,9 @@ impl SdkClient {
         wire: &str,
         counter_id: &str,
     ) -> Result<PrepareSession, &'static str> {
-        PrepareSession::open(counter_id, AccountingScope::RenderedText, || {
+        PrepareSession::open(counter_id, AccountingScope::RenderedText, |start| {
             self.decode(wire, CallKind::Prepare)
-                .and_then(|call| prepare(call, true, Some(self)))
+                .and_then(|call| prepare(call, true, Some(self), start))
         })
         .map(|session| session.with_activity(Arc::clone(&self.preparation)))
     }
@@ -113,7 +115,7 @@ impl SdkClient {
         counter_id: &str,
         adapter: ProviderAdapter,
     ) -> Result<PrepareSession, &'static str> {
-        PrepareSession::open(counter_id, AccountingScope::ProviderRequest, || {
+        PrepareSession::open(counter_id, AccountingScope::ProviderRequest, |_| {
             plan_provider(wire, true, adapter, Some(self))
         })
         .map(|session| session.with_activity(Arc::clone(&self.preparation)))
