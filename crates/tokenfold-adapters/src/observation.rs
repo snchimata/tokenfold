@@ -39,8 +39,7 @@
 //! [`Disposition::KeptBaseline`] and a reason. This is an optional optimization on a path that
 //! already works, so a candidate that cannot be proven safe is never emitted.
 
-use serde::Deserialize;
-use serde_json::{Value, value::RawValue};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -63,6 +62,7 @@ use crate::{AdapterFormat, verify_shape_parity_until};
 
 mod provider;
 mod roles;
+mod wire;
 
 /// The only route this increment activates. Anything else is forwarded untouched rather than
 /// guessed at: a wrong guess here means rewriting a request shape nobody validated.
@@ -361,48 +361,51 @@ fn candidate_count(
         .filter(|_| !expired())
 }
 
-#[derive(Deserialize)]
 struct RawChat<'a> {
-    #[serde(borrow)]
     messages: Vec<RawMessage<'a>>,
-    #[serde(borrow)]
-    system: Option<&'a RawValue>,
+    system: Option<&'a str>,
 }
 
-/// Borrow the exact spelling of each content value. Serde's struct visitor also
-/// rejects duplicate keys that could otherwise make selection provider-dependent.
-#[derive(Deserialize)]
+impl<'a> RawChat<'a> {
+    fn read(input: &'a str, expired: &dyn Fn() -> bool) -> Option<Self> {
+        let [messages, system] = wire::object(input, ["messages", "system"], expired)?;
+        let messages = wire::array(messages?, expired, |message| {
+            let [_, _, calls, content] = wire::object(
+                message,
+                ["role", "tool_call_id", "tool_calls", "content"],
+                expired,
+            )?;
+            if let Some(calls) = calls {
+                wire::array(calls, expired, |call| {
+                    wire::object(call, ["id"], expired).map(|_| ())
+                })?;
+            }
+            Some(RawMessage { content })
+        })?;
+        Some(Self { messages, system })
+    }
+}
+
 struct RawMessage<'a> {
-    #[serde(rename = "role", borrow)]
-    _role: Option<&'a RawValue>,
-    #[serde(rename = "tool_call_id", borrow)]
-    _tool_call_id: Option<&'a RawValue>,
-    #[serde(rename = "tool_calls", borrow)]
-    _tool_calls: Option<Vec<RawCall<'a>>>,
-    #[serde(borrow)]
-    content: Option<&'a RawValue>,
+    content: Option<&'a str>,
 }
 
-#[derive(Deserialize)]
-struct RawCall<'a> {
-    #[serde(rename = "id", borrow)]
-    _id: Option<&'a RawValue>,
-}
-
-#[derive(Deserialize)]
 struct RawBlock<'a> {
-    #[serde(rename = "type", borrow)]
-    _kind: Option<&'a RawValue>,
-    #[serde(rename = "id", borrow)]
-    _id: Option<&'a RawValue>,
-    #[serde(rename = "tool_use_id", borrow)]
-    _tool_use_id: Option<&'a RawValue>,
-    #[serde(rename = "is_error", borrow)]
-    _is_error: Option<&'a RawValue>,
-    #[serde(borrow)]
-    content: Option<&'a RawValue>,
-    #[serde(borrow)]
-    text: Option<&'a RawValue>,
+    content: Option<&'a str>,
+    text: Option<&'a str>,
+}
+
+impl<'a> RawBlock<'a> {
+    fn read_array(input: &'a str, expired: &dyn Fn() -> bool) -> Option<Vec<Self>> {
+        wire::array(input, expired, |block| {
+            let [_, _, _, _, content, text] = wire::object(
+                block,
+                ["type", "id", "tool_use_id", "is_error", "content", "text"],
+                expired,
+            )?;
+            Some(Self { content, text })
+        })
+    }
 }
 
 /// Compresses the eligible tool results in `payload` when `format` is one this increment owns.
@@ -964,6 +967,10 @@ fn observe_since(
     };
     let role_units =
         compression.role_policy.compress_system || compression.role_policy.compress_user_messages;
+    let Ok(raw_wire) = std::str::from_utf8(payload) else {
+        return Ok(keep(Disposition::NotAChatRequest));
+    };
+    let mut chat_raw = None;
     let mut eligible = match format {
         AdapterFormat::OpenAiResponses => {
             if !baseline["input"].is_array()
@@ -973,25 +980,31 @@ fn observe_since(
             {
                 return Ok(keep(Disposition::NotAChatRequest));
             }
-            provider::responses_units(&baseline, payload, policy, &skip, &expired)
+            provider::responses_units(&baseline, raw_wire, policy, &skip, &expired)
         }
         AdapterFormat::GeminiGenerateContent => {
-            provider::gemini_units(&baseline, payload, policy, &skip, &expired)
+            provider::gemini_units(&baseline, raw_wire, policy, &skip, &expired)
         }
         _ => {
             let Some(messages) = baseline.get("messages").and_then(Value::as_array) else {
                 return Ok(keep(Disposition::NotAChatRequest));
             };
-            let Ok(raw) = serde_json::from_slice::<RawChat<'_>>(payload) else {
-                return Ok(keep(Disposition::KeptBaseline {
-                    reason: "cannot identify unambiguous observation locations".into(),
+            let Some(raw) = RawChat::read(raw_wire, &expired) else {
+                return Ok(keep(if expired() {
+                    Disposition::Deadline
+                } else {
+                    Disposition::KeptBaseline {
+                        reason: "cannot identify unambiguous observation locations".into(),
+                    }
                 }));
             };
-            if format == AdapterFormat::AnthropicMessages {
+            let units = if format == AdapterFormat::AnthropicMessages {
                 anthropic_eligible_results(messages, &raw, policy, &skip, &expired)
             } else {
                 eligible_results(messages, &raw, policy, &skip, &expired)
-            }
+            };
+            chat_raw = Some(raw);
+            units
         }
     };
     let mut tool_count = eligible.len();
@@ -1004,12 +1017,16 @@ fn observe_since(
         };
         match format {
             AdapterFormat::OpenAiResponses => {
-                provider::responses_role_units(&baseline, payload, &selection, &mut eligible);
+                provider::responses_role_units(&baseline, raw_wire, &selection, &mut eligible);
             }
             AdapterFormat::GeminiGenerateContent => {
-                provider::gemini_role_units(&baseline, payload, &selection, &mut eligible);
+                provider::gemini_role_units(&baseline, raw_wire, &selection, &mut eligible);
             }
-            _ => roles::chat_roles(format, &baseline, payload, &selection, &mut eligible),
+            _ => {
+                if let Some(raw) = chat_raw.as_ref() {
+                    roles::chat_roles(format, &baseline, raw, &selection, &mut eligible);
+                }
+            }
         }
         eligible.sort_unstable_by_key(|unit| unit.wire.as_ptr() as usize);
     }
@@ -1254,7 +1271,7 @@ fn eligible_results<'a>(
             .enumerate()
             .map(|(offset, (message, call))| {
                 let content = message["content"].as_str()?;
-                let wire = raw.messages.get(index + offset)?.content?.get();
+                let wire = raw.messages.get(index + offset)?.content?;
                 (!expired() && !skip(content) && is_eligible(content, policy)).then(|| Eligible {
                     wire,
                     content,
@@ -1336,8 +1353,8 @@ fn anthropic_group<'a>(
 
     // The typed raw views reject ambiguous selection fields on either side of the
     // tool exchange; the actual string ranges point into the baseline bytes.
-    let _: Vec<RawBlock<'_>> = serde_json::from_str(wire[0].content?.get()).ok()?;
-    let wire_results: Vec<RawBlock<'_>> = serde_json::from_str(wire[1].content?.get()).ok()?;
+    RawBlock::read_array(wire[0].content?, expired)?;
+    let wire_results = RawBlock::read_array(wire[1].content?, expired)?;
     let mut units = Vec::new();
     for (index, result) in results[..count].iter().enumerate() {
         let tool = ids.remove(result["tool_use_id"].as_str()?)?;
@@ -1349,9 +1366,9 @@ fn anthropic_group<'a>(
             return None;
         }
         let content = &result["content"];
-        let raw = wire_results.get(index)?.content?.get();
+        let raw = wire_results.get(index)?.content?;
         let parts = if content.is_array() {
-            serde_json::from_str::<Vec<RawBlock<'_>>>(raw).ok()?
+            RawBlock::read_array(raw, expired)?
         } else {
             Vec::new()
         };
@@ -1362,7 +1379,7 @@ fn anthropic_group<'a>(
                 return None;
             }
             let wire = match part {
-                Some(index) => parts.get(index)?.text?.get(),
+                Some(index) => parts.get(index)?.text?,
                 None => raw,
             };
             units.push(Eligible {
@@ -1773,6 +1790,29 @@ fn proves_role_replacement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn responses_selection_polls_while_skipping_opaque_wire_fields() {
+        let body = format!(
+            r#"{{"metadata":"{}","input":[{{"type":"function_call","call_id":"c1","name":"queue","arguments":"{{}}"}},{{"type":"function_call_output","call_id":"c1","output":"{{ \"rows\" : [ 1, 2, 3 ] }}"}}]}}"#,
+            "x".repeat(128 * 1024)
+        );
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        let active = ObservationPolicy {
+            enabled: true,
+            min_content_tokens: 0,
+        };
+        let polls = std::cell::Cell::new(0);
+        let units = provider::responses_units(&parsed, &body, &active, &|_| false, &|| {
+            polls.set(polls.get() + 1);
+            polls.get() >= 12
+        });
+        assert!(
+            units.is_empty(),
+            "no borrowed span may escape a cancelled walk"
+        );
+        assert!(polls.get() >= 12);
+    }
 
     #[test]
     fn provider_log_unit_proof_does_not_accept_a_decode_after_expiry() {

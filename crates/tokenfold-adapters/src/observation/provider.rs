@@ -1,39 +1,51 @@
 //! Explicit Responses and GenerateContent selectors. Selection is independent of proxy routing.
 
 use super::{
-    Eligible, ObservationPolicy, RawBlock, is_eligible, result_text_parts, roles::Selection,
+    Eligible, ObservationPolicy, RawBlock, is_eligible, result_text_parts, roles::Selection, wire,
 };
-use serde::Deserialize;
-use serde_json::{Value, value::RawValue};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use tokenfold_core::safety::parse_unambiguous_json;
 
-#[derive(Deserialize)]
 struct RawResponses<'a> {
-    #[serde(rename = "previous_response_id", borrow)]
-    _previous_response_id: Option<&'a RawValue>,
-    #[serde(rename = "conversation", borrow)]
-    _conversation: Option<&'a RawValue>,
-    #[serde(borrow)]
-    input: Option<&'a RawValue>,
-    #[serde(borrow)]
-    instructions: Option<&'a RawValue>,
+    input: Option<&'a str>,
+    instructions: Option<&'a str>,
 }
 
-#[derive(Deserialize)]
+impl<'a> RawResponses<'a> {
+    fn read(payload: &'a str, expired: &dyn Fn() -> bool) -> Option<Self> {
+        let [_, _, input, instructions] = wire::object(
+            payload,
+            [
+                "previous_response_id",
+                "conversation",
+                "input",
+                "instructions",
+            ],
+            expired,
+        )?;
+        Some(Self {
+            input,
+            instructions,
+        })
+    }
+}
+
 struct RawResponseItem<'a> {
-    #[serde(rename = "type", borrow)]
-    _kind: Option<&'a RawValue>,
-    #[serde(rename = "call_id", borrow)]
-    _call_id: Option<&'a RawValue>,
-    #[serde(rename = "status", borrow)]
-    _status: Option<&'a RawValue>,
-    #[serde(rename = "role", borrow)]
-    _role: Option<&'a RawValue>,
-    #[serde(borrow)]
-    output: Option<&'a RawValue>,
-    #[serde(borrow)]
-    content: Option<&'a RawValue>,
+    output: Option<&'a str>,
+    content: Option<&'a str>,
+}
+
+impl<'a> RawResponseItem<'a> {
+    fn read_array(input: &'a str, expired: &dyn Fn() -> bool) -> Option<Vec<Self>> {
+        wire::array(input, expired, |item| {
+            let [_, _, _, _, output, content] = wire::object(
+                item,
+                ["type", "call_id", "status", "role", "output", "content"],
+                expired,
+            )?;
+            Some(Self { output, content })
+        })
+    }
 }
 
 fn is_output(item: &Value) -> bool {
@@ -42,7 +54,7 @@ fn is_output(item: &Value) -> bool {
 
 pub(super) fn responses_units<'a>(
     baseline: &'a Value,
-    payload: &'a [u8],
+    payload: &'a str,
     policy: &ObservationPolicy,
     skip: &dyn Fn(&str) -> bool,
     expired: &dyn Fn() -> bool,
@@ -50,12 +62,12 @@ pub(super) fn responses_units<'a>(
     let Some(items) = baseline["input"].as_array() else {
         return Vec::new();
     };
-    let Ok(raw) = serde_json::from_slice::<RawResponses<'a>>(payload) else {
+    let Some(raw) = RawResponses::read(payload, expired) else {
         return Vec::new();
     };
     let Some(input) = raw
         .input
-        .and_then(|input| serde_json::from_str::<Vec<RawResponseItem<'a>>>(input.get()).ok())
+        .and_then(|input| RawResponseItem::read_array(input, expired))
     else {
         return Vec::new();
     };
@@ -153,9 +165,9 @@ fn response_item_units<'a>(
         return None;
     }
     let output = &item["output"];
-    let wire = raw.output?.get();
+    let wire = raw.output?;
     let parts = if output.is_array() {
-        serde_json::from_str::<Vec<RawBlock<'a>>>(wire).ok()?
+        RawBlock::read_array(wire, expired)?
     } else {
         Vec::new()
     };
@@ -166,7 +178,7 @@ fn response_item_units<'a>(
                 return None;
             }
             let wire = match part {
-                Some(index) => parts.get(index)?.text?.get(),
+                Some(index) => parts.get(index)?.text?,
                 None => wire,
             };
             Some(Eligible {
@@ -204,11 +216,11 @@ fn responses_message(item: &Value) -> bool {
 
 pub(super) fn responses_role_units<'a>(
     baseline: &'a Value,
-    payload: &'a [u8],
+    payload: &'a str,
     selection: &Selection<'_>,
     units: &mut Vec<Eligible<'a>>,
 ) {
-    let Ok(raw) = serde_json::from_slice::<RawResponses<'a>>(payload) else {
+    let Some(raw) = RawResponses::read(payload, selection.expired) else {
         return;
     };
     let roles = selection.compression.role_policy;
@@ -228,7 +240,7 @@ pub(super) fn responses_role_units<'a>(
     };
     let Some(input) = raw
         .input
-        .and_then(|input| serde_json::from_str::<Vec<RawResponseItem<'a>>>(input.get()).ok())
+        .and_then(|input| RawResponseItem::read_array(input, selection.expired))
     else {
         return;
     };
@@ -260,41 +272,54 @@ pub(super) fn responses_role_units<'a>(
     }
 }
 
-#[derive(Deserialize)]
 struct RawGemini<'a> {
-    #[serde(borrow)]
     contents: Vec<RawGeminiTurn<'a>>,
-    #[serde(rename = "systemInstruction", borrow)]
     system_instruction: Option<RawGeminiTurn<'a>>,
 }
 
-#[derive(Deserialize)]
+impl<'a> RawGemini<'a> {
+    fn read(input: &'a str, expired: &dyn Fn() -> bool) -> Option<Self> {
+        let [contents, system] = wire::object(input, ["contents", "systemInstruction"], expired)?;
+        let contents = wire::array(contents?, expired, |turn| {
+            RawGeminiTurn::read(turn, expired)
+        })?;
+        let system_instruction = match system {
+            Some(turn) => Some(RawGeminiTurn::read(turn, expired)?),
+            None => None,
+        };
+        Some(Self {
+            contents,
+            system_instruction,
+        })
+    }
+}
+
 struct RawGeminiTurn<'a> {
-    #[serde(rename = "role", borrow)]
-    _role: Option<&'a RawValue>,
-    #[serde(borrow)]
     parts: Vec<RawGeminiPart<'a>>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawGeminiPart<'a> {
-    #[serde(rename = "functionCall", borrow)]
-    _function_call: Option<RawGeminiFunction<'a>>,
-    #[serde(borrow)]
-    function_response: Option<RawGeminiFunction<'a>>,
-    #[serde(borrow)]
-    text: Option<&'a RawValue>,
+impl<'a> RawGeminiTurn<'a> {
+    fn read(input: &'a str, expired: &dyn Fn() -> bool) -> Option<Self> {
+        let [_, parts] = wire::object(input, ["role", "parts"], expired)?;
+        let parts = wire::array(parts?, expired, |part| {
+            let [call, result, text] =
+                wire::object(part, ["functionCall", "functionResponse", "text"], expired)?;
+            if let Some(call) = call {
+                wire::object(call, ["name", "id", "response"], expired)?;
+            }
+            let response = match result {
+                Some(result) => wire::object(result, ["name", "id", "response"], expired)?[2],
+                None => None,
+            };
+            Some(RawGeminiPart { response, text })
+        })?;
+        Some(Self { parts })
+    }
 }
 
-#[derive(Deserialize)]
-struct RawGeminiFunction<'a> {
-    #[serde(rename = "name", borrow)]
-    _name: Option<&'a RawValue>,
-    #[serde(rename = "id", borrow)]
-    _id: Option<&'a RawValue>,
-    #[serde(borrow)]
-    response: Option<&'a RawValue>,
+struct RawGeminiPart<'a> {
+    response: Option<&'a str>,
+    text: Option<&'a str>,
 }
 
 fn function_key(function: &Value) -> Option<(Option<&str>, &str)> {
@@ -328,7 +353,7 @@ fn exclusive_function_part(part: &Value, expected: &str) -> bool {
 
 pub(super) fn gemini_units<'a>(
     baseline: &'a Value,
-    payload: &'a [u8],
+    payload: &'a str,
     policy: &ObservationPolicy,
     skip: &dyn Fn(&str) -> bool,
     expired: &dyn Fn() -> bool,
@@ -338,7 +363,7 @@ pub(super) fn gemini_units<'a>(
 
 fn gemini_latest_exchange<'a>(
     baseline: &'a Value,
-    payload: &'a [u8],
+    payload: &'a str,
     policy: &ObservationPolicy,
     skip: &dyn Fn(&str) -> bool,
     expired: &dyn Fn() -> bool,
@@ -351,7 +376,7 @@ fn gemini_latest_exchange<'a>(
     if model["role"] != "model" || user["role"] != "user" {
         return None;
     }
-    let raw = serde_json::from_slice::<RawGemini<'a>>(payload).ok()?;
+    let raw = RawGemini::read(payload, expired)?;
     let mut calls = HashSet::new();
     let mut ids = HashSet::new();
     for part in model["parts"].as_array()? {
@@ -379,12 +404,15 @@ fn gemini_latest_exchange<'a>(
             {
                 return None;
             }
-            let wire = raw.function_response.as_ref()?.response?.get();
+            let wire = raw.response?;
             if wire.len() < policy.min_content_tokens
                 || skip(wire)
                 || !matches!(
-                    parse_unambiguous_json(wire.as_bytes()),
-                    Ok(Value::Object(_))
+                    tokenfold_core::safety::parse_unambiguous_json_checked(
+                        wire.as_bytes(),
+                        expired
+                    ),
+                    Ok(Some(Value::Object(_)))
                 )
             {
                 return None;
@@ -407,7 +435,11 @@ fn gemini_latest_exchange<'a>(
 }
 
 pub(super) fn gemini_result_contents(body: &[u8], expired: &dyn Fn() -> bool) -> Vec<String> {
-    let Ok(baseline) = serde_json::from_slice::<Value>(body) else {
+    let Ok(Some(baseline)) = tokenfold_core::transforms::json::parse_json_checked(body, expired)
+    else {
+        return Vec::new();
+    };
+    let Ok(body) = std::str::from_utf8(body) else {
         return Vec::new();
     };
     gemini_units(
@@ -434,14 +466,14 @@ fn gemini_role_text(part: &Value) -> bool {
 
 pub(super) fn gemini_role_units<'a>(
     baseline: &'a Value,
-    payload: &'a [u8],
+    payload: &'a str,
     selection: &Selection<'_>,
     units: &mut Vec<Eligible<'a>>,
 ) {
     let Some(turns) = baseline["contents"].as_array() else {
         return;
     };
-    let Ok(raw) = serde_json::from_slice::<RawGemini<'a>>(payload) else {
+    let Some(raw) = RawGemini::read(payload, selection.expired) else {
         return;
     };
     let role_texts = |turn: &'a Value,

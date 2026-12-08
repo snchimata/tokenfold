@@ -2,7 +2,7 @@
 
 use super::{Eligible, ObservationPolicy, RawBlock, RawChat, is_eligible, result_text_parts};
 use crate::AdapterFormat;
-use serde_json::{Value, value::RawValue};
+use serde_json::Value;
 use tokenfold_core::router::{ContentKind, detect};
 use tokenfold_core::{CompressionPolicy, InputFormat};
 
@@ -22,7 +22,7 @@ impl Selection<'_> {
     pub(super) fn text<'a>(
         &self,
         value: &'a Value,
-        wire: Option<&'a RawValue>,
+        wire: Option<&'a str>,
         role: &'a str,
         path: impl FnOnce() -> String,
     ) -> Option<Eligible<'a>> {
@@ -42,7 +42,7 @@ impl Selection<'_> {
             return None;
         };
         Some(Eligible {
-            wire: wire?.get(),
+            wire: wire?,
             content,
             object: false,
             role_format: Some(format),
@@ -55,7 +55,7 @@ impl Selection<'_> {
     pub(super) fn content<'a>(
         &self,
         value: &'a Value,
-        raw: Option<&'a RawValue>,
+        raw: Option<&'a str>,
         block_type: &str,
         role: &'a str,
         path: &str,
@@ -65,7 +65,7 @@ impl Selection<'_> {
             units.extend(self.text(value, raw, role, || path.into()));
         } else if let Some(parts) = value.as_array()
             && let Some(raw) = raw
-            && let Ok(blocks) = serde_json::from_str::<Vec<RawBlock<'a>>>(raw.get())
+            && let Some(blocks) = RawBlock::read_array(raw, self.expired)
         {
             if parts
                 .iter()
@@ -90,14 +90,11 @@ impl Selection<'_> {
 pub(super) fn chat_roles<'a>(
     format: AdapterFormat,
     baseline: &'a Value,
-    payload: &'a [u8],
+    raw: &RawChat<'a>,
     selection: &Selection<'_>,
     units: &mut Vec<Eligible<'a>>,
 ) {
     let Some(messages) = baseline["messages"].as_array() else {
-        return;
-    };
-    let Ok(raw) = serde_json::from_slice::<RawChat<'a>>(payload) else {
         return;
     };
     let roles = selection.compression.role_policy;
@@ -115,7 +112,7 @@ pub(super) fn chat_roles<'a>(
         message["role"] == "user"
             && result_text_parts(&message["content"], "text").any(|(_, text)| text.is_some())
     });
-    for (index, (message, wire)) in messages.iter().zip(raw.messages).enumerate() {
+    for (index, (message, wire)) in messages.iter().zip(&raw.messages).enumerate() {
         if (selection.expired)() {
             return;
         }
