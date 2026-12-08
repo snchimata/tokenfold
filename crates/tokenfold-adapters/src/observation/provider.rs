@@ -56,6 +56,7 @@ pub(super) fn responses_units<'a>(
     baseline: &'a Value,
     payload: &'a str,
     policy: &ObservationPolicy,
+    frozen: usize,
     skip: &dyn Fn(&str) -> bool,
     expired: &dyn Fn() -> bool,
 ) -> Vec<Eligible<'a>> {
@@ -122,6 +123,7 @@ pub(super) fn responses_units<'a>(
             continue;
         }
         in_call_batch = false;
+        eligible_group &= index >= frozen;
         let Some(id) = item["call_id"].as_str().filter(|id| !id.is_empty()) else {
             return Vec::new();
         };
@@ -224,7 +226,7 @@ pub(super) fn responses_role_units<'a>(
         return;
     };
     let roles = selection.compression.role_policy;
-    if roles.compress_system {
+    if roles.compress_system && roles.frozen_prefix_messages == 0 {
         units.extend(selection.text(
             &baseline["instructions"],
             raw.instructions,
@@ -233,7 +235,7 @@ pub(super) fn responses_role_units<'a>(
         ));
     }
     let Some(items) = baseline["input"].as_array() else {
-        if selection.user_allowed(0, Some(0)) {
+        if roles.frozen_prefix_messages == 0 && selection.user_allowed(0, Some(0)) {
             units.extend(selection.text(&baseline["input"], raw.input, "user", || "/input".into()));
         }
         return;
@@ -253,7 +255,7 @@ pub(super) fn responses_role_units<'a>(
         if (selection.expired)() {
             return;
         }
-        if !responses_message(item) {
+        if index < roles.frozen_prefix_messages || !responses_message(item) {
             continue;
         }
         let role = match item["role"].as_str() {
@@ -355,9 +357,16 @@ pub(super) fn gemini_units<'a>(
     baseline: &'a Value,
     payload: &'a str,
     policy: &ObservationPolicy,
+    frozen: usize,
     skip: &dyn Fn(&str) -> bool,
     expired: &dyn Fn() -> bool,
 ) -> Vec<Eligible<'a>> {
+    if baseline["contents"]
+        .as_array()
+        .is_some_and(|turns| turns.len() <= frozen)
+    {
+        return Vec::new();
+    }
     gemini_latest_exchange(baseline, payload, policy, skip, expired).unwrap_or_default()
 }
 
@@ -446,6 +455,7 @@ pub(super) fn gemini_result_contents(body: &[u8], expired: &dyn Fn() -> bool) ->
         &baseline,
         body,
         &ObservationPolicy::default(),
+        0,
         &|_| false,
         expired,
     )
@@ -502,6 +512,7 @@ pub(super) fn gemini_role_units<'a>(
         }
     };
     if selection.compression.role_policy.compress_system
+        && selection.compression.role_policy.frozen_prefix_messages == 0
         && let Some(system) = raw.system_instruction
     {
         role_texts(
@@ -525,7 +536,10 @@ pub(super) fn gemini_role_units<'a>(
         if (selection.expired)() {
             return;
         }
-        if is_user(turn) && selection.user_allowed(index, latest) {
+        if index >= selection.compression.role_policy.frozen_prefix_messages
+            && is_user(turn)
+            && selection.user_allowed(index, latest)
+        {
             role_texts(turn, wire, "user", &format!("/contents/{index}"), units);
         }
     }

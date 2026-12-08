@@ -697,7 +697,17 @@ fn build_policy(
         return Err("keep_ratio and preserve_paths require reversible fidelity".into());
     }
     let keep_ratio = keep_ratio.or(config.default_keep_ratio);
-    let mut builder = compression_builder(config, preset, target).fidelity(fidelity);
+    let mut roles = config.role_policy;
+    if let Some(value) = value.get("frozen_prefix_messages") {
+        let requested = value
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or("frozen_prefix_messages must be a nonnegative integer")?;
+        roles.frozen_prefix_messages = roles.frozen_prefix_messages.max(requested);
+    }
+    let mut builder = compression_builder(config, preset, target)
+        .fidelity(fidelity)
+        .role_policy(roles);
     if let Some(value) = value.get("representation") {
         let representation = serde_json::from_value::<Representation>(value.clone())
             .map_err(|_| "representation must be json or folded")?;

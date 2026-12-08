@@ -98,7 +98,10 @@ pub(super) fn chat_roles<'a>(
         return;
     };
     let roles = selection.compression.role_policy;
-    if format == AdapterFormat::AnthropicMessages && roles.compress_system {
+    if format == AdapterFormat::AnthropicMessages
+        && roles.compress_system
+        && roles.frozen_prefix_messages == 0
+    {
         selection.content(
             &baseline["system"],
             raw.system,
@@ -115,6 +118,9 @@ pub(super) fn chat_roles<'a>(
     for (index, (message, wire)) in messages.iter().zip(&raw.messages).enumerate() {
         if (selection.expired)() {
             return;
+        }
+        if index < roles.frozen_prefix_messages {
+            continue;
         }
         let role = match message["role"].as_str() {
             Some("user") if selection.user_allowed(index, latest) => "user",

@@ -453,9 +453,10 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
         (
             args.observation_ledger_path.is_some()
                 && !args.observations
-                && args.fidelity != "reversible",
+                && args.fidelity != "reversible"
+                && file.policy.role_policy.frozen_prefix_messages == 0,
             "observation_ledger_path",
-            "--observation-ledger-path requires --observations or --fidelity reversible",
+            "--observation-ledger-path requires --observations, --fidelity reversible, or a frozen prefix",
         ),
     ] {
         if invalid {

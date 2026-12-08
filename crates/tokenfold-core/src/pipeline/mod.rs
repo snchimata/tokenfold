@@ -905,7 +905,13 @@ fn apply_transforms(
     // Protected content is computed against the POST-redaction view: redaction may
     // legitimately alter protected content that itself contained a secret, so later
     // transforms are held to "survives redaction", not "survives the original bytes".
-    let provider_baseline = matches!(path, CompressionPath::ProviderBaseline(_));
+    // Core has no provider wire spans; only the adapter can rewrite outside a frozen prefix.
+    let provider_baseline = matches!(path, CompressionPath::ProviderBaseline(_))
+        || (policy.role_policy.frozen_prefix_messages != 0
+            && matches!(
+                input.format,
+                InputFormat::OpenAiJson | InputFormat::AnthropicJson
+            ));
     let protected = if preserve_output {
         Vec::new()
     } else {

@@ -272,7 +272,8 @@ pub fn compress_local(
     route: &'static str,
 ) -> Result<CompressionOutput, TokenFoldError> {
     let roles = compression.role_policy;
-    if !roles.compress_system && !roles.compress_user_messages {
+    if !roles.compress_system && !roles.compress_user_messages && roles.frozen_prefix_messages == 0
+    {
         return tokenfold_core::compress(input, compression);
     }
     let start = Instant::now();
@@ -743,6 +744,7 @@ fn prepare_provider_request(
         return Err(ProviderError::NotJson);
     }
     let inject_tool = forwarding.is_some()
+        && policy.role_policy.frozen_prefix_messages == 0
         && policy.pruning.is_some()
         && wire.get("tools").is_none_or(Value::is_array)
         && !catalog_declares_retrieve(&wire)
@@ -1197,6 +1199,7 @@ fn observe_since(
     };
     let role_units =
         compression.role_policy.compress_system || compression.role_policy.compress_user_messages;
+    let frozen = compression.role_policy.frozen_prefix_messages;
     let Ok(raw_wire) = std::str::from_utf8(payload) else {
         return Ok(keep(Disposition::NotAChatRequest));
     };
@@ -1210,10 +1213,10 @@ fn observe_since(
             {
                 return Ok(keep(Disposition::NotAChatRequest));
             }
-            provider::responses_units(&baseline, raw_wire, policy, &skip, &expired)
+            provider::responses_units(&baseline, raw_wire, policy, frozen, &skip, &expired)
         }
         AdapterFormat::GeminiGenerateContent => {
-            provider::gemini_units(&baseline, raw_wire, policy, &skip, &expired)
+            provider::gemini_units(&baseline, raw_wire, policy, frozen, &skip, &expired)
         }
         _ => {
             let Some(messages) = baseline.get("messages").and_then(Value::as_array) else {
@@ -1229,9 +1232,9 @@ fn observe_since(
                 }));
             };
             let units = if format == AdapterFormat::AnthropicMessages {
-                anthropic_eligible_results(messages, &raw, policy, &skip, &expired)
+                anthropic_eligible_results(messages, &raw, policy, frozen, &skip, &expired)
             } else {
-                eligible_results(messages, &raw, policy, &skip, &expired)
+                eligible_results(messages, &raw, policy, frozen, &skip, &expired)
             };
             chat_raw = Some(raw);
             units
@@ -1479,6 +1482,7 @@ fn eligible_results<'a>(
     messages: &'a [Value],
     raw: &RawChat<'a>,
     policy: &ObservationPolicy,
+    frozen: usize,
     skip: &dyn Fn(&str) -> bool,
     expired: &dyn Fn() -> bool,
 ) -> Vec<Eligible<'a>> {
@@ -1494,6 +1498,11 @@ fn eligible_results<'a>(
             continue;
         }
         let (group, next) = result_group(messages, index);
+        if index < frozen {
+            // A parallel result batch that crosses the boundary must remain intact.
+            index = next;
+            continue;
+        }
         // Compare every position. Filtering out absent IDs would turn a malformed or
         // orphaned exchange into an apparently complete batch.
         let Some(calls) = preceding_tool_calls(messages, index).filter(|calls| {
@@ -1544,6 +1553,7 @@ fn anthropic_eligible_results<'a>(
     messages: &'a [Value],
     raw: &RawChat<'a>,
     policy: &ObservationPolicy,
+    frozen: usize,
     skip: &dyn Fn(&str) -> bool,
     expired: &dyn Fn() -> bool,
 ) -> Vec<Eligible<'a>> {
@@ -1552,7 +1562,9 @@ fn anthropic_eligible_results<'a>(
         if expired() {
             return Vec::new();
         }
-        if let Some(group) = anthropic_group(pair, wire, index + 1, policy, skip, expired) {
+        if index + 1 >= frozen
+            && let Some(group) = anthropic_group(pair, wire, index + 1, policy, skip, expired)
+        {
             eligible.extend(group);
         }
     }
@@ -2108,7 +2120,7 @@ mod tests {
             min_content_tokens: 0,
         };
         let polls = std::cell::Cell::new(0);
-        let units = provider::responses_units(&parsed, &body, &active, &|_| false, &|| {
+        let units = provider::responses_units(&parsed, &body, &active, 0, &|_| false, &|| {
             polls.set(polls.get() + 1);
             polls.get() >= 12
         });
@@ -2443,6 +2455,7 @@ mod tests {
                     .role_policy(tokenfold_core::budget::RolePolicy {
                         compress_system: allow_system,
                         compress_user_messages: allow_user,
+                        ..Default::default()
                     })
                     .build()
                     .unwrap();
@@ -2506,6 +2519,7 @@ mod tests {
                 .role_policy(tokenfold_core::budget::RolePolicy {
                     compress_user_messages: true,
                     compress_system: false,
+                    ..Default::default()
                 })
                 .build()
                 .unwrap();
@@ -2531,6 +2545,7 @@ mod tests {
             .role_policy(tokenfold_core::budget::RolePolicy {
                 compress_system: true,
                 compress_user_messages: false,
+                ..Default::default()
             })
             .build()
             .unwrap();
@@ -2557,6 +2572,7 @@ mod tests {
             .role_policy(tokenfold_core::budget::RolePolicy {
                 compress_system: true,
                 compress_user_messages: false,
+                ..Default::default()
             })
             .build()
             .unwrap();
@@ -2602,6 +2618,7 @@ mod tests {
             .role_policy(tokenfold_core::budget::RolePolicy {
                 compress_system: true,
                 compress_user_messages: false,
+                ..Default::default()
             })
             .build()
             .unwrap();

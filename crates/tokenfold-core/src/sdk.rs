@@ -65,6 +65,7 @@ enum Format {
 struct PreparePolicy {
     deadline_ms: Option<u64>,
     keep_ratio: Option<f64>,
+    frozen_prefix_messages: usize,
 }
 
 #[derive(Default, Deserialize)]
@@ -225,6 +226,10 @@ fn prepare_policy(
     let mut builder = CompressionPolicy::builder()
         .fidelity(options.fidelity)
         .representation(options.representation)
+        .role_policy(crate::budget::RolePolicy {
+            frozen_prefix_messages: options.policy.frozen_prefix_messages,
+            ..Default::default()
+        })
         .require_target(options.require_target)
         .preview(mode == SupportMode::Observe);
     if let Some(target) = options.target_tokens {
@@ -232,6 +237,9 @@ fn prepare_policy(
             return Err(ErrorData::new(Code::BadOption));
         }
         builder = builder.target_tokens(target);
+    }
+    if options.policy.frozen_prefix_messages as u64 > crate::fit::MAX_SAFE_INTEGER {
+        return Err(ErrorData::new(Code::BadOption));
     }
     if let Some(deadline) = options.policy.deadline_ms {
         builder = builder.deadline_ms(deadline);

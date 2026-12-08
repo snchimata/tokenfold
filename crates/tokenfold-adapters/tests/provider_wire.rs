@@ -777,6 +777,85 @@ fn reversible_request_target_does_not_prune_earlier_turns() {
 }
 
 #[test]
+fn native_provider_freeze_keeps_wire_prefix_on_all_three_protocols() {
+    for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
+        .into_iter()
+        .zip(&FIXTURES)
+    {
+        let body = fixture.render(
+            "queue-1",
+            "queue-1",
+            &fixture.wire(r#"{ "rows" : [ 1, 2, 3, 4, 5 ] }"#),
+        );
+        let open = native_request(protocol, &body, json!({}));
+        assert_ne!(
+            open["output"], body,
+            "fixture must qualify without a freeze ({protocol})"
+        );
+        let frozen = native_request(
+            protocol,
+            &body,
+            json!({"policy":{"frozen_prefix_messages":3}}),
+        );
+        assert_eq!(frozen["output"], body, "{protocol}");
+        assert_ne!(
+            open["receipt"]["feature_digest"], frozen["receipt"]["feature_digest"],
+            "{protocol}"
+        );
+    }
+}
+
+#[test]
+fn reversible_frozen_prefix_requires_a_predeclared_retrieval_tool() {
+    use std::time::Instant;
+    use tokenfold_adapters::{observation::plan_reversible_forwarding, tools::retrieve_tool};
+    use tokenfold_core::{
+        Fidelity,
+        budget::{PruningPolicy, RolePolicy},
+    };
+
+    let fixture = &FIXTURES[0];
+    let policy = CompressionPolicy::builder()
+        .fidelity(Fidelity::Reversible)
+        .role_policy(RolePolicy {
+            frozen_prefix_messages: 1,
+            ..Default::default()
+        })
+        .representation(Representation::Json)
+        .pruning(PruningPolicy {
+            keep_ratio: Some(0.4),
+            preserve_paths: Vec::new(),
+            retrieval_store: None,
+            retrieval_namespace: None,
+        })
+        .build()
+        .unwrap();
+    let body = fixture.render(
+        "queue-1",
+        "queue-1",
+        &fixture.wire(&reversible_rows().to_string()),
+    );
+    let plan = |input: &str| {
+        plan_reversible_forwarding(fixture.format, input.as_bytes(), &policy, Instant::now())
+            .unwrap_or_else(|_| panic!("failed to plan frozen prefix"))
+    };
+    let refused = plan(&body);
+    assert!(refused.originals.is_empty() && refused.candidate.is_none());
+
+    let tool = retrieve_tool(fixture.format).unwrap();
+    let declared = catalog_prefix(&body, &format!("[ {tool} ]"));
+    let prepared = plan(&declared);
+    assert!(
+        !prepared.originals.is_empty(),
+        "fresh content still qualifies with a stable catalog"
+    );
+    let (candidate, _) = prepared.candidate.unwrap();
+    let candidate = std::str::from_utf8(&candidate).unwrap();
+    assert!(candidate.contains(&format!("[ {tool} ]")));
+    assert!(candidate.contains(&serde_json::to_string("Keep  this").unwrap()));
+}
+
+#[test]
 fn native_prepare_request_changes_only_the_explicit_tool_span_and_replays() {
     for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
         .into_iter()

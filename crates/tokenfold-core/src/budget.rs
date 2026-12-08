@@ -13,12 +13,14 @@ use crate::token_estimator::TokenEstimator;
 /// instant," not final.
 pub const MIN_LOSSY_TTL_SECONDS: u64 = 86_400;
 
-/// Opt-ins for the provider unit adapter. Neither flag authorizes changes to assistant text.
+/// Policy for the provider unit adapter. Role opt-ins never authorize changes to assistant text.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(default)]
 pub struct RolePolicy {
     pub compress_user_messages: bool,
     pub compress_system: bool,
+    /// Optional rewrites may not alter the first N provider items, even in lossless mode.
+    pub frozen_prefix_messages: usize,
 }
 
 /// Optional size gates. Zero leaves that gate disabled.

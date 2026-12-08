@@ -341,6 +341,10 @@ fn policy_view(
         ("reserve_output_tokens", json!(reserve)),
         ("compress_system", json!(roles.compress_system)),
         (
+            "frozen_prefix_messages",
+            json!(roles.frozen_prefix_messages),
+        ),
+        (
             "compress_user_messages",
             json!(roles.compress_user_messages),
         ),

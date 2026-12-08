@@ -782,6 +782,25 @@ optional rewrites. With `--observations`, the selected adapter instead rewrites
 only eligible units. Unrelated routes and look-alike paths do not enable optional
 compression. Mandatory masking remains separate from route selection.
 
+### Freeze the provider prefix
+
+Set `frozen_prefix_messages` under `[policy]` to leave the first N entries in
+`messages` (or provider `input`/`contents`) unchanged by optional rewrites.
+The default is `0`. On the proxy, a nonzero value selects provider observation
+instead of whole-body minification. A parallel result batch that crosses the
+boundary stays entirely inline. Top-level system instructions and the tool
+catalog also stay unchanged; to prune reversibly with a frozen prefix, declare
+the compatible retrieval tool before freezing it.
+
+`/v1/compress` accepts `frozen_prefix_messages` as a nonnegative integer. A
+request can raise but cannot lower the host's minimum. For byte-exact input
+formatting, use a provider envelope as `content`, rather than the `messages`
+shortcut (which accepts parsed JSON). Mandatory masking may still change a
+frozen value. The setting is an explicit boundary, not automatic cache-lineage
+detection.
+
+### Anthropic token counts
+
 Anthropic `POST /v1/messages/count_tokens` uses the matching Messages route's
 compression policy and reads the same session context. It forwards to the
 count endpoint, not the generation endpoint, and never publishes observation

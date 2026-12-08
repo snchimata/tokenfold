@@ -2940,6 +2940,79 @@ fn size_thresholds_apply_to_proxy_local_and_observation_units() {
 }
 
 #[test]
+fn frozen_host_prefix_keeps_full_parallel_batch_on_forward_and_local_routes() {
+    use serde_json::{Value, json};
+
+    let config = unique_temp_path("proxy_frozen_prefix").with_extension("toml");
+    std::fs::write(
+        &config,
+        "[policy]\nfrozen_prefix_messages = 3\ncompress_system = true\n",
+    )
+    .unwrap();
+    let (upstream, received) = spawn_echo_upstream();
+    let proxy = ProxyProcess::start(
+        &format!("http://{upstream}"),
+        &["--config", config.to_str().unwrap(), "--workers", "1"],
+    );
+    std::fs::remove_file(config).unwrap();
+    let payload = r#"{
+      "model":"gpt-4o",
+      "messages": [
+        { "role" : "system", "content": "{ \"cached\": [ 1, 2, 3 ] }" },
+        { "role" : "assistant", "tool_calls": [
+          {"id":"old-a","type":"function","function":{"name":"queue","arguments":"{ \"x\": 1e+02 }"}},
+          {"id":"old-b","type":"function","function":{"name":"queue","arguments":"{}"}} ] },
+        { "role" : "tool", "tool_call_id":"old-a", "content":"{ \"old\": [ 1, 2, 3 ] }" },
+        { "role" : "tool", "tool_call_id":"old-b", "content":"{ \"other\": [ 4, 5, 6 ] }" },
+        { "role" : "assistant", "tool_calls":[{"id":"fresh","type":"function","function":{"name":"queue","arguments":"{}"}}] },
+        { "role" : "tool", "tool_call_id":"fresh", "content":"{ \"fresh\": [ 22, 44, 66 ] }" }
+      ]
+    }"#;
+    let expected = payload.replace(
+        r#"{ \"fresh\": [ 22, 44, 66 ] }"#,
+        r#"{\"fresh\":[22,44,66]}"#,
+    );
+    let response = ureq::post(proxy.url("/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .send(payload.as_bytes())
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(
+        received.lock().unwrap().as_slice() == expected.as_bytes(),
+        "only the fresh result may change"
+    );
+
+    let response = ureq::post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .send(
+            json!({"content":payload,"format":"openai_json","frozen_prefix_messages":1})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    let reply: Value = serde_json::from_str(&body_text(response)).unwrap();
+    assert_eq!(reply["content"], expected);
+    assert_eq!(reply["report"]["units"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["report"]["units"][0]["path"], "/messages/5/content");
+
+    let secret = "sk-proj-synthetic_frozen_prefix_never_a_key";
+    let with_secret = payload.replace("cached", secret);
+    let response = ureq::post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .send(
+            json!({"content":with_secret,"format":"openai_json"})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    let masked: Value = serde_json::from_str(&body_text(response)).unwrap();
+    assert_eq!(
+        masked["content"],
+        expected.replace("cached", "[REDACTED:api_key]")
+    );
+}
+
+#[test]
 fn role_opt_ins_use_host_settings_on_the_existing_observation_route() {
     let config = unique_temp_path("proxy_role_opt_ins").with_extension("toml");
     std::fs::write(

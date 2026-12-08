@@ -79,6 +79,8 @@ pub struct FeatureSettings {
     pub preserve_latest_user_message: bool,
     pub compress_system: bool,
     pub compress_user_messages: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frozen_prefix_messages: Option<usize>,
     pub store_originals: bool,
     pub keep_ratio: Option<f64>,
 }
@@ -105,6 +107,7 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
         preserve_latest_user_message: policy.preserve_latest_user_message,
         compress_system: policy.role_policy.compress_system,
         compress_user_messages: policy.role_policy.compress_user_messages,
+        frozen_prefix_messages: Some(policy.role_policy.frozen_prefix_messages).filter(|&n| n != 0),
         store_originals: policy.store_originals,
         keep_ratio: policy.pruning_enabled().then_some(policy.lossy_ratio),
     };
