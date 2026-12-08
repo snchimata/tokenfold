@@ -267,12 +267,25 @@ impl UnitReceipts {
 /// Local reporting surfaces opt in through trusted host policy. Keep the legacy pipeline
 /// for defaults and non-provider formats; this never enables an upstream route.
 pub fn compress_local(
-    mut input: CompressionInput,
+    input: CompressionInput,
     compression: &CompressionPolicy,
     route: &'static str,
 ) -> Result<CompressionOutput, TokenFoldError> {
+    compress_local_in_session(input, compression, route, None)
+}
+
+/// Apply the local provider adapter, optionally recording verified output for explicit replay.
+pub fn compress_local_in_session(
+    mut input: CompressionInput,
+    compression: &CompressionPolicy,
+    route: &'static str,
+    session: Option<(&SessionLedger, &str)>,
+) -> Result<CompressionOutput, TokenFoldError> {
     let roles = compression.role_policy;
-    if !roles.compress_system && !roles.compress_user_messages && roles.frozen_prefix_messages == 0
+    if session.is_none()
+        && !roles.compress_system
+        && !roles.compress_user_messages
+        && roles.frozen_prefix_messages == 0
     {
         return tokenfold_core::compress(input, compression);
     }
@@ -283,6 +296,18 @@ pub fn compress_local(
         input.format
     };
     let format = match input_format {
+        InputFormat::OpenAiJson
+            if std::str::from_utf8(&input.bytes)
+                .ok()
+                .and_then(|text| {
+                    wire::object(text, ["messages", "input"], &|| {
+                        deadline_elapsed(compression, start)
+                    })
+                })
+                .is_some_and(|[messages, input]| messages.is_none() && input.is_some()) =>
+        {
+            AdapterFormat::OpenAiResponses
+        }
         InputFormat::OpenAiJson => AdapterFormat::OpenAiChat,
         InputFormat::AnthropicJson => AdapterFormat::AnthropicMessages,
         _ => return tokenfold_core::compress(input, compression),
@@ -313,6 +338,10 @@ pub fn compress_local(
     unit_policy.target_tokens = None;
     unit_policy.require_target = false;
     unit_policy.reserve_output_tokens = 0;
+    // Local HTTP sessions have no hard target. A Rust caller with a separate hard
+    // publication gate must not record an observation that gate could still refuse.
+    let session = session.filter(|_| !compression.require_target);
+    let commits_session = session.is_some() && !unit_policy.is_preview();
     let (observation, candidate_tokens) = observe_since(
         format,
         &output.bytes,
@@ -321,7 +350,7 @@ pub fn compress_local(
             min_content_tokens: 0,
         },
         &unit_policy,
-        None,
+        session.map(|(ledger, id)| (ledger, Some(id))),
         ObservationScope {
             start,
             receipts: &mut receipts,
@@ -331,7 +360,11 @@ pub fn compress_local(
             sdk: None,
         },
     )?;
-    if let Some(tokens) = candidate_tokens.filter(|_| !deadline_elapsed(compression, start)) {
+    // observe_since already checked the deadline before a successful session
+    // commit. Rolling back its bytes after that point would commit unsent history.
+    if let Some(tokens) =
+        candidate_tokens.filter(|_| commits_session || !deadline_elapsed(compression, start))
+    {
         pipeline::commit_provider_candidate(&mut output, observation.bytes, tokens);
     } else {
         receipts.revert();

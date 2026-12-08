@@ -539,6 +539,7 @@ fn run_compress(
 ) -> Result<(Value, CompressionReport), (u16, String)> {
     let invalid_request = |message| (422, message);
     let bypassed = client_bypass(headers).map_err(|message| (400, message))?;
+    let session = local_session_id(headers, value)?;
     let (input, from_messages) = build_input(value).map_err(invalid_request)?;
     let policy = build_policy(config, headers, value).map_err(invalid_request)?;
     let attempt = recover_compression(config, || {
@@ -549,7 +550,12 @@ fn run_compress(
         {
             tokenfold_core::pipeline::compress_invalid_json(input, &policy, "proxy_compress")
         } else {
-            tokenfold_adapters::observation::compress_local(input, &policy, "/v1/compress")
+            tokenfold_adapters::observation::compress_local_in_session(
+                input,
+                &policy,
+                "/v1/compress",
+                session.map(|id| (&config.sessions, id)),
+            )
         }
     });
     let mut output = match attempt {
@@ -594,6 +600,37 @@ fn run_compress(
         let content = String::from_utf8_lossy(&output.bytes).into_owned();
         Ok((json!({"content": content, "report": output.report}), report))
     }
+}
+
+fn local_session_id<'a>(
+    headers: &'a [Header],
+    body: &'a Value,
+) -> Result<Option<&'a str>, (u16, String)> {
+    let header = single_policy_header(headers, "X-TokenFold-Session-Id")
+        .map_err(|message| (400, message))?
+        .map(str::trim);
+    let field = body
+        .get("session_id")
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::trim)
+                .ok_or_else(|| (422, "session_id must be a string".into()))
+        })
+        .transpose()?;
+    if let (Some(header), Some(field)) = (header, field)
+        && header != field
+    {
+        return Err((
+            400,
+            "session_id conflicts with X-TokenFold-Session-Id".into(),
+        ));
+    }
+    let id = field.or(header);
+    if id.is_some_and(|id| id.is_empty() || id.len() > 4096 || id.chars().any(char::is_control)) {
+        return Err((422, "invalid session_id".into()));
+    }
+    Ok(id)
 }
 
 /// Same `content`/`messages` shape as the MCP `tokenfold_compress` tool — exactly one of the two

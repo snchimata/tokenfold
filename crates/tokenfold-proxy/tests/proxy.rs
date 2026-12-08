@@ -1542,6 +1542,156 @@ fn reversible_provider_inputs(
 }
 
 #[test]
+fn local_provider_session_replays_verified_output_after_restart() {
+    use serde_json::{Value, json};
+
+    let root = unique_temp_path("durable-local-session");
+    let path = root.join("ledger.json");
+    let args = [
+        "--workers",
+        "1",
+        "--observations",
+        "--observation-ledger-path",
+        path.to_str().unwrap(),
+    ];
+    let mut input = chat_with_one_tool_result();
+    input["model"] = "gpt-4o".into();
+    let raw_unit: Value =
+        serde_json::from_str(input["messages"][2]["content"].as_str().unwrap()).unwrap();
+    let pretty_unit = serde_json::to_string_pretty(&raw_unit).unwrap();
+    input["messages"][2]["content"] = pretty_unit.clone().into();
+    let raw = input.to_string();
+    let session = "private-local-replay-session";
+    let post = |proxy: &ProxyProcess, arguments: Value, session_header: Option<&str>| -> Value {
+        let mut request =
+            ureq::post(proxy.url("/v1/compress")).header("Content-Type", "application/json");
+        if let Some(id) = session_header {
+            request = request.header("X-TokenFold-Session-Id", id);
+        }
+        serde_json::from_str(&body_text(
+            request.send(arguments.to_string().as_bytes()).unwrap(),
+        ))
+        .unwrap()
+    };
+    let first = ProxyProcess::start("http://127.0.0.1:1", &args);
+    let initial = post(
+        &first,
+        json!({"content":raw,"format":"openai_json","session_id":session}),
+        None,
+    );
+    let compact = raw.replace(
+        &serde_json::to_string(&pretty_unit).unwrap(),
+        &serde_json::to_string(&raw_unit.to_string()).unwrap(),
+    );
+    assert_eq!(
+        initial["content"], compact,
+        "local session must emit only the verified unit patch"
+    );
+    let snapshot = std::fs::read_to_string(&path).unwrap();
+    assert!(!snapshot.contains(session) && !snapshot.contains("queue.status"));
+    drop(first);
+
+    // Persistence also works when only the local endpoint uses observations.
+    let second = ProxyProcess::start(
+        "http://127.0.0.1:1",
+        &[
+            "--workers",
+            "1",
+            "--observation-ledger-path",
+            path.to_str().unwrap(),
+        ],
+    );
+    let replay = post(
+        &second,
+        json!({"content":compact,"format":"openai_json","representation":"folded"}),
+        Some(session),
+    );
+    assert_eq!(
+        replay["content"], compact,
+        "a new representation must not refold the same session's committed bytes"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        snapshot,
+        "a read-only replay must not renew the snapshot"
+    );
+    let bypass = ureq::post(second.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .header("X-TokenFold-Mode", "passthrough")
+        .send(
+            json!({"content":raw,"format":"openai_json","session_id":"bypassed"})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    let bypass: Value = serde_json::from_str(&body_text(bypass)).unwrap();
+    assert_eq!(bypass["content"], raw);
+
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    for (id, expected_status) in [
+        (json!(17), 422),
+        (json!("   "), 422),
+        (json!("mismatched-id"), 400),
+    ] {
+        let mut req = client
+            .post(second.url("/v1/compress"))
+            .header("Content-Type", "application/json");
+        if expected_status == 400 {
+            req = req.header("X-TokenFold-Session-Id", session);
+        }
+        let refused = req
+            .send(
+                json!({"content":raw,"format":"openai_json","session_id":id})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        assert_eq!(refused.status(), expected_status);
+        assert!(!body_text(refused).contains(session));
+    }
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        snapshot,
+        "bypass or invalid session made a commitment"
+    );
+
+    let independent = post(
+        &second,
+        json!({"content":compact,"format":"openai_json","representation":"folded","session_id":"other-dialog"}),
+        None,
+    );
+    assert_ne!(
+        independent["content"], compact,
+        "the control session must still be able to fold the result"
+    );
+    let mut next: Value = serde_json::from_str(&compact).unwrap();
+    next["messages"].as_array_mut().unwrap().extend([
+        json!({"role":"assistant","tool_calls":[{"id":"next","type":"function","function":{"name":"queue","arguments":"{}"}}]}),
+        json!({"role":"tool","tool_call_id":"next","content":pretty_unit}),
+    ]);
+    let fresh = post(
+        &second,
+        json!({"content":next.to_string(),"format":"openai_json","representation":"folded","session_id":session}),
+        Some(session),
+    );
+    let fresh: Value = serde_json::from_str(fresh["content"].as_str().unwrap()).unwrap();
+    assert_eq!(fresh["messages"][2], next["messages"][2]);
+    assert_ne!(
+        fresh["messages"][4]["content"],
+        next["messages"][4]["content"]
+    );
+    drop(second);
+    assert_eq!(
+        root.canonicalize().unwrap().parent(),
+        Some(std::env::temp_dir().canonicalize().unwrap().as_path())
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn reversible_forwarding_stores_exact_rows_before_sending_markers_and_tool() {
     use tokenfold_core::retrieval_store::{
         RetrievalOutcome, RetrievalStore, RetrievalStrategy, RetrievedOriginal,

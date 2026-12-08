@@ -450,14 +450,6 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
             "allow_unauthenticated_bind",
             "--allow-unauthenticated-bind requires --allow-non-loopback-bind",
         ),
-        (
-            args.observation_ledger_path.is_some()
-                && !args.observations
-                && args.fidelity != "reversible"
-                && file.policy.role_policy.frozen_prefix_messages == 0,
-            "observation_ledger_path",
-            "--observation-ledger-path requires --observations, --fidelity reversible, or a frozen prefix",
-        ),
     ] {
         if invalid {
             return Err(if sources.get(id) == Some(&ProxySource::Flag) {

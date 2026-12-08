@@ -837,10 +837,28 @@ alone does not prove that the client can execute it or access the same store.
 Replayed tool results containing retrieval references, and results answering
 the retrieval tool itself, are kept byte-for-byte by the observation adapter.
 
+### Local compression sessions
+
+Set `session_id` in a `/v1/compress` JSON request, or use
+`X-TokenFold-Session-Id`. If you send both, they must match. Use a distinct ID
+for each conversation. A session selects the observation adapter for provider
+payloads. Generic data remains stateless; bypassed and rejected calls do not
+make commitments. The forwarding `--observe` flag does not change local
+compression calls.
+
+Replay the returned provider bytes under the same session ID. Already
+committed tool results and approved role replacements stay byte-for-byte as
+supplied, even if a later request changes representation. New results can
+still be compressed. The ledger does not reconstruct a caller-edited prefix,
+and unknown, expired or evicted sessions have no replay guarantee. Combine
+this with `frozen_prefix_messages` when the caller knows the prefix boundary.
+
 ### Restart-safe observation commitments
 
-`tokenfold-proxy --observations --observation-ledger-path <host-owned-file>` opts into
-restart-safe observation idempotence. The default remains in-memory. The snapshot contains
+Set `--observation-ledger-path <host-owned-file>` to retain explicit session
+commitments across restarts. `--observations` is only needed to opt into upstream
+lossless observation forwarding, not to use local compression sessions. The
+default remains in-memory. The snapshot contains
 only SHA-256 session/content fingerprints and expiry metadata, never raw session IDs or
 observation text. The host must protect this file and its directory with service-account
 permissions. One proxy owns an OS file lock for its lifetime; simultaneous owners refuse
