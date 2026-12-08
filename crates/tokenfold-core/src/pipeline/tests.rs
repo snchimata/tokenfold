@@ -3,6 +3,91 @@ use crate::budget::{CompressionPolicy, SizeThresholds};
 use crate::token_estimator::ByteHeuristicEstimator;
 
 #[test]
+fn mandatory_redaction_preserves_unrelated_invalid_utf8() {
+    let estimator = configured_estimator();
+    for deadline in [None, Some(0)] {
+        let mut policy = CompressionPolicy::builder();
+        if let Some(ms) = deadline {
+            policy = policy.deadline_ms(ms);
+        }
+        let policy = policy.build().unwrap();
+        for format in [InputFormat::PlainText, InputFormat::CommandOutput] {
+            for (raw, expected) in [
+                (&b"part\xff\n\xf0\x9f"[..], &b"part\xff\n\xf0\x9f"[..]),
+                (
+                    &b"part\xff sk-proj-ALPHA2_FIXTURE_1234567890\n\xf0\x9f"[..],
+                    &b"part\xff [REDACTED:api_key]\n\xf0\x9f"[..],
+                ),
+            ] {
+                let output = compress_with_estimator(
+                    CompressionInput {
+                        format,
+                        bytes: raw.to_vec(),
+                    },
+                    &policy,
+                    estimator,
+                )
+                .unwrap();
+                assert_eq!(output.bytes, expected, "{format:?}, {deadline:?}");
+                assert!(output.bytes.len() <= raw.len());
+                assert_eq!(output.report.original_tokens, estimator.count_bytes(raw));
+                assert_eq!(
+                    output.report.compressed_tokens,
+                    estimator.count_bytes(expected)
+                );
+                assert!(output.report.compressed_tokens <= output.report.original_tokens);
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "tiktoken")]
+fn optional_compression_is_never_larger_on_seeded_inputs() {
+    let estimator = configured_estimator();
+    assert!(estimator.info().is_exact);
+    let mut seed = 7u32;
+    let mut compressed = 0;
+    for case in 0..24 {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let label = ["résumé", "起動", "🚀", "server-ready"][case % 4];
+        let rows: Vec<_> = (0..(seed % 8 + 1))
+            .map(|id| serde_json::json!({"id": id, "label": label, "state": "ready"}))
+            .collect();
+        let rows = serde_json::to_string_pretty(&rows).unwrap();
+        let chat = format!(
+            r#"{{ "model": "gpt-4o", "messages": [{{ "role": "user", "content": "{label}" }}], "metadata": {rows} }}"#
+        );
+        let log =
+            format!("INF worker status={label} request={seed}\n").repeat((seed % 17 + 1) as usize);
+        for preset in [Preset::Conservative, Preset::Balanced, Preset::Aggressive] {
+            let policy = CompressionPolicy::builder().preset(preset).build().unwrap();
+            for input in [
+                CompressionInput::json(rows.as_bytes()),
+                CompressionInput::openai_json(chat.as_bytes()),
+                CompressionInput::command_output(log.as_bytes()),
+                CompressionInput::plain_text(label.as_bytes()),
+            ] {
+                let context = (seed, input.format, preset);
+                let size = input.bytes.len();
+                let before = estimator.count_bytes(&input.bytes);
+                let output = compress_with_estimator(input, &policy, estimator).unwrap();
+                let after = estimator.count_bytes(&output.bytes);
+                assert_eq!(output.report.original_tokens, before, "{context:?}");
+                assert_eq!(output.report.compressed_tokens, after, "{context:?}");
+                assert!(after <= before, "{context:?}: {after} > {before} tokens");
+                assert!(output.bytes.len() <= size, "{context:?}: output grew");
+                compressed += usize::from(after < before);
+            }
+        }
+    }
+    assert!(
+        compressed > 0,
+        "generated corpus must exercise accepted transforms"
+    );
+}
+
+#[test]
 fn size_thresholds_gate_the_uncompressed_unit_inclusively() {
     let raw = br#"{ "items": [1, 2] }"#;
     let estimator = ByteHeuristicEstimator;

@@ -610,7 +610,7 @@ fn apply_transforms(
             transforms::redaction::redact_preserving_bytes(&input.bytes)
         }
         _ if policy.deadline_ms.is_some() => redact_safe_baseline(&input.bytes)?,
-        _ => transforms::redaction::redact(&input.bytes),
+        _ => transforms::redaction::redact_preserving_bytes(&input.bytes),
     };
     let tokens_after = estimator.count_bytes(&outcome.bytes);
     warnings.push(Warning {
