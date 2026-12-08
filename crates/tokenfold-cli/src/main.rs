@@ -1,3 +1,4 @@
+mod agent_config;
 mod args;
 mod config;
 mod diff;
@@ -219,8 +220,11 @@ enum Command {
     /// Remove a durable agent/host integration.
     #[command(hide = true)]
     Uninit {
+        #[arg(long, required_unless_present = "all", conflicts_with = "all")]
+        agent: Option<String>,
+        /// Remove supported integrations owned by Tokenfold in this project.
         #[arg(long)]
-        agent: String,
+        all: bool,
     },
     /// Verify estimator availability, config validity, and host integration status.
     #[command(hide = true)]
@@ -529,7 +533,9 @@ fn main() {
         ),
         Command::Benchmark { fixtures, format } => cmd_benchmark(&global, fixtures, format),
         Command::Init { agent, dry_run } => cmd_init(&global, agent, dry_run),
-        Command::Uninit { agent } => cmd_uninit(&global, agent),
+        Command::Uninit { agent, .. } => {
+            cmd_uninit(&global, agent.unwrap_or_else(|| "claude-code".into()))
+        }
         Command::Doctor { agent } => cmd_doctor(&global, agent),
         Command::Retrieve {
             reference,
@@ -2050,28 +2056,7 @@ fn cmd_init(global: &GlobalFlags, agent: String, dry_run: bool) -> Result<i32, T
         return unsupported_agent(global, &agent, dry_run, false);
     }
     let path = std::env::current_dir()?.join(".mcp.json");
-    let mut config = read_mcp_config(&path)?;
-    let root = config.as_object_mut().ok_or_else(|| {
-        TokenFoldError::InternalError("validated MCP config stopped being an object".to_string())
-    })?;
-    root.entry("mcpServers")
-        .or_insert_with(|| serde_json::json!({}));
-    let servers = config["mcpServers"].as_object_mut().ok_or_else(|| {
-        TokenFoldError::ConfigError(format!(
-            "{}: mcpServers must be a JSON object",
-            path.display()
-        ))
-    })?;
-    servers.insert(
-        "tokenfold".to_string(),
-        serde_json::json!({"command": "tokenfold", "args": ["mcp", "serve"], "env": {}}),
-    );
-    if !dry_run {
-        let bytes = serde_json::to_vec_pretty(&config).map_err(|e| {
-            TokenFoldError::InternalError(format!("failed to serialize MCP config: {e}"))
-        })?;
-        std::fs::write(&path, bytes)?;
-    }
+    let changed = agent_config::install(&path, dry_run)?;
     let message = if dry_run {
         format!("would configure tokenfold in {}", path.display())
     } else {
@@ -2080,10 +2065,13 @@ fn cmd_init(global: &GlobalFlags, agent: String, dry_run: bool) -> Result<i32, T
     if global.json {
         println!(
             "{}",
-            serde_json::json!({ "agent": agent, "supported": true, "dry_run": dry_run, "path": path, "message": message })
+            serde_json::json!({ "agent": agent, "supported": true, "dry_run": dry_run, "path": path, "message": message, "changes": if changed { &["+ mcpServers.tokenfold"][..] } else { &[] } })
         );
     } else {
         println!("{message}");
+        if dry_run && changed {
+            println!("+ mcpServers.tokenfold");
+        }
     }
     Ok(0)
 }
@@ -2093,18 +2081,7 @@ fn cmd_uninit(global: &GlobalFlags, agent: String) -> Result<i32, TokenFoldError
         return unsupported_agent(global, &agent, false, true);
     }
     let path = std::env::current_dir()?.join(".mcp.json");
-    let mut config = read_mcp_config(&path)?;
-    let removed = config
-        .get_mut("mcpServers")
-        .and_then(serde_json::Value::as_object_mut)
-        .and_then(|servers| servers.remove("tokenfold"))
-        .is_some();
-    if removed {
-        let bytes = serde_json::to_vec_pretty(&config).map_err(|e| {
-            TokenFoldError::InternalError(format!("failed to serialize MCP config: {e}"))
-        })?;
-        std::fs::write(&path, bytes)?;
-    }
+    let removed = agent_config::uninstall(&path)?;
     let message = if removed {
         format!("removed tokenfold from {}", path.display())
     } else {
@@ -2119,23 +2096,6 @@ fn cmd_uninit(global: &GlobalFlags, agent: String) -> Result<i32, TokenFoldError
         println!("{message}");
     }
     Ok(0)
-}
-
-fn read_mcp_config(path: &Path) -> Result<serde_json::Value, TokenFoldError> {
-    if !path.exists() {
-        return Ok(serde_json::json!({}));
-    }
-    let bytes = std::fs::read(path)?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
-        TokenFoldError::ConfigError(format!("invalid MCP config at {}: {e}", path.display()))
-    })?;
-    if !value.is_object() {
-        return Err(TokenFoldError::ConfigError(format!(
-            "invalid MCP config at {}: root must be a JSON object",
-            path.display()
-        )));
-    }
-    Ok(value)
 }
 
 fn unsupported_agent(
@@ -2178,9 +2138,7 @@ fn cmd_doctor(global: &GlobalFlags, agent: Option<String>) -> Result<i32, TokenF
         let configured = supported
             && path
                 .as_ref()
-                .and_then(|path| read_mcp_config(path).ok())
-                .and_then(|value| value.pointer("/mcpServers/tokenfold").cloned())
-                .is_some();
+                .is_some_and(|path| agent_config::is_configured(path).unwrap_or(false));
         serde_json::json!({
             "name": name,
             "supported": supported,

@@ -1264,14 +1264,12 @@ fn init_with_no_supported_host_is_a_clear_non_success() {
 fn init_and_uninit_claude_code_merge_project_mcp_config() {
     let dir = unique_temp_dir("claude_mcp_init");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join(".mcp.json"),
-        br#"{"mcpServers":{"existing":{"command":"existing"}},"keep":true}"#,
-    )
-    .unwrap();
+    let before = b"{\r\n  \"mcpServers\" : {\"existing\": {\"command\":\"existing\"}}, \"keep\": true\r\n}\r\n";
+    std::fs::write(dir.join(".mcp.json"), before).unwrap();
 
     let init = Command::new(bin())
         .current_dir(&dir)
+        .env("TOKENFOLD_DATA_DIR", dir.join("test-data"))
         .args(["init", "--agent", "claude-code"])
         .output()
         .unwrap();
@@ -1295,6 +1293,7 @@ fn init_and_uninit_claude_code_merge_project_mcp_config() {
 
     let uninit = Command::new(bin())
         .current_dir(&dir)
+        .env("TOKENFOLD_DATA_DIR", dir.join("test-data"))
         .args(["uninit", "--agent", "claude"])
         .output()
         .unwrap();
@@ -1303,6 +1302,164 @@ fn init_and_uninit_claude_code_merge_project_mcp_config() {
         serde_json::from_slice(&std::fs::read(dir.join(".mcp.json")).unwrap()).unwrap();
     assert!(configured["mcpServers"].get("tokenfold").is_none());
     assert_eq!(configured["mcpServers"]["existing"]["command"], "existing");
+    assert_eq!(std::fs::read(dir.join(".mcp.json")).unwrap(), before);
+}
+
+fn run_agent_config(dir: &std::path::Path, verb: &str, extra: &[&str]) -> std::process::Output {
+    Command::new(bin())
+        .current_dir(dir)
+        .env("TOKENFOLD_DATA_DIR", dir.join("test-data"))
+        .args([verb, "--agent", "claude-code"])
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn claude_config_undo_removes_only_an_unchanged_generated_file() {
+    let dir = unique_temp_dir("claude_absent_mcp");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join(".mcp.json");
+    let preview = run_agent_config(&dir, "init", &["--dry-run", "--json"]);
+    assert!(preview.status.success(), "{preview:?}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    assert!(run_agent_config(&dir, "init", &[]).status.success());
+    let installed = std::fs::read(&path).unwrap();
+    let stage = dir.join(".mcp.json.tokenfold-stage");
+    std::fs::hard_link(&path, &stage).unwrap();
+    assert!(run_agent_config(&dir, "init", &[]).status.success());
+    assert_eq!(std::fs::read(&path).unwrap(), installed);
+    assert!(!stage.exists());
+    assert!(run_agent_config(&dir, "uninit", &[]).status.success());
+    assert!(!path.exists());
+}
+
+#[test]
+fn claude_config_keeps_jsonc_and_unrelated_changes_byte_exact() {
+    let dir = unique_temp_dir("claude_jsonc_mcp");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join(".mcp.json");
+    let before = "{\r\n /* keep comment */ \"mcpServers\": {\"existing\": {\"command\":\"existing\"},},\r\n \"keep\": 10, // untouched\r\n}\r\n";
+    std::fs::write(&path, before).unwrap();
+    let apply = run_agent_config(&dir, "init", &[]);
+    assert!(apply.status.success(), "{apply:?}");
+    let applied = std::fs::read_to_string(&path).unwrap();
+    assert!(applied.contains("/* keep comment */") && applied.contains("// untouched"));
+    assert!(applied.contains("\"tokenfold\""));
+    std::fs::write(&path, applied.replace("\"keep\": 10", "\"keep\": 12")).unwrap();
+    let undo = run_agent_config(&dir, "uninit", &[]);
+    assert!(undo.status.success(), "{undo:?}");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        before.replace("\"keep\": 10", "\"keep\": 12")
+    );
+}
+
+#[test]
+fn claude_config_never_overwrites_or_removes_foreign_and_edited_entries() {
+    let dir = unique_temp_dir("claude_foreign_mcp");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join(".mcp.json");
+    let foreign = br#"{"mcpServers":{"tokenfold":{"command":"not-owned"}}}"#;
+    std::fs::write(&path, foreign).unwrap();
+    for verb in ["init", "uninit"] {
+        let output = run_agent_config(&dir, verb, &[]);
+        assert_eq!(output.status.code(), Some(5), "{output:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), foreign);
+    }
+    std::fs::write(&path, b"{}").unwrap();
+    assert!(run_agent_config(&dir, "init", &[]).status.success());
+    let edited = br#"{"mcpServers":{"tokenfold":{"command":"custom-user-edit"}}}"#;
+    std::fs::write(&path, edited).unwrap();
+    assert_eq!(run_agent_config(&dir, "uninit", &[]).status.code(), Some(5));
+    assert_eq!(std::fs::read(&path).unwrap(), edited);
+}
+
+#[test]
+fn claude_config_recovers_interrupted_install_and_undo_from_disk() {
+    let dir = unique_temp_dir("claude_config_recovery");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join(".mcp.json");
+    let before = b"\xef\xbb\xbf{  \"keep\" : true }\r\n";
+    std::fs::write(&path, before).unwrap();
+    assert!(run_agent_config(&dir, "init", &[]).status.success());
+    let applied = std::fs::read(&path).unwrap();
+    assert!(applied.starts_with(b"\xef\xbb\xbf"));
+    let root = dir.join("test-data/agent-config");
+    let state = std::fs::read_dir(&root)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let journal = state.join("install.json");
+    let backup = state.join("original");
+    let scratch = dir.join(".mcp.json.tokenfold-stage");
+    assert_eq!(std::fs::read(&backup).unwrap(), before);
+
+    // Recreate the durable prefix left after the manifest, before publishing the config.
+    std::fs::write(&path, before).unwrap();
+    std::fs::remove_file(&backup).unwrap();
+    std::fs::write(backup.with_extension("stage"), b"interrupted backup").unwrap();
+    std::fs::write(&scratch, b"interrupted install").unwrap();
+    let resumed = run_agent_config(&dir, "init", &[]);
+    assert!(resumed.status.success(), "{resumed:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), applied);
+    assert_eq!(std::fs::read(&backup).unwrap(), before);
+    assert!(!scratch.exists());
+    assert!(!backup.with_extension("stage").exists());
+
+    // Recreate a rollback that published the original but stopped before final cleanup.
+    std::fs::write(&path, before).unwrap();
+    std::fs::write(&scratch, b"leftover stage").unwrap();
+    let undo = Command::new(bin())
+        .current_dir(&dir)
+        .env("TOKENFOLD_DATA_DIR", dir.join("test-data"))
+        .args(["uninit", "--all"])
+        .output()
+        .unwrap();
+    assert!(undo.status.success(), "{undo:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(!journal.exists() && !backup.exists() && !scratch.exists());
+}
+
+#[test]
+fn claude_config_preview_does_not_expose_config_bytes_or_create_state() {
+    let dir = unique_temp_dir("claude_private_preview");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join(".mcp.json");
+    let before =
+        br#"{"mcpServers":{"other":{"env":{"API_KEY":"synthetic-private-preview-canary"}}}}"#;
+    std::fs::write(&path, before).unwrap();
+    let preview = run_agent_config(&dir, "init", &["--dry-run", "--json"]);
+    assert!(preview.status.success(), "{preview:?}");
+    let text = String::from_utf8(preview.stdout).unwrap();
+    assert!(!text.contains("synthetic-private-preview-canary"));
+    let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        report["changes"],
+        serde_json::json!(["+ mcpServers.tokenfold"])
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(!dir.join("test-data").exists());
+}
+
+#[test]
+fn claude_config_rejects_ambiguous_members_and_invalid_jsonc() {
+    let dir = unique_temp_dir("claude_invalid_jsonc");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join(".mcp.json");
+    for before in [
+        br#"{"mcpServers":{},"mcpSer\u0076ers":{}}"#.as_slice(),
+        br#"{"mcpServers":{"tokenfold":{},"tokenfol\u0064":{}}}"#,
+        br#"{"keep":[,]}"#,
+        br#"{"keep":true} /* unfinished"#,
+    ] {
+        std::fs::write(&path, before).unwrap();
+        let output = run_agent_config(&dir, "init", &[]);
+        assert_eq!(output.status.code(), Some(5), "{output:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
 }
 
 #[test]

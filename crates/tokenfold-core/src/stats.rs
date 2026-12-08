@@ -782,6 +782,10 @@ fn prepare_ledger_stage(path: &Path, _temp: &Path, file: &File) -> io::Result<()
 }
 
 #[cfg(windows)]
+#[doc(hidden)]
+pub use windows_ledger_security::copy as copy_file_security;
+
+#[cfg(windows)]
 mod windows_ledger_security {
     use std::ffi::c_void;
     use std::io;
@@ -912,7 +916,7 @@ mod windows_ledger_security {
         }
     }
 
-    pub(super) fn copy(source: &Path, staging: &Path) -> io::Result<()> {
+    pub fn copy(source: &Path, staging: &Path) -> io::Result<()> {
         SecurityDescriptor::read(source)?.apply(staging)
     }
 

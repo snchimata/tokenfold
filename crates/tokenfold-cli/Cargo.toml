@@ -23,7 +23,7 @@ clap = { workspace = true }
 ctrlc = { version = "3.5", features = ["termination"] }
 http = "1"
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 toml = { workspace = true }
 ureq = { version = "3", default-features = false }
 

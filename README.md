@@ -230,13 +230,20 @@ registration:
 ```bash
 tokenfold init --agent claude-code
 tokenfold doctor --agent claude-code
+tokenfold uninit --agent claude-code
 
 # Or connect manually in Codex:
 codex mcp add tokenfold -- tokenfold mcp serve
 ```
 
-`tokenfold init --agent claude-code` merges a project-scoped `.mcp.json` entry without replacing
-other servers; `tokenfold doctor --agent claude-code` verifies it. `tokenfold_inspect`
+`tokenfold init --agent claude-code` adds a project-scoped `.mcp.json` entry without reformatting
+other settings. Use `--dry-run` to preview the change without writing or printing the config.
+`uninit` restores the original bytes if the file is unchanged; if you edited other settings,
+it removes only Tokenfold's unchanged entry. It refuses edited or manually configured entries.
+The ownership manifest and original backup are stored under Tokenfold's data directory; keep
+that directory private, since the backup may contain credentials. `uninit --all` applies only
+to supported, owned integrations in the current project. `tokenfold doctor --agent claude-code`
+checks the entry. `tokenfold_inspect`
 is side-effect-free (never returns a modified payload). `tokenfold_detect` takes a
 `content` string and returns only its `kind` (for example, `code:rust`), without
 compressing or persisting the input. `tokenfold_retrieve`
