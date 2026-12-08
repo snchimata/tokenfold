@@ -69,3 +69,11 @@ test('private custom counting follows the shared text and request transcripts', 
     await assert.rejects(session.finish(), /InvalidSdkStep/);
   }
 });
+
+test('private restore follows the shared wire fixtures', async () => {
+  const fixtures = JSON.parse(readFileSync(new URL('restore.json', fixtureRoot), 'utf8'));
+  assert.equal('restore' in tf, false);
+  for (const { name, call, expected } of fixtures) {
+    assert.deepEqual(JSON.parse(await native()._sdkRestoreJson(JSON.stringify(call))), expected, name);
+  }
+});

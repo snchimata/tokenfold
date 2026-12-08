@@ -68,19 +68,14 @@ pub fn detect(payload: Buffer) -> String {
 
 pub struct SdkPrepare {
     wire: String,
-    request: bool,
+    call: fn(&str) -> serde_json::Result<String>,
 }
 impl Task for SdkPrepare {
     type Output = String;
     type JsValue = String;
 
     fn compute(&mut self) -> Result<String> {
-        let prepare = if self.request {
-            tokenfold_adapters::sdk::prepare_request_json
-        } else {
-            tokenfold_adapters::sdk::prepare_json
-        };
-        prepare(&self.wire).map_err(|_| error("InternalError"))
+        (self.call)(&self.wire).map_err(|_| error("InternalError"))
     }
 
     fn resolve(&mut self, _: Env, output: String) -> Result<String> {
@@ -92,7 +87,7 @@ impl Task for SdkPrepare {
 pub fn sdk_prepare_json(wire: String) -> AsyncTask<SdkPrepare> {
     AsyncTask::new(SdkPrepare {
         wire,
-        request: false,
+        call: tokenfold_adapters::sdk::prepare_json,
     })
 }
 
@@ -100,7 +95,15 @@ pub fn sdk_prepare_json(wire: String) -> AsyncTask<SdkPrepare> {
 pub fn sdk_prepare_request_json(wire: String) -> AsyncTask<SdkPrepare> {
     AsyncTask::new(SdkPrepare {
         wire,
-        request: true,
+        call: tokenfold_adapters::sdk::prepare_request_json,
+    })
+}
+
+#[napi(js_name = "_sdkRestoreJson")]
+pub fn sdk_restore_json(wire: String) -> AsyncTask<SdkPrepare> {
+    AsyncTask::new(SdkPrepare {
+        wire,
+        call: tokenfold_adapters::sdk::restore_json,
     })
 }
 

@@ -1,6 +1,79 @@
 use tokenfold_core::sdk::prepare_json;
 
 #[test]
+fn private_restore_wire_fixtures() {
+    let fixtures: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/sdk-prepare/restore.json"
+    ))
+    .unwrap();
+    for fixture in fixtures {
+        let output = tokenfold_core::sdk::restore_json(&fixture["call"].to_string()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&output).unwrap(),
+            fixture["expected"],
+            "{}",
+            fixture["name"]
+        );
+    }
+}
+
+#[test]
+fn private_restore_uses_only_the_clients_store_and_keeps_original_bytes() {
+    use serde_json::{Value, json};
+    use tokenfold_core::retrieval_store::{RetrievalStore, hex_sha256};
+    use tokenfold_core::sdk::restore_json;
+
+    let root = std::env::temp_dir().join(format!("tokenfold-sdk-restore-{}", std::process::id()));
+    let store = RetrievalStore::filesystem(root.join("retrieve"));
+    let capture = b"  exact original line\r\n\r\n";
+    let entry = store.store(capture, "sdk", None).unwrap();
+    let expired = store.store(b"expired contents", "sdk", Some(0)).unwrap();
+    let frame = br#"{"__tf_cols__":["a"],"__tf_rows__":[[1],[2]]}"#;
+    let encoded = store.store(frame, "sdk", None).unwrap();
+    let call = |text: &str| {
+        let request = json!({"text":text,"store":{"namespace":"sdk","data_dir":root}});
+        serde_json::from_str::<Value>(&restore_json(&request.to_string()).unwrap()).unwrap()
+    };
+    let legacy = format!(
+        "preview\n[tokenfold:retrieve hash={} alg=sha256 namespace=sdk bytes={} ttl=42]",
+        entry.hash,
+        capture.len()
+    );
+    for reference in [&*entry.hash, &legacy] {
+        assert_eq!(
+            call(reference),
+            json!({"output": str::from_utf8(capture).unwrap()})
+        );
+    }
+    assert_eq!(
+        call(&encoded.hash)["output"],
+        str::from_utf8(frame).unwrap()
+    );
+    let compact = br#"{"id":18446744073709551615,"name":"A"}"#;
+    let stored_json = store.store(compact, "sdk", None).unwrap();
+    let marker = |hash: &str| json!({"$tf_ref":{"hash":hash,"alg":"sha256","namespace":"sdk"}});
+    assert_eq!(
+        call(&json!([marker(&stored_json.hash)]).to_string())["output"],
+        format!("[{}]", str::from_utf8(compact).unwrap())
+    );
+    let not_found = hex_sha256(b"not in the store");
+    let unauthorized = json!({"hash":entry.hash,"alg":"sha256","namespace":"other"});
+    for (reference, error) in [
+        (expired.hash, "expired"),
+        (
+            json!([marker(&stored_json.hash), marker(&not_found)]).to_string(),
+            "not_found",
+        ),
+        (unauthorized.to_string(), "namespace_denied"),
+    ] {
+        let reply = call(&reference);
+        assert_eq!(reply["error"]["code"], error);
+        assert!(reply.get("output").is_none());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn stepped_counter_admits_only_returned_bytes() {
     use tokenfold_core::sdk::PrepareSession;
     let wire = r#"{"input":{"kind":"text","text":"{ \"items\" : [ 1, 2, 3 ] }"},"options":{"target_tokens":5,"require_target":true}}"#;
@@ -356,4 +429,11 @@ fn sdk_off_switch_uses_passthrough_without_a_projection() {
     );
     assert_eq!(hard["error"]["code"], "unmet");
     assert!(hard.get("output").is_none());
+    let reference = "0".repeat(64);
+    let wire = serde_json::json!({"text":reference});
+    let output = tokenfold_core::sdk::restore_json(&wire.to_string()).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&output).unwrap(),
+        serde_json::json!({"output":reference})
+    );
 }

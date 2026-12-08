@@ -10,7 +10,9 @@ use crate::{
     CompressionInput, CompressionOutput, CompressionPolicy, Fidelity, InputFormat, Representation,
 };
 
+mod restore;
 mod stepped;
+pub use restore::restore_json;
 pub use stepped::PrepareSession;
 
 #[derive(Deserialize)]
@@ -68,6 +70,10 @@ enum Code {
     BadOption,
     NotJson,
     NeedsStore,
+    NamespaceDenied,
+    TooLarge,
+    Expired,
+    NotFound,
     SecretDetected,
     Unmet,
     Unknown,
@@ -87,9 +93,13 @@ struct ErrorData {
 impl ErrorData {
     fn new(code: Code) -> Self {
         let (class, message) = match code {
-            Code::BadOption => ("input_error", "invalid or unsupported prepare option"),
+            Code::BadOption => ("input_error", "invalid or unsupported SDK option"),
             Code::NotJson => ("input_error", "input is not supported JSON"),
-            Code::NeedsStore => ("unavailable_error", "reversible preparation needs a store"),
+            Code::NeedsStore => ("unavailable_error", "this operation needs a store"),
+            Code::NamespaceDenied => ("refused_error", "retrieval namespace is not authorized"),
+            Code::TooLarge => ("refused_error", "restored output exceeds the byte limit"),
+            Code::Expired => ("missing_error", "the stored original expired"),
+            Code::NotFound => ("missing_error", "the stored original was not found"),
             Code::SecretDetected => (
                 "refused_error",
                 "secret-bearing input is not eligible for stepped optimization",
@@ -99,7 +109,7 @@ impl ErrorData {
                 "budget_error",
                 "required token target could not be verified",
             ),
-            Code::Internal => ("tokenfold_error", "native preparation failed"),
+            Code::Internal => ("tokenfold_error", "native SDK operation failed"),
         };
         Self {
             code,
@@ -146,7 +156,7 @@ pub fn prepare_json(wire: &str) -> serde_json::Result<String> {
     )
 }
 
-fn serialize_reply(result: Result<Decision, ErrorData>) -> serde_json::Result<String> {
+fn serialize_reply(result: Result<impl Serialize, ErrorData>) -> serde_json::Result<String> {
     #[derive(Serialize)]
     struct Refusal {
         error: ErrorData,

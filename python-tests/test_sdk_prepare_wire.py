@@ -51,3 +51,11 @@ def test_private_custom_count_transcripts():
         assert {key: reply[key] for key in fixture["expected"]} == fixture["expected"]
         assert reply["receipt"]["sdk_accounting"]["counter_id"] == fixture["counter_id"]
         assert reply["receipt"]["budget"] is None
+
+
+def test_private_restore_wire_fixtures():
+    path = Path(__file__).resolve().parents[1] / "tests/fixtures/sdk-prepare/restore.json"
+    assert not hasattr(tokenfold, "restore")
+    for fixture in json.loads(path.read_text(encoding="utf-8")):
+        actual = json.loads(_native._sdk_restore_json(json.dumps(fixture["call"])))
+        assert actual == fixture["expected"], fixture["name"]

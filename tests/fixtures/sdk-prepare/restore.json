@@ -1,0 +1,42 @@
+[
+  {
+    "name": "plain text keeps whitespace",
+    "call": {"text": "  plain text\n"},
+    "expected": {"output": "  plain text\n"}
+  },
+  {
+    "name": "plain JSON keeps exact literals and key order",
+    "call": {"text": "{ \"z\":1.0, \"y\":-0.0, \"x\":1e3, \"id\":18446744073709551615 }"},
+    "expected": {"output": "{ \"z\":1.0, \"y\":-0.0, \"x\":1e3, \"id\":18446744073709551615 }"}
+  },
+  {
+    "name": "folded JSON preserves distinct u64 and i64 literals",
+    "call": {"text": "{\"__tf_cols__\":[\"id\",\"label\"],\"__tf_rows__\":[[100000000000000001,\"one\"],[100000000000000002,\"two\"],[18446744073709551615,\"max\"],[-9223372036854775808,\"min\"]]}"},
+    "expected": {"output": "[{\"id\":100000000000000001,\"label\":\"one\"},{\"id\":100000000000000002,\"label\":\"two\"},{\"id\":18446744073709551615,\"label\":\"max\"},{\"id\":-9223372036854775808,\"label\":\"min\"}]"}
+  },
+  {
+    "name": "dictionary expands independently of the store",
+    "call": {"text": "{\"__tf_dict__\":[\"one repeated value\"],\"__tf_data__\":[{\"__tf_ref__\":0},{\"__tf_ref__\":0}]}"},
+    "expected": {"output": "[\"one repeated value\",\"one repeated value\"]"}
+  },
+  {
+    "name": "inline log frame expands",
+    "call": {"text": "__tf_logfold1__\n[\"record\\n\"]\n0\n0"},
+    "expected": {"output": "record\nrecord\n"}
+  },
+  {
+    "name": "relative store path is rejected without a lookup",
+    "call": {"text": "plain text", "store": {"data_dir": "do-not-create"}},
+    "expected": {"error": {"code": "bad_option", "class": "input_error", "message": "invalid or unsupported SDK option", "retryable": false}}
+  },
+  {
+    "name": "hash needs an opted-in store",
+    "call": {"text": "0000000000000000000000000000000000000000000000000000000000000000"},
+    "expected": {"error": {"code": "needs_store", "class": "unavailable_error", "message": "this operation needs a store", "retryable": false}}
+  },
+  {
+    "name": "foreign namespace denied without probing",
+    "call": {"text": "{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"alg\":\"sha256\",\"namespace\":\"other\"}"},
+    "expected": {"error": {"code": "namespace_denied", "class": "refused_error", "message": "retrieval namespace is not authorized", "retryable": false}}
+  }
+]
