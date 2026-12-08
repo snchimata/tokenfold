@@ -9,6 +9,34 @@ approval record. `eval/tasks/**` has its own record at
 `tests/golden/MANIFEST.toml`), which are covered here for completeness even
 though they sit outside the literal `tests/fixtures/**` glob.
 
+## Fixture set: `tests/fixtures/agent-replay/`
+
+Synthetic queue sessions recorded from Claude Code 2.1.178 and Codex CLI
+0.147.0 against a loopback model and a local read-only MCP fixture. No provider
+account, hosted model, or real credential was used. Each client called the
+fixture queue twice. Codex also performed client-side tool discovery.
+
+- **Data classification:** public synthetic test data.
+- **License/source:** the prompt, tool, and queue rows were authored for Tokenfold.
+  Recordings retain provider history shape and synthetic tool results; they
+  omit client-generated system/developer text, paths, headers, and account
+  metadata. Replay uses a fixed synthetic instruction and normalizes generated
+  Codex item IDs. Claude's recording disabled client-managed cache markers to
+  keep history append-only, and replay adds a fixed synthetic system marker.
+- **PII/secret scan result:** passed. Export accepted only the synthetic prompt,
+  named fixture tool, and expected queue results; fixtures were checked for
+  personal paths, email addresses, and credential-shaped text.
+- **Retention owner:** project maintainer.
+- **Approval record:** synthetic test data for the 0.7 recorded-agent byte
+  replay check; full captures were not retained.
+
+The proxy integration test reconstructs each recorded request from the fixed
+envelope and successive history additions. It checks the outgoing wire prefix,
+including after a proxy restart with a different configured representation.
+This is not a measurement of live cache hits. Claude's default client behavior
+may move cache markers or update billing text between calls; the proxy does
+not try to undo those client edits.
+
 ## Fixture set: `tests/fixtures/mode_matrix.toml`
 
 One TOML file: the mode/ratio matrix for the four non-mandatory transforms

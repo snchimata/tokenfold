@@ -2580,6 +2580,86 @@ fn anthropic_reversible_count_reuses_only_already_published_originals() {
 }
 
 #[test]
+fn recorded_agent_history_stays_byte_identical_across_proxy_restart() {
+    for fixture in [
+        include_str!("../../../tests/fixtures/agent-replay/claude.json"),
+        include_str!("../../../tests/fixtures/agent-replay/codex.json"),
+    ] {
+        let fixture: serde_json::Value = serde_json::from_str(fixture).unwrap();
+        let name = fixture["agent"].as_str().unwrap();
+        let route = fixture["route"].as_str().unwrap();
+        let history = fixture["history_key"].as_str().unwrap();
+        let turns = fixture["appended"].as_array().unwrap();
+        let mut request = fixture["envelope"].clone();
+        let frozen = serde_json::to_vec(&request).unwrap();
+        let frozen = frozen.strip_suffix(b"}").unwrap();
+        request[history] = serde_json::json!([]);
+        let (upstream, received) = spawn_echo_upstream_for(turns.len());
+        let root = unique_temp_path("recorded_agent_replay");
+        let path = root.join("commitments.json");
+        let start = |representation| {
+            ProxyProcess::start_with_env(
+                &format!("http://{upstream}"),
+                &[
+                    "--workers",
+                    "1",
+                    "--retrieval-backend",
+                    "memory",
+                    "--observation-ledger-path",
+                    path.to_str().unwrap(),
+                    "--representation",
+                    representation,
+                ],
+                &[("TOKENFOLD_POLICY_DEADLINE_MS", "1000")],
+            )
+        };
+        let mut proxy = start("json");
+        let mut previous = Vec::new();
+        let mut previous_sent = Vec::new();
+        for (index, turn) in turns.iter().enumerate() {
+            assert!(!turn.as_array().unwrap().is_empty());
+            request[history]
+                .as_array_mut()
+                .unwrap()
+                .extend(turn.as_array().unwrap().iter().cloned());
+            let wire = serde_json::to_vec(&request).unwrap();
+            if index != 0 {
+                assert!(
+                    wire.starts_with(&previous),
+                    "{name}: fixture must append a turn"
+                );
+            }
+            if index == turns.len() - 1 {
+                assert!(path.is_file(), "{name}: test requires an existing lineage");
+                drop(proxy);
+                proxy = start("folded");
+            }
+            let response = ureq::post(proxy.url(route))
+                .header("Content-Type", "application/json")
+                .header("Authorization", "Bearer synthetic-local-port")
+                .send(wire.as_slice())
+                .unwrap();
+            assert_eq!(body_text(response), r#"{"echo":true}"#);
+            let sent = received.lock().unwrap();
+            assert!(sent.starts_with(frozen), "{name}: static prefix changed");
+            assert!(
+                sent.starts_with(&previous_sent),
+                "{name}: prior wire changed during turn {index}"
+            );
+            if route == "/v1/messages" && index > 0 {
+                assert!(sent.len() < wire.len(), "{name}: result did not shrink");
+            }
+            previous = wire.strip_suffix(b"]}").unwrap().to_vec();
+            previous_sent = sent.strip_suffix(b"]}").unwrap().to_vec();
+        }
+        drop(proxy);
+        std::fs::remove_file(path.with_extension("ledger-lock")).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+}
+
+#[test]
 fn anthropic_cache_layout_warnings_never_change_forwarding() {
     const WARNING: &str = "warning: invalid Anthropic cache_control layout: ";
     let good = r#"{
