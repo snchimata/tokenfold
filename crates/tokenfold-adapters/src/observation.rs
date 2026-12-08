@@ -601,8 +601,34 @@ pub fn plan_reversible_forwarding(
     policy: &CompressionPolicy,
     start: Instant,
 ) -> Result<tokenfold_core::sdk::ProviderPreparation, tokenfold_core::sdk::ProviderError> {
+    plan_reversible_forwarding_in_session(
+        format,
+        payload,
+        policy,
+        &ObservationPolicy {
+            enabled: true,
+            min_content_tokens: 0,
+        },
+        None,
+        start,
+    )
+}
+
+/// Read existing observation commitments without writing during a forwarding proposal.
+#[doc(hidden)]
+pub fn plan_reversible_forwarding_in_session(
+    format: AdapterFormat,
+    payload: &[u8],
+    policy: &CompressionPolicy,
+    observation: &ObservationPolicy,
+    session: Option<(&SessionLedger, Option<&str>)>,
+    start: Instant,
+) -> Result<tokenfold_core::sdk::ProviderPreparation, tokenfold_core::sdk::ProviderError> {
     use tokenfold_core::sdk::ProviderError;
-    if policy.fidelity != Some(Fidelity::Reversible) || redaction::contains_secret(payload) {
+    if policy.fidelity != Some(Fidelity::Reversible)
+        || (session.is_some() && !policy.is_preview())
+        || redaction::contains_secret(payload)
+    {
         return Err(ProviderError::BadOption);
     }
     let protocol = match format {
@@ -618,7 +644,10 @@ pub fn plan_reversible_forwarding(
         tokenfold_core::report::SupportMode::Optimize,
         false,
         start,
-        true,
+        Some(ForwardingScope {
+            observation,
+            session,
+        }),
     )
 }
 
@@ -630,7 +659,12 @@ pub(crate) fn prepare_sdk_request(
     stepped: bool,
     start: Instant,
 ) -> Result<tokenfold_core::sdk::ProviderPreparation, tokenfold_core::sdk::ProviderError> {
-    prepare_provider_request(protocol, payload, policy, mode, stepped, start, false)
+    prepare_provider_request(protocol, payload, policy, mode, stepped, start, None)
+}
+
+struct ForwardingScope<'a> {
+    observation: &'a ObservationPolicy,
+    session: Option<(&'a SessionLedger, Option<&'a str>)>,
 }
 
 fn prepare_provider_request(
@@ -640,7 +674,7 @@ fn prepare_provider_request(
     mode: tokenfold_core::report::SupportMode,
     stepped: bool,
     start: Instant,
-    inject_tool: bool,
+    forwarding: Option<ForwardingScope<'_>>,
 ) -> Result<tokenfold_core::sdk::ProviderPreparation, tokenfold_core::sdk::ProviderError> {
     use tokenfold_core::report::SupportMode;
     use tokenfold_core::sdk::{ProviderError, ProviderPreparation};
@@ -708,7 +742,7 @@ fn prepare_provider_request(
     if !valid {
         return Err(ProviderError::NotJson);
     }
-    let inject_tool = inject_tool
+    let inject_tool = forwarding.is_some()
         && policy.pruning.is_some()
         && wire.get("tools").is_none_or(Value::is_array)
         && !catalog_declares_retrieve(&wire)
@@ -808,12 +842,15 @@ fn prepare_provider_request(
     let (outcome, tokens) = observe_since(
         format,
         payload,
-        &ObservationPolicy {
-            enabled: true,
-            min_content_tokens: 0,
-        },
+        forwarding
+            .as_ref()
+            .map(|scope| scope.observation)
+            .unwrap_or(&ObservationPolicy {
+                enabled: true,
+                min_content_tokens: 0,
+            }),
         &unit_policy,
-        None,
+        forwarding.and_then(|scope| scope.session),
         ObservationScope {
             start,
             receipts: &mut receipts,

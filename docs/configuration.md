@@ -783,9 +783,28 @@ only eligible units. Unrelated routes and look-alike paths do not enable optiona
 compression. Mandatory masking remains separate from route selection.
 
 Anthropic `POST /v1/messages/count_tokens` uses the matching Messages route's
-compression policy and reads the same session context. It forwards to the count
-endpoint, not the generation endpoint, and never publishes observation commitments
-or stored originals. A provider count response is not billed generation usage.
+lossless compression policy and reads the same session context. It forwards to
+the count endpoint, not the generation endpoint, and never publishes observation
+commitments or stored originals. A provider count response is not billed generation
+usage. It does not project new reversible markers or their retrieval tool; do not
+use it to predict the count of a request that will be pruned reversibly.
+
+### Opt in to reversible provider forwarding
+
+Set `--fidelity reversible` (or `[proxy] fidelity = "reversible"`) to enable
+adapter-based forwarding. The default is `lossless`; this setting does not
+change the local `/v1/compress` endpoint. On a supported generation route, the
+client must also send `X-TokenFold-Store-Originals: true` and use an allowed
+namespace (`X-TokenFold-Retrieve-Store`, or `default` when omitted). Restrict namespaces with
+`TOKENFOLD_RETRIEVAL_AUTHORIZED_NAMESPACES` on a shared proxy. Reversible
+pruning needs a filesystem store and uses the host retention limits and
+`[policy] keep_ratio` (default `0.5` for this forwarding path).
+
+The proxy sends new references only after it stores the selected records as
+one batch. If a declaration is needed, `tokenfold_retrieve` is included in
+the byte and token savings check. It is not executed on the response path by
+this setting. The proxy does not store records from a request it had to mask,
+and bypassed, observe-only, and count-only calls cannot publish new references.
 
 ### Restart-safe observation commitments
 

@@ -1495,6 +1495,264 @@ fn observation_commitments_survive_proxy_restart() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+fn reversible_tool_rows() -> serde_json::Value {
+    serde_json::json!({"rows": (0_u64..20).map(|id| serde_json::json!({
+        "id": u64::MAX - id,
+        "detail": "Keep this complete original tool record in the evidence store. ".repeat(12)
+    })).collect::<Vec<_>>()})
+}
+
+fn reversible_provider_inputs(
+    rows: &serde_json::Value,
+) -> [(&'static str, &'static str, &'static str, String); 3] {
+    use serde_json::json;
+
+    let content = rows.to_string();
+    let mut chat = chat_with_one_tool_result();
+    chat["messages"][2]["content"] = content.clone().into();
+    let messages = json!({"model":"claude-sonnet-4-6","max_tokens":256,"messages":[
+        {"role":"user","content":"Check the queue"},
+        {"role":"assistant","content":[{"type":"tool_use","id":"queue-1","name":"queue","input":{}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"queue-1","content":content}]}
+    ]});
+    let responses = json!({"model":"gpt-4o","input":[
+        {"type":"function_call","call_id":"queue-1","name":"queue","arguments":"{}"},
+        {"type":"function_call_output","call_id":"queue-1","output":content}
+    ]});
+    [
+        (
+            "/v1/chat/completions",
+            "/messages/2/content",
+            "/function/name",
+            chat.to_string(),
+        ),
+        (
+            "/v1/messages",
+            "/messages/2/content/0/content",
+            "/name",
+            messages.to_string(),
+        ),
+        (
+            "/v1/responses",
+            "/input/1/output",
+            "/name",
+            responses.to_string(),
+        ),
+    ]
+}
+
+#[test]
+fn reversible_forwarding_stores_exact_rows_before_sending_markers_and_tool() {
+    use tokenfold_core::retrieval_store::{
+        RetrievalOutcome, RetrievalStore, RetrievalStrategy, RetrievedOriginal,
+    };
+    use tokenfold_core::transforms::json_prune;
+
+    let root = unique_temp_path("reversible-provider-forwarding");
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let upstream = server.server_addr().to_string();
+    let rows = reversible_tool_rows();
+    let inputs = reversible_provider_inputs(&rows);
+    let expected = inputs.clone();
+    let store = RetrievalStore::filesystem(&root);
+    let upstream_task = thread::spawn(move || {
+        for (i, (route, content_path, name_path, input)) in expected.into_iter().enumerate() {
+            let namespace = format!("mine-{i}");
+            let mut request = server
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.url(), route);
+            let mut body = String::new();
+            request.as_reader().read_to_string(&mut body).unwrap();
+            // Read immediately on receipt, before acknowledging the provider request.
+            let forwarded: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let marked: serde_json::Value =
+                serde_json::from_str(forwarded.pointer(content_path).unwrap().as_str().unwrap())
+                    .unwrap();
+            let originals: Vec<_> = marked["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .filter_map(|(i, row)| {
+                    row["$tf_ref"]["hash"].as_str().map(|hash| {
+                        (
+                            i,
+                            store.retrieve_with_metadata_authorized(hash, &namespace, &[], None),
+                        )
+                    })
+                })
+                .collect();
+            request.respond(Response::from_string("{}")).unwrap();
+            assert!(body.len() < input.len(), "{route}");
+            assert_eq!(forwarded["tools"].as_array().unwrap().len(), 1, "{route}");
+            assert_eq!(
+                forwarded["tools"][0].pointer(name_path).unwrap(),
+                "tokenfold_retrieve",
+                "{route}"
+            );
+            assert!(originals.len() > 1, "{route}");
+            for (index, stored) in originals {
+                assert_eq!(
+                    stored,
+                    RetrievalOutcome::Found(RetrievedOriginal {
+                        bytes: rows["rows"][index].to_string().into_bytes(),
+                        strategies: vec![RetrievalStrategy::new(
+                            json_prune::TRANSFORM_ID,
+                            json_prune::TRANSFORM_VERSION
+                        )],
+                    })
+                );
+            }
+        }
+    });
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{upstream}"),
+        &[
+            "--fidelity",
+            "reversible",
+            "--representation",
+            "json",
+            "--retrieval-store-path",
+            root.to_str().unwrap(),
+            "--retrieval-max-store-bytes",
+            "100000",
+        ],
+        &[(
+            "TOKENFOLD_RETRIEVAL_AUTHORIZED_NAMESPACES",
+            "mine-0,mine-1,mine-2",
+        )],
+    );
+    for (i, (route, _, _, input)) in inputs.into_iter().enumerate() {
+        let response = ureq::post(proxy.url(route))
+            .header("Content-Type", "application/json")
+            .header("X-TokenFold-Store-Originals", "true")
+            .header("X-TokenFold-Retrieve-Store", format!("mine-{i}"))
+            .send(input.as_bytes())
+            .unwrap();
+        assert_eq!(
+            response.headers()["x-tokenfold-status"],
+            "compressed",
+            "{route}"
+        );
+    }
+    upstream_task.join().unwrap();
+    drop(proxy);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn reversible_forwarding_refusals_publish_neither_markers_nor_originals() {
+    let [(chat, _, _, body), (_, _, _, messages), _] =
+        reversible_provider_inputs(&reversible_tool_rows());
+    let secret = "sk-proj-synthetic_never_forward_test_value";
+    let masked = body.replace("summarize the queue", secret);
+    let cases = [
+        ("missing consent", chat, body.as_str(), "mine", false, false),
+        ("wrong namespace", chat, body.as_str(), "other", true, false),
+        ("bypass", chat, body.as_str(), "mine", true, true),
+        ("malformed", chat, "{", "mine", true, false),
+        ("mandatory mask", chat, masked.as_str(), "mine", true, false),
+        (
+            "count only",
+            "/v1/messages/count_tokens",
+            messages.as_str(),
+            "mine",
+            true,
+            false,
+        ),
+        ("quota", chat, body.as_str(), "mine", true, false),
+    ];
+    let (upstream, received) = spawn_echo_upstream_for(cases.len() + 4);
+    let call = |proxy: &ProxyProcess, route, input: &str, namespace, consent, bypassed| {
+        let mut request = ureq::post(proxy.url(route))
+            .header("Content-Type", "application/json")
+            .header("X-TokenFold-Retrieve-Store", namespace);
+        if consent {
+            request = request.header("X-TokenFold-Store-Originals", "true");
+        }
+        if bypassed {
+            request = request.header("X-TokenFold-Mode", "passthrough");
+        }
+        let response = request.send(input.as_bytes()).unwrap();
+        let sent = String::from_utf8(received.lock().unwrap().clone()).unwrap();
+        assert!(!sent.contains("$tf_ref") && !sent.contains("tokenfold_retrieve"));
+        assert!(!sent.contains(secret));
+        (response, sent)
+    };
+    // Use distinct roots: quota must refuse the full candidate rather than partially store it.
+    for (mode, cases) in [
+        ("reversible", &cases[..6]),
+        ("quota", &cases[6..]),
+        ("observe", &cases[6..]),
+        ("lossless", &cases[6..]),
+        ("disabled", &cases[6..]),
+        ("zero deadline", &cases[6..]),
+    ] {
+        let root = unique_temp_path(mode);
+        let mut args = vec![
+            "--fidelity",
+            if mode == "lossless" {
+                "lossless"
+            } else {
+                "reversible"
+            },
+            "--retrieval-store-path",
+            root.to_str().unwrap(),
+            "--observations",
+        ];
+        if mode == "quota" {
+            args.extend(["--retrieval-max-store-bytes", "1000"]);
+        }
+        if mode == "observe" {
+            args.push("--observe");
+        }
+        if mode == "disabled" {
+            args.push("--no-compress");
+        }
+        let mut env = vec![("TOKENFOLD_RETRIEVAL_AUTHORIZED_NAMESPACES", "mine")];
+        if mode == "zero deadline" {
+            env.push(("TOKENFOLD_POLICY_DEADLINE_MS", "0"));
+        }
+        let proxy = ProxyProcess::start_with_env(&format!("http://{upstream}"), &args, &env);
+        for &(case, route, input, namespace, consent, bypassed) in cases {
+            let (response, sent) = call(&proxy, route, input, namespace, consent, bypassed);
+            if mode == "quota" {
+                assert_eq!(
+                    response.headers()["x-tokenfold-skip-reason"],
+                    "store_unavailable"
+                );
+            }
+            if case != "mandatory mask" {
+                assert_eq!(sent, input, "{mode} {case}");
+            }
+        }
+        drop(proxy);
+        for namespace in ["mine", "other"] {
+            let dir = root.join(namespace);
+            if dir.exists() {
+                assert!(
+                    std::fs::read_dir(dir).unwrap().all(|entry| entry
+                        .unwrap()
+                        .path()
+                        .extension()
+                        .is_none_or(|ext| ext != "bin")),
+                    "{mode} wrote an original"
+                );
+            }
+        }
+        if root.exists() {
+            let resolved = root.canonicalize().unwrap();
+            assert_eq!(
+                resolved.parent(),
+                Some(std::env::temp_dir().canonicalize().unwrap().as_path())
+            );
+            std::fs::remove_dir_all(resolved).unwrap();
+        }
+    }
+}
+
 #[test]
 fn observations_are_off_unless_the_operator_opts_in() {
     let (upstream_addr, received) = spawn_echo_upstream();

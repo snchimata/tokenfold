@@ -178,8 +178,9 @@ fn main() {
         retrieval_store: Arc::new(retrieval_store),
         retrieval_activity: Default::default(),
         retrieval_retention,
+        reversible_forwarding: cli.fidelity == "reversible",
         observations: ObservationPolicy {
-            enabled: cli.observations,
+            enabled: cli.observations || cli.fidelity == "reversible",
             min_content_tokens: cli.observation_min_content_bytes,
         },
         sessions,

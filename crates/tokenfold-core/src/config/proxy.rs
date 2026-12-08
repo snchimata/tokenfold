@@ -25,6 +25,9 @@ pub struct ProxyArgs {
     /// Explicit data representation for the compression route and opted-in observations.
     #[arg(long, default_value = "json")]
     pub representation: Representation,
+    /// Allow reversible provider forwarding for requests that opt into storing originals.
+    #[arg(long, default_value = "lossless", value_parser = ["lossless", "reversible"])]
+    pub fidelity: String,
     /// Default upstream base URL (e.g. <https://api.openai.com>), fixed at process start.
     #[arg(long)]
     pub upstream: Option<String>,
@@ -221,6 +224,7 @@ impl ResolvedProxyArgs {
                 ),
             ),
             ("observations", json!(a.observations)),
+            ("fidelity", json!(a.fidelity)),
             (
                 "observation_min_content_bytes",
                 json!(a.observation_min_content_bytes),
@@ -447,9 +451,11 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
             "--allow-unauthenticated-bind requires --allow-non-loopback-bind",
         ),
         (
-            args.observation_ledger_path.is_some() && !args.observations,
+            args.observation_ledger_path.is_some()
+                && !args.observations
+                && args.fidelity != "reversible",
             "observation_ledger_path",
-            "--observation-ledger-path requires --observations",
+            "--observation-ledger-path requires --observations or --fidelity reversible",
         ),
     ] {
         if invalid {

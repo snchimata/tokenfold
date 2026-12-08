@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 use tokenfold_adapters::observation::{
     Disposition, OBSERVATION_POLICY_REVISION, compress_observations_in_session_since,
+    plan_reversible_forwarding_in_session,
 };
 use tokenfold_adapters::session::SessionLedger;
 use tokenfold_adapters::{AdapterFormat, ObservationPolicy};
@@ -37,15 +38,17 @@ use tokenfold_core::measurement::{
     AuthKind, CompletionState, EventSink, MeasurementEvent, MeasurementReader, MeasurementSpec,
     UsageDisposition, format_event_line, opaque_id, resolve_model,
 };
-use tokenfold_core::report::{CompressionReport, TransformStatus};
+use tokenfold_core::report::{
+    CompressionReport, FIDELITY_SCHEMA_VERSION, RetrievalReport, TransformStatus,
+};
 use tokenfold_core::retrieval_store::{
-    RetrievalOutcome, RetrievalQuery, RetrievalStore, RetrievedOriginal, hex_sha256,
-    parse_retrieval_reference,
+    DEFAULT_TTL_SECONDS, RetrievalOutcome, RetrievalQuery, RetrievalStore, RetrievalStrategy,
+    RetrievedOriginal, hex_sha256, parse_retrieval_reference,
 };
 use tokenfold_core::stats::{self, LedgerRecord, LedgerStore, RetrievalActivity};
 use tokenfold_core::status::Status;
 use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TokenEstimator};
-use tokenfold_core::transforms::redaction::contains_secret;
+use tokenfold_core::transforms::{json_prune, redaction::contains_secret};
 use tokenfold_core::{
     CompressionInput, CompressionPolicy, Fidelity, InputFormat, Preset, PruningPolicy,
     Representation, TokenFoldError,
@@ -127,7 +130,8 @@ pub struct ProxyConfig {
     pub retrieval_store: Arc<RetrievalStore>,
     pub retrieval_activity: RetrievalActivity,
     pub retrieval_retention: RetrievalRetention,
-    /// Lossless tool-result observation compression. Disabled unless the operator opts in.
+    pub reversible_forwarding: bool,
+    /// Tool-result observation compression. Disabled unless the operator opts in.
     pub observations: ObservationPolicy,
     /// What each session has already been sent, so a committed observation is never
     /// folded a second time and cross-turn stability is evidenced rather than assumed.
@@ -787,6 +791,7 @@ fn forwarding_feature_digest(
     bypassed: bool,
     storage_requested: bool,
 ) -> String {
+    let reversible = config.reversible_forwarding && storage_requested && !config.observe;
     let (mode, observation) = if !config.compress {
         ("disabled", None)
     } else if bypassed {
@@ -799,7 +804,11 @@ fn forwarding_feature_digest(
             _ => OBSERVATION_POLICY_REVISION.to_owned(),
         };
         (
-            "observation",
+            if reversible {
+                "reversible_observation"
+            } else {
+                "observation"
+            },
             Some((revision, config.observations.min_content_tokens)),
         )
     } else if legacy_input_format(adapter).is_some() {
@@ -807,8 +816,16 @@ fn forwarding_feature_digest(
     } else {
         ("redaction_only", None)
     };
-    let policy = compression_builder(config, preset, target)
-        .store_originals(mode == "compression" && storage_requested && !config.observe)
+    let mut builder = compression_builder(config, preset, target).store_originals(
+        (mode == "compression" && storage_requested && !config.observe)
+            || mode == "reversible_observation",
+    );
+    if mode == "reversible_observation" {
+        builder = builder
+            .fidelity(Fidelity::Reversible)
+            .pruning(reversible_pruning(config));
+    }
+    let policy = builder
         .build()
         .expect("the proxy validates its host compressor controls at startup");
     let digest = tokenfold_core::features::snapshot(&policy).feature_digest;
@@ -846,6 +863,99 @@ fn apply_retrieval_overrides(
         builder = builder.retrieval_namespace(namespace);
     }
     builder
+}
+
+fn reversible_pruning(config: &ProxyConfig) -> PruningPolicy {
+    PruningPolicy {
+        keep_ratio: config.default_keep_ratio.or(Some(0.5)),
+        preserve_paths: Vec::new(),
+        retrieval_store: None,
+        retrieval_namespace: None,
+    }
+}
+
+fn publish_reversible_forwarding(
+    config: &ProxyConfig,
+    format: AdapterFormat,
+    body: &[u8],
+    policy: &CompressionPolicy,
+    session_id: Option<&str>,
+    started: Instant,
+) -> Result<Option<(Vec<u8>, CompressionReport)>, &'static str> {
+    use tokenfold_core::pipeline::{format_label, mode_label, task_scope_label};
+
+    let prepared = plan_reversible_forwarding_in_session(
+        format,
+        body,
+        policy,
+        &config.observations,
+        session_id.map(|id| (&config.sessions, Some(id))),
+        started,
+    )
+    .map_err(|_| "observation_unavailable")?;
+    let (Some((bytes, after)), Some(before)) = (prepared.candidate, prepared.original_tokens)
+    else {
+        return if prepared.reason == Some("deadline") {
+            Err("deadline")
+        } else {
+            Ok(None)
+        };
+    };
+    if prepared.originals.is_empty() {
+        return Ok(None);
+    }
+
+    let ttl = policy.retrieval_ttl_seconds.unwrap_or(DEFAULT_TTL_SECONDS);
+    let entries: Vec<_> = prepared
+        .originals
+        .iter()
+        .map(|item| {
+            (
+                item.bytes.as_slice(),
+                policy.retrieval_namespace.as_str(),
+                Some(ttl),
+            )
+        })
+        .collect();
+    let strategy = RetrievalStrategy::new(json_prune::TRANSFORM_ID, json_prune::TRANSFORM_VERSION);
+    let mut report = CompressionReport::new(
+        before,
+        after,
+        prepared.estimator,
+        Status::Compressed,
+        mode_label(policy.preset).into(),
+        format_label(prepared.format).into(),
+        task_scope_label(policy.task_scope).into(),
+        Vec::new(),
+        Vec::new(),
+    );
+    report.schema_version = FIDELITY_SCHEMA_VERSION.into();
+    report.fidelity = Some(Fidelity::Reversible);
+    report.units = prepared.units;
+    report.retrieval = Some(RetrievalReport {
+        store_namespace: policy.retrieval_namespace.clone(),
+        hash_algorithm: "sha256".into(),
+        marker_count: entries.len(),
+        ttl_seconds: Some(ttl),
+        persisted_original_bytes: entries.iter().map(|(bytes, _, _)| bytes.len()).sum(),
+        skipped_original_bytes: 0,
+    });
+    // Never release the marker-bearing candidate before the whole batch is admitted.
+    let expired = || {
+        policy
+            .deadline_ms
+            .is_some_and(|ms| started.elapsed() >= Duration::from_millis(ms))
+    };
+    match config.retrieval_store.store_batch_with_strategy_until(
+        &entries,
+        policy.retrieval_max_store_bytes(),
+        Some(&strategy),
+        expired,
+    ) {
+        Ok(Some(_)) => Ok(Some((bytes, report))),
+        Ok(None) => Err("deadline"),
+        Err(_) => Err("store_unavailable"),
+    }
 }
 
 /// Measures the requested model and checks the envelope expected by the selected route.
@@ -1040,12 +1150,49 @@ fn handle_passthrough(
                 .preview(config.observe || count_only);
             let namespace = retrieval_namespace_header(headers);
             let allowed = authorized_namespaces_from_env();
-            if allowed.is_empty() || allowed.contains(&namespace) {
+            let namespace_allowed = allowed.is_empty() || allowed.contains(&namespace);
+            if namespace_allowed {
                 builder = builder
-                    .retrieval_namespace(namespace)
+                    .retrieval_namespace(&namespace)
                     .retrieval_store_handle(Arc::clone(&config.retrieval_store));
             }
             if skip_reason.is_none()
+                && config.reversible_forwarding
+                && !config.observe
+                && !count_only
+                && !observation_redacted
+                && namespace_allowed
+                && original_storage_requested(headers)
+            {
+                let reversible = apply_retrieval_overrides(builder, config, headers)
+                    .fidelity(Fidelity::Reversible)
+                    .preview(true)
+                    .pruning(reversible_pruning(config));
+                if let Ok(policy) = reversible.build() {
+                    let result = recover_compression(config, || {
+                        publish_reversible_forwarding(
+                            config,
+                            format,
+                            &forward_body,
+                            &policy,
+                            header_value(headers, "x-tokenfold-session-id"),
+                            started,
+                        )
+                    });
+                    transform_micros = Some(started.elapsed().as_micros() as u64);
+                    match result {
+                        Some(Ok(Some((bytes, receipt)))) => {
+                            forward_body = bytes;
+                            report = Some(receipt);
+                        }
+                        Some(Ok(None)) => {}
+                        Some(Err(reason)) => skip_reason = Some(reason),
+                        None => compression_panicked = true,
+                    }
+                } else {
+                    skip_reason = Some("store_unavailable");
+                }
+            } else if skip_reason.is_none()
                 && let Ok(policy) = builder.build()
             {
                 // The session id is caller-supplied and therefore untrusted input, but it is
@@ -2177,6 +2324,7 @@ mod response_tests {
                 retrieval_store: Arc::new(RetrievalStore::memory()),
                 retrieval_activity: RetrievalActivity::default(),
                 retrieval_retention: RetrievalRetention::default(),
+                reversible_forwarding: false,
                 observations: ObservationPolicy {
                     enabled: observations,
                     min_content_tokens: 0,

@@ -1767,8 +1767,10 @@ fn apply_lossy_reduction(
             if deadline.expired() {
                 return Ok(deadline_hit());
             }
-            // Validate entries without copying originals. An unknown durable quota admits none.
-            let would_store = policy.retrieval_max_store_bytes.is_none()
+            // A public preview cannot promise space. A staged proposal still has to pass the
+            // caller's atomic quota check before it can be released.
+            let would_store = (planned_originals.is_some()
+                || policy.retrieval_max_store_bytes.is_none())
                 && retrieval_store::validate_store_input(&item.bytes, &policy.retrieval_namespace)
                     .is_ok();
             if !would_store {
