@@ -2,7 +2,10 @@
 use serde_json::{Value, json};
 use tokenfold_adapters::{
     AdapterFormat,
-    observation::{Disposition, ObservationPolicy, compress_observations_with_receipts},
+    observation::{
+        Disposition, ObservationPolicy, compress_gemini_observations_with_receipts,
+        compress_observations_with_receipts,
+    },
 };
 use tokenfold_core::retrieval_store::hex_sha256;
 use tokenfold_core::token_estimator::configured_estimator;
@@ -95,6 +98,92 @@ fn lossless() -> CompressionPolicy {
         .representation(Representation::Json)
         .build()
         .unwrap()
+}
+
+#[test]
+fn gemini_reserve_uses_the_named_route_model_without_changing_the_wire() {
+    let fixture = &FIXTURES[3];
+    let body = fixture.render("queue-1", "queue-1", r#"{ "rows" : [ 1, 2, 3 ] }"#);
+    let expected = fixture.render("queue-1", "queue-1", r#"{"rows":[1,2,3]}"#);
+    let model = "gemini-3.8-flash";
+    let builder = || CompressionPolicy::builder().representation(Representation::Json);
+    let within = builder()
+        .reserve_output_tokens(65_536)
+        .target_tokens(configured_estimator().count_bytes(expected.as_bytes()))
+        .build()
+        .unwrap();
+    let report = compress_gemini_observations_with_receipts(
+        model,
+        body.as_bytes(),
+        &enabled(),
+        &within,
+        None,
+    )
+    .unwrap();
+    assert_eq!(report.outcome.disposition, Disposition::Compressed);
+    assert_eq!(report.outcome.bytes, expected.as_bytes());
+    assert_eq!(report.units[0].route, fixture.route);
+
+    let no_input = builder()
+        .reserve_output_tokens(65_536)
+        .target_tokens(0)
+        .build()
+        .unwrap();
+    let report = compress_gemini_observations_with_receipts(
+        model,
+        body.as_bytes(),
+        &enabled(),
+        &no_input,
+        None,
+    )
+    .unwrap();
+    assert_eq!(report.outcome.bytes, body.as_bytes());
+    assert_eq!(
+        report.outcome.disposition,
+        Disposition::KeptBaseline {
+            reason: "input target is zero".into(),
+        }
+    );
+
+    // A hard target cannot be verified by the approximate Gemini token count.
+    let hard = builder()
+        .reserve_output_tokens(65_536)
+        .target_tokens(configured_estimator().count_bytes(expected.as_bytes()))
+        .require_target(true)
+        .build()
+        .unwrap();
+    let unverified =
+        compress_gemini_observations_with_receipts(model, body.as_bytes(), &enabled(), &hard, None)
+            .unwrap();
+    assert_eq!(unverified.outcome.bytes, body.as_bytes());
+    assert!(unverified.units.is_empty());
+
+    let over = builder().reserve_output_tokens(65_537).build().unwrap();
+    let report =
+        compress_gemini_observations_with_receipts(model, body.as_bytes(), &enabled(), &over, None)
+            .unwrap();
+    assert_eq!(report.outcome.bytes, body.as_bytes());
+    assert_eq!(
+        report.outcome.disposition,
+        Disposition::KeptBaseline {
+            reason: "output reserve exceeds model output limit".into(),
+        }
+    );
+
+    let spoofed = body.replacen('{', r#"{"model":"gemini-3.8-flash","#, 1);
+    let expected = expected.replacen('{', r#"{"model":"gemini-3.8-flash","#, 1);
+    for name in ["unknown", "gpt-4o"] {
+        let report = compress_gemini_observations_with_receipts(
+            name,
+            spoofed.as_bytes(),
+            &enabled(),
+            &over,
+            None,
+        )
+        .unwrap();
+        assert_eq!(report.outcome.disposition, Disposition::Compressed);
+        assert_eq!(report.outcome.bytes, expected.as_bytes());
+    }
 }
 
 impl Fixture {

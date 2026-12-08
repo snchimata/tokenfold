@@ -45,6 +45,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use tokenfold_core::codec::{DecodeFormat, OutputEncoding};
+use tokenfold_core::models::{self, ModelProvider};
 use tokenfold_core::pipeline;
 use tokenfold_core::report::{BudgetStatus, UnitReport};
 use tokenfold_core::retrieval_store::hex_sha256;
@@ -301,6 +302,7 @@ pub fn compress_local(
             start,
             receipts: &mut receipts,
             known_baseline: Some((&estimator, output.report.compressed_tokens)),
+            gemini_model: None,
         },
     )?;
     if let Some(tokens) = candidate_tokens.filter(|_| !deadline_elapsed(compression, start)) {
@@ -434,6 +436,7 @@ pub fn compress_observations_in_session(
             start: Instant::now(),
             receipts: &mut UnitReceipts::default(),
             known_baseline: None,
+            gemini_model: None,
         },
     )
     .map(|(outcome, _)| outcome)
@@ -450,6 +453,39 @@ pub fn compress_observations_with_receipts(
     policy: &ObservationPolicy,
     compression: &CompressionPolicy,
     session: Option<(&SessionLedger, Option<&str>)>,
+) -> Result<ReportedObservation, TokenFoldError> {
+    observe_with_receipts(format, payload, policy, compression, session, None)
+}
+
+/// Compress Gemini tool results with the bare model ID from the selected GenerateContent route.
+///
+/// The request body must already be redacted. A model ID in the body is ignored.
+/// Unknown IDs keep the caller's budget; local Gemini counts are estimates, not provider limits
+/// verification. An unverified hard target or an excessive output reserve keeps the baseline.
+pub fn compress_gemini_observations_with_receipts(
+    model: &str,
+    payload: &[u8],
+    policy: &ObservationPolicy,
+    compression: &CompressionPolicy,
+    session: Option<(&SessionLedger, Option<&str>)>,
+) -> Result<ReportedObservation, TokenFoldError> {
+    observe_with_receipts(
+        AdapterFormat::GeminiGenerateContent,
+        payload,
+        policy,
+        compression,
+        session,
+        Some(model),
+    )
+}
+
+fn observe_with_receipts(
+    format: AdapterFormat,
+    payload: &[u8],
+    policy: &ObservationPolicy,
+    compression: &CompressionPolicy,
+    session: Option<(&SessionLedger, Option<&str>)>,
+    gemini_model: Option<&str>,
 ) -> Result<ReportedObservation, TokenFoldError> {
     let route = match format {
         AdapterFormat::OpenAiChat | AdapterFormat::LiteLlmProxy | AdapterFormat::VercelAiSdk => {
@@ -473,6 +509,7 @@ pub fn compress_observations_with_receipts(
             start: Instant::now(),
             receipts: &mut receipts,
             known_baseline: None,
+            gemini_model,
         },
     )?;
     if !outcome.disposition.is_compressed() {
@@ -498,6 +535,7 @@ struct ObservationScope<'a> {
     start: Instant,
     receipts: &'a mut UnitReceipts,
     known_baseline: Option<(&'a dyn TokenEstimator, usize)>,
+    gemini_model: Option<&'a str>,
 }
 
 fn observe_since(
@@ -510,6 +548,7 @@ fn observe_since(
         start,
         receipts,
         known_baseline,
+        gemini_model,
     }: ObservationScope<'_>,
 ) -> Result<(ObservationOutcome, Option<usize>), TokenFoldError> {
     let expired = || deadline_elapsed(compression, start);
@@ -556,13 +595,18 @@ fn observe_since(
     let Ok(baseline) = serde_json::from_slice::<Value>(payload) else {
         return Ok(keep(Disposition::NotAChatRequest));
     };
+    if format == AdapterFormat::GeminiGenerateContent && !baseline["contents"].is_array() {
+        return Ok(keep(Disposition::NotAChatRequest));
+    }
     let model_format = match format {
         AdapterFormat::OpenAiChat | AdapterFormat::OpenAiResponses => InputFormat::OpenAiJson,
         AdapterFormat::AnthropicMessages => InputFormat::AnthropicJson,
         _ => InputFormat::Json,
     };
-    let model = if known_baseline.is_none() {
-        tokenfold_core::models::model_for_request(model_format, payload)?
+    let model = if let Some(name) = gemini_model {
+        models::model_for_id(ModelProvider::Gemini, name)?
+    } else if known_baseline.is_none() {
+        models::model_for_request(model_format, payload)?
     } else {
         None
     };
@@ -572,8 +616,22 @@ fn observe_since(
     let count = |bytes: &[u8]| candidate_count(estimator, compression, start, bytes);
     let reserved_target = model.and_then(|model| model.reserved_input_target(compression));
     if reserved_target == Some(0) {
+        let reason = match (gemini_model, model) {
+            (Some(_), Some(model))
+                if compression.reserve_output_tokens > model.max_output_tokens =>
+            {
+                "output reserve exceeds model output limit"
+            }
+            (Some(_), _) => "input target is zero",
+            _ => "output reserve leaves no input budget",
+        };
         return Ok(keep(Disposition::KeptBaseline {
-            reason: "output reserve leaves no input budget".into(),
+            reason: reason.into(),
+        }));
+    }
+    if gemini_model.is_some() && compression.require_target {
+        return Ok(keep(Disposition::KeptBaseline {
+            reason: "Gemini hard target cannot be verified with a local estimate".into(),
         }));
     }
     let reserved_before = if let Some(target) = reserved_target {
@@ -611,9 +669,6 @@ fn observe_since(
             provider::responses_units(&baseline, payload, policy, &skip, &expired)
         }
         AdapterFormat::GeminiGenerateContent => {
-            if !baseline["contents"].is_array() {
-                return Ok(keep(Disposition::NotAChatRequest));
-            }
             provider::gemini_units(&baseline, payload, policy, &skip, &expired)
         }
         _ => {

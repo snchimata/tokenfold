@@ -13,6 +13,7 @@ const BUNDLED: &str = include_str!("../models.toml");
 pub enum ModelProvider {
     OpenAi,
     Anthropic,
+    Gemini,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -30,6 +31,7 @@ pub struct ModelSpec {
     pub tokenizer: ModelTokenizer,
     /// Exact tokenizer for the actual text, not a claim about provider request framing.
     pub is_exact: bool,
+    /// Shared context window, or the standalone input limit for Gemini.
     pub context_tokens: usize,
     pub max_output_tokens: usize,
 }
@@ -39,9 +41,15 @@ impl ModelSpec {
         if policy.reserve_output_tokens == 0 {
             return None;
         }
-        let available = self
-            .context_tokens
-            .saturating_sub(policy.reserve_output_tokens);
+        let available = if self.provider == ModelProvider::Gemini {
+            if policy.reserve_output_tokens > self.max_output_tokens {
+                return Some(0);
+            }
+            self.context_tokens
+        } else {
+            self.context_tokens
+                .saturating_sub(policy.reserve_output_tokens)
+        };
         Some(
             policy
                 .target_tokens
@@ -92,9 +100,13 @@ impl ModelRegistry {
             }
         }
         for model in registry.models.values() {
-            if model.max_output_tokens == 0
-                || model.max_output_tokens > model.context_tokens
-                || (model.tokenizer == ModelTokenizer::Estimated && model.is_exact)
+            if model.context_tokens == 0
+                || model.max_output_tokens == 0
+                || (model.provider != ModelProvider::Gemini
+                    && model.max_output_tokens > model.context_tokens)
+                || (model.is_exact
+                    && (model.tokenizer == ModelTokenizer::Estimated
+                        || model.provider == ModelProvider::Gemini))
             {
                 return Err(TokenFoldError::ConfigError(
                     "model context, output limit, or tokenizer exactness is inconsistent".into(),
@@ -143,6 +155,14 @@ pub fn model_for_request(
     let Ok(NamedModel { model: Some(name) }) = serde_json::from_slice(body) else {
         return Ok(None);
     };
+    model_for_id(provider, &name)
+}
+
+/// Resolve an exact model ID already selected by the caller's provider protocol.
+pub fn model_for_id(
+    provider: ModelProvider,
+    name: &str,
+) -> Result<Option<&'static ModelSpec>, TokenFoldError> {
     static REGISTRY: OnceLock<Result<ModelRegistry, String>> = OnceLock::new();
     let registry = REGISTRY
         .get_or_init(|| {
@@ -156,13 +176,14 @@ pub fn model_for_request(
         .as_ref()
         .map_err(|message| TokenFoldError::ConfigError(message.clone()))?;
     Ok(registry
-        .get(&name)
+        .get(name)
         .filter(|model| model.provider == provider))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::token_estimator::{TokenEstimator, for_model};
 
     #[test]
     fn bundled_model_limits_are_dated_and_only_match_known_ids() {
@@ -175,6 +196,37 @@ mod tests {
         let anthropic = models.get("claude-sonnet-4-6").unwrap();
         assert!(!anthropic.is_exact);
         assert!(models.get("gpt-4o-unknown").is_none());
+    }
+
+    #[test]
+    fn gemini_split_reserve_keeps_the_published_input_limit() {
+        let models = ModelRegistry::load(None).unwrap();
+        for id in ["gemini-3.8-flash", "gemini-3.5-flash-lite"] {
+            let model = models
+                .get(id)
+                .unwrap_or_else(|| panic!("bundled model missing: {id}"));
+            assert_eq!(model.context_tokens, 1_048_576);
+            assert_eq!(model.max_output_tokens, 65_536);
+            assert_eq!(model.tokenizer, ModelTokenizer::Estimated);
+            assert!(!model.is_exact);
+            assert!(!for_model(Some(model)).info().is_exact);
+            for (reserve, input_target, expected) in [
+                (0, None, None),
+                (1, None, Some(1_048_576)),
+                (65_536, None, Some(1_048_576)),
+                (65_536, Some(1024), Some(1024)),
+                (65_537, Some(1024), Some(0)),
+            ] {
+                let mut policy = CompressionPolicy::builder().reserve_output_tokens(reserve);
+                if let Some(target) = input_target {
+                    policy = policy.target_tokens(target);
+                }
+                assert_eq!(
+                    model.reserved_input_target(&policy.build().unwrap()),
+                    expected
+                );
+            }
+        }
     }
 
     #[test]

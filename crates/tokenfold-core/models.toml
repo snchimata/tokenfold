@@ -40,3 +40,19 @@ tokenizer = "estimated"
 is_exact = false
 context_tokens = 1000000
 max_output_tokens = 128000
+
+# https://aistudio.google.com/docs/models/gemini-3.8-flash
+[models."gemini-3.8-flash"]
+provider = "gemini"
+tokenizer = "estimated"
+is_exact = false
+context_tokens = 1048576
+max_output_tokens = 65536
+
+# https://aistudio.google.com/docs/models/gemini-3.5-flash-lite
+[models."gemini-3.5-flash-lite"]
+provider = "gemini"
+tokenizer = "estimated"
+is_exact = false
+context_tokens = 1048576
+max_output_tokens = 65536

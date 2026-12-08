@@ -27,6 +27,8 @@
   bounded cache local to each count.
 - Reuse exact counts for repeated compact JSON fragments and skip recounting byte-identical
   transform results.
+- Use split input and output limits for known Gemini models in the explicit local Rust
+  adapter. The adapter takes the model ID from the caller's route and uses approximate counts.
 - Report the producing strategy and version on successful retrieval of reversible pruning
   and wrap originals, without changing marker syntax or the CLI's restored bytes.
 - Restore complete JSON payloads and legacy wrap captures with the Rust marker resolver.

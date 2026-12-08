@@ -298,6 +298,14 @@ compression and unit counts, even when the reserve is off. Approximate
 models and overrides with `is_exact = false` are reported as estimates.
 These counts describe the serialized input, not provider framing or billing.
 
+The explicit Rust Gemini GenerateContent adapter can take the model ID from
+the route via `compress_gemini_observations_with_receipts`. For Gemini,
+`context_tokens` is the independent input limit: a valid output reserve does
+not subtract from it. If the reserve exceeds `max_output_tokens` or a hard
+target cannot be verified from the local estimate, the adapter keeps the
+baseline. No generation parameters are modified, and this does not enable
+Gemini forwarding in the proxy.
+
 ## Compressor controls
 
 ```toml
