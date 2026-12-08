@@ -497,7 +497,14 @@ fn compress_inner(
         protect_workflow,
     )?;
     if !redact_only {
-        apply_output_encoding(&mut output, format, policy, estimator, original_bytes)?;
+        apply_output_encoding(
+            &mut output,
+            format,
+            policy,
+            estimator,
+            original_bytes,
+            &deadline,
+        )?;
     }
     if let Some(original) = deferred_original
         && (!policy.require_target || output.report.meets_exact_target())
@@ -552,6 +559,7 @@ fn apply_output_encoding(
     policy: &CompressionPolicy,
     estimator: &dyn TokenEstimator,
     original_bytes: usize,
+    deadline: &Deadline,
 ) -> Result<(), TokenFoldError> {
     use crate::codec::OutputEncoding;
     if policy.encoding == OutputEncoding::Toon {
@@ -560,23 +568,44 @@ fn apply_output_encoding(
                 "TOON encoding is only valid for generic JSON input".to_string(),
             ));
         }
-        // Explicit encoding is part of the output contract, not an optional transform.
+        // Zero disables optional transforms, but still honors a mandatory codec.
+        let timed = policy.deadline_ms.is_some_and(|ms| ms != 0);
+        let deadline_error = || {
+            TokenFoldError::InvalidInput(
+                "TOON output could not be verified before the compression deadline; use JSON or increase the deadline".into(),
+            )
+        };
+        let mut expired = || timed && deadline.expired();
         let tokens_before = output.report.compressed_tokens;
-        let encoded = crate::codec::encode_toon(&output.bytes)?;
+        let (encoded, decoded) =
+            crate::codec::encode_toon_verified(&output.bytes, timed.then_some(&mut expired))?
+                .ok_or_else(deadline_error)?;
         if encoded.len() > original_bytes {
             return Err(TokenFoldError::InvalidInput(
                 "TOON output would increase byte size over the input; use JSON".into(),
             ));
         }
         if policy.fidelity.is_some() {
-            let decoded = crate::decode(&encoded, crate::DecodeFormat::Toon)?;
-            if !transforms::json::minify_json(&output.bytes).is_ok_and(|json| json == decoded) {
+            let decoded = crate::codec::toon_literal_json(&decoded, timed.then_some(&mut expired))?
+                .ok_or_else(deadline_error)?;
+            let literals_match =
+                safety::validated_json_matches_minified(&output.bytes, &decoded, &mut expired);
+            if expired() {
+                return Err(deadline_error());
+            }
+            if !literals_match {
                 return Err(TokenFoldError::InvalidInput(
                     "TOON cannot round-trip this JSON without changing its literals".into(),
                 ));
             }
         }
-        let tokens_after = estimator.count_bytes(&encoded);
+        let tokens_after = if timed {
+            deadline
+                .count_candidate(estimator, &encoded)
+                .ok_or_else(deadline_error)?
+        } else {
+            estimator.count_bytes(&encoded)
+        };
         if tokens_after > output.report.original_tokens {
             return Err(TokenFoldError::InvalidInput(
                 "TOON output would increase token count over the input; use JSON".into(),

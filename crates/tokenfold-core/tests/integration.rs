@@ -97,6 +97,116 @@ fn deadline_does_not_substitute_json_for_an_explicit_toon_encoding() {
 }
 
 #[test]
+fn spent_positive_toon_deadline_refuses_output_and_does_not_store_an_original() {
+    use std::time::{Duration, Instant};
+    let store = std::env::temp_dir().join(format!("tokenfold-toon-late-{}", std::process::id()));
+    let policy = CompressionPolicy::builder()
+        .deadline_ms(25)
+        .encoding(tokenfold_core::OutputEncoding::Toon)
+        .store_originals(true)
+        .retrieval_store_path(Some(store.clone()))
+        .build()
+        .unwrap();
+    let result = tokenfold_core::pipeline::compress_since(
+        CompressionInput::json(br#"{ "items": [{"id":1},{"id":2}] }"#),
+        &policy,
+        Instant::now() - Duration::from_millis(30),
+    );
+    assert!(
+        matches!(result, Err(tokenfold_core::TokenFoldError::InvalidInput(message)) if message.contains("TOON") && message.contains("deadline"))
+    );
+    assert!(!store.exists());
+}
+
+#[test]
+fn timed_toon_uses_checked_final_accounting() {
+    use tokenfold_core::report::EstimatorInfo;
+    use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TokenEstimator};
+
+    struct RefuseEncodedCount;
+    impl TokenEstimator for RefuseEncodedCount {
+        fn info(&self) -> EstimatorInfo {
+            ByteHeuristicEstimator.info()
+        }
+        fn count_bytes(&self, bytes: &[u8]) -> usize {
+            ByteHeuristicEstimator.count_bytes(bytes)
+        }
+        fn count_bytes_until(&self, bytes: &[u8], _: &mut dyn FnMut() -> bool) -> Option<usize> {
+            bytes.starts_with(b"{").then(|| self.count_bytes(bytes))
+        }
+    }
+    let policy = CompressionPolicy::builder()
+        .deadline_ms(5000)
+        .encoding(tokenfold_core::OutputEncoding::Toon)
+        .build()
+        .unwrap();
+    let result = tokenfold_core::pipeline::compress_with_estimator(
+        CompressionInput::json(br#"{ "items": [{"id":1},{"id":2}] }"#),
+        &policy,
+        &RefuseEncodedCount,
+    );
+    assert!(
+        matches!(result, Err(tokenfold_core::TokenFoldError::InvalidInput(message)) if message.contains("TOON") && message.contains("deadline"))
+    );
+}
+
+#[test]
+#[ignore = "manual C7 TOON wall-time evidence; run optimized on one thread"]
+fn explicit_toon_deadline_probe() {
+    use std::time::Instant;
+    use tokenfold_core::{Fidelity, OutputEncoding, Representation, TokenFoldError};
+
+    let policy = |ms| {
+        let builder = CompressionPolicy::builder()
+            .fidelity(Fidelity::Lossless)
+            .representation(Representation::Json)
+            .encoding(OutputEncoding::Toon);
+        match ms {
+            None => builder,
+            Some(ms) => builder.deadline_ms(ms),
+        }
+        .build()
+        .unwrap()
+    };
+    let untimed = policy(None);
+    let timed = policy(Some(25));
+    let encoder = tokenfold_core::pipeline::configured_estimator();
+    for rows in [64, 1024, 8192] {
+        let row = r#"{ "task_id": 423, "status": "queued", "active": true }"#;
+        let body = format!("[{row}{}]", format!(",\n{row}").repeat(rows - 1));
+        let input = &|| CompressionInput::json(body.as_bytes());
+        let start = Instant::now();
+        let reference =
+            tokenfold_core::pipeline::compress_with_estimator(input(), &untimed, encoder).unwrap();
+        let baseline = start.elapsed();
+        for _ in 0..3 {
+            let start = Instant::now();
+            let result =
+                tokenfold_core::pipeline::compress_with_estimator(input(), &timed, encoder);
+            let elapsed = start.elapsed();
+            let outcome = match result {
+                Ok(report) => {
+                    assert_eq!(report.bytes, reference.bytes);
+                    assert_eq!(report.report.output_encoding, "toon");
+                    assert!(report.report.encoding.unwrap().roundtrip_verified);
+                    "verified"
+                }
+                Err(TokenFoldError::InvalidInput(message)) if message.contains("deadline") => {
+                    "refused"
+                }
+                Err(error) => panic!("unexpected TOON failure: {error}"),
+            };
+            println!(
+                "bytes={} untimed_us={} timed_us={} outcome={outcome}",
+                body.len(),
+                baseline.as_micros(),
+                elapsed.as_micros()
+            );
+        }
+    }
+}
+
+#[test]
 fn toon_compression_legacy_policy_cannot_commit_pruning_before_encoding() {
     use tokenfold_core::budget::LossyPath;
     let result = CompressionPolicy::builder()

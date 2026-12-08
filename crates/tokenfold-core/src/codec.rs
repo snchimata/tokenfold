@@ -23,19 +23,74 @@ pub enum DecodeFormat {
 }
 
 pub fn encode_toon(input: &[u8]) -> Result<Vec<u8>, TokenFoldError> {
-    let value: Value = serde_json::from_slice(input).map_err(|e| {
+    Ok(encode_toon_verified(input, None)?
+        .expect("unbounded TOON verification cannot expire")
+        .0)
+}
+
+pub(crate) fn encode_toon_verified(
+    input: &[u8],
+    mut expired: Option<&mut dyn FnMut() -> bool>,
+) -> Result<Option<(Vec<u8>, Value)>, TokenFoldError> {
+    let parsed = if let Some(check) = &mut expired {
+        crate::transforms::json::parse_json_checked(input, check)
+    } else {
+        serde_json::from_slice(input).map(Some)
+    };
+    let Some(value) = parsed.map_err(|e| {
         TokenFoldError::InvalidInput(format!("invalid JSON for TOON encoding: {e}"))
-    })?;
-    let encoded = toon_format::encode_default(&value)
-        .map_err(|e| TokenFoldError::InternalError(format!("TOON encoding failed: {e}")))?;
-    let decoded: Value = toon_format::decode_default(&encoded)
+    })?
+    else {
+        return Ok(None);
+    };
+    let encoded = toon_format::encode_default(&value);
+    if expired.as_mut().is_some_and(|check| check()) {
+        return Ok(None);
+    }
+    let encoded =
+        encoded.map_err(|e| TokenFoldError::InternalError(format!("TOON encoding failed: {e}")))?;
+    let decoded: Result<Value, _> = toon_format::decode_default(&encoded);
+    if expired.as_mut().is_some_and(|check| check()) {
+        return Ok(None);
+    }
+    let decoded = decoded
         .map_err(|e| TokenFoldError::InternalError(format!("TOON verification failed: {e}")))?;
     if decoded != value {
         return Err(TokenFoldError::InternalError(
             "TOON round-trip verification mismatch".to_string(),
         ));
     }
-    Ok(encoded.into_bytes())
+    if expired.as_mut().is_some_and(|check| check()) {
+        return Ok(None);
+    }
+    Ok(Some((encoded.into_bytes(), decoded)))
+}
+
+/// The fidelity gate compares what public TOON decoding would yield, without decoding TOON twice.
+pub(crate) fn toon_literal_json(
+    value: &Value,
+    mut expired: Option<&mut dyn FnMut() -> bool>,
+) -> Result<Option<Vec<u8>>, TokenFoldError> {
+    let framed = match &mut expired {
+        Some(check) => contains_folded_frame_checked(value, check),
+        None => Some(contains_folded_frame(value)),
+    };
+    let Some(framed) = framed else {
+        return Ok(None);
+    };
+    let bytes = match &mut expired {
+        Some(check) => crate::transforms::json::write_json_checked(value, check),
+        None => serde_json::to_vec(value).map(Some),
+    }
+    .map_err(|e| TokenFoldError::InternalError(format!("failed to serialize decoded TOON: {e}")))?;
+    if framed && let Some(bytes) = &bytes {
+        let result = decode_json(bytes);
+        if expired.as_mut().is_some_and(|check| check()) {
+            return Ok(None);
+        }
+        return result.map(Some);
+    }
+    Ok(bytes)
 }
 
 pub fn decode(input: &[u8], from: DecodeFormat) -> Result<Vec<u8>, TokenFoldError> {
@@ -154,6 +209,21 @@ fn detect_decode_format(input: &[u8]) -> Result<DecodeFormat, TokenFoldError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_toon_proof_matches_public_decode() {
+        for source in [
+            br#"{ "outer": [{"id":1,"name":"Ada"},{"id":2,"name":"Lin"}] }"#.as_slice(),
+            br#"{"escaped":"quoted \"value\"","id":18446744073709551615}"#,
+            br#"{"__tf_cols__":["id"],"__tf_rows__":[[1],[2]]}"#,
+        ] {
+            let (encoded, value) = encode_toon_verified(source, None).unwrap().unwrap();
+            assert_eq!(
+                toon_literal_json(&value, None).unwrap().unwrap(),
+                decode(&encoded, DecodeFormat::Toon).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn toon_round_trip_then_reverses_tokenfold_frames() {
