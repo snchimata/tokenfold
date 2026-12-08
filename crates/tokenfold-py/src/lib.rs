@@ -602,6 +602,28 @@ fn sdk_retrieve_tool_json(protocol: &str) -> Option<String> {
     tokenfold_adapters::sdk::retrieve_tool_json(protocol)
 }
 
+#[pyclass(name = "_SdkRestoreClient", frozen)]
+struct SdkRestoreClient(tokenfold_adapters::sdk::RestoreClient);
+
+#[pymethods]
+impl SdkRestoreClient {
+    #[new]
+    fn new() -> Self {
+        Self(tokenfold_adapters::sdk::RestoreClient::default())
+    }
+
+    fn restore_json(&self, py: Python<'_>, wire: String) -> PyResult<String> {
+        py.detach(|| self.0.restore_json(&wire))
+            .map_err(|_| InternalError::new_err("native restore failed"))
+    }
+
+    fn stats_json(&self) -> PyResult<String> {
+        self.0
+            .stats_json()
+            .map_err(|_| InternalError::new_err("native stats failed"))
+    }
+}
+
 #[pyclass(name = "_SdkPreparation", frozen)]
 struct SdkPreparation(std::sync::Mutex<tokenfold_adapters::sdk::PrepareSession>);
 
@@ -1223,6 +1245,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(sdk_begin_prepare, m)?)?;
     m.add_function(wrap_pyfunction!(sdk_restore_json, m)?)?;
     m.add_function(wrap_pyfunction!(sdk_retrieve_tool_json, m)?)?;
+    m.add_class::<SdkRestoreClient>()?;
     m.add_class::<SdkPreparation>()?;
     m.add_function(wrap_pyfunction!(detect, m)?)?;
     m.add_function(wrap_pyfunction!(decode, m)?)?;

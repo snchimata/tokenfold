@@ -6,6 +6,7 @@ use super::{Code, ErrorData, effective_mode, serialize_reply};
 use crate::codec::contains_folded_frame;
 use crate::report::SupportMode;
 use crate::retrieval_store::{RetrievalOutcome, RetrievalQuery, RetrievalStore, resolve_markers};
+use crate::stats::{RetrievalActivity, RetrievalEvent};
 use crate::transforms::{json_dict, json_fold, log_fold};
 
 // Bound compressed input, cumulative store reads, and each representation on restore.
@@ -51,14 +52,46 @@ struct Restored {
 
 /// Restore native SDK text or resolve a marker in an explicitly enabled local store.
 pub fn restore_json(wire: &str) -> serde_json::Result<String> {
+    restore_with_activity(wire, None)
+}
+
+/// Independent retrieval accounting for a native SDK client.
+#[derive(Default)]
+pub struct RestoreClient(RetrievalActivity);
+
+impl RestoreClient {
+    pub fn restore_json(&self, wire: &str) -> serde_json::Result<String> {
+        restore_with_activity(wire, Some(&self.0))
+    }
+
+    pub fn stats_json(&self) -> serde_json::Result<String> {
+        let totals = self.0.snapshot();
+        serde_json::to_string(&serde_json::json!({"retrieval": {
+            "hit": totals.hits, "miss": totals.misses, "expired": totals.expired
+        }}))
+    }
+}
+
+fn restore_with_activity(
+    wire: &str,
+    activity: Option<&RetrievalActivity>,
+) -> serde_json::Result<String> {
     serialize_reply(
         serde_json::from_str(wire)
             .map_err(|_| ErrorData::new(Code::BadOption))
-            .and_then(|call| restore(call).map_err(ErrorData::new)),
+            .and_then(|call| restore(call, activity).map_err(ErrorData::new)),
     )
 }
 
-fn restore(Call { text, store, query }: Call) -> Result<Restored, Code> {
+fn restore(
+    Call { text, store, query }: Call,
+    activity: Option<&RetrievalActivity>,
+) -> Result<Restored, Code> {
+    let record = |event| {
+        if let Some(activity) = activity {
+            activity.record(event);
+        }
+    };
     if effective_mode(SupportMode::Optimize).1 {
         return Ok(Restored { output: text });
     }
@@ -88,19 +121,31 @@ fn restore(Call { text, store, query }: Call) -> Result<Restored, Code> {
         crate::TokenFoldError::InvalidInput(_) => Code::BadOption,
         _ => Code::Internal,
     })?;
-    let bytes = match result {
+    let (bytes, from_store) = match result {
         // Originals are data, not another instruction to decode or open the store.
-        RetrievalOutcome::Found(found) if found.marker_count != 0 => found.bytes,
-        RetrievalOutcome::Found(found) => restore_inline(found.bytes)?,
+        RetrievalOutcome::Found(found) if found.marker_count != 0 => (found.bytes, true),
+        RetrievalOutcome::Found(found) => (restore_inline(found.bytes)?, false),
         RetrievalOutcome::Missing if store.is_none() => return Err(Code::NeedsStore),
-        RetrievalOutcome::Missing => return Err(Code::NotFound),
-        RetrievalOutcome::Expired => return Err(Code::Expired),
+        RetrievalOutcome::Missing => {
+            record(RetrievalEvent::Miss);
+            return Err(Code::NotFound);
+        }
+        RetrievalOutcome::Expired => {
+            record(RetrievalEvent::Expired);
+            return Err(Code::Expired);
+        }
         RetrievalOutcome::Unauthorized => return Err(Code::NamespaceDenied),
         RetrievalOutcome::OverBudget { .. } => return Err(Code::TooLarge),
     };
     let output = String::from_utf8(bytes).map_err(|_| Code::NotJson)?;
     if query.is_some_and(|query| !query.matches_text(&output)) {
+        if from_store {
+            record(RetrievalEvent::Miss);
+        }
         return Err(Code::NotFound);
+    }
+    if from_store {
+        record(RetrievalEvent::Hit);
     }
     Ok(Restored { output })
 }

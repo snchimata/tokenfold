@@ -110,9 +110,18 @@ def test_private_reversible_prepare_publishes_restorable_markers(tmp_path):
     marked_rows = json.loads(marked)["rows"]
     index, row = next((i, row) for i, row in enumerate(marked_rows) if "$tf_ref" in row)
     call = dict(ref=json.dumps(row["$tf_ref"]), query="record")
-    retrieved = json.loads(_native._sdk_restore_json(json.dumps(
+    restore_client = _native._SdkRestoreClient()
+    other = _native._SdkRestoreClient()
+    retrieved = json.loads(restore_client.restore_json(json.dumps(
         dict(text=call["ref"], query=call["query"], store=store))))["output"]
     assert retrieved == json.dumps(json.loads(original)["rows"][index], separators=(",", ":"))
+    miss = json.loads(restore_client.restore_json(json.dumps(
+        dict(text=call["ref"], query="nonmatching", store=store))))
+    assert miss["error"]["code"] == "not_found"
+    assert json.loads(restore_client.stats_json()) == {
+        "retrieval": {"hit": 1, "miss": 1, "expired": 0}}
+    assert json.loads(other.stats_json()) == {
+        "retrieval": {"hit": 0, "miss": 0, "expired": 0}}
     body = json.loads(provider_decision["output"])
     tool = body["tools"][0]["function"]["name"]
     body["messages"] += [

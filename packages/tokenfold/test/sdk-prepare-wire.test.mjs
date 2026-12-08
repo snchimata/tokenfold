@@ -132,9 +132,17 @@ test('private reversible prepare publishes restorable markers', async () => {
     const markedRows = JSON.parse(marked).rows;
     const index = markedRows.findIndex(row => '$tf_ref' in row);
     const args = {ref: JSON.stringify(markedRows[index].$tf_ref), query: 'record'};
-    const retrieved = JSON.parse(await native()._sdkRestoreJson(
+    const Client = native()._SdkRestoreClient;
+    const restoreClient = new Client();
+    const other = new Client();
+    const retrieved = JSON.parse(await restoreClient.restoreJson(
       JSON.stringify({text: args.ref, query: args.query, store: requestStore}))).output;
     assert.equal(retrieved, rows[index]);
+    const miss = JSON.parse(await restoreClient.restoreJson(
+      JSON.stringify({text: args.ref, query: 'nonmatching', store: requestStore})));
+    assert.equal(miss.error.code, 'not_found');
+    assert.deepEqual(JSON.parse(restoreClient.statsJson()), {retrieval: {hit: 1, miss: 1, expired: 0}});
+    assert.deepEqual(JSON.parse(other.statsJson()), {retrieval: {hit: 0, miss: 0, expired: 0}});
     const body = JSON.parse(prepared.output);
     body.messages.push(
       {role: 'assistant', tool_calls: [{id: 'retrieve-1', type: 'function',

@@ -5,6 +5,79 @@
 use serde_json::json;
 
 #[test]
+fn retrieval_stats_are_local_to_one_mcp_session_and_do_not_echo_inputs() {
+    use tokenfold_core::retrieval_store::RetrievalStore;
+
+    let root = unique_temp_path("retrieve_activity");
+    let store = RetrievalStore::filesystem(&root);
+    let live = store.store(b"parser original", "host", None).unwrap();
+    let expired = store.store(b"expired original", "host", Some(0)).unwrap();
+    let too_large = store.store(&[b'x'; 65], "host", None).unwrap();
+    let env = [
+        ("TOKENFOLD_RETRIEVAL_STORE_PATH", root.to_str().unwrap()),
+        ("TOKENFOLD_RETRIEVAL_AUTHORIZED_NAMESPACES", "host"),
+        ("TOKENFOLD_RETRIEVAL_MAX_RESTORE_BYTES", "64"),
+        ("TOKENFOLD_ANALYTICS_ENABLED", "false"),
+    ];
+    let call = |id, name, arguments| {
+        json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+        "params":{"name":name,"arguments":arguments}})
+        .to_string()
+            + "\n"
+    };
+    let stats = call(6, "tokenfold_stats", json!({}));
+    let messages = [
+        call(
+            1,
+            "tokenfold_retrieve",
+            json!({"hash":live.hash,"namespace":"host"}),
+        ),
+        call(
+            2,
+            "tokenfold_retrieve",
+            json!({"hash":live.hash,"namespace":"host","query":"querycanary"}),
+        ),
+        call(
+            3,
+            "tokenfold_retrieve",
+            json!({"hash":expired.hash,"namespace":"host"}),
+        ),
+        call(
+            4,
+            "tokenfold_retrieve",
+            json!({"hash":live.hash,"namespace":"other"}),
+        ),
+        call(
+            5,
+            "tokenfold_retrieve",
+            json!({"hash":too_large.hash,"namespace":"host"}),
+        ),
+        stats.clone(),
+        call(7, "tokenfold_stats", json!({"window":"1h"})),
+    ]
+    .concat();
+    let replies = run_mcp_with_env(&messages, &env);
+    let new_session = run_mcp_with_env(&stats, &env);
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(
+        replies[5]["result"]["structuredContent"]["retrieval"],
+        json!({"markers":0,"hits":1,"misses":1,"expired":1})
+    );
+    assert_eq!(
+        replies[6]["result"]["structuredContent"]["retrieval"],
+        json!({"markers":0,"hits":0,"misses":0,"expired":0})
+    );
+    assert_eq!(
+        new_session[0]["result"]["structuredContent"]["retrieval"],
+        json!({"markers":0,"hits":0,"misses":0,"expired":0})
+    );
+    let serialized = replies[5].to_string();
+    assert!(!serialized.contains("parser original"));
+    assert!(!serialized.contains("querycanary"));
+    assert!(!serialized.contains(&live.hash));
+}
+
+#[test]
 fn retrieval_query_with_hash_filters_the_named_original_not_the_manifest() {
     use tokenfold_core::retrieval_store::RetrievalStore;
 

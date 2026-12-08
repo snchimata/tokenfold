@@ -14,8 +14,8 @@
 //!
 //! Fields with no honest data source yet are zero-filled rather than invented, each with a
 //! comment at its computation site: `cache` (no cache subsystem exists anywhere in this
-//! codebase), `retrieval.hits`/`misses`/`expired` (only store-time marker counts are tracked,
-//! not later retrieval-attempt outcomes), `latency` (no per-request timing is threaded through
+//! codebase), retrieval outcomes in historical ledger aggregation (live surfaces record
+//! these separately), `latency` (no per-request timing is threaded through
 //! `CompressionReport`/`LedgerRecord` yet — every `TransformReport.elapsed_micros` in this
 //! codebase is already always `None`), and `untrusted_filter_count` (no count of skipped
 //! untrusted filter packs is threaded through to the ledger yet).
@@ -23,6 +23,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::errors::TokenFoldError;
 use crate::measurement::ProviderUsage;
 use crate::report::CompressionReport;
+use crate::retrieval_store::RetrievalOutcome;
 use crate::status::Status;
 
 pub const SCHEMA_VERSION: &str = "1.0";
@@ -41,6 +43,50 @@ pub struct RetrievalStats {
     pub hits: usize,
     pub misses: usize,
     pub expired: usize,
+}
+
+#[derive(Clone, Copy)]
+pub enum RetrievalEvent {
+    Hit,
+    Miss,
+    Expired,
+}
+
+/// Holds only counts for the current server/session/client. No ledger or store I/O.
+#[derive(Default)]
+pub struct RetrievalActivity(Mutex<RetrievalStats>);
+
+impl RetrievalActivity {
+    pub fn record(&self, event: RetrievalEvent) {
+        let mut totals = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        let counter = match event {
+            RetrievalEvent::Hit => &mut totals.hits,
+            RetrievalEvent::Miss => &mut totals.misses,
+            RetrievalEvent::Expired => &mut totals.expired,
+        };
+        *counter = counter.saturating_add(1);
+    }
+
+    pub fn record_outcome<T>(&self, outcome: &RetrievalOutcome<T>) {
+        self.record(match outcome {
+            RetrievalOutcome::Found(_) => RetrievalEvent::Hit,
+            RetrievalOutcome::Missing => RetrievalEvent::Miss,
+            RetrievalOutcome::Expired => RetrievalEvent::Expired,
+            RetrievalOutcome::Unauthorized | RetrievalOutcome::OverBudget { .. } => return,
+        });
+    }
+
+    pub fn snapshot(&self) -> RetrievalStats {
+        *self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Fill the outcomes that the historical compression ledger does not record.
+    pub fn with_markers(&self, markers: usize) -> RetrievalStats {
+        RetrievalStats {
+            markers,
+            ..self.snapshot()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]

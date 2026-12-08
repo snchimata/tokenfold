@@ -176,6 +176,7 @@ fn main() {
         representation: cli.representation,
         disabled_compressors,
         retrieval_store: Arc::new(retrieval_store),
+        retrieval_activity: Default::default(),
         retrieval_retention,
         observations: ObservationPolicy {
             enabled: cli.observations,

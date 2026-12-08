@@ -50,6 +50,67 @@ fn private_restore_query_filters_only_a_complete_authorized_original() {
     }
 }
 
+#[test]
+fn restore_client_counts_only_terminal_store_results_once_and_is_isolated() {
+    use serde_json::{Value, json};
+    use tokenfold_core::retrieval_store::RetrievalStore;
+    use tokenfold_core::sdk::RestoreClient;
+
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold-sdk-retrieval-activity-{}",
+        std::process::id()
+    ));
+    let store = RetrievalStore::filesystem(root.join("retrieve"));
+    let live = store
+        .store(br#"{"row":"parser original"}"#, "sdk", None)
+        .unwrap();
+    let expired = store.store(b"expired original", "sdk", Some(0)).unwrap();
+    let a = RestoreClient::default();
+    let b = RestoreClient::default();
+    let attempt = |text: String, query: Option<&str>| {
+        let wire = json!({"text":text,"query":query,"store":{"namespace":"sdk","data_dir":root}});
+        serde_json::from_str::<Value>(&a.restore_json(&wire.to_string()).unwrap()).unwrap()
+    };
+    let snapshot = |client: &RestoreClient| {
+        serde_json::from_str::<Value>(&client.stats_json().unwrap()).unwrap()
+    };
+    let marker = json!({"$tf_ref":{"hash":live.hash,"alg":"sha256","namespace":"sdk"}});
+    assert_eq!(
+        attempt(json!([marker, marker]).to_string(), Some("parser"))["output"],
+        r#"[{"row":"parser original"},{"row":"parser original"}]"#
+    );
+    assert_eq!(
+        attempt(live.hash.clone(), Some("unknown"))["error"]["code"],
+        "not_found"
+    );
+    assert_eq!(attempt("0".repeat(64), None)["error"]["code"], "not_found");
+    assert_eq!(attempt(expired.hash, None)["error"]["code"], "expired");
+    assert_eq!(
+        attempt("plain parser".into(), Some("parser"))["output"],
+        "plain parser"
+    );
+    assert_eq!(
+        attempt(
+            json!({"hash":live.hash,"alg":"sha256","namespace":"other"}).to_string(),
+            None
+        )["error"]["code"],
+        "namespace_denied"
+    );
+    assert_eq!(
+        attempt(live.hash, Some("----"))["error"]["code"],
+        "bad_option"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(
+        snapshot(&a),
+        json!({"retrieval":{"hit":1,"miss":2,"expired":1}})
+    );
+    assert_eq!(
+        snapshot(&b),
+        json!({"retrieval":{"hit":0,"miss":0,"expired":0}})
+    );
+}
+
 const RESTORE_LIMIT: usize = 8 * 1024 * 1024;
 
 fn restore_wire(call: serde_json::Value) -> serde_json::Value {

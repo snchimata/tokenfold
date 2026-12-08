@@ -20,7 +20,7 @@ mod restore;
 mod stepped;
 #[doc(hidden)]
 pub use restore::MAX_RESTORE_BYTES;
-pub use restore::restore_json;
+pub use restore::{RestoreClient, restore_json};
 pub use stepped::PrepareSession;
 
 #[derive(Deserialize)]

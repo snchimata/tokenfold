@@ -4098,6 +4098,78 @@ fn retrieve_stats_route_returns_retrieval_counters_without_raw_originals() {
     std::fs::remove_file(ledger_path.with_extension("db.lock")).ok();
 }
 
+#[test]
+fn retrieval_stats_count_only_completed_authorized_resolutions() {
+    use serde_json::{Value, json};
+    use tokenfold_core::retrieval_store::RetrievalStore;
+
+    let root = unique_temp_path("retrieval_activity");
+    let store = RetrievalStore::filesystem(&root);
+    let live = store.store(b"parser original", "mine", None).unwrap();
+    let expired = store.store(b"expired original", "mine", Some(0)).unwrap();
+    let too_large = store.store(&[b'a'; 65], "mine", None).unwrap();
+    let proxy = ProxyProcess::start_with_env(
+        "https://example.invalid",
+        &["--retrieval-store-path", root.to_str().unwrap()],
+        &[
+            ("TOKENFOLD_RETRIEVAL_AUTHORIZED_NAMESPACES", "mine"),
+            ("TOKENFOLD_RETRIEVAL_MAX_RESTORE_BYTES", "64"),
+        ],
+    );
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let stats = |path| {
+        serde_json::from_str::<Value>(&body_text(client.get(proxy.url(path)).call().unwrap()))
+            .unwrap()["retrieval"]
+            .clone()
+    };
+    let get = |hash, namespace| {
+        client
+            .get(proxy.url(&format!("/v1/retrieve/{hash}")))
+            .header("X-TokenFold-Retrieve-Store", namespace)
+            .call()
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    assert_eq!(
+        stats("/v1/retrieve/stats"),
+        json!({"markers":0,"hits":0,"misses":0,"expired":0})
+    );
+    assert_eq!(get(&live.hash, "mine"), 200);
+    assert_eq!(get(&expired.hash, "mine"), 410);
+    assert_eq!(get(&live.hash, "other"), 403);
+    assert_eq!(get(&too_large.hash, "mine"), 413);
+    let miss = client
+        .post(proxy.url("/v1/retrieve"))
+        .header("X-TokenFold-Retrieve-Store", "mine")
+        .header("Content-Type", "application/json")
+        .send(
+            json!({"hash":live.hash,"query":"querycanary"})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    assert_eq!(miss.status(), 404);
+    let missing = "0".repeat(64);
+    assert_eq!(get(&missing, "mine"), 404);
+    let measured = json!({"markers":0,"hits":1,"misses":2,"expired":1});
+    assert_eq!(stats("/v1/retrieve/stats"), measured);
+    assert_eq!(stats("/stats"), measured);
+    assert_eq!(
+        stats("/stats?window=1h"),
+        json!({"markers":0,"hits":0,"misses":0,"expired":0})
+    );
+    let logs = proxy.stderr_snapshot();
+    assert!(!logs.contains("parser original"));
+    assert!(!logs.contains("querycanary"));
+    assert!(!logs.contains(&live.hash));
+    drop(proxy);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 // ---- measurement events: exactly one terminal event per provider attempt ----
 
 /// Polls the proxy's stderr until `expected` measurement events have arrived. Any stderr line

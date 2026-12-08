@@ -29,7 +29,7 @@ use tokenfold_core::report::CompressionReport;
 use tokenfold_core::retrieval_store::{
     RetrievalOutcome, RetrievalQuery, RetrievalStore, RetrievedOriginal, parse_retrieval_reference,
 };
-use tokenfold_core::stats;
+use tokenfold_core::stats::{self, RetrievalActivity};
 use tokenfold_core::{
     CompressionInput, CompressionPolicy, Fidelity, InputFormat, OutputEncoding, Preset,
     PruningPolicy, Representation, TokenFoldError,
@@ -76,6 +76,7 @@ pub fn serve(
     let _maintenance = analytics.start_maintenance();
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
+    let retrieval = RetrievalActivity::default();
     for line in stdin.lock().lines() {
         let line = line.map_err(TokenFoldError::Io)?;
         let line = line.trim();
@@ -96,7 +97,7 @@ pub fn serve(
                 continue;
             }
         };
-        if let Some(response) = handle_request(&request, &analytics, &compression) {
+        if let Some(response) = handle_request(&request, &analytics, &compression, &retrieval) {
             write_message(&mut stdout, &response)?;
         }
     }
@@ -114,6 +115,7 @@ fn handle_request(
     request: &Value,
     analytics: &AnalyticsSettings,
     compression: &CompressionSettings,
+    retrieval: &RetrievalActivity,
 ) -> Option<Value> {
     let id = request.get("id").cloned()?;
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
@@ -123,7 +125,7 @@ fn handle_request(
         "initialize" => Ok(handle_initialize(&params)),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(handle_tools_list()),
-        "tools/call" => handle_tools_call(&params, analytics, compression),
+        "tools/call" => handle_tools_call(&params, analytics, compression, retrieval),
         _ => Err((-32601, format!("method not found: {method}"))),
     };
 
@@ -270,6 +272,7 @@ fn handle_tools_call(
     params: &Value,
     analytics: &AnalyticsSettings,
     compression: &CompressionSettings,
+    retrieval: &RetrievalActivity,
 ) -> Result<Value, (i32, String)> {
     let name = params
         .get("name")
@@ -285,8 +288,14 @@ fn handle_tools_call(
             })),
             None => tool_error("content must be a string".to_string()),
         }),
-        "tokenfold_retrieve" => Ok(call_retrieve(&arguments)),
-        "tokenfold_stats" => Ok(call_stats(&arguments, analytics)),
+        "tokenfold_retrieve" => Ok(match run_retrieve(&arguments, retrieval) {
+            Ok(value) => tool_success(value),
+            Err(message) => tool_error(message),
+        }),
+        "tokenfold_stats" => Ok(match run_stats(&arguments, analytics, retrieval) {
+            Ok(value) => tool_success(value),
+            Err(message) => tool_error(message),
+        }),
         other => Err((-32602, format!("unknown tool: {other}"))),
     }
 }
@@ -565,19 +574,10 @@ fn retrieval_store_from_env() -> Result<RetrievalStore, String> {
     RetrievalStore::open(&backend, "sha256", store_path).map_err(|e| e.to_string())
 }
 
-/// Tool-level failures (bad arguments, an unopenable store) are `isError: true` results, per the
-/// same convention as `call_compress`.
-fn call_retrieve(arguments: &Value) -> Value {
-    match run_retrieve(arguments) {
-        Ok(value) => tool_success(value),
-        Err(message) => tool_error(message),
-    }
-}
-
 /// Precedence when more than one of `hash`/`marker`/`report_ref` is given: `marker` (it carries
 /// its own namespace), then `hash` (looked up under the `"default"` namespace — the tool schema
 /// has no namespace field of its own), then `report_ref`.
-fn run_retrieve(arguments: &Value) -> Result<Value, String> {
+fn run_retrieve(arguments: &Value, retrieval: &RetrievalActivity) -> Result<Value, String> {
     if arguments.get("query").is_some()
         && arguments.get("hash").is_none()
         && arguments.get("marker").is_none()
@@ -619,16 +619,16 @@ fn run_retrieve(arguments: &Value) -> Result<Value, String> {
         .unwrap_or_else(|| "default".to_string());
 
     let store = retrieval_store_from_env()?;
-    Ok(retrieve_outcome_to_value(
-        store
-            .retrieve_with_metadata_authorized(
-                &reference.hash,
-                &namespace,
-                &authorized_namespaces_from_env(),
-                max_restore_bytes_from_env()?,
-            )
-            .filtered_by(query.as_ref()),
-    ))
+    let outcome = store
+        .retrieve_with_metadata_authorized(
+            &reference.hash,
+            &namespace,
+            &authorized_namespaces_from_env(),
+            max_restore_bytes_from_env()?,
+        )
+        .filtered_by(query.as_ref());
+    retrieval.record_outcome(&outcome);
+    Ok(retrieve_outcome_to_value(outcome))
 }
 
 // Publication is a host decision. A model cannot enumerate arbitrary store contents or
@@ -775,17 +775,14 @@ fn retrieve_outcome_to_value(outcome: RetrievalOutcome<RetrievedOriginal>) -> Va
     }
 }
 
-fn call_stats(arguments: &Value, analytics: &AnalyticsSettings) -> Value {
-    match run_stats(arguments, analytics) {
-        Ok(value) => tool_success(value),
-        Err(message) => tool_error(message),
-    }
-}
-
 /// Aggregates the local ledger (no ad-hoc report-glob support here — the tool schema is
 /// just `{ scope?, window? }`) through the one shared `tokenfold_core::stats::aggregate` path.
 /// Never touches raw payload bytes: `StatsSummary` structurally carries none.
-fn run_stats(arguments: &Value, analytics: &AnalyticsSettings) -> Result<Value, String> {
+fn run_stats(
+    arguments: &Value,
+    analytics: &AnalyticsSettings,
+    retrieval: &RetrievalActivity,
+) -> Result<Value, String> {
     let scope = match arguments.get("scope").and_then(Value::as_str) {
         Some(s @ ("session" | "project" | "user")) => s.to_string(),
         Some(other) => {
@@ -811,6 +808,9 @@ fn run_stats(arguments: &Value, analytics: &AnalyticsSettings) -> Result<Value, 
     };
 
     let mut summary = stats::aggregate(&records);
+    if arguments.get("scope").is_none() && window.is_none() {
+        summary.retrieval = retrieval.with_markers(summary.retrieval.markers);
+    }
     summary.scope = scope;
     summary.window = window.unwrap_or("all").to_string();
     serde_json::to_value(&summary).map_err(|e| e.to_string())

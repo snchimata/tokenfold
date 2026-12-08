@@ -111,6 +111,45 @@ pub fn sdk_retrieve_tool_json(protocol: String) -> Option<String> {
     tokenfold_adapters::sdk::retrieve_tool_json(&protocol)
 }
 
+#[napi(js_name = "_SdkRestoreClient")]
+#[derive(Default)]
+pub struct NativeSdkRestoreClient(Arc<tokenfold_adapters::sdk::RestoreClient>);
+
+#[napi]
+impl NativeSdkRestoreClient {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[napi(js_name = "restoreJson")]
+    pub fn restore_json(&self, wire: String) -> AsyncTask<SdkRestoreTask> {
+        AsyncTask::new(SdkRestoreTask(Arc::clone(&self.0), wire))
+    }
+
+    #[napi(js_name = "statsJson")]
+    pub fn stats_json(&self) -> Result<String> {
+        self.0.stats_json().map_err(|_| error("InternalError"))
+    }
+}
+
+pub struct SdkRestoreTask(Arc<tokenfold_adapters::sdk::RestoreClient>, String);
+
+impl Task for SdkRestoreTask {
+    type Output = String;
+    type JsValue = String;
+
+    fn compute(&mut self) -> Result<String> {
+        self.0
+            .restore_json(&self.1)
+            .map_err(|_| error("InternalError"))
+    }
+
+    fn resolve(&mut self, _: Env, output: String) -> Result<String> {
+        Ok(output)
+    }
+}
+
 #[napi(js_name = "_SdkPreparation")]
 pub struct SdkPreparation(Arc<Mutex<tokenfold_adapters::sdk::PrepareSession>>);
 

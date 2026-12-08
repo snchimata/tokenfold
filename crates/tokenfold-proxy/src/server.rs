@@ -43,7 +43,7 @@ use tokenfold_core::retrieval_store::{
     RetrievalOutcome, RetrievalQuery, RetrievalStore, RetrievedOriginal, hex_sha256,
     parse_retrieval_reference,
 };
-use tokenfold_core::stats::{self, LedgerRecord, LedgerStore};
+use tokenfold_core::stats::{self, LedgerRecord, LedgerStore, RetrievalActivity};
 use tokenfold_core::status::Status;
 use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TokenEstimator};
 use tokenfold_core::transforms::redaction::contains_secret;
@@ -123,6 +123,7 @@ pub struct ProxyConfig {
     pub representation: Representation,
     pub disabled_compressors: Vec<String>,
     pub retrieval_store: Arc<RetrievalStore>,
+    pub retrieval_activity: RetrievalActivity,
     pub retrieval_retention: RetrievalRetention,
     /// Lossless tool-result observation compression. Disabled unless the operator opts in.
     pub observations: ObservationPolicy,
@@ -1618,7 +1619,11 @@ fn resolve_retrieve_reference(
 /// `source` is honestly `"proxy_store"`: this is the proxy's own retrieval store, not the MCP
 /// server's. `found` is `200`; `missing`/`expired` are non-200 (`404`/`410`) so a caller never
 /// has to inspect the body to tell success from absence.
-fn retrieve_response(outcome: RetrievalOutcome<RetrievedOriginal>) -> (u16, Response<BodyReader>) {
+fn retrieve_response(
+    activity: &RetrievalActivity,
+    outcome: RetrievalOutcome<RetrievedOriginal>,
+) -> (u16, Response<BodyReader>) {
+    activity.record_outcome(&outcome);
     match outcome {
         RetrievalOutcome::Found(entry) => json_response(
             200,
@@ -1679,6 +1684,7 @@ fn handle_retrieve_post(
         Some(_) => return error_response(400, "invalid retrieval query"),
     };
     retrieve_response(
+        &config.retrieval_activity,
         config
             .retrieval_store
             .retrieve_with_metadata_authorized(
@@ -1708,6 +1714,7 @@ fn handle_retrieve_get(
         Err(error) => return error_response(400, &error),
     };
     retrieve_response(
+        &config.retrieval_activity,
         config
             .retrieval_store
             .retrieve_with_metadata_authorized(
@@ -1779,19 +1786,14 @@ fn max_restore_bytes_from_env() -> Option<usize> {
         .and_then(|value| value.trim().parse::<usize>().ok())
 }
 
-/// `RetrievalStore`'s public API (tokenfold_core::retrieval_store) has no entry-count/byte-total
-/// accessor — `gc()` is the only thing that inspects stored entries in bulk, and it's
-/// destructive. So "retrieval store stats" here honestly means the ledger-derived
-/// `StatsSummary.retrieval` counters (`markers`/`hits`/`misses`/`expired`) `tokenfold_core::stats`
-/// already tracks, not literal on-disk store totals — consistent with `stats.rs`'s own
-/// zero-when-no-honest-source pattern (`hits`/`misses`/`expired` stay `0` there today).
+/// Combine ledger marker counts with the instance-local outcomes, not a store inventory.
 fn handle_retrieve_stats(config: &ProxyConfig) -> (u16, Response<BodyReader>) {
-    let summary = tokenfold_core::stats::aggregate(&ledger_records(config));
+    let summary = stats::aggregate(&ledger_records(config));
     json_response(
         200,
         &json!({
-            "schema_version": tokenfold_core::stats::SCHEMA_VERSION,
-            "retrieval": summary.retrieval,
+            "schema_version": stats::SCHEMA_VERSION,
+            "retrieval": config.retrieval_activity.with_markers(summary.retrieval.markers),
         }),
     )
 }
@@ -1830,6 +1832,11 @@ fn handle_stats(config: &ProxyConfig, url: &str) -> (u16, Response<BodyReader>) 
     };
 
     let mut summary = tokenfold_core::stats::aggregate(&records);
+    if scope.is_none() && window.is_none() {
+        summary.retrieval = config
+            .retrieval_activity
+            .with_markers(summary.retrieval.markers);
+    }
     if let Some(scope) = scope {
         summary.scope = scope;
     }
@@ -2028,6 +2035,7 @@ mod response_tests {
                 representation: Representation::Json,
                 disabled_compressors: Vec::new(),
                 retrieval_store: Arc::new(RetrievalStore::memory()),
+                retrieval_activity: RetrievalActivity::default(),
                 retrieval_retention: RetrievalRetention::default(),
                 observations: ObservationPolicy {
                     enabled: observations,

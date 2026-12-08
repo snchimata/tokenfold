@@ -726,6 +726,17 @@ Queries must contain a word and fit in 4096 UTF-8 bytes. Authorization,
 expiry and restore-size checks still apply before matching. This filter
 never searches other entries or returns snippets.
 
+### Retrieval activity
+
+`GET /v1/retrieve/stats` and unfiltered `GET /stats` report the proxy's
+in-memory `retrieval.hits`, `retrieval.misses` and `retrieval.expired`.
+Unfiltered MCP `tokenfold_stats` reports the same counters for that stdio
+session. Each explicit lookup counts once after query filtering. Invalid
+requests, namespace denials, byte-limit refusals and corpus discovery are
+not counted. No query text, hashes or original content are stored by these
+counters. They start at zero on restart and are not included in scoped or
+windowed ledger queries.
+
 ### Host-published MCP evidence search
 
 Without a hash or marker, `tokenfold_retrieve` accepts `query`,
