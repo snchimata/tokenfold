@@ -21,6 +21,7 @@
 
 use std::collections::HashMap;
 
+use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Map, Value};
 
 /// Canonical transform id, as registered with the pipeline.
@@ -77,6 +78,50 @@ pub fn undict_json(input: &[u8]) -> Result<Vec<u8>, JsonDictError> {
     let value: Value = serde_json::from_slice(input)?;
     let restored = restore(&value);
     Ok(serde_json::to_vec(&restored)?)
+}
+
+pub(crate) fn undict_json_limited(
+    value: &Value,
+    max_bytes: usize,
+) -> serde_json::Result<Option<Vec<u8>>> {
+    match as_wrapper(value) {
+        Some((dict, data)) => {
+            super::json::write_json_limited(&Expanded { value: data, dict }, max_bytes)
+        }
+        None => super::json::write_json_limited(value, max_bytes),
+    }
+}
+
+struct Expanded<'a> {
+    value: &'a Value,
+    dict: &'a [Value],
+}
+
+impl Serialize for Expanded<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self { value, dict } = *self;
+        if let Some(entry) = as_ref(value).and_then(|index| dict.get(index)) {
+            // Legacy dictionary entries are copied in one step, not interpreted again.
+            return entry.serialize(serializer);
+        }
+        match value {
+            Value::Object(fields) => {
+                let mut map = serializer.serialize_map(Some(fields.len()))?;
+                for (key, value) in fields {
+                    map.serialize_entry(key, &Self { value, dict })?;
+                }
+                map.end()
+            }
+            Value::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for value in items {
+                    seq.serialize_element(&Self { value, dict })?;
+                }
+                seq.end()
+            }
+            _ => value.serialize(serializer),
+        }
+    }
 }
 
 /// True iff expanding `after` reproduces `before` exactly (as JSON values) — the pipeline's

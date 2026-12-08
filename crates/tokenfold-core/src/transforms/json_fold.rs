@@ -18,8 +18,10 @@
 //! numeric value is unchanged). The pipeline gates adoption on that round-trip
 //! (`round_trips`), so a fold that would ever lose data is rolled back rather than emitted.
 
+use std::collections::{HashMap, HashSet};
+
+use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Map, Value};
-use std::collections::HashSet;
 
 /// Canonical transform id, as registered with the pipeline.
 pub const TRANSFORM_ID: &str = "json_field_fold";
@@ -81,6 +83,81 @@ pub fn unfold_json(input: &[u8]) -> Result<Vec<u8>, JsonFoldError> {
     let value: Value = serde_json::from_slice(input)?;
     let unfolded = unfold_value(&value);
     Ok(serde_json::to_vec(&unfolded)?)
+}
+
+pub(crate) fn unfold_json_limited(
+    input: &[u8],
+    max_bytes: usize,
+) -> serde_json::Result<Option<Vec<u8>>> {
+    let value = serde_json::from_slice(input)?;
+    super::json::write_json_limited(&Unfolded(&value), max_bytes)
+}
+
+struct Unfolded<'a>(&'a Value);
+
+impl Serialize for Unfolded<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Value::Object(fields) => {
+                if let Some((cols, rows)) = frame_parts(fields)
+                    && rows
+                        .iter()
+                        .all(|row| row.as_array().is_some_and(|v| v.len() == cols.len()))
+                    && let Some(names) = cols.iter().map(Value::as_str).collect::<Option<Vec<_>>>()
+                {
+                    // Legacy JSON objects keep the first key position and the last cell.
+                    let mut indices = HashMap::new();
+                    let mut order = Vec::new();
+                    for (i, name) in names.into_iter().enumerate() {
+                        if !indices.contains_key(name) {
+                            order.push(name);
+                        }
+                        indices.insert(name, i);
+                    }
+                    let columns: Vec<_> = order
+                        .into_iter()
+                        .map(|name| (name, indices[name]))
+                        .collect();
+                    let mut seq = serializer.serialize_seq(Some(rows.len()))?;
+                    for row in rows {
+                        seq.serialize_element(&UnfoldedRow {
+                            columns: &columns,
+                            row: row.as_array().expect("validated row"),
+                        })?;
+                    }
+                    return seq.end();
+                }
+                let mut map = serializer.serialize_map(Some(fields.len()))?;
+                for (key, value) in fields {
+                    map.serialize_entry(key, &Unfolded(value))?;
+                }
+                map.end()
+            }
+            Value::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for value in items {
+                    seq.serialize_element(&Unfolded(value))?;
+                }
+                seq.end()
+            }
+            _ => self.0.serialize(serializer),
+        }
+    }
+}
+
+struct UnfoldedRow<'a> {
+    columns: &'a [(&'a str, usize)],
+    row: &'a [Value],
+}
+
+impl Serialize for UnfoldedRow<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.columns.len()))?;
+        for &(name, i) in self.columns {
+            map.serialize_entry(name, &Unfolded(&self.row[i]))?;
+        }
+        map.end()
+    }
 }
 
 /// True iff unfolding `after` reproduces `before` exactly (as JSON values). The pipeline's

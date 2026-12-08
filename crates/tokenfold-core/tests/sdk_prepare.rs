@@ -17,6 +17,94 @@ fn private_restore_wire_fixtures() {
     }
 }
 
+const RESTORE_LIMIT: usize = 8 * 1024 * 1024;
+
+fn restore_wire(call: serde_json::Value) -> serde_json::Value {
+    let reply = tokenfold_core::sdk::restore_json(&call.to_string()).unwrap();
+    serde_json::from_str(&reply).unwrap()
+}
+
+fn assert_restore_too_large(reply: serde_json::Value) {
+    assert!(
+        reply.get("output").is_none(),
+        "oversized restore returned output"
+    );
+    assert_eq!(
+        reply,
+        serde_json::json!({"error": {
+            "code": "too_large",
+            "class": "refused_error",
+            "message": "restored output exceeds the byte limit",
+            "retryable": false
+        }})
+    );
+}
+
+#[test]
+fn private_restore_bounds_plain_utf8_in_bytes() {
+    use serde_json::json;
+
+    let text = "é".repeat(RESTORE_LIMIT / 2);
+    assert_eq!(restore_wire(json!({"text": text}))["output"], text);
+    assert_restore_too_large(restore_wire(json!({"text": text + "!"})));
+}
+
+#[test]
+fn private_restore_bounds_folded_log_expansion() {
+    let template = "a".repeat(1024);
+    let frame = format!("__tf_logfold1__\n[\"{template}\"]{}", "\n0".repeat(8193));
+    assert_restore_too_large(restore_wire(serde_json::json!({"text": frame})));
+}
+
+#[test]
+fn private_restore_bounds_dictionary_expansion() {
+    let value = "a".repeat(1024);
+    let data = vec![serde_json::json!({"__tf_ref__": 0}); 8193];
+    let frame = serde_json::json!({"__tf_dict__": [value], "__tf_data__": data});
+    assert_restore_too_large(restore_wire(serde_json::json!({"text": frame.to_string()})));
+}
+
+#[test]
+fn private_restore_bounds_column_expansion() {
+    let column = "a".repeat(1024);
+    let rows = vec![[0]; 8193];
+    let frame = serde_json::json!({"__tf_cols__": [column], "__tf_rows__": rows});
+    assert_restore_too_large(restore_wire(serde_json::json!({"text": frame.to_string()})));
+}
+
+#[test]
+fn private_restore_bounds_cumulative_reads_and_rebuilt_json() {
+    use serde_json::json;
+    use tokenfold_core::retrieval_store::RetrievalStore;
+
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold-sdk-restore-limit-{}",
+        std::process::id()
+    ));
+    let store = RetrievalStore::filesystem(root.join("retrieve"));
+    let data = format!("\"{}\"", "v".repeat(RESTORE_LIMIT / 2 - 2));
+    let entry = store.store(data.as_bytes(), "sdk", None).unwrap();
+    let call = |text: String| {
+        restore_wire(json!({"text": text, "store": {"namespace": "sdk", "data_dir": root}}))
+    };
+    let marker = json!({"$tf_ref": {"hash": entry.hash, "alg": "sha256", "namespace": "sdk"}});
+    assert_eq!(call(entry.hash.clone())["output"], data);
+    assert_eq!(
+        call(json!({"hash": entry.hash, "alg": "sha256", "namespace": "other"}).to_string())["error"]
+            ["code"],
+        "namespace_denied"
+    );
+    let rebuilt = call(json!([marker, marker]).to_string()); // reads fit but JSON delimiters do not
+    let padded = format!("{}\"tiny\"", " ".repeat(RESTORE_LIMIT / 2));
+    let padded = store.store(padded.as_bytes(), "sdk", None).unwrap();
+    let marker = json!({"$tf_ref": {"hash": padded.hash, "alg": "sha256", "namespace": "sdk"}});
+    assert_eq!(call(json!([marker]).to_string())["output"], "[\"tiny\"]");
+    let cumulative = call(json!([marker, marker]).to_string()); // final JSON would be small
+    std::fs::remove_dir_all(root).unwrap();
+    assert_restore_too_large(rebuilt);
+    assert_restore_too_large(cumulative);
+}
+
 #[test]
 fn private_restore_uses_only_the_clients_store_and_keeps_original_bytes() {
     use serde_json::{Value, json};

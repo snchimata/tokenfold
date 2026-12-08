@@ -119,6 +119,40 @@ pub(crate) fn write_json_checked(
     result.map(|()| Some(writer.bytes))
 }
 
+/// Serialize without retaining data past the byte limit.
+pub(crate) fn write_json_limited(
+    value: &impl serde::Serialize,
+    max_bytes: usize,
+) -> serde_json::Result<Option<Vec<u8>>> {
+    struct LimitedWriter {
+        bytes: Vec<u8>,
+        limit: usize,
+    }
+
+    impl Write for LimitedWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.len() > self.limit - self.bytes.len() {
+                return Err(io::ErrorKind::FileTooLarge.into());
+            }
+            self.bytes.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut writer = LimitedWriter {
+        bytes: Vec::new(),
+        limit: max_bytes,
+    };
+    match serde_json::to_writer(&mut writer, value) {
+        Ok(()) => Ok(Some(writer.bytes)),
+        Err(error) if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 struct CheckedReader<'a, F> {
     input: &'a [u8],
     until_poll: usize,

@@ -154,12 +154,45 @@ pub fn unfold_log(input: &str) -> String {
 }
 
 fn try_unfold(input: &str, expired: &mut impl FnMut() -> bool) -> Option<String> {
+    let mut out = String::new();
+    write_unfolded(input, expired, |part| {
+        out.push_str(part);
+        Some(())
+    })?;
+    Some(out)
+}
+
+pub(crate) fn unfold_log_limited(input: &str, max_bytes: usize) -> Option<String> {
+    if input.len() > max_bytes {
+        return None;
+    }
+    let mut out = String::new();
+    let mut overflow = false;
+    let result = write_unfolded(input, &mut || false, |part| {
+        if part.len() > max_bytes - out.len() {
+            overflow = true;
+            return None;
+        }
+        out.push_str(part);
+        Some(())
+    });
+    if overflow {
+        None
+    } else {
+        Some(result.map_or_else(|| input.to_owned(), |()| out))
+    }
+}
+
+fn write_unfolded(
+    input: &str,
+    expired: &mut impl FnMut() -> bool,
+    mut append: impl FnMut(&str) -> Option<()>,
+) -> Option<()> {
     let mut lines = input.split('\n');
     if lines.next()? != HEADER {
         return None;
     }
     let templates: Vec<String> = serde_json::from_str(lines.next()?).ok()?;
-    let mut out = String::with_capacity(input.len() * 2);
     for row in lines {
         if expired() {
             return None;
@@ -171,19 +204,19 @@ fn try_unfold(input: &str, expired: &mut impl FnMut() -> bool) -> Option<String>
         // Interleave the template's constant segments with the captured values. The number of
         // placeholders must equal the number of captures, else this isn't our framing.
         let mut parts = template.split(PH);
-        out.push_str(parts.next()?);
+        append(parts.next()?)?;
         for (index, part) in parts.enumerate() {
             if index % 64 == 0 && expired() {
                 return None;
             }
-            out.push_str(caps.next()?);
-            out.push_str(part);
+            append(caps.next()?)?;
+            append(part)?;
         }
         if caps.next().is_some() {
             return None; // more captures than placeholders → malformed
         }
     }
-    Some(out)
+    Some(())
 }
 
 /// True iff unfolding `after` reproduces `before` exactly. The pipeline's safety gate for this

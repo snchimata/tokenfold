@@ -59,3 +59,11 @@ def test_private_restore_wire_fixtures():
     for fixture in json.loads(path.read_text(encoding="utf-8")):
         actual = json.loads(_native._sdk_restore_json(json.dumps(fixture["call"])))
         assert actual == fixture["expected"], fixture["name"]
+
+
+def test_private_restore_refuses_oversized_expansion_without_output():
+    wire = json.dumps({"text": '__tf_logfold1__\n["' + "a" * 1024 + '"]' + "\n0" * 8193})
+    actual = json.loads(_native._sdk_restore_json(wire))
+    assert set(actual) == {"error"}
+    assert actual["error"]["code"] == "too_large"
+    assert actual["error"]["class"] == "refused_error"

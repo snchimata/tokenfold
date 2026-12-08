@@ -3,9 +3,13 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::{Code, ErrorData, effective_mode, serialize_reply};
-use crate::codec::{DecodeFormat, contains_folded_frame, decode};
+use crate::codec::contains_folded_frame;
 use crate::report::SupportMode;
 use crate::retrieval_store::{RetrievalOutcome, RetrievalStore, resolve_markers};
+use crate::transforms::{json_dict, json_fold, log_fold};
+
+// Bound compressed input, cumulative store reads, and each representation on restore.
+const MAX_RESTORE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,6 +43,9 @@ fn restore(Call { text, store }: Call) -> Result<Restored, Code> {
     if effective_mode(SupportMode::Optimize).1 {
         return Ok(Restored { output: text });
     }
+    if text.len() > MAX_RESTORE_BYTES {
+        return Err(Code::TooLarge);
+    }
     let namespace = store
         .as_ref()
         .and_then(|config| config.namespace.as_deref())
@@ -63,7 +70,7 @@ fn restore(Call { text, store }: Call) -> Result<Restored, Code> {
         store.as_ref(),
         namespace,
         &authorized,
-        None,
+        Some(MAX_RESTORE_BYTES),
     )
     .map_err(|error| match error {
         crate::TokenFoldError::InvalidInput(_) => Code::BadOption,
@@ -85,15 +92,23 @@ fn restore(Call { text, store }: Call) -> Result<Restored, Code> {
 }
 
 fn restore_inline(bytes: Vec<u8>) -> Result<Vec<u8>, Code> {
-    let format = if bytes.starts_with(b"__tf_logfold1__\n") {
-        DecodeFormat::Text
-    } else if matches!(bytes.trim_ascii_start().first(), Some(b'{' | b'['))
-        && crate::safety::parse_unambiguous_json(&bytes)
-            .is_ok_and(|value| contains_folded_frame(&value))
+    if bytes.starts_with(b"__tf_logfold1__\n") {
+        let text = std::str::from_utf8(&bytes).map_err(|_| Code::BadOption)?;
+        return log_fold::unfold_log_limited(text, MAX_RESTORE_BYTES)
+            .map(String::into_bytes)
+            .ok_or(Code::TooLarge);
+    }
+    if matches!(bytes.trim_ascii_start().first(), Some(b'{' | b'['))
+        && let Ok(value) = crate::safety::parse_unambiguous_json(&bytes)
+        && contains_folded_frame(&value)
     {
-        DecodeFormat::Json
-    } else {
-        return Ok(bytes);
-    };
-    decode(&bytes, format).map_err(|_| Code::BadOption)
+        let undicted = json_dict::undict_json_limited(&value, MAX_RESTORE_BYTES)
+            .map_err(|_| Code::BadOption)?
+            .ok_or(Code::TooLarge)?;
+        drop(value);
+        return json_fold::unfold_json_limited(&undicted, MAX_RESTORE_BYTES)
+            .map_err(|_| Code::BadOption)?
+            .ok_or(Code::TooLarge);
+    }
+    Ok(bytes)
 }

@@ -77,3 +77,11 @@ test('private restore follows the shared wire fixtures', async () => {
     assert.deepEqual(JSON.parse(await native()._sdkRestoreJson(JSON.stringify(call))), expected, name);
   }
 });
+
+test('private restore refuses oversized expansion without output', async () => {
+  const text = `__tf_logfold1__\n["${'a'.repeat(1024)}"]${'\n0'.repeat(8193)}`;
+  const reply = JSON.parse(await native()._sdkRestoreJson(JSON.stringify({text})));
+  assert.deepEqual(Object.keys(reply), ['error']);
+  assert.equal(reply.error.code, 'too_large');
+  assert.equal(reply.error.class, 'refused_error');
+});

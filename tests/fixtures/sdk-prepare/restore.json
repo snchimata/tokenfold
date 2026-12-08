@@ -20,9 +20,24 @@
     "expected": {"output": "[\"one repeated value\",\"one repeated value\"]"}
   },
   {
+    "name": "dictionary then column fold preserves order and resolves each ref once",
+    "call": {"text": "{\"__tf_dict__\":[{\"__tf_ref__\":1},\"value\"],\"__tf_data__\":{\"__tf_cols__\":[\"z\",\"a\",\"z\"],\"__tf_rows__\":[[0,{\"__tf_ref__\":0},{\"__tf_ref__\":1}],[0,{\"__tf_ref__\":9},null]]}}"},
+    "expected": {"output": "[{\"z\":\"value\",\"a\":{\"__tf_ref__\":1}},{\"z\":null,\"a\":{\"__tf_ref__\":9}}]"}
+  },
+  {
+    "name": "malformed column frame is literal but nested valid frames unfold",
+    "call": {"text": "{\"__tf_cols__\":[\"z\"],\"__tf_rows__\":[[{\"__tf_cols__\":[\"a\"],\"__tf_rows__\":[[1]]}],[]]}"},
+    "expected": {"output": "{\"__tf_cols__\":[\"z\"],\"__tf_rows__\":[[[{\"a\":1}]],[]]}"}
+  },
+  {
     "name": "inline log frame expands",
     "call": {"text": "__tf_logfold1__\n[\"record\\n\"]\n0\n0"},
     "expected": {"output": "record\nrecord\n"}
+  },
+  {
+    "name": "malformed inline log falls back to the original",
+    "call": {"text": "__tf_logfold1__\n[\"record\\n\"]\n0\n10"},
+    "expected": {"output": "__tf_logfold1__\n[\"record\\n\"]\n0\n10"}
   },
   {
     "name": "relative store path is rejected without a lookup",
