@@ -5,6 +5,7 @@ use super::{
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use tokenfold_core::safety::{json_matches_minified_checked, parse_unambiguous_json_checked};
 
 struct RawResponses<'a> {
     input: Option<&'a str>,
@@ -38,9 +39,18 @@ struct RawResponseItem<'a> {
 impl<'a> RawResponseItem<'a> {
     fn read_array(input: &'a str, expired: &dyn Fn() -> bool) -> Option<Vec<Self>> {
         wire::array(input, expired, |item| {
-            let [_, _, _, _, output, content] = wire::object(
+            let [_, _, _, _, _, _, output, content] = wire::object(
                 item,
-                ["type", "call_id", "status", "role", "output", "content"],
+                [
+                    "type",
+                    "call_id",
+                    "status",
+                    "role",
+                    "name",
+                    "namespace",
+                    "output",
+                    "content",
+                ],
                 expired,
             )?;
             Some(Self { output, content })
@@ -112,7 +122,7 @@ pub(super) fn responses_units<'a>(
                 if !item["call_id"].as_str().is_some_and(|id| {
                     !id.is_empty()
                         && !answered.contains(id)
-                        && calls.insert(id, (batch, item["name"].as_str())).is_none()
+                        && calls.insert(id, (batch, item)).is_none()
                 }) {
                     return Vec::new();
                 }
@@ -130,18 +140,22 @@ pub(super) fn responses_units<'a>(
         if !answered.insert(id) {
             return Vec::new();
         }
-        let tool = if let Some(&(batch, name)) = calls.get(id) {
+        let (tool, mcp) = if let Some(&(batch, call)) = calls.get(id) {
             *group_counts.entry(batch).or_default() += 1;
-            name
+            let mcp = call["namespace"]
+                .as_str()
+                .and_then(|ns| ns.strip_prefix("mcp__"))
+                .is_some_and(|server| !server.is_empty());
+            (call["name"].as_str(), mcp)
         } else if server_context {
             // A continuation can omit its initiating call. Do not infer its tool from caller text.
             eligible_group &= !protect_unresolved;
-            item["name"].as_str()
+            (item["name"].as_str(), false)
         } else {
             return Vec::new();
         };
         if eligible_group {
-            let units = response_item_units(item, &raw, (index, tool), policy, skip, expired);
+            let units = response_item_units(item, &raw, (index, tool, mcp), policy, skip, expired);
             if let Some(mut units) = units {
                 group.append(&mut units);
             } else {
@@ -158,7 +172,7 @@ pub(super) fn responses_units<'a>(
 fn response_item_units<'a>(
     item: &'a Value,
     raw: &RawResponseItem<'a>,
-    (index, tool): (usize, Option<&'a str>),
+    (index, tool, mcp): (usize, Option<&'a str>, bool),
     policy: &ObservationPolicy,
     skip: &dyn Fn(&str) -> bool,
     expired: &dyn Fn() -> bool,
@@ -176,7 +190,12 @@ fn response_item_units<'a>(
     let units = result_text_parts(output, "input_text")
         .map(|(part, content)| {
             let content = content?;
-            if expired() || skip(content) || !is_eligible(content, policy, expired) {
+            let framed = mcp
+                && tool.is_some_and(|tool| !tool.is_empty())
+                && part.is_none()
+                && content.len() >= policy.min_content_tokens
+                && codex_mcp_body(content).is_some_and(|body| codex_mcp_can_shrink(body, expired));
+            if expired() || skip(content) || !(framed || is_eligible(content, policy, expired)) {
                 return None;
             }
             let wire = match part {
@@ -198,6 +217,157 @@ fn response_item_units<'a>(
         })
         .collect::<Option<Vec<_>>>()?;
     (!units.is_empty()).then_some(units)
+}
+
+pub(super) fn codex_mcp_body(content: &str) -> Option<&str> {
+    let content = content.strip_prefix("Wall time: ")?;
+    let line_end = content.as_bytes()[..content.len().min(32)]
+        .iter()
+        .position(|&byte| byte == b'\n')?;
+    let (header, rest) = content.split_at(line_end);
+    let (seconds, fraction) = header.strip_suffix(" seconds")?.split_once('.')?;
+    if seconds.is_empty()
+        || !seconds.bytes().all(|byte| byte.is_ascii_digit())
+        || fraction.len() != 4
+        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    rest.strip_prefix("\nOutput:\n")
+        .filter(|body| body.starts_with('['))
+}
+
+fn codex_mcp_can_shrink(body: &str, expired: &dyn Fn() -> bool) -> bool {
+    let Ok(Some(Value::Array(blocks))) = parse_unambiguous_json_checked(body.as_bytes(), expired)
+    else {
+        return false;
+    };
+    let mut shrinkable = false;
+    for block in &blocks {
+        if expired() || !block.is_object() {
+            return false;
+        }
+        if block["type"] != "text" {
+            continue;
+        }
+        let Some(text) = block["text"].as_str() else {
+            return false;
+        };
+        if tokenfold_core::retrieval_store::contains_inline_marker_checked(text.as_bytes(), expired)
+            != Some(false)
+        {
+            return false;
+        }
+        if !shrinkable && is_mcp_json(text, expired) {
+            shrinkable = !json_matches_minified_checked(text.as_bytes(), text.as_bytes(), expired);
+        }
+    }
+    shrinkable && !expired()
+}
+
+fn is_mcp_json(text: &str, expired: &dyn Fn() -> bool) -> bool {
+    is_eligible(
+        text,
+        &ObservationPolicy {
+            enabled: true,
+            min_content_tokens: 0,
+        },
+        expired,
+    )
+}
+
+pub(super) fn compress_codex_mcp(
+    original_wire: &str,
+    content: &str,
+    body: &str,
+    policy: &tokenfold_core::CompressionPolicy,
+    start: std::time::Instant,
+    estimator: &dyn tokenfold_core::token_estimator::TokenEstimator,
+    expired: &dyn Fn() -> bool,
+) -> Result<Option<Vec<u8>>, String> {
+    use super::{compress_result, proves_role_replacement};
+    use tokenfold_core::{InputFormat, Representation};
+
+    let Ok(Some(Value::Array(blocks))) = parse_unambiguous_json_checked(body.as_bytes(), expired)
+    else {
+        return if expired() {
+            Err("deadline".into())
+        } else {
+            Ok(None)
+        };
+    };
+    let Some(wire) = RawBlock::read_array(body, expired) else {
+        return if expired() {
+            Err("deadline".into())
+        } else {
+            Ok(None)
+        };
+    };
+    let proof_clock = policy.deadline_ms.map(|_| expired);
+    let mut policy = policy.clone();
+    policy.representation = Some(Representation::Json);
+    let mut edits = Vec::new();
+    for (block, raw) in blocks.iter().zip(wire) {
+        if expired() {
+            return Err("deadline".into());
+        }
+        if block["type"] != "text" {
+            continue;
+        }
+        let (Some(text), Some(span)) = (block["text"].as_str(), raw.text) else {
+            return Ok(None);
+        };
+        if !is_mcp_json(text, expired) {
+            continue;
+        }
+        if policy
+            .original_rewrite_guard(text.as_bytes(), expired)
+            .is_some()
+        {
+            return if expired() {
+                Err("deadline".into())
+            } else {
+                Ok(None)
+            };
+        }
+        let Some(replacement) =
+            compress_result(text, InputFormat::Json, &policy, start, estimator)?
+        else {
+            continue;
+        };
+        if !proves_role_replacement(
+            text,
+            &replacement,
+            InputFormat::Json,
+            policy.representation,
+            proof_clock,
+        ) {
+            return if expired() {
+                Err("deadline".into())
+            } else {
+                Ok(None)
+            };
+        }
+        let offset = span.as_ptr() as usize - content.as_ptr() as usize;
+        let nested =
+            serde_json::to_string(&replacement).map_err(|_| "MCP text could not be serialized")?;
+        edits.push((offset..offset + span.len(), nested));
+    }
+    if expired() {
+        return Err("deadline".into());
+    }
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    wire::splice_string(original_wire, &edits, expired)
+        .map(Some)
+        .ok_or_else(|| {
+            if expired() {
+                "deadline".into()
+            } else {
+                "could not prove MCP text wire spans".into()
+            }
+        })
 }
 
 pub(super) fn responses_result_contents(baseline: &Value) -> Vec<String> {

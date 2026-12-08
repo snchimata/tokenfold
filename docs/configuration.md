@@ -782,6 +782,12 @@ local byte-based estimate, not an exact provider token count. Unrelated routes
 and look-alike paths do not enable optional compression. Mandatory masking
 remains separate from route selection.
 
+On Responses routes, a wrapped Codex MCP result can be minified when it
+matches an MCP function call visible in the request. Only the JSON inside
+its text blocks is minified. Timing, framing, non-text blocks, and other
+fields stay intact. The proxy does not fold these frames or publish retrieval
+references inside them.
+
 `--cache-mode token` uses the current unit policy without reading or writing
 stable forwarding commitments. For the previous whole-envelope minifier on
 Chat Completions and Messages, use `--cache-mode token --envelope-minify`.

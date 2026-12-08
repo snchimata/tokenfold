@@ -12,7 +12,8 @@
 //! - the caller selected an explicit wire format, not a `messages`/`system` shape guess;
 //! - the selected content is a tool-result text span, or a Gemini function response object.
 //!   The latter is only minified, never folded or converted to a string;
-//! - the string parses as a JSON object or array without duplicate keys;
+//! - the string (or an eligible framed MCP text block) parses as a JSON object or array
+//!   without duplicate keys;
 //! - it clears the caller's [`ObservationPolicy::min_content_tokens`] threshold, so a two-field
 //!   result is not churned for nothing.
 //!
@@ -73,7 +74,7 @@ mod wire;
 /// The canonical OpenAI Chat Completions route.
 pub const CHAT_COMPLETIONS_ROUTE: &str = "/v1/chat/completions";
 /// Bump when observation eligibility or verification rules change.
-pub const OBSERVATION_POLICY_REVISION: &str = "1.0";
+pub const OBSERVATION_POLICY_REVISION: &str = "1.1";
 
 /// Maps a request path to its generation adapter, without sniffing the body.
 pub fn format_for_route(route: &str) -> Option<AdapterFormat> {
@@ -2135,6 +2136,26 @@ fn splice_unit(
     if !same {
         return Err("selected observation does not match its wire value".into());
     }
+    if item.role == "tool"
+        && let Some(body) = provider::codex_mcp_body(item.content)
+    {
+        // Change only the inner text, not the frame or retrieval state.
+        let Some(replacement) = provider::compress_codex_mcp(
+            item.wire,
+            item.content,
+            body,
+            compression,
+            start,
+            estimator,
+            &expired,
+        )?
+        else {
+            candidate.extend_from_slice(wire);
+            return Ok(UnitEdit::Inline("no_verified_savings"));
+        };
+        candidate.extend_from_slice(&replacement);
+        return Ok(UnitEdit::Lossless("framed_json_whitespace_only"));
+    }
     let sdk_tool = sdk.is_some() && item.role_format.is_none();
     if let Some(sdk) = sdk.filter(|_| sdk_tool) {
         if item.content.len() > tokenfold_core::sdk::MAX_RESTORE_BYTES {
@@ -2896,6 +2917,138 @@ mod tests {
         let output: Value = serde_json::from_slice(&output.bytes).unwrap();
         assert_eq!(output["messages"][2]["content"], small);
         assert_ne!(output["messages"][5]["content"], large);
+    }
+
+    #[test]
+    fn responses_minifies_only_linked_mcp_text_inside_the_native_frame() {
+        let compact = shrinkable_result();
+        let value: Value = serde_json::from_str(&compact).unwrap();
+        let pretty = serde_json::to_string_pretty(&value).unwrap();
+        let quoted = serde_json::to_string(&pretty).unwrap();
+        let framed = format!(
+            "Wall time: 0.0042 seconds\nOutput:\n[ {{ \"type\":\"text\", \"text\":{quoted}, \"annotations\":{{\"priority\":0.25}} }}, {{\"type\":\"image\",\"data\":\"keep\\/opaque\"}} ]"
+        );
+        let request = json!({
+            "model":"fixture",
+            "previous_response_id":"resp_fixture",
+            "input":[
+                {"type":"function_call","call_id":"call_one","namespace":"mcp__fixture","name":"queue","arguments":"{}"},
+                {"type":"function_call_output","call_id":"call_one","output":framed}
+            ]
+        });
+        let run = |request: &Value, policy: &CompressionPolicy| {
+            compress_observations(
+                AdapterFormat::OpenAiResponses,
+                request.to_string().as_bytes(),
+                &enabled(),
+                policy,
+            )
+            .unwrap()
+        };
+        let folded_requested = CompressionPolicy::builder()
+            .representation(Representation::Folded)
+            .build()
+            .unwrap();
+        let mut expected = request.clone();
+        expected["input"][1]["output"] =
+            json!(framed.replace(&quoted, &serde_json::to_string(&compact).unwrap(),));
+        let actual = run(&request, &folded_requested);
+        assert!(
+            actual.disposition.is_compressed(),
+            "{:?}",
+            actual.disposition
+        );
+        assert_eq!(actual.bytes, expected.to_string().as_bytes());
+
+        let run_wire = |wire: &str| {
+            compress_observations(
+                AdapterFormat::OpenAiResponses,
+                wire.as_bytes(),
+                &enabled(),
+                &folded_requested,
+            )
+            .unwrap()
+        };
+        let escaped = |value: &Value| {
+            value
+                .to_string()
+                .replace("Wall time:", r"\u0057all time:")
+                .replace("0.25", r"\u0030.25")
+        };
+        assert_eq!(
+            run_wire(&escaped(&request)).bytes,
+            escaped(&expected).as_bytes(),
+            "opaque outer JSON escapes must stay byte-identical"
+        );
+        let ambiguous = request.to_string().replace(
+            r#""namespace":"mcp__fixture""#,
+            r#""namespace":"shell","namespace":"mcp__fixture""#,
+        );
+        assert_eq!(
+            run_wire(&ambiguous).bytes,
+            ambiguous.as_bytes(),
+            "a duplicate namespace cannot opt a frame into compression"
+        );
+
+        let extra_call = json!({"type":"function_call","call_id":"call_new","namespace":"mcp__fixture","name":"queue","arguments":"{}"});
+        let plain_output = json!({"type":"function_call_output","call_id":"call_new",
+            "output":"Wall time: 0.0073 seconds\nOutput:\n[{\"type\":\"text\",\"text\":\"No rows\"}]"});
+        let mut later = request.clone();
+        later["input"]
+            .as_array_mut()
+            .unwrap()
+            .extend([extra_call.clone(), plain_output.clone()]);
+        let mut expected_later = expected.clone();
+        expected_later["input"]
+            .as_array_mut()
+            .unwrap()
+            .extend([extra_call.clone(), plain_output.clone()]);
+        assert_eq!(
+            run(&later, &folded_requested).bytes,
+            expected_later.to_string().as_bytes(),
+            "a later plain result cannot undo a prior rewrite"
+        );
+        let mut parallel = request.clone();
+        let items = parallel["input"].as_array_mut().unwrap();
+        items.insert(1, extra_call);
+        items.push(plain_output);
+        assert_eq!(
+            run(&parallel, &folded_requested).bytes,
+            parallel.to_string().as_bytes(),
+            "an opaque sibling keeps the parallel batch inline"
+        );
+
+        let mut unlinked = request.clone();
+        unlinked["input"][1]["call_id"] = json!("call_unknown");
+        let mut shell = request.clone();
+        shell["input"][0]["namespace"] = Value::Null;
+        let mut wrong_frame = request.clone();
+        wrong_frame["input"][1]["output"] = json!(framed.replace("Output:", "Error:"));
+        let mut duplicated = request.clone();
+        duplicated["input"][1]["output"] =
+            json!(framed.replacen("\"text\":", "\"text\":null,\"text\":", 1,));
+        let mut protected = request.clone();
+        let escaped_reference =
+            serde_json::to_string(r#"{ "\u0024\u0074\u0066\u005f\u0072\u0065\u0066" : null }"#)
+                .unwrap();
+        protected["input"][1]["output"] = json!(framed.replace(
+            "{\"type\":\"image\",\"data\":\"keep\\/opaque\"}",
+            &format!("{{\"type\":\"text\",\"text\":{escaped_reference}}}"),
+        ));
+        for rejected in [unlinked, shell, wrong_frame, duplicated, protected] {
+            assert_eq!(
+                run(&rejected, &folded_requested).bytes,
+                rejected.to_string().as_bytes()
+            );
+        }
+        let disabled = CompressionPolicy::builder()
+            .disable("json_minify")
+            .build()
+            .unwrap();
+        assert_eq!(
+            run(&request, &disabled).bytes,
+            request.to_string().as_bytes()
+        );
     }
 
     #[test]

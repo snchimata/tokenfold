@@ -1,5 +1,7 @@
 //! Index selected fields in already validated provider JSON without copying wire text.
 
+use std::ops::Range;
+
 const CHUNK_BYTES: usize = 4096;
 
 pub(super) fn object<'a, const N: usize>(
@@ -70,6 +72,29 @@ pub(super) fn array<'a, T>(
     Some(items)
 }
 
+/// Replace decoded ranges in a validated JSON string without normalizing other escapes.
+pub(super) fn splice_string(
+    input: &str,
+    edits: &[(Range<usize>, String)],
+    expired: &dyn Fn() -> bool,
+) -> Option<Vec<u8>> {
+    let mut scan = Scan::new(input, expired);
+    scan.expect(b'"')?;
+    let mut decoded = 0;
+    let mut copied = 0;
+    let mut out = Vec::new();
+    for (range, replacement) in edits {
+        let start = scan.decoded_boundary(&mut decoded, range.start)?;
+        let end = scan.decoded_boundary(&mut decoded, range.end)?;
+        out.extend_from_slice(input.as_bytes().get(copied..start)?);
+        let encoded = serde_json::to_string(replacement).ok()?;
+        out.extend_from_slice(&encoded.as_bytes()[1..encoded.len() - 1]);
+        copied = end;
+    }
+    out.extend_from_slice(input.as_bytes().get(copied..)?);
+    (!expired()).then_some(out)
+}
+
 struct Scan<'a, 'clock> {
     input: &'a str,
     pos: usize,
@@ -118,6 +143,37 @@ impl<'a, 'clock> Scan<'a, 'clock> {
     fn finish(&mut self) -> Option<()> {
         self.space()?;
         (self.peek().is_none() && !(self.expired)()).then_some(())
+    }
+
+    fn decoded_boundary(&mut self, decoded: &mut usize, target: usize) -> Option<usize> {
+        while *decoded < target {
+            *decoded += match self.next()? {
+                b'"' => return None,
+                b'\\' if self.next()? == b'u' => match self.hex_quad()? {
+                    0..=0x7f => 1,
+                    0x80..=0x7ff => 2,
+                    0xd800..=0xdbff => {
+                        if self.next()? != b'\\'
+                            || self.next()? != b'u'
+                            || !(0xdc00..=0xdfff).contains(&self.hex_quad()?)
+                        {
+                            return None;
+                        }
+                        4
+                    }
+                    0xdc00..=0xdfff => return None,
+                    _ => 3,
+                },
+                _ => 1,
+            };
+        }
+        (*decoded == target).then_some(self.pos)
+    }
+
+    fn hex_quad(&mut self) -> Option<u32> {
+        (0..4).try_fold(0, |sum, _| {
+            Some(sum * 16 + char::from(self.next()?).to_digit(16)?)
+        })
     }
 
     fn string(&mut self) -> Option<(&'a str, bool)> {
@@ -194,6 +250,19 @@ fn space(byte: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edits_exact_ranges_across_escaped_and_literal_unicode() {
+        let raw = r#""\u0078\ud83d\ude80雪\"before\"\/tail\u0031""#;
+        let plain: String = serde_json::from_str(raw).unwrap();
+        let start = plain.find("\"before\"").unwrap();
+        let end = start + "\"before\"".len();
+        let edits = [(start..end, "\"after\"".to_owned())];
+        assert_eq!(
+            splice_string(raw, &edits, &|| false).unwrap(),
+            r#""\u0078\ud83d\ude80雪\"after\"\/tail\u0031""#.as_bytes()
+        );
+    }
 
     #[test]
     fn walks_exact_unicode_and_escaped_spans_without_reserializing() {

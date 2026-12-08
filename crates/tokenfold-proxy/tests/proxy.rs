@@ -2646,7 +2646,7 @@ fn recorded_agent_history_stays_byte_identical_across_proxy_restart() {
                 sent.starts_with(&previous_sent),
                 "{name}: prior wire changed during turn {index}"
             );
-            if route == "/v1/messages" && index > 0 {
+            if index >= turns.len() - 2 {
                 assert!(sent.len() < wire.len(), "{name}: result did not shrink");
             }
             previous = wire.strip_suffix(b"]}").unwrap().to_vec();
