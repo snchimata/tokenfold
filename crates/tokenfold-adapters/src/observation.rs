@@ -48,9 +48,13 @@ use tokenfold_core::models::{self, ModelProvider};
 use tokenfold_core::pipeline;
 use tokenfold_core::report::UnitReport;
 use tokenfold_core::retrieval_store::hex_sha256;
-use tokenfold_core::safety::parse_unambiguous_json;
+use tokenfold_core::safety::{parse_unambiguous_json, parse_unambiguous_json_checked};
 use tokenfold_core::token_estimator::{self, ByteHeuristicEstimator, TokenEstimator};
-use tokenfold_core::transforms::{json::minify_json, json_prune::DroppedItem, redaction};
+use tokenfold_core::transforms::{
+    json::{minify_json, parse_json_checked},
+    json_prune::DroppedItem,
+    redaction,
+};
 use tokenfold_core::{
     CompressionInput, CompressionOutput, CompressionPolicy, Fidelity, InputFormat, Representation,
     TokenFoldError,
@@ -906,12 +910,15 @@ fn observe_since(
 
     let baseline = match parsed {
         Some(baseline) => baseline,
-        None => {
-            let Ok(baseline) = serde_json::from_slice::<Value>(payload) else {
-                return Ok(keep(Disposition::NotAChatRequest));
-            };
-            baseline
-        }
+        None => match if compression.deadline_ms.is_some() {
+            parse_json_checked(payload, expired)
+        } else {
+            serde_json::from_slice(payload).map(Some)
+        } {
+            Ok(Some(baseline)) => baseline,
+            Ok(None) => return Ok(keep(Disposition::Deadline)),
+            Err(_) => return Ok(keep(Disposition::NotAChatRequest)),
+        },
     };
     if format == AdapterFormat::GeminiGenerateContent && !baseline["contents"].is_array() {
         return Ok(keep(Disposition::NotAChatRequest));
@@ -924,7 +931,15 @@ fn observe_since(
     let model = if let Some(name) = gemini_model {
         models::model_for_id(ModelProvider::Gemini, name)?
     } else if known_baseline.is_none() {
-        models::model_for_request(model_format, payload)?
+        if compression.deadline_ms.is_some() {
+            let Some(model) = models::model_for_request_checked(model_format, payload, expired)?
+            else {
+                return Ok(keep(Disposition::Deadline));
+            };
+            model
+        } else {
+            models::model_for_request(model_format, payload)?
+        }
     } else {
         None
     };
@@ -952,6 +967,23 @@ fn observe_since(
             reason: "Gemini hard target cannot be verified with a local estimate".into(),
         }));
     }
+    let minimum = compression.thresholds.min_unit_tokens;
+    let prepares_for_selection = reserved_target.is_some() || minimum != 0;
+    let prepare_counting = || {
+        let ms = compression.deadline_ms.filter(|&ms| ms > 0)?;
+        if known_baseline.is_some() {
+            return None;
+        }
+        let remaining = Duration::from_millis(ms).saturating_sub(start.elapsed());
+        match token_estimator::prepare_provider_estimator(model, remaining) {
+            None => Some(keep(Disposition::Deadline)),
+            Some(false) => Some(uncounted()),
+            Some(true) => None,
+        }
+    };
+    if prepares_for_selection && let Some(outcome) = prepare_counting() {
+        return Ok(outcome);
+    }
     let reserved_before = if let Some(target) = reserved_target {
         let Some(tokens) = count(payload) else {
             return Ok(uncounted());
@@ -965,7 +997,6 @@ fn observe_since(
     } else {
         None
     };
-    let minimum = compression.thresholds.min_unit_tokens;
     let skip = |content: &str| {
         (minimum != 0 && count(content.as_bytes()).is_none_or(|tokens| tokens < minimum))
             || match session {
@@ -1043,6 +1074,9 @@ fn observe_since(
     }
     if eligible.is_empty() {
         return Ok(keep(Disposition::NoEligibleResult));
+    }
+    if !prepares_for_selection && let Some(outcome) = prepare_counting() {
+        return Ok(outcome);
     }
 
     // A speculative pass must never write originals, even if the supplied
@@ -1173,7 +1207,7 @@ fn tool_result_contents(
     if format == AdapterFormat::GeminiGenerateContent {
         return provider::gemini_result_contents(body, expired);
     }
-    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+    let Ok(Some(value)) = parse_json_checked(body, expired) else {
         return Vec::new();
     };
     let messages = value["messages"].as_array().into_iter().flatten();
@@ -1280,14 +1314,16 @@ fn eligible_results<'a>(
             .map(|(offset, (message, call))| {
                 let content = message["content"].as_str()?;
                 let wire = raw.messages.get(index + offset)?.content?;
-                (!expired() && !skip(content) && is_eligible(content, policy)).then(|| Eligible {
-                    wire,
-                    content,
-                    object: false,
-                    role_format: None,
-                    path: format!("/messages/{}/content", index + offset),
-                    role: "tool",
-                    tool: call["function"]["name"].as_str(),
+                (!expired() && !skip(content) && is_eligible(content, policy, expired)).then(|| {
+                    Eligible {
+                        wire,
+                        content,
+                        object: false,
+                        role_format: None,
+                        path: format!("/messages/{}/content", index + offset),
+                        role: "tool",
+                        tool: call["function"]["name"].as_str(),
+                    }
                 })
             })
             .collect();
@@ -1383,7 +1419,7 @@ fn anthropic_group<'a>(
         let start = units.len();
         for (part, content) in result_text_parts(content, "text") {
             let content = content?;
-            if expired() || skip(content) || !is_eligible(content, policy) {
+            if expired() || skip(content) || !is_eligible(content, policy, expired) {
                 return None;
             }
             let wire = match part {
@@ -1451,15 +1487,15 @@ fn result_group(messages: &[Value], start: usize) -> (&[Value], usize) {
 }
 
 /// Every eligibility rule for one result message.
-fn is_eligible(content: &str, policy: &ObservationPolicy) -> bool {
+fn is_eligible(content: &str, policy: &ObservationPolicy, expired: &dyn Fn() -> bool) -> bool {
     if content.is_empty() || content.len() < policy.min_content_tokens {
         return false;
     }
     // Must be a JSON *value worth compressing*: an object or array. A bare number carries no
     // redundancy for the data transforms to remove.
     matches!(
-        parse_unambiguous_json(content.as_bytes()),
-        Ok(Value::Object(_)) | Ok(Value::Array(_))
+        parse_unambiguous_json_checked(content.as_bytes(), expired),
+        Ok(Some(Value::Object(_) | Value::Array(_)))
     )
 }
 
@@ -1798,6 +1834,50 @@ fn proves_role_replacement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_result_readback_polls_inside_opaque_fields() {
+        let body = format!(
+            r#"{{"metadata":"{}","messages":[{{"role":"tool","content":"folded"}}]}}"#,
+            "x".repeat(128 * 1024)
+        );
+        let polls = std::cell::Cell::new(0);
+        let readback = tool_result_contents(AdapterFormat::OpenAiChat, body.as_bytes(), &|| {
+            polls.set(polls.get() + 1);
+            polls.get() >= 12
+        });
+        assert!(readback.is_empty(), "deadline allowed session readback");
+        assert!(polls.get() >= 12);
+    }
+
+    #[test]
+    fn role_candidate_polls_inside_embedded_json() {
+        let value = Value::String(format!(r#"{{"rows":"{}"}}"#, "x".repeat(128 * 1024)));
+        let polls = std::cell::Cell::new(0);
+        let active = ObservationPolicy {
+            enabled: true,
+            min_content_tokens: 0,
+        };
+        let selection = roles::Selection {
+            compression: &CompressionPolicy::builder()
+                .deadline_ms(25)
+                .build()
+                .unwrap(),
+            observation: &active,
+            skip: &|_| false,
+            expired: &|| {
+                polls.set(polls.get() + 1);
+                polls.get() >= 12
+            },
+        };
+        assert!(
+            selection
+                .text(&value, Some(r#""wire""#), "user", || "/input".into())
+                .is_none(),
+            "deadline approved an unchecked role value"
+        );
+        assert!(polls.get() >= 12);
+    }
 
     #[test]
     fn responses_selection_polls_while_skipping_opaque_wire_fields() {

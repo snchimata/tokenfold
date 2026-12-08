@@ -5083,13 +5083,15 @@ max_output_tokens = 128000
         .header("Content-Type", "application/json")
         .send(raw.as_bytes())
         .unwrap();
+    let skip_reason = response.headers()["x-tokenfold-skip-reason"].clone();
+    let body = body_text(response);
     let events = wait_for_events(&proxy, 1);
     drop(proxy);
     std::fs::remove_file(table).unwrap();
     std::fs::remove_dir(dir).unwrap();
 
-    assert_eq!(response.headers()["x-tokenfold-skip-reason"], "deadline");
-    assert_eq!(body_text(response), r#"{"echo":true}"#);
+    assert_eq!(skip_reason, "deadline");
+    assert_eq!(body, r#"{"echo":true}"#);
     assert_eq!(
         *received.lock().unwrap(),
         raw.replace("sk-TESTONLY0123456789abcdefghijkl", "[REDACTED:api_key]")

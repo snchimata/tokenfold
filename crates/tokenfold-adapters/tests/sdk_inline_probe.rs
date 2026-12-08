@@ -5,6 +5,11 @@ use std::{
     time::{Duration, Instant},
 };
 use tokenfold_adapters::sdk::prepare_request_json;
+use tokenfold_adapters::{
+    AdapterFormat,
+    observation::{Disposition, ObservationPolicy, compress_observations},
+};
+use tokenfold_core::CompressionPolicy;
 
 const SIZES_KIB: [usize; 5] = [8, 16, 32, 64, 128];
 const SAMPLES: usize = 31;
@@ -210,6 +215,47 @@ fn sdk_native_cold_deadline_gate() {
         elapsed <= Duration::from_micros(27_500),
         "cold provider request exceeded the 25 ms deadline plus 10%: {elapsed:?}"
     );
+}
+
+#[test]
+#[ignore = "manual direct adapter cold deadline gate; run alone in an optimized process"]
+fn direct_observation_cold_deadline_gate() {
+    let body = first_chat(fixture_bodies().0);
+    let compression = CompressionPolicy::builder()
+        .deadline_ms(25)
+        .build()
+        .unwrap();
+    let observations = ObservationPolicy {
+        enabled: true,
+        min_content_tokens: 0,
+    };
+    let start = Instant::now();
+    let cold = compress_observations(
+        AdapterFormat::OpenAiChat,
+        body.as_bytes(),
+        &observations,
+        &compression,
+    )
+    .unwrap();
+    let elapsed = start.elapsed();
+    println!(
+        "cold_direct_us={},result={:?}",
+        elapsed.as_micros(),
+        cold.disposition
+    );
+    assert!(elapsed <= Duration::from_micros(27_500), "{elapsed:?}");
+    assert_eq!(cold.disposition, Disposition::Deadline);
+    assert_eq!(cold.bytes, body.as_bytes());
+
+    let _ = tokenfold_core::token_estimator::configured_estimator();
+    let warm = compress_observations(
+        AdapterFormat::OpenAiChat,
+        body.as_bytes(),
+        &observations,
+        &compression,
+    )
+    .unwrap();
+    assert!(warm.disposition.is_compressed(), "{:?}", warm.disposition);
 }
 
 #[test]

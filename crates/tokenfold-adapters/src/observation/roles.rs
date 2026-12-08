@@ -34,9 +34,9 @@ impl Selection<'_> {
         {
             return None;
         }
-        let format = if is_eligible(content, self.observation) {
+        let format = if is_eligible(content, self.observation, self.expired) {
             InputFormat::Json
-        } else if detect(content.as_bytes()) == ContentKind::BuildLog {
+        } else if !(self.expired)() && detect(content.as_bytes()) == ContentKind::BuildLog {
             InputFormat::CommandOutput
         } else {
             return None;

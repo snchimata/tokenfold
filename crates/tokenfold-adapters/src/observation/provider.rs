@@ -174,7 +174,7 @@ fn response_item_units<'a>(
     let units = result_text_parts(output, "input_text")
         .map(|(part, content)| {
             let content = content?;
-            if expired() || skip(content) || !is_eligible(content, policy) {
+            if expired() || skip(content) || !is_eligible(content, policy, expired) {
                 return None;
             }
             let wire = match part {
