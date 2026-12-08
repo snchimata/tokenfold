@@ -1,7 +1,7 @@
 #![cfg(feature = "tiktoken")]
 use tokenfold_core::fit::*;
 
-struct Groups(Vec<SourceGroup>);
+struct Groups(Vec<SourceGroup>, Option<usize>);
 impl FitRequest for Groups {
     fn source_groups(&self) -> &[SourceGroup] {
         &self.0
@@ -14,10 +14,14 @@ impl FitRequest for Groups {
     }
     fn render(&self, ids: &[GroupId], _: RenderPass) -> Result<RenderedRequest, FitError> {
         validate_survivors(&self.0, ids)?;
+        let mut text = ids.join(" ");
+        if self.1 == Some(ids.len()) {
+            text.push_str("éé");
+        }
         Ok(RenderedRequest {
             format: FitFormat::Context,
             scope: AccountingScope::RenderedText,
-            payload: RenderedPayload::Text(ids.join(" ")),
+            payload: RenderedPayload::Text(text),
             core_transforms: vec![],
         })
     }
@@ -55,6 +59,7 @@ fn groups() -> Groups {
                 }
             })
             .collect(),
+        None,
     )
 }
 fn counted(action: FitAction, count: TokenCount) -> FitReply {
@@ -213,6 +218,33 @@ fn exact_selection_and_nonadditive_trim_reuse_required_candidate() {
         assert_eq!(calls, ["A B C", "A", "A B"]);
         assert!(out.require_met().is_ok());
     }
+}
+
+#[test]
+fn fit_refuses_a_token_cheaper_but_byte_larger_selection() {
+    // Equal character counts do not make these UTF-8 payloads equal in size.
+    let mut input = groups();
+    input.1 = Some(2);
+    let larger = "A Béé";
+    assert_eq!(larger.chars().count(), "A B C".chars().count());
+    assert!(larger.len() > "A B C".len());
+    let (out, calls) = run(
+        Box::new(input),
+        ready(),
+        |t| {
+            if t == larger {
+                TokenCount::exact(10)
+            } else {
+                exact(t)
+            }
+        },
+        scored,
+    );
+    assert_eq!(out.payload, RenderedPayload::Text("A".into()));
+    assert_eq!(out.receipt.groups_kept, ["A"]);
+    assert_eq!(out.receipt.final_tokens, Some(6));
+    assert!(out.receipt.selection_applied);
+    assert_eq!(calls, ["A B C", "A", larger]);
 }
 #[test]
 fn conservative_required_preflight_never_claims_monotonic_impossibility() {

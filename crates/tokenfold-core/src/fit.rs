@@ -708,7 +708,9 @@ impl FitSession {
         let raw = self.cache[original].count.ok_or(FitError::Internal)?;
         let proposal = self.cache[proposed].count.ok_or(FitError::Internal)?;
         let comparable = raw.basis != CountBasis::Unavailable && raw.basis == proposal.basis;
-        let accepted = comparable && proposal.tokens <= raw.tokens;
+        let accepted = comparable
+            && proposal.tokens <= raw.tokens
+            && self.cache[proposed].bytes.len() <= self.cache[original].bytes.len();
         let baseline = if accepted { proposed } else { original };
         self.baseline = Some(baseline);
         self.pass = if accepted {
@@ -817,7 +819,12 @@ impl FitSession {
             RenderedPayload::Text(s) => !s.is_empty(),
             RenderedPayload::Json(v) => !v.as_object().is_none_or(|o| o.is_empty()),
         };
-        if self.fits(count) && omitted && nonempty && count.tokens < before.tokens {
+        if self.fits(count)
+            && omitted
+            && nonempty
+            && count.tokens < before.tokens
+            && self.cache[index].bytes.len() <= self.cache[baseline].bytes.len()
+        {
             return self.finish(index, None, true);
         }
         let lowest = self

@@ -74,6 +74,7 @@ print(result.receipt.to_json())
 `require_met()` returns the payload only when the exact budget is met; otherwise
 it raises `BudgetUnmetError` or `BudgetIndeterminateError` with the receipt.
 Text/Data/Context return text; full provider requests return JSON objects.
+Fit rejects proposed payloads that grow in bytes, even if the token count drops.
 An exact encoding count is not an exact provider-framing or billing count.
 Explicit best-effort can accept an estimate without calling it exact.
 

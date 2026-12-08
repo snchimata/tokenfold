@@ -11,7 +11,9 @@ fn options(target: u64) -> FitOptions {
 }
 
 // A trusted renderer can propose a smaller guide form without knowing custom costs.
-struct Proposal;
+struct Proposal(&'static str);
+const SHORTER: Proposal = Proposal("raw");
+
 impl FitRequest for Proposal {
     fn source_groups(&self) -> &[SourceGroup] {
         &[]
@@ -28,7 +30,7 @@ impl FitRequest for Proposal {
             scope: AccountingScope::RenderedText,
             payload: RenderedPayload::Text(match pass {
                 RenderPass::Original => "raw ".repeat(19) + "raw",
-                RenderPass::CoreCompatible => "proposal ".repeat(11) + "proposal",
+                RenderPass::CoreCompatible => format!("{} ", self.0).repeat(11) + self.0,
             }),
             core_transforms: if pass == RenderPass::Original {
                 vec![]
@@ -43,8 +45,17 @@ impl FitRequest for Proposal {
 }
 
 fn complete(original: TokenCount, proposal: TokenCount, mode: BudgetMode) -> FitOutput {
+    complete_for(SHORTER, original, proposal, mode)
+}
+
+fn complete_for(
+    input: Proposal,
+    original: TokenCount,
+    proposal: TokenCount,
+    mode: BudgetMode,
+) -> FitOutput {
     let mut session = FitSession::new(
-        Box::new(Proposal),
+        Box::new(input),
         FitOptions {
             budget_mode: mode,
             ..options(12)
@@ -100,6 +111,26 @@ fn core_fit() {
     assert_eq!(output.require_met().unwrap(), &output.payload);
     assert_eq!(output.require_fit().unwrap(), &output.payload);
     assert_eq!(output.receipt.core_transforms, ["test_proposal"]);
+}
+
+#[test]
+fn fit_refuses_a_token_cheaper_but_byte_larger_core_proposal() {
+    let input = Proposal("proposal");
+    let original = input.render(&[], RenderPass::Original).unwrap();
+    let proposed = input.render(&[], RenderPass::CoreCompatible).unwrap();
+    let counter = EncodingCounter::new("o200k_base").unwrap();
+    let raw_count = counter.count(&original).unwrap();
+    let proposal_count = counter.count(&proposed).unwrap();
+    assert_eq!(raw_count, TokenCount::exact(20));
+    assert_eq!(proposal_count, TokenCount::exact(12));
+    assert!(proposed.payload.bytes().unwrap().len() > original.payload.bytes().unwrap().len());
+
+    let output = complete_for(input, raw_count, proposal_count, BudgetMode::Strict);
+    assert_eq!(output.payload, original.payload);
+    assert_eq!(output.receipt.baseline_tokens, Some(20));
+    assert_eq!(output.receipt.final_tokens, Some(20));
+    assert_eq!(output.receipt.budget_status, BudgetStatus::Unmet);
+    assert!(output.receipt.core_transforms.is_empty());
 }
 
 #[test]
@@ -190,7 +221,7 @@ fn unknown_accounting() {
         assert!(unknown.receipt.core_transforms.is_empty());
         assert_eq!(
             unknown.payload,
-            Proposal.render(&[], RenderPass::Original).unwrap().payload
+            SHORTER.render(&[], RenderPass::Original).unwrap().payload
         );
     }
     let changed = complete(
@@ -231,7 +262,7 @@ fn signed_savings() {
 
 #[test]
 fn invalid_replies() {
-    let mut session = FitSession::new(Box::new(Proposal), options(12)).unwrap();
+    let mut session = FitSession::new(Box::new(SHORTER), options(12)).unwrap();
     assert!(
         session
             .advance(Some(FitReply::Counted {
@@ -401,13 +432,13 @@ fn authoritative_counter_rolls_back_a_smaller_guide_proposal() {
     let guide = EncodingCounter::new("o200k_base").unwrap();
     assert_eq!(
         guide
-            .count(&Proposal.render(&[], RenderPass::Original).unwrap())
+            .count(&SHORTER.render(&[], RenderPass::Original).unwrap())
             .unwrap(),
         TokenCount::exact(20)
     );
     assert_eq!(
         guide
-            .count(&Proposal.render(&[], RenderPass::CoreCompatible).unwrap())
+            .count(&SHORTER.render(&[], RenderPass::CoreCompatible).unwrap())
             .unwrap(),
         TokenCount::exact(12)
     );
@@ -418,7 +449,7 @@ fn authoritative_counter_rolls_back_a_smaller_guide_proposal() {
     );
     assert_eq!(
         output.payload,
-        Proposal.render(&[], RenderPass::Original).unwrap().payload
+        SHORTER.render(&[], RenderPass::Original).unwrap().payload
     );
     assert_eq!(output.receipt.budget_status, BudgetStatus::Met);
     assert_eq!(output.receipt.final_tokens, Some(10));
@@ -751,7 +782,7 @@ fn rolled_back_best_effort_estimate_reports_the_returned_fit() {
         assert_eq!(output.receipt.accounting.final_basis, CountBasis::Estimated);
         assert_eq!(
             output.payload,
-            Proposal.render(&[], RenderPass::Original).unwrap().payload
+            SHORTER.render(&[], RenderPass::Original).unwrap().payload
         );
         assert!(output.receipt.core_transforms.is_empty());
         assert!(
@@ -898,7 +929,7 @@ fn input_limits_and_decoded_safety() {
         )
         .is_err()
     );
-    assert!(FitSession::new(Box::new(Proposal), options(MAX_SAFE_INTEGER + 1)).is_err());
+    assert!(FitSession::new(Box::new(SHORTER), options(MAX_SAFE_INTEGER + 1)).is_err());
 }
 
 #[test]
@@ -1016,12 +1047,12 @@ fn cancellation_and_callback_errors_are_not_outcomes() {
             Err(FitError::Accounting("callback failed".into()))
         }
     }
-    let mut session = FitSession::new(Box::new(Proposal), options(12)).unwrap();
+    let mut session = FitSession::new(Box::new(SHORTER), options(12)).unwrap();
     assert!(matches!(
         session.drive(&Broken, None),
         Err(FitError::Accounting(_))
     ));
-    let mut session = FitSession::new(Box::new(Proposal), options(12)).unwrap();
+    let mut session = FitSession::new(Box::new(SHORTER), options(12)).unwrap();
     session.cancellation_token().cancel();
     assert!(matches!(session.advance(None), Err(FitError::Cancelled)));
 }
