@@ -106,25 +106,46 @@ pub fn contains_secret(input: &[u8]) -> bool {
 /// via `String::from_utf8_lossy`, which substitutes the standard replacement character for any
 /// invalid byte sequences before the patterns below are applied.
 pub fn redact(input: &[u8]) -> RedactionOutcome {
-    redact_inner(input, false)
+    redact_inner(input, false, MaskStyle::Typed)
 }
 
 /// Scan with the same rules as `redact`, but keep invalid UTF-8 outside masked spans.
 pub fn redact_preserving_bytes(input: &[u8]) -> RedactionOutcome {
-    redact_inner(input, true)
+    redact_inner(input, true, MaskStyle::Typed)
 }
 
-fn redact_inner(input: &[u8], preserve_bytes: bool) -> RedactionOutcome {
+#[derive(Clone, Copy)]
+enum MaskStyle {
+    Typed,
+    ByteBounded,
+    Compact,
+}
+
+/// The output pipeline cannot expand a match merely to label its credential type.
+pub(crate) fn redact_payload(input: &[u8], compact: bool) -> RedactionOutcome {
+    let style = if compact {
+        MaskStyle::Compact
+    } else {
+        MaskStyle::ByteBounded
+    };
+    redact_inner(input, true, style)
+}
+
+fn redact_inner(input: &[u8], preserve_bytes: bool, style: MaskStyle) -> RedactionOutcome {
     let mut text = String::from_utf8_lossy(input).into_owned();
     let mut redacted_count = 0usize;
     let mut original = (preserve_bytes && text.as_bytes() != input).then_some(Cow::Borrowed(input));
     macro_rules! replace {
-        ($ranges:expr, $marker:literal) => {
+        ($ranges:expr, $marker:literal, $compact:literal) => {
             if let Some((masked, count)) = replace_masks(
                 original.as_deref().unwrap_or(text.as_bytes()),
                 original.is_some(),
                 $ranges,
-                $marker,
+                |len| match style {
+                    MaskStyle::Typed => $marker,
+                    MaskStyle::ByteBounded if $marker.len() <= len => $marker,
+                    MaskStyle::ByteBounded | MaskStyle::Compact => $compact,
+                },
             ) {
                 drop(text);
                 match String::from_utf8(masked) {
@@ -144,30 +165,36 @@ fn redact_inner(input: &[u8], preserve_bytes: bool) -> RedactionOutcome {
     }
     replace!(
         private_key_matches(&text).map(|m| m.range()),
-        "[REDACTED:private_key]"
+        "[REDACTED:private_key]",
+        "*"
     );
     replace!(
         jwt_pattern().find_iter(&text).map(|m| m.range()),
-        "[REDACTED:jwt]"
+        "[REDACTED:jwt]",
+        "*"
     );
     replace!(
         api_key_pattern().find_iter(&text).map(|m| m.range()),
-        "[REDACTED:api_key]"
+        "[REDACTED:api_key]",
+        "*"
     );
     replace!(
         aws_key_pattern().find_iter(&text).map(|m| m.range()),
-        "[REDACTED:aws_key]"
+        "[REDACTED:aws_key]",
+        "*"
     );
     // Retain the scheme. A colon in the mask would match basic auth again.
     replace!(
         basic_auth_pattern()
             .captures_iter(&text)
             .map(|c| c.get(1).unwrap().end()..c.get(0).unwrap().end()),
-        "[REDACTED-BASIC-AUTH]@"
+        "[REDACTED-BASIC-AUTH]@",
+        "*@"
     );
     replace!(
         bearer_pattern().find_iter(&text).map(|m| m.range()),
-        "Bearer [REDACTED:bearer_token]"
+        "Bearer [REDACTED:bearer_token]",
+        "Bearer *"
     );
 
     RedactionOutcome {
@@ -203,7 +230,7 @@ fn replace_masks(
     bytes: &[u8],
     project_offsets: bool,
     ranges: impl Iterator<Item = Range<usize>>,
-    marker: &str,
+    marker: impl Fn(usize) -> &'static str,
 ) -> Option<(Vec<u8>, usize)> {
     let mut ranges = ranges.peekable();
     ranges.peek()?;
@@ -216,10 +243,10 @@ fn replace_masks(
             .as_mut()
             .map_or(range.start, |offset| offset(range.start));
         masked.extend_from_slice(&bytes[end..start]);
-        masked.extend_from_slice(marker.as_bytes());
         end = original_offset
             .as_mut()
             .map_or(range.end, |offset| offset(range.end));
+        masked.extend_from_slice(marker(end - start).as_bytes());
         count += 1;
     }
     masked.extend_from_slice(&bytes[end..]);

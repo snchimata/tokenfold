@@ -45,7 +45,7 @@ use tokenfold_core::retrieval_store::{
 use tokenfold_core::stats::{self, LedgerRecord, LedgerStore};
 use tokenfold_core::status::Status;
 use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TokenEstimator};
-use tokenfold_core::transforms::redaction::{contains_secret, redact_preserving_bytes};
+use tokenfold_core::transforms::redaction::contains_secret;
 use tokenfold_core::{
     CompressionInput, CompressionPolicy, Fidelity, InputFormat, Preset, PruningPolicy,
     Representation, TokenFoldError,
@@ -934,7 +934,12 @@ fn handle_passthrough(
         // Do not repair, compress, or retain a malformed provider envelope. The
         // mandatory secret mask is the only exception to byte-exact passthrough.
         if !config.observe {
-            let redaction = redact_preserving_bytes(&forward_body);
+            let Some(redaction) =
+                recover_private(|| tokenfold_core::pipeline::redact_safe_baseline(&forward_body))
+                    .and_then(Result::ok)
+            else {
+                return error_response(500, "compression safety fallback failed");
+            };
             if redaction.redacted_count != 0 {
                 forward_body = redaction.bytes;
             }

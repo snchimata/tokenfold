@@ -2459,6 +2459,25 @@ fn malformed_provider_json_only_changes_for_secret_redaction() {
 }
 
 #[test]
+fn malformed_provider_passthrough_does_not_grow_short_masks() {
+    let (upstream_addr, received) = spawn_echo_upstream();
+    let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), &["--observations"]);
+    let body = b"{\"text\":\"\xff Bearer x";
+    let response = ureq::post(proxy.url("/v1/messages"))
+        .header("Content-Type", "application/json")
+        .send(body.as_slice())
+        .unwrap();
+    assert_eq!(
+        response.headers()["x-tokenfold-skip-reason"],
+        "invalid_json"
+    );
+    assert_eq!(
+        received.lock().unwrap().as_slice(),
+        b"{\"text\":\"\xff Bearer *"
+    );
+}
+
+#[test]
 fn valid_ndjson_is_not_treated_as_a_malformed_json_document() {
     let (upstream_addr, received) = spawn_echo_upstream();
     let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), &[]);

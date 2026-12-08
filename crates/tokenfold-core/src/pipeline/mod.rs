@@ -219,8 +219,42 @@ impl Deadline {
 pub fn redact_safe_baseline(
     bytes: &[u8],
 ) -> Result<transforms::redaction::RedactionOutcome, TokenFoldError> {
-    let redacted = transforms::redaction::redact_preserving_bytes(bytes);
+    let redacted = transforms::redaction::redact_payload(bytes, false);
+    if redacted.redacted_count == 0 {
+        return Ok(redacted);
+    }
+    let estimator = configured_estimator();
+    let (redacted, _) = verify_payload_redaction(
+        bytes,
+        redacted,
+        true,
+        estimator,
+        estimator.count_bytes(bytes),
+    )?;
+    Ok(redacted)
+}
+
+fn verify_payload_redaction(
+    bytes: &[u8],
+    mut redacted: transforms::redaction::RedactionOutcome,
+    check_envelope: bool,
+    estimator: &dyn TokenEstimator,
+    original_tokens: usize,
+) -> Result<(transforms::redaction::RedactionOutcome, usize), TokenFoldError> {
+    let mut tokens = estimator.count_bytes(&redacted.bytes);
     if redacted.redacted_count != 0
+        && (tokens > original_tokens || redacted.bytes.len() > bytes.len())
+    {
+        redacted = transforms::redaction::redact_payload(bytes, true);
+        tokens = estimator.count_bytes(&redacted.bytes);
+        if tokens > original_tokens || redacted.bytes.len() > bytes.len() {
+            return Err(TokenFoldError::SafetyViolation(
+                "redaction would enlarge the payload".into(),
+            ));
+        }
+    }
+    if check_envelope
+        && redacted.redacted_count != 0
         && !crate::router::json_is_invalid(InputFormat::Json, bytes)
         && (crate::router::json_is_invalid(InputFormat::Json, &redacted.bytes)
             || !json_envelope(bytes).eq(json_envelope(&redacted.bytes)))
@@ -229,7 +263,7 @@ pub fn redact_safe_baseline(
             "redaction would change the JSON envelope".into(),
         ));
     }
-    Ok(redacted)
+    Ok((redacted, tokens))
 }
 
 fn json_envelope(bytes: &[u8]) -> impl Iterator<Item = u8> + '_ {
@@ -611,17 +645,24 @@ fn apply_transforms(
 
     // Step 1: secret_redaction — mandatory, always first, cannot be disabled via `disabled`
     // (CompressionPolicyBuilder::build rejects that).
-    let outcome = match path {
-        CompressionPath::RedactOnly { check_json: true } | CompressionPath::ProviderBaseline(_) => {
-            redact_safe_baseline(&input.bytes)?
+    let check_envelope = match path {
+        CompressionPath::RedactOnly { check_json } => check_json,
+        CompressionPath::ProviderBaseline(_) => true,
+        _ => {
+            policy.deadline_ms.is_some()
+                || matches!(
+                    input.format,
+                    InputFormat::Json | InputFormat::OpenAiJson | InputFormat::AnthropicJson
+                )
         }
-        CompressionPath::RedactOnly { check_json: false } => {
-            transforms::redaction::redact_preserving_bytes(&input.bytes)
-        }
-        _ if policy.deadline_ms.is_some() => redact_safe_baseline(&input.bytes)?,
-        _ => transforms::redaction::redact_preserving_bytes(&input.bytes),
     };
-    let tokens_after = estimator.count_bytes(&outcome.bytes);
+    let (outcome, tokens_after) = verify_payload_redaction(
+        &input.bytes,
+        transforms::redaction::redact_payload(&input.bytes, false),
+        check_envelope,
+        estimator,
+        original_tokens,
+    )?;
     warnings.push(Warning {
         code: WarningCode::UnredactedContentPossible,
         severity: Severity::Info,

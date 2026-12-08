@@ -3,6 +3,99 @@ use crate::budget::{CompressionPolicy, SizeThresholds};
 use crate::token_estimator::ByteHeuristicEstimator;
 
 #[test]
+fn payload_redaction_masks_short_credentials_without_growing() {
+    let estimator = configured_estimator();
+    for (raw, expected) in [
+        (b"Bearer x".as_slice(), b"Bearer *".as_slice()),
+        (
+            b"https://u:p@example.test/path",
+            b"https://*@example.test/path",
+        ),
+        (b"jwt=eyJx.a.b", b"jwt=*"),
+    ] {
+        for (input, expected) in [
+            (CompressionInput::plain_text(raw), expected.to_vec()),
+            (
+                CompressionInput::json(
+                    serde_json::to_vec(
+                        &serde_json::json!({"text": std::str::from_utf8(raw).unwrap()}),
+                    )
+                    .unwrap(),
+                ),
+                serde_json::to_vec(
+                    &serde_json::json!({"text": std::str::from_utf8(expected).unwrap()}),
+                )
+                .unwrap(),
+            ),
+        ] {
+            let original_bytes = input.bytes.len();
+            let original_tokens = estimator.count_bytes(&input.bytes);
+            let direct = redact_safe_baseline(&input.bytes).unwrap();
+            assert_eq!(direct.bytes, expected);
+            assert_eq!(direct.redacted_count, 1);
+            let output = compress_with_estimator(
+                input,
+                &CompressionPolicy::builder().build().unwrap(),
+                estimator,
+            )
+            .unwrap();
+            assert_eq!(output.bytes, expected);
+            assert!(output.bytes.len() <= original_bytes);
+            assert!(output.report.compressed_tokens <= original_tokens);
+            assert!(!transforms::redaction::contains_secret(&output.bytes));
+        }
+    }
+}
+
+#[cfg(feature = "tiktoken")]
+#[test]
+fn payload_redaction_retries_a_byte_safe_mask_that_costs_more_tokens() {
+    let estimator = configured_estimator();
+    let input = b"Bearer aaaaaaaaaaaaaaaaaaaaaaaa";
+    let typed = transforms::redaction::redact_preserving_bytes(input);
+    assert!(typed.bytes.len() <= input.len());
+    assert!(estimator.count_bytes(&typed.bytes) > estimator.count_bytes(input));
+    let output = compress_with_estimator(
+        CompressionInput::plain_text(input),
+        &CompressionPolicy::builder().build().unwrap(),
+        estimator,
+    )
+    .unwrap();
+    assert_eq!(output.bytes, b"Bearer *");
+    assert!(output.report.compressed_tokens <= output.report.original_tokens);
+}
+
+#[test]
+fn payload_redaction_refuses_when_even_the_compact_mask_would_grow() {
+    struct CountIncrease;
+    impl TokenEstimator for CountIncrease {
+        fn info(&self) -> EstimatorInfo {
+            ByteHeuristicEstimator.info()
+        }
+
+        fn count_bytes(&self, bytes: &[u8]) -> usize {
+            if bytes == b"Bearer x" { 1 } else { 2 }
+        }
+    }
+    let result = compress_with_estimator(
+        CompressionInput::plain_text(b"Bearer x"),
+        &CompressionPolicy::builder().build().unwrap(),
+        &CountIncrease,
+    );
+    assert!(matches!(result, Err(TokenFoldError::SafetyViolation(_))));
+}
+
+#[test]
+fn typed_json_rejects_redaction_that_would_remove_a_field() {
+    let bytes = br#"{"a":"https://example.test","b":"value@example.test"}"#;
+    let result = compress(
+        CompressionInput::json(bytes),
+        &CompressionPolicy::builder().build().unwrap(),
+    );
+    assert!(matches!(result, Err(TokenFoldError::SafetyViolation(_))));
+}
+
+#[test]
 fn reversible_prune_does_not_publish_without_verified_item_and_candidate_counts() {
     struct RefuseCount(&'static [u8]);
     impl TokenEstimator for RefuseCount {

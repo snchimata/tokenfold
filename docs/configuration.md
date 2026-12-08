@@ -188,6 +188,9 @@ this only changes eligible text, not the provider envelope.
 
 Fidelity controls what may be removed, independently of how JSON is represented.
 Mandatory secret redaction runs in every mode.
+Payload redaction uses compact masks when a descriptive marker would increase
+byte size or the local token count. An unsafe mask is refused rather than
+releasing the original credential.
 
 | CLI mode | What can leave the payload |
 | --- | --- |
