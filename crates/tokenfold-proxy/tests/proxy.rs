@@ -1733,6 +1733,15 @@ fn compression_deadline_forwards_a_redacted_baseline_on_both_provider_paths() {
             received.lock().unwrap().as_slice(),
             br#"{ "messages": [{"role":"user","content":"[REDACTED:api_key]"}] }"#
         );
+        assert_eq!(body_text(response), r#"{"echo":true}"#);
+        let events = wait_for_events(&proxy, 1);
+        let [event] = events.as_slice() else {
+            panic!("a deadline fallback must have exactly one measurement event");
+        };
+        assert!(
+            event.local_transform_micros.is_some(),
+            "{flags:?}: deadline fallback discarded its local timing"
+        );
         let local = ureq::post(proxy.url("/v1/compress"))
             .header("Content-Type", "application/json")
             .send(br#"{"content":"{ \"foo\": 1 }"}"#.as_slice())
@@ -1744,6 +1753,68 @@ fn compression_deadline_forwards_a_redacted_baseline_on_both_provider_paths() {
             .send(crosses_fields.as_slice());
         assert!(matches!(blocked, Err(ureq::Error::StatusCode(500))));
     }
+}
+
+#[test]
+#[ignore = "warm release loopback timing; run on a controlled machine"]
+fn warm_forwarding_compression_deadline_probe() {
+    const SECRET: &str = "sk-TESTONLY0123456789abcdefghijkl";
+    const SAMPLES: usize = 4; // The first sample of each case warms the path.
+    const CEILING_MICROS: u64 = 27_500;
+    let mut over = Vec::new();
+    for flags in [&[][..], &["--observations"][..]] {
+        let (upstream, received) = spawn_echo_upstream_for(SAMPLES * 2);
+        let proxy = ProxyProcess::start_with_env(
+            &format!("http://{upstream}"),
+            flags,
+            &[("TOKENFOLD_POLICY_DEADLINE_MS", "25")],
+        );
+        for (case, count) in [128, 1400].into_iter().enumerate() {
+            let row = serde_json::json!({
+                "id": 501,
+                "status": "ready",
+                "note": "The scheduler processed a complete inventory record."
+            });
+            let mut request = chat_with_one_tool_result();
+            request["messages"][0]["content"] = SECRET.into();
+            request["messages"][2]["content"] = serde_json::to_string_pretty(&vec![row; count])
+                .unwrap()
+                .into();
+            let raw = serde_json::to_string_pretty(&request).unwrap();
+            assert!(raw.len() < 256 * 1024);
+            let baseline = raw.replace(SECRET, "[REDACTED:api_key]");
+            let mut measured = Vec::new();
+            for sample in 0..SAMPLES {
+                let response = ureq::post(proxy.url("/v1/chat/completions"))
+                    .header("Content-Type", "application/json")
+                    .send(raw.as_bytes())
+                    .unwrap();
+                let deadline = response
+                    .headers()
+                    .get("x-tokenfold-skip-reason")
+                    .is_some_and(|reason| reason == "deadline");
+                assert_eq!(body_text(response), r#"{"echo":true}"#);
+                let sent = received.lock().unwrap();
+                let sent = std::str::from_utf8(&sent).unwrap();
+                assert!(!sent.contains(SECRET));
+                assert!(sent.len() <= baseline.len());
+                if deadline {
+                    assert_eq!(sent, baseline);
+                }
+                let event_count = case * SAMPLES + sample + 1;
+                let events = wait_for_events(&proxy, event_count);
+                let micros = events[event_count - 1].local_transform_micros.unwrap();
+                if sample != 0 {
+                    measured.push(micros);
+                    if micros > CEILING_MICROS {
+                        over.push((flags, raw.len(), micros));
+                    }
+                }
+            }
+            eprintln!("{flags:?}, {} bytes, local micros: {measured:?}", raw.len());
+        }
+    }
+    assert!(over.is_empty(), "exceeded 25 ms + 10%: {over:?}");
 }
 
 #[test]

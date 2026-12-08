@@ -36,6 +36,8 @@
   three-line minimum; neither preset enables lossy compression by default.
 - Reject ambiguous or truncated RTK tee captures as originals, and label external
   rewrites with no raw capture unverified in wrap receipts.
+- Share the proxy compression deadline across request inspection and observation
+  rewrites, retaining the verified baseline and local timing on expiry.
 - Report the producing strategy and version on successful retrieval of reversible pruning
   and wrap originals, without changing marker syntax or the CLI's restored bytes.
 - Restore complete JSON payloads and legacy wrap captures with the Rust marker resolver.

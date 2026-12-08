@@ -27,7 +27,7 @@ use tiny_http::{Header, Method, Request, Response, StatusCode};
 use tokenfold_adapters::ObservationPolicy;
 use tokenfold_adapters::observation::{
     CHAT_COMPLETIONS_ROUTE, Disposition, OBSERVATION_POLICY_REVISION,
-    compress_observations_in_session, format_for_route,
+    compress_observations_in_session_since, format_for_route,
 };
 use tokenfold_adapters::session::SessionLedger;
 use tokenfold_core::budget::CompressionPolicyBuilder;
@@ -895,6 +895,10 @@ fn handle_passthrough(
     };
     // A messages array alone doesn't authorize rewriting a generic upstream route.
     let chat_route = is_chat_route(route);
+    let observation_route = observation_format(config, route);
+    // Include request-shape inspection and any mandatory baseline work in the
+    // same budget as the optional provider rewrite, but not socket/body admission.
+    let started = Instant::now();
     // Both opaque and large bodies skip even the metadata parse. The compression cap does not
     // reject an already admitted body, and the forwarded bytes must stay untouched.
     let oversized = body.len() > config.max_compress_bytes;
@@ -948,12 +952,11 @@ fn handle_passthrough(
         }
         eprintln!("warning: invalid JSON provider request forwarded without compression");
     } else if can_compress_json {
-        let started = Instant::now();
         // The observation path replaces the whole-body path *only* on a route it owns AND only
         // when switched on. Both conditions matter: dropping the second would silently remove the
         // pre-existing chat/completions compression, and dropping the first would let a body-sniffing
         // rewrite of an unvalidated route.
-        if let Some(format) = observation_format(config, route) {
+        if let Some(format) = observation_route {
             // Core's transforms apply to eligible tool results and explicitly approved role
             // text; the provider envelope is never folded. The adapter requires an already-redacted
             // baseline, including when host policy forbids all optional transforms.
@@ -984,17 +987,19 @@ fn handle_passthrough(
                 let session = session_id
                     .filter(|_| !config.observe)
                     .map(|id| (&config.sessions, Some(id)));
-                match recover_compression(config, || {
-                    compress_observations_in_session(
+                let outcome = recover_compression(config, || {
+                    compress_observations_in_session_since(
                         format,
                         &forward_body,
                         &config.observations,
                         &policy,
                         session,
+                        started,
                     )
-                }) {
+                });
+                transform_micros = Some(started.elapsed().as_micros() as u64);
+                match outcome {
                     Some(Ok(outcome)) if outcome.disposition.is_compressed() => {
-                        transform_micros = Some(started.elapsed().as_micros() as u64);
                         observation = Some(ObservationRun {
                             min_content_tokens: config.observations.min_content_tokens,
                             original_bytes: outcome.original_bytes,
@@ -1006,7 +1011,14 @@ fn handle_passthrough(
                     // already returned the baseline bytes; the reason is logged so a kept baseline is
                     // explainable without re-running it.
                     Some(Ok(outcome)) => match outcome.disposition {
-                        Disposition::Deadline => skip_reason = Some("deadline"),
+                        Disposition::Deadline => {
+                            skip_reason = Some("deadline");
+                            if !config.observe {
+                                eprintln!(
+                                    "warning: provider compression deadline reached; forwarding the redacted baseline"
+                                );
+                            }
+                        }
                         Disposition::KeptBaseline { .. } => {
                             eprintln!("observation kept baseline: candidate rejected");
                         }
@@ -1076,25 +1088,21 @@ fn handle_passthrough(
     if config.observe && compression_panicked {
         skip_reason = Some("compression_panic");
         eprintln!("warning: provider observation panicked; forwarding original bytes");
-    } else if !config.observe
-        && (compression_panicked || (report.is_none() && skip_reason == Some("deadline")))
-    {
-        let Some(redaction) =
-            recover_private(|| tokenfold_core::pipeline::redact_safe_baseline(&forward_body))
-                .and_then(Result::ok)
-        else {
-            eprintln!("warning: provider compression safety fallback failed");
-            return error_response(500, "compression safety fallback failed");
-        };
-        forward_body = redaction.bytes;
-        if compression_panicked {
-            skip_reason = Some("compression_panic");
-            eprintln!("warning: provider compression panicked; forwarding the redacted baseline");
-        } else {
-            eprintln!(
-                "warning: provider compression deadline reached; forwarding the redacted baseline"
-            );
+    } else if compression_panicked {
+        // The observation adapter only borrows the baseline already verified above.
+        // Whole-body Core was working on a copy and may have panicked before redaction.
+        if observation_route.is_none() {
+            let Some(redaction) =
+                recover_private(|| tokenfold_core::pipeline::redact_safe_baseline(&forward_body))
+                    .and_then(Result::ok)
+            else {
+                eprintln!("warning: provider compression safety fallback failed");
+                return error_response(500, "compression safety fallback failed");
+            };
+            forward_body = redaction.bytes;
         }
+        skip_reason = Some("compression_panic");
+        eprintln!("warning: provider compression panicked; forwarding the redacted baseline");
     }
     let mut projected_saved_tokens = None;
     if let Some(original) = original {
@@ -1247,9 +1255,8 @@ fn panic_if_injected(config: &ProxyConfig) {
     }
 }
 
-/// Builds the per-attempt measurement for a forwarded request. `local_transform_micros` times the
-/// local compression stage, and the applied transform versions are the policy identity this
-/// attempt actually ran under — both absent when no local transform ran.
+/// Builds the per-attempt measurement for a forwarded request. `local_transform_micros`
+/// includes local compression admission even when the deadline prevents an optional rewrite.
 ///
 /// `observation` is `Some` only when the tool-result adapter rewrote this request. The observation
 /// path produces no `CompressionReport` (it compresses inner result strings, not one payload), so

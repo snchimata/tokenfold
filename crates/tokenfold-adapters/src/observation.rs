@@ -426,6 +426,25 @@ pub fn compress_observations_in_session(
     compression: &CompressionPolicy,
     session: Option<(&SessionLedger, Option<&str>)>,
 ) -> Result<ObservationOutcome, TokenFoldError> {
+    compress_observations_in_session_since(
+        format,
+        payload,
+        policy,
+        compression,
+        session,
+        Instant::now(),
+    )
+}
+
+/// Like [`compress_observations_in_session`], sharing the caller's compression start time.
+pub fn compress_observations_in_session_since(
+    format: AdapterFormat,
+    payload: &[u8],
+    policy: &ObservationPolicy,
+    compression: &CompressionPolicy,
+    session: Option<(&SessionLedger, Option<&str>)>,
+    start: Instant,
+) -> Result<ObservationOutcome, TokenFoldError> {
     observe_since(
         format,
         payload,
@@ -433,7 +452,7 @@ pub fn compress_observations_in_session(
         compression,
         session,
         ObservationScope {
-            start: Instant::now(),
+            start,
             receipts: &mut UnitReceipts::default(),
             known_baseline: None,
             gemini_model: None,
@@ -2299,6 +2318,38 @@ mod tests {
                 "target {target}"
             );
         }
+    }
+
+    #[test]
+    fn observation_cannot_restart_an_already_spent_caller_deadline() {
+        let baseline = serde_json::to_vec(&chat_with_results(vec![shrinkable_result()])).unwrap();
+        let control = compress_observations(
+            AdapterFormat::OpenAiChat,
+            &baseline,
+            &enabled(),
+            &compression_policy(),
+        )
+        .unwrap();
+        assert!(control.disposition.is_compressed());
+
+        let clock = Instant::now() - Duration::from_secs(1);
+        let policy = CompressionPolicy::builder()
+            .deadline_ms(25)
+            .build()
+            .unwrap();
+        let ledger = SessionLedger::new(Duration::from_secs(60), 8);
+        let outcome = compress_observations_in_session_since(
+            AdapterFormat::OpenAiChat,
+            &baseline,
+            &enabled(),
+            &policy,
+            Some((&ledger, Some("spent-clock"))),
+            clock,
+        )
+        .unwrap();
+        assert_eq!(outcome.disposition, Disposition::Deadline);
+        assert_eq!(outcome.bytes, baseline);
+        assert!(ledger.is_empty());
     }
 
     #[test]
