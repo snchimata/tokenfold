@@ -17,6 +17,18 @@ pub fn client_prepare_request_json(client: &SdkClient, wire: &str) -> serde_json
     client.prepare_provider_json(wire, crate::observation::prepare_sdk_request)
 }
 
+pub fn client_prepare_wrapper_json(client: &SdkClient, wire: &str) -> serde_json::Result<String> {
+    client.prepare_wrapper_json(wire, |protocol, payload, policy, mode, stepped, start| {
+        if !matches!(
+            protocol,
+            "openai_chat" | "openai_responses" | "anthropic_messages"
+        ) {
+            return Err(tokenfold_core::sdk::ProviderError::BadOption);
+        }
+        crate::observation::prepare_sdk_request(protocol, payload, policy, mode, stepped, start)
+    })
+}
+
 pub fn client_begin_prepare(
     client: &SdkClient,
     wire: &str,

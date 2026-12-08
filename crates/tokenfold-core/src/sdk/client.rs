@@ -27,6 +27,7 @@ struct OpenOptions {
 pub(super) enum CallKind {
     Prepare,
     Provider,
+    Wrapper,
     Restore,
 }
 
@@ -35,7 +36,7 @@ pub struct SdkClient {
     pub(super) store: Option<ClientStore>,
     defaults: Map<String, Value>,
     closed: AtomicBool,
-    preparation: Arc<PreparationActivity>,
+    pub(super) preparation: Arc<PreparationActivity>,
     restore: RestoreClient,
 }
 
@@ -163,14 +164,24 @@ impl SdkClient {
         }
         if !matches!(kind, CallKind::Restore) {
             let mut defaults = self.defaults.clone();
-            if matches!(kind, CallKind::Provider) {
+            let wrapper = matches!(kind, CallKind::Wrapper);
+            if wrapper || matches!(kind, CallKind::Provider) {
                 defaults.remove("format");
+            }
+            if wrapper {
+                defaults.remove("target_tokens");
+                defaults.remove("require_target");
             }
             if let Some(options) = root.remove("options") {
                 let Value::Object(options) = options else {
                     return Err(bad());
                 };
                 for (key, value) in options {
+                    if wrapper
+                        && matches!(key.as_str(), "format" | "target_tokens" | "require_target")
+                    {
+                        return Err(bad());
+                    }
                     if key == "policy"
                         && let (Some(Value::Object(default)), Some(given)) =
                             (defaults.get_mut("policy"), value.as_object())

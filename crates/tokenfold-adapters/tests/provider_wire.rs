@@ -111,6 +111,94 @@ fn retrieve_catalog(protocol: &str) -> String {
     format!(r#"[ {tool} ]"#)
 }
 
+fn wrapper_wire(
+    client: &tokenfold_adapters::sdk::SdkClient,
+    request: &str,
+    options: Value,
+) -> Value {
+    let call = json!({"protocol":"anthropic_messages","request":request,"options":options});
+    serde_json::from_str(
+        &tokenfold_adapters::sdk::client_prepare_wrapper_json(client, &call.to_string()).unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn wrapper_projects_only_committed_tool_text_paths() {
+    let client = tokenfold_adapters::sdk::SdkClient::open(
+        r#"{"defaults":{"target_tokens":1,"require_target":true,"format":"text"}}"#,
+    )
+    .unwrap();
+    let request = FIXTURES[1]
+        .template
+        .replace("CALL_ID", "tool-id")
+        .replace("RESULT_ID", "tool-id")
+        .replace("UNIT", r#""{ \"rows\" : [ 1, 2, 3, 4, 5 ] }""#);
+    let options = json!({"policy":{"deadline_ms":3000}});
+    let reply = wrapper_wire(&client, &request, options.clone());
+    assert_eq!(
+        reply["patches"],
+        json!([{
+            "path":"/messages/2/content/0/content/0/text", "text":"{\"rows\":[1,2,3,4,5]}"
+        }]),
+        "{reply}"
+    );
+    assert!(reply.get("output").is_none());
+    assert_eq!(reply["receipt"]["units"][0]["role"], "tool");
+    assert_eq!(
+        reply["receipt"]["sdk_accounting"]["counter_id"],
+        "tokenfold:wrapper-skeleton"
+    );
+    assert_eq!(
+        reply["receipt"]["sdk_accounting"]["target_tokens"],
+        Value::Null
+    );
+    assert!(!reply.to_string().contains("opaque"));
+    let mut observe = options.clone();
+    observe["mode"] = json!("observe");
+    let observed = wrapper_wire(&client, &request, observe);
+    assert_eq!(observed["patches"], json!([]));
+    assert_eq!(observed["reason"], "observed");
+    let no_op = request.replace(r#"{ \"rows\" : [ 1, 2, 3, 4, 5 ] }"#, "already plain text");
+    let kept = wrapper_wire(&client, &no_op, options);
+    assert_eq!(kept["patches"], json!([]));
+    assert!(!kept["reason"].is_null());
+    let stats: Value = serde_json::from_str(&client.stats_json().unwrap()).unwrap();
+    assert_eq!(stats["calls"], 3);
+    assert_eq!(stats["changed"], 1);
+}
+
+#[test]
+fn wrapper_rejects_explicit_non_wrapper_options_before_touching_requests() {
+    let client = tokenfold_adapters::sdk::SdkClient::open("{}").unwrap();
+    for (options, code) in [
+        (json!({"target_tokens":100}), "bad_option"),
+        (json!({"require_target":false}), "bad_option"),
+        (json!({"format":"json"}), "bad_option"),
+        (json!({"select":false}), "bad_option"),
+        (json!({"policy":{"include_user":true}}), "bad_option"),
+        (json!({"fidelity":"reversible"}), "needs_store"),
+    ] {
+        let checked: Value = serde_json::from_str(
+            &client
+                .validate_wrapper_options_json(&json!({"options":options}).to_string())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(checked["error"]["code"], code, "{options}");
+        let result = wrapper_wire(&client, "not parsed as a request", options);
+        assert_eq!(result["error"]["code"], code);
+        assert!(result.get("patches").is_none());
+    }
+    let checked: Value = serde_json::from_str(
+        &client
+            .validate_wrapper_options_json(r#"{"options":{"policy":{"deadline_ms":25}}}"#)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(checked, json!({"valid":true}));
+}
+
 #[test]
 fn native_retrieval_tool_definitions_match_shared_fixtures() {
     let fixtures: Vec<Value> = serde_json::from_str(include_str!(

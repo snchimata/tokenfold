@@ -19,6 +19,7 @@ use crate::{
 mod client;
 mod restore;
 mod stepped;
+mod wrapper;
 pub use client::SdkClient;
 #[doc(hidden)]
 pub use restore::MAX_RESTORE_BYTES;
@@ -780,26 +781,36 @@ fn plan_provider(
     adapter: ProviderAdapter,
     client: Option<&SdkClient>,
 ) -> Result<Draft, ErrorData> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Call {
-        protocol: String,
-        request: String,
-        #[serde(default)]
-        options: PrepareOptions,
-        store: Option<restore::StoreOptions>,
-    }
-
     let start = Instant::now();
-    let Call {
+    let call = match client {
+        Some(client) => client.decode(wire, client::CallKind::Provider)?,
+        None => serde_json::from_str(wire).map_err(|_| ErrorData::new(Code::BadOption))?,
+    };
+    plan_provider_call(call, stepped, adapter, client, start)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderCall {
+    protocol: String,
+    request: String,
+    #[serde(default)]
+    options: PrepareOptions,
+    store: Option<restore::StoreOptions>,
+}
+
+fn plan_provider_call(
+    ProviderCall {
         protocol,
         request,
         options,
         store,
-    } = match client {
-        Some(client) => client.decode(wire, client::CallKind::Provider)?,
-        None => serde_json::from_str(wire).map_err(|_| ErrorData::new(Code::BadOption))?,
-    };
+    }: ProviderCall,
+    stepped: bool,
+    adapter: ProviderAdapter,
+    client: Option<&SdkClient>,
+    start: Instant,
+) -> Result<Draft, ErrorData> {
     if options.format.is_some() {
         return Err(ErrorData::new(Code::BadOption));
     }

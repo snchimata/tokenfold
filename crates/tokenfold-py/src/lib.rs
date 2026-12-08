@@ -624,6 +624,16 @@ impl SdkClient {
             .map_err(|_| InternalError::new_err("native preparation failed"))
     }
 
+    fn validate_wrapper_options_json(&self, py: Python<'_>, wire: String) -> PyResult<String> {
+        py.detach(|| self.0.validate_wrapper_options_json(&wire))
+            .map_err(|_| InternalError::new_err("native wrapper validation failed"))
+    }
+
+    fn prepare_wrapper_json(&self, py: Python<'_>, wire: String) -> PyResult<String> {
+        py.detach(|| tokenfold_adapters::sdk::client_prepare_wrapper_json(&self.0, &wire))
+            .map_err(|_| InternalError::new_err("native wrapper preparation failed"))
+    }
+
     fn begin_prepare(
         &self,
         py: Python<'_>,
