@@ -1,5 +1,8 @@
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -10,6 +13,61 @@ from tokenfold._sdk import BudgetError, InputError, Tokenfold, UnavailableError,
 
 
 class TestSdkFacade(unittest.TestCase):
+    def test_named_estimator_does_not_certify_a_different_provider_model(self):
+        text = "中文测试こんにちは👋🏽"
+        with Tokenfold(model="claude-sonnet-4-6") as tf:
+            estimated = tf.prepare(text)
+            self.assertFalse(estimated.exact)
+            self.assertEqual(estimated.tokens_after, 7)
+            with self.assertRaises(BudgetError) as unknown:
+                tf.prepare(text, target_tokens=9, require_target=True)
+            self.assertEqual(unknown.exception.code, "unknown")
+            self.assertFalse(unknown.exception.receipt["estimator"]["is_exact"])
+            exact = tf.prepare(text, model="gpt-4o", target_tokens=9, require_target=True)
+            self.assertEqual((exact.exact, exact.tokens_after, exact.budget_status), (True, 7, "met"))
+            self.assertNotEqual(exact.receipt["feature_digest"], estimated.receipt["feature_digest"])
+            body = {"model": "gpt-4o", "messages": []}
+            mismatch = tf.prepare_request(body, protocol="openai_chat")
+            self.assertIs(mismatch.output, body)
+            self.assertFalse(mismatch.exact)
+            self.assertTrue(tf.prepare_request(body, protocol="openai_chat", model=None).exact)
+            with self.assertRaises(InputError) as invalid:
+                tf.prepare(text, model="unregistered-local-model")
+            self.assertEqual(invalid.exception.code, "bad_option")
+            self.assertNotIn("unregistered-local-model", str(invalid.exception))
+
+    def test_named_alternate_encoder_uses_trusted_registry_in_fresh_process(self):
+        config = Path(__file__).resolve().parents[1] / "tests/fixtures/sdk-prepare/named-models"
+        code = r'''
+from tokenfold._sdk import BudgetError, Tokenfold
+from tokenfold._sdk_lowlevel import count
+text = "\u4e2d\u6587\u6d4b\u8bd5\u3053\u3093\u306b\u3061\u306f\U0001f44b\U0001f3fd"
+with Tokenfold(model="test-local-cl100k") as tf:
+    assert count(text, encoding="o200k_base").tokens == 7
+    cold = tf.prepare(text, format="text", policy={"deadline_ms": 1})
+    assert (cold.output, cold.reason, cold.tokens_after, cold.exact) == (text, "deadline", None, False)
+    assert count(text, encoding="cl100k_base").tokens == 10
+    warm = tf.prepare(text, format="text", policy={"deadline_ms": 2000})
+    assert (warm.tokens_after, warm.receipt["estimator"]["model"], warm.exact) == (10, "cl100k_base", True)
+    try:
+        tf.prepare(text, format="text", target_tokens=8, require_target=True)
+    except BudgetError as error:
+        assert error.code == "unmet" and error.receipt["estimator"]["model"] == "cl100k_base"
+    else:
+        raise AssertionError("wrong encoder admitted the hard target")
+    default = tf.prepare(text, format="text", model=None, target_tokens=8, require_target=True)
+    assert (default.tokens_after, default.budget_status) == (7, "met")
+    body = {"model": "gpt-4o", "messages": [{"role": "user", "content": text}]}
+    estimated = tf.prepare_request(body, protocol="openai_chat", mode="passthrough")
+    assert estimated.output is body and not estimated.exact
+    assert estimated.receipt["estimator"]["model"] == "cl100k_base"
+    aligned = tf.prepare_request({**body, "model": "test-local-cl100k"}, protocol="openai_chat")
+    assert aligned.exact and aligned.receipt["estimator"]["model"] == "cl100k_base"
+'''
+        completed = subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=20,
+            env={**os.environ, "TOKENFOLD_CONFIG_DIR": str(config), "TOKENFOLD_SDK_OFF": "0"})
+        self.assertEqual(completed.returncode, 0, completed.stderr.decode(errors="replace"))
+
     def test_preserve_patterns_protect_the_entire_array_before_store_publication(self):
         rows = [{"id": i, "note": "fixture detail, " * 55} for i in range(14)]
         rows[9]["note"] += "\ninline-only-tag"

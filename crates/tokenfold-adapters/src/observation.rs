@@ -998,10 +998,11 @@ fn prepare_provider_request(
         if remaining.is_zero() {
             return Ok(unavailable("deadline"));
         }
+        let selected = policy.sdk_model().or(model);
         let ready = if wrapper {
-            token_estimator::try_start_provider_estimator(model)
+            token_estimator::try_start_provider_estimator(selected)
         } else {
-            token_estimator::prepare_provider_estimator(model, remaining)
+            token_estimator::prepare_provider_estimator(selected, remaining)
         };
         match ready {
             None if wrapper && !expired() => return Ok(unavailable("count_unavailable")),
@@ -1010,7 +1011,16 @@ fn prepare_provider_request(
             Some(true) => {}
         }
     }
-    let estimator = token_estimator::for_model(model);
+    let explicit = policy.sdk_model().cloned().map(|mut selected| {
+        // The override selects the local counter, not the model actually named on the wire.
+        selected.is_exact &= model.is_some_and(|actual| {
+            actual.is_exact
+                && actual.provider == selected.provider
+                && actual.tokenizer == selected.tokenizer
+        });
+        selected
+    });
+    let estimator = token_estimator::for_model(explicit.as_ref().or(model));
     let original_tokens = if timed {
         if expired() {
             return Ok(unavailable("deadline"));

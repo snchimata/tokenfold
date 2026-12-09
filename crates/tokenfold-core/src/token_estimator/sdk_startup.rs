@@ -29,7 +29,7 @@ pub(super) fn prepare(
     })
 }
 
-fn initialized(tokenizer: ModelTokenizer) -> bool {
+pub(super) fn initialized(tokenizer: ModelTokenizer) -> bool {
     #[cfg(feature = "hf-tokenizer")]
     if tokenizer == ModelTokenizer::Smollm2 {
         return super::huggingface::smollm2_ready();

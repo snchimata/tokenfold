@@ -41,13 +41,16 @@ pub fn try_start_provider_estimator(model: Option<&'static ModelSpec>) -> Option
     }
 }
 
-/// Standalone data uses the default encoder. A ready encoder can still price mandatory work.
-pub(crate) fn prepare_sdk_data_estimator(remaining: std::time::Duration) -> Option<bool> {
-    #[cfg(feature = "tiktoken")]
-    if O200K.get().is_none() {
-        return sdk_startup::prepare(None, Some(remaining));
+/// A ready standalone encoder can still price mandatory work when the optional budget has elapsed.
+pub(crate) fn prepare_sdk_data_estimator(
+    model: Option<&'static ModelSpec>,
+    remaining: std::time::Duration,
+) -> Option<bool> {
+    #[cfg(any(feature = "tiktoken", feature = "hf-tokenizer"))]
+    if !sdk_startup::initialized(model.map_or(ModelTokenizer::O200kBase, |model| model.tokenizer)) {
+        return sdk_startup::prepare(model, Some(remaining));
     }
-    let _ = remaining;
+    let _ = (model, remaining);
     Some(true)
 }
 

@@ -33,6 +33,7 @@ export interface PrepareOptions {
   compressors?: readonly string[];
   disable?: readonly string[];
   preservePatterns?: readonly string[];
+  model?: string | null;
   policy?: Policy;
   format?: 'auto' | 'json' | 'text';
   query?: string | null;

@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, path::Path, sync::OnceLock};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{CompressionPolicy, InputFormat, TokenFoldError};
 
@@ -16,7 +16,7 @@ pub enum ModelProvider {
     Gemini,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelTokenizer {
     O200kBase,
@@ -187,9 +187,12 @@ pub fn model_for_id(
     provider: ModelProvider,
     name: &str,
 ) -> Result<Option<&'static ModelSpec>, TokenFoldError> {
-    Ok(configured_registry()?
-        .get(name)
-        .filter(|model| model.provider == provider))
+    Ok(named_profile(name)?.filter(|model| model.provider == provider))
+}
+
+/// Resolve an explicit local accounting profile by its exact registry ID.
+pub(crate) fn named_profile(name: &str) -> Result<Option<&'static ModelSpec>, TokenFoldError> {
+    Ok(configured_registry()?.get(name))
 }
 
 /// Prepare the bundled BPE encoders needed by deadline-enabled forwarding.

@@ -10,6 +10,7 @@ use crate::report::{
     UnitReport, Warning,
 };
 use crate::retrieval_store::{DEFAULT_TTL_SECONDS, RetrievalStore, RetrievalStrategy};
+use crate::token_estimator::TokenEstimator;
 use crate::transforms::json_prune;
 use crate::{
     CompressionInput, CompressionOutput, CompressionPolicy, Fidelity, InputFormat, PruningPolicy,
@@ -77,6 +78,7 @@ struct PrepareOptions {
     format: Option<Format>,
     #[serde(deserialize_with = "present_query")]
     query: Option<Option<String>>,
+    model: Option<String>,
     fidelity: Fidelity,
     representation: Representation,
     target_tokens: Option<usize>,
@@ -295,6 +297,16 @@ fn prepare_policy(
         .preserve_patterns(&options.preserve_patterns)
         .map_err(bad_option)?;
     let mut policy = builder.build().map_err(bad_option)?;
+    if let Some(name) = options.model.as_deref() {
+        if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+            return Err(ErrorData::new(Code::BadOption));
+        }
+        policy.sdk_model = Some(
+            crate::models::named_profile(name)
+                .map_err(bad_option)?
+                .ok_or_else(|| ErrorData::new(Code::BadOption))?,
+        );
+    }
     if policy.pruning_enabled() {
         policy.pruning_query = query;
     }
@@ -468,6 +480,7 @@ fn prepare(
     if let Some(ms) = policy.deadline_ms.filter(|&ms| ms > 0) {
         let limit = Duration::from_millis(ms);
         let ready = crate::token_estimator::prepare_sdk_data_estimator(
+            policy.sdk_model,
             limit.saturating_sub(start.elapsed()),
         );
         if ready != Some(true) {
@@ -511,10 +524,11 @@ fn prepare(
     }
     let mut originals = Vec::new();
     let (rendered, report) = if mode == SupportMode::Passthrough || skip.is_some() {
-        let estimator = crate::token_estimator::configured_estimator();
+        let estimator = crate::token_estimator::for_model(policy.sdk_model);
         let bytes = text.as_bytes();
         let mut info = estimator.info();
-        if format == InputFormat::Json
+        if policy.sdk_model.is_none()
+            && format == InputFormat::Json
             && crate::token_estimator::may_need_json_estimator_metadata(bytes)
             && let Ok(json) = serde_json::from_slice(bytes)
         {

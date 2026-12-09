@@ -59,6 +59,18 @@ class TestProviderWrappers(unittest.TestCase):
         self.assertEqual(source.chat.completions.create(**args)["messages"][2]["content"], ORIGINAL)
         self.assertEqual(tf.stats().calls, 1)
 
+    def test_wrapper_named_model_counts_without_rewriting_the_provider_model(self):
+        receipts = []
+        with Tokenfold() as tf:
+            source = SyncChat()
+            wrapped = tf.wrap(source, model="claude-sonnet-4-6", on_receipt=receipts.append)
+            result = wrapped.chat.completions.create(**chat_args())
+            self.assertEqual(result["model"], "gpt-4o")
+            self.assertEqual(result["messages"][2]["content"], PATCHED)
+            self.assertEqual(len(source.sent), 1)
+            self.assertFalse(receipts[0]["estimator"]["is_exact"])
+            self.assertEqual(receipts[0]["sdk_accounting"]["output"]["basis"], "estimated")
+
     def test_wrapper_preserve_patterns_keep_the_original_tool_text_and_reason(self):
         source = SyncChat()
         rows = [{"id": i, "note": "fixture tool detail, " * 55} for i in range(14)]

@@ -524,15 +524,16 @@ fn compress_inner(
     let estimator = match estimator {
         Some(estimator) => estimator,
         None => {
-            selected = crate::token_estimator::for_request_model(model, input.format);
+            selected =
+                crate::token_estimator::for_request_model(policy.sdk_model.or(model), input.format);
             &selected
         }
     };
     let estimator_info = match &json {
-        Some(json) => {
+        Some(json) if policy.sdk_model.is_none() => {
             crate::token_estimator::for_json_request(estimator.info(), input.format, json)
         }
-        None => estimator.info(),
+        _ => estimator.info(),
     };
     let reserved_target = model.and_then(|model| model.reserved_input_target(policy));
     let adjusted = reserved_target

@@ -1,12 +1,62 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import * as root from '../dist/index.js';
 import * as sdk from '../dist/sdk.js';
 import { native } from '../dist/native.js';
 import { InputError, Tokenfold, UnavailableError, prepare } from '../dist/sdk.js';
+
+test('named local accounting cannot certify a different provider model', async () => {
+  const text = '中文测试こんにちは👋🏽';
+  const tf = new Tokenfold({ model: 'claude-sonnet-4-6' });
+  try {
+    const approx = await tf.prepare(text);
+    assert.deepEqual([approx.exact, approx.tokens_after], [false, 7]);
+    await assert.rejects(tf.prepare(text, { targetTokens: 9, requireTarget: true }),
+      error => error instanceof sdk.BudgetError && error.code === 'unknown' && !error.receipt.estimator.is_exact);
+    const exact = await tf.prepare(text, { model: 'gpt-4o', targetTokens: 9, requireTarget: true });
+    assert.deepEqual([exact.exact, exact.tokens_after, exact.budget_status], [true, 7, 'met']);
+    assert.notEqual(exact.receipt.feature_digest, approx.receipt.feature_digest);
+    const body = { model: 'gpt-4o', messages: [] };
+    const mismatch = await tf.prepareRequest(body, { protocol: 'openai_chat' });
+    assert.equal(mismatch.output, body);
+    assert.equal(mismatch.exact, false);
+    assert.equal((await tf.prepareRequest(body, { protocol: 'openai_chat', model: null })).exact, true);
+    await assert.rejects(tf.prepare(text, { model: 'unregistered-local-model' }),
+      error => error instanceof InputError && error.code === 'bad_option' && !error.message.includes('unregistered-local-model'));
+  } finally { tf.close(); }
+});
+
+test('named alternate tokenizer keeps cold unknown accounting and exact warm counts', () => {
+  const config = fileURLToPath(new URL('../../../tests/fixtures/sdk-prepare/named-models', import.meta.url));
+  const script = `
+import assert from 'node:assert/strict';
+const { Tokenfold, BudgetError } = await import(process.argv[1]);
+const text = ${JSON.stringify('中文测试こんにちは👋🏽')};
+const tf = new Tokenfold({ model: 'test-local-cl100k' });
+assert.equal((await tf.prepare(text, { model:null, format:'text' })).tokens_after, 7);
+const cold = await tf.prepare(text, {format:'text', policy:{deadlineMs:1}});
+assert.deepEqual([cold.output, cold.reason, cold.tokens_after, cold.exact], [text,'deadline',null,false]);
+const warm = await tf.prepare(text, {format:'text',policy:{deadlineMs:0}});
+assert.deepEqual([warm.tokens_after,warm.receipt.estimator.model,warm.exact],[10,'cl100k_base',true]);
+await assert.rejects(tf.prepare(text, {format:'text',targetTokens:8,requireTarget:true}),
+  error => error instanceof BudgetError && error.code === 'unmet' && error.receipt.estimator.model === 'cl100k_base');
+const unpinned = await tf.prepare(text, {format:'text',model:null,targetTokens:8,requireTarget:true});
+assert.deepEqual([unpinned.tokens_after,unpinned.budget_status],[7,'met']);
+const body = {model:'gpt-4o', messages:[{role:'user', content:text}]};
+const estimated = await tf.prepareRequest(body,{protocol:'openai_chat',mode:'passthrough'});
+assert.equal(estimated.output,body);
+assert.deepEqual([estimated.exact,estimated.receipt.estimator.model],[false,'cl100k_base']);
+const aligned = await tf.prepareRequest({...body,model:'test-local-cl100k'},{protocol:'openai_chat'});
+assert.deepEqual([aligned.exact,aligned.receipt.estimator.model],[true,'cl100k_base']);
+tf.close();`;
+  execFileSync(process.execPath, ['--input-type=module', '-e', script, new URL('../dist/sdk.js', import.meta.url).href],
+    { env: { ...process.env, TOKENFOLD_CONFIG_DIR: config, TOKENFOLD_SDK_OFF: '0' }, timeout: 20000 });
+});
 
 test('preserve patterns protect decoded tool arrays and warn before publishing originals', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'tokenfold-preserve-row-'));

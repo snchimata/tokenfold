@@ -133,6 +133,7 @@ pub struct CompressionPolicy {
     pub lossy_preserve: Vec<String>,
     pub(crate) pruning_query: Option<crate::relevance::PruningQuery>,
     pub(crate) preserve_patterns: Option<crate::transforms::json_prune::PreservePatterns>,
+    pub(crate) sdk_model: Option<&'static crate::models::ModelSpec>,
     /// True for a side-effect-free preview (`tokenfold inspect` / `compress --dry-run`): the
     /// projected output/savings are computed exactly as a real run would, but
     /// `pipeline::maybe_store_originals`/`apply_lossy_reduction` must not perform any real
@@ -238,6 +239,11 @@ pub enum TaskScope {
 }
 
 impl CompressionPolicy {
+    #[doc(hidden)]
+    pub fn sdk_model(&self) -> Option<&'static crate::models::ModelSpec> {
+        self.sdk_model
+    }
+
     /// Optional C43 guard: only an explicitly supplied, authorized store handle may be probed.
     pub fn original_rewrite_guard(
         &self,
@@ -645,6 +651,7 @@ impl CompressionPolicyBuilder {
             lossy_preserve: self.lossy_preserve,
             pruning_query: None,
             preserve_patterns: self.preserve_patterns,
+            sdk_model: None,
             preview: self.preview,
         };
         policy.validate()?;

@@ -48,6 +48,7 @@ class _ReceiptOptions(TypedDict, total=False):
 class RequestOptions(_ReceiptOptions, total=False):
     counter: CounterHook | None
     preserve_patterns: list[str]
+    model: str | None
     mode: Mode
     fidelity: Fidelity
     representation: Literal["json", "folded"]
@@ -69,6 +70,7 @@ class RestoreOptions(TypedDict, total=False):
 
 class WrapOptions(_ReceiptOptions, total=False):
     preserve_patterns: list[str]
+    model: str | None
     mode: Mode
     fidelity: Fidelity
     representation: Literal["json", "folded"]
