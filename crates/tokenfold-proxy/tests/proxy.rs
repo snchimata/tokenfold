@@ -123,6 +123,10 @@ impl ProxyProcess {
             .env_remove("TOKENFOLD_PROXY_CA_BUNDLE")
             .env_remove("TOKENFOLD_PROXY_CACHE_MODE")
             .env_remove("TOKENFOLD_PROXY_ENVELOPE_MINIFY")
+            .env_remove("TOKENFOLD_PROXY_UPSTREAM_TIMEOUT_SECS")
+            .env_remove("TOKENFOLD_PROXY_CONNECT_TIMEOUT_SECS")
+            .env_remove("TOKENFOLD_PROXY_RESPONSE_TIMEOUT_SECS")
+            .env_remove("TOKENFOLD_PROXY_STREAM_TIMEOUT_SECS")
             .env_remove("TOKENFOLD_PROXY_STATELESS")
             .env_remove("TOKENFOLD_PROXY_IDLE_EXIT_SECS")
             .env_remove("TOKENFOLD_CONFIG")
@@ -1203,6 +1207,10 @@ fn redirected_or_idling_proxies_do_not_offer_launcher_reuse() {
         ["--route", "/v1=https://other.invalid"],
         ["--idle-exit-secs", "60"],
         ["--cache-mode", "token"],
+        ["--upstream-timeout-secs", "60"],
+        ["--connect-timeout-secs", "3"],
+        ["--response-timeout-secs", "3"],
+        ["--stream-timeout-secs", "3"],
     ] {
         let proxy = ProxyProcess::start("https://example.invalid", &args);
         let health: tokenfold_core::proxy_registry::ProxyIdentity =
@@ -6847,6 +6855,72 @@ fn a_buffered_body_timeout_returns_504_and_records_the_upstream_status() {
     assert_eq!(events[0].completion, CompletionState::TimedOut);
     release.send(()).unwrap();
     handled.join().unwrap();
+}
+
+#[test]
+fn independent_upstream_phase_timeouts_preserve_response_and_measurement_boundaries() {
+    for (scheme, flag, phase, client_status, upstream_status) in [
+        ("https", "--connect-timeout-secs", "tls", 504, None),
+        ("http", "--response-timeout-secs", "headers", 504, None),
+        ("http", "--stream-timeout-secs", "buffered", 504, Some(429)),
+        ("http", "--stream-timeout-secs", "sse", 200, Some(200)),
+        ("http", "--response-timeout-secs", "global", 504, None),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (global, phase_limit) = if phase == "global" {
+            ("1", "5")
+        } else {
+            ("10", "1")
+        };
+        let proxy = ProxyProcess::start(
+            &format!("{scheme}://{}", listener.local_addr().unwrap()),
+            &[
+                "--workers",
+                "1",
+                "--upstream-timeout-secs",
+                global,
+                flag,
+                phase_limit,
+            ],
+        );
+        let (release, wait) = std::sync::mpsc::channel();
+        let upstream = thread::spawn(move || {
+            let mut stream = if phase == "tls" {
+                listener.accept().unwrap().0
+            } else {
+                receive_fixture_request(&listener)
+            };
+            if phase == "buffered" {
+                stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 20\r\nConnection: close\r\n\r\npartial").unwrap();
+            } else if phase == "sse" {
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 200\r\nConnection: close\r\n\r\ndata: { \"tick\": 1 }\n\n").unwrap();
+            }
+            let _ = wait.recv_timeout(Duration::from_secs(4));
+        });
+        let client: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(6)))
+            .build()
+            .into();
+        let response = client.get(proxy.url("/v1/models")).call().unwrap();
+        assert_eq!(response.status(), client_status, "{phase}");
+        if phase == "sse" {
+            let mut received = String::new();
+            // Once SSE headers and bytes are forwarded the downstream status cannot become 504.
+            let _ = response
+                .into_body()
+                .into_reader()
+                .read_to_string(&mut received);
+            assert!(received.contains("data: { \"tick\": 1 }"), "{received:?}");
+        }
+        let events = wait_for_events(&proxy, 1);
+        assert_eq!(events.len(), 1, "{phase}");
+        assert_eq!(events[0].attempt, 1, "{phase}");
+        assert_eq!(events[0].upstream_status, upstream_status, "{phase}");
+        assert_eq!(events[0].completion, CompletionState::TimedOut, "{phase}");
+        release.send(()).unwrap();
+        upstream.join().unwrap();
+    }
 }
 
 fn receive_fixture_request(listener: &TcpListener) -> TcpStream {

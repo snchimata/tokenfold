@@ -601,6 +601,24 @@ another early skip reason applies, such as an encoded forwarding body.
 The control headers are never sent upstream; invalid or repeated mode
 headers on these routes return HTTP 400.
 
+### Upstream timeouts
+
+`--upstream-timeout-secs` caps the whole upstream exchange, including response
+streaming (300 seconds by default). Further optional phase limits can expire
+first:
+
+| Flag | Phase |
+| --- | --- |
+| `--connect-timeout-secs` | Establish the upstream socket, including the TLS handshake. |
+| `--response-timeout-secs` | Receive the complete response headers. |
+| `--stream-timeout-secs` | Receive the response body, buffered or streamed. This is a total body deadline, not an idle timeout. |
+
+Each accepts 1–86400 seconds and the standard proxy env and TOML spellings.
+A timeout before response delivery returns HTTP 504. A timeout after streaming
+has begun ends the stream and records a timed-out attempt without rewriting
+its status. A proxy with custom upstream timeouts is not offered for automatic
+launcher reuse.
+
 ### Local proxy discovery
 
 Once bound, the native proxy publishes its actual socket in

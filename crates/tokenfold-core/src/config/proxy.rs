@@ -12,6 +12,7 @@ use crate::{Preset, Representation};
 
 /// Conservative forwarding limit from the Windows loopback tool-schema pilot.
 pub const DEFAULT_MAX_COMPRESS_BYTES: usize = 256 * 1024;
+pub const DEFAULT_UPSTREAM_TIMEOUT_SECS: u64 = 300;
 
 /// HTTP proxy that compresses provider-shaped JSON requests before forwarding them upstream.
 /// Deliberately a separate binary rather than a `tokenfold` subcommand, so the HTTP server and
@@ -68,8 +69,17 @@ pub struct ProxyArgs {
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=1024))]
     pub queue_capacity: Option<u16>,
     /// Whole upstream exchange deadline, including SSE body (not an idle timeout).
-    #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=86400))]
+    #[arg(long, default_value_t = DEFAULT_UPSTREAM_TIMEOUT_SECS, value_parser = clap::value_parser!(u64).range(1..=86400))]
     pub upstream_timeout_secs: u64,
+    /// Optional upstream socket establishment and TLS handshake limit.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=86400))]
+    pub connect_timeout_secs: Option<u64>,
+    /// Optional upstream response-header phase limit (not the response body).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=86400))]
+    pub response_timeout_secs: Option<u64>,
+    /// Optional upstream response-body phase limit, including SSE (not an idle timer).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=86400))]
+    pub stream_timeout_secs: Option<u64>,
     /// Drain deadline after a termination signal; forced exit is code 6.
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=300))]
     pub shutdown_timeout_secs: u64,
@@ -206,6 +216,9 @@ impl ResolvedProxyArgs {
             ("workers", json!(a.worker_count())),
             ("queue_capacity", json!(a.effective_queue_capacity())),
             ("upstream_timeout_secs", json!(a.upstream_timeout_secs)),
+            ("connect_timeout_secs", json!(a.connect_timeout_secs)),
+            ("response_timeout_secs", json!(a.response_timeout_secs)),
+            ("stream_timeout_secs", json!(a.stream_timeout_secs)),
             ("shutdown_timeout_secs", json!(a.shutdown_timeout_secs)),
             ("idle_exit_secs", json!(a.idle_exit_secs)),
             ("stateless", json!(a.stateless)),
@@ -548,6 +561,9 @@ fn numeric_setting(id: &str) -> bool {
             | "workers"
             | "queue_capacity"
             | "upstream_timeout_secs"
+            | "connect_timeout_secs"
+            | "response_timeout_secs"
+            | "stream_timeout_secs"
             | "shutdown_timeout_secs"
             | "idle_exit_secs"
             | "target_tokens"
@@ -624,5 +640,31 @@ mod tests {
                 .unwrap();
         assert_eq!(cli.max_body_bytes, 100 * 1024 * 1024);
         assert_eq!(cli.max_compress_bytes, DEFAULT_MAX_COMPRESS_BYTES);
+    }
+
+    #[test]
+    fn upstream_phase_timeout_flags_are_independent_and_bounded() {
+        let args = [
+            "tokenfold-proxy",
+            "--connect-timeout-secs=2",
+            "--response-timeout-secs=3",
+            "--stream-timeout-secs=4",
+        ];
+        assert!(ProxyArgs::try_parse_from(args).is_ok());
+        for flag in [
+            "--connect-timeout-secs",
+            "--response-timeout-secs",
+            "--stream-timeout-secs",
+        ] {
+            for invalid in ["0", "86401"] {
+                assert_eq!(
+                    ProxyArgs::try_parse_from(["tokenfold-proxy", &format!("{flag}={invalid}")])
+                        .err()
+                        .unwrap()
+                        .kind(),
+                    ErrorKind::ValueValidation
+                );
+            }
+        }
     }
 }

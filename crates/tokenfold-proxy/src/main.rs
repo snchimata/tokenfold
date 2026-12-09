@@ -16,8 +16,8 @@ use std::sync::{
 use std::time::Duration;
 
 use tokenfold_core::config::proxy::{
-    ProxyArgsError, ProxySource, ResolvedProxyArgs, proxy_bind_address, proxy_preset,
-    resolve_proxy_args,
+    DEFAULT_UPSTREAM_TIMEOUT_SECS, ProxyArgsError, ProxySource, ResolvedProxyArgs,
+    proxy_bind_address, proxy_preset, resolve_proxy_args,
 };
 use tokenfold_core::config::{AnalyticsSettings, CompressorControls, RetrievalRetention};
 use tokenfold_core::proxy_registry::{ProxyIdentity, ProxyRegistration, ProxyRun};
@@ -204,6 +204,10 @@ fn main() {
         && !cli.observe
         && cli.cache_mode == "stable"
         && cli.fidelity == "lossless"
+        && cli.upstream_timeout_secs == DEFAULT_UPSTREAM_TIMEOUT_SECS
+        && cli.connect_timeout_secs.is_none()
+        && cli.response_timeout_secs.is_none()
+        && cli.stream_timeout_secs.is_none()
         && (upstream.starts_with("https://") || direct_loopback);
     let config = server::ProxyConfig {
         identity,
@@ -211,7 +215,12 @@ fn main() {
         workers,
         queue_capacity,
         upstream_agent: upstream::agent(
-            Duration::from_secs(cli.upstream_timeout_secs),
+            upstream::Timeouts {
+                exchange: Duration::from_secs(cli.upstream_timeout_secs),
+                connect: cli.connect_timeout_secs.map(Duration::from_secs),
+                response: cli.response_timeout_secs.map(Duration::from_secs),
+                stream: cli.stream_timeout_secs.map(Duration::from_secs),
+            },
             tls_roots,
             direct_loopback,
         ),

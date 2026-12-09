@@ -3379,7 +3379,7 @@ fn config_show_reports_proxy_value_sources_without_exposing_paths_or_credentials
     let token_file = "E:/fixture-private/token.path";
     std::fs::write(
         &config,
-        format!("[proxy]\nupstream = {upstream:?}\ntoken_file = {token_file:?}\nmax_body_bytes = 50\nmax_compress_bytes = 40\nretrieval_ttl_secs = 120\nno_compress = true\nretrieval_store_path = \"--allow-non-loopback-bind\"\n"),
+        format!("[proxy]\nupstream = {upstream:?}\ntoken_file = {token_file:?}\nmax_body_bytes = 50\nmax_compress_bytes = 40\nretrieval_ttl_secs = 120\nno_compress = true\nretrieval_store_path = \"--allow-non-loopback-bind\"\nconnect_timeout_secs = 7\nresponse_timeout_secs = 13\n"),
     ).unwrap();
     let result = Command::new(bin())
         .arg("--config")
@@ -3389,6 +3389,9 @@ fn config_show_reports_proxy_value_sources_without_exposing_paths_or_credentials
         .env("TOKENFOLD_PROXY_NO_COMPRESS", "false")
         .env("TOKENFOLD_PROXY_OBSERVE", "true")
         .env("TOKENFOLD_PROXY_MAX_COMPRESS_BYTES", " 43 ")
+        .env("TOKENFOLD_PROXY_RESPONSE_TIMEOUT_SECS", "11")
+        .env_remove("TOKENFOLD_PROXY_CONNECT_TIMEOUT_SECS")
+        .env_remove("TOKENFOLD_PROXY_STREAM_TIMEOUT_SECS")
         .env("TOKENFOLD_RETRIEVAL_TTL_SECONDS", " 240 ")
         .env_remove("TOKENFOLD_PROXY_RETRIEVAL_TTL_SECS")
         .env_remove("TOKENFOLD_PROXY_MAX_BODY_BYTES")
@@ -3417,6 +3420,18 @@ fn config_show_reports_proxy_value_sources_without_exposing_paths_or_credentials
     assert_eq!(
         report["proxy"]["max_compress_bytes"],
         serde_json::json!({"value":43,"source":"environment"})
+    );
+    assert_eq!(
+        report["proxy"]["connect_timeout_secs"],
+        serde_json::json!({"value":7,"source":"config_file"})
+    );
+    assert_eq!(
+        report["proxy"]["response_timeout_secs"],
+        serde_json::json!({"value":11,"source":"environment"})
+    );
+    assert_eq!(
+        report["proxy"]["stream_timeout_secs"],
+        serde_json::json!({"value":null,"source":"default"})
     );
     assert_eq!(
         report["proxy"]["retrieval_ttl_secs"],

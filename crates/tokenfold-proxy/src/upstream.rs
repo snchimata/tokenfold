@@ -15,9 +15,20 @@ use ureq::tls::{Certificate, RootCerts, TlsConfig};
 
 use crate::guard::{MAX_URI_BYTES, request_target};
 
-pub fn agent(timeout: Duration, roots: RootCerts, direct_loopback: bool) -> ureq::Agent {
+#[derive(Clone, Copy)]
+pub(crate) struct Timeouts {
+    pub(crate) exchange: Duration,
+    pub(crate) connect: Option<Duration>,
+    pub(crate) response: Option<Duration>,
+    pub(crate) stream: Option<Duration>,
+}
+
+pub(crate) fn agent(timeouts: Timeouts, roots: RootCerts, direct_loopback: bool) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
+        .timeout_global(Some(timeouts.exchange))
+        .timeout_connect(timeouts.connect)
+        .timeout_recv_response(timeouts.response)
+        .timeout_recv_body(timeouts.stream)
         .http_status_as_error(false)
         .max_redirects(0)
         .accept_encoding(ureq::config::AutoHeaderValue::None)

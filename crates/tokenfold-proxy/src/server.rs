@@ -2792,6 +2792,12 @@ mod response_tests {
             let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
             let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
             let timeout = Duration::from_secs(5);
+            let timeouts = crate::upstream::Timeouts {
+                exchange: timeout,
+                connect: None,
+                response: None,
+                stream: None,
+            };
             let config = ProxyConfig {
                 identity: ProxyIdentity::new(
                     env!("CARGO_PKG_VERSION"),
@@ -2803,7 +2809,7 @@ mod response_tests {
                 workers: 1,
                 queue_capacity: 1,
                 upstream_agent: crate::upstream::agent(
-                    timeout,
+                    timeouts,
                     ureq::tls::RootCerts::WebPki,
                     false,
                 ),
@@ -2843,7 +2849,7 @@ mod response_tests {
                 panic_next_compression: AtomicBool::new(true),
             };
             let stopping = AtomicBool::new(false);
-            let client = crate::upstream::agent(timeout, ureq::tls::RootCerts::WebPki, false);
+            let client = crate::upstream::agent(timeouts, ureq::tls::RootCerts::WebPki, false);
             let url = format!("http://{}", server.server_addr());
             let (first, second, with_secret, local, blocked_provider, blocked_local, seen) =
                 std::thread::scope(|scope| {
