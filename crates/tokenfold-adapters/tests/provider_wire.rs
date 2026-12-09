@@ -645,6 +645,172 @@ fn reversible_request_restores_tool_results_without_rewriting_the_envelope() {
 }
 
 #[test]
+fn explicit_local_reversible_formats_match_sdk_markers_and_restore_exact_rows() {
+    use tokenfold_core::{Fidelity, InputFormat, budget::PruningPolicy};
+
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold-local-provider-parity-{}",
+        std::process::id()
+    ));
+    let sdk_store = json!({"data_dir":root.join("sdk"),"namespace":"sdk"});
+    let local_store = json!({"data_dir":root.join("local"),"namespace":"sdk"});
+    let original = reversible_rows().to_string();
+    for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
+        .into_iter()
+        .zip(&FIXTURES)
+    {
+        let raw = catalog_prefix(
+            &fixture.render("queue-1", "queue-1", &fixture.wire(&original)),
+            &retrieve_catalog(protocol),
+        );
+        let sdk = native_wire(&reversible_wire(protocol, &raw, &sdk_store));
+        let policy = CompressionPolicy::builder()
+            .fidelity(Fidelity::Reversible)
+            .representation(Representation::Json)
+            .pruning(PruningPolicy {
+                keep_ratio: Some(0.4),
+                preserve_paths: Vec::new(),
+                retrieval_store: Some(root.join("local/retrieve")),
+                retrieval_namespace: Some("sdk".into()),
+            })
+            .build()
+            .unwrap();
+        let input = tokenfold_core::CompressionInput {
+            format: if protocol == "anthropic_messages" {
+                InputFormat::AnthropicJson
+            } else {
+                InputFormat::OpenAiJson
+            },
+            bytes: raw.into_bytes(),
+        };
+        let local = tokenfold_adapters::observation::compress_local(input, &policy, "cli").unwrap();
+        let expected = sdk["output"].as_str().unwrap();
+        assert!(
+            local.bytes == expected.as_bytes(),
+            "{protocol}: byte mismatch"
+        );
+        let receipt = serde_json::to_value(&local.report).unwrap();
+        assert_eq!(
+            receipt["feature_digest"], sdk["receipt"]["feature_digest"],
+            "{protocol}"
+        );
+        assert_eq!(
+            receipt["retrieval"], sdk["receipt"]["retrieval"],
+            "{protocol}"
+        );
+        let parsed: Value = serde_json::from_slice(&local.bytes).unwrap();
+        let marked = parsed.pointer(fixture.unit_path).unwrap().as_str().unwrap();
+        assert!(marked.contains("$tf_ref"), "{protocol}");
+        let restored = tokenfold_core::sdk::restore_json(
+            &json!({"text":marked,"store":local_store}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&restored).unwrap()["output"],
+            original,
+            "{protocol}"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn explicit_local_reversible_provider_keeps_baseline_on_mask_preview_hard_miss_and_full_store() {
+    use tokenfold_core::{Fidelity, budget::PruningPolicy};
+    let fixture = &FIXTURES[0];
+    let body = catalog_prefix(
+        &fixture
+            .render(
+                "queue-1",
+                "queue-1",
+                &fixture.wire(&reversible_rows().to_string()),
+            )
+            .replace("\"fixture\"", "\"gpt-4o\""),
+        &retrieve_catalog("openai_chat"),
+    );
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold-local-provider-refusal-{}",
+        std::process::id()
+    ));
+    let canary = format!("ghp_{}", "Ab3".repeat(12));
+    let mut hard_target = 0;
+    for (preview, hard, quota, label) in [
+        (true, false, None, "preview"),
+        (false, true, None, "hard"),
+        (false, false, Some(1), "quota"),
+        (false, false, None, "mask"),
+    ] {
+        let store = root.join(label);
+        let mut builder = CompressionPolicy::builder()
+            .fidelity(Fidelity::Reversible)
+            .representation(Representation::Json)
+            .preview(preview)
+            .retrieval_max_store_bytes(quota)
+            .pruning(PruningPolicy {
+                keep_ratio: Some(0.4),
+                preserve_paths: Vec::new(),
+                retrieval_store: Some(store.clone()),
+                retrieval_namespace: Some("sdk".into()),
+            });
+        if hard {
+            builder = builder.target_tokens(hard_target).require_target(true);
+        }
+        let wire = if label == "mask" {
+            body.replace("Keep  this", &canary)
+        } else {
+            body.clone()
+        };
+        let input = tokenfold_core::CompressionInput::openai_json(wire.into_bytes());
+        let local = tokenfold_adapters::observation::compress_local(
+            input,
+            &builder.build().unwrap(),
+            "cli",
+        )
+        .unwrap();
+        if label == "mask" {
+            let text = std::str::from_utf8(&local.bytes).unwrap();
+            assert!(!text.contains(&canary) && !text.contains("$tf_ref"));
+            assert!(local.report.redaction_applied());
+        } else {
+            assert!(
+                local.bytes == body.as_bytes(),
+                "{label}: unexpectedly emitted a candidate"
+            );
+        }
+        if preview {
+            assert!(
+                local.report.saved_tokens > 0,
+                "preview did not evaluate the candidate"
+            );
+            hard_target = local.report.compressed_tokens - 1;
+            assert!(hard_target > local.report.budget.as_ref().unwrap().protected_floor);
+        }
+        assert!(local.report.retrieval.is_none(), "{label}");
+        if quota.is_some() {
+            assert_eq!(
+                local
+                    .report
+                    .bypass
+                    .as_ref()
+                    .map(|bypass| bypass.reason.as_str()),
+                Some("store_unavailable")
+            );
+        }
+        assert!(
+            !std::fs::read_dir(store.join("sdk"))
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .any(|entry| entry.path().extension().is_some_and(|ext| ext == "bin")),
+            "{label}: published an original"
+        );
+    }
+    if root.exists() {
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn reversible_provider_publication_failure_keeps_its_policy_fingerprint() {
     let root = std::env::temp_dir().join(format!(
         "tokenfold-sdk-provider-store-failure-{}",

@@ -4466,6 +4466,74 @@ fn proxy_retrieval_gc_can_be_disabled_and_failure_stays_off_request_path() {
 }
 
 #[test]
+fn explicit_local_reversible_provider_stores_only_authorized_tool_rows() {
+    use serde_json::{Value, json};
+
+    let root = unique_temp_path("proxy_provider_unit_storage");
+    let store = root.join("retrieve");
+    let proxy = ProxyProcess::start_with_env(
+        "http://127.0.0.1:1",
+        &[
+            "--retrieval-store-path",
+            store.to_str().unwrap(),
+            "--retrieval-ttl-secs",
+            "86400",
+            "--retrieval-gc-interval-secs",
+            "0",
+        ],
+        &[("TOKENFOLD_RETRIEVAL_AUTHORIZED_NAMESPACES", "sdk")],
+    );
+    let rows = reversible_tool_rows();
+    let [(_, unit_path, _, chat), ..] = reversible_provider_inputs(&rows);
+    let mut chat: Value = serde_json::from_str(&chat).unwrap();
+    chat["tools"] = json!([serde_json::from_str::<Value>(
+        &tokenfold_adapters::sdk::retrieve_tool_json("openai_chat").unwrap(),
+    )
+    .unwrap()]);
+    let raw = chat.to_string();
+    let body =
+        json!({"content":raw,"format":"openai_json","fidelity":"reversible","keep_ratio":0.4})
+            .to_string();
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    let post = |consent: &str, namespace: &str| {
+        client
+            .post(proxy.url("/v1/compress"))
+            .header("Content-Type", "application/json")
+            .header("X-TokenFold-Store-Originals", consent)
+            .header("X-TokenFold-Retrieve-Store", namespace)
+            .send(body.as_bytes())
+            .unwrap()
+    };
+    assert_eq!(post("false", "sdk").status(), 422);
+    assert_eq!(post("true", "wrong").status(), 422);
+    assert!(!store.exists());
+    let admitted = post("true", "sdk");
+    assert_eq!(admitted.status(), 200);
+    let result: Value = serde_json::from_str(&body_text(admitted)).unwrap();
+    assert_eq!(result["report"]["retrieval"]["store_namespace"], "sdk");
+    assert_eq!(result["report"]["retrieval"]["ttl_seconds"], 86_400);
+    let output: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+    let marked = output.pointer(unit_path).unwrap().as_str().unwrap();
+    assert!(marked.contains("$tf_ref"));
+    let restored = tokenfold_core::sdk::restore_json(
+        &json!({"text":marked,"store":{"data_dir":root,"namespace":"sdk"}}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&restored).unwrap()["output"],
+        rows.to_string()
+    );
+    let raw_hash = tokenfold_core::retrieval_store::hex_sha256(raw.as_bytes());
+    assert!(!store.join("sdk").join(format!("{raw_hash}.bin")).exists());
+    drop(proxy);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn reversible_proxy_fidelity_only_publishes_retrievable_markers_with_consent() {
     let root = unique_temp_path("proxy_reversible_fidelity");
     let store = root.join("retrieve");

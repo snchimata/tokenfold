@@ -251,7 +251,11 @@ limit. The value must be greater than zero and at most one.
 An explicit request ratio wins, followed by the direct policy setting and
 then the selected savings profile. None of these defaults grant pruning
 permission, and lossless requests ignore them.
-Provider request envelopes are not pruned. `--require-target` exits 7 if the
+Provider request envelopes are not pruned. With an explicit OpenAI or
+Anthropic format, reversible pruning can reduce eligible tool-result text
+when the request already declares a compatible retrieval tool. This mode
+does not inject that tool or store the whole provider request.
+Local HTTP replay sessions keep their existing policy. `--require-target` exits 7 if the
 target cannot be verified with an exact count; it writes the receipt but
 publishes neither the payload nor pruning evidence or a whole-input backup.
 TOON cannot be combined with pruning. Explicit TOON compression refuses output
@@ -266,8 +270,9 @@ Reversible pruning refuses a namespace outside the configured retrieval
 allowlist.
 
 Native compression receipts use schema 2.2. The `fidelity` field records
-the permission requested, not proof that pruning ran; check `pruning.applied`
-and `pruning.evidence_refs` for the result. The evidence count includes only
+the permission requested, not proof that pruning ran. Check `pruning.applied`
+and `pruning.evidence_refs` for standalone data, or per-unit fidelity and the
+retrieval report for provider tool results. The evidence count includes only
 references published by this run, not existing input markers. A preview
 reports projected drops, but it publishes no evidence. In `wrap`, the field describes
 Tokenfold's core compression stage, not an external filter or command capture.

@@ -408,7 +408,7 @@ impl Publication {
                     .deadline_ms
                     .is_some_and(|ms| self.start.elapsed() >= Duration::from_millis(ms))
         };
-        let ttl = DEFAULT_TTL_SECONDS;
+        let ttl = policy.retrieval_ttl_seconds.unwrap_or(DEFAULT_TTL_SECONDS);
         let entries: Vec<_> = self
             .originals
             .iter()
@@ -424,7 +424,7 @@ impl Publication {
             RetrievalStrategy::new(json_prune::TRANSFORM_ID, json_prune::TRANSFORM_VERSION);
         match self.store.store_batch_with_commit_until(
             &entries,
-            None,
+            policy.retrieval_max_store_bytes(),
             Some(&strategy),
             expired,
             || cancellation.is_none_or(SdkCancellation::commit),
@@ -447,6 +447,28 @@ impl Publication {
             Err(_) => Err("store_unavailable"),
         }
     }
+}
+
+/// Publish a verified local provider proposal using the surface's authorized store.
+#[doc(hidden)]
+pub fn publish_provider_originals(
+    originals: Vec<json_prune::DroppedItem>,
+    policy: &CompressionPolicy,
+    report: &mut CompressionReport,
+    start: Instant,
+) -> Result<(), &'static str> {
+    if policy.is_preview() {
+        return Err("preview");
+    }
+    let store = policy
+        .open_retrieval_store()
+        .map_err(|_| "store_unavailable")?;
+    Publication {
+        originals,
+        store,
+        start,
+    }
+    .publish(policy, report, None)
 }
 
 fn prepare(

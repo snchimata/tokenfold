@@ -47,7 +47,7 @@ use std::time::{Duration, Instant};
 use tokenfold_core::codec::{DecodeFormat, OutputEncoding};
 use tokenfold_core::models::{self, ModelProvider};
 use tokenfold_core::pipeline;
-use tokenfold_core::report::UnitReport;
+use tokenfold_core::report::{BypassReport, CompressionReport, UnitReport};
 use tokenfold_core::retrieval_store::hex_sha256;
 use tokenfold_core::safety::{parse_unambiguous_json, parse_unambiguous_json_checked};
 use tokenfold_core::token_estimator::{self, ByteHeuristicEstimator, TokenEstimator};
@@ -288,13 +288,20 @@ pub fn compress_local_in_session(
     session: Option<(&SessionLedger, &str)>,
 ) -> Result<CompressionOutput, TokenFoldError> {
     let roles = compression.role_policy;
-    let explicit_lossless_provider = compression.fidelity == Some(Fidelity::Lossless)
-        && matches!(
-            input.format,
-            InputFormat::OpenAiJson | InputFormat::AnthropicJson
-        );
+    let explicit_provider = matches!(
+        input.format,
+        InputFormat::OpenAiJson | InputFormat::AnthropicJson
+    );
+    let explicit_lossless_provider =
+        explicit_provider && compression.fidelity == Some(Fidelity::Lossless);
+    // A session must not commit new marker bytes before their originals are published.
+    let explicit_reversible_provider = explicit_provider
+        && compression.fidelity == Some(Fidelity::Reversible)
+        && compression.pruning.is_some()
+        && session.is_none();
     if session.is_none()
         && !explicit_lossless_provider
+        && !explicit_reversible_provider
         && !roles.compress_system
         && !roles.compress_user_messages
         && roles.frozen_prefix_messages == 0
@@ -330,8 +337,19 @@ pub fn compress_local_in_session(
         tokenfold_core::models::model_for_request(input_format, &input.bytes)?,
         input_format,
     );
-    let mut output = pipeline::provider_baseline(input, compression, start)?;
-    if explicit_lossless_provider {
+    // Provider pruning authorizes persistence of selected rows, not the raw envelope.
+    let redacted_baseline =
+        (explicit_reversible_provider && compression.store_originals).then(|| {
+            let mut policy = compression.clone();
+            policy.store_originals = false;
+            policy
+        });
+    let mut output = pipeline::provider_baseline(
+        input,
+        redacted_baseline.as_ref().unwrap_or(compression),
+        start,
+    )?;
+    if explicit_lossless_provider || explicit_reversible_provider {
         tokenfold_core::sdk::stamp_provider_digest(&mut output.report, protocol);
     }
     if output.report.bypass.is_some()
@@ -343,6 +361,15 @@ pub fn compress_local_in_session(
         })
     {
         return Ok(output);
+    }
+    if explicit_reversible_provider {
+        return Ok(complete_local_reversible(
+            output,
+            compression,
+            protocol,
+            route,
+            start,
+        ));
     }
     let mut receipts = UnitReceipts {
         route: Some(route),
@@ -402,6 +429,86 @@ pub fn compress_local_in_session(
         output.report.units = receipts.units;
     }
     Ok(output)
+}
+
+fn complete_local_reversible(
+    mut output: CompressionOutput,
+    policy: &CompressionPolicy,
+    protocol: &str,
+    route: &'static str,
+    start: Instant,
+) -> CompressionOutput {
+    let mark_bypass = |report: &mut CompressionReport, reason: &str| {
+        report.bypass = Some(BypassReport {
+            reason: reason.into(),
+            source: route.into(),
+        });
+    };
+    if output.report.redaction_applied() {
+        mark_bypass(&mut output.report, "secret_detected");
+        return output;
+    }
+    let mode = tokenfold_core::report::SupportMode::Optimize;
+    let Ok(prepared) = prepare_provider_request(
+        protocol,
+        &output.bytes,
+        policy,
+        mode,
+        false,
+        start,
+        ProviderPreparationKind::Local,
+    ) else {
+        return output;
+    };
+    let Some((bytes, tokens)) = prepared.candidate else {
+        if let Some(reason) = prepared.reason {
+            mark_bypass(&mut output.report, reason);
+        }
+        return output;
+    };
+    if policy.require_target
+        && !(output.report.estimator.is_exact
+            && output
+                .report
+                .budget
+                .as_ref()
+                .is_some_and(|budget| budget.target_tokens.is_some_and(|target| tokens <= target)))
+    {
+        return output;
+    }
+    if deadline_elapsed(policy, start) {
+        mark_bypass(&mut output.report, "deadline");
+        return output;
+    }
+    if !prepared.originals.is_empty()
+        && !policy.is_preview()
+        && let Err(reason) = tokenfold_core::sdk::publish_provider_originals(
+            prepared.originals,
+            policy,
+            &mut output.report,
+            start,
+        )
+    {
+        mark_bypass(&mut output.report, reason);
+        return output;
+    }
+    if let Some(reason) = prepared.reason {
+        mark_bypass(&mut output.report, reason);
+    }
+    output.report.quality = prepared.quality;
+    output.report.reverted_units = Some(prepared.reverted_units);
+    output.report.units = prepared.units;
+    for unit in &mut output.report.units {
+        unit.route = route.into();
+    }
+    let preview_baseline = policy
+        .is_preview()
+        .then(|| std::mem::take(&mut output.bytes));
+    pipeline::commit_provider_candidate(&mut output, bytes, tokens);
+    if let Some(bytes) = preview_baseline {
+        output.bytes = bytes;
+    }
+    output
 }
 
 fn deadline_elapsed(policy: &CompressionPolicy, start: Instant) -> bool {
@@ -884,6 +991,7 @@ struct ForwardingScope<'a> {
 }
 
 enum ProviderPreparationKind<'a> {
+    Local,
     Request,
     Wrapper,
     Forwarding(ForwardingScope<'a>),
@@ -902,6 +1010,7 @@ fn prepare_provider_request(
     use tokenfold_core::sdk::{ProviderError, ProviderPreparation};
 
     let wrapper = matches!(kind, ProviderPreparationKind::Wrapper);
+    let local = matches!(kind, ProviderPreparationKind::Local);
     let forwarding = match kind {
         ProviderPreparationKind::Forwarding(scope) => Some(scope),
         _ => None,
@@ -1008,7 +1117,7 @@ fn prepare_provider_request(
             None
         };
     // A provider's wire model ID does not grant the SDK access to local config.
-    let use_overrides = !sdk_surface || policy.sdk_model().is_some();
+    let use_overrides = !sdk_surface || local || policy.sdk_model().is_some();
     let Some(model) = models::model_for_request_with(
         model_format,
         payload,

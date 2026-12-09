@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::fit::{AccountingScope, CountBasis, TokenCount};
-use crate::report::{SdkAccounting, SupportMode, TransformStatus};
+use crate::report::{SdkAccounting, SupportMode};
 
 use super::{
     Code, Draft, ErrorData, ProviderAdapter, SdkCancellation, baseline_receipt,
@@ -81,12 +81,7 @@ impl PrepareSession {
         crate::fit::validate_id(counter_id, false).map_err(|_| PROTOCOL)?;
         let start = Instant::now();
         let draft = plan(start).and_then(|draft| {
-            if draft.mode == SupportMode::Optimize
-                && draft.report.transforms.iter().any(|entry| {
-                    entry.id == crate::modes::REDACTION_ID
-                        && entry.status == TransformStatus::Applied
-                })
-            {
+            if draft.mode == SupportMode::Optimize && draft.report.redaction_applied() {
                 // A host counter may veto optional work but must not undo mandatory redaction.
                 return Err(ErrorData::new(Code::SecretDetected));
             }

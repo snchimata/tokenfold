@@ -62,6 +62,14 @@ impl CompressionReport {
         self.warnings.iter().any(Warning::is_row_preservation)
     }
 
+    /// True if mandatory masking changed the original payload.
+    #[doc(hidden)]
+    pub fn redaction_applied(&self) -> bool {
+        self.transforms.iter().any(|entry| {
+            entry.id == crate::modes::REDACTION_ID && entry.status == TransformStatus::Applied
+        })
+    }
+
     /// Whether this report can establish that a required input budget was met.
     pub fn meets_exact_target(&self) -> bool {
         self.estimator.is_exact
