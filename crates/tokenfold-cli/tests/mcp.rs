@@ -587,7 +587,7 @@ fn pruning_and_retrieval_share_the_host_configured_store_after_restart() {
     assert_eq!(restored["status"], "found");
     assert_eq!(
         restored["strategies"],
-        json!([{"id":"json_prune","version":"1.0.0"}])
+        json!([{"id":"json_prune","version":"1.1.0"}])
     );
     let row: serde_json::Value =
         serde_json::from_str(restored["content"].as_str().unwrap()).unwrap();

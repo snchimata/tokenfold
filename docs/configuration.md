@@ -241,7 +241,12 @@ per-item retrieval evidence.
 | `--fidelity lossy --allow-unrecoverable` | Selected JSON array items are removed without a marker. Do not use this when you need to recover the original. |
 
 Use `--keep-ratio` (the approximate share to retain) or `--target-tokens`
-with a pruning mode. Repeat `--preserve PATH` for arrays that must stay intact.
+with a pruning mode. Pruning never replaces or removes rows with recognized
+structural error fields, regardless of the ratio, for example `"success": false`, a positive
+`error_count`, an HTTP error status, or an explicit error severity. An
+unreachable hard target does not authorize dropping them. When a lossless
+fold is selected instead, those rows can still be decoded as ordinary JSON.
+Repeat `--preserve PATH` for arrays that must stay intact.
 Repeat `--preserve-pattern REGEX` to protect matching rows. Patterns match
 decoded JSON keys and scalar values. If pruning would drop a matching row,
 Tokenfold keeps that entire array inline and adds a receipt warning, without
@@ -465,7 +470,8 @@ entry's size.
 ### Retrieval strategy metadata
 
 Successful HTTP and MCP retrievals include a `strategies` array of
-`{"id":"json_prune","version":"1.0.0"}`-style records. For the CLI, use
+`{"id":"json_prune","version":"1.1.0"}`-style records. The version identifies
+the rule that produced the marker; older marker formats remain readable. For the CLI, use
 `tokenfold --json retrieve <hash-or-marker>` to write the same metadata to
 stderr. Restored bytes still go to stdout or `--output` unchanged.
 

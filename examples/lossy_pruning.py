@@ -112,11 +112,8 @@ def main(work: Path) -> None:
     kept = [e for e in events if isinstance(e, dict) and "$tf_ref" not in e]
     assert dropped, "this fixture must exercise lossy pruning"
     print(f"   events:     {len(kept)} kept, {len(dropped)} replaced by markers")
-    print("   note:       stored entries include one full-input backup")
-
-    # 4. Ranking is driven by typed field checks -- a boolean status field that is
-    #    false, a nonzero error/retry count, an HTTP status in 400-599 -- not by
-    #    position or length, so the incident survives despite sitting mid-array.
+    # 4. Typed error fields keep the incident out of the droppable pool even
+    #    though it sits in the middle of the array.
     print("\n== 4. the event that matters survived ==")
     incident = [e for e in kept if e.get("status_code") == 503]
     assert incident, "the 503 incident must survive pruning"
@@ -140,10 +137,10 @@ def main(work: Path) -> None:
     assert marker_count == 0, "--preserve events must prevent every drop"
     print(f"   markers with --preserve events: {marker_count}")
 
-    # 7. Uniform records fold well, so pruning them would be strictly worse.
+    # 7. With a folded representation, uniform records already compress well.
     #    tokenfold computes both branches and keeps the better one.
     print("\n== 7. it declines when lossless already wins ==")
-    uniform = ["compress", str(UNIFORM), "--format", "json", "--quiet"]
+    uniform = ["compress", str(UNIFORM), "--format", "json", "--representation", "folded", "--quiet"]
     a = run(config, *uniform, capture_report=False)
     b = run(config, *uniform, *pruning_flags, capture_report=False)
     assert a == b, "lossy must fall back to the lossless output here"
@@ -151,8 +148,7 @@ def main(work: Path) -> None:
 
     # 8. A ceiling showcase, not the default recommendation. Long rows amortize
     #    each retrieval marker's fixed cost, so a 2% keep hint on the bundled
-    #    100-row, 3,000-word fixture crosses 96%. The planted 503 must still
-    #    win the deterministic ranking.
+    #    100-row, 3,000-word fixture crosses 96%. The planted 503 stays inline.
     print("\n== 8. maximum-compression showcase (>=96%) ==")
     showcase = HERE / "max_showcase.json"
     assert showcase.is_file(), (

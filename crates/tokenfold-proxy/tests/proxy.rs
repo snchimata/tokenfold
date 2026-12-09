@@ -4797,7 +4797,7 @@ fn reversible_proxy_fidelity_only_publishes_retrievable_markers_with_consent() {
     assert_eq!(body["content"], original["rows"][index].to_string());
     assert_eq!(
         body["strategies"],
-        serde_json::json!([{"id":"json_prune","version":"1.0.0"}])
+        serde_json::json!([{"id":"json_prune","version":"1.1.0"}])
     );
     let wire = serde_json::json!({"text":report["content"],"store":{"data_dir":root}}).to_string();
     let restore = || -> serde_json::Value {

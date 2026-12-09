@@ -201,7 +201,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             snapshot(&policy).feature_digest,
-            "c44ee731ce9ed56efc9a8f3265e88f6943434de5127eb3cb1aaf3ca54aa9b074"
+            "451ca0e96195fcb2ffe54d93b2e0c90f43dc4c49fd7ed2fc3f11ff2d1b7b6fef"
         );
     }
 

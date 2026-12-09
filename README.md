@@ -874,7 +874,7 @@ To remove rows without keeping recoverable evidence, the local CLI requires
 both `--fidelity lossy` and `--allow-unrecoverable`. See
 [compression fidelity](docs/configuration.md#compression-fidelity).
 
-On the bundled 40-event feed:
+In the original benchmark on the bundled 40-event feed:
 
 | Mode | Exact tokens | Reduction | Events kept | Incident kept |
 | --- | ---: | ---: | ---: | :---: |
@@ -882,9 +882,9 @@ On the bundled 40-event feed:
 | `--keep-ratio 0.35` | 3,485 | **51.7%** | 13 | Yes |
 | `--keep-ratio 0.05` | 2,294 | **68.2%** | 1 | Yes |
 
-The planted `503` with `success: false` and `retries: 7` survives every shown
-setting because typed failure signals outrank position and length - at
-`--keep-ratio 0.05` it is the only row kept. Long rows
+The planted `503` with `success: false` and `retries: 7` survived every shown
+setting. Current pruning keeps recognized error rows inline even when there is
+no budget for optional rows. Long rows
 amortize marker overhead further: the 100-result showcase reaches **96.3% fewer tokens**
 (`--keep-ratio 0.02`, `examples/max_showcase.json`; see
 [`tests/fixtures/readme_metrics.json`](tests/fixtures/readme_metrics.json)).

@@ -7,13 +7,11 @@
 //!
 //! The algorithm implemented here:
 //!
-//! - **Explicit preserve, not inferred force-keep**: an array survives untouched iff its path is
-//!   listed in `LossyOptions.preserve_paths`. There is no generic "this row is important"
-//!   inference — that was verified to not exist anywhere in this codebase and to not be
-//!   invent-able generically.
-//! - **Per-item rank**: value-aware structural failure signal (typed field checks, not substring
-//!   matching) > opt-in BM25 relevance > per-array-field median-absolute-deviation numeric outlier
-//!   > edge position > original index. Compared lexicographically, with no weighted sum.
+//! - **Mandatory retention**: typed structural failures stay inline regardless of budget. Explicit
+//!   preserve paths and the regex audit can independently keep whole arrays intact.
+//! - **Per-item rank for optional rows**: opt-in BM25 relevance > per-array-field
+//!   median-absolute-deviation numeric outlier > edge position > original index.
+//!   Compared lexicographically, with no weighted sum.
 //! - **Diversity as a separate allocator step**: candidates are grouped by a coarse structural
 //!   fingerprint and walked round-robin across groups (in each group's own static-rank order),
 //!   not folded into the static rank tuple — diversity is set-dependent, the rank tuple isn't.
@@ -41,7 +39,7 @@ use crate::retrieval_store::hex_sha256;
 use crate::token_estimator::TokenEstimator;
 
 pub const TRANSFORM_ID: &str = "json_prune";
-pub const TRANSFORM_VERSION: &str = "1.0.0";
+pub const TRANSFORM_VERSION: &str = "1.1.0";
 
 /// Bounded regexes over decoded JSON keys or scalar values, never encoded wire fragments.
 #[derive(Clone)]
@@ -211,11 +209,17 @@ impl<'a> QueryRanking<'a> {
         }
     }
 
-    fn scores(&mut self, arrays: &[EligibleArray]) -> &[Vec<f64>] {
+    fn scores(&mut self, arrays: &[EligibleArray], kept_mask: &[Vec<bool>]) -> &[Vec<f64>] {
         self.scores.get_or_insert_with(|| {
             arrays
                 .iter()
-                .map(|array| {
+                .zip(kept_mask)
+                .map(|(array, kept)| {
+                    if kept.iter().all(|&kept| kept) {
+                        return vec![0.0; kept.len()];
+                    }
+                    // Mandatory rows still describe the original corpus. Removing them from the
+                    // index would change which optional rows rank highest.
                     let rows: Vec<_> = array
                         .items
                         .iter()
@@ -229,7 +233,9 @@ impl<'a> QueryRanking<'a> {
                             }
                         })
                         .collect();
-                    Bm25Index::build(&rows).scores(self.query.as_str())
+                    let mut scores = Bm25Index::build(&rows).scores(self.query.as_str());
+                    scores.resize(kept.len(), 0.0);
+                    scores
                 })
                 .collect()
         })
@@ -277,56 +283,54 @@ pub(crate) fn prune_with_counts(
         .iter()
         .map(|a| is_preserved(&a.path, &options.preserve_paths))
         .collect();
-    let query_scores = query.map(|ranking| ranking.scores(&arrays));
-    let field_stats: Vec<BTreeMap<String, FieldStats>> = arrays
+    let mut kept_mask: Vec<Vec<bool>> = arrays
         .iter()
-        .map(|a| numeric_field_stats(&a.items))
-        .collect();
-    let markers: Vec<Vec<Option<Value>>> = arrays
-        .iter()
-        .map(|a| {
-            a.items
+        .zip(&preserved_array)
+        .map(|(array, &preserved)| {
+            array
+                .items
                 .iter()
-                .map(|item| {
-                    (!remove).then(|| {
-                        let bytes = serde_json::to_vec(item).unwrap_or_default();
-                        marker_json(&hex_sha256(&bytes), &options.namespace)
-                    })
-                })
+                .map(|item| preserved || has_structural_failure_signal(item))
                 .collect()
         })
         .collect();
-    let marker_bytes_cache: Vec<Vec<Vec<u8>>> = markers
+    let query_scores = query.map(|ranking| ranking.scores(&arrays, &kept_mask));
+    let mut markers: Vec<Vec<Option<Value>>> = arrays
         .iter()
-        .map(|per_array| {
-            per_array
-                .iter()
-                .map(|m| {
-                    m.as_ref().map_or_else(Vec::new, |marker| {
-                        serde_json::to_vec(marker).unwrap_or_default()
-                    })
-                })
-                .collect()
-        })
+        .map(|array| vec![None; array.items.len()])
         .collect();
 
     let total_candidates: usize = arrays.iter().map(|a| a.items.len()).sum();
     let mut candidates = Vec::new();
     for (array_idx, array) in arrays.iter().enumerate() {
-        if preserved_array[array_idx] {
+        if kept_mask[array_idx].iter().all(|&kept| kept) {
             continue;
         }
-        let stats = &field_stats[array_idx];
+        let stats = numeric_field_stats(&array.items);
         let n = array.items.len();
         for (item_idx, item) in array.items.iter().enumerate() {
+            if kept_mask[array_idx][item_idx] {
+                continue;
+            }
+            let bytes = serde_json::to_vec(item).unwrap_or_default();
+            let hash = (!remove).then(|| hex_sha256(&bytes));
+            let marker_bytes = if let Some(hash) = &hash {
+                let marker = marker_json(hash, &options.namespace);
+                let encoded = serde_json::to_vec(&marker).unwrap_or_default();
+                markers[array_idx][item_idx] = Some(marker);
+                encoded
+            } else {
+                Vec::new()
+            };
             candidates.push(Candidate {
                 array_idx,
                 item_idx,
-                bytes: serde_json::to_vec(item).unwrap_or_default(),
+                bytes,
+                hash,
+                marker_bytes,
                 rank: RankKey {
-                    failure_signal: has_structural_failure_signal(item),
                     query_score: query_scores.map_or(0.0, |scores| scores[array_idx][item_idx]),
-                    outlier_score: numeric_outlier_score(item, stats),
+                    outlier_score: numeric_outlier_score(item, &stats),
                     edge_bonus: item_idx == 0 || item_idx + 1 == n,
                 },
                 fingerprint: structural_fingerprint(item),
@@ -345,19 +349,14 @@ pub(crate) fn prune_with_counts(
     // tokenizing each unit INDEPENDENTLY once (fast: no growing joint string), not from a
     // different, less accurate estimator — the real estimator is used throughout, just applied
     // per-item instead of to a joint re-tokenize until tier 3.
-    let Some(marker_tokens_cache): Option<Vec<Vec<i64>>> = marker_bytes_cache
+    let Some(marker_tokens_cache): Option<Vec<i64>> = candidates
         .iter()
-        .map(|per_array| {
-            per_array
-                .iter()
-                .map(|m| {
-                    if m.is_empty() {
-                        Some(0)
-                    } else {
-                        count(m).map(|n| n as i64)
-                    }
-                })
-                .collect()
+        .map(|candidate| {
+            if candidate.marker_bytes.is_empty() {
+                Some(0)
+            } else {
+                count(&candidate.marker_bytes).map(|n| n as i64)
+            }
         })
         .collect()
     else {
@@ -370,8 +369,6 @@ pub(crate) fn prune_with_counts(
     else {
         return Ok(PruneAttempt::Uncounted);
     };
-
-    let mut kept_mask: Vec<Vec<bool>> = arrays.iter().map(|a| vec![false; a.items.len()]).collect();
 
     // A `$tf_ref` marker has a real, fixed cost dominated by its 64-hex-char content hash, which
     // a real tokenizer (BPE has no repeated-pattern structure to exploit in near-random hex)
@@ -387,7 +384,7 @@ pub(crate) fn prune_with_counts(
     // gate has to roll back wholesale.
     let mut droppable: Vec<usize> = Vec::new();
     for (idx, c) in candidates.iter().enumerate() {
-        let marker_tok = marker_tokens_cache[c.array_idx][c.item_idx];
+        let marker_tok = marker_tokens_cache[idx];
         if real_tokens_cache[idx] > marker_tok {
             droppable.push(idx);
         } else {
@@ -397,10 +394,7 @@ pub(crate) fn prune_with_counts(
 
     let walk_order = diversity_walk_order(&candidates, &droppable);
 
-    let mut pool_tokens: i64 = droppable
-        .iter()
-        .map(|&idx| marker_tokens_cache[candidates[idx].array_idx][candidates[idx].item_idx])
-        .sum();
+    let mut pool_tokens: i64 = droppable.iter().map(|&idx| marker_tokens_cache[idx]).sum();
     // `pool_bytes`/`pool_tokens` start at the marker baseline for the droppable subset (auto-kept
     // candidates above already contribute their real cost, not a marker cost, since they're
     // never markers) and walk upward toward the droppable subset's all-real ceiling as items are
@@ -413,9 +407,7 @@ pub(crate) fn prune_with_counts(
     // below that), values between move proportionally.
     let mut pool_bytes: i64 = droppable
         .iter()
-        .map(|&idx| {
-            marker_bytes_cache[candidates[idx].array_idx][candidates[idx].item_idx].len() as i64
-        })
+        .map(|&idx| candidates[idx].marker_bytes.len() as i64)
         .sum();
     let real_total_tokens: i64 = droppable.iter().map(|&idx| real_tokens_cache[idx]).sum();
     let budget_tokens = pool_tokens
@@ -435,8 +427,8 @@ pub(crate) fn prune_with_counts(
 
     for &idx in &walk_order {
         let c = &candidates[idx];
-        let marker_len = marker_bytes_cache[c.array_idx][c.item_idx].len() as i64;
-        let marker_tok = marker_tokens_cache[c.array_idx][c.item_idx];
+        let marker_len = c.marker_bytes.len() as i64;
+        let marker_tok = marker_tokens_cache[idx];
         let real_len = c.bytes.len() as i64;
         let real_tok = real_tokens_cache[idx];
 
@@ -523,24 +515,25 @@ pub(crate) fn prune_with_counts(
 
     let mut dropped = Vec::new();
     let mut dropped_candidates = 0;
-    for (array_idx, mask) in kept_mask.iter().enumerate() {
+    for Candidate {
+        array_idx,
+        item_idx,
+        bytes,
+        hash,
+        ..
+    } in candidates
+    {
         // Path-protected and audit-rolled-back arrays must not contribute any store writes.
-        if preserved_array[array_idx] {
+        if preserved_array[array_idx] || kept_mask[array_idx][item_idx] {
             continue;
         }
-        for (item_idx, &kept) in mask.iter().enumerate() {
-            if !kept {
-                dropped_candidates += 1;
-                if !remove {
-                    let bytes =
-                        serde_json::to_vec(&arrays[array_idx].items[item_idx]).unwrap_or_default();
-                    dropped.push(DroppedItem {
-                        hash: hex_sha256(&bytes),
-                        bytes,
-                        pointer: format!("{}/{}", arrays[array_idx].pointer, item_idx),
-                    });
-                }
-            }
+        dropped_candidates += 1;
+        if let Some(hash) = hash {
+            dropped.push(DroppedItem {
+                hash,
+                bytes,
+                pointer: format!("{}/{}", arrays[array_idx].pointer, item_idx),
+            });
         }
     }
 
@@ -569,7 +562,6 @@ pub(crate) fn prune_with_counts(
 }
 
 struct RankKey {
-    failure_signal: bool,
     query_score: f64,
     outlier_score: f64,
     edge_bonus: bool,
@@ -580,9 +572,8 @@ impl RankKey {
     /// `other`. Ties are NOT broken here (original index is the final tiebreak, applied by the
     /// stable sort that calls this, per candidate insertion order).
     fn cmp(&self, other: &RankKey) -> Ordering {
-        self.failure_signal
-            .cmp(&other.failure_signal)
-            .then_with(|| self.query_score.total_cmp(&other.query_score))
+        self.query_score
+            .total_cmp(&other.query_score)
             .then_with(|| {
                 self.outlier_score
                     .partial_cmp(&other.outlier_score)
@@ -596,6 +587,8 @@ struct Candidate {
     array_idx: usize,
     item_idx: usize,
     bytes: Vec<u8>,
+    hash: Option<String>,
+    marker_bytes: Vec<u8>,
     rank: RankKey,
     fingerprint: String,
 }
@@ -955,6 +948,7 @@ fn numeric_outlier_score(item: &Value, stats: &BTreeMap<String, FieldStats>) -> 
 }
 
 const STATUS_FALSE_KEYS: &[&str] = &["success", "ok", "healthy", "passed", "valid"];
+const FAILURE_TRUE_KEYS: &[&str] = &["failed", "iserror", "is_error"];
 const ERROR_COUNT_KEYS: &[&str] = &[
     "error_count",
     "errors",
@@ -964,6 +958,8 @@ const ERROR_COUNT_KEYS: &[&str] = &[
     "retry_count",
 ];
 const STATUS_CODE_KEYS: &[&str] = &["status", "status_code", "http_status", "code"];
+const STATUS_LABEL_KEYS: &[&str] = &["status", "severity", "level"];
+const FAILURE_LABELS: &[&str] = &["error", "failed", "failure", "fatal", "critical"];
 
 /// Value-aware structural failure-signal detection — typed field checks, never substring
 /// matching on serialized text (which would false-positive on e.g. `"error_count": 0` or
@@ -977,11 +973,35 @@ fn has_structural_failure_signal(item: &Value) -> bool {
         if STATUS_FALSE_KEYS.contains(&lower.as_str()) && v == &Value::Bool(false) {
             return true;
         }
-        if ERROR_COUNT_KEYS.contains(&lower.as_str()) && v.as_f64().is_some_and(|f| f > 0.0) {
+        if FAILURE_TRUE_KEYS.contains(&lower.as_str()) && v == &Value::Bool(true) {
+            return true;
+        }
+        if lower == "error"
+            && match v {
+                Value::Bool(error) => *error,
+                Value::String(error) => !error.trim().is_empty(),
+                Value::Object(error) => !error.is_empty(),
+                _ => false,
+            }
+        {
+            return true;
+        }
+        if (ERROR_COUNT_KEYS.contains(&lower.as_str()) && v.as_f64().is_some_and(|f| f > 0.0))
+            || (lower == "errors" && v.as_array().is_some_and(|errors| !errors.is_empty()))
+        {
             return true;
         }
         if STATUS_CODE_KEYS.contains(&lower.as_str())
             && v.as_i64().is_some_and(|n| (400..=599).contains(&n))
+        {
+            return true;
+        }
+        if STATUS_LABEL_KEYS.contains(&lower.as_str())
+            && v.as_str().is_some_and(|label| {
+                FAILURE_LABELS
+                    .iter()
+                    .any(|failure| label.trim().eq_ignore_ascii_case(failure))
+            })
         {
             return true;
         }
@@ -1242,6 +1262,18 @@ mod tests {
         assert!(!has_structural_failure_signal(
             &serde_json::json!({"status_code": 200})
         ));
+        assert!(!has_structural_failure_signal(
+            &serde_json::json!({"error": "", "errors": [], "severity": "warning", "detail": "no errors"})
+        ));
+        assert!(has_structural_failure_signal(
+            &serde_json::json!({"errors": [{"message":"failed to load item"}]})
+        ));
+        assert!(has_structural_failure_signal(
+            &serde_json::json!({"error": {"message":"failed to load item"}})
+        ));
+        assert!(!has_structural_failure_signal(
+            &serde_json::json!({"isError":false,"is_error":false})
+        ));
     }
 
     #[test]
@@ -1261,6 +1293,114 @@ mod tests {
             .unwrap();
         let arr = outcome.json["items"].as_array().unwrap();
         assert_eq!(arr[10]["success"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn pruning_keeps_every_error_row_before_allocating_the_optional_pool() {
+        use crate::retrieval_store::{RetrievalOutcome, RetrievalStore};
+
+        let detail = "Queue scan finished with complete original evidence for item 42. ".repeat(4);
+        let mut items: Vec<Value> = (0..1000)
+            .map(|id| serde_json::json!({"id":id,"success":true,"error_count":0,"detail":detail}))
+            .collect();
+        items[14]["success"] = false.into();
+        items[106]["status_code"] = 503.into();
+        items[349]["error_count"] = 2.into();
+        items[601]["severity"] = "ERROR".into();
+        items[782]["failed"] = true.into();
+        items[907]["status"] = "failed".into();
+        items[943]["isError"] = true.into();
+        items[967]["is_error"] = true.into();
+        items[993]["error"] = serde_json::json!({"message":"failed to load item"});
+        items[997]["errors"] = serde_json::json!([{"message":"failed to read source"}]);
+        let error_ids = [14usize, 106, 349, 601, 782, 907, 943, 967, 993, 997];
+        let input = serde_json::to_vec(&serde_json::json!({"items":items})).unwrap();
+        let options = opts(0.0);
+        for remove in [false, true] {
+            let PruneAttempt::Selected(outcome, false) =
+                prune_with_counts(&input, &options, 0, remove, None, None, |bytes| {
+                    Some(ByteHeuristicEstimator.count_bytes(bytes))
+                })
+                .unwrap()
+            else {
+                panic!("expected an admitted pruning proposal");
+            };
+            let output_rows = outcome.json["items"].as_array().unwrap();
+            let live: Vec<_> = output_rows
+                .iter()
+                .filter(|row| row.get("$tf_ref").is_none())
+                .collect();
+            for id in error_ids {
+                assert!(
+                    live.contains(&&items[id]),
+                    "removed failure {id} with remove={remove}"
+                );
+            }
+            assert!(live.len() <= 20, "too many live rows: {}", live.len());
+            assert_eq!(outcome.report.kept_candidates, live.len());
+            assert_eq!(outcome.report.dropped_candidates + live.len(), items.len());
+            if remove {
+                assert!(outcome.dropped.is_empty());
+                assert_eq!(output_rows.len(), live.len());
+            } else {
+                assert_eq!(output_rows.len(), items.len());
+                let store = RetrievalStore::memory();
+                let mut dropped = outcome.dropped.iter();
+                for (index, row) in output_rows.iter().enumerate() {
+                    if row.get("$tf_ref").is_none() {
+                        assert_eq!(*row, items[index]);
+                        continue;
+                    }
+                    let marker = &row["$tf_ref"];
+                    let original = dropped.next().unwrap();
+                    assert_eq!(original.pointer, format!("/items/{index}"));
+                    let expected = serde_json::to_vec(&items[index]).unwrap();
+                    assert_eq!(original.bytes, expected);
+                    let stored = store
+                        .store(&original.bytes, &options.namespace, None)
+                        .unwrap();
+                    assert_eq!(marker["hash"], stored.hash);
+                    assert_eq!(
+                        store.retrieve(&stored.hash, &options.namespace),
+                        RetrievalOutcome::Found(expected)
+                    );
+                }
+                assert!(dropped.next().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_batch_with_only_errors_needs_no_candidate_counts_or_evidence() {
+        let bytes = br#"{"items":[{"failed":true},{"error_count":1},{"status":503}]}"#;
+        for remove in [false, true] {
+            let outcome = prune_with_counts(bytes, &opts(0.0), 0, remove, None, None, |_| {
+                panic!("error-only input need not evaluate a candidate")
+            })
+            .unwrap();
+            assert!(matches!(outcome, PruneAttempt::Unchanged));
+        }
+    }
+
+    #[test]
+    fn mandatory_rows_still_supply_bm25_corpus_statistics() {
+        let items = vec![
+            serde_json::json!({"detail":"alpha","failed":false}),
+            serde_json::json!({"detail":"beta","failed":false}),
+            serde_json::json!({"detail":"beta","failed":false}),
+            serde_json::json!({"detail":"alpha","failed":true}),
+            serde_json::json!({"detail":"alpha","failed":true}),
+        ];
+        let kept: Vec<_> = items.iter().map(has_structural_failure_signal).collect();
+        let arrays = [EligibleArray {
+            path: "rows".into(),
+            pointer: "/rows".into(),
+            items,
+        }];
+        let query = PruningQuery::new("alpha beta").unwrap();
+        let mut ranking = QueryRanking::new(&query);
+        let scores = &ranking.scores(&arrays, &[kept])[0];
+        assert!(scores[1] > scores[0], "beta is rarer in the original array");
     }
 
     #[test]
