@@ -1,3 +1,4 @@
+from pathlib import Path
 from typing import Literal, assert_type
 from tokenfold import CountInput, Decision, JsonObject, Tokenfold, prepare, prepare_request, restore
 from tokenfold.lowlevel import TokenCount, count, detect
@@ -15,5 +16,6 @@ def exact_counter(value: CountInput) -> tuple[int, Literal["exact"]]:
     return len(value.payload), "exact"
 
 client = Tokenfold(counter=exact_counter)
+assert_type(Tokenfold.from_config(Path("tokenfold.toml"), target_tokens=20), Tokenfold)
 assert_type(client.prepare_request(body, protocol="openai_chat").output, JsonObject)
 assert_type(client.wrap(object()), object)

@@ -24,4 +24,7 @@ same type for covered OpenAI and Anthropic methods.
 Lossless JSON is the default. A required budget that cannot be verified raises
 `BudgetError` before releasing an output. Counts are local, not billed usage.
 Use `tokenfold.lowlevel` for detection, local counts, and report parsing.
+The SDK does not read config files by default. Use `Tokenfold.from_config()`
+to opt in to CLI config discovery, or pass a specific TOML path. This does not
+enable storage.
 See the [0.7 migration guide](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration.md).

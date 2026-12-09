@@ -231,11 +231,21 @@ export class Tokenfold {
   readonly #counter: CounterHook | null;
   #hookErrors = 0;
 
-  constructor(options: ClientOptions = {}) {
+  /** Opt in to CLI config discovery or load an explicitly named TOML file. */
+  static fromConfig(path: string | null = null, options: ClientOptions = {}): Tokenfold {
+    return new Tokenfold(options, path);
+  }
+
+  constructor(options: ClientOptions = {}, configPath?: string | null) {
+    if (configPath !== undefined && configPath !== null &&
+        (typeof configPath !== 'string' || !configPath || !configPath.isWellFormed())) {
+      throw new InputError('bad_option', 'invalid SDK config path');
+    }
     const { options: { store = false, namespace, dataDir, ...defaults }, hook, counter } = splitOptions(options, null, null, false);
     this.#onReceipt = hook;
     this.#counter = counter;
-    const config = JSON.stringify({ store, namespace, data_dir: dataDir, defaults: nativeOptions(defaults) });
+    const config = JSON.stringify({ store, namespace, data_dir: dataDir, config_path: configPath,
+      defaults: nativeOptions(defaults) });
     const Client = native()._SdkClient;
     try { this.#client = new Client(config); }
     catch (err) {

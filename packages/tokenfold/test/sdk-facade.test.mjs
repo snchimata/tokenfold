@@ -10,6 +10,36 @@ import * as sdk from '../dist/sdk.js';
 import { native } from '../dist/native.js';
 import { InputError, Tokenfold, UnavailableError, prepare } from '../dist/sdk.js';
 
+test('fromConfig discovers project config without granting storage authority', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tokenfold-sdk-config-'));
+  const module = new URL('../dist/index.js', import.meta.url).href;
+  const child = `
+import assert from 'node:assert/strict';
+const { Tokenfold } = await import(process.argv[1]);
+const source = '{ "items" : [ 1, 2, 3, 4, 5 ] }';
+const plain = new Tokenfold();
+assert.equal((await plain.prepare(source, {format:'json'})).changed, true);
+plain.close();
+const configured = Tokenfold.fromConfig();
+assert.equal((await configured.prepare(source)).kind, 'text');
+await assert.rejects(configured.prepare(source, {requireTarget:true, model:'gpt-4o'}), {name:'BudgetError'});
+const d = await configured.prepare(source, {format:'json', disable:[], compressors:['json_minify'],
+    targetTokens:100, requireTarget:true, model:'gpt-4o'});
+assert.equal(d.output, source);
+configured.close();
+assert.throws(() => Tokenfold.fromConfig(null, {fidelity:'reversible'}), {code:'needs_store'});
+const overridden = Tokenfold.fromConfig(null, {targetTokens:100});
+assert.equal((await overridden.prepare(source, {requireTarget:true, model:'gpt-4o'})).output, source);
+overridden.close();
+`;
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('TOKENFOLD_')));
+  env.TOKENFOLD_CONFIG_DIR = join(dir, 'empty-global');
+  try {
+    writeFileSync(join(dir, '.tokenfoldrc'), '[compression]\ntarget_tokens = 1\nformat = "text"\ncompressors = []\n[retrieval]\nstore_originals = true\n');
+    execFileSync(process.execPath, ['--input-type=module', '-e', child, module], { cwd: dir, env });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('three-turn cache replay survives two clients, overlapping conversations and restart', async () => {
   function append(body, label, turn, targeted) {
     const id = `${label}-${turn}`;

@@ -45,11 +45,12 @@ test('fresh packed install outside checkout: public SDK, CLI launcher, missing a
     writeFileSync(join(install,'package.json'),JSON.stringify({private:true,type:'module'}));
     call(['install','--offline','--no-audit','--no-fund','--omit=optional',join(temp,nativePack.filename),join(temp,sdkPack.filename)],install);
     const script=join(install,'smoke.mjs');
+    writeFileSync(join(install,'tokenfold.toml'),'[compression]\nformat = "text"\n');
     const runtimeURL=pathToFileURL(join(facade,'test/runtime-fixture.mjs')).href;
     writeFileSync(script,`
       import assert from 'node:assert/strict';
       import {existsSync} from 'node:fs';
-      import {prepare,restore,stats} from 'tokenfold';
+      import {Tokenfold,prepare,restore,stats} from 'tokenfold';
       import {detect,parseReport} from 'tokenfold/lowlevel';
       await assert.rejects(import('tokenfold/cli'), {code:'ERR_PACKAGE_PATH_NOT_EXPORTED'});
       assert.equal(detect('{"x":1}'),'json');
@@ -59,10 +60,14 @@ test('fresh packed install outside checkout: public SDK, CLI launcher, missing a
       assert.equal(await restore(result.output),result.output);
       assert.equal(parseReport(JSON.stringify(result.receipt)).schema_version,'2.2');
       assert.equal(stats().calls,1);
+      const configured=Tokenfold.fromConfig('tokenfold.toml');
+      assert.equal((await configured.prepare('{ "x" : 1 }')).kind,'text');
+      configured.close();
       for (const key of ['TOKENFOLD_DATA_DIR','TOKENFOLD_CONFIG_DIR']) assert.equal(existsSync(process.env[key]),false);
       console.log(JSON.stringify({version:${JSON.stringify(version)},node:process.version,core:true}));
     `);
     const cleanEnv={...process.env,PATH:'',TOKENFOLD_BINARY_PATH:join(temp,'must-not-run.exe'),
+      TOKENFOLD_COMPRESSION_FORMAT:'',
       TOKENFOLD_DATA_DIR:join(temp,'data'),TOKENFOLD_CONFIG_DIR:join(temp,'config'),TOKENFOLD_SDK_OFF:'0'};
     const output=execFileSync(process.execPath,[script],{cwd:install,env:cleanEnv,encoding:'utf8'});
     assert.equal(JSON.parse(output).core,true);

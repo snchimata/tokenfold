@@ -12,6 +12,9 @@ use super::{
     RestoreClient, finish_until, plan_provider, prepare, prepare_policy, resolve_store, restore,
     serialize_reply,
 };
+use crate::config::{
+    CompressorControls, PolicySection, env_string, load_local_config_with_project_source,
+};
 use crate::fit::AccountingScope;
 use crate::report::SupportMode;
 
@@ -22,6 +25,106 @@ struct OpenOptions {
     namespace: Option<String>,
     data_dir: Option<PathBuf>,
     defaults: Map<String, Value>,
+    #[serde(deserialize_with = "present_path")]
+    config_path: Option<Option<PathBuf>>,
+}
+
+fn present_path<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> Result<Option<Option<PathBuf>>, D::Error> {
+    Option::<PathBuf>::deserialize(value).map(Some)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SdkConfig {
+    compression: SdkCompressionConfig,
+    policy: PolicySection,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SdkCompressionConfig {
+    target_tokens: Option<usize>,
+    format: Option<String>,
+    #[serde(flatten)]
+    controls: CompressorControls,
+}
+
+fn config_defaults(
+    path: Option<&std::path::Path>,
+) -> Result<(Map<String, Value>, Vec<String>), &'static str> {
+    let (cfg, _, project) =
+        load_local_config_with_project_source::<SdkConfig>(path).map_err(|_| "bad_option")?;
+    let profile = if project {
+        None
+    } else {
+        cfg.policy.savings_defaults().map_err(|_| "bad_option")?
+    };
+    let mut defaults = Map::new();
+    let target = env_string("TOKENFOLD_COMPRESSION_TARGET_TOKENS")
+        .map(|raw| raw.trim().parse::<usize>())
+        .transpose()
+        .map_err(|_| "bad_option")?
+        .or(cfg.compression.target_tokens)
+        .or_else(|| profile.as_ref().and_then(|p| p.target_tokens));
+    if let Some(target) = target {
+        defaults.insert("target_tokens".into(), target.into());
+    }
+    if let Some(format) = env_string("TOKENFOLD_COMPRESSION_FORMAT").or(cfg.compression.format) {
+        let format = match format.to_ascii_lowercase().as_str() {
+            "auto" => "auto",
+            "plain_text" | "text" => "text",
+            "json" => "json",
+            _ => return Err("bad_option"),
+        };
+        defaults.insert("format".into(), format.into());
+    }
+    let mut policy = Map::new();
+    if let Some(deadline) = cfg.policy.deadline_ms().map_err(|_| "bad_option")? {
+        policy.insert("deadline_ms".into(), deadline.into());
+    }
+    if !project
+        && let Some(keep_ratio) = cfg
+            .policy
+            .default_keep_ratio(profile.as_ref())
+            .map_err(|_| "bad_option")?
+    {
+        policy.insert("keep_ratio".into(), keep_ratio.into());
+    }
+    if !policy.is_empty() {
+        defaults.insert("policy".into(), Value::Object(policy));
+    }
+    let disabled = cfg
+        .compression
+        .controls
+        .resolve_allowlist(None, &[])
+        .map_err(|_| "bad_option")?;
+    Ok((defaults, disabled))
+}
+
+fn merge_defaults(defaults: &mut Map<String, Value>, options: Map<String, Value>) {
+    for (key, value) in options {
+        if key == "policy"
+            && let (Some(Value::Object(default)), Value::Object(given)) =
+                (defaults.get_mut("policy"), &value)
+        {
+            default.extend(given.clone());
+        } else {
+            defaults.insert(key, value);
+        }
+    }
+}
+
+fn apply_config_disables(defaults: &mut Map<String, Value>, disabled: &[String]) -> Option<()> {
+    if !disabled.is_empty() {
+        defaults
+            .entry("disable")
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()?
+            .extend(disabled.iter().cloned().map(Value::String));
+    }
+    Some(())
 }
 
 pub(super) enum CallKind {
@@ -68,6 +171,7 @@ impl SdkCancellation {
 pub struct SdkClient {
     pub(super) store: Option<ClientStore>,
     defaults: Map<String, Value>,
+    config_disabled: Vec<String>,
     closed: AtomicBool,
     pub(super) preparation: Arc<PreparationActivity>,
     restore: RestoreClient,
@@ -80,17 +184,26 @@ impl SdkClient {
             namespace,
             data_dir,
             defaults,
+            config_path,
         } = serde_json::from_value(
             crate::safety::parse_unambiguous_json(wire.as_bytes()).map_err(|_| "bad_option")?,
         )
         .map_err(|_| "bad_option")?;
+        // A file provides policy defaults, never explicit authority to open a store.
+        let (mut configured, config_disabled) = match config_path {
+            Some(path) => config_defaults(path.as_deref())?,
+            None => (Map::new(), Vec::new()),
+        };
+        merge_defaults(&mut configured, defaults);
+        let mut validation = configured.clone();
+        apply_config_disables(&mut validation, &config_disabled).ok_or("bad_option")?;
+        let options: PrepareOptions =
+            serde_json::from_value(Value::Object(validation)).map_err(|_| "bad_option")?;
         let store = resolve_store(store.then_some(restore::StoreOptions {
             namespace,
             data_dir,
         }))
         .map_err(|_| "bad_option")?;
-        let options: PrepareOptions =
-            serde_json::from_value(Value::Object(defaults.clone())).map_err(|_| "bad_option")?;
         prepare_policy(&options, SupportMode::Optimize, store.as_ref()).map_err(|error| {
             if matches!(error.code, Code::NeedsStore) {
                 "needs_store"
@@ -100,7 +213,8 @@ impl SdkClient {
         })?;
         Ok(Self {
             store,
-            defaults,
+            defaults: configured,
+            config_disabled,
             closed: AtomicBool::new(false),
             preparation: Arc::default(),
             restore: RestoreClient::default(),
@@ -249,7 +363,7 @@ impl SdkClient {
                 let Value::Object(options) = options else {
                     return Err(bad());
                 };
-                for (key, value) in options {
+                for key in options.keys() {
                     if (provider && key == "query")
                         || (wrapper
                             && matches!(
@@ -259,16 +373,10 @@ impl SdkClient {
                     {
                         return Err(bad());
                     }
-                    if key == "policy"
-                        && let (Some(Value::Object(default)), Some(given)) =
-                            (defaults.get_mut("policy"), value.as_object())
-                    {
-                        default.extend(given.clone());
-                    } else {
-                        defaults.insert(key, value);
-                    }
                 }
+                merge_defaults(&mut defaults, options);
             }
+            apply_config_disables(&mut defaults, &self.config_disabled).ok_or_else(bad)?;
             root.insert("options".into(), Value::Object(defaults));
         }
         serde_json::from_value(call).map_err(|_| bad())

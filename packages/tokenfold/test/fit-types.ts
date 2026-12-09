@@ -7,6 +7,7 @@ const request = { model: 'gpt-4o', messages: [] as object[] };
 const provider: Promise<Decision<typeof request>> = prepareRequest(request, { protocol: 'openai_chat' });
 const counter: CounterHook = async input => [input.payload.length, 'exact'];
 const client = new Tokenfold({ counter, fidelity: 'lossy', allowUnrecoverable: true });
+const configured: Tokenfold = Tokenfold.fromConfig('tokenfold.toml', { targetTokens: 20 });
 const precise: Promise<Decision<typeof request>> = client.prepareRequest(request, {
   protocol: 'openai_chat', signal: new AbortController().signal,
 });
@@ -23,4 +24,4 @@ prepare({}, { representation: 'xml' });
 prepareRequest('text', { protocol: 'openai_chat' });
 // @ts-expect-error accounting views are immutable
 client.stats().calls = 0;
-void [text, data, provider, precise, label, restored, tokens, digest, wrong, parseReport];
+void [text, data, provider, precise, label, restored, tokens, digest, wrong, parseReport, configured];

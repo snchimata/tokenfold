@@ -14,6 +14,34 @@ from tokenfold._sdk import BudgetError, InputError, Tokenfold, UnavailableError,
 
 
 class TestSdkFacade(unittest.TestCase):
+    def test_from_config_is_opt_in_and_keeps_compressor_restrictions(self):
+        source = '{ "items" : [ 1, 2, 3, 4, 5 ] }'
+        with TemporaryDirectory() as root:
+            config = Path(root, "tokenfold.toml")
+            config.write_text('[compression]\ntarget_tokens = 1\nformat = "text"\n'
+                              'compressors = []\n[retrieval]\nstore_originals = true\n',
+                              encoding="utf-8")
+            broken = Path(root, "private-fixture-name.toml")
+            broken.write_text("private-example-value = [", encoding="utf-8")
+            env = {key: value for key, value in os.environ.items() if not key.startswith("TOKENFOLD_")}
+            env["TOKENFOLD_CONFIG"] = str(broken)
+            with patch.dict(os.environ, env, clear=True):
+                with tokenfold.Tokenfold() as default:
+                    self.assertTrue(default.prepare(source, format="json").changed)
+                with self.assertRaises(InputError) as bad:
+                    tokenfold.Tokenfold.from_config()
+                self.assertEqual(bad.exception.code, "bad_option")
+                self.assertNotIn("private-", str(bad.exception))
+                with tokenfold.Tokenfold.from_config(config) as tf:
+                    self.assertEqual(tf.prepare(source).kind, "text")
+                    with self.assertRaises(BudgetError):
+                        tf.prepare(source, require_target=True, model="gpt-4o")
+                    d = tf.prepare(source, format="json", disable=[], compressors=["json_minify"],
+                                   target_tokens=100, require_target=True, model="gpt-4o")
+                    self.assertEqual(d.output, source)
+                with self.assertRaises(UnavailableError):
+                    tokenfold.Tokenfold.from_config(config, fidelity="reversible")
+
     def test_three_turn_cache_replay_across_clients_workers_and_restart(self):
         def append(body, label, turn, targeted):
             key = f"{label}-{turn}"

@@ -17,6 +17,10 @@ projected savings. A required limit needs an exact local count; an unmet or
 unknown limit raises `BudgetError` without an output. Local counts are not billed
 usage.
 
+The SDK does not read config files by default. Use `Tokenfold.fromConfig()`
+to opt in to CLI config discovery, or `Tokenfold.fromConfig('tokenfold.toml')`
+to use a specific file. This does not enable storage.
+
 `tokenfold/lowlevel` exposes `detect`, `count`, and `parseReport`. The npm CLI
 still ships as the `tokenfold` executable; `tokenfold/cli` is not a JS import.
 Linux x64 and arm64 use distinct native packages for glibc and musl. On Alpine,

@@ -19,6 +19,16 @@ covered OpenAI or Anthropic clients; Node callers use `prepareRequest` before
 sending the returned request. Node wrapping and other integrations are later
 milestones.
 
+Regular SDK calls and client constructors do not read a config file. Use
+`Tokenfold.from_config()` in Python or `Tokenfold.fromConfig()` in Node to opt
+in to the CLI's config discovery, or pass an explicit TOML path. The SDK reads
+the default token target, compressor restrictions, and the supported
+`auto`, `json` and `text` formats (also `plain_text`). It reads the policy
+deadline and, from trusted config, the keep ratio and savings profile.
+Per-call options override client defaults, which override file defaults.
+Compressor allowlists and disables from config remain restrictions. Config
+does not enable storage or authorize a change in fidelity.
+
 A required budget needs an exact local count of the prepared scope. The SDK
 raises `BudgetError` if it cannot verify that limit; it does not return a payload
 on that error. This is not a provider billing measurement. `mode="observe"`

@@ -8,9 +8,10 @@ from dataclasses import dataclass
 from inspect import iscoroutine, iscoroutinefunction
 import json
 from logging import getLogger
+from os import PathLike, fspath
 from threading import Lock
 from types import MappingProxyType
-from typing import Generic, Literal, TypedDict, TypeVar, Unpack, cast
+from typing import Generic, Literal, Self, TypedDict, TypeVar, Unpack, cast
 from uuid import uuid4
 
 from . import _native
@@ -223,10 +224,28 @@ def _reuse(original, output):
 class Tokenfold:
     def __init__(self, *, store: bool = False, namespace: str | None = None,
                  data_dir: str | None = None, **defaults: Unpack[PrepareOptions]) -> None:
+        self._open({"store": store, "namespace": namespace, "data_dir": data_dir}, defaults)
+
+    @classmethod
+    def from_config(cls, path: str | PathLike[str] | None = None, *, store: bool = False,
+                    namespace: str | None = None, data_dir: str | None = None,
+                    **defaults: Unpack[PrepareOptions]) -> Self:
+        """Opt in to CLI config discovery or load an explicitly named TOML file."""
+        try:
+            config_path = None if path is None else fspath(path)
+        except (TypeError, ValueError):
+            raise InputError("bad_option", "invalid SDK config path") from None
+        if config_path is not None and (not isinstance(config_path, str) or not config_path):
+            raise InputError("bad_option", "invalid SDK config path")
+        client = cls.__new__(cls)
+        client._open({"store": store, "namespace": namespace, "data_dir": data_dir,
+                      "config_path": config_path}, defaults)
+        return client
+
+    def _open(self, config_options: dict[str, object], defaults: PrepareOptions) -> None:
         self._on_receipt = _receipt_hook(defaults.pop("on_receipt", None))
         self._counter = _counter_hook(defaults.pop("counter", None))
-        config = _wire({"store": store, "namespace": namespace, "data_dir": data_dir,
-                        "defaults": defaults}, "bad_option")
+        config = _wire({**config_options, "defaults": defaults}, "bad_option")
         try:
             self._client = _native._SdkClient(config)
         except InvalidInputError as error:
