@@ -40,6 +40,7 @@ CounterHook = Callable[[CountInput], tuple[int | None, CountBasis]]
 
 class Policy(TypedDict, total=False):
     deadline_ms: int
+    reserve_output_tokens: int
     keep_ratio: float
     frozen_prefix_messages: int
     compress_user_messages: bool

@@ -18,6 +18,7 @@ def exact_counter(value: CountInput) -> tuple[int, Literal["exact"]]:
 client = Tokenfold(counter=exact_counter)
 assert_type(Tokenfold.from_config(Path("tokenfold.toml"), target_tokens=20), Tokenfold)
 assert_type(client.prepare_request(body, protocol="openai_chat",
-                                   policy={"compress_system": True, "min_unit_tokens": 20}).output,
+                                   policy={"compress_system": True, "min_unit_tokens": 20,
+                                           "reserve_output_tokens": 4096}).output,
             JsonObject)
 assert_type(client.wrap(object()), object)

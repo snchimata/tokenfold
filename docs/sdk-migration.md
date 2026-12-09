@@ -25,7 +25,7 @@ in to the CLI's config discovery, or pass an explicit TOML path. The SDK reads
 the default token target, compressor restrictions, and the supported
 `auto`, `json` and `text` formats (also `plain_text`). It reads the policy
 deadline and size thresholds. Only trusted config can set the keep ratio,
-savings profile, or provider role defaults.
+savings profile, provider role defaults, or an output reserve.
 Per-call options override client defaults, which override file defaults.
 Compressor allowlists and disables from config remain restrictions. Config
 does not enable storage or authorize a change in fidelity.
@@ -43,6 +43,13 @@ A required budget needs an exact local count of the prepared scope. The SDK
 raises `BudgetError` if it cannot verify that limit; it does not return a payload
 on that error. This is not a provider billing measurement. `mode="observe"`
 returns the original and reports projected savings separately.
+
+For direct provider preparation, `policy.reserve_output_tokens`
+(`reserveOutputTokens` in Node) uses the model named in the request to set a
+local input limit. If `target_tokens` is also set, the stricter limit wins.
+A caller-supplied counter still counts the whole request; it cannot resolve
+an unknown model's limit. Use an explicit target with `require_target` for
+hard admission. Standalone `prepare` and `wrap` do not take output reserves.
 
 Lossless is the default. `representation="folded"` is opt-in. For exact recovery
 of stored rows, choose `fidelity="reversible"` on a client configured with a store;

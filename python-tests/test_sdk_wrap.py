@@ -185,6 +185,9 @@ class TestProviderWrappers(unittest.TestCase):
         with self.assertRaises(InputError) as exc:
             tf.wrap(source, policy={"compress_user_messages": False})
         self.assertEqual(exc.exception.code, "bad_option")
+        with self.assertRaises(InputError) as exc:
+            tf.wrap(source, policy={"reserve_output_tokens": 0})
+        self.assertEqual(exc.exception.code, "bad_option")
         with self.assertRaises(UnavailableError):
             tf.wrap(source, fidelity="reversible")
         with self.assertRaises(InputError) as exc:

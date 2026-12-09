@@ -105,6 +105,12 @@ fn config_defaults(
     }
     if !project {
         let roles = cfg.policy.role_policy;
+        if cfg.policy.reserve_output_tokens != 0 {
+            policy.insert(
+                "reserve_output_tokens".into(),
+                cfg.policy.reserve_output_tokens.into(),
+            );
+        }
         if roles.compress_system {
             policy.insert("compress_system".into(), true.into());
         }
@@ -377,13 +383,16 @@ impl SdkClient {
             let mut defaults = self.defaults.clone();
             let wrapper = matches!(kind, CallKind::Wrapper);
             let provider = wrapper || matches!(kind, CallKind::Provider);
-            let role_opts = |key: &str| {
+            let inapplicable_policy = |key: &str| {
                 (!matches!(kind, CallKind::Provider)
-                    && matches!(key, "compress_system" | "compress_user_messages"))
+                    && matches!(
+                        key,
+                        "compress_system" | "compress_user_messages" | "reserve_output_tokens"
+                    ))
                     || (!provider && key == "frozen_prefix_messages")
             };
             if let Some(Value::Object(policy)) = defaults.get_mut("policy") {
-                policy.retain(|key, _| !role_opts(key));
+                policy.retain(|key, _| !inapplicable_policy(key));
             }
             if provider {
                 defaults.remove("format");
@@ -409,7 +418,7 @@ impl SdkClient {
                     }
                 }
                 if let Some(Value::Object(policy)) = options.get("policy")
-                    && policy.keys().any(|key| role_opts(key))
+                    && policy.keys().any(|key| inapplicable_policy(key))
                 {
                     return Err(bad());
                 }

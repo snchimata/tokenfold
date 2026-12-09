@@ -68,6 +68,8 @@ struct PreparePolicy {
     deadline_ms: Option<u64>,
     keep_ratio: Option<f64>,
     #[serde(deserialize_with = "present")]
+    reserve_output_tokens: Option<usize>,
+    #[serde(deserialize_with = "present")]
     compress_user_messages: Option<bool>,
     #[serde(deserialize_with = "present")]
     compress_system: Option<bool>,
@@ -256,6 +258,7 @@ fn prepare_policy(
     }
     let settings = &options.policy;
     let frozen_prefix_messages = settings.frozen_prefix_messages.unwrap_or_default();
+    let reserve_output_tokens = settings.reserve_output_tokens.unwrap_or_default();
     let thresholds = crate::budget::SizeThresholds {
         min_unit_tokens: settings.min_unit_tokens,
         min_lossy_tokens: settings.min_lossy_tokens,
@@ -264,6 +267,7 @@ fn prepare_policy(
     };
     if [
         frozen_prefix_messages,
+        reserve_output_tokens,
         thresholds.min_unit_tokens,
         thresholds.min_lossy_tokens,
         thresholds.min_items,
@@ -284,6 +288,7 @@ fn prepare_policy(
             frozen_prefix_messages,
         })
         .thresholds(thresholds)
+        .reserve_output_tokens(reserve_output_tokens)
         .require_target(options.require_target)
         .preview(mode == SupportMode::Observe);
     if let Some(target) = options.target_tokens {
@@ -302,6 +307,7 @@ fn prepare_policy(
     }
     if options.fidelity != Fidelity::Lossless
         && (options.target_tokens.is_some()
+            || reserve_output_tokens != 0
             || options.policy.keep_ratio.is_some()
             || query.is_some())
     {
@@ -309,7 +315,10 @@ fn prepare_policy(
             keep_ratio: options
                 .policy
                 .keep_ratio
-                .or_else(|| (query.is_some() && options.target_tokens.is_none()).then_some(0.3)),
+                .or_else(|| (query.is_some() && options.target_tokens.is_none()).then_some(0.3))
+                .or_else(|| {
+                    (reserve_output_tokens != 0 && options.target_tokens.is_none()).then_some(0.5)
+                }),
             retrieval_namespace: None,
             preserve_paths: Vec::new(),
             retrieval_store: None,
@@ -426,6 +435,7 @@ fn prepare(
     if options.policy.compress_system.is_some()
         || options.policy.compress_user_messages.is_some()
         || options.policy.frozen_prefix_messages.is_some()
+        || options.policy.reserve_output_tokens.is_some()
     {
         return Err(ErrorData::new(Code::BadOption));
     }
@@ -776,8 +786,9 @@ fn finish_until(
                     .is_some_and(|(count, target)| count <= target as u64)
         },
     );
-    let budget_status = policy.target_tokens.map(|_| {
-        if !exact {
+    let unresolved_reserve = policy.reserve_output_tokens != 0 && policy.target_tokens.is_none();
+    let budget_status = (policy.target_tokens.is_some() || unresolved_reserve).then_some({
+        if !exact || unresolved_reserve {
             Budget::Unknown
         } else if meets_target {
             Budget::Met
@@ -786,7 +797,11 @@ fn finish_until(
         }
     });
     if policy.require_target && !meets_target {
-        let mut error = ErrorData::new(if exact { Code::Unmet } else { Code::Unknown });
+        let mut error = ErrorData::new(if exact && !unresolved_reserve {
+            Code::Unmet
+        } else {
+            Code::Unknown
+        });
         if publication.is_some() {
             report.pruning = None;
             report.units.clear();
@@ -879,6 +894,8 @@ fn finish_until(
 #[doc(hidden)]
 pub struct ProviderPreparation {
     pub format: InputFormat,
+    /// Effective whole-request target when the adapter can resolve an output reserve.
+    pub reserve_target: Option<usize>,
     pub original_tokens: Option<usize>,
     pub estimator: EstimatorInfo,
     pub candidate: Option<(Vec<u8>, usize)>,
@@ -956,7 +973,7 @@ fn plan_provider_call(
         Some(client) => client.store.clone(),
         None => resolve_store(store)?,
     };
-    let policy = prepare_policy(&options, mode, store.as_ref())?;
+    let mut policy = prepare_policy(&options, mode, store.as_ref())?;
     let preparation = adapter(&protocol, request.as_bytes(), &policy, mode, stepped, start)
         .map_err(|error| {
             ErrorData::new(match error {
@@ -965,6 +982,10 @@ fn plan_provider_call(
                 ProviderError::Internal => Code::Internal,
             })
         })?;
+    if policy.reserve_output_tokens != 0 {
+        // Never fall back to a larger explicit limit when the model cap is unknown.
+        policy.target_tokens = preparation.reserve_target;
+    }
     let reason = match mode {
         SupportMode::Passthrough => Some(if off { "env_off" } else { "passthrough" }),
         SupportMode::Observe => preparation.reason.or(Some("observed")),

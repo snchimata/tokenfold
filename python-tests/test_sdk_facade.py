@@ -14,6 +14,78 @@ from tokenfold._sdk import BudgetError, InputError, Tokenfold, UnavailableError,
 
 
 class TestSdkFacade(unittest.TestCase):
+    def test_provider_reserve_clamps_native_and_host_budgets(self):
+        body = {"model": "gpt-4o", "messages": [{"role": "user", "content": "keep the complete request"}]}
+        reserve = {"reserve_output_tokens": 127_999}
+        with tokenfold.Tokenfold(policy=reserve) as tf:
+            self.assertEqual(tf.prepare("plain text").output, "plain text")
+            with self.assertRaises(InputError):
+                tf.prepare("plain text", policy={"reserve_output_tokens": 0})
+            soft = tf.prepare_request(body, protocol="openai_chat")
+            self.assertEqual(soft.budget_status, "unmet")
+            self.assertEqual(soft.receipt["budget"]["target_tokens"], 1)
+            self.assertIs(soft.output, body)
+            with self.assertRaises(BudgetError) as native:
+                tf.prepare_request(body, protocol="openai_chat", target_tokens=200, require_target=True)
+            self.assertEqual(native.exception.code, "unmet")
+            self.assertEqual(native.exception.receipt["budget"]["target_tokens"], 1)
+
+            def count_whole_request(value):
+                self.assertEqual(value.scope, "provider_request")
+                self.assertEqual(json.loads(value.payload)["messages"], body["messages"])
+                return 80, "exact"
+
+            with self.assertRaises(BudgetError) as counted:
+                tf.prepare_request(body, protocol="openai_chat", target_tokens=200,
+                                   require_target=True, counter=count_whole_request)
+            self.assertEqual(counted.exception.code, "unmet")
+            self.assertEqual(counted.exception.receipt["sdk_accounting"]["target_tokens"], 1)
+
+            unknown = {**body, "model": "not-in-local-registry"}
+            with self.assertRaises(BudgetError) as unverified:
+                tf.prepare_request(unknown, protocol="openai_chat", target_tokens=200, require_target=True,
+                                   model="gpt-4o", counter=count_whole_request)
+            self.assertEqual(unverified.exception.code, "unknown")
+            self.assertIsNone(unverified.exception.receipt["sdk_accounting"]["target_tokens"])
+            self.assertEqual(unverified.exception.receipt["sdk_accounting"]["output"]["basis"], "exact")
+
+    def test_trusted_reserve_config_can_fit_a_complete_request_without_publishing_on_a_miss(self):
+        rows = [{"id": i, "fixture": f"fixture {i} " * 28} for i in range(12)]
+        source = json.dumps({"rows": rows}, indent=2)
+        body = {"model": "gpt-4o", "messages": [
+            {"role": "user", "content": "run fixture"},
+            {"role": "assistant", "tool_calls": [{"id": "read", "type": "function",
+                                                 "function": {"name": "lookup", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "read", "content": source},
+        ]}
+        with tokenfold.Tokenfold() as baseline:
+            compressed = baseline.prepare_request(body, protocol="openai_chat")
+            self.assertTrue(compressed.changed)
+            self.assertLess(compressed.tokens_after, compressed.tokens_before)
+        with TemporaryDirectory() as root:
+            config = Path(root, "tokenfold.toml")
+            config.write_text(f"[policy]\nreserve_output_tokens = {128_000 - compressed.tokens_after}\n",
+                              encoding="utf-8")
+            with tokenfold.Tokenfold.from_config(config, store=True, data_dir=root) as tf:
+                fit = tf.prepare_request(body, protocol="openai_chat",
+                                         target_tokens=compressed.tokens_before, require_target=True)
+                self.assertEqual((fit.output, fit.budget_status), (compressed.output, "met"))
+                self.assertEqual(fit.receipt["budget"]["target_tokens"], compressed.tokens_after)
+                reversible = {**body, "tools": [tf.retrieve_tool("openai_chat")]}
+                tight = {"reserve_output_tokens": 127_999}
+                with self.assertRaises(BudgetError) as failed:
+                    tf.prepare_request(reversible, protocol="openai_chat", fidelity="reversible",
+                                       target_tokens=10_000, require_target=True,
+                                       policy=tight)
+                self.assertEqual(failed.exception.code, "unmet")
+                self.assertEqual(failed.exception.receipt["budget"]["target_tokens"], 1)
+                self.assertFalse(list(Path(root).rglob("*.bin")))
+                soft = tf.prepare_request(reversible, protocol="openai_chat",
+                                          fidelity="reversible", policy=tight)
+                self.assertEqual(soft.budget_status, "unmet")
+                self.assertIn("$tf_ref", soft.output["messages"][-1]["content"])
+                self.assertTrue(list(Path(root).rglob("*.bin")))
+
     def test_role_policy_only_changes_opted_in_request_parts(self):
         source = json.dumps({"items": [{"id": i, "status": "ready"} for i in range(12)]}, indent=2)
         roles = ["system", "user", "assistant", "user"]

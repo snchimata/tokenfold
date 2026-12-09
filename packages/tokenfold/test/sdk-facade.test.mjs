@@ -10,6 +10,28 @@ import * as sdk from '../dist/sdk.js';
 import { native } from '../dist/native.js';
 import { InputError, Tokenfold, UnavailableError, prepare } from '../dist/sdk.js';
 
+test('provider output reserve uses the wire model even with a tokenizer override', async () => {
+  const body = {model:'gpt-4o', messages:[{role:'user', content:'keep the whole request'}]};
+  const tf = new Tokenfold();
+  try {
+    const known = {protocol:'openai_chat', model:'gpt-4.1', policy:{reserveOutputTokens:127_999}};
+    const soft = await tf.prepareRequest(body, known);
+    assert.equal(soft.budget_status, 'unmet');
+    assert.equal(soft.receipt.budget.target_tokens, 1);
+    assert.equal(soft.output, body);
+    await assert.rejects(tf.prepareRequest(body, {...known, targetTokens:200, requireTarget:true}),
+      error => error.code === 'unmet' && error.receipt.budget.target_tokens === 1);
+    const tooLarge = await tf.prepareRequest(body, {...known, policy:{reserveOutputTokens:128_000}});
+    assert.equal(tooLarge.receipt.budget.target_tokens, 0);
+    assert.equal(tooLarge.reason, 'output_reserve_exhausted');
+    assert.equal(tooLarge.output, body);
+    const missing = {...body, model:'not-in-local-registry'};
+    const noBudget = await tf.prepareRequest(missing, known);
+    assert.equal(noBudget.budget_status, 'unknown');
+    assert.equal(noBudget.output, missing);
+  } finally { tf.close(); }
+});
+
 test('provider role policy and size thresholds are explicit and scoped', async () => {
   const value = { items: Array.from({length: 12}, (_, id) => ({id, status:'ready'})) };
   const source = JSON.stringify(value, null, 2);
@@ -52,13 +74,16 @@ assert.throws(() => Tokenfold.fromConfig(null, {fidelity:'reversible'}), {code:'
 const overridden = Tokenfold.fromConfig(null, {targetTokens:100});
 assert.equal((await overridden.prepare(source, {requireTarget:true, model:'gpt-4o'})).output, source);
 overridden.close();
-writeFileSync('.tokenfoldrc', '[policy]\\ncompress_system = true\\n');
+writeFileSync('.tokenfoldrc', '[policy]\\ncompress_system = true\\nreserve_output_tokens = 127999\\n');
 const body = { model:'gpt-4o', messages:[{role:'system', content:source},{role:'user', content:source}] };
 const discovered = Tokenfold.fromConfig();
-assert.equal((await discovered.prepareRequest(body, {protocol:'openai_chat'})).output, body);
+const ignored = await discovered.prepareRequest(body, {protocol:'openai_chat'});
+assert.equal(ignored.output, body);
+assert.equal(ignored.budget_status, null);
 discovered.close();
 const trusted = Tokenfold.fromConfig('.tokenfoldrc');
 const edited = await trusted.prepareRequest(body, {protocol:'openai_chat'});
+assert.equal(edited.receipt.budget.target_tokens, 1);
 assert.equal(edited.output.messages[0].content, '{"items":[1,2,3,4,5]}');
 assert.equal(edited.output.messages[1].content, source);
 trusted.close();

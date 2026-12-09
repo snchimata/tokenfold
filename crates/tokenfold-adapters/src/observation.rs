@@ -917,8 +917,9 @@ fn prepare_provider_request(
         ),
         _ => return Err(ProviderError::BadOption),
     };
-    let unavailable = |reason| ProviderPreparation {
+    let unavailable = |reason, reserve_target| ProviderPreparation {
         format: model_format,
+        reserve_target,
         original_tokens: None,
         estimator: tokenfold_core::report::EstimatorInfo {
             backend: "unavailable".into(),
@@ -950,7 +951,7 @@ fn prepare_provider_request(
     }
     .map_err(|_| ProviderError::NotJson)?;
     let Some(wire): Option<Value> = parsed else {
-        return Ok(unavailable("deadline"));
+        return Ok(unavailable("deadline", None));
     };
     let valid = match format {
         AdapterFormat::OpenAiResponses => wire["input"].is_array() || wire["input"].is_string(),
@@ -961,7 +962,7 @@ fn prepare_provider_request(
         return Err(ProviderError::NotJson);
     }
     if wrapper && policy.deadline_ms == Some(0) {
-        return Ok(unavailable("deadline"));
+        return Ok(unavailable("deadline", None));
     }
     let inject_tool = forwarding.is_some()
         && policy.role_policy.frozen_prefix_messages == 0
@@ -972,39 +973,49 @@ fn prepare_provider_request(
     let retrieve =
         reversible && (inject_tool || sdk_retrieve_tool(format, &wire, forwarding.is_some()));
     let sdk_surface = forwarding.is_none();
-    let last_assistant = if (sdk_surface || reversible) && policy.target_tokens.is_some() {
-        let items = if format == AdapterFormat::OpenAiResponses {
-            &wire["input"]
-        } else {
-            &wire["messages"]
-        };
-        items.as_array().and_then(|items| {
-            items.iter().rposition(|item| {
-                item["role"] == "assistant"
-                    || (format == AdapterFormat::OpenAiResponses
-                        && matches!(
-                            item["type"].as_str(),
-                            Some("function_call" | "custom_tool_call")
-                        ))
+    let sdk_reserve = sdk_surface && !wrapper && policy.reserve_output_tokens != 0;
+    let last_assistant =
+        if (sdk_surface || reversible) && (policy.target_tokens.is_some() || sdk_reserve) {
+            let items = if format == AdapterFormat::OpenAiResponses {
+                &wire["input"]
+            } else {
+                &wire["messages"]
+            };
+            items.as_array().and_then(|items| {
+                items.iter().rposition(|item| {
+                    item["role"] == "assistant"
+                        || (format == AdapterFormat::OpenAiResponses
+                            && matches!(
+                                item["type"].as_str(),
+                                Some("function_call" | "custom_tool_call")
+                            ))
+                })
             })
-        })
-    } else {
-        None
-    };
+        } else {
+            None
+        };
     let model = if timed {
         let Some(model) = models::model_for_request_checked(model_format, payload, expired)
             .map_err(|_| ProviderError::Internal)?
         else {
-            return Ok(unavailable("deadline"));
+            return Ok(unavailable("deadline", None));
         };
         model
     } else {
         models::model_for_request(model_format, payload).map_err(|_| ProviderError::Internal)?
     };
+    let reserve_target = if sdk_reserve {
+        let Some(target) = model.and_then(|model| model.reserved_input_target(policy)) else {
+            return Ok(unavailable("model_limits_unknown", None));
+        };
+        Some(target)
+    } else {
+        None
+    };
     if let Some(ms) = policy.deadline_ms.filter(|&ms| ms > 0) {
         let remaining = Duration::from_millis(ms).saturating_sub(start.elapsed());
         if remaining.is_zero() {
-            return Ok(unavailable("deadline"));
+            return Ok(unavailable("deadline", reserve_target));
         }
         let selected = policy.sdk_model().or(model);
         let ready = if wrapper {
@@ -1013,9 +1024,11 @@ fn prepare_provider_request(
             token_estimator::prepare_provider_estimator(selected, remaining)
         };
         match ready {
-            None if wrapper && !expired() => return Ok(unavailable("count_unavailable")),
-            None => return Ok(unavailable("deadline")),
-            Some(false) => return Ok(unavailable("count_unavailable")),
+            None if wrapper && !expired() => {
+                return Ok(unavailable("count_unavailable", reserve_target));
+            }
+            None => return Ok(unavailable("deadline", reserve_target)),
+            Some(false) => return Ok(unavailable("count_unavailable", reserve_target)),
             Some(true) => {}
         }
     }
@@ -1031,14 +1044,17 @@ fn prepare_provider_request(
     let estimator = token_estimator::for_model(explicit.as_ref().or(model));
     let original_tokens = if timed {
         if expired() {
-            return Ok(unavailable("deadline"));
+            return Ok(unavailable("deadline", reserve_target));
         }
         let Some(tokens) = candidate_count(&estimator, policy, start, payload) else {
-            return Ok(unavailable(if expired() {
-                "deadline"
-            } else {
-                "count_unavailable"
-            }));
+            return Ok(unavailable(
+                if expired() {
+                    "deadline"
+                } else {
+                    "count_unavailable"
+                },
+                reserve_target,
+            ));
         };
         tokens
     } else {
@@ -1049,6 +1065,7 @@ fn prepare_provider_request(
     info.is_exact &= model.is_some_and(|m| m.is_exact);
     let mut prepared = ProviderPreparation {
         format: model_format,
+        reserve_target,
         original_tokens: Some(original_tokens),
         estimator: info,
         candidate: None,
@@ -1062,6 +1079,10 @@ fn prepare_provider_request(
     if mode == SupportMode::Passthrough {
         return Ok(prepared);
     }
+    if reserve_target == Some(0) {
+        prepared.reason = Some("output_reserve_exhausted");
+        return Ok(prepared);
+    }
     if format == AdapterFormat::GeminiGenerateContent {
         prepared.reason = Some("unsupported_protocol");
         return Ok(prepared);
@@ -1069,6 +1090,9 @@ fn prepare_provider_request(
 
     // An envelope-level target must not suppress or fit individual tool spans.
     let mut unit_policy = tokenfold_core::sdk::untargeted(policy);
+    if sdk_reserve {
+        unit_policy.reserve_output_tokens = 0;
+    }
     if sdk_surface && let Some(index) = last_assistant {
         // A target authorizes changes only to the new turn, even for lossless edits.
         let frozen = &mut unit_policy.role_policy.frozen_prefix_messages;
@@ -1076,8 +1100,8 @@ fn prepare_provider_request(
     }
     let target_already_met = !stepped
         && prepared.estimator.is_exact
-        && policy
-            .target_tokens
+        && reserve_target
+            .or(policy.target_tokens)
             .is_some_and(|target| original_tokens <= target);
     let mut sdk = (sdk_surface || reversible).then(|| SdkTools {
         guard_numbers: sdk_surface,

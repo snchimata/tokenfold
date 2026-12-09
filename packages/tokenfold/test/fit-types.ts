@@ -10,7 +10,7 @@ const client = new Tokenfold({ counter, fidelity: 'lossy', allowUnrecoverable: t
 const configured: Tokenfold = Tokenfold.fromConfig('tokenfold.toml', { targetTokens: 20 });
 const precise: Promise<Decision<typeof request>> = client.prepareRequest(request, {
   protocol: 'openai_chat', signal: new AbortController().signal,
-  policy: { compressSystem: true, minUnitTokens: 20 },
+  policy: { compressSystem: true, minUnitTokens: 20, reserveOutputTokens: 4096 },
 });
 const restored: Promise<string> = restore('text');
 const label: string = detect(Uint8Array.of(0, 255));

@@ -21,6 +21,8 @@ type CountAction = { action: 'done' } | (CountInput & { action: 'count'; candida
 interface CountedReply { wire: string; hookErrors: number }
 export interface Policy {
   deadlineMs?: number;
+  /** Reserves output headroom in direct prepareRequest calls only. */
+  reserveOutputTokens?: number;
   keepRatio?: number;
   frozenPrefixMessages?: number;
   /** Only changes eligible earlier user text in prepareRequest. */
@@ -195,6 +197,7 @@ function nativeOptions(options: Record<string, unknown>) {
   if (Object.hasOwn(options, 'policy')) {
     options.policy = rename(optionObject(options.policy), {
       deadlineMs: 'deadline_ms', keepRatio: 'keep_ratio', frozenPrefixMessages: 'frozen_prefix_messages',
+      reserveOutputTokens: 'reserve_output_tokens',
       compressUserMessages: 'compress_user_messages', compressSystem: 'compress_system',
       minUnitTokens: 'min_unit_tokens', minLossyTokens: 'min_lossy_tokens', minItems: 'min_items',
       shellLossyMinChars: 'shell_lossy_min_chars',
