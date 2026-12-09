@@ -320,18 +320,15 @@ jobs:
             assert.equal(require(`./node_modules/${name}/package.json`).version, process.env.VERSION, name);
           }
           JS
-          node --input-type=module --eval "import {fit} from 'tokenfold'; if ((await fit('installed native', {targetTokens:32})).requireMet() !== 'installed native') process.exit(1);"
           node --input-type=module <<'JS'
           import assert from 'node:assert/strict';
-          import { compress, inspect } from 'tokenfold/cli';
+          import { prepare, restore } from 'tokenfold';
+          import { parseReport } from 'tokenfold/lowlevel';
           const fixture = Array.from({ length: 4 }, () => ({ status: 'ok' }));
-          const input = new TextEncoder().encode(JSON.stringify(fixture));
-          const compressed = await compress(input, { format: 'json' });
-          const inspected = await inspect(input, { format: 'json' });
-          for (const report of [compressed.report, inspected]) {
-            assert.ok(report.schema_version.startsWith("2."), `unexpected receipt schema ${report.schema_version}`);
-          }
-          assert.deepEqual(JSON.parse(compressed.text), fixture);
+          const prepared = await prepare(fixture);
+          assert.ok(parseReport(JSON.stringify(prepared.receipt)).schema_version.startsWith('2.'));
+          assert.deepEqual(JSON.parse(await restore(prepared.output)), fixture);
+          await assert.rejects(import('tokenfold/cli'), {code:'ERR_PACKAGE_PATH_NOT_EXPORTED'});
           JS
       - if: runner.os == 'Linux'
         name: Prove Linux executables are static

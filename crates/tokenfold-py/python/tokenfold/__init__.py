@@ -1,26 +1,33 @@
-"""Offline native request fitting; experimental scoring requires explicit approval."""
-class InstallationError(ImportError):
-    pass
+"""In-process preparation and exact restoration for supported payloads."""
+
 try:
-    from . import _native
+    from . import _native as _native
 except ImportError:
-    raise InstallationError("Install a supported tokenfold wheel for Python >=3.12; no fallback backend is used") from None
-from ._native import detect as detect
-from .types import (Data, Context, Group, Request, MessageGroup, FitResult, Receipt,
-                    RenderedRequest, JsonObject, JsonValue, Accounting, ScorerInfo,
-                    FitWarning, TimingsMs, BudgetMode, BudgetStatus, CountBasis,
-                    FitFormat, AccountingScope, FitReason)
-from .accounting import TokenCount, EncodingCounter, ProviderCounter, TokenCounter
-from .client import fit, Tokenfold, SelectRuntime, CancellationToken
-from .errors import (TokenFoldError, InvalidInputError, SafetyError, ConfigError,
-                     InternalError, AccountingError, BusyError, ClosedError,
-                     ScorerError, CancelledError, BudgetUnmetError,
-                     BudgetIndeterminateError)
-__all__ = ["fit", "detect", "Tokenfold", "Data", "Context", "Group", "Request", "MessageGroup",
-           "FitResult", "Receipt", "TokenCount", "EncodingCounter", "ProviderCounter",
-           "TokenCounter", "SelectRuntime", "CancellationToken", "RenderedRequest",
-           "JsonObject", "JsonValue", "Accounting", "ScorerInfo", "FitWarning", "TimingsMs",
-           "BudgetMode", "BudgetStatus", "CountBasis", "FitFormat", "AccountingScope", "FitReason",
-           "TokenFoldError", "InvalidInputError", "SafetyError", "ConfigError", "InternalError",
-           "AccountingError", "BusyError", "ClosedError", "ScorerError", "CancelledError",
-           "BudgetUnmetError", "BudgetIndeterminateError", "InstallationError"]
+    raise ImportError("Install a supported tokenfold wheel; no fallback backend is used") from None
+
+from ._sdk import (
+    RETRIEVE_TOOL_NAME as RETRIEVE_TOOL_NAME,
+    BudgetError as BudgetError,
+    CountInput as CountInput,
+    CounterHook as CounterHook,
+    Decision as Decision,
+    InputError as InputError,
+    MissingError as MissingError,
+    PrepareOptions as PrepareOptions,
+    ReceiptHook as ReceiptHook,
+    RefusedError as RefusedError,
+    RequestOptions as RequestOptions,
+    RestoreOptions as RestoreOptions,
+    Stats as Stats,
+    Tokenfold as Tokenfold,
+    TokenfoldError as TokenfoldError,
+    UnavailableError as UnavailableError,
+    WrapOptions as WrapOptions,
+    prepare as prepare,
+    prepare_request as prepare_request,
+    restore as restore,
+    retrieve_tool as retrieve_tool,
+    stats as stats,
+    wrap as wrap,
+)
+from .types import JsonObject as JsonObject, JsonValue as JsonValue

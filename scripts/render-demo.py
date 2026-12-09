@@ -1,4 +1,4 @@
-"""Render the README GIF. Requires Pillow, a local CLI and the installed SDK.
+"""Render the historical 0.6 README GIF; requires Pillow and matching 0.6 artifacts.
 
 python scripts/render-demo.py --sdk-python /path/to/sdk-env/python
 Select is a labeled illustration; only Core and base SDK checks execute.
@@ -198,7 +198,7 @@ def render(scene, t, report, receipt):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sdk-python", default=sys.executable, help="Python with the current SDK installed")
+    parser.add_argument("--sdk-python", default=sys.executable, help="Python with the published 0.6.2 SDK installed")
     local_cli = ROOT / "target/release" / ("tokenfold.exe" if os.name == "nt" else "tokenfold")
     parser.add_argument("--cli", default=str(local_cli) if local_cli.exists() else shutil.which("tokenfold"))
     args = parser.parse_args()

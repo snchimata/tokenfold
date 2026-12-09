@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { detect, InvalidInputError } from "../dist/index.js";
+import { detect } from '../dist/lowlevel.js';
+import { InputError } from '../dist/index.js';
 
 const corpus = new URL("../../../crates/tokenfold-core/tests/fixtures/detector-corpus.jsonl", import.meta.url);
 
@@ -12,7 +13,7 @@ test("native detection matches the CLI and installed Python over the detector co
   const rows = readFileSync(corpus, "utf8").trimEnd().split(/\r?\n/).map(line => JSON.parse(line));
   const python = process.env.TOKENFOLD_TEST_PARITY_PYTHON;
   const fromPython = python ? JSON.parse(execFileSync(python, ["-I", "-c", `
-import json, sys, tokenfold
+import json, sys; from tokenfold import lowlevel as tokenfold
 rows = json.load(sys.stdin.buffer)
 print(json.dumps([tokenfold.detect(data if isinstance(data, str) else bytes(data))
                   for _, _, data in rows]))
@@ -37,6 +38,6 @@ test("detection preserves bytes and rejects unsupported inputs", () => {
   shared.set([0, 0xff]);
   assert.equal(detect(shared), "binary");
   for (const invalid of [null, [0, 255], new DataView(parent.buffer), "\ud800"]) {
-    assert.throws(() => detect(invalid), InvalidInputError);
+    assert.throws(() => detect(invalid), InputError);
   }
 });

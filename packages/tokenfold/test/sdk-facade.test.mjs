@@ -424,7 +424,7 @@ test('a counter failure does not change stats when its native decision is cancel
 });
 
 test('typed facade distinguishes text, data, and explicit requests', async () => {
-  assert.equal(Object.hasOwn(root, 'prepare'), false); // switched only at paired cutover
+  assert.equal(root.prepare, prepare);
   const source = '{ "rows" : [ 1, 2 ] }';
   assert.equal((await prepare(source, { mode: 'passthrough' })).output, source);
   const data = { messages: [{ role: 'tool', content: source }], model: 'business' };

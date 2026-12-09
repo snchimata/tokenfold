@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import * as tokenfold from "../dist/index.js";
+import * as tokenfold from "../dist/_legacy.js";
 
 test("cross-SDK 1.x measurements retain known fields", async () => {
   let future;

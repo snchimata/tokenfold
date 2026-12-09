@@ -14,7 +14,7 @@
 </p>
 
 <p><em>Python-first SDK. TypeScript alongside it. Rust at the core.</em></p>
-<p><em>One <code>fit()</code> workflow for text, JSON, grouped context, and provider requests.</em></p>
+<p><em>Prepare text, JSON and provider requests in-process before you send them.</em></p>
 <p><em>Select for relevance. Core for structural efficiency. One integrated workflow.</em></p>
 
 <br />
@@ -25,11 +25,11 @@
 
 </div>
 
-![Terminal demo: Python fit() code and verified 2,366 to 1,376 token savings from the first frame, followed by Core-first processing and optional Tokenfold Select. Select illustration only.](https://raw.githubusercontent.com/snchimata/tokenfold/a5aafaf9fb48047ed03e42e9cc379de49118b25d/docs/assets/tokenfold-demo.gif)
+![Terminal demo: historical 0.6 Python fit() code and verified 2,366 to 1,376 token savings on the first fixture.](https://raw.githubusercontent.com/snchimata/tokenfold/a5aafaf9fb48047ed03e42e9cc379de49118b25d/docs/assets/tokenfold-demo.gif)
 
 ## Table of contents
 
-[Python quickstart](#quick-start) | [Python fit workflow](#native-sdk-fitting) | [Select](#tokenfold-select) | [Benchmark highlights](#benchmark-highlights) | [Other integrations](#other-integrations) | [How it works](#how-it-works) | [Core](#tokenfold-core) | [Full results](#measured-results) | [Extended tooling](#extended-tooling) | [Safety and auditability](#safety-and-auditability) | [Reproduce the results](#reproduce-the-results) | [Contributing](#contributing) | [License](#license)
+[Python quickstart](#quick-start) | [Python preparation workflow](#native-sdk-fitting) | [Select](#tokenfold-select) | [Benchmark highlights](#benchmark-highlights) | [Other integrations](#other-integrations) | [How it works](#how-it-works) | [Core](#tokenfold-core) | [Full results](#measured-results) | [Extended tooling](#extended-tooling) | [Safety and auditability](#safety-and-auditability) | [Reproduce the results](#reproduce-the-results) | [Contributing](#contributing) | [License](#license)
 
 > **Built for:** Python, TypeScript, and Rust developers and AI teams fitting
 > JSON, tool definitions, and grouped context into LLM requests. Coding-agent,
@@ -39,121 +39,54 @@
 
 ### Python SDK
 
-Python >=3.12. Install the current SDK release; the base workflow needs no
-repository checkout, model, GPU, or ML framework:
-
-```bash
-python -m pip install "tokenfold==0.6.2"
-```
+The 0.7 development SDK prepares text, JSON values and provider request bodies
+in-process. It does not send requests, launch the CLI, or download models. Use the
+0.7 wheel built from this branch to try the API below; the older published API is
+documented in the [0.6 migration guide](docs/sdk-migration-0.6.md).
 
 <a id="native-sdk-fitting"></a>
 
-### Python fit workflow
-
-The SDK fits text, JSON, or grouped context to an explicit token ceiling.
-Fitting is offline and model-free unless you explicitly configure and consent to
-Select. No automatic sending, model downloads, or recoverable pruning occurs.
-
-Default `Data(records)` renders standard compact JSON; opt into the folded
-representation only for consumers you have validated:
-
-```python
-from tokenfold import Data, fit
-
-records = [
-    {"id": i, "service": "checkout-api", "region": "us-east-1",
-     "status": 200, "latency_ms": 42 + i}
-    for i in range(1, 31)
-]
-result = fit(Data(records, representation="folded"), target_tokens=500)
-print(f"{result.original_tokens} -> {result.final_tokens} tokens")
-payload_text = result.require_met()
-print(result.receipt.to_json())
-```
-
-`require_met()` returns the payload only when the exact budget is met; otherwise
-it raises `BudgetUnmetError` or `BudgetIndeterminateError` with the receipt.
-Text/Data/Context return text; full provider requests return JSON objects.
-Fit rejects proposed payloads that grow in bytes, even if the token count drops.
-An exact encoding count is not an exact provider-framing or billing count.
-Explicit best-effort can accept an estimate without calling it exact.
-
-See the [Python example](examples/sdk_fit.py), [migration guide](docs/sdk-migration.md),
-and [0.6.0 validation status](docs/sdk-validation-0.6.0.md). Advanced compression lives
-under `tokenfold.lowlevel`.
-
-New Fit receipts carry a stable hash of the requested budget, folding and selection policy.
-Read `receipt.feature_digest` in Python or `receipt.featureDigest` in Node. The JSON
-field is `feature_digest`; older receipts can omit it. It identifies configuration,
-not the input or whether fitting succeeded.
-
-For callers using the lower-level compression API, import it from
-`tokenfold.lowlevel`:
+### Python preparation workflow
 
 ```python
 import json
-from tokenfold.lowlevel import InputFormat, compress, decode
+from tokenfold import prepare, restore
 
-records = [
-    {"id": i, "service": "checkout-api", "region": "us-east-1",
-     "status": 200, "latency_ms": 42 + i}
-    for i in range(1, 31)
-]
-raw_bytes = json.dumps(records).encode("utf-8")
-result = compress(raw_bytes, format=InputFormat.JSON)
-print(f"{result.report.original_tokens} -> {result.report.compressed_tokens} tokens")
-assert json.loads(decode(result.payload)) == records
+records = {"answer": 42, "source": "example"}
+decision = prepare(records, target_tokens=32, require_target=True)
+assert json.loads(restore(decision.output)) == records
+print(decision)
 ```
+
+JSON stays ordinary JSON by default; choose `representation="folded"` only for
+consumers you have validated. An unmet or unknown required budget raises
+`BudgetError` without releasing an output. Local counts are not provider usage
+or billing counts. Use `mode="observe"` for the original plus projected savings.
+
+Low-level local tools live under `tokenfold.lowlevel`:
+
+```python
+from tokenfold.lowlevel import count, detect
+
+assert detect(b'{"answer":42}') == "json"
+assert count("plain text").basis == "exact"
+```
+
+See the [Python example](examples/sdk_fit.py) and [0.7 migration guide](docs/sdk-migration.md).
 
 <a id="tokenfold-select"></a>
 
 ## Tokenfold Select
 
-**When structure ends, rank what matters.**
-
-[Tokenfold Select v3][tokenfold-select] is an Apache-2.0, **149.6M-parameter**
-joint-group Ettin scorer, integrated into the SDK's `fit()` workflow.
-Core remains model-free and neither loads nor invokes Select.
-The SDK uses the lightweight maintained [tokenfold-select-runtime](packages/tokenfold-select-runtime/README.md),
-not the superseded v2 package or an implicit direct-bundle loader. Model files are
-acquired separately at an immutable revision; they do not ship in a clone or base SDK.
-Use explicit CPU/FP32 or CUDA/BF16 setup and per-fit selection consent. Import and
-already-fitting Core requests never load weights. Selection is experimental and
-unqualified: grouping and required flags preserve caller-declared dependencies,
-not independent proof of answer quality. No automatic recoverable pruning occurs.
-See [provisioning, accounting, and lifecycle](docs/sdk-migration.md).
-
-### Python Select workflow
-
-After [explicit runtime provisioning](docs/sdk-migration.md#explicit-select-provisioning-and-consent),
-supply the resulting config and allow selection on each fit. Keep dependent
-content in one group or mark it required:
-
-```python
-from tokenfold import Context, Group, SelectRuntime, Tokenfold
-
-context = Context(
-    query="Which change caused the cache failure?",
-    groups=[
-        Group("constraints", "Use only the supplied release evidence.", required=True),
-        Group("changes", "Commit a41f9c changed the Redis TTL to 0ms."),
-        Group("logs", "After that release, cache evictions spiked on shard-02."),
-        Group("notes", "Weekly planning notes cover unrelated roadmap items. " * 40),
-    ],
-)
-with Tokenfold(select=SelectRuntime("select-runtime.json", experimental=True)) as client:
-    result = client.fit(context, target_tokens=96, allow_selection=True)
-    print(result.receipt.to_json())
-    fitted_context = result.require_met()
-    print("Selection applied:", result.selection_applied)
-    print("Kept:", result.groups_kept, "Dropped:", result.groups_dropped)
-```
-
-The full context deliberately exceeds the ceiling. A successful fit requires
-selection; the example does not promise particular kept IDs or answer accuracy.
-If scoring fails or cannot meet the budget, checked access rejects the overflow
-rather than silently returning a successful fit. Already-fitting requests skip
-scoring even when consent is present.
+**When structure ends, rank what matters.** [Tokenfold Select v3][tokenfold-select]
+is an experimental Apache-2.0, 149.6M-parameter joint-group Ettin scorer.
+Core remains model-free and neither loads nor invokes Select. The historical 0.6
+workflow uses the separate [tokenfold-select-runtime](packages/tokenfold-select-runtime/README.md)
+and requires explicit CPU/FP32 or CUDA/BF16 setup and client consent. Provisioning
+and model-assisted selection are not part of the 0.7 Beta 1 public API. See the
+[0.6 instructions](docs/sdk-migration-0.6.md#explicit-select-provisioning-and-consent)
+to reproduce that workflow and the [benchmark notes](#tokenfold-select-v3-benchmarks)
+for its qualification limits.
 
 ## Benchmark highlights
 
@@ -193,8 +126,8 @@ CLI, MCP, proxy, and Rust are alternative entry points, not Python prerequisites
 
 | Interface | Install / setup | Primary use case |
 | --- | --- | --- |
-| Python | `python -m pip install "tokenfold==0.6.2"` | Native fitting SDK; start above |
-| TypeScript / Node.js | `npm install tokenfold@0.6.2` | Native fitting; CLI utilities live under `tokenfold/cli` |
+| Python | 0.7 wheel from this branch | In-process SDK; start above |
+| TypeScript / Node.js | 0.7 package and its matching native addon | In-process SDK and npm CLI launcher |
 | MCP | `tokenfold mcp serve` | Coding agents and editors; install the CLI first |
 | CLI | `cargo install tokenfold-cli` | Files, stdin, and shell workflows |
 | Proxy | `cargo install tokenfold-proxy` | Existing OpenAI-compatible clients |
@@ -202,21 +135,19 @@ CLI, MCP, proxy, and Rust are alternative entry points, not Python prerequisites
 
 ### TypeScript / Node.js
 
-Node >=22. Install the published SDK package. Core fitting runs in-process;
-the base install needs neither Python nor a source build:
-
-```sh
-npm install tokenfold@0.6.2
-```
-
-See the [Node example](examples/sdk_fit.mjs) and
-[migration guide](docs/sdk-migration.md):
+Node >=22. The 0.7 SDK works in-process and does not require Python or a running
+proxy. Use a packed 0.7 package and its matching platform addon for the API below.
+The npm `tokenfold` CLI executable remains available; `tokenfold/cli` is no longer
+an importable JavaScript API.
 
 ```js
-import { fit } from "tokenfold";
-const result = await fit("Keep this text unchanged.", { targetTokens: 32 });
-const payload = result.requireMet();
+import { prepare } from "tokenfold";
+
+const decision = await prepare({ answer: 42 }, { targetTokens: 32, requireTarget: true });
+console.log(decision.output);
 ```
+
+See the [Node example](examples/sdk_fit.mjs) and [migration guide](docs/sdk-migration.md).
 
 ### Coding agents and MCP integration
 
@@ -539,18 +470,15 @@ The ledger reserves adjacent `.lock` and `.gc.tmp` paths for coordination and
 staging. Don't reuse them for other files. On Unix, new and compacted ledgers
 use owner-only mode bits; run the processes that share a ledger under the same account.
 
-For provider-shaped JSON, use the low-level Python API from `tokenfold.lowlevel`:
+To prepare a provider-shaped body in-process, name its protocol explicitly. This
+changes only eligible tool text and does not send the result:
 
 ```python
-from tokenfold.lowlevel import InputFormat, compress
+from tokenfold import prepare_request
 
-# Accepts raw JSON bytes or str (messages, tools, or schemas)
-request_json_bytes = b'{"messages": [{"role": "user", "content": "hello"}]}'
-result = compress(request_json_bytes, format=InputFormat.OPENAI_JSON)
-
-# For standalone JSON records, use: format=InputFormat.JSON
-compressed_payload = result.payload  # bytes
-print(f"Saved {result.report.saved_tokens} tokens ({result.saved_pct():.1f}%)")
+body = {"model": "gpt-4o", "messages": [{"role": "user", "content": "hello"}]}
+decision = prepare_request(body, protocol="openai_chat")
+assert decision.output is body  # No eligible tool text in this example.
 ```
 
 ### Runnable examples (Python >=3.12, Node.js >=22, Rust >=1.98)
@@ -558,15 +486,14 @@ print(f"Saved {result.report.saved_tokens} tokens ({result.saved_pct():.1f}%)")
 After building and installing the SDK, run the examples under [`examples/`](examples):
 
 ```bash
-python examples/quickstart.py      # Python: compress messages, request bodies, JSON data
-node examples/quickstart.mjs       # TypeScript/Node: compress, inspect, read the receipt
+python examples/quickstart.py      # Python: prepare requests and JSON data
+node examples/quickstart.mjs       # Node: prepare, preview and restore
 cargo run -p tokenfold-core --example quickstart   # Rust: the embedded core API
 python examples/lossy_pruning.py   # CLI: opt-in recoverable pruning, end to end
 ```
 
-[`examples/quickstart.ipynb`](examples/quickstart.ipynb) is the guided tour of the whole
-Python surface: everything `quickstart.py` shows, plus previews, budgets and presets,
-provider payloads, recoverable pruning with retrieval, and where Tokenfold Select fits.
+[`examples/quickstart.ipynb`](examples/quickstart.ipynb) is the interactive Python tour. The historical
+[0.6 notebook](examples/quickstart-0.6.ipynb) retains the earlier fit and Select workflows.
 
 ## How it works
 
@@ -999,30 +926,19 @@ tokenfold inspect examples/incident_feed.json --format json \
   --prune --keep-ratio 0.35
 ```
 
-The same flags and fail-closed contract are available through the low-level
-bindings. Use a throwaway store directory while experimenting and reuse it for
-retrieval:
+The Python SDK can stage recoverable pruning using an explicitly enabled store.
+This example uses a temporary directory and restores the complete decoded value:
 
 ```python
 import json
-from pathlib import Path
-from tokenfold.lowlevel import InputFormat, PruningPolicy, compress, retrieve
+from tempfile import TemporaryDirectory
+from tokenfold import Tokenfold
 
-store = Path(".tokenfold-readme-store")
-feed_bytes = Path("examples/incident_feed.json").read_bytes()
-pruning = PruningPolicy(
-    keep_ratio=0.35,
-    retrieval_store=store,
-    retrieval_namespace="readme-demo",
-)
-result = compress(feed_bytes, format=InputFormat.JSON, pruning=pruning)
-payload = json.loads(result.payload)
-marker = next(e["$tf_ref"] for e in payload["events"] if "$tf_ref" in e)
-original = retrieve(
-    marker, retrieval_store=store, namespace="readme-demo"
-)  # any dropped row, verbatim
+feed = {"events": [{"id": i, "detail": "fixture event " * 32} for i in range(20)]}
+with TemporaryDirectory() as store, Tokenfold(store=True, data_dir=store) as client:
+    decision = client.prepare(feed, fidelity="reversible", policy={"keep_ratio": 0.35})
+    assert json.loads(client.restore(decision.output)) == feed
 ```
-
 
 <details>
 <summary><strong>Current Phase 1 constraints</strong></summary>

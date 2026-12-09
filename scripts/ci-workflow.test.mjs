@@ -289,7 +289,9 @@ test("registry publishing validates the proxy after its dependencies and smokes 
   assert.match(smoke, /proxy_version=\$\(\.\/node_modules\/\.bin\/tokenfold-proxy --version\)\s+test "\$proxy_version" = "tokenfold-proxy \$VERSION"/);
   assert.match(smoke, /\["tokenfold", `@tokenfold\/cli-\$\{platform\}`, `@tokenfold\/native-\$\{platform\}`\]/);
   assert.match(smoke, /assert\.equal\(require\(`\.\/node_modules\/\$\{name\}\/package\.json`\)\.version, process\.env\.VERSION, name\);/);
-  assert.match(smoke, /report\.schema_version\.startsWith\("2\."\)/);
+  assert.match(smoke, /import \{ prepare, restore \} from 'tokenfold'/);
+  assert.match(smoke, /parseReport\(JSON\.stringify\(prepared\.receipt\)\)\.schema_version\.startsWith\('2\.'\)/);
+  assert.match(smoke, /assert\.rejects\(import\('tokenfold\/cli'\), \{code:'ERR_PACKAGE_PATH_NOT_EXPORTED'\}\)/);
 });
 
 test("each AppImage keeps the CLI default, smokes the proxy and checks its embedded update selector", () => {

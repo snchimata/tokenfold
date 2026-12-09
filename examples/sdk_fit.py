@@ -1,9 +1,9 @@
-"""Offline fitting: Python >=3.12; pip install tokenfold==0.6.2."""
-from tokenfold import Data, fit
+"""Prepare checked JSON locally; the application decides whether to send it."""
+import json
 
-result = fit(Data({"answer": 42, "source": "example"}), target_tokens=32)
-payload: str = result.require_met()
-assert payload == '{"answer":42,"source":"example"}'
-print(payload)
-print(result.receipt.to_json())
-# Application code decides whether and where to send the checked payload.
+from tokenfold import prepare
+
+decision = prepare({"answer": 42, "source": "example"}, target_tokens=32, require_target=True)
+assert decision.output == '{"answer":42,"source":"example"}'
+print(decision.output)
+print(json.dumps(decision.receipt))

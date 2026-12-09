@@ -1,39 +1,22 @@
-﻿"""Advanced lowlevel compression: Python >=3.12; pip install tokenfold==0.6.2.
-
-For native SDK fitting and fit receipts, start with sdk_fit.py instead.
-"""
-
+"""Prepare provider requests and tool data without sending anything."""
 import json
 from pathlib import Path
 
-from tokenfold import lowlevel as tokenfold
+from tokenfold import prepare, prepare_request, restore
 
-HERE = Path(__file__).parent
+here = Path(__file__).parent
+body = json.loads((here / "openai_payload.json").read_bytes())
+request = prepare_request(body, protocol="openai_chat")
+print("== OpenAI request ==")
+print(request)
 
+source = (here / "api_response.json").read_text(encoding="utf-8")
+data = prepare(source, mode="observe")
+assert data.output == source
+print("== generic JSON preview ==")
+print(data)
 
-def show(label: str, report: tokenfold.CompressionReport) -> None:
-    print(f"== {label} ==")
-    print(
-        f"tokens: {report.original_tokens} -> {report.compressed_tokens} "
-        f"({report.saved_tokens} saved, {report.savings_pct:.1f}%)"
-    )
-
-
-body = (HERE / "openai_payload.json").read_bytes()
-result = tokenfold.compress(
-    body,
-    format=tokenfold.InputFormat.OPENAI_JSON,
-    preset=tokenfold.Preset.BALANCED,
-)
-show("OpenAI request", result.report)
-print(f"payload: {len(result.payload)} bytes\n")
-
-data = (HERE / "api_response.json").read_bytes()
-receipt = tokenfold.inspect(data, format=tokenfold.InputFormat.JSON)
-show("generic JSON preview", receipt)
-
-toon_input = json.dumps({"users": [{"id": 1}, {"id": 2}]}).encode()
-encoded = tokenfold.compress(toon_input, format="json", encoding=tokenfold.Encoding.TOON)
-restored = tokenfold.decode(encoded.payload, from_format="toon")
-assert json.loads(restored) == json.loads(toon_input)
-show("explicit TOON", encoded.report)
+folded = prepare(source, representation="folded")
+assert json.loads(restore(folded.output)) == json.loads(source)
+print("== explicit folded ==")
+print(folded)

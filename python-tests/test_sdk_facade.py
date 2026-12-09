@@ -141,7 +141,7 @@ assert stats().retrieval == {"hit": 0, "miss": 0, "expired": 0}
         config = Path(__file__).resolve().parents[1] / "tests/fixtures/sdk-prepare/named-models"
         code = r'''
 from tokenfold._sdk import BudgetError, Tokenfold
-from tokenfold._sdk_lowlevel import count
+from tokenfold.lowlevel import count
 text = "\u4e2d\u6587\u6d4b\u8bd5\u3053\u3093\u306b\u3061\u306f\U0001f44b\U0001f3fd"
 with Tokenfold(model="test-local-cl100k") as tf:
     assert count(text, encoding="o200k_base").tokens == 7
@@ -289,7 +289,7 @@ with Tokenfold(model="test-local-cl100k") as tf:
                 tf.wrap(object(), counter=fails)
 
     def test_distinguishes_text_data_and_explicit_requests(self):
-        self.assertFalse(hasattr(tokenfold, "prepare"))  # switched only at paired cutover
+        self.assertIs(tokenfold.prepare, prepare)
         source = '{ "rows" : [ 1, 2 ] }'
         self.assertEqual(prepare(source, mode="passthrough").output, source)
         data = {"messages": [{"role": "tool", "content": source}], "model": "business"}

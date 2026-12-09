@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
-import * as tf from '../dist/index.js';
+import * as tf from '../dist/_legacy.js';
 
 const fixture = name => JSON.parse(readFileSync(new URL(`../../../tests/fixtures/sdk-fit/${name}.json`, import.meta.url)));
 test('native fitting API replaces the CLI primary entry', () => {

@@ -3,7 +3,7 @@ from pathlib import Path
 import unittest
 
 from tokenfold._sdk import InputError
-from tokenfold._sdk_lowlevel import count, detect, parse_report
+from tokenfold.lowlevel import count, detect, parse_report
 
 FIXTURES = Path(__file__).resolve().parents[1] / "tests" / "fixtures"
 

@@ -21,7 +21,7 @@ test('five native manifests are synchronized and install never compiles',()=>{
   }
   assert.equal(pkg.scripts.install,undefined);assert.equal(pkg.scripts.postinstall,undefined);
 });
-test('fresh packed install outside checkout: native Core, fake worker, missing addon and installed types', {timeout:120000},()=>{
+test('fresh packed install outside checkout: public SDK, CLI launcher, missing addon and installed types', {timeout:120000},()=>{
   const temp=mkdtempSync(join(tmpdir(),'tokenfold-native-install-'));
   try {
     const npm=process.env.npm_execpath ?? join(dirname(process.execPath),'node_modules/npm/bin/npm-cli.js');
@@ -43,20 +43,22 @@ test('fresh packed install outside checkout: native Core, fake worker, missing a
     const runtimeURL=pathToFileURL(join(facade,'test/runtime-fixture.mjs')).href;
     writeFileSync(script,`
       import assert from 'node:assert/strict';
-      import {fit,detect,Tokenfold,Receipt} from 'tokenfold';
-      import {binaryPath,run} from 'tokenfold/cli';
-      import {runtimeFixture,context} from ${JSON.stringify(runtimeURL)};
-      assert.equal(typeof binaryPath,'function');assert.equal(typeof run,'function');
+      import {existsSync} from 'node:fs';
+      import {prepare,restore,stats} from 'tokenfold';
+      import {detect,parseReport} from 'tokenfold/lowlevel';
+      await assert.rejects(import('tokenfold/cli'), {code:'ERR_PACKAGE_PATH_NOT_EXPORTED'});
       assert.equal(detect('{"x":1}'),'json');
       assert.equal(detect(Uint8Array.of(0,255)),'binary');
-      const result=await fit('fresh native install',{targetTokens:100});
-      assert.equal(result.requireMet(),'fresh native install');
-      assert.deepEqual(Receipt.fromJSON(result.receipt.toJSON()).toJSON(),result.receipt.toJSON());
-      const cleanup=[];const f=runtimeFixture({skip(){},after(cb){cleanup.push(cb);}});
-      if(f){const client=new Tokenfold({select:f.select});try{assert.equal((await client.fit(context(),{targetTokens:8,allowSelection:true})).selectionApplied,true);}finally{await client.close();for(const cb of cleanup)await cb();}}
-      console.log(JSON.stringify({version:${JSON.stringify(version)},node:process.version,core:true,fakeWorker:!!f}));
+      const result=await prepare('fresh native install',{targetTokens:100,requireTarget:true});
+      assert.equal(result.output,'fresh native install');
+      assert.equal(await restore(result.output),result.output);
+      assert.equal(parseReport(JSON.stringify(result.receipt)).schema_version,'2.2');
+      assert.equal(stats().calls,1);
+      for (const key of ['TOKENFOLD_DATA_DIR','TOKENFOLD_CONFIG_DIR']) assert.equal(existsSync(process.env[key]),false);
+      console.log(JSON.stringify({version:${JSON.stringify(version)},node:process.version,core:true}));
     `);
-    const cleanEnv={...process.env,PATH:'',TOKENFOLD_BINARY_PATH:join(temp,'must-not-run.exe')};
+    const cleanEnv={...process.env,PATH:'',TOKENFOLD_BINARY_PATH:join(temp,'must-not-run.exe'),
+      TOKENFOLD_DATA_DIR:join(temp,'data'),TOKENFOLD_CONFIG_DIR:join(temp,'config'),TOKENFOLD_SDK_OFF:'0'};
     const output=execFileSync(process.execPath,[script],{cwd:install,env:cleanEnv,encoding:'utf8'});
     assert.equal(JSON.parse(output).core,true);
     copyFileSync(join(root,'examples/sdk_fit.mjs'),join(install,'example.mjs'));
@@ -64,8 +66,14 @@ test('fresh packed install outside checkout: native Core, fake worker, missing a
     for (const name of ['quickstart.mjs','openai_payload.json','api_response.json']) {
       copyFileSync(join(root,'examples',name),join(install,name));
     }
-    const quickstart=execFileSync(process.execPath,['quickstart.mjs'],{cwd:install,env:{...cleanEnv,TOKENFOLD_BINARY_PATH:process.env.TOKENFOLD_TEST_BINARY},encoding:'utf8'});
-    assert.match(quickstart,/== explicit TOON ==/);
+    const quickstart=execFileSync(process.execPath,['quickstart.mjs'],{cwd:install,env:cleanEnv,encoding:'utf8'});
+    assert.match(quickstart,/== explicit folded ==/);
+    const installedPackage=join(install,'node_modules/tokenfold');
+    const launcher=join(installedPackage,'bin/tokenfold.js');
+    const cli=execFileSync(process.execPath,[launcher,'--version'],{
+      cwd:install,env:{...cleanEnv,TOKENFOLD_BINARY_PATH:process.env.TOKENFOLD_TEST_BINARY},encoding:'utf8',
+    });
+    assert.equal(cli.trim(),`tokenfold ${version}`);
     // Exercise the wire fixtures against the installed addon, not the checkout copy.
     const suites=['fit.test.mjs','native.test.mjs','parity.test.mjs','sdk-prepare-wire.test.mjs'];
     for (const name of suites) {
@@ -80,13 +88,18 @@ test('fresh packed install outside checkout: native Core, fake worker, missing a
     copyFileSync(join(facade,'test/fit-types.ts'),join(install,'fit-types.ts'));
     execFileSync(process.execPath,[join(facade,'node_modules/typescript/bin/tsc'),'--noEmit','--strict','--target','ES2022','--lib','ES2024','--module','NodeNext','--moduleResolution','NodeNext','--typeRoots',join(facade,'node_modules/@types'),'fit-types.ts'],{cwd:install,stdio:'pipe'});
     const addon=join(install,'node_modules/@tokenfold',`native-${platform}`,'tokenfold.node');
+    const missingCheck=`
+      import assert from 'node:assert/strict';
+      for(const specifier of ['tokenfold','tokenfold/lowlevel']){
+        await assert.rejects(import(specifier), error => error.constructor === Error && /no CLI fallback/.test(error.message));
+      }
+    `;
     renameSync(addon,addon+'.held');
-    const missing=execFileSync(process.execPath,['--input-type=module','-e',`import assert from 'node:assert/strict';import {fit,InstallationError} from 'tokenfold';await assert.rejects(fit('text',{targetTokens:10}),InstallationError);console.log('missing addon rejected')`],{cwd:install,env:cleanEnv,encoding:'utf8'});
-    assert.match(missing,/missing addon rejected/);
+    execFileSync(process.execPath,['--input-type=module','-e',missingCheck],{cwd:install,env:cleanEnv});
     renameSync(addon+'.held',addon);
     const installedManifest=join(install,'node_modules/tokenfold/package.json');
     const mismatch=JSON.parse(readFileSync(installedManifest));mismatch.version='0.0.0';writeFileSync(installedManifest,JSON.stringify(mismatch));
-    execFileSync(process.execPath,['--input-type=module','-e',`import assert from 'node:assert/strict';import {fit,InstallationError} from 'tokenfold';await assert.rejects(fit('text',{targetTokens:10}),InstallationError);`],{cwd:install,env:cleanEnv,encoding:'utf8'});
+    execFileSync(process.execPath,['--input-type=module','-e',missingCheck],{cwd:install,env:cleanEnv});
     console.log(`installed artifact receipts ${JSON.stringify({sdk:sdkPack.integrity,native:nativePack.integrity,...JSON.parse(output)})}`);
   } finally { rmSync(temp,{recursive:true,force:true}); }
 });

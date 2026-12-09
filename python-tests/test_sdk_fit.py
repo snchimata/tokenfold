@@ -1,7 +1,7 @@
 """Replacement SDK contracts, exercised against an installed wheel."""
 import json
 import pytest
-import tokenfold as tf
+from tokenfold import _legacy as tf
 
 
 def test_native_fit_and_immutable_receipt():

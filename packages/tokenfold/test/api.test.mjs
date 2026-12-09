@@ -21,11 +21,11 @@ const testBinary = process.env.TOKENFOLD_TEST_BINARY;
 if (!testBinary) throw new Error("TOKENFOLD_TEST_BINARY must point to a tokenfold binary");
 process.env.TOKENFOLD_BINARY_PATH = testBinary;
 
-test("advertised quickstart runs through the checkout CLI fallback", () => {
+test("advertised quickstart runs through the native SDK", () => {
   const output = execFileSync(process.execPath, [path.join(import.meta.dirname, "../../../examples/quickstart.mjs")], { encoding: "utf8" });
   assert.match(output, /== OpenAI request ==/);
   assert.match(output, /== generic JSON preview ==/);
-  assert.match(output, /== explicit TOON ==/);
+  assert.match(output, /== explicit folded ==/);
 });
 
 test("versioned reader retains archived receipts and refuses unsupported shapes", async () => {

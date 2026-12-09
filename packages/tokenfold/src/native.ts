@@ -1,7 +1,6 @@
 import { createRequire } from 'node:module';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { InstallationError } from './errors.js';
 
 export interface NativeCancellation { cancel(): void; cancelPreparation(): boolean; readonly started: boolean }
 export interface NativeFit {
@@ -56,6 +55,6 @@ export function native(): Addon {
     addon = loaded;
     return loaded;
   } catch {
-    throw new InstallationError(`Install tokenfold with its matching @tokenfold/native-${platform} optional package on a supported Node >=22 platform; no CLI fallback is used.`);
+    throw new Error(`Install tokenfold with its matching @tokenfold/native-${platform} optional package on a supported Node >=22 platform; no CLI fallback is used.`);
   }
 }

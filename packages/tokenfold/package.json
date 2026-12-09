@@ -37,9 +37,9 @@
       "import": "./dist/index.js"
     },
     "./package.json": "./package.json",
-    "./cli": {
-      "types": "./dist/cli.d.ts",
-      "import": "./dist/cli.js"
+    "./lowlevel": {
+      "types": "./dist/lowlevel.d.ts",
+      "import": "./dist/lowlevel.js"
     }
   },
   "files": [

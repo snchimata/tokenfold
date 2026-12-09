@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from tokenfold import lowlevel as tokenfold
+from tokenfold import _legacy_lowlevel as tokenfold
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 README = REPO_ROOT / "README.md"

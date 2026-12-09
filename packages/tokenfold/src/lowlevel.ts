@@ -8,6 +8,8 @@ import type { CompressionReport } from './cli.js';
 export type Encoding = 'o200k_base' | 'cl100k_base';
 export type { CompressionReport, TokenCount };
 
+native();
+
 export function detect(textOrBytes: string | Uint8Array): string {
   try { return nativeDetect(textOrBytes); }
   catch (error) {

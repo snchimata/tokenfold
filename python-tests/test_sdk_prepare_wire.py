@@ -1,4 +1,4 @@
-"""Exercise the internal native 0.7 prepare entry point without changing 0.6 APIs."""
+"""Check public SDK exports and the native byte-level wire contract."""
 
 import json
 from pathlib import Path
@@ -7,10 +7,19 @@ import tokenfold
 from tokenfold import _native
 
 
-def test_private_prepare_uses_the_shared_wire_fixtures():
+def test_public_root_uses_the_staged_sdk():
+    for name in ("prepare", "prepare_request", "restore", "retrieve_tool", "stats", "wrap", "Tokenfold"):
+        assert callable(getattr(tokenfold, name)), name
+    for name in ("fit", "Data", "Context", "Receipt", "EncodingCounter", "InstallationError"):
+        assert not hasattr(tokenfold, name), name
+    from tokenfold import lowlevel
+    assert lowlevel.detect(b"\x00\xff") == "binary"
+    assert not hasattr(lowlevel, "compress")
+    assert tokenfold.prepare({"answer": 42}).output == '{"answer":42}'
+
+
+def test_native_prepare_uses_the_shared_wire_fixtures():
     path = Path(__file__).resolve().parents[1] / "tests/fixtures/sdk-prepare"
-    assert not hasattr(tokenfold, "prepare")
-    assert not hasattr(tokenfold, "prepare_request")
     fixtures = [fixture for name in ("lossless.json", "modes.json", "requests.json")
                 for fixture in json.loads((path / name).read_text(encoding="utf-8"))]
     for fixture in fixtures:
@@ -53,9 +62,8 @@ def test_private_custom_count_transcripts():
         assert reply["receipt"]["budget"] is None
 
 
-def test_private_restore_wire_fixtures():
+def test_native_restore_wire_fixtures():
     path = Path(__file__).resolve().parents[1] / "tests/fixtures/sdk-prepare/restore.json"
-    assert not hasattr(tokenfold, "restore")
     for fixture in json.loads(path.read_text(encoding="utf-8")):
         actual = json.loads(_native._sdk_restore_json(json.dumps(fixture["call"])))
         assert actual == fixture["expected"], fixture["name"]
@@ -69,12 +77,13 @@ def test_private_restore_refuses_oversized_expansion_without_output():
     assert actual["error"]["class"] == "refused_error"
 
 
-def test_private_retrieval_tool_definitions_match_wire_fixtures():
+def test_public_and_native_retrieval_tool_definitions_match_wire_fixtures():
     path = Path(__file__).resolve().parents[1] / "tests/fixtures/sdk-prepare/retrieval-tools.json"
-    assert not hasattr(tokenfold, "retrieve_tool")
     for fixture in json.loads(path.read_text(encoding="utf-8")):
         definition = _native._sdk_retrieve_tool_json(fixture["protocol"])
         assert (json.loads(definition) if definition is not None else None) == fixture["expected"]
+        if definition is not None:
+            assert tokenfold.retrieve_tool(fixture["protocol"]) == fixture["expected"]
 
 
 def test_composed_native_client_counts_stepped_results_and_closes():

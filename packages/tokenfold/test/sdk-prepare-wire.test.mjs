@@ -9,6 +9,19 @@ import { native } from '../dist/native.js';
 
 const fixtureRoot = new URL('../../../tests/fixtures/sdk-prepare/', import.meta.url);
 
+test('public root exposes the new in-process SDK, not the old CLI or fit API', async () => {
+  for (const name of ['prepare', 'prepareRequest', 'restore', 'retrieveTool', 'stats', 'Tokenfold']) {
+    assert.equal(typeof tf[name], 'function', name);
+  }
+  for (const name of ['fit', 'Receipt', 'EncodingCounter', 'InstallationError']) {
+    assert.equal(name in tf, false, name);
+  }
+  await assert.rejects(import('tokenfold/cli'), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
+  const lowlevel = await import('tokenfold/lowlevel');
+  assert.equal(lowlevel.detect(Uint8Array.of(0, 255)), 'binary');
+  assert.equal((await tf.prepare({ answer: 42 })).output, '{"answer":42}');
+});
+
 function withoutUnitTiming(reply) {
   for (const unit of reply.receipt.units ?? []) {
     assert.ok(Number.isSafeInteger(unit.elapsed_micros));
@@ -28,8 +41,6 @@ from tokenfold import _native
 print(json.dumps([json.loads((_native._sdk_prepare_request_json if is_request else _native._sdk_prepare_json)(wire))
                   for is_request, wire in json.load(sys.stdin)]))
 `], { input: JSON.stringify(callInputs), encoding: 'utf8' })) : undefined;
-  assert.equal('prepare' in tf, false);
-  assert.equal('prepareRequest' in tf, false);
   const addon = native();
   for (const [index, fixture] of fixtures.entries()) {
     const [isRequest, wire] = callInputs[index];
@@ -74,7 +85,6 @@ test('private custom counting follows the shared text and request transcripts', 
 
 test('private restore follows the shared wire fixtures', async () => {
   const fixtures = JSON.parse(readFileSync(new URL('restore.json', fixtureRoot), 'utf8'));
-  assert.equal('restore' in tf, false);
   for (const { name, call, expected } of fixtures) {
     assert.deepEqual(JSON.parse(await native()._sdkRestoreJson(JSON.stringify(call))), expected, name);
   }
@@ -89,7 +99,6 @@ test('private restore refuses oversized expansion without output', async () => {
 });
 
 test('private retrieval tool definitions match shared wire fixtures', () => {
-  assert.equal('retrieveTool' in tf, false);
   for (const {protocol, expected} of JSON.parse(readFileSync(new URL('retrieval-tools.json', fixtureRoot), 'utf8'))) {
     const definition = native()._sdkRetrieveToolJson(protocol);
     assert.deepEqual(definition == null ? null : JSON.parse(definition), expected, protocol);

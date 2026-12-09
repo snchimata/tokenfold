@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-import tokenfold
+from tokenfold import InputError, lowlevel as tokenfold
 
 CORPUS = (
     Path(__file__).resolve().parents[1]
@@ -29,5 +29,5 @@ def test_detect_agrees_for_text_and_bytes_on_the_labelled_corpus():
 def test_detect_rejects_ambiguous_inputs_instead_of_guessing():
     assert tokenfold.detect(b"\x00\xff") == "binary"
     for invalid in (None, [0, 1], bytearray(b"{}"), "\ud800"):
-        with pytest.raises(tokenfold.InvalidInputError):
+        with pytest.raises(InputError):
             tokenfold.detect(invalid)

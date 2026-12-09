@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
-import * as tf from '../dist/index.js';
+import * as tf from '../dist/_legacy.js';
 import { native } from '../dist/native.js';
 import { runtimeFixture, waitFor, context } from './runtime-fixture.mjs';
 
