@@ -10,11 +10,32 @@ import * as sdk from '../dist/sdk.js';
 import { native } from '../dist/native.js';
 import { InputError, Tokenfold, UnavailableError, prepare } from '../dist/sdk.js';
 
+test('provider role policy and size thresholds are explicit and scoped', async () => {
+  const value = { items: Array.from({length: 12}, (_, id) => ({id, status:'ready'})) };
+  const source = JSON.stringify(value, null, 2);
+  const roles = ['system', 'user', 'assistant', 'user'];
+  const body = {model:'gpt-4o', messages:roles.map(role => ({role, content:source}))};
+  const tf = new Tokenfold({policy:{compressSystem:true, compressUserMessages:true}});
+  try {
+    assert.equal((await tf.prepare(source)).kind, 'json');
+    await assert.rejects(tf.prepare(source, {policy:{compressSystem:false}}), {code:'bad_option'});
+    const result = await tf.prepareRequest(body, {protocol:'openai_chat', policy:{frozenPrefixMessages:1}});
+    assert.equal(result.changed, true, result.reason);
+    assert.deepEqual(result.output.messages.map(m => m.role), roles);
+    assert.deepEqual(result.output.messages.map(m => m.content !== source), [false, true, false, false]);
+    assert.deepEqual(JSON.parse(result.output.messages[1].content), value);
+    assert.equal(body.messages[1].content, source);
+    const guarded = await tf.prepareRequest(body, {protocol:'openai_chat', policy:{minUnitTokens:100_000}});
+    assert.equal(guarded.output, body);
+  } finally { tf.close(); }
+});
+
 test('fromConfig discovers project config without granting storage authority', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tokenfold-sdk-config-'));
   const module = new URL('../dist/index.js', import.meta.url).href;
   const child = `
 import assert from 'node:assert/strict';
+import {writeFileSync} from 'node:fs';
 const { Tokenfold } = await import(process.argv[1]);
 const source = '{ "items" : [ 1, 2, 3, 4, 5 ] }';
 const plain = new Tokenfold();
@@ -31,6 +52,16 @@ assert.throws(() => Tokenfold.fromConfig(null, {fidelity:'reversible'}), {code:'
 const overridden = Tokenfold.fromConfig(null, {targetTokens:100});
 assert.equal((await overridden.prepare(source, {requireTarget:true, model:'gpt-4o'})).output, source);
 overridden.close();
+writeFileSync('.tokenfoldrc', '[policy]\\ncompress_system = true\\n');
+const body = { model:'gpt-4o', messages:[{role:'system', content:source},{role:'user', content:source}] };
+const discovered = Tokenfold.fromConfig();
+assert.equal((await discovered.prepareRequest(body, {protocol:'openai_chat'})).output, body);
+discovered.close();
+const trusted = Tokenfold.fromConfig('.tokenfoldrc');
+const edited = await trusted.prepareRequest(body, {protocol:'openai_chat'});
+assert.equal(edited.output.messages[0].content, '{"items":[1,2,3,4,5]}');
+assert.equal(edited.output.messages[1].content, source);
+trusted.close();
 `;
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('TOKENFOLD_')));
   env.TOKENFOLD_CONFIG_DIR = join(dir, 'empty-global');

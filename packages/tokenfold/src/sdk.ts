@@ -23,6 +23,14 @@ export interface Policy {
   deadlineMs?: number;
   keepRatio?: number;
   frozenPrefixMessages?: number;
+  /** Only changes eligible earlier user text in prepareRequest. */
+  compressUserMessages?: boolean;
+  /** Only changes eligible system text in prepareRequest. */
+  compressSystem?: boolean;
+  minUnitTokens?: number;
+  minLossyTokens?: number;
+  minItems?: number;
+  shellLossyMinChars?: number;
 }
 export interface PrepareOptions {
   mode?: Mode;
@@ -187,6 +195,9 @@ function nativeOptions(options: Record<string, unknown>) {
   if (Object.hasOwn(options, 'policy')) {
     options.policy = rename(optionObject(options.policy), {
       deadlineMs: 'deadline_ms', keepRatio: 'keep_ratio', frozenPrefixMessages: 'frozen_prefix_messages',
+      compressUserMessages: 'compress_user_messages', compressSystem: 'compress_system',
+      minUnitTokens: 'min_unit_tokens', minLossyTokens: 'min_lossy_tokens', minItems: 'min_items',
+      shellLossyMinChars: 'shell_lossy_min_chars',
     });
   }
   return rename(options, {

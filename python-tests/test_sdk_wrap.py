@@ -73,7 +73,7 @@ class TestProviderWrappers(unittest.TestCase):
             self.assertNotIn("tools", sent)
 
     def test_sync_wrap_shares_unchanged_objects_and_does_not_patch_source(self):
-        source, tf = SyncChat(), Tokenfold()
+        source, tf = SyncChat(), Tokenfold(policy={"compress_user_messages": True, "compress_system": True})
         wrapped = tf.wrap(source)
         self.assertIs(type(wrapped), type(source))
         args = chat_args()
@@ -181,6 +181,9 @@ class TestProviderWrappers(unittest.TestCase):
         tf, source = Tokenfold(), SyncChat()
         with self.assertRaises(InputError) as exc:
             tf.wrap(source, target_tokens=1)
+        self.assertEqual(exc.exception.code, "bad_option")
+        with self.assertRaises(InputError) as exc:
+            tf.wrap(source, policy={"compress_user_messages": False})
         self.assertEqual(exc.exception.code, "bad_option")
         with self.assertRaises(UnavailableError):
             tf.wrap(source, fidelity="reversible")

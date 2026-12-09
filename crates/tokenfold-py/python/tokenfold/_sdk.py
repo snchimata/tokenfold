@@ -42,6 +42,12 @@ class Policy(TypedDict, total=False):
     deadline_ms: int
     keep_ratio: float
     frozen_prefix_messages: int
+    compress_user_messages: bool
+    compress_system: bool
+    min_unit_tokens: int
+    min_lossy_tokens: int
+    min_items: int
+    shell_lossy_min_chars: int
 
 
 class _ReceiptOptions(TypedDict, total=False):

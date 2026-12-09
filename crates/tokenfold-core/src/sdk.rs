@@ -67,14 +67,29 @@ enum Format {
 struct PreparePolicy {
     deadline_ms: Option<u64>,
     keep_ratio: Option<f64>,
-    frozen_prefix_messages: usize,
+    #[serde(deserialize_with = "present")]
+    compress_user_messages: Option<bool>,
+    #[serde(deserialize_with = "present")]
+    compress_system: Option<bool>,
+    #[serde(deserialize_with = "present")]
+    frozen_prefix_messages: Option<usize>,
+    min_unit_tokens: usize,
+    min_lossy_tokens: usize,
+    min_items: usize,
+    shell_lossy_min_chars: usize,
+}
+
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    value: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(value).map(Some)
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct PrepareOptions {
     mode: SupportMode,
-    #[serde(deserialize_with = "present_format")]
+    #[serde(deserialize_with = "present")]
     format: Option<Format>,
     #[serde(deserialize_with = "present_query")]
     query: Option<Option<String>>,
@@ -88,10 +103,6 @@ struct PrepareOptions {
     disable: Vec<String>,
     preserve_patterns: Vec<String>,
     policy: PreparePolicy,
-}
-
-fn present_format<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Format>, D::Error> {
-    Format::deserialize(value).map(Some)
 }
 
 fn present_query<'de, D: serde::Deserializer<'de>>(
@@ -243,14 +254,36 @@ fn prepare_policy(
     if options.fidelity == Fidelity::Reversible && store.is_none() {
         return Err(ErrorData::new(Code::NeedsStore));
     }
+    let settings = &options.policy;
+    let frozen_prefix_messages = settings.frozen_prefix_messages.unwrap_or_default();
+    let thresholds = crate::budget::SizeThresholds {
+        min_unit_tokens: settings.min_unit_tokens,
+        min_lossy_tokens: settings.min_lossy_tokens,
+        min_items: settings.min_items,
+        shell_lossy_min_chars: settings.shell_lossy_min_chars,
+    };
+    if [
+        frozen_prefix_messages,
+        thresholds.min_unit_tokens,
+        thresholds.min_lossy_tokens,
+        thresholds.min_items,
+        thresholds.shell_lossy_min_chars,
+    ]
+    .into_iter()
+    .any(|value| value as u64 > crate::fit::MAX_SAFE_INTEGER)
+    {
+        return Err(ErrorData::new(Code::BadOption));
+    }
     let mut builder = CompressionPolicy::builder()
         .fidelity(options.fidelity)
         .allow_unrecoverable(options.allow_unrecoverable)
         .representation(options.representation)
         .role_policy(crate::budget::RolePolicy {
-            frozen_prefix_messages: options.policy.frozen_prefix_messages,
-            ..Default::default()
+            compress_user_messages: settings.compress_user_messages.unwrap_or_default(),
+            compress_system: settings.compress_system.unwrap_or_default(),
+            frozen_prefix_messages,
         })
+        .thresholds(thresholds)
         .require_target(options.require_target)
         .preview(mode == SupportMode::Observe);
     if let Some(target) = options.target_tokens {
@@ -258,9 +291,6 @@ fn prepare_policy(
             return Err(ErrorData::new(Code::BadOption));
         }
         builder = builder.target_tokens(target);
-    }
-    if options.policy.frozen_prefix_messages as u64 > crate::fit::MAX_SAFE_INTEGER {
-        return Err(ErrorData::new(Code::BadOption));
     }
     if let Some(deadline) = options.policy.deadline_ms {
         builder = builder.deadline_ms(deadline);
@@ -393,6 +423,12 @@ fn prepare(
         options,
         store,
     } = call;
+    if options.policy.compress_system.is_some()
+        || options.policy.compress_user_messages.is_some()
+        || options.policy.frozen_prefix_messages.is_some()
+    {
+        return Err(ErrorData::new(Code::BadOption));
+    }
     let (mode, off) = effective_mode(options.mode);
     let store = match client {
         Some(client) => client.store.clone(),

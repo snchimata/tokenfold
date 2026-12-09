@@ -14,6 +14,59 @@ from tokenfold._sdk import BudgetError, InputError, Tokenfold, UnavailableError,
 
 
 class TestSdkFacade(unittest.TestCase):
+    def test_role_policy_only_changes_opted_in_request_parts(self):
+        source = json.dumps({"items": [{"id": i, "status": "ready"} for i in range(12)]}, indent=2)
+        roles = ["system", "user", "assistant", "user"]
+        body = {"model": "gpt-4o", "messages": [{"role": role, "content": source} for role in roles]}
+        with tokenfold.Tokenfold(policy={"compress_system": True, "compress_user_messages": True}) as tf:
+            self.assertEqual(tf.prepare(source).kind, "json")
+            with self.assertRaises(InputError) as bad:
+                tf.prepare(source, policy={"compress_system": False})
+            self.assertEqual(bad.exception.code, "bad_option")
+            result = tf.prepare_request(body, protocol="openai_chat",
+                                        policy={"frozen_prefix_messages": 1})
+            self.assertTrue(result.changed, result.reason)
+            messages = result.output["messages"]
+            self.assertEqual([m["role"] for m in messages], roles)
+            self.assertEqual([m["content"] != source for m in messages], [False, True, False, False])
+            self.assertEqual(json.loads(messages[1]["content"]), json.loads(source))
+            self.assertEqual(body["messages"][1]["content"], source)
+            guarded = tf.prepare_request(body, protocol="openai_chat",
+                                         policy={"min_unit_tokens": 100_000})
+            self.assertIs(guarded.output, body)
+
+    def test_config_reads_size_thresholds_and_trusted_role_defaults(self):
+        source = '{ "items" : [ 1, 2, 3, 4, 5 ] }'
+        with TemporaryDirectory() as root:
+            config = Path(root, "tokenfold.toml")
+            config.write_text("[policy]\nmin_unit_tokens = 100000\ncompress_system = true\n",
+                              encoding="utf-8")
+            with tokenfold.Tokenfold.from_config(config) as tf:
+                self.assertEqual(tf.prepare(source, format="json").output, source)
+                body = {"model": "gpt-4o", "messages": [
+                    {"role": "system", "content": source},
+                    {"role": "user", "content": source},
+                ]}
+                outcome = tf.prepare_request(body, protocol="openai_chat",
+                                             policy={"min_unit_tokens": 0})
+                messages = outcome.output["messages"]
+                self.assertNotEqual(messages[0]["content"], source)
+                self.assertEqual(json.loads(messages[0]["content"]), json.loads(source))
+                self.assertEqual(messages[1]["content"], source)
+
+    def test_size_thresholds_block_pruning_without_disabling_lossless_minification(self):
+        rows = [{"id": i, "detail": f"fixture row {i} " * 36} for i in range(20)]
+        source = json.dumps({"rows": rows}, indent=2)
+        with tokenfold.Tokenfold(fidelity="lossy", allow_unrecoverable=True,
+                                policy={"keep_ratio": 0.2}) as tf:
+            pruned = tf.prepare(source)
+            self.assertLess(len(json.loads(pruned.output)["rows"]), len(rows))
+            for gate in ({"min_lossy_tokens": 100_000}, {"min_items": len(rows) + 1}):
+                with self.subTest(gate=gate):
+                    kept = tf.prepare(source, policy=gate)
+                    self.assertTrue(kept.changed)
+                    self.assertEqual(json.loads(kept.output)["rows"], rows)
+
     def test_from_config_is_opt_in_and_keeps_compressor_restrictions(self):
         source = '{ "items" : [ 1, 2, 3, 4, 5 ] }'
         with TemporaryDirectory() as root:

@@ -92,6 +92,32 @@ fn config_defaults(
     {
         policy.insert("keep_ratio".into(), keep_ratio.into());
     }
+    let sizes = cfg.policy.thresholds;
+    for (key, size) in [
+        ("min_unit_tokens", sizes.min_unit_tokens),
+        ("min_lossy_tokens", sizes.min_lossy_tokens),
+        ("min_items", sizes.min_items),
+        ("shell_lossy_min_chars", sizes.shell_lossy_min_chars),
+    ] {
+        if size != 0 {
+            policy.insert(key.into(), size.into());
+        }
+    }
+    if !project {
+        let roles = cfg.policy.role_policy;
+        if roles.compress_system {
+            policy.insert("compress_system".into(), true.into());
+        }
+        if roles.compress_user_messages {
+            policy.insert("compress_user_messages".into(), true.into());
+        }
+        if roles.frozen_prefix_messages != 0 {
+            policy.insert(
+                "frozen_prefix_messages".into(),
+                roles.frozen_prefix_messages.into(),
+            );
+        }
+    }
     if !policy.is_empty() {
         defaults.insert("policy".into(), Value::Object(policy));
     }
@@ -351,6 +377,14 @@ impl SdkClient {
             let mut defaults = self.defaults.clone();
             let wrapper = matches!(kind, CallKind::Wrapper);
             let provider = wrapper || matches!(kind, CallKind::Provider);
+            let role_opts = |key: &str| {
+                (!matches!(kind, CallKind::Provider)
+                    && matches!(key, "compress_system" | "compress_user_messages"))
+                    || (!provider && key == "frozen_prefix_messages")
+            };
+            if let Some(Value::Object(policy)) = defaults.get_mut("policy") {
+                policy.retain(|key, _| !role_opts(key));
+            }
             if provider {
                 defaults.remove("format");
                 defaults.remove("query");
@@ -373,6 +407,11 @@ impl SdkClient {
                     {
                         return Err(bad());
                     }
+                }
+                if let Some(Value::Object(policy)) = options.get("policy")
+                    && policy.keys().any(|key| role_opts(key))
+                {
+                    return Err(bad());
                 }
                 merge_defaults(&mut defaults, options);
             }

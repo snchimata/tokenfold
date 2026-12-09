@@ -24,10 +24,20 @@ Regular SDK calls and client constructors do not read a config file. Use
 in to the CLI's config discovery, or pass an explicit TOML path. The SDK reads
 the default token target, compressor restrictions, and the supported
 `auto`, `json` and `text` formats (also `plain_text`). It reads the policy
-deadline and, from trusted config, the keep ratio and savings profile.
+deadline and size thresholds. Only trusted config can set the keep ratio,
+savings profile, or provider role defaults.
 Per-call options override client defaults, which override file defaults.
 Compressor allowlists and disables from config remain restrictions. Config
 does not enable storage or authorize a change in fidelity.
+
+For direct provider preparation, `policy.compress_system` and
+`policy.compress_user_messages` opt eligible system or earlier user text
+into lossless preparation. Assistant text, the latest user message, and
+items protected by `policy.frozen_prefix_messages` remain unchanged. These
+role opt-ins cannot be passed to standalone `prepare` or to `wrap`; defaults
+are ignored there. In Node use `compressSystem`, `compressUserMessages`,
+and `frozenPrefixMessages`. Wrapper preparation continues to touch only
+eligible tool results.
 
 A required budget needs an exact local count of the prepared scope. The SDK
 raises `BudgetError` if it cannot verify that limit; it does not return a payload
