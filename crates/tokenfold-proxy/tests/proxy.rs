@@ -10,6 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "../../../tests/fixtures/sdk-prepare/provider_parity.rs"]
+mod provider_parity;
+
 use tiny_http::{Header, Response, StatusCode};
 use tokenfold_core::measurement::{
     CompletionState, MeasurementEvent, ModelResolution, UsageDisposition, opaque_id,
@@ -1446,6 +1449,52 @@ fn compress_route_matches_the_lossless_sdk_goldens_and_receipts() {
         let result: serde_json::Value = serde_json::from_str(&body_text(reply)).unwrap();
         assert_eq!(result["content"], oracle["output"], "{label}");
         assert_eq!(result["report"], oracle["receipt"], "{label}");
+    }
+}
+
+#[test]
+fn compress_route_explicit_provider_formats_match_sdk_unit_goldens() {
+    let fixtures: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/sdk-prepare/requests.json"
+    ))
+    .unwrap();
+    let config = unique_temp_path("provider_parity_config");
+    let proxy = ProxyProcess::start_with_env(
+        "http://127.0.0.1:1",
+        &[],
+        &[("TOKENFOLD_CONFIG_DIR", config.to_str().unwrap())],
+    );
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    for fixture in fixtures {
+        let call = &fixture["call"];
+        let label = fixture["name"].as_str().unwrap();
+        let oracle: serde_json::Value = serde_json::from_str(
+            &tokenfold_adapters::sdk::prepare_request_json(&call.to_string()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(oracle["output"], fixture["expected"]["output"], "{label}");
+        let args = serde_json::json!({
+            "content": call["request"],
+            "format": provider_parity::format(call),
+            "fidelity": "lossless"
+        });
+        let response = client
+            .post(proxy.url("/v1/compress"))
+            .header("Content-Type", "application/json")
+            .send(args.to_string().as_bytes())
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert_eq!(response.status(), 200, "{label}");
+        let digest = response.headers()["x-tokenfold-feature-digest"].clone();
+        let result: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+        assert_eq!(result["content"], oracle["output"], "{label}: HTTP bytes");
+        provider_parity::assert_receipt(&result["report"], &oracle["receipt"], label);
+        assert_eq!(
+            digest.to_str().unwrap(),
+            result["report"]["feature_digest"].as_str().unwrap()
+        );
     }
 }
 

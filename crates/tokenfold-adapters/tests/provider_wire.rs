@@ -1136,6 +1136,44 @@ fn shared_provider_goldens_match_the_direct_adapter_and_native_receipt_units() {
 }
 
 #[test]
+fn explicit_lossless_local_provider_keeps_mandatory_masking_and_unsafe_number_bytes() {
+    let fixtures: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/sdk-prepare/requests.json"
+    ))
+    .unwrap();
+    let canary = format!("ghp_{}", "Ab3".repeat(12));
+    let raw = fixtures[0]["call"]["request"]
+        .as_str()
+        .unwrap()
+        .replace("Keep  this", &canary)
+        .replace("[ 1, 2, 3, 4, 5 ]", "[ 18446744073709551616 ]");
+    let input = tokenfold_core::CompressionInput::openai_json(raw.as_bytes().to_vec());
+    let policy = CompressionPolicy::builder()
+        .fidelity(tokenfold_core::Fidelity::Lossless)
+        .representation(Representation::Json)
+        .build()
+        .unwrap();
+    let result = tokenfold_adapters::observation::compress_local(input, &policy, "cli").unwrap();
+    let text = std::str::from_utf8(&result.bytes).unwrap();
+    let (before, after) = raw.split_once(&canary).unwrap();
+    assert!(text.starts_with(before) && text.ends_with(after));
+    assert!(!text.contains(&canary));
+    assert!(
+        !serde_json::to_string(&result.report)
+            .unwrap()
+            .contains(&canary)
+    );
+    assert!(
+        result
+            .report
+            .transforms
+            .iter()
+            .any(|stage| stage.id == "secret_redaction"
+                && stage.status == tokenfold_core::report::TransformStatus::Applied)
+    );
+}
+
+#[test]
 fn native_prepare_request_validates_shape_and_admits_only_exact_required_budgets() {
     let body = FIXTURES[0]
         .render(

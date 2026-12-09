@@ -1832,18 +1832,33 @@ fn gain_reports_realized_savings_from_the_ledger_within_the_since_window() {
         ledger_path.to_string_lossy().replace('\\', "/")
     ));
 
-    let out = Command::new(bin())
-        .args([
-            "compress",
-            &payload_path(),
-            "--format",
-            "openai",
-            "--config",
-        ])
+    // Provider savings are realized in eligible tool text, not envelope whitespace.
+    let fixtures: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/sdk-prepare/requests.json"
+    ))
+    .unwrap();
+    let fixture = &fixtures[0];
+    let mut child = Command::new(bin())
+        .args(["compress", "--format", "openai", "--config"])
         .arg(&config_path)
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(fixture["call"]["request"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
+    assert_eq!(
+        out.stdout,
+        fixture["expected"]["output"].as_str().unwrap().as_bytes()
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
 
     let out = Command::new(bin())
         .args(["gain", "--json", "--since", "30d", "--config"])
@@ -1858,6 +1873,7 @@ fn gain_reports_realized_savings_from_the_ledger_within_the_since_window() {
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(value["requests"], 1);
     assert!(value["saved_tokens"].as_u64().unwrap() > 0);
+    assert_eq!(value["saved_tokens"], receipt["saved_tokens"]);
 
     std::fs::remove_file(&config_path).ok();
     std::fs::remove_file(&ledger_path).ok();

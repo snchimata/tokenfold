@@ -1112,7 +1112,8 @@ fn plan_provider_call(
     })
 }
 
-fn stamp_provider_digest(report: &mut CompressionReport, protocol: &str) {
+#[doc(hidden)]
+pub fn stamp_provider_digest(report: &mut CompressionReport, protocol: &str) {
     let digest = serde_json::to_vec(&(
         "sdk-provider-feature-policy:1",
         protocol,

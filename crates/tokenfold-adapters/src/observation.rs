@@ -270,8 +270,8 @@ impl UnitReceipts {
     }
 }
 
-/// Local reporting surfaces opt in through trusted host policy. Keep the legacy pipeline
-/// for defaults and non-provider formats; this never enables an upstream route.
+/// Local reporting surfaces can declare a lossless provider format or opt in through
+/// trusted host policy. This never enables an upstream route.
 pub fn compress_local(
     input: CompressionInput,
     compression: &CompressionPolicy,
@@ -288,7 +288,13 @@ pub fn compress_local_in_session(
     session: Option<(&SessionLedger, &str)>,
 ) -> Result<CompressionOutput, TokenFoldError> {
     let roles = compression.role_policy;
+    let explicit_lossless_provider = compression.fidelity == Some(Fidelity::Lossless)
+        && matches!(
+            input.format,
+            InputFormat::OpenAiJson | InputFormat::AnthropicJson
+        );
     if session.is_none()
+        && !explicit_lossless_provider
         && !roles.compress_system
         && !roles.compress_user_messages
         && roles.frozen_prefix_messages == 0
@@ -301,7 +307,7 @@ pub fn compress_local_in_session(
     } else {
         input.format
     };
-    let format = match input_format {
+    let (format, protocol) = match input_format {
         InputFormat::OpenAiJson
             if std::str::from_utf8(&input.bytes)
                 .ok()
@@ -312,10 +318,10 @@ pub fn compress_local_in_session(
                 })
                 .is_some_and(|[messages, input]| messages.is_none() && input.is_some()) =>
         {
-            AdapterFormat::OpenAiResponses
+            (AdapterFormat::OpenAiResponses, "openai_responses")
         }
-        InputFormat::OpenAiJson => AdapterFormat::OpenAiChat,
-        InputFormat::AnthropicJson => AdapterFormat::AnthropicMessages,
+        InputFormat::OpenAiJson => (AdapterFormat::OpenAiChat, "openai_chat"),
+        InputFormat::AnthropicJson => (AdapterFormat::AnthropicMessages, "anthropic_messages"),
         _ => return tokenfold_core::compress(input, compression),
     };
     input.format = input_format;
@@ -325,6 +331,9 @@ pub fn compress_local_in_session(
         input_format,
     );
     let mut output = pipeline::provider_baseline(input, compression, start)?;
+    if explicit_lossless_provider {
+        tokenfold_core::sdk::stamp_provider_digest(&mut output.report, protocol);
+    }
     if output.report.bypass.is_some()
         || output.report.budget.as_ref().is_some_and(|budget| {
             // Estimates can still guide optional work without certifying the target.
@@ -348,6 +357,10 @@ pub fn compress_local_in_session(
     // publication gate must not record an observation that gate could still refuse.
     let session = session.filter(|_| !compression.require_target);
     let commits_session = session.is_some() && !unit_policy.is_preview();
+    let mut sdk_guards = explicit_lossless_provider.then_some(SdkTools {
+        guard_numbers: true,
+        ..Default::default()
+    });
     let (observation, candidate_tokens) = observe_since(
         format,
         &output.bytes,
@@ -363,7 +376,7 @@ pub fn compress_local_in_session(
             known_baseline: Some((&estimator, output.report.compressed_tokens)),
             parsed: None,
             gemini_model: None,
-            sdk: None,
+            sdk: sdk_guards.as_mut(),
             pin: None,
         },
     )?;
@@ -1303,6 +1316,7 @@ fn retrieve_choice_allows(format: AdapterFormat, wire: &Value) -> bool {
     }
 }
 
+#[derive(Default)]
 struct SdkTools<'a> {
     guard_numbers: bool,
     reversible: bool,

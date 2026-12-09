@@ -41,6 +41,12 @@ In `prepare`, use `format="auto"`, `"text"`, or a detector label such as
 it cannot rewrite embedded message content. Other detector hints are for
 string inputs.
 
+Lossless CLI, MCP and local HTTP calls that explicitly declare
+`openai_json` or `anthropic_json` use the same tool-result rules as SDK
+provider preparation. They still apply mandatory local redaction and report
+their own transport. This does not change automatic format selection or opt
+in to upstream forwarding.
+
 For direct provider preparation, `policy.compress_system` and
 `policy.compress_user_messages` opt eligible system or earlier user text
 into lossless preparation. Assistant text, the latest user message, and

@@ -4,6 +4,9 @@
 
 use serde_json::json;
 
+#[path = "../../../tests/fixtures/sdk-prepare/provider_parity.rs"]
+mod provider_parity;
+
 #[test]
 fn cli_and_mcp_preserve_patterns_warn_and_leave_matching_arrays_inline() {
     use std::{
@@ -425,6 +428,72 @@ fn cli_and_mcp_match_the_lossless_sdk_goldens_and_receipts() {
         let result = &reply["result"]["structuredContent"];
         assert_eq!(result["content"], oracle["output"], "{label}: MCP");
         assert_eq!(result["report"], oracle["receipt"], "{label}: MCP");
+    }
+}
+
+#[test]
+fn cli_and_mcp_explicit_provider_formats_match_sdk_unit_goldens() {
+    let fixtures: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/sdk-prepare/requests.json"
+    ))
+    .unwrap();
+    let config = unique_temp_path("provider_parity_config");
+    let config_env = ("TOKENFOLD_CONFIG_DIR", config.to_str().unwrap());
+    let mut requests = String::new();
+    let mut expected = Vec::new();
+    for (id, fixture) in fixtures.iter().enumerate() {
+        let call = &fixture["call"];
+        let label = fixture["name"].as_str().unwrap();
+        let text = call["request"].as_str().unwrap();
+        let format = provider_parity::format(call);
+        let oracle: serde_json::Value = serde_json::from_str(
+            &tokenfold_adapters::sdk::prepare_request_json(&call.to_string()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(oracle["output"], fixture["expected"]["output"], "{label}");
+
+        let mut cli = Command::new(bin())
+            .args(["compress", "--format", format, "--fidelity", "lossless"])
+            .env_remove("TOKENFOLD_CONFIG")
+            .env(config_env.0, config_env.1)
+            .env("TOKENFOLD_ANALYTICS_ENABLED", "false")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        cli.stdin
+            .take()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        let cli = cli.wait_with_output().unwrap();
+        assert!(cli.status.success(), "{label}: {:?}", cli.status);
+        assert_eq!(
+            String::from_utf8(cli.stdout).unwrap(),
+            oracle["output"].as_str().unwrap(),
+            "{label}: CLI bytes"
+        );
+        let report = serde_json::from_slice(&cli.stderr).unwrap();
+        provider_parity::assert_receipt(&report, &oracle["receipt"], label);
+
+        requests.push_str(
+            &json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+                "name":"tokenfold_compress",
+                "arguments":{"content":text,"format":format,"fidelity":"lossless"}
+            }})
+            .to_string(),
+        );
+        requests.push('\n');
+        expected.push((id, label, oracle));
+    }
+    let replies = run_mcp_with_env(&requests, &[config_env]);
+    assert_eq!(replies.len(), expected.len());
+    for (reply, (id, label, oracle)) in replies.iter().zip(expected) {
+        assert_eq!(reply["id"], id, "{label}");
+        let result = &reply["result"]["structuredContent"];
+        assert_eq!(result["content"], oracle["output"], "{label}: MCP bytes");
+        provider_parity::assert_receipt(&result["report"], &oracle["receipt"], label);
     }
 }
 
