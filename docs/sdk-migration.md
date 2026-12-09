@@ -31,6 +31,10 @@ Per-call options override client defaults, which override file defaults.
 Compressor allowlists and disables from config remain restrictions. Config
 does not enable storage or authorize a change in fidelity.
 
+By default, SDK provider calls use the bundled model registry. Naming a model
+in the request does not load local overrides. The explicit SDK `model` option
+can still select a trusted profile from the configured `models.toml`.
+
 In `prepare`, use `format="auto"`, `"text"`, or a detector label such as
 `"json"`, `"build_log"`, `"diff"`, or `"code:rust"`. Passing
 `"json_messages"` treats the input as JSON data, not a provider request:

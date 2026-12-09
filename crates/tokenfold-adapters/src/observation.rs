@@ -994,15 +994,17 @@ fn prepare_provider_request(
         } else {
             None
         };
-    let model = if timed {
-        let Some(model) = models::model_for_request_checked(model_format, payload, expired)
-            .map_err(|_| ProviderError::Internal)?
-        else {
-            return Ok(unavailable("deadline", None));
-        };
-        model
-    } else {
-        models::model_for_request(model_format, payload).map_err(|_| ProviderError::Internal)?
+    // A provider's wire model ID does not grant the SDK access to local config.
+    let use_overrides = !sdk_surface || policy.sdk_model().is_some();
+    let Some(model) = models::model_for_request_with(
+        model_format,
+        payload,
+        timed.then_some(expired),
+        use_overrides,
+    )
+    .map_err(|_| ProviderError::Internal)?
+    else {
+        return Ok(unavailable("deadline", None));
     };
     let reserve_target = if sdk_reserve {
         let Some(target) = model.and_then(|model| model.reserved_input_target(policy)) else {

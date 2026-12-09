@@ -139,16 +139,7 @@ pub fn model_for_request(
     format: InputFormat,
     body: &[u8],
 ) -> Result<Option<&'static ModelSpec>, TokenFoldError> {
-    let Some(provider) = request_provider(format) else {
-        return Ok(None);
-    };
-    if !body.trim_ascii_start().starts_with(b"{") {
-        return Ok(None);
-    }
-    let Ok(NamedModel { model: Some(name) }) = serde_json::from_slice(body) else {
-        return Ok(None);
-    };
-    model_for_id(provider, &name)
+    Ok(model_for_request_with(format, body, None::<fn() -> bool>, true)?.flatten())
 }
 
 fn request_provider(format: InputFormat) -> Option<ModelProvider> {
@@ -172,14 +163,43 @@ pub fn model_for_request_checked(
     body: &[u8],
     expired: impl FnMut() -> bool,
 ) -> Result<Option<Option<&'static ModelSpec>>, TokenFoldError> {
+    model_for_request_with(format, body, Some(expired), true)
+}
+
+/// An SDK request uses bundled limits unless local model overrides were explicitly requested.
+/// The outer option is absent only when the read is interrupted.
+#[doc(hidden)]
+pub fn model_for_request_with(
+    format: InputFormat,
+    body: &[u8],
+    expired: Option<impl FnMut() -> bool>,
+    use_overrides: bool,
+) -> Result<Option<Option<&'static ModelSpec>>, TokenFoldError> {
     let Some(provider) = request_provider(format) else {
         return Ok(Some(None));
     };
-    match crate::transforms::json::read_json_checked::<NamedModel>(body, expired) {
-        Ok(None) => Ok(None),
-        Ok(Some(NamedModel { model: Some(name) })) => model_for_id(provider, &name).map(Some),
-        _ => Ok(Some(None)),
-    }
+    let named = match expired {
+        Some(expired) => match crate::transforms::json::read_json_checked(body, expired) {
+            Ok(None) => return Ok(None),
+            Ok(named) => named,
+            Err(_) => None,
+        },
+        None if body.trim_ascii_start().starts_with(b"{") => serde_json::from_slice(body).ok(),
+        None => None,
+    };
+    let Some(NamedModel { model: Some(name) }) = named else {
+        return Ok(Some(None));
+    };
+    let registry = if use_overrides {
+        configured_registry()?
+    } else {
+        bundled_registry()?
+    };
+    Ok(Some(
+        registry
+            .get(&name)
+            .filter(|model| model.provider == provider),
+    ))
 }
 
 /// Resolve an exact model ID already selected by the caller's provider protocol.
@@ -211,14 +231,26 @@ pub fn prepare_forwarding_estimators() {
 
 fn configured_registry() -> Result<&'static ModelRegistry, TokenFoldError> {
     static REGISTRY: OnceLock<Result<ModelRegistry, String>> = OnceLock::new();
-    REGISTRY
+    cached_registry(&REGISTRY, || {
+        ModelRegistry::load(crate::paths::config_dir().as_deref())
+    })
+}
+
+fn bundled_registry() -> Result<&'static ModelRegistry, TokenFoldError> {
+    static REGISTRY: OnceLock<Result<ModelRegistry, String>> = OnceLock::new();
+    cached_registry(&REGISTRY, || ModelRegistry::load(None))
+}
+
+fn cached_registry(
+    registry: &'static OnceLock<Result<ModelRegistry, String>>,
+    load: impl FnOnce() -> Result<ModelRegistry, TokenFoldError>,
+) -> Result<&'static ModelRegistry, TokenFoldError> {
+    registry
         .get_or_init(|| {
-            ModelRegistry::load(crate::paths::config_dir().as_deref()).map_err(
-                |error| match error {
-                    TokenFoldError::ConfigError(message) => message,
-                    _ => error.to_string(),
-                },
-            )
+            load().map_err(|error| match error {
+                TokenFoldError::ConfigError(message) => message,
+                _ => error.to_string(),
+            })
         })
         .as_ref()
         .map_err(|message| TokenFoldError::ConfigError(message.clone()))

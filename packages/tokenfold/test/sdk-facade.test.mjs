@@ -10,6 +10,30 @@ import * as sdk from '../dist/sdk.js';
 import { native } from '../dist/native.js';
 import { InputError, Tokenfold, UnavailableError, prepare } from '../dist/sdk.js';
 
+test('default provider preparation ignores a broken configured model registry', () => {
+  const config = mkdtempSync(join(tmpdir(), 'tokenfold-sdk-model-isolation-'));
+  const script = `
+import assert from 'node:assert/strict';
+const { Tokenfold } = await import(process.argv[1]);
+const tf = new Tokenfold();
+const body = {model:'gpt-4o', messages:[{role:'user', content:'offline fixture'}]};
+const known = {protocol:'openai_chat', targetTokens:100, requireTarget:true};
+for (const policy of [undefined, {deadlineMs:2000}]) {
+  const q = await tf.prepareRequest(body, {...known, ...(policy && {policy})});
+  assert.equal(q.output, body);
+  assert.equal(q.exact, true);
+  assert.equal(q.budget_status, 'met');
+}
+await assert.rejects(tf.prepare('fixture',{model:'gpt-4o'}), {code:'bad_option'});
+tf.close();`;
+  try {
+    writeFileSync(join(config, 'models.toml'), 'fixture_invalid = [');
+    execFileSync(process.execPath, ['--input-type=module', '-e', script, new URL('../dist/index.js', import.meta.url).href],
+      { cwd:config, env:{...process.env, TOKENFOLD_CONFIG_DIR:config, TOKENFOLD_SDK_OFF:'0'}, timeout:20_000 });
+    assert.deepEqual(readdirSync(config), ['models.toml']);
+  } finally { rmSync(config, { recursive:true, force:true }); }
+});
+
 test('the SDK accepts detector format labels without guessing a protocol', async () => {
   assert.equal((await prepare('fixture log', {format:'build_log'})).kind, 'build_log');
   const code = 'fn main() { println!("fixture"); }';

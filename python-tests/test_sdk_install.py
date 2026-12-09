@@ -46,6 +46,63 @@ print(tokenfold.__file__)
     assert "crates/tokenfold-py/python" not in completed.stdout.replace("\\", "/")
 
 
+def test_default_installed_provider_calls_do_not_load_model_overrides(tmp_path):
+    config = tmp_path / "config"
+    config.mkdir()
+    invalid = config / "models.toml"
+    invalid.write_text("fixture_invalid = [", encoding="utf-8")
+    code = r'''
+import os, sys
+from types import SimpleNamespace
+
+def offline(event, args):
+    assert event not in {"socket.connect", "socket.getaddrinfo", "socket.bind", "subprocess.Popen", "os.system"}, event
+    if event == "open":
+        flags = args[2]
+        assert not flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND), event
+sys.addaudithook(offline)
+from tokenfold import InputError, Tokenfold
+
+source = '{ "rows" : [ 1, 2, 3, 4, 5 ] }'
+body = {"model": "gpt-4o", "messages": [
+    {"role": "user", "content": "offline fixture"},
+    {"role": "assistant", "tool_calls": [{"id": "one", "type": "function",
+                                         "function": {"name": "read", "arguments": "{}"}}]},
+    {"role": "tool", "tool_call_id": "one", "content": source},
+]}
+class Chat:
+    def __init__(self):
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.send))
+    def copy(self):
+        return Chat()
+    def send(self, **kwargs):
+        return kwargs
+
+with Tokenfold() as tf:
+    direct = tf.prepare_request(body, protocol="openai_chat")
+    assert direct.changed and direct.exact, direct.reason
+    assert direct.output["messages"][-1]["content"] == '{"rows":[1,2,3,4,5]}'
+    wrapped = tf.wrap(Chat()).chat.completions.create(**body)
+    assert wrapped["messages"][-1]["content"] == direct.output["messages"][-1]["content"]
+    assert body["messages"][-1]["content"] == source
+    try:
+        tf.prepare("fixture", model="gpt-4o")
+    except InputError as error:
+        assert error.code == "bad_option"
+        assert "models.toml" not in str(error)
+    else:
+        raise AssertionError("explicit model must still consult the configured registry")
+'''
+    env = {**os.environ, "TOKENFOLD_CONFIG_DIR": str(config), "TOKENFOLD_DATA_DIR": str(tmp_path / "data"),
+           "TOKENFOLD_SDK_OFF": "0"}
+    checked = subprocess.run([sys.executable, "-I", "-B", "-c", code], cwd=tmp_path, env=env,
+                             capture_output=True, text=True, timeout=20)
+    assert checked.returncode == 0, checked.stderr
+    assert tuple(config.iterdir()) == (invalid,)
+    assert invalid.read_text(encoding="utf-8") == "fixture_invalid = ["
+    assert not (tmp_path / "data").exists()
+
+
 def test_installed_metadata_typing_and_abi():
     distribution = importlib.metadata.distribution("tokenfold")
     assert distribution.metadata["Requires-Python"] == ">=3.11"
