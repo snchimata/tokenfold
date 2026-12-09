@@ -80,6 +80,7 @@ struct PrepareOptions {
     query: Option<Option<String>>,
     model: Option<String>,
     fidelity: Fidelity,
+    allow_unrecoverable: bool,
     representation: Representation,
     target_tokens: Option<usize>,
     require_target: bool,
@@ -190,7 +191,7 @@ struct Decision {
     receipt: CompressionReport,
 }
 
-/// One-shot lossless preparation and dry runs with the built-in counter.
+/// One-shot preparation and dry runs with the built-in counter.
 pub fn prepare_json(wire: &str) -> serde_json::Result<String> {
     let start = Instant::now();
     serialize_reply(
@@ -239,15 +240,12 @@ fn prepare_policy(
                 .ok_or_else(|| ErrorData::new(Code::BadOption))
         })
         .transpose()?;
-    match options.fidelity {
-        Fidelity::Reversible if store.is_none() => {
-            return Err(ErrorData::new(Code::NeedsStore));
-        }
-        Fidelity::Lossy => return Err(ErrorData::new(Code::BadOption)),
-        _ => {}
+    if options.fidelity == Fidelity::Reversible && store.is_none() {
+        return Err(ErrorData::new(Code::NeedsStore));
     }
     let mut builder = CompressionPolicy::builder()
         .fidelity(options.fidelity)
+        .allow_unrecoverable(options.allow_unrecoverable)
         .representation(options.representation)
         .role_policy(crate::budget::RolePolicy {
             frozen_prefix_messages: options.policy.frozen_prefix_messages,
@@ -272,7 +270,7 @@ fn prepare_policy(
             .retrieval_namespace(namespace)
             .retrieval_store_handle(Arc::clone(store));
     }
-    if options.fidelity == Fidelity::Reversible
+    if options.fidelity != Fidelity::Lossless
         && (options.target_tokens.is_some()
             || options.policy.keep_ratio.is_some()
             || query.is_some())
@@ -853,6 +851,7 @@ pub struct ProviderPreparation {
     pub reverted_units: usize,
     pub originals: Vec<json_prune::DroppedItem>,
     pub protected_rows_preserved: bool,
+    pub quality: Option<crate::report::QualityReport>,
 }
 
 #[doc(hidden)]
@@ -976,6 +975,7 @@ fn plan_provider_call(
             output.report.reverted_units = Some(preparation.reverted_units);
         }
         if let Some((bytes, tokens)) = preparation.candidate {
+            output.report.quality = preparation.quality;
             if !preparation.originals.is_empty() {
                 publication = store.map(|(_, store)| Publication {
                     store,

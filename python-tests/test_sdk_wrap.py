@@ -46,6 +46,31 @@ class TestProviderWrappers(unittest.TestCase):
     def setUpClass(cls):
         _native.count("encoding", "o200k_base", "text", "rendered_text", '"prewarm"')
 
+    def test_irreversible_wrapper_requires_consent_before_sending_and_edits_only_tool_text(self):
+        source = SyncChat()
+        rows = [{"id": i, "note": "fixture tool detail, " * 40} for i in range(20)]
+        args = chat_args(json.dumps({"rows": rows}))
+        seen = []
+        with Tokenfold() as tf:
+            with self.assertRaises(InputError):
+                tf.wrap(source, fidelity="lossy")
+            self.assertFalse(source.sent)
+            wrapped = tf.wrap(source, fidelity="lossy", allow_unrecoverable=True,
+                              policy={"keep_ratio": 0.2, "deadline_ms": 3000},
+                              on_receipt=lambda receipt: seen.append((len(source.sent), receipt)))
+            sent = wrapped.chat.completions.create(**args)
+            self.assertEqual(len(source.sent), 1)
+            self.assertEqual(seen[0][0], 0)
+            self.assertEqual(seen[0][1]["fidelity"], "lossy")
+            self.assertEqual(seen[0][1]["units"][0]["fidelity"], "lossy")
+            self.assertIs(sent["messages"][0], args["messages"][0])
+            self.assertIs(sent["messages"][1], args["messages"][1])
+            self.assertEqual(sent["messages"][2]["tool_call_id"], "one")
+            kept = json.loads(sent["messages"][2]["content"])["rows"]
+            self.assertTrue(0 < len(kept) < len(rows))
+            self.assertTrue(all(row in rows for row in kept))
+            self.assertNotIn("tools", sent)
+
     def test_sync_wrap_shares_unchanged_objects_and_does_not_patch_source(self):
         source, tf = SyncChat(), Tokenfold()
         wrapped = tf.wrap(source)

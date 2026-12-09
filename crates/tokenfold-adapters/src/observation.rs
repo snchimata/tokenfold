@@ -180,7 +180,7 @@ struct UnitReceipts {
 
 enum UnitEdit {
     Lossless(&'static str),
-    Reversible,
+    Pruned(Fidelity),
     Inline(&'static str),
 }
 
@@ -200,7 +200,7 @@ impl UnitReceipts {
         let tokens_before = count(before)?;
         let sha256_before = hex_sha256(before);
         let (tokens_after, sha256_after) =
-            if matches!(result, Ok(UnitEdit::Lossless(_) | UnitEdit::Reversible)) {
+            if matches!(result, Ok(UnitEdit::Lossless(_) | UnitEdit::Pruned(_))) {
                 (count(after)?, hex_sha256(after))
             } else {
                 (tokens_before, sha256_before.clone())
@@ -230,12 +230,16 @@ impl UnitReceipts {
             tokens_after,
             sha256_before,
             sha256_after,
+            fidelity: match result {
+                Ok(UnitEdit::Pruned(fidelity)) => Some(*fidelity),
+                _ => None,
+            },
             lossless_proof: match result {
                 Ok(UnitEdit::Lossless(proof)) => Some((*proof).into()),
                 _ => None,
             },
             skip_reason: match result {
-                Ok(UnitEdit::Lossless(_) | UnitEdit::Reversible) => None,
+                Ok(UnitEdit::Lossless(_) | UnitEdit::Pruned(_)) => None,
                 Ok(UnitEdit::Inline(reason)) => Some((*reason).into()),
                 Err(_) => Some("unit_rejected".into()),
             },
@@ -250,6 +254,7 @@ impl UnitReceipts {
             .iter_mut()
             .filter(|unit| unit.sha256_after != unit.sha256_before)
         {
+            unit.fidelity = None;
             unit.lossless_proof = None;
             unit.tokens_after = unit.tokens_before;
             unit.sha256_after.clone_from(&unit.sha256_before);
@@ -926,9 +931,11 @@ fn prepare_provider_request(
         reverted_units: 0,
         originals: Vec::new(),
         protected_rows_preserved: false,
+        quality: None,
     };
     let reversible = policy.fidelity == Some(Fidelity::Reversible);
-    let strict = reversible && mode != SupportMode::Passthrough;
+    let irreversible = forwarding.is_none() && policy.fidelity == Some(Fidelity::Lossy);
+    let strict = (reversible || irreversible) && mode != SupportMode::Passthrough;
     // Zero disables optional work while retaining the validated baseline and its count.
     let timed = policy.deadline_ms.is_some_and(|ms| ms > 0);
     let expired = || deadline_elapsed(policy, start);
@@ -964,7 +971,7 @@ fn prepare_provider_request(
         && retrieve_choice_allows(format, &wire);
     let retrieve =
         reversible && (inject_tool || sdk_retrieve_tool(format, &wire, forwarding.is_some()));
-    let last_assistant = if reversible && policy.target_tokens.is_some() {
+    let last_assistant = if (reversible || irreversible) && policy.target_tokens.is_some() {
         let items = if format == AdapterFormat::OpenAiResponses {
             &wire["input"]
         } else {
@@ -1049,6 +1056,7 @@ fn prepare_provider_request(
         reverted_units: 0,
         originals: Vec::new(),
         protected_rows_preserved: false,
+        quality: None,
     };
     if mode == SupportMode::Passthrough {
         return Ok(prepared);
@@ -1069,11 +1077,14 @@ fn prepare_provider_request(
     let mut sdk = (sdk_surface || reversible).then(|| SdkTools {
         guard_numbers: sdk_surface,
         reversible,
-        pruning: (retrieve && !target_already_met && unit_policy.pruning.is_some())
-            .then_some(&unit_policy),
+        pruning: ((retrieve || irreversible)
+            && !target_already_met
+            && unit_policy.pruning.is_some())
+        .then_some(&unit_policy),
         last_assistant,
         originals: Vec::new(),
         protected_rows_preserved: false,
+        quality: None,
     });
     let mut receipts = UnitReceipts {
         route: Some(route),
@@ -1108,7 +1119,9 @@ fn prepare_provider_request(
         receipts.revert();
         prepared.reason = Some("deadline");
     } else if let Some(tokens) = tokens {
-        let originals = sdk.map(|sdk| sdk.originals).unwrap_or_default();
+        let (originals, quality) = sdk
+            .map(|sdk| (sdk.originals, sdk.quality))
+            .unwrap_or_default();
         let mut bytes = outcome.bytes;
         let admitted = if inject_tool && !originals.is_empty() {
             append_retrieve_tool(format, &mut bytes, &expired)
@@ -1120,6 +1133,7 @@ fn prepare_provider_request(
         };
         if let Some(tokens) = admitted {
             prepared.originals = originals;
+            prepared.quality = quality;
             prepared.candidate = Some((bytes, tokens));
         } else {
             receipts.revert();
@@ -1265,6 +1279,7 @@ struct SdkTools<'a> {
     last_assistant: Option<usize>,
     originals: Vec<DroppedItem>,
     protected_rows_preserved: bool,
+    quality: Option<tokenfold_core::report::QualityReport>,
 }
 
 struct ObservationScope<'a, 'policy> {
@@ -1641,6 +1656,7 @@ fn observe_since(
         receipts.revert();
         if let Some(sdk) = sdk {
             sdk.originals.clear();
+            sdk.quality = None;
         }
         receipts.units.retain(|unit| unit.role == "tool");
         eligible.retain(|item| item.role_format.is_some());
@@ -2305,9 +2321,12 @@ fn splice_unit(
         candidate.extend_from_slice(&replacement);
         return Ok(UnitEdit::Lossless("framed_json_whitespace_only"));
     }
-    let sdk_tool = sdk.as_ref().is_some_and(|sdk| sdk.reversible) && item.role_format.is_none();
+    let sdk_tool = sdk
+        .as_ref()
+        .is_some_and(|sdk| sdk.reversible || sdk.pruning.is_some())
+        && item.role_format.is_none();
     if let Some(sdk) = sdk.filter(|_| sdk_tool) {
-        if item.content.len() > tokenfold_core::sdk::MAX_RESTORE_BYTES {
+        if sdk.reversible && item.content.len() > tokenfold_core::sdk::MAX_RESTORE_BYTES {
             candidate.extend_from_slice(wire);
             return Ok(UnitEdit::Inline("restore_limit"));
         }
@@ -2324,11 +2343,15 @@ fn splice_unit(
         });
         if let Some(pruning) = sdk.pruning.filter(|_| after_assistant) {
             let (replacement, protected_rows) =
-                reversible_tool_result(item, pruning, start, estimator, &mut sdk.originals)?;
+                prune_tool_result(item, pruning, start, estimator, sdk)?;
             sdk.protected_rows_preserved |= protected_rows;
             if let Some(replacement) = replacement {
                 candidate.extend_from_slice(&replacement);
-                return Ok(UnitEdit::Reversible);
+                return Ok(UnitEdit::Pruned(if sdk.reversible {
+                    Fidelity::Reversible
+                } else {
+                    Fidelity::Lossy
+                }));
             }
             if protected_rows {
                 candidate.extend_from_slice(wire);
@@ -2372,12 +2395,12 @@ fn splice_unit(
     }))
 }
 
-fn reversible_tool_result(
+fn prune_tool_result(
     item: &Eligible<'_>,
     policy: &CompressionPolicy,
     start: Instant,
     estimator: &dyn TokenEstimator,
-    selected: &mut Vec<DroppedItem>,
+    sdk: &mut SdkTools<'_>,
 ) -> Result<(Option<Vec<u8>>, bool), String> {
     let mut originals = Vec::new();
     let Ok(output) = pipeline::plan_sdk_pruning(
@@ -2393,18 +2416,31 @@ fn reversible_tool_result(
         return Err("deadline".into());
     }
     let protected_rows = output.report.protected_rows_preserved();
-    if originals.is_empty() {
+    let pruned = if sdk.reversible {
+        !originals.is_empty()
+    } else {
+        originals.is_empty()
+            && output
+                .report
+                .pruning
+                .as_ref()
+                .is_some_and(|report| report.applied && report.pruned_items > 0)
+    };
+    if !pruned {
         return Ok((None, protected_rows));
     }
-    let text = std::str::from_utf8(&output.bytes).map_err(|_| "reversible output is not UTF-8")?;
-    let wire = serde_json::to_vec(text).map_err(|_| "reversible output is not a wire string")?;
+    let text = std::str::from_utf8(&output.bytes).map_err(|_| "pruned output is not UTF-8")?;
+    let wire = serde_json::to_vec(text).map_err(|_| "pruned output is not a wire string")?;
     let count = |bytes: &[u8]| candidate_count(estimator, policy, start, bytes);
     if wire.len() < item.wire.len()
         && count(item.wire.as_bytes())
             .zip(count(&wire))
             .is_some_and(|(before, after)| after < before)
     {
-        selected.extend(originals);
+        sdk.originals.extend(originals);
+        if !sdk.reversible {
+            sdk.quality = output.report.quality;
+        }
         Ok((Some(wire), protected_rows))
     } else {
         Ok((None, protected_rows))

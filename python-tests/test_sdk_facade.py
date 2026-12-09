@@ -13,6 +13,33 @@ from tokenfold._sdk import BudgetError, InputError, Tokenfold, UnavailableError,
 
 
 class TestSdkFacade(unittest.TestCase):
+    def test_irreversible_pruning_requires_consent_and_does_not_write_originals(self):
+        rows = [{"id": i, "note": "fixture detail, " * 45} for i in range(20)]
+        data = {"rows": rows}
+        args = {"fidelity": "lossy", "policy": {"keep_ratio": 0.2}}
+        with self.assertRaisesRegex(InputError, "invalid"):
+            prepare(data, **args)
+        with self.assertRaises(InputError):
+            Tokenfold(allow_unrecoverable=True)
+        args["allow_unrecoverable"] = True
+        stateless = prepare(data, **args)
+        kept = json.loads(stateless.output)["rows"]
+        self.assertTrue(0 < len(kept) < len(rows))
+        self.assertTrue(all(row in rows for row in kept))
+        self.assertNotIn("$tf_ref", stateless.output)
+        self.assertEqual(stateless.receipt["fidelity"], "lossy")
+        self.assertFalse(stateless.receipt["quality"]["gate_passed"])
+        with TemporaryDirectory() as path, Tokenfold(store=True, data_dir=path, **args) as tf:
+            self.assertEqual(tf.prepare(data).output, stateless.output)
+            with self.assertRaises(InputError):
+                tf.prepare(data, allow_unrecoverable=False)
+            observed = tf.prepare(data, mode="observe")
+            self.assertEqual(json.loads(observed.output), data)
+            self.assertGreater(observed.would_save, 0)
+            with self.assertRaises(BudgetError):
+                tf.prepare(data, target_tokens=1, require_target=True)
+            self.assertFalse(list(Path(path).rglob("*.bin")))
+
     def test_named_estimator_does_not_certify_a_different_provider_model(self):
         text = "中文测试こんにちは👋🏽"
         with Tokenfold(model="claude-sonnet-4-6") as tf:

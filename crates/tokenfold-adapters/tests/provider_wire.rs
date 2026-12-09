@@ -543,6 +543,40 @@ fn reversible_request_requires_an_available_app_tool() {
 }
 
 #[test]
+fn irreversible_request_prunes_only_the_proven_tool_span_without_retrieval() {
+    let rows = reversible_rows();
+    for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
+        .into_iter()
+        .zip(&FIXTURES)
+    {
+        let body = fixture.render("queue-1", "queue-1", &fixture.wire(&rows.to_string()));
+        let reply = native_request(
+            protocol,
+            &body,
+            json!({"fidelity":"lossy","allow_unrecoverable":true,"policy":{"keep_ratio":0.4}}),
+        );
+        let output = reply["output"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(output).unwrap();
+        let text = parsed.pointer(fixture.unit_path).unwrap().as_str().unwrap();
+        let reduced: Value = serde_json::from_str(text).unwrap();
+        let source_rows = rows["rows"].as_array().unwrap();
+        let kept = reduced["rows"].as_array().unwrap();
+        assert!(
+            kept.len() < source_rows.len() && !kept.is_empty(),
+            "{protocol}"
+        );
+        assert!(kept.iter().all(|row| source_rows.contains(row)));
+        assert_eq!(
+            output,
+            fixture.render("queue-1", "queue-1", &fixture.wire(text))
+        );
+        assert!(reply["receipt"]["retrieval"].is_null());
+        assert_eq!(reply["receipt"]["units"][0]["fidelity"], "lossy");
+        assert_eq!(reply["receipt"]["quality"]["gate_passed"], false);
+    }
+}
+
+#[test]
 fn reversible_request_restores_tool_results_without_rewriting_the_envelope() {
     let root = std::env::temp_dir().join(format!(
         "tokenfold-sdk-provider-reversible-{}",

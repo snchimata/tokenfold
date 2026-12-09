@@ -18,7 +18,7 @@ from .errors import InvalidInputError
 from .types import AccountingScope, CountBasis, JsonValue, _json
 
 Mode = Literal["optimize", "observe", "passthrough"]
-Fidelity = Literal["lossless", "reversible"]
+Fidelity = Literal["lossless", "reversible", "lossy"]
 Protocol = Literal["openai_chat", "openai_responses", "anthropic_messages"]
 RETRIEVE_TOOL_NAME = "tokenfold_retrieve"
 T = TypeVar("T")
@@ -51,6 +51,7 @@ class RequestOptions(_ReceiptOptions, total=False):
     model: str | None
     mode: Mode
     fidelity: Fidelity
+    allow_unrecoverable: bool
     representation: Literal["json", "folded"]
     target_tokens: int
     require_target: bool
@@ -73,6 +74,7 @@ class WrapOptions(_ReceiptOptions, total=False):
     model: str | None
     mode: Mode
     fidelity: Fidelity
+    allow_unrecoverable: bool
     representation: Literal["json", "folded"]
     compressors: list[str]
     disable: list[str]

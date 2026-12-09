@@ -10,6 +10,62 @@ import * as sdk from '../dist/sdk.js';
 import { native } from '../dist/native.js';
 import { InputError, Tokenfold, UnavailableError, prepare } from '../dist/sdk.js';
 
+test('irreversible preparation requires consent and never publishes row originals', async () => {
+  const rows = Array.from({ length: 20 }, (_, id) => ({ id, note: 'fixture detail, '.repeat(45) }));
+  const data = { rows };
+  const args = { fidelity: 'lossy', policy: { keepRatio: 0.2 } };
+  const bad = error => error instanceof InputError && error.code === 'bad_option';
+  await assert.rejects(prepare(data, args), bad);
+  assert.throws(() => new Tokenfold({ allowUnrecoverable: true }), bad);
+  const options = { ...args, allowUnrecoverable: true };
+  const decision = await prepare(data, options);
+  const check = text => {
+    const kept = JSON.parse(text).rows;
+    assert.ok(kept.length > 0 && kept.length < rows.length);
+    for (const row of kept) assert.deepEqual(row, rows[row.id]);
+    assert.ok(!text.includes('$tf_ref'));
+  };
+  check(decision.output);
+  assert.equal(decision.receipt.fidelity, 'lossy');
+  assert.equal(decision.receipt.quality.gate_passed, false);
+  const dataDir = mkdtempSync(join(tmpdir(), 'tokenfold-irreversible-'));
+  const tf = new Tokenfold({ store: true, dataDir, ...options });
+  try {
+    await assert.rejects(tf.prepare(data, { allowUnrecoverable: false }), bad);
+    const request = { model: 'gpt-4o', messages: [
+      { role: 'user', content: 'protected prefix' },
+      { role: 'assistant', tool_calls: [{ id: 'one', type: 'function', function: { name: 'lookup', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'one', content: JSON.stringify(data) },
+    ] };
+    const prepared = await tf.prepareRequest(request, { protocol: 'openai_chat' });
+    check(prepared.output.messages[2].content);
+    assert.deepEqual(prepared.output.messages.slice(0, 2), request.messages.slice(0, 2));
+    assert.equal(prepared.output.messages[2].tool_call_id, 'one');
+    assert.equal(prepared.output.tools, undefined);
+    assert.equal(prepared.receipt.fidelity, 'lossy');
+    assert.equal(prepared.receipt.quality.gate_passed, false);
+    assert.equal(prepared.receipt.units[0].fidelity, 'lossy');
+    assert.equal(prepared.receipt.units[0].lossless_proof, undefined);
+    const frozen = await tf.prepareRequest(request, {
+      protocol: 'openai_chat', policy: { frozenPrefixMessages: request.messages.length },
+    });
+    assert.equal(frozen.output, request);
+    assert.equal(frozen.receipt.quality, null);
+    const guarded = await tf.prepareRequest(request, {
+      protocol: 'openai_chat', preservePatterns: ['fixture detail'],
+    });
+    assert.equal(guarded.output, request);
+    assert.equal(guarded.receipt.quality, null);
+    assert.ok(guarded.receipt.warnings.some(w => w.message.includes('protected row')));
+    const observed = await tf.prepareRequest(request, { protocol: 'openai_chat', mode: 'observe' });
+    assert.equal(observed.output, request);
+    assert.ok(observed.would_save > 0);
+    await assert.rejects(tf.prepareRequest(request, { protocol: 'openai_chat', targetTokens: 1, requireTarget: true }),
+      error => error instanceof sdk.BudgetError && error.code === 'unmet');
+    assert.ok(!readdirSync(dataDir, { recursive: true }).some(path => path.endsWith('.bin')));
+  } finally { tf.close(); rmSync(dataDir, { recursive: true, force: true }); }
+});
+
 test('named local accounting cannot certify a different provider model', async () => {
   const text = '中文测试こんにちは👋🏽';
   const tf = new Tokenfold({ model: 'claude-sonnet-4-6' });

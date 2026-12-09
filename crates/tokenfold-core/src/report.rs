@@ -190,6 +190,9 @@ pub struct UnitReport {
     pub tokens_after: usize,
     pub sha256_before: String,
     pub sha256_after: String,
+    /// Fidelity of an adopted prune; lossless edits carry a separate proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fidelity: Option<Fidelity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lossless_proof: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -782,6 +785,10 @@ mod tests {
         let serialized = [Fidelity::Lossless, Fidelity::Reversible, Fidelity::Lossy]
             .map(|mode| serde_json::to_value(mode).unwrap());
         assert_eq!(props["fidelity"]["enum"].as_array().unwrap(), &serialized);
+        assert_eq!(
+            schema["$defs"]["unit"]["properties"]["fidelity"]["enum"],
+            serde_json::json!(&serialized[1..])
+        );
     }
 
     #[test]

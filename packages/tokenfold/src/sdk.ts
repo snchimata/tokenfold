@@ -6,7 +6,7 @@ import { InvalidInputError } from './errors.js';
 import { freeze, json, tokenCount, type AccountingScope, type CountBasis, type JsonObject, type JsonValue, type TokenCount } from './types.js';
 
 type Mode = 'optimize' | 'observe' | 'passthrough';
-type Fidelity = 'lossless' | 'reversible';
+type Fidelity = 'lossless' | 'reversible' | 'lossy';
 export type Protocol = 'openai_chat' | 'openai_responses' | 'anthropic_messages';
 export const RETRIEVE_TOOL_NAME = 'tokenfold_retrieve';
 export type ReceiptHook = (receipt: JsonObject & { readonly request_id: string }) => void;
@@ -27,6 +27,7 @@ export interface Policy {
 export interface PrepareOptions {
   mode?: Mode;
   fidelity?: Fidelity;
+  allowUnrecoverable?: boolean;
   representation?: 'json' | 'folded';
   targetTokens?: number;
   requireTarget?: boolean;
@@ -187,7 +188,10 @@ function nativeOptions(options: Record<string, unknown>) {
       deadlineMs: 'deadline_ms', keepRatio: 'keep_ratio', frozenPrefixMessages: 'frozen_prefix_messages',
     });
   }
-  return rename(options, { targetTokens: 'target_tokens', requireTarget: 'require_target', preservePatterns: 'preserve_patterns' });
+  return rename(options, {
+    targetTokens: 'target_tokens', requireTarget: 'require_target', preservePatterns: 'preserve_patterns',
+    allowUnrecoverable: 'allow_unrecoverable',
+  });
 }
 
 function reuse(original: unknown, output: unknown): unknown {

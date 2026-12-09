@@ -86,7 +86,11 @@
       ],
       "oneOf": [
         { "required": ["lossless_proof"] },
-        { "required": ["skip_reason"] }
+        { "required": ["skip_reason"] },
+        {
+          "required": ["fidelity"],
+          "properties": { "fidelity": { "enum": ["reversible", "lossy"] } }
+        }
       ],
       "properties": {
         "path": { "type": "string", "pattern": "^/" },
@@ -99,8 +103,15 @@
         "sha256_before": { "$ref": "#/$defs/sha256" },
         "sha256_after": { "$ref": "#/$defs/sha256" },
         "elapsed_micros": { "$ref": "#/$defs/nonNegativeInteger" },
-        "lossless_proof": { "enum": ["json_roundtrip", "json_whitespace_only", "text_roundtrip"] },
-        "skip_reason": { "enum": ["no_verified_savings", "unit_rejected", "candidate_reverted"] }
+        "fidelity": { "enum": ["reversible", "lossy"] },
+        "lossless_proof": { "enum": ["json_roundtrip", "json_whitespace_only", "framed_json_whitespace_only", "text_roundtrip"] },
+        "skip_reason": {
+          "enum": [
+            "no_verified_savings", "unit_rejected", "candidate_reverted", "retrieve_loop_guard",
+            "retrieval_replay", "unsafe_number", "stored_original", "retrieval_probe_unavailable",
+            "restore_limit", "secret_detected", "protected_rows"
+          ]
+        }
       }
     },
     "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
