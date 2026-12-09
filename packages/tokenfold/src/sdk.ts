@@ -34,12 +34,13 @@ export interface PrepareOptions {
   disable?: readonly string[];
   policy?: Policy;
   format?: 'auto' | 'json' | 'text';
+  query?: string | null;
   onReceipt?: ReceiptHook | null;
   counter?: CounterHook | null;
   signal?: AbortSignal;
 }
-export interface RequestOptions extends Omit<PrepareOptions, 'format'> { protocol: Protocol }
-export interface RestoreOptions { query?: string }
+export interface RequestOptions extends Omit<PrepareOptions, 'format' | 'query'> { protocol: Protocol }
+export interface RestoreOptions { query?: string | null }
 export interface ClientOptions extends Omit<PrepareOptions, 'signal'> {
   store?: boolean;
   namespace?: string;

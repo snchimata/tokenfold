@@ -5,11 +5,32 @@
 //! [`Chunk::text`] it was built from.
 
 use std::collections::HashMap;
+use std::fmt;
 
 /// BM25 term-frequency saturation parameter.
 const K1: f64 = 1.2;
 /// BM25 document-length normalization parameter.
 const B: f64 = 0.75;
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct PruningQuery(String);
+
+impl PruningQuery {
+    pub(crate) fn new(query: &str) -> Option<Self> {
+        (query.len() <= 4096 && query.chars().any(char::is_alphanumeric))
+            .then(|| Self(query.to_owned()))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for PruningQuery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PruningQuery").finish_non_exhaustive()
+    }
+}
 
 /// A unit of retrievable text, identified by a caller-assigned id.
 #[derive(Debug, Clone)]
@@ -104,40 +125,7 @@ impl Bm25Index {
             return Vec::new();
         }
 
-        let query_terms = tokenize(query);
-        if query_terms.is_empty() {
-            return Vec::new();
-        }
-
-        let doc_count = self.doc_ids.len() as f64;
-
-        let mut scored: Vec<(usize, f64)> = (0..self.doc_ids.len())
-            .map(|doc_idx| {
-                let doc_len = self.doc_lengths[doc_idx] as f64;
-                let tf_map = &self.term_freqs[doc_idx];
-
-                let score = query_terms.iter().fold(0.0, |acc, term| {
-                    let Some(&tf) = tf_map.get(term) else {
-                        return acc;
-                    };
-                    let df = match self.doc_freqs.get(term) {
-                        Some(&df) if df > 0 => df as f64,
-                        _ => return acc,
-                    };
-                    let idf = ((doc_count - df + 0.5) / (df + 0.5) + 1.0).ln();
-                    let tf = tf as f64;
-                    let norm_len = if self.avg_doc_length > 0.0 {
-                        doc_len / self.avg_doc_length
-                    } else {
-                        0.0
-                    };
-                    let denominator = tf + K1 * (1.0 - B + B * norm_len);
-                    acc + idf * (tf * (K1 + 1.0)) / denominator
-                });
-
-                (doc_idx, score)
-            })
-            .collect();
+        let mut scored: Vec<_> = self.scores(query).into_iter().enumerate().collect();
 
         // Descending by score; ties broken by original corpus order for determinism.
         scored.sort_by(|a, b| {
@@ -157,6 +145,39 @@ impl Bm25Index {
                     text: chunk.text.clone(),
                     score,
                 }
+            })
+            .collect()
+    }
+
+    pub(crate) fn scores(&self, query: &str) -> Vec<f64> {
+        let query_terms = tokenize(query);
+        if query_terms.is_empty() {
+            return Vec::new();
+        }
+        let doc_count = self.doc_ids.len() as f64;
+        (0..self.doc_ids.len())
+            .map(|doc_idx| {
+                let doc_len = self.doc_lengths[doc_idx] as f64;
+                let tf_map = &self.term_freqs[doc_idx];
+
+                query_terms.iter().fold(0.0, |acc, term| {
+                    let Some(&tf) = tf_map.get(term) else {
+                        return acc;
+                    };
+                    let df = match self.doc_freqs.get(term) {
+                        Some(&df) if df > 0 => df as f64,
+                        _ => return acc,
+                    };
+                    let idf = ((doc_count - df + 0.5) / (df + 0.5) + 1.0).ln();
+                    let tf = tf as f64;
+                    let norm_len = if self.avg_doc_length > 0.0 {
+                        doc_len / self.avg_doc_length
+                    } else {
+                        0.0
+                    };
+                    let denominator = tf + K1 * (1.0 - B + B * norm_len);
+                    acc + idf * (tf * (K1 + 1.0)) / denominator
+                })
             })
             .collect()
     }

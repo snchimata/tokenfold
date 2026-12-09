@@ -59,6 +59,11 @@ class RequestOptions(_ReceiptOptions, total=False):
 
 class PrepareOptions(RequestOptions, total=False):
     format: Literal["auto", "json", "text"]
+    query: str | None
+
+
+class RestoreOptions(TypedDict, total=False):
+    query: str | None
 
 
 class WrapOptions(_ReceiptOptions, total=False):
@@ -274,8 +279,10 @@ class Tokenfold:
             self._count_hook_error(hook_errors)
         return result
 
-    def restore(self, text_or_ref: str, *, query: str | None = None) -> str:
-        wire = _wire({"text": text_or_ref, "query": query})
+    def restore(self, text_or_ref: str, **options: Unpack[RestoreOptions]) -> str:
+        if options.keys() - {"query"}:
+            raise InputError("bad_option", "invalid restore options")
+        wire = _wire({"text": text_or_ref, **options})
         return cast(str, _reply(self._client.restore_json(wire))["output"])
 
     @staticmethod
@@ -364,8 +371,8 @@ def prepare_request(body: T, *, protocol: Protocol,
     return _default_client().prepare_request(body, protocol=protocol, **options)
 
 
-def restore(text_or_ref: str, *, query: str | None = None) -> str:
-    return _default_client().restore(text_or_ref, query=query)
+def restore(text_or_ref: str, **options: Unpack[RestoreOptions]) -> str:
+    return _default_client().restore(text_or_ref, **options)
 
 
 def retrieve_tool(protocol: Protocol) -> dict[str, JsonValue]:

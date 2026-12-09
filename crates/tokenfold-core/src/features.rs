@@ -83,6 +83,8 @@ pub struct FeatureSettings {
     pub frozen_prefix_messages: Option<usize>,
     pub store_originals: bool,
     pub keep_ratio: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query_ranked: Option<bool>,
 }
 
 /// The digest identifies capabilities and configured limits, not which transforms ran or saved
@@ -110,6 +112,7 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
         frozen_prefix_messages: Some(policy.role_policy.frozen_prefix_messages).filter(|&n| n != 0),
         store_originals: policy.store_originals,
         keep_ratio: policy.pruning_enabled().then_some(policy.lossy_ratio),
+        query_ranked: (policy.pruning_enabled() && policy.pruning_query.is_some()).then_some(true),
     };
     let mut features = Vec::with_capacity(ALL_ENTRIES.len() + 2);
     features.push(FeatureStatus::new(

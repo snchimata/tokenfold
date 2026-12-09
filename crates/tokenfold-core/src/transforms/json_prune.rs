@@ -11,10 +11,9 @@
 //!   listed in `LossyOptions.preserve_paths`. There is no generic "this row is important"
 //!   inference — that was verified to not exist anywhere in this codebase and to not be
 //!   invent-able generically.
-//! - **Static per-item rank**: value-aware structural failure signal (typed field checks, not
-//!   substring matching) > per-array-field median-absolute-deviation numeric outlier > edge
-//!   position > original index. Compared lexicographically, no weighted sum, so no cross-scale
-//!   calibration problem.
+//! - **Per-item rank**: value-aware structural failure signal (typed field checks, not substring
+//!   matching) > opt-in BM25 relevance > per-array-field median-absolute-deviation numeric outlier
+//!   > edge position > original index. Compared lexicographically, with no weighted sum.
 //! - **Diversity as a separate allocator step**: candidates are grouped by a coarse structural
 //!   fingerprint and walked round-robin across groups (in each group's own static-rank order),
 //!   not folded into the static rank tuple — diversity is set-dependent, the rank tuple isn't.
@@ -35,6 +34,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
+use crate::relevance::{Bm25Index, Chunk, PruningQuery};
 use crate::retrieval_store::hex_sha256;
 use crate::token_estimator::TokenEstimator;
 
@@ -132,7 +132,7 @@ fn prune_with_min_items(
     min_items: usize,
 ) -> Result<Option<PruneOutcome>, JsonPruneError> {
     Ok(
-        match prune_with_counts(input, options, min_items, false, |bytes| {
+        match prune_with_counts(input, options, min_items, false, None, |bytes| {
             Some(estimator.count_bytes(bytes))
         })? {
             PruneAttempt::Selected(outcome) => Some(outcome),
@@ -147,11 +147,67 @@ pub(crate) enum PruneAttempt {
     Uncounted,
 }
 
+/// Reuse scores while searching different ratios for one unchanged input.
+pub(crate) struct QueryRanking<'a> {
+    query: &'a PruningQuery,
+    scores: Option<Vec<Vec<f64>>>,
+}
+
+impl<'a> QueryRanking<'a> {
+    pub(crate) fn new(query: &'a PruningQuery) -> Self {
+        Self {
+            query,
+            scores: None,
+        }
+    }
+
+    fn scores(&mut self, arrays: &[EligibleArray]) -> &[Vec<f64>] {
+        self.scores.get_or_insert_with(|| {
+            arrays
+                .iter()
+                .map(|array| {
+                    let rows: Vec<_> = array
+                        .items
+                        .iter()
+                        .enumerate()
+                        .map(|(index, row)| {
+                            let mut text = String::new();
+                            decoded_text(row, &mut text);
+                            Chunk {
+                                id: index.to_string(),
+                                text,
+                            }
+                        })
+                        .collect();
+                    Bm25Index::build(&rows).scores(self.query.as_str())
+                })
+                .collect()
+        })
+    }
+}
+
+fn decoded_text(value: &Value, out: &mut String) {
+    match value {
+        Value::String(text) => out.push_str(text),
+        Value::Object(fields) => {
+            for (key, item) in fields {
+                out.push_str(key);
+                out.push(' ');
+                decoded_text(item, out);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| decoded_text(item, out)),
+        value => out.push_str(&value.to_string()),
+    }
+    out.push(' ');
+}
+
 pub(crate) fn prune_with_counts(
     input: &[u8],
     options: &LossyOptions,
     min_items: usize,
     remove: bool,
+    query: Option<&mut QueryRanking<'_>>,
     mut count: impl FnMut(&[u8]) -> Option<usize>,
 ) -> Result<PruneAttempt, JsonPruneError> {
     if input.is_empty() || options.ratio >= 1.0 {
@@ -170,6 +226,7 @@ pub(crate) fn prune_with_counts(
         .iter()
         .map(|a| is_preserved(&a.path, &options.preserve_paths))
         .collect();
+    let query_scores = query.map(|ranking| ranking.scores(&arrays));
     let field_stats: Vec<BTreeMap<String, FieldStats>> = arrays
         .iter()
         .map(|a| numeric_field_stats(&a.items))
@@ -224,6 +281,7 @@ pub(crate) fn prune_with_counts(
                 bytes: serde_json::to_vec(item).unwrap_or_default(),
                 rank: RankKey {
                     failure_signal: has_structural_failure_signal(item),
+                    query_score: query_scores.map_or(0.0, |scores| scores[array_idx][item_idx]),
                     outlier_score: numeric_outlier_score(item, stats),
                     edge_bonus: item_idx == 0 || item_idx + 1 == n,
                 },
@@ -443,6 +501,7 @@ pub(crate) fn prune_with_counts(
 
 struct RankKey {
     failure_signal: bool,
+    query_score: f64,
     outlier_score: f64,
     edge_bonus: bool,
 }
@@ -454,6 +513,7 @@ impl RankKey {
     fn cmp(&self, other: &RankKey) -> Ordering {
         self.failure_signal
             .cmp(&other.failure_signal)
+            .then_with(|| self.query_score.total_cmp(&other.query_score))
             .then_with(|| {
                 self.outlier_score
                     .partial_cmp(&other.outlier_score)

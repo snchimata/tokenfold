@@ -131,6 +131,7 @@ pub struct CompressionPolicy {
     /// Dot-separated paths (see `transforms::json_prune::LossyOptions::preserve_paths`) whose
     /// arrays must never be pruned. Ignored when `lossy` is `None`.
     pub lossy_preserve: Vec<String>,
+    pub(crate) pruning_query: Option<crate::relevance::PruningQuery>,
     /// True for a side-effect-free preview (`tokenfold inspect` / `compress --dry-run`): the
     /// projected output/savings are computed exactly as a real run would, but
     /// `pipeline::maybe_store_originals`/`apply_lossy_reduction` must not perform any real
@@ -633,6 +634,7 @@ impl CompressionPolicyBuilder {
             lossy: self.lossy,
             lossy_ratio: self.lossy_ratio.unwrap_or(0.3),
             lossy_preserve: self.lossy_preserve,
+            pruning_query: None,
             preview: self.preview,
         };
         policy.validate()?;

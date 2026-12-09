@@ -8,6 +8,44 @@ import * as sdk from '../dist/sdk.js';
 import { native } from '../dist/native.js';
 import { InputError, Tokenfold, UnavailableError, prepare } from '../dist/sdk.js';
 
+test('prepare query prioritizes relevant decoded rows and keeps exact recoverability', async () => {
+  const rows = Array.from({ length: 24 }, (_, id) => ({ id, note: 'ordinary fixture content, '.repeat(32) }));
+  rows[8].note += '\nORCHARD';
+  rows[15].note += '\nHARBOR';
+  const dataDir = mkdtempSync(join(tmpdir(), 'tokenfold-sdk-query-'));
+  const tf = new Tokenfold({ store: true, dataDir, query: 'orchard, nonce341' });
+  try {
+    const outputs = [], digests = [];
+    for (const [options, index] of [[{}, 8], [{query: 'harbor'}, 15]]) {
+      const d = await tf.prepare(rows, { ...options, fidelity: 'reversible', policy: { keepRatio: 0.22 } });
+      assert.equal(d.changed, true);
+      assert.deepEqual(JSON.parse(d.output)[index], rows[index]);
+      assert.deepEqual(JSON.parse(await tf.restore(d.output, { query: null })), rows);
+      assert.ok(!JSON.stringify(d.receipt).includes('nonce341'));
+      outputs.push(d.output);
+      digests.push(d.receipt.feature_digest);
+    }
+    assert.notEqual(...outputs);
+    assert.equal(...digests);
+  } finally { tf.close(); rmSync(dataDir, { recursive: true, force: true }); }
+});
+
+test('query defaults apply to data and restore, not provider preparation', async () => {
+  const tf = new Tokenfold({ query: 'orchard' });
+  try {
+    assert.equal((await tf.prepare('plain text')).output, 'plain text');
+    assert.equal(await tf.restore('The ORCHARD is here'), 'The ORCHARD is here');
+    await assert.rejects(tf.restore('Dock only'), { name: 'MissingError', code: 'not_found' });
+    assert.equal(await tf.restore('Dock only', { query: 'dock' }), 'Dock only');
+    assert.equal(await tf.restore('Dock only', { query: null }), 'Dock only');
+    const body = { model: 'gpt-4o', messages: [] };
+    assert.equal((await tf.prepareRequest(body, { protocol: 'openai_chat' })).output, body);
+    await assert.rejects(tf.prepareRequest(body, { protocol: 'openai_chat', query: 'not applicable' }),
+      { name: 'InputError', code: 'bad_option' });
+  } finally { tf.close(); }
+  await assert.rejects(prepare('text', { query: '?!' }), { name: 'InputError', code: 'bad_option' });
+});
+
 test('custom async counter accounts for exact original and candidate payloads', async () => {
   const seen = [];
   const counter = Object.assign(async action => {

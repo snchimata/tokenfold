@@ -1551,7 +1551,7 @@ fn apply_lossy_reduction(
     deadline: &Deadline,
     planned_originals: Option<&mut Vec<transforms::json_prune::DroppedItem>>,
 ) -> Result<(Vec<u8>, usize, TransformReport), TokenFoldError> {
-    use transforms::json_prune::{PruneAttempt, prune_with_counts};
+    use transforms::json_prune::{PruneAttempt, QueryRanking, prune_with_counts};
 
     let noop = |status, reason| TransformReport {
         id: transforms::json_prune::TRANSFORM_ID.to_string(),
@@ -1631,8 +1631,16 @@ fn apply_lossy_reduction(
         namespace: policy.retrieval_namespace.clone(),
     };
     let min_items = policy.thresholds.min_items;
-    let select = |options: &transforms::json_prune::LossyOptions| {
-        prune_with_counts(bytes, options, min_items, irreversible, count)
+    let mut query = policy.pruning_query.as_ref().map(QueryRanking::new);
+    let mut select = |options: &transforms::json_prune::LossyOptions| {
+        prune_with_counts(
+            bytes,
+            options,
+            min_items,
+            irreversible,
+            query.as_mut(),
+            count,
+        )
     };
     let mut selected = select(&options);
     if deadline.expired() {

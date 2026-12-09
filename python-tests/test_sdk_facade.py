@@ -10,6 +10,42 @@ from tokenfold._sdk import BudgetError, InputError, Tokenfold, UnavailableError,
 
 
 class TestSdkFacade(unittest.TestCase):
+    def test_prepare_query_prioritizes_relevant_rows_without_losing_originals(self):
+        rows = [{"id": i, "note": "ordinary fixture content, " * 32} for i in range(24)]
+        rows[8]["note"] += "\nORCHARD"
+        rows[15]["note"] += "\nHARBOR"
+        with TemporaryDirectory() as path, Tokenfold(store=True, data_dir=path, query="orchard, nonce341") as tf:
+            outputs, digests = [], []
+            for options, index in (({}, 8), ({"query": "harbor"}, 15)):
+                decision = tf.prepare(rows, fidelity="reversible", policy={"keep_ratio": 0.22}, **options)
+                self.assertTrue(decision.changed)
+                self.assertEqual(json.loads(decision.output)[index], rows[index])
+                self.assertEqual(json.loads(tf.restore(decision.output, query=None)), rows)
+                self.assertNotIn("nonce341", json.dumps(decision.receipt))
+                outputs.append(decision.output)
+                digests.append(decision.receipt["feature_digest"])
+            self.assertNotEqual(*outputs)
+            self.assertEqual(*digests)
+
+    def test_query_default_applies_to_data_and_restore_but_not_provider_preparation(self):
+        with Tokenfold(query="orchard") as tf:
+            self.assertEqual(tf.prepare("plain text").output, "plain text")
+            self.assertEqual(tf.restore("The ORCHARD is here"), "The ORCHARD is here")
+            with self.assertRaises(_sdk.MissingError):
+                tf.restore("Dock only")
+            self.assertEqual(tf.restore("Dock only", query="dock"), "Dock only")
+            self.assertEqual(tf.restore("Dock only", query=None), "Dock only")
+            body = {"model": "gpt-4o", "messages": []}
+            self.assertIs(tf.prepare_request(body, protocol="openai_chat").output, body)
+            with self.assertRaises(InputError) as denied:
+                tf.prepare_request(body, protocol="openai_chat", query="not applicable")
+            self.assertEqual(denied.exception.code, "bad_option")
+            with self.assertRaises(InputError) as wrapped:
+                tf.wrap(object(), query="not applicable")
+            self.assertEqual(wrapped.exception.code, "bad_option")
+        with self.assertRaises(InputError):
+            prepare("text", query="?!")
+
     def test_custom_counter_drives_standalone_and_full_request_decisions(self):
         seen = []
 

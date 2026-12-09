@@ -229,11 +229,17 @@ impl SdkClient {
         if root.contains_key("store") {
             return Err(bad());
         }
-        if !matches!(kind, CallKind::Restore) {
+        if matches!(kind, CallKind::Restore) {
+            if let Some(query) = self.defaults.get("query") {
+                root.entry("query").or_insert_with(|| query.clone());
+            }
+        } else {
             let mut defaults = self.defaults.clone();
             let wrapper = matches!(kind, CallKind::Wrapper);
-            if wrapper || matches!(kind, CallKind::Provider) {
+            let provider = wrapper || matches!(kind, CallKind::Provider);
+            if provider {
                 defaults.remove("format");
+                defaults.remove("query");
             }
             if wrapper {
                 defaults.remove("target_tokens");
@@ -244,8 +250,12 @@ impl SdkClient {
                     return Err(bad());
                 };
                 for (key, value) in options {
-                    if wrapper
-                        && matches!(key.as_str(), "format" | "target_tokens" | "require_target")
+                    if (provider && key == "query")
+                        || (wrapper
+                            && matches!(
+                                key.as_str(),
+                                "format" | "target_tokens" | "require_target"
+                            ))
                     {
                         return Err(bad());
                     }

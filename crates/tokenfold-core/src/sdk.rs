@@ -75,6 +75,8 @@ struct PrepareOptions {
     mode: SupportMode,
     #[serde(deserialize_with = "present_format")]
     format: Option<Format>,
+    #[serde(deserialize_with = "present_query")]
+    query: Option<Option<String>>,
     fidelity: Fidelity,
     representation: Representation,
     target_tokens: Option<usize>,
@@ -86,6 +88,12 @@ struct PrepareOptions {
 
 fn present_format<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Format>, D::Error> {
     Format::deserialize(value).map(Some)
+}
+
+fn present_query<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(value).map(Some)
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -219,6 +227,15 @@ fn prepare_policy(
     store: Option<&ClientStore>,
 ) -> Result<CompressionPolicy, ErrorData> {
     let bad_option = |_| ErrorData::new(Code::BadOption);
+    let query = options
+        .query
+        .as_ref()
+        .and_then(|query| query.as_deref())
+        .map(|query| {
+            crate::relevance::PruningQuery::new(query)
+                .ok_or_else(|| ErrorData::new(Code::BadOption))
+        })
+        .transpose()?;
     match options.fidelity {
         Fidelity::Reversible if store.is_none() => {
             return Err(ErrorData::new(Code::NeedsStore));
@@ -253,10 +270,15 @@ fn prepare_policy(
             .retrieval_store_handle(Arc::clone(store));
     }
     if options.fidelity == Fidelity::Reversible
-        && (options.target_tokens.is_some() || options.policy.keep_ratio.is_some())
+        && (options.target_tokens.is_some()
+            || options.policy.keep_ratio.is_some()
+            || query.is_some())
     {
         builder = builder.pruning(PruningPolicy {
-            keep_ratio: options.policy.keep_ratio,
+            keep_ratio: options
+                .policy
+                .keep_ratio
+                .or_else(|| (query.is_some() && options.target_tokens.is_none()).then_some(0.3)),
             retrieval_namespace: None,
             preserve_paths: Vec::new(),
             retrieval_store: None,
@@ -268,7 +290,11 @@ fn prepare_policy(
     for id in &options.disable {
         builder = builder.disable(id.as_str());
     }
-    builder.build().map_err(bad_option)
+    let mut policy = builder.build().map_err(bad_option)?;
+    if policy.pruning_enabled() {
+        policy.pruning_query = query;
+    }
+    Ok(policy)
 }
 
 struct Draft {
@@ -862,7 +888,7 @@ fn plan_provider_call(
     client: Option<&SdkClient>,
     start: Instant,
 ) -> Result<Draft, ErrorData> {
-    if options.format.is_some() {
+    if options.format.is_some() || options.query.is_some() {
         return Err(ErrorData::new(Code::BadOption));
     }
     let (mode, off) = effective_mode(options.mode);
