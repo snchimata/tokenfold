@@ -64,6 +64,74 @@ pub(crate) fn minify_json_checked(
 
 const SCAN_CHUNK_BYTES: usize = 4096;
 
+/// Identify a decimal integer the JSON value decoder cannot represent as a signed or unsigned
+/// 64-bit integer. Check spelling before parsing can round it, ignoring strings and floats.
+/// An overflow is only reported for valid JSON syntax; the caller owns any stricter validation.
+#[doc(hidden)]
+pub fn has_out_of_range_integer(input: &[u8], mut expired: impl FnMut() -> bool) -> Option<bool> {
+    fn too_large(number: &[u8]) -> bool {
+        let (digits, limit): (&[u8], &[u8]) = if let Some(digits) = number.strip_prefix(b"-") {
+            (digits, b"9223372036854775808")
+        } else {
+            (number, b"18446744073709551615")
+        };
+        digits.len() > limit.len() || (digits.len() == limit.len() && digits > limit)
+    }
+
+    let mut start = None;
+    let mut float = false;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut found = false;
+    for (index, &byte) in input.iter().enumerate() {
+        if index % SCAN_CHUNK_BYTES == 0 && expired() {
+            return None;
+        }
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if let Some(begin) = start {
+            match byte {
+                b'0'..=b'9' => continue,
+                b'.' | b'e' | b'E' | b'+' | b'-' => {
+                    float = true;
+                    continue;
+                }
+                _ => {}
+            }
+            if !float && too_large(&input[begin..index]) {
+                found = true;
+                break;
+            }
+            start = None;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'-' | b'0'..=b'9' => {
+                start = Some(index);
+                float = false;
+            }
+            _ => {}
+        }
+    }
+    found |= !float && start.is_some_and(|begin| too_large(&input[begin..]));
+    if !found {
+        return (!expired()).then_some(false);
+    }
+    // IgnoredAny checks the number grammar without converting an arbitrarily long integer to f64.
+    match read_json_checked::<serde::de::IgnoredAny>(input, expired) {
+        Ok(value) => value.map(|_| true),
+        Err(_) => Some(false),
+    }
+}
+
 #[doc(hidden)]
 pub fn parse_json_checked(
     input: &[u8],

@@ -106,6 +106,39 @@ fn native_request(protocol: &str, request: &str, options: Value) -> Value {
         .unwrap()
 }
 
+#[test]
+fn sdk_preserves_unsafe_number_units_and_still_prepares_unrelated_tool_results() {
+    let unsafe_text = r#"{ "id" : 18446744073709551616, "samples" : [ 1, 2, 3 ] }"#;
+    let safe_text = r#"{ "rows" : [ 1, 2, 3, 4, 5 ] }"#;
+    let messages = json!([
+        {"role":"assistant","tool_calls":[{"id":"before","function":{"name":"lookup"}}]},
+        {"role":"tool","tool_call_id":"before","content":unsafe_text},
+        {"role":"assistant","tool_calls":[{"id":"after","function":{"name":"lookup"}}]},
+        {"role":"tool","tool_call_id":"after","content":safe_text},
+    ]);
+    let request = json!({"model":"gpt-4o","messages":messages}).to_string();
+    let result = native_request("openai_chat", &request, json!({"representation":"json"}));
+    let output: Value = serde_json::from_str(result["output"].as_str().unwrap()).unwrap();
+    assert_eq!(output["messages"][1]["content"], unsafe_text);
+    assert_eq!(output["messages"][3]["content"], r#"{"rows":[1,2,3,4,5]}"#);
+    assert_eq!(
+        result["receipt"]["units"][0]["skip_reason"],
+        "unsafe_number"
+    );
+
+    let only = json!({"model":"gpt-4o","messages":messages.as_array().unwrap()[..2]}).to_string();
+    let kept = native_request("openai_chat", &only, json!({}));
+    assert_eq!(kept["output"], only);
+    assert_eq!(kept["reason"], "unsafe_number");
+    assert_eq!(kept["receipt"]["units"][0]["skip_reason"], "unsafe_number");
+
+    let huge = only.replace("18446744073709551616", &"9".repeat(400));
+    let kept = native_request("openai_chat", &huge, json!({}));
+    assert_eq!(kept["output"], huge);
+    assert_eq!(kept["reason"], "unsafe_number");
+    assert_eq!(kept["receipt"]["units"][0]["skip_reason"], "unsafe_number");
+}
+
 fn retrieve_catalog(protocol: &str) -> String {
     let tool = tokenfold_adapters::sdk::retrieve_tool_json(protocol).unwrap();
     format!(r#"[ {tool} ]"#)

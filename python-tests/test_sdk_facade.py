@@ -85,6 +85,14 @@ class TestSdkFacade(unittest.TestCase):
             self.assertIn("$[member 1][1]", message)
             self.assertNotIn("private", message)
 
+    def test_raw_out_of_range_integers_keep_the_original_representation(self):
+        for number in ["18446744073709551616", "-9223372036854775809", "9" * 400]:
+            source = f'{{ "value" : {number}, "valid" : [ 1, 2 ] }}'
+            for representation in ("json", "folded"):
+                d = prepare(source, representation=representation)
+                self.assertEqual((d.output, d.changed, d.reason), (source, False, "unsafe_number"))
+                self.assertEqual(d.receipt["bypass"]["reason"], "unsafe_number")
+
     def test_read_switch_on_every_call(self):
         with Tokenfold() as tf, patch.dict("os.environ", {"TOKENFOLD_SDK_OFF": "1"}):
             source = '{ "rows" : [ 1, 2 ] }'

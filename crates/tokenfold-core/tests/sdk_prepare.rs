@@ -1,6 +1,60 @@
 use tokenfold_core::sdk::prepare_json;
 
 #[test]
+fn raw_sdk_out_of_range_integers_are_left_byte_exact() {
+    use serde_json::{Value, json};
+
+    let prepare = |text: &str, format: &str, representation: &str| -> Value {
+        let call = json!({"input":{"kind":"text","text":text},"options":{"format":format,"representation":representation}});
+        serde_json::from_str(&prepare_json(&call.to_string()).unwrap()).unwrap()
+    };
+    let oversized = "9".repeat(400);
+    for digits in ["18446744073709551616", "-9223372036854775809", &oversized] {
+        let text = format!("{{ \"value\": {digits}, \"kept\": [ 1, 2 ] }}");
+        for representation in ["json", "folded"] {
+            let result = prepare(&text, "json", representation);
+            assert_eq!(result["output"], text);
+            assert_eq!(result["changed"], false);
+            assert_eq!(result["reason"], "unsafe_number");
+        }
+        assert_eq!(prepare(&text, "auto", "json")["reason"], "unsafe_number");
+    }
+    let text = r#"{ "bounds": [18446744073709551615, -9223372036854775808], "decimals": [18446744073709551616.0, 18446744073709551616e-1], "text": "say \"18446744073709551616\"" }"#;
+    assert_eq!(prepare(text, "json", "json")["changed"], true);
+    let invalid = prepare("{\"value\":18446744073709551616,]", "json", "json");
+    assert_eq!(invalid["error"]["code"], "not_json");
+    assert!(invalid.get("output").is_none());
+    let hard = json!({"input":{"kind":"text","text":"{ \"value\": 18446744073709551616 }"},
+        "options":{"target_tokens":1,"require_target":true}});
+    let hard: Value = serde_json::from_str(&prepare_json(&hard.to_string()).unwrap()).unwrap();
+    assert_eq!(hard["error"]["code"], "unmet");
+    assert!(hard.get("output").is_none());
+}
+
+#[test]
+fn raw_sdk_number_guard_does_not_bypass_mandatory_redaction() {
+    use serde_json::{Value, json};
+
+    let secret = format!("ghp_{}", "A".repeat(36));
+    let text = format!("{{ \"overflow\": 18446744073709551616, \"credential\": \"{secret}\" }}");
+    let call = json!({"input":{"kind":"text","text":text},"options":{"representation":"json"}});
+    let decision: Value = serde_json::from_str(&prepare_json(&call.to_string()).unwrap()).unwrap();
+    let output = decision["output"]
+        .as_str()
+        .expect("must return a checked baseline");
+    assert!(!output.contains(&secret));
+    assert!(output.starts_with("{ \"overflow\": 18446744073709551616, \"credential\": \""));
+    assert!(output.ends_with("\" }"));
+    assert_eq!(decision["reason"], "unsafe_number");
+    let refusing = call
+        .to_string()
+        .replace("18446744073709551616", &"9".repeat(400));
+    let refused: Value = serde_json::from_str(&prepare_json(&refusing).unwrap()).unwrap();
+    assert_eq!(refused["error"]["code"], "not_json");
+    assert!(refused.get("output").is_none());
+}
+
+#[test]
 fn private_restore_wire_fixtures() {
     let fixtures: Vec<serde_json::Value> = serde_json::from_str(include_str!(
         "../../../tests/fixtures/sdk-prepare/restore.json"

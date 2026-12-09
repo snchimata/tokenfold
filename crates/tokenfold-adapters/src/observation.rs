@@ -1053,7 +1053,10 @@ fn prepare_provider_request(
         && policy
             .target_tokens
             .is_some_and(|target| original_tokens <= target);
-    let mut sdk = reversible.then(|| SdkTools {
+    let sdk_surface = forwarding.is_none();
+    let mut sdk = (sdk_surface || reversible).then(|| SdkTools {
+        guard_numbers: sdk_surface,
+        reversible,
         pruning: (retrieve && !target_already_met && unit_policy.pruning.is_some())
             .then_some(&unit_policy),
         last_assistant,
@@ -1119,7 +1122,16 @@ fn prepare_provider_request(
             _ => "no_verified_savings",
         });
     }
-    if reversible && !retrieve && prepared.reason != Some("deadline") {
+    if prepared.candidate.is_none()
+        && prepared.reason != Some("deadline")
+        && receipts
+            .units
+            .iter()
+            .any(|unit| unit.skip_reason.as_deref() == Some("unsafe_number"))
+    {
+        prepared.reason = Some("unsafe_number");
+    }
+    if reversible && !retrieve && !matches!(prepared.reason, Some("deadline" | "unsafe_number")) {
         prepared.reason = Some("no_retrieve_tool");
     }
     prepared.reverted_units = receipts.reverted_count();
@@ -1232,6 +1244,8 @@ fn retrieve_choice_allows(format: AdapterFormat, wire: &Value) -> bool {
 }
 
 struct SdkTools<'a> {
+    guard_numbers: bool,
+    reversible: bool,
     pruning: Option<&'a CompressionPolicy>,
     last_assistant: Option<usize>,
     originals: Vec<DroppedItem>,
@@ -1439,6 +1453,7 @@ fn observe_since(
     let role_units =
         compression.role_policy.compress_system || compression.role_policy.compress_user_messages;
     let frozen = compression.role_policy.frozen_prefix_messages;
+    let guard_numbers = sdk.as_ref().is_some_and(|sdk| sdk.guard_numbers);
     let Ok(raw_wire) = std::str::from_utf8(payload) else {
         return Ok(keep(Disposition::NotAChatRequest));
     };
@@ -1452,7 +1467,15 @@ fn observe_since(
             {
                 return Ok(keep(Disposition::NotAChatRequest));
             }
-            provider::responses_units(&baseline, raw_wire, policy, frozen, &skip, &expired)
+            provider::responses_units(
+                &baseline,
+                raw_wire,
+                policy,
+                frozen,
+                &skip,
+                &expired,
+                guard_numbers,
+            )
         }
         AdapterFormat::GeminiGenerateContent => {
             provider::gemini_units(&baseline, raw_wire, policy, frozen, &skip, &expired)
@@ -1471,9 +1494,25 @@ fn observe_since(
                 }));
             };
             let units = if format == AdapterFormat::AnthropicMessages {
-                anthropic_eligible_results(messages, &raw, policy, frozen, &skip, &expired)
+                anthropic_eligible_results(
+                    messages,
+                    &raw,
+                    policy,
+                    frozen,
+                    &skip,
+                    &expired,
+                    guard_numbers,
+                )
             } else {
-                eligible_results(messages, &raw, policy, frozen, &skip, &expired)
+                eligible_results(
+                    messages,
+                    &raw,
+                    policy,
+                    frozen,
+                    &skip,
+                    &expired,
+                    guard_numbers,
+                )
             };
             chat_raw = Some(raw);
             units
@@ -1755,6 +1794,7 @@ fn eligible_results<'a>(
     frozen: usize,
     skip: &dyn Fn(&str) -> bool,
     expired: &dyn Fn() -> bool,
+    guard_numbers: bool,
 ) -> Vec<Eligible<'a>> {
     let mut eligible = Vec::new();
     let mut index = 0usize;
@@ -1797,16 +1837,17 @@ fn eligible_results<'a>(
             .map(|(offset, (message, call))| {
                 let content = message["content"].as_str()?;
                 let wire = raw.messages.get(index + offset)?.content?;
-                (!expired() && !skip(content) && is_eligible(content, policy, expired)).then(|| {
-                    Eligible {
-                        wire,
-                        content,
-                        object: false,
-                        role_format: None,
-                        path: format!("/messages/{}/content", index + offset),
-                        role: "tool",
-                        tool: call["function"]["name"].as_str(),
-                    }
+                (!expired()
+                    && !skip(content)
+                    && is_eligible_result(content, policy, expired, guard_numbers))
+                .then(|| Eligible {
+                    wire,
+                    content,
+                    object: false,
+                    role_format: None,
+                    path: format!("/messages/{}/content", index + offset),
+                    role: "tool",
+                    tool: call["function"]["name"].as_str(),
                 })
             })
             .collect();
@@ -1826,6 +1867,7 @@ fn anthropic_eligible_results<'a>(
     frozen: usize,
     skip: &dyn Fn(&str) -> bool,
     expired: &dyn Fn() -> bool,
+    guard_numbers: bool,
 ) -> Vec<Eligible<'a>> {
     let mut eligible = Vec::new();
     for (index, (pair, wire)) in messages.windows(2).zip(raw.messages.windows(2)).enumerate() {
@@ -1833,7 +1875,8 @@ fn anthropic_eligible_results<'a>(
             return Vec::new();
         }
         if index + 1 >= frozen
-            && let Some(group) = anthropic_group(pair, wire, index + 1, policy, skip, expired)
+            && let Some(group) =
+                anthropic_group(pair, wire, index + 1, policy, skip, expired, guard_numbers)
         {
             eligible.extend(group);
         }
@@ -1848,6 +1891,7 @@ fn anthropic_group<'a>(
     policy: &ObservationPolicy,
     skip: &dyn Fn(&str) -> bool,
     expired: &dyn Fn() -> bool,
+    guard_numbers: bool,
 ) -> Option<Vec<Eligible<'a>>> {
     let [assistant, user] = pair else { return None };
     if assistant.get("role").and_then(Value::as_str) != Some("assistant")
@@ -1905,7 +1949,10 @@ fn anthropic_group<'a>(
         let start = units.len();
         for (part, content) in result_text_parts(content, "text") {
             let content = content?;
-            if expired() || skip(content) || !is_eligible(content, policy, expired) {
+            if expired()
+                || skip(content)
+                || !is_eligible_result(content, policy, expired, guard_numbers)
+            {
                 return None;
             }
             let wire = match part {
@@ -1983,6 +2030,27 @@ fn is_eligible(content: &str, policy: &ObservationPolicy, expired: &dyn Fn() -> 
         parse_unambiguous_json_checked(content.as_bytes(), expired),
         Ok(Some(Value::Object(_) | Value::Array(_)))
     )
+}
+
+fn is_eligible_result(
+    content: &str,
+    policy: &ObservationPolicy,
+    expired: &dyn Fn() -> bool,
+    guard_numbers: bool,
+) -> bool {
+    // Even when serde cannot parse the magnitude as f64, the SDK can identify the
+    // original unit solely to emit an inline receipt. Do not widen proxy selection.
+    is_eligible(content, policy, expired)
+        || (guard_numbers
+            && content.len() >= policy.min_content_tokens
+            && matches!(
+                content.as_bytes().trim_ascii_start().first(),
+                Some(b'{' | b'[')
+            )
+            && tokenfold_core::transforms::json::has_out_of_range_integer(
+                content.as_bytes(),
+                expired,
+            ) == Some(true))
 }
 
 /// Builds and fully verifies the candidate, returning its serialized bytes or the reason it was
@@ -2124,6 +2192,20 @@ fn splice_unit(
             Some(false) => {}
             None => return Err("deadline".into()),
         }
+        if sdk.as_ref().is_some_and(|sdk| sdk.guard_numbers) {
+            let text = provider::codex_mcp_body(item.content).unwrap_or(item.content);
+            match tokenfold_core::transforms::json::has_out_of_range_integer(
+                text.as_bytes(),
+                &expired,
+            ) {
+                Some(true) => {
+                    candidate.extend_from_slice(wire);
+                    return Ok(UnitEdit::Inline("unsafe_number"));
+                }
+                Some(false) => {}
+                None => return Err("deadline".into()),
+            }
+        }
     }
     if item.role == "tool"
         && let Some(reason) = compression.original_rewrite_guard(item.content.as_bytes(), &expired)
@@ -2207,7 +2289,7 @@ fn splice_unit(
         candidate.extend_from_slice(&replacement);
         return Ok(UnitEdit::Lossless("framed_json_whitespace_only"));
     }
-    let sdk_tool = sdk.is_some() && item.role_format.is_none();
+    let sdk_tool = sdk.as_ref().is_some_and(|sdk| sdk.reversible) && item.role_format.is_none();
     if let Some(sdk) = sdk.filter(|_| sdk_tool) {
         if item.content.len() > tokenfold_core::sdk::MAX_RESTORE_BYTES {
             candidate.extend_from_slice(wire);
@@ -2410,10 +2492,18 @@ mod tests {
             min_content_tokens: 0,
         };
         let polls = std::cell::Cell::new(0);
-        let units = provider::responses_units(&parsed, &body, &active, 0, &|_| false, &|| {
-            polls.set(polls.get() + 1);
-            polls.get() >= 12
-        });
+        let units = provider::responses_units(
+            &parsed,
+            &body,
+            &active,
+            0,
+            &|_| false,
+            &|| {
+                polls.set(polls.get() + 1);
+                polls.get() >= 12
+            },
+            false,
+        );
         assert!(
             units.is_empty(),
             "no borrowed span may escape a cancelled walk"

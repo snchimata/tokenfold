@@ -131,6 +131,24 @@ pub fn compress_client_bypass(
     )
 }
 
+/// Keep all bytes outside mandatory masks when an SDK number cannot be represented.
+pub(crate) fn compress_sdk_unsafe_number(
+    input: CompressionInput,
+    policy: &CompressionPolicy,
+) -> Result<CompressionOutput, TokenFoldError> {
+    let mut output = redact_only(
+        input,
+        policy,
+        "sdk",
+        "unsafe_number",
+        None,
+        CompressionPath::RedactOnly { check_json: true },
+    )?;
+    output.report.format = format_label(InputFormat::Json).into();
+    output.report.output_encoding = "json".into();
+    Ok(output)
+}
+
 fn redact_only(
     input: CompressionInput,
     policy: &CompressionPolicy,

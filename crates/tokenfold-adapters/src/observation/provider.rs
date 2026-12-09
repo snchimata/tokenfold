@@ -1,7 +1,8 @@
 //! Explicit Responses and GenerateContent selectors. Selection is independent of proxy routing.
 
 use super::{
-    Eligible, ObservationPolicy, RawBlock, is_eligible, result_text_parts, roles::Selection, wire,
+    Eligible, ObservationPolicy, RawBlock, is_eligible, is_eligible_result, result_text_parts,
+    roles::Selection, wire,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -69,6 +70,7 @@ pub(super) fn responses_units<'a>(
     frozen: usize,
     skip: &dyn Fn(&str) -> bool,
     expired: &dyn Fn() -> bool,
+    guard_numbers: bool,
 ) -> Vec<Eligible<'a>> {
     let Some(items) = baseline["input"].as_array() else {
         return Vec::new();
@@ -155,7 +157,15 @@ pub(super) fn responses_units<'a>(
             return Vec::new();
         };
         if eligible_group {
-            let units = response_item_units(item, &raw, (index, tool, mcp), policy, skip, expired);
+            let units = response_item_units(
+                item,
+                &raw,
+                (index, tool, mcp),
+                policy,
+                skip,
+                expired,
+                guard_numbers,
+            );
             if let Some(mut units) = units {
                 group.append(&mut units);
             } else {
@@ -176,6 +186,7 @@ fn response_item_units<'a>(
     policy: &ObservationPolicy,
     skip: &dyn Fn(&str) -> bool,
     expired: &dyn Fn() -> bool,
+    guard_numbers: bool,
 ) -> Option<Vec<Eligible<'a>>> {
     if !item["status"].is_null() && item["status"] != "completed" {
         return None;
@@ -194,8 +205,18 @@ fn response_item_units<'a>(
                 && tool.is_some_and(|tool| !tool.is_empty())
                 && part.is_none()
                 && content.len() >= policy.min_content_tokens
-                && codex_mcp_body(content).is_some_and(|body| codex_mcp_can_shrink(body, expired));
-            if expired() || skip(content) || !(framed || is_eligible(content, policy, expired)) {
+                && codex_mcp_body(content).is_some_and(|body| {
+                    codex_mcp_can_shrink(body, expired)
+                        || (guard_numbers
+                            && tokenfold_core::transforms::json::has_out_of_range_integer(
+                                body.as_bytes(),
+                                expired,
+                            ) == Some(true))
+                });
+            if expired()
+                || skip(content)
+                || !(framed || is_eligible_result(content, policy, expired, guard_numbers))
+            {
                 return None;
             }
             let wire = match part {

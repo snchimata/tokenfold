@@ -363,10 +363,34 @@ fn prepare(
             )
         }
     };
+    let expired = || {
+        policy
+            .deadline_ms
+            .is_some_and(|ms| start.elapsed() >= Duration::from_millis(ms))
+    };
+    let raw_number_skip = if !typed
+        && mode != SupportMode::Passthrough
+        && (matches!(options.format, Some(Format::Json))
+            || (!matches!(options.format, Some(Format::Text))
+                && matches!(
+                    text.as_bytes().trim_ascii_start().first(),
+                    Some(b'{' | b'[')
+                ))) {
+        match crate::transforms::json::has_out_of_range_integer(text.as_bytes(), expired) {
+            Some(true) => Some("unsafe_number"),
+            Some(false) => None,
+            None => Some("deadline"),
+        }
+    } else {
+        None
+    };
     let (kind, format) = match options.format.unwrap_or_default() {
         Format::Text => ("text".into(), InputFormat::PlainText),
         Format::Json => ("json".into(), InputFormat::Json),
         Format::Auto if typed => ("json".into(), InputFormat::Json),
+        Format::Auto if raw_number_skip == Some("unsafe_number") => {
+            ("json".into(), InputFormat::Json)
+        }
         Format::Auto => match crate::router::detect(text.as_bytes()) {
             crate::router::ContentKind::Json | crate::router::ContentKind::JsonMessages => {
                 ("json".into(), InputFormat::Json)
@@ -386,24 +410,24 @@ fn prepare(
         } else {
             None
         };
-    let skip = reversible_skip.or_else(|| {
-        if mode == SupportMode::Passthrough {
-            return None;
-        }
-        let expired = || {
-            policy
-                .deadline_ms
-                .is_some_and(|ms| start.elapsed() >= Duration::from_millis(ms))
-        };
-        let reason = policy.original_rewrite_guard(text.as_bytes(), expired)?;
-        // Non-reversible SDK preparation still owns its existing mandatory redaction.
-        if options.fidelity != Fidelity::Reversible
-            && crate::transforms::redaction::contains_secret(text.as_bytes())
-        {
-            return None;
-        }
-        Some(if expired() { "deadline" } else { reason })
-    });
+    let number_requires_redaction = raw_number_skip.is_some()
+        && options.fidelity != Fidelity::Reversible
+        && crate::transforms::redaction::contains_secret(text.as_bytes());
+    let skip = reversible_skip
+        .or(raw_number_skip.filter(|_| !number_requires_redaction))
+        .or_else(|| {
+            if mode == SupportMode::Passthrough {
+                return None;
+            }
+            let reason = policy.original_rewrite_guard(text.as_bytes(), expired)?;
+            // Non-reversible SDK preparation still owns its existing mandatory redaction.
+            if options.fidelity != Fidelity::Reversible
+                && crate::transforms::redaction::contains_secret(text.as_bytes())
+            {
+                return None;
+            }
+            Some(if expired() { "deadline" } else { reason })
+        });
     if let Some(ms) = policy.deadline_ms.filter(|&ms| ms > 0) {
         let limit = Duration::from_millis(ms);
         let ready = crate::token_estimator::prepare_sdk_data_estimator(
@@ -480,7 +504,14 @@ fn prepare(
             bytes: text.as_bytes().to_vec(),
         };
         let working = working_policy.as_ref().unwrap_or(&policy);
-        let output = if working.pruning_enabled() {
+        let output = if number_requires_redaction && raw_number_skip == Some("unsafe_number") {
+            // A syntactic overflow is safe to keep, but mandatory masking still requires
+            // the strict shape proof. Never release unscreened bytes if that proof fails.
+            crate::router::validate_json_checked(text.as_bytes(), expired)
+                .map_err(|_| ErrorData::new(Code::NotJson))?
+                .ok_or_else(|| ErrorData::new(Code::Busy))?;
+            crate::pipeline::compress_sdk_unsafe_number(input, working)
+        } else if working.pruning_enabled() {
             crate::pipeline::plan_sdk_pruning(input, working, start, None, &mut originals)
         } else {
             crate::pipeline::compress_since(input, working, start)

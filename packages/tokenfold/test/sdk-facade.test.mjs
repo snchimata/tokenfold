@@ -85,6 +85,17 @@ test('typed JSON error reports a position without user keys, values or traps', a
   assert.equal(touched, false);
 });
 
+test('raw out-of-range integers keep the original representation', async () => {
+  for (const number of ['18446744073709551616', '-9223372036854775809', '9'.repeat(400)]) {
+    const text = `{ "value" : ${number}, "valid" : [ 1, 2 ] }`;
+    for (const representation of ['json', 'folded']) {
+      const decision = await prepare(text, { representation });
+      assert.deepEqual([decision.output, decision.changed, decision.reason], [text, false, 'unsafe_number']);
+      assert.equal(decision.receipt.bypass.reason, 'unsafe_number');
+    }
+  }
+});
+
 test('reads the off switch on each call', async () => {
   const prior = process.env.TOKENFOLD_SDK_OFF;
   const tf = new Tokenfold();
