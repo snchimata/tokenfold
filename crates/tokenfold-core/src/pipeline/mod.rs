@@ -1558,9 +1558,7 @@ fn apply_lossy_reduction(
     deadline: &Deadline,
     planned_originals: Option<&mut Vec<transforms::json_prune::DroppedItem>>,
 ) -> Result<(Vec<u8>, usize, TransformReport), TokenFoldError> {
-    use transforms::json_prune::{
-        PruneAttempt, QueryRanking, count_prune_trial, prune_with_counts,
-    };
+    use transforms::json_prune::{PruneAttempt, PruneCounter, QueryRanking, prune_with_counts};
 
     let protected_rows = std::cell::Cell::new(false);
     let protection_warnings = || {
@@ -1650,6 +1648,12 @@ fn apply_lossy_reduction(
     let min_items = policy.thresholds.min_items;
     let mut query = policy.pruning_query.as_ref().map(QueryRanking::new);
     let mut select = |options: &transforms::json_prune::LossyOptions| {
+        let mut timed_count = count;
+        let counter = if deadline.clock.is_some() {
+            PruneCounter::Bounded(&mut timed_count)
+        } else {
+            PruneCounter::Unbounded(estimator)
+        };
         prune_with_counts(
             bytes,
             options,
@@ -1657,13 +1661,7 @@ fn apply_lossy_reduction(
             irreversible,
             query.as_mut(),
             policy.preserve_patterns.as_ref(),
-            |trial, baseline| {
-                if deadline.clock.is_some() {
-                    count(trial)
-                } else {
-                    Some(count_prune_trial(estimator, trial, baseline))
-                }
-            },
+            counter,
         )
     };
     let mut selected = select(&options);

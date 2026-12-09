@@ -186,7 +186,7 @@ fn prune_with_min_items(
             false,
             None,
             None,
-            |bytes, baseline| Some(count_prune_trial(estimator, bytes, baseline)),
+            PruneCounter::Unbounded(estimator),
         )? {
             PruneAttempt::Selected(outcome, _) => Some(outcome),
             PruneAttempt::Unchanged | PruneAttempt::ProtectedRows | PruneAttempt::Uncounted => None,
@@ -194,14 +194,56 @@ fn prune_with_min_items(
     )
 }
 
-pub(crate) fn count_prune_trial(
-    estimator: &dyn TokenEstimator,
-    bytes: &[u8],
-    baseline: Option<(&[u8], usize)>,
-) -> usize {
-    match baseline {
-        Some((before, tokens)) => estimator.count_bytes_after_replacement(before, bytes, tokens),
-        None => estimator.count_bytes(bytes),
+pub(crate) enum PruneCounter<'a> {
+    Unbounded(&'a dyn TokenEstimator),
+    Bounded(&'a mut dyn FnMut(&[u8]) -> Option<usize>),
+}
+
+impl PruneCounter<'_> {
+    fn count(&mut self, bytes: &[u8], baseline: Option<(&[u8], usize)>) -> Option<usize> {
+        match self {
+            Self::Unbounded(estimator) => Some(match baseline {
+                Some((before, tokens)) => {
+                    estimator.count_bytes_after_replacement(before, bytes, tokens)
+                }
+                None => estimator.count_bytes(bytes),
+            }),
+            Self::Bounded(count) => count(bytes),
+        }
+    }
+
+    fn units(&mut self, units: &[&[u8]]) -> Option<Vec<i64>> {
+        match self {
+            Self::Unbounded(estimator) => {
+                let counts = estimator.count_json_units(units);
+                (counts.len() == units.len())
+                    .then(|| counts.into_iter().map(|n| n as i64).collect())
+            }
+            Self::Bounded(count) => units
+                .iter()
+                .map(|unit| count(unit).map(|n| n as i64))
+                .collect(),
+        }
+    }
+
+    fn delta(
+        &mut self,
+        before: &[u8],
+        after: &[u8],
+        baseline: &mut Option<usize>,
+    ) -> Option<(i64, Option<usize>)> {
+        if let Self::Unbounded(estimator) = self
+            && let Some(delta) = estimator.count_replacement_delta(before, after)
+        {
+            return Some((delta, None));
+        }
+        let without = if let Some(tokens) = *baseline {
+            tokens
+        } else {
+            *baseline.insert(self.count(before, None)?)
+        };
+        let with = self.count(after, Some((before, without)))?;
+        Some((with as i64 - without as i64, Some(with)))
     }
 }
 
@@ -282,7 +324,7 @@ pub(crate) fn prune_with_counts(
     remove: bool,
     query: Option<&mut QueryRanking<'_>>,
     patterns: Option<&PreservePatterns>,
-    mut count: impl FnMut(&[u8], Option<(&[u8], usize)>) -> Option<usize>,
+    mut counter: PruneCounter<'_>,
 ) -> Result<PruneAttempt, JsonPruneError> {
     if input.is_empty() || options.ratio >= 1.0 {
         return Ok(PruneAttempt::Unchanged);
@@ -366,24 +408,20 @@ pub(crate) fn prune_with_counts(
     // tokenizing each unit INDEPENDENTLY once (fast: no growing joint string), not from a
     // different, less accurate estimator — the real estimator is used throughout, just applied
     // per-item instead of to a joint re-tokenize until tier 3.
-    let Some(marker_tokens_cache): Option<Vec<i64>> = candidates
-        .iter()
-        .map(|candidate| {
-            if candidate.marker_bytes.is_empty() {
-                Some(0)
-            } else {
-                count(&candidate.marker_bytes, None).map(|n| n as i64)
-            }
-        })
-        .collect()
-    else {
-        return Ok(PruneAttempt::Uncounted);
+    let marker_tokens_cache = if remove {
+        vec![0; candidates.len()]
+    } else {
+        let markers: Vec<_> = candidates
+            .iter()
+            .map(|c| c.marker_bytes.as_slice())
+            .collect();
+        let Some(counts) = counter.units(&markers) else {
+            return Ok(PruneAttempt::Uncounted);
+        };
+        counts
     };
-    let Some(real_tokens_cache): Option<Vec<i64>> = candidates
-        .iter()
-        .map(|c| count(&c.bytes, None).map(|n| n as i64))
-        .collect()
-    else {
+    let rows: Vec<_> = candidates.iter().map(|c| c.bytes.as_slice()).collect();
+    let Some(real_tokens_cache) = counter.units(&rows) else {
         return Ok(PruneAttempt::Uncounted);
     };
 
@@ -462,28 +500,22 @@ pub(crate) fn prune_with_counts(
             // no joint re-tokenize) plus an empirically-calibrated margin — accept without the
             // expensive joint-assembly exact call.
             || trial_tokens + margin <= budget_tokens
-            // Tier 3 (exact, the only real decider when 1/2 are inconclusive, capped above): re-
-            // tokenize this candidate's OWN array, comparing against its current exact count
-            // (not an independent sum that would miss BPE effects across adjacent items).
+            // Tier 3: count the exact array delta, including BPE effects across adjacent rows.
             || (exact_trials_used[a] < MAX_EXACT_TRIALS_PER_ARRAY && {
                 exact_trials_used[a] += 1;
                 if exact_arrays[a].is_none() {
-                    let before = assemble(&arrays[a], &kept_mask[a], &markers[a]);
-                    let Some(tokens) = count(&before, None) else {
-                        return Ok(PruneAttempt::Uncounted);
-                    };
-                    exact_arrays[a] = Some((before, tokens));
+                    let before = assemble(&arrays[a], a, &kept_mask[a], &candidates);
+                    exact_arrays[a] = Some((before, None));
                 }
-                let (before, without) = exact_arrays[a].as_ref().unwrap();
+                let (before, baseline) = exact_arrays[a].as_mut().unwrap();
                 kept_mask[a][c.item_idx] = true;
-                let after = assemble(&arrays[a], &kept_mask[a], &markers[a]);
+                let after = assemble(&arrays[a], a, &kept_mask[a], &candidates);
                 kept_mask[a][c.item_idx] = false;
-                let Some(with) = count(&after, Some((before, *without))) else {
+                let Some((delta, tokens)) = counter.delta(before, &after, baseline) else {
                     return Ok(PruneAttempt::Uncounted);
                 };
-                let delta = with as i64 - *without as i64;
                 if pool_tokens + delta <= budget_tokens {
-                    exact_arrays[a] = Some((after, with));
+                    exact_arrays[a] = Some((after, tokens));
                     exact_delta = Some(delta);
                     true
                 } else {
@@ -665,15 +697,37 @@ fn diversity_walk_order(candidates: &[Candidate], eligible: &[usize]) -> Vec<usi
     order
 }
 
-fn assemble(array: &EligibleArray, kept_mask: &[bool], markers: &[Option<Value>]) -> Vec<u8> {
-    let items: Vec<&Value> = array
-        .items
+fn assemble(
+    array: &EligibleArray,
+    array_idx: usize,
+    kept_mask: &[bool],
+    candidates: &[Candidate],
+) -> Vec<u8> {
+    let start = candidates.partition_point(|c| c.array_idx < array_idx);
+    let mut optional = candidates[start..]
         .iter()
-        .zip(kept_mask)
-        .zip(markers)
-        .filter_map(|((item, &kept), marker)| kept.then_some(item).or(marker.as_ref()))
-        .collect();
-    serde_json::to_vec(&items).unwrap_or_default()
+        .take_while(|c| c.array_idx == array_idx)
+        .peekable();
+    let mut bytes = vec![b'['];
+    for (index, (item, &kept)) in array.items.iter().zip(kept_mask).enumerate() {
+        let encoded = optional
+            .next_if(|c| c.item_idx == index)
+            .map(|c| if kept { &c.bytes } else { &c.marker_bytes })
+            .filter(|bytes| !bytes.is_empty());
+        if !kept && encoded.is_none() {
+            continue;
+        }
+        if bytes.len() > 1 {
+            bytes.push(b',');
+        }
+        if let Some(encoded) = encoded {
+            bytes.extend_from_slice(encoded);
+        } else if serde_json::to_writer(&mut bytes, item).is_err() {
+            return Vec::new();
+        }
+    }
+    bytes.push(b']');
+    bytes
 }
 
 fn marker_json(hash: &str, namespace: &str) -> Value {
@@ -1341,12 +1395,16 @@ mod tests {
         let input = serde_json::to_vec(&serde_json::json!({"items":items})).unwrap();
         let options = opts(0.0);
         for remove in [false, true] {
-            let PruneAttempt::Selected(outcome, false) =
-                prune_with_counts(&input, &options, 0, remove, None, None, |bytes, _| {
-                    Some(ByteHeuristicEstimator.count_bytes(bytes))
-                })
-                .unwrap()
-            else {
+            let PruneAttempt::Selected(outcome, false) = prune_with_counts(
+                &input,
+                &options,
+                0,
+                remove,
+                None,
+                None,
+                PruneCounter::Unbounded(&ByteHeuristicEstimator),
+            )
+            .unwrap() else {
                 panic!("expected an admitted pruning proposal");
             };
             let output_rows = outcome.json["items"].as_array().unwrap();
@@ -1414,7 +1472,7 @@ mod tests {
                     remove,
                     None,
                     None,
-                    |bytes, baseline| Some(count_prune_trial(&estimator, bytes, baseline)),
+                    PruneCounter::Unbounded(&estimator),
                 )
                 .unwrap() else {
                     panic!("expected pruning with remove={remove}");
@@ -1469,17 +1527,23 @@ mod tests {
         .unwrap();
         let mut empty_array_counts = 0;
         let mut single_row_trials = 0;
-        let PruneAttempt::Selected(outcome, false) =
-            prune_with_counts(&input, &opts(0.0), 0, true, None, None, |bytes, _| {
+        let PruneAttempt::Selected(outcome, false) = prune_with_counts(
+            &input,
+            &opts(0.0),
+            0,
+            true,
+            None,
+            None,
+            PruneCounter::Bounded(&mut |bytes| {
                 if bytes == b"[]" {
                     empty_array_counts += 1;
                 } else if bytes.starts_with(b"[{") {
                     single_row_trials += 1;
                 }
                 Some(ByteHeuristicEstimator.count_bytes(bytes))
-            })
-            .unwrap()
-        else {
+            }),
+        )
+        .unwrap() else {
             panic!("expected all optional rows to be removed");
         };
         assert_eq!(outcome.json["items"], serde_json::json!([]));
@@ -1508,10 +1572,12 @@ mod tests {
                 original_tokens: usize,
             ) -> usize {
                 assert_eq!(original_tokens, before.len());
-                let before: Vec<Value> = serde_json::from_slice(before).unwrap();
+                let original: Vec<Value> = serde_json::from_slice(before).unwrap();
                 let trial: Vec<Value> = serde_json::from_slice(after).unwrap();
-                assert_eq!(before.len(), trial.len());
-                assert!(before.iter().all(|row| row.get("$tf_ref").is_some()));
+                assert_eq!(serde_json::to_vec(&original).unwrap(), before);
+                assert_eq!(serde_json::to_vec(&trial).unwrap(), after);
+                assert_eq!(original.len(), trial.len());
+                assert!(original.iter().all(|row| row.get("$tf_ref").is_some()));
                 assert_eq!(
                     trial.iter().filter(|row| row.get("pad").is_some()).count(),
                     1
@@ -1521,7 +1587,7 @@ mod tests {
             }
         }
 
-        let p = padding();
+        let p = format!("{}\n\"é🌲", padding());
         let input = serde_json::to_vec(&serde_json::json!({
             "items": (0..6).map(|i| serde_json::json!({"id": i, "pad": p})).collect::<Vec<_>>(),
         }))
@@ -1536,9 +1602,17 @@ mod tests {
     fn a_batch_with_only_errors_needs_no_candidate_counts_or_evidence() {
         let bytes = br#"{"items":[{"failed":true},{"error_count":1},{"status":503}]}"#;
         for remove in [false, true] {
-            let outcome = prune_with_counts(bytes, &opts(0.0), 0, remove, None, None, |_, _| {
-                panic!("error-only input need not evaluate a candidate")
-            })
+            let outcome = prune_with_counts(
+                bytes,
+                &opts(0.0),
+                0,
+                remove,
+                None,
+                None,
+                PruneCounter::Bounded(&mut |_| {
+                    panic!("error-only input need not evaluate a candidate")
+                }),
+            )
             .unwrap();
             assert!(matches!(outcome, PruneAttempt::Unchanged));
         }

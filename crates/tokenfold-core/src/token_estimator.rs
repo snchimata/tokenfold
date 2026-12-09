@@ -59,6 +59,12 @@ pub trait TokenEstimator {
     fn info(&self) -> EstimatorInfo;
     fn count_bytes(&self, bytes: &[u8]) -> usize;
 
+    /// Count serialized JSON units separately, in input order, on the same basis as `count_bytes`.
+    #[doc(hidden)]
+    fn count_json_units(&self, units: &[&[u8]]) -> Vec<usize> {
+        units.iter().map(|unit| self.count_bytes(unit)).collect()
+    }
+
     /// Count the replacement on the same basis. The supplied baseline must be this estimator's
     /// count of `before`. Estimators without proven independent cuts recount in full.
     #[doc(hidden)]
@@ -69,6 +75,12 @@ pub trait TokenEstimator {
         _original_tokens: usize,
     ) -> usize {
         self.count_bytes(after)
+    }
+
+    /// Return the exact replacement delta without a full baseline, when cuts are provable.
+    #[doc(hidden)]
+    fn count_replacement_delta(&self, _before: &[u8], _after: &[u8]) -> Option<i64> {
+        None
     }
 
     /// Count on the same basis or return `None` if optional accounting cannot finish.
@@ -156,6 +168,10 @@ pub fn for_request_model(
             self.encoder().count_bytes(bytes)
         }
 
+        fn count_json_units(&self, units: &[&[u8]]) -> Vec<usize> {
+            self.encoder().count_json_units(units)
+        }
+
         fn count_bytes_after_replacement(
             &self,
             before: &[u8],
@@ -164,6 +180,10 @@ pub fn for_request_model(
         ) -> usize {
             self.encoder()
                 .count_bytes_after_replacement(before, after, original_tokens)
+        }
+
+        fn count_replacement_delta(&self, before: &[u8], after: &[u8]) -> Option<i64> {
+            self.encoder().count_replacement_delta(before, after)
         }
 
         fn count_bytes_until(
@@ -341,38 +361,79 @@ impl TiktokenEstimator {
         }
         // The proven punctuation cuts also work in pretty envelopes with a long
         // escaped tool result, where the independent-line fast path cannot help.
-        let ends = bytes
-            .windows(2)
-            .enumerate()
-            .filter_map(|(i, pair)| exact_split(pair[0], pair[1]).then_some(i + 1))
-            .chain(std::iter::once(bytes.len()));
-        let mut start = 0;
-        Some(self.count_repeated_parts(ends.map(|end| {
-            let part = &bytes[start..end];
-            start = end;
-            part
-        })))
+        Some(self.count_repeated_parts(json_parts(bytes)))
     }
 
     fn count_repeated_parts<'a>(&self, parts: impl Iterator<Item = &'a [u8]>) -> usize {
-        const CACHE_ENTRIES: usize = 512;
-        let mut cache = std::collections::HashMap::<&[u8], usize>::new();
+        let mut cache = std::collections::HashMap::new();
         parts
-            .map(|line| {
-                if line.len() > 512 {
-                    return self.count_uncached(line);
-                }
-                if let Some(&count) = cache.get(line) {
-                    return count;
-                }
-                let count = self.count_uncached(line);
-                if cache.len() < CACHE_ENTRIES {
-                    cache.insert(line, count);
-                }
-                count
-            })
+            .map(|part| self.count_cached_part(part, &mut cache))
             .sum()
     }
+
+    fn count_cached_part<'a>(
+        &self,
+        part: &'a [u8],
+        cache: &mut std::collections::HashMap<&'a [u8], usize>,
+    ) -> usize {
+        const CACHE_ENTRIES: usize = 512;
+        if part.len() > 512 {
+            return self.count_uncached(part);
+        }
+        if let Some(&count) = cache.get(part) {
+            return count;
+        }
+        let count = self.count_uncached(part);
+        if cache.len() < CACHE_ENTRIES {
+            cache.insert(part, count);
+        }
+        count
+    }
+}
+
+#[cfg(feature = "tiktoken")]
+fn json_parts(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut start = 0;
+    bytes
+        .windows(2)
+        .enumerate()
+        .filter_map(|(i, pair)| exact_split(pair[0], pair[1]).then_some(i + 1))
+        .chain(std::iter::once(bytes.len()))
+        .map(move |end| {
+            let part = &bytes[start..end];
+            start = end;
+            part
+        })
+}
+
+#[cfg(feature = "tiktoken")]
+fn replacement_middles<'a>(before: &'a [u8], after: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+    if after.len() < 4096 {
+        return None;
+    }
+    // Both bytes on each cut must be common, not just the byte on the unchanged side.
+    let prefix = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+    let start = (1..prefix)
+        .rev()
+        .find(|&i| exact_split(before[i - 1], before[i]))
+        .unwrap_or(0);
+    let suffix = before[prefix..]
+        .iter()
+        .rev()
+        .zip(after[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let tail = (1..suffix)
+        .rev()
+        .find(|&len| {
+            let cut = before.len() - len;
+            exact_split(before[cut - 1], before[cut])
+        })
+        .unwrap_or(0);
+    let old_middle = &before[start..before.len() - tail];
+    let new_middle = &after[start..after.len() - tail];
+    (old_middle.len().saturating_add(new_middle.len()) < after.len())
+        .then_some((old_middle, new_middle))
 }
 
 #[cfg(feature = "tiktoken")]
@@ -391,45 +452,37 @@ impl TokenEstimator for TiktokenEstimator {
             .unwrap_or_else(|| self.count_uncached(bytes))
     }
 
+    fn count_json_units(&self, units: &[&[u8]]) -> Vec<usize> {
+        let mut cache = std::collections::HashMap::new();
+        units
+            .iter()
+            .map(|unit| {
+                json_parts(unit)
+                    .map(|part| self.count_cached_part(part, &mut cache))
+                    .sum()
+            })
+            .collect()
+    }
+
     fn count_bytes_after_replacement(
         &self,
         before: &[u8],
         after: &[u8],
         original_tokens: usize,
     ) -> usize {
-        if after.len() < 4096 {
+        let Some((old_middle, new_middle)) = replacement_middles(before, after) else {
             return self.count_bytes(after);
-        }
-
-        // Both bytes on each cut must be common, not just the byte on the unchanged side.
-        let prefix = before.iter().zip(after).take_while(|(a, b)| a == b).count();
-        let start = (1..prefix)
-            .rev()
-            .find(|&i| exact_split(before[i - 1], before[i]))
-            .unwrap_or(0);
-        let suffix = before[prefix..]
-            .iter()
-            .rev()
-            .zip(after[prefix..].iter().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let tail = (1..suffix)
-            .rev()
-            .find(|&len| {
-                let cut = before.len() - len;
-                exact_split(before[cut - 1], before[cut])
-            })
-            .unwrap_or(0);
-        let old_middle = &before[start..before.len() - tail];
-        let new_middle = &after[start..after.len() - tail];
-        if old_middle.len().saturating_add(new_middle.len()) >= after.len() {
-            return self.count_bytes(after);
-        }
+        };
 
         original_tokens
             .checked_sub(self.count_bytes(old_middle))
             .and_then(|shared| shared.checked_add(self.count_bytes(new_middle)))
             .unwrap_or_else(|| self.count_bytes(after))
+    }
+
+    fn count_replacement_delta(&self, before: &[u8], after: &[u8]) -> Option<i64> {
+        let (old_middle, new_middle) = replacement_middles(before, after)?;
+        Some(self.count_bytes(new_middle) as i64 - self.count_bytes(old_middle) as i64)
     }
 
     fn count_bytes_until(
@@ -473,6 +526,43 @@ mod tests {
 
     #[cfg(feature = "tiktoken")]
     #[test]
+    fn batched_json_units_match_independent_full_encodes() {
+        let detail = "Repeated text in multiple rows, across punctuation. ".repeat(6);
+        let mut rows: Vec<Vec<u8>> = (0..550)
+            .map(|id| {
+                serde_json::to_vec(&serde_json::json!({
+                    "id": id, "detail": detail, "extra": ["é雪", "x\ny", "<|endoftext|>"]
+                }))
+                .unwrap()
+            })
+            .collect();
+        rows.extend([
+            br#"null"#.to_vec(),
+            br#"["a,b:c","escaped\r\n"]"#.to_vec(),
+            br#"{"$tf_ref":{"hash":"c2f634b19a","alg":"sha256","namespace":"test"}}"#.to_vec(),
+            serde_json::to_vec(&"long".repeat(150)).unwrap(),
+        ]);
+        rows.push(rows[0].clone());
+        let refs: Vec<_> = rows.iter().map(Vec::as_slice).collect();
+        for estimator in [
+            TiktokenEstimator::o200k_base().unwrap(),
+            TiktokenEstimator::cl100k_base().unwrap(),
+        ] {
+            let expected: Vec<_> = refs
+                .iter()
+                .map(|row| estimator.count_uncached(row))
+                .collect();
+            assert_eq!(
+                estimator.count_json_units(&refs),
+                expected,
+                "{}",
+                estimator.model
+            );
+        }
+    }
+
+    #[cfg(feature = "tiktoken")]
+    #[test]
     fn replacement_counts_match_both_full_encoders() {
         let context = r#"{"line":"résumé\n<|endoftext|>","n":2},"#.repeat(768);
         let cases = [
@@ -496,14 +586,21 @@ mod tests {
         ];
         for encoding in ["o200k_base", "cl100k_base"] {
             let estimator = bundled_encoding(encoding).unwrap();
-            for (before, after) in &cases {
+            for (index, (before, after)) in cases.iter().enumerate() {
                 let original = estimator.count_uncached(before);
+                let expected = estimator.count_uncached(after);
                 assert_eq!(
                     estimator.count_bytes_after_replacement(before, after, original),
-                    estimator.count_uncached(after),
+                    expected,
                     "{encoding}; {} bytes -> {} bytes",
                     before.len(),
                     after.len()
+                );
+                // With no common safe cut the all-changed case must keep full accounting.
+                assert_eq!(
+                    estimator.count_replacement_delta(before, after),
+                    (index != 3).then_some(expected as i64 - original as i64),
+                    "{encoding}, replacement case {index}"
                 );
             }
         }
