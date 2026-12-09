@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokenfold_adapters::fit_request::{FitInputSpec, ProviderCounter};
+use tokenfold_adapters::sdk::SdkCancellation;
 use tokenfold_adapters::select_runtime::{
     QueuePolicy, RuntimeError, ScoreTicket, ScorerDispatcher, SelectRuntimeConfig,
 };
@@ -131,20 +132,30 @@ impl NativeSdkClient {
     }
 
     #[napi(js_name = "prepareJson")]
-    pub fn prepare_json(&self, wire: String) -> AsyncTask<SdkClientTask> {
+    pub fn prepare_json(
+        &self,
+        wire: String,
+        cancel: Option<&NativeCancellation>,
+    ) -> AsyncTask<SdkClientTask> {
         AsyncTask::new(SdkClientTask(
             Arc::clone(&self.0),
             wire,
-            tokenfold_adapters::sdk::SdkClient::prepare_json,
+            tokenfold_adapters::sdk::SdkClient::prepare_json_until,
+            cancel.map(|cancel| Arc::clone(&cancel.inner)),
         ))
     }
 
     #[napi(js_name = "prepareRequestJson")]
-    pub fn prepare_request_json(&self, wire: String) -> AsyncTask<SdkClientTask> {
+    pub fn prepare_request_json(
+        &self,
+        wire: String,
+        cancel: Option<&NativeCancellation>,
+    ) -> AsyncTask<SdkClientTask> {
         AsyncTask::new(SdkClientTask(
             Arc::clone(&self.0),
             wire,
-            tokenfold_adapters::sdk::client_prepare_request_json,
+            tokenfold_adapters::sdk::client_prepare_request_json_until,
+            cancel.map(|cancel| Arc::clone(&cancel.inner)),
         ))
     }
 
@@ -168,7 +179,8 @@ impl NativeSdkClient {
         AsyncTask::new(SdkClientTask(
             Arc::clone(&self.0),
             wire,
-            tokenfold_adapters::sdk::SdkClient::restore_json,
+            |client, wire, _| client.restore_json(wire),
+            None,
         ))
     }
 
@@ -183,11 +195,16 @@ impl NativeSdkClient {
     }
 }
 
-type SdkClientCall = fn(&tokenfold_adapters::sdk::SdkClient, &str) -> serde_json::Result<String>;
+type SdkClientCall = fn(
+    &tokenfold_adapters::sdk::SdkClient,
+    &str,
+    Option<&SdkCancellation>,
+) -> serde_json::Result<String>;
 pub struct SdkClientTask(
     Arc<tokenfold_adapters::sdk::SdkClient>,
     String,
     SdkClientCall,
+    Option<Arc<Cancel>>,
 );
 
 impl Task for SdkClientTask {
@@ -195,7 +212,8 @@ impl Task for SdkClientTask {
     type JsValue = String;
 
     fn compute(&mut self) -> Result<String> {
-        (self.2)(&self.0, &self.1).map_err(|_| error("InternalError"))
+        (self.2)(&self.0, &self.1, self.3.as_ref().map(|cancel| &cancel.sdk))
+            .map_err(|_| error("InternalError"))
     }
 
     fn resolve(&mut self, _: Env, output: String) -> Result<String> {
@@ -295,6 +313,7 @@ pub fn sdk_begin_prepare(wire: String, counter_id: String, request: bool) -> Asy
 struct Cancel {
     cancelled: AtomicBool,
     token: Mutex<Option<CancellationToken>>,
+    sdk: SdkCancellation,
 }
 impl Cancel {
     fn cancel(&self) {
@@ -325,6 +344,10 @@ impl NativeCancellation {
     #[napi]
     pub fn cancel(&self) {
         self.inner.cancel();
+    }
+    #[napi(js_name = "cancelPreparation")]
+    pub fn cancel_preparation(&self) -> bool {
+        self.inner.sdk.cancel()
     }
     #[napi(getter)]
     pub fn started(&self) -> bool {

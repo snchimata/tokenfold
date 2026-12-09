@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { InstallationError } from './errors.js';
 
-export interface NativeCancellation { cancel(): void; readonly started: boolean }
+export interface NativeCancellation { cancel(): void; cancelPreparation(): boolean; readonly started: boolean }
 export interface NativeFit {
   readonly action: string;
   checkCancelled(): void;
@@ -17,8 +17,8 @@ export interface NativeClient {
   warmup(callback: (error: Error | null) => void): void;
 }
 export interface NativeSdkClient {
-  prepareJson(wire: string): Promise<string>;
-  prepareRequestJson(wire: string): Promise<string>;
+  prepareJson(wire: string, cancellation?: NativeCancellation): Promise<string>;
+  prepareRequestJson(wire: string, cancellation?: NativeCancellation): Promise<string>;
   restoreJson(wire: string): Promise<string>;
   statsJson(): string;
   close(): void;

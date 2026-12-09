@@ -20,7 +20,7 @@ mod client;
 mod restore;
 mod stepped;
 mod wrapper;
-pub use client::SdkClient;
+pub use client::{SdkCancellation, SdkClient};
 #[doc(hidden)]
 pub use restore::MAX_RESTORE_BYTES;
 pub use restore::{RestoreClient, restore_json};
@@ -103,6 +103,7 @@ enum Code {
     Unknown,
     Busy,
     Closed,
+    Cancelled,
     Internal,
 }
 
@@ -140,6 +141,7 @@ impl ErrorData {
                 "a safe baseline could not be verified before the deadline",
             ),
             Code::Closed => ("unavailable_error", "SDK client is closed"),
+            Code::Cancelled => ("tokenfold_error", "native preparation was cancelled"),
             Code::Internal => ("tokenfold_error", "native SDK operation failed"),
         };
         Self {
@@ -291,11 +293,13 @@ impl Publication {
         self,
         policy: &CompressionPolicy,
         report: &mut CompressionReport,
+        cancellation: Option<&SdkCancellation>,
     ) -> Result<(), &'static str> {
         let expired = || {
-            policy
-                .deadline_ms
-                .is_some_and(|ms| self.start.elapsed() >= Duration::from_millis(ms))
+            cancellation.is_some_and(SdkCancellation::cancelled)
+                || policy
+                    .deadline_ms
+                    .is_some_and(|ms| self.start.elapsed() >= Duration::from_millis(ms))
         };
         let ttl = DEFAULT_TTL_SECONDS;
         let entries: Vec<_> = self
@@ -311,10 +315,13 @@ impl Publication {
             .collect();
         let strategy =
             RetrievalStrategy::new(json_prune::TRANSFORM_ID, json_prune::TRANSFORM_VERSION);
-        match self
-            .store
-            .store_batch_with_strategy_until(&entries, None, Some(&strategy), expired)
-        {
+        match self.store.store_batch_with_commit_until(
+            &entries,
+            None,
+            Some(&strategy),
+            expired,
+            || cancellation.is_none_or(SdkCancellation::commit),
+        ) {
             Ok(Some(_)) => {
                 report.retrieval = Some(RetrievalReport {
                     store_namespace: policy.retrieval_namespace.clone(),
@@ -627,6 +634,16 @@ pub fn untargeted(policy: &CompressionPolicy) -> CompressionPolicy {
 }
 
 fn finish(draft: Draft) -> Result<Decision, ErrorData> {
+    finish_until(draft, None)
+}
+
+fn finish_until(
+    draft: Draft,
+    cancellation: Option<&SdkCancellation>,
+) -> Result<Decision, ErrorData> {
+    if cancellation.is_some_and(SdkCancellation::cancelled) {
+        return Err(ErrorData::new(Code::Cancelled));
+    }
     let Draft {
         text,
         candidate,
@@ -700,8 +717,11 @@ fn finish(draft: Draft) -> Result<Decision, ErrorData> {
     }
     if rendered.is_some()
         && let Some(publication) = publication
-        && let Err(reason) = publication.publish(&policy, &mut report)
+        && let Err(reason) = publication.publish(&policy, &mut report, cancellation)
     {
+        if cancellation.is_some_and(SdkCancellation::cancelled) {
+            return Err(ErrorData::new(Code::Cancelled));
+        }
         let mut fallback = baseline_receipt(
             format,
             &policy,

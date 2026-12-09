@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import * as root from '../dist/index.js';
 import * as sdk from '../dist/sdk.js';
+import { native } from '../dist/native.js';
 import { InputError, Tokenfold, UnavailableError, prepare } from '../dist/sdk.js';
 
 test('typed facade distinguishes text, data, and explicit requests', async () => {
@@ -154,6 +155,98 @@ test('reads the off switch on each call', async () => {
   } finally {
     if (prior === undefined) delete process.env.TOKENFOLD_SDK_OFF;
     else process.env.TOKENFOLD_SDK_OFF = prior;
+    tf.close();
+  }
+});
+
+test('pre-aborted prepare and prepareRequest reject with the original reason', async () => {
+  const reason = { label: 'caller stopped' };
+  const signal = AbortSignal.abort(reason);
+  const tf = new Tokenfold();
+  try {
+    await assert.rejects(tf.prepare('text', { signal }), error => error === reason);
+    await assert.rejects(tf.prepareRequest({ model: 'gpt-4o', messages: [] }, {
+      protocol: 'openai_chat', signal,
+    }), error => error === reason);
+    assert.equal(tf.stats().calls, 0);
+    for (const fake of [{ aborted: true }, Object.create(AbortSignal.prototype)]) {
+      await assert.rejects(tf.prepare('text', { signal: fake }), { name: 'InputError', code: 'bad_option' });
+    }
+  } finally { tf.close(); }
+});
+
+test('aborted native preparation does not report a decision or publish reversible originals', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tokenfold-sdk-cancel-'));
+  const hooks = [];
+  const tf = new Tokenfold({ store: true, dataDir, onReceipt: receipt => hooks.push(receipt) });
+  const input = Array.from({ length: 28 }, (_, id) => ({ id, note: 'bounded fixture words, '.repeat(28) }));
+  const abort = new AbortController();
+  abort.signal.addEventListener('abort', event => event.stopImmediatePropagation(), { once: true });
+  const reason = new Error('fixture cancelled');
+  const options = { fidelity: 'reversible', policy: { keepRatio: 0.35, deadlineMs: 4000 } };
+  try {
+    const pending = tf.prepare(input, { ...options, signal: abort.signal });
+    abort.abort(reason);
+    await assert.rejects(pending, error => error === reason);
+    assert.deepEqual(hooks, []);
+    assert.equal(tf.stats().calls, 0);
+    assert.ok(!readdirSync(dataDir, { recursive: true }).some(name => name.endsWith('.bin')));
+    const request = { model: 'gpt-4o', messages: [
+      { role: 'assistant', tool_calls: [{ id: 'fixture', type: 'function', function: { name: 'lookup', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'fixture', content: JSON.stringify(input) },
+    ] };
+    const requestAbort = new AbortController();
+    const pendingRequest = tf.prepareRequest(request, { protocol: 'openai_chat', signal: requestAbort.signal });
+    requestAbort.abort(reason);
+    await assert.rejects(pendingRequest, error => error === reason);
+    assert.equal(tf.stats().calls, 0);
+    const retry = await tf.prepare(input, { ...options, signal: new AbortController().signal });
+    assert.equal(retry.changed, true);
+    assert.match(retry.output, /\$tf_ref/);
+    assert.equal(hooks.length, 1);
+  } finally { tf.close(); rmSync(dataDir, { recursive: true, force: true }); }
+});
+
+test('abort does not wait for an unsettled native task, but cannot revoke a committed decision', async () => {
+  const proto = native()._SdkClient.prototype;
+  const prepareJson = proto.prepareJson;
+  const tf = new Tokenfold();
+  const reason = { aborted: true };
+  let release, underlying;
+  try {
+    const gate = new Promise(resolve => { release = resolve; });
+    proto.prepareJson = function (...args) {
+      underlying = gate.then(() => prepareJson.apply(this, args));
+      return underlying;
+    };
+    const queued = new AbortController();
+    const pending = tf.prepare('queued text', { signal: queued.signal });
+    queued.abort(reason);
+    const settled = pending.then(() => false, value => value === reason);
+    assert.equal(await Promise.race([settled, new Promise(resolve => setImmediate(() => resolve(false)))]), true);
+    release();
+    await underlying;
+    assert.equal(tf.stats().calls, 0);
+
+    let committed;
+    const ready = new Promise(resolve => { committed = resolve; });
+    const delivery = new Promise(resolve => { release = resolve; });
+    proto.prepareJson = async function (...args) {
+      const wire = await prepareJson.apply(this, args);
+      committed();
+      await delivery;
+      return wire;
+    };
+    const late = new AbortController();
+    const completed = tf.prepare('committed text', { signal: late.signal });
+    await ready;
+    late.abort(reason);
+    release();
+    assert.equal((await completed).output, 'committed text');
+    assert.equal(tf.stats().calls, 1);
+  } finally {
+    release?.();
+    proto.prepareJson = prepareJson;
     tf.close();
   }
 });

@@ -404,7 +404,19 @@ impl RetrievalStore {
         entries: &[(&[u8], &str, Option<u64>)],
         max_store_bytes: Option<u64>,
         strategy: Option<&RetrievalStrategy>,
+        expired: impl FnMut() -> bool,
+    ) -> Result<Option<Vec<RetrievalMarker>>, TokenFoldError> {
+        self.store_batch_with_commit_until(entries, max_store_bytes, strategy, expired, || true)
+    }
+
+    // The commit gate runs once, under the backend lock, just before atomic publication.
+    pub(crate) fn store_batch_with_commit_until(
+        &self,
+        entries: &[(&[u8], &str, Option<u64>)],
+        max_store_bytes: Option<u64>,
+        strategy: Option<&RetrievalStrategy>,
         mut expired: impl FnMut() -> bool,
+        commit: impl FnOnce() -> bool,
     ) -> Result<Option<Vec<RetrievalMarker>>, TokenFoldError> {
         if expired() {
             return Ok(None);
@@ -450,7 +462,7 @@ impl RetrievalStore {
                             .is_some_and(|entry| entry.meta.expired_removed_at.is_none())
                     },
                 )?;
-                if expired() {
+                if expired() || !commit() {
                     return Ok(None);
                 }
                 for (bytes, meta, marker) in &prepared {
@@ -486,7 +498,7 @@ impl RetrievalStore {
                                 .is_some_and(|meta| meta.expired_removed_at.is_none())
                     })?;
                 }
-                if expired() {
+                if expired() || !commit() {
                     return Ok(None);
                 }
                 let mut published = Vec::new();
@@ -2345,6 +2357,35 @@ mod tests {
         if root.exists() {
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn publication_gate_can_decline_the_entire_batch() {
+        let root = temp_root("decline_before_publish");
+        let bytes = b"public example";
+        let entries = [(bytes.as_slice(), "default", None)];
+        for store in [RetrievalStore::memory(), RetrievalStore::filesystem(&root)] {
+            assert!(
+                store
+                    .store_batch_with_commit_until(&entries, None, None, || false, || false)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                store.retrieve(&hex_sha256(bytes), "default"),
+                RetrievalOutcome::Missing
+            );
+
+            let markers = store
+                .store_batch_with_commit_until(&entries, None, None, || false, || true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                store.retrieve(&markers[0].hash, "default"),
+                RetrievalOutcome::Found(bytes.to_vec())
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

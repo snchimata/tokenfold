@@ -7,14 +7,24 @@ use crate::select_runtime::{
     OriginalScoringGroup, OriginalScoringRequest, RuntimeError, ScoreTicket, ScorerDispatcher,
 };
 
-pub use tokenfold_core::sdk::{PrepareSession, SdkClient, prepare_json, restore_json};
+pub use tokenfold_core::sdk::{
+    PrepareSession, SdkCancellation, SdkClient, prepare_json, restore_json,
+};
 
 pub fn prepare_request_json(wire: &str) -> serde_json::Result<String> {
     tokenfold_core::sdk::prepare_provider_json(wire, crate::observation::prepare_sdk_request)
 }
 
 pub fn client_prepare_request_json(client: &SdkClient, wire: &str) -> serde_json::Result<String> {
-    client.prepare_provider_json(wire, crate::observation::prepare_sdk_request)
+    client_prepare_request_json_until(client, wire, None)
+}
+
+pub fn client_prepare_request_json_until(
+    client: &SdkClient,
+    wire: &str,
+    cancellation: Option<&SdkCancellation>,
+) -> serde_json::Result<String> {
+    client.prepare_provider_json_until(wire, crate::observation::prepare_sdk_request, cancellation)
 }
 
 pub fn client_prepare_wrapper_json(client: &SdkClient, wire: &str) -> serde_json::Result<String> {

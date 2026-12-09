@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import { types as nodeTypes } from 'node:util';
 import { native, type NativeSdkClient } from './native.js';
 import { InvalidInputError } from './errors.js';
@@ -25,10 +26,11 @@ export interface PrepareOptions {
   policy?: Policy;
   format?: 'auto' | 'json' | 'text';
   onReceipt?: ReceiptHook | null;
+  signal?: AbortSignal;
 }
 export interface RequestOptions extends Omit<PrepareOptions, 'format'> { protocol: Protocol }
 export interface RestoreOptions { query?: string }
-export interface ClientOptions extends PrepareOptions {
+export interface ClientOptions extends Omit<PrepareOptions, 'signal'> {
   store?: boolean;
   namespace?: string;
   dataDir?: string;
@@ -79,6 +81,9 @@ const errors = new Map([
   ['input_error', InputError], ['refused_error', RefusedError], ['budget_error', BudgetError],
   ['unavailable_error', UnavailableError], ['missing_error', MissingError],
 ]);
+const signalAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted')!.get!;
+const signalReason = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'reason')!.get!;
+const throwIfAborted = AbortSignal.prototype.throwIfAborted;
 
 interface ErrorData {
   code: string;
@@ -87,10 +92,11 @@ interface ErrorData {
   retryable: boolean;
   receipt?: JsonObject;
 }
-function reply<T>(source: string, notify?: (receipt: JsonObject) => JsonObject): T {
+function reply<T>(source: string, notify?: (receipt: JsonObject) => JsonObject, signal?: AbortSignal): T {
   const value = JSON.parse(source) as T | { error: ErrorData };
   if (typeof value === 'object' && value !== null && 'error' in value) {
     const error = value.error as ErrorData;
+    if (error.code === 'cancelled' && signal) throwIfAborted.call(signal);
     const ErrorType = errors.get(error.class) ?? TokenfoldError;
     const receipt = error.receipt && notify ? notify(error.receipt) : freeze(error.receipt);
     throw new ErrorType(error.code, error.message, error.retryable, receipt);
@@ -111,17 +117,28 @@ function optionObject(value: unknown): Record<string, unknown> {
   }
   return snapshot as Record<string, unknown>;
 }
-function splitOptions(value: PrepareOptions, inherited: ReceiptHook | null = null) {
+function splitOptions(value: PrepareOptions, inherited: ReceiptHook | null = null, allowSignal = true) {
   if (nodeTypes.isProxy(value)) throw new InputError('bad_option', 'invalid SDK options');
-  const slot = value && Object.getOwnPropertyDescriptor(value, 'onReceipt');
-  if (!slot) return { options: optionObject(value), hook: inherited };
-  if (!slot.enumerable || !('value' in slot) || (slot.value !== null && typeof slot.value !== 'function')) {
+  const hookSlot = value && Object.getOwnPropertyDescriptor(value, 'onReceipt');
+  const signalSlot = value && Object.getOwnPropertyDescriptor(value, 'signal');
+  if (!hookSlot && !signalSlot) return { options: optionObject(value), hook: inherited, signal: undefined };
+  if (hookSlot && (!hookSlot.enumerable || !('value' in hookSlot) ||
+      (hookSlot.value !== null && typeof hookSlot.value !== 'function'))) {
     throw new InputError('bad_option', 'onReceipt must be a callable or null');
+  }
+  const signal = signalSlot?.value as AbortSignal | undefined;
+  if (signalSlot) {
+    try {
+      if (!allowSignal || !signalSlot.enumerable || !('value' in signalSlot) || nodeTypes.isProxy(signal)) throw Error();
+      if (signal !== undefined) signalAborted.call(signal); // Reject forged prototypes without running getters.
+    } catch { throw new InputError('bad_option', 'signal must be a call-level AbortSignal'); }
   }
   const descriptors = Object.getOwnPropertyDescriptors(value);
   delete descriptors.onReceipt;
+  delete descriptors.signal;
   const options = optionObject(Object.create(Object.getPrototypeOf(value), descriptors));
-  return { options, hook: slot.value as ReceiptHook | null };
+  const hook = hookSlot ? hookSlot.value as ReceiptHook | null : inherited;
+  return { options, hook, signal };
 }
 function rename(options: Record<string, unknown>, names: Record<string, string>) {
   return Object.fromEntries(Object.entries(options).map(([key, value]) => {
@@ -178,7 +195,7 @@ export class Tokenfold {
   #hookErrors = 0;
 
   constructor(options: ClientOptions = {}) {
-    const { options: { store = false, namespace, dataDir, ...defaults }, hook } = splitOptions(options);
+    const { options: { store = false, namespace, dataDir, ...defaults }, hook } = splitOptions(options, null, false);
     this.#onReceipt = hook;
     const config = JSON.stringify({ store, namespace, data_dir: dataDir, defaults: nativeOptions(defaults) });
     const Client = native()._SdkClient;
@@ -193,24 +210,42 @@ export class Tokenfold {
   }
 
   async prepare(value: JsonValue, options: PrepareOptions = {}): Promise<Decision<string>> {
+    const { options: settings, hook, signal } = splitOptions(options, this.#onReceipt);
+    if (signal) throwIfAborted.call(signal);
     const source = wire(value, 'not_json', true);
     const input = typeof value === 'string' ? `{"kind":"text","text":${source}}` : `{"kind":"json","value":${source}}`;
-    const { options: settings, hook } = splitOptions(options, this.#onReceipt);
     const opts = JSON.stringify(nativeOptions(settings));
-    return decision(this.#completedReply(await this.#client.prepareJson(`{"input":${input},"options":${opts}}`), hook));
+    return decision(await this.#prepare('prepareJson', `{"input":${input},"options":${opts}}`, hook, signal));
   }
 
   async prepareRequest<B extends object>(body: B, options: RequestOptions): Promise<Decision<B>> {
+    const { options: { protocol, ...rest }, hook, signal } = splitOptions(options, this.#onReceipt);
+    if (signal) throwIfAborted.call(signal);
     const request = wire(body);
-    const { options: { protocol, ...rest }, hook } = splitOptions(options, this.#onReceipt);
     const input = JSON.stringify({ request, protocol, options: nativeOptions(rest) });
-    const fields = this.#completedReply(await this.#client.prepareRequestJson(input), hook);
+    const fields = await this.#prepare('prepareRequestJson', input, hook, signal);
     const output = fields.changed ? reuse(body, JSON.parse(fields.output)) as B : body;
     return decision({ ...fields, output });
   }
 
-  #completedReply(wire: string, hook: ReceiptHook | null): Decision<string> {
-    if (!hook) return reply<Decision<string>>(wire);
+  async #prepare(method: 'prepareJson' | 'prepareRequestJson', wire: string, hook: ReceiptHook | null,
+                 signal?: AbortSignal): Promise<Decision<string>> {
+    if (!signal) return this.#completedReply(await this.#client[method](wire), hook);
+    throwIfAborted.call(signal);
+    const cancel = new (native().NativeCancellation)();
+    const stopped = Promise.withResolvers<never>();
+    const subscription = addAbortListener(signal, () => {
+      if (cancel.cancelPreparation()) stopped.reject(signalReason.call(signal));
+    });
+    try {
+      // Only native can say that cancellation won before an irreversible publication.
+      const result = await Promise.race([this.#client[method](wire, cancel), stopped.promise]);
+      return this.#completedReply(result, hook, signal);
+    } finally { subscription[Symbol.dispose](); }
+  }
+
+  #completedReply(wire: string, hook: ReceiptHook | null, signal?: AbortSignal): Decision<string> {
+    if (!hook) return reply<Decision<string>>(wire, undefined, signal);
     const notify = (receipt: JsonObject) => {
       let snapshot = receipt;
       const failed = () => { this.#hookErrors++; };
@@ -223,7 +258,7 @@ export class Tokenfold {
       } catch { failed(); }
       return snapshot;
     };
-    const result = reply<Decision<string>>(wire, notify);
+    const result = reply<Decision<string>>(wire, notify, signal);
     return { ...result, receipt: notify(result.receipt) };
   }
 

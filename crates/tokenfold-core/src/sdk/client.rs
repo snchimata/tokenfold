@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
 use super::{
-    ClientStore, Code, Decision, ErrorData, PrepareOptions, PrepareSession, ProviderAdapter,
-    RestoreClient, finish, plan_provider, prepare, prepare_policy, resolve_store, restore,
+    ClientStore, Code, Decision, Draft, ErrorData, PrepareOptions, PrepareSession, ProviderAdapter,
+    RestoreClient, finish_until, plan_provider, prepare, prepare_policy, resolve_store, restore,
     serialize_reply,
 };
 use crate::fit::AccountingScope;
@@ -29,6 +29,39 @@ pub(super) enum CallKind {
     Provider,
     Wrapper,
     Restore,
+}
+
+/// One preparation's cancellation/commit boundary. Once publication starts, its decision wins.
+#[derive(Default)]
+pub struct SdkCancellation(AtomicU8);
+
+impl SdkCancellation {
+    const PENDING: u8 = 0;
+    const CANCELLED: u8 = 1;
+    const COMMITTED: u8 = 2;
+
+    pub fn cancel(&self) -> bool {
+        matches!(
+            self.transition(Self::CANCELLED),
+            Ok(_) | Err(Self::CANCELLED)
+        )
+    }
+
+    pub(super) fn cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::CANCELLED
+    }
+
+    pub(super) fn commit(&self) -> bool {
+        matches!(
+            self.transition(Self::COMMITTED),
+            Ok(_) | Err(Self::COMMITTED)
+        )
+    }
+
+    fn transition(&self, state: u8) -> Result<u8, u8> {
+        self.0
+            .compare_exchange(Self::PENDING, state, Ordering::AcqRel, Ordering::Acquire)
+    }
 }
 
 /// Private binding client. Store authority is fixed for its entire lifetime.
@@ -79,13 +112,20 @@ impl SdkClient {
     }
 
     pub fn prepare_json(&self, wire: &str) -> serde_json::Result<String> {
-        let start = Instant::now();
-        let result = self
-            .decode(wire, CallKind::Prepare)
-            .and_then(|call| prepare(call, false, Some(self), start))
-            .and_then(finish);
-        self.preparation.record(&result);
-        serialize_reply(result)
+        self.prepare_json_until(wire, None)
+    }
+
+    #[doc(hidden)]
+    pub fn prepare_json_until(
+        &self,
+        wire: &str,
+        cancellation: Option<&SdkCancellation>,
+    ) -> serde_json::Result<String> {
+        self.complete_preparation(cancellation, || {
+            let start = Instant::now();
+            self.decode(wire, CallKind::Prepare)
+                .and_then(|call| prepare(call, false, Some(self), start))
+        })
     }
 
     pub fn prepare_provider_json(
@@ -93,7 +133,34 @@ impl SdkClient {
         wire: &str,
         adapter: ProviderAdapter,
     ) -> serde_json::Result<String> {
-        let result = plan_provider(wire, false, adapter, Some(self)).and_then(finish);
+        self.prepare_provider_json_until(wire, adapter, None)
+    }
+
+    #[doc(hidden)]
+    pub fn prepare_provider_json_until(
+        &self,
+        wire: &str,
+        adapter: ProviderAdapter,
+        cancellation: Option<&SdkCancellation>,
+    ) -> serde_json::Result<String> {
+        self.complete_preparation(cancellation, || {
+            plan_provider(wire, false, adapter, Some(self))
+        })
+    }
+
+    fn complete_preparation(
+        &self,
+        cancellation: Option<&SdkCancellation>,
+        plan: impl FnOnce() -> Result<Draft, ErrorData>,
+    ) -> serde_json::Result<String> {
+        let cancelled = || serialize_reply(Err::<Decision, _>(ErrorData::new(Code::Cancelled)));
+        if cancellation.is_some_and(SdkCancellation::cancelled) {
+            return cancelled();
+        }
+        let result = plan().and_then(|draft| finish_until(draft, cancellation));
+        if cancellation.is_some_and(|cancel| !cancel.commit()) {
+            return cancelled();
+        }
         self.preparation.record(&result);
         serialize_reply(result)
     }
@@ -263,4 +330,32 @@ impl PreparationActivity {
 fn increment(counts: &mut BTreeMap<String, u64>, key: &str) {
     let count = counts.entry(key.into()).or_default();
     *count = count.saturating_add(1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_planning_does_not_settle_a_reply_or_update_stats() {
+        let client = SdkClient::open("{}").unwrap();
+        let cancelled = SdkCancellation::default();
+        let reply = client
+            .complete_preparation(Some(&cancelled), || {
+                cancelled.cancel();
+                Err(ErrorData::new(Code::BadOption))
+            })
+            .unwrap();
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["error"]["code"], "cancelled");
+        assert!(reply["error"].get("receipt").is_none());
+        let stats: Value = serde_json::from_str(&client.stats_json().unwrap()).unwrap();
+        assert_eq!(stats["calls"], 0);
+
+        let committed = SdkCancellation::default();
+        assert!(committed.commit());
+        committed.cancel();
+        assert!(!committed.cancelled());
+        assert!(committed.commit());
+    }
 }
