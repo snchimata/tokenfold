@@ -100,6 +100,193 @@ fn lossless() -> CompressionPolicy {
         .unwrap()
 }
 
+#[test]
+fn chat_tool_text_parts_preserve_wire_boundaries_and_commit_emitted_text() {
+    use std::time::{Duration, Instant};
+    use tokenfold_adapters::session::SessionLedger;
+
+    let fixture = &FIXTURES[0];
+    let original = fixture.wire(r#"{   "state": [ 1, 2, 3 ]   }"#);
+    let minified = fixture.wire(r#"{"state":[1,2,3]}"#);
+    let suffix = r#", {"type":"text","text":"keep this note \/ \u96ea", "vendor":{"z":1}}]"#;
+    let parts = format!(r#"[{{ "type": "text", "text": {original} }}{suffix}"#);
+    let body = fixture.render("a", "a", &parts);
+    let expected = body.replacen(&original, &minified, 1);
+    let ledger = SessionLedger::new(Duration::from_secs(60), 8);
+    let session = Some((&ledger, Some("parts")));
+    let report = compress_observations_with_receipts(
+        fixture.format,
+        body.as_bytes(),
+        &enabled(),
+        &lossless(),
+        session,
+    )
+    .unwrap();
+    assert_eq!(report.outcome.disposition, Disposition::Compressed);
+    assert_eq!(report.outcome.bytes, expected.as_bytes());
+    assert_eq!(report.units.len(), 1);
+    assert_eq!(report.units[0].path, "/messages/2/content/0/text");
+    assert_eq!(
+        report.units[0].lossless_proof.as_deref(),
+        Some("json_whitespace_only")
+    );
+    assert!(ledger.is_committed(Some("parts"), r#"{"state":[1,2,3]}"#, Instant::now()));
+    let replay = compress_observations_with_receipts(
+        fixture.format,
+        expected.as_bytes(),
+        &enabled(),
+        &lossless(),
+        session,
+    )
+    .unwrap();
+    assert_eq!(replay.outcome.bytes, expected.as_bytes());
+    assert!(replay.units.is_empty());
+    let native = native_request("openai_chat", &body, json!({}));
+    assert_eq!(native["output"], expected);
+
+    for refused in [
+        r#", {"type":"text","text":false}]"#,
+        r#", {"type":"text","text":"a","te\u0078t":"b"}]"#,
+        r#", {"type":"input_audio","text":"not text content"}]"#,
+        r#", {"type":"text","text":"cached","prompt_cache_breakpoint":{"mode":"explicit"}}]"#,
+    ] {
+        let body = fixture.render("a", "a", &parts.replace(suffix, refused));
+        let report = compress_observations_with_receipts(
+            fixture.format,
+            body.as_bytes(),
+            &enabled(),
+            &lossless(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(report.outcome.bytes, body.as_bytes(), "{refused}");
+        assert!(report.units.is_empty(), "{refused}");
+    }
+}
+
+#[test]
+fn chat_tool_build_logs_use_the_exact_text_inverse_without_retrieval() {
+    let fixture = &FIXTURES[0];
+    let log = (0..14)
+        .map(|row| {
+            format!(
+                "   Compiling example_project_with_a_long_repeating_dependency_{row} v0.2.0\r\n"
+            )
+        })
+        .collect::<String>();
+    assert_eq!(
+        tokenfold_core::router::detect(log.as_bytes()),
+        tokenfold_core::router::ContentKind::BuildLog
+    );
+    let original = fixture.wire(&log);
+    let body = fixture.render("a", "a", &original);
+    let report = compress_observations_with_receipts(
+        fixture.format,
+        body.as_bytes(),
+        &enabled(),
+        &lossless(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(report.outcome.disposition, Disposition::Compressed);
+    assert_eq!(report.units[0].kind, "build_log");
+    assert_eq!(
+        report.units[0].lossless_proof.as_deref(),
+        Some("text_roundtrip")
+    );
+    let value: Value = serde_json::from_slice(&report.outcome.bytes).unwrap();
+    let folded = value.pointer(fixture.unit_path).unwrap().as_str().unwrap();
+    assert_eq!(
+        tokenfold_core::decode(folded.as_bytes(), tokenfold_core::DecodeFormat::Text).unwrap(),
+        log.as_bytes()
+    );
+    assert_eq!(
+        report.outcome.bytes,
+        body.replacen(&original, &fixture.wire(folded), 1)
+            .as_bytes()
+    );
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold-chat-log-reversible-{}",
+        std::process::id()
+    ));
+    let catalog = retrieve_catalog("openai_chat");
+    let body = catalog_prefix(&body, &catalog);
+    let store = json!({"namespace":"sdk","data_dir":root});
+    let native = native_wire(&reversible_wire("openai_chat", &body, &store));
+    assert_eq!(
+        native["output"],
+        catalog_prefix(
+            std::str::from_utf8(&report.outcome.bytes).unwrap(),
+            &catalog
+        ),
+        "{native}"
+    );
+    assert!(native["receipt"]["retrieval"].is_null());
+    assert!(!root.join("sdk").exists());
+}
+
+#[test]
+fn chat_tool_text_parts_keep_inline_json_and_count_one_edited_result() {
+    let fixture = &FIXTURES[0];
+    let first = fixture.wire(r#"{   "state": [ 1, 2, 3 ]   }"#);
+    let compact = fixture.wire(r#"{"untouched":true}"#);
+    let last = fixture.wire(r#"{   "items": [ 4, 5, 6 ]   }"#);
+    let parts = format!(
+        r#"[{{"type":"text","text":{first}}},{{"type":"text","text":{compact}}},{{"type":"text","text":{last}}}]"#
+    );
+    let body = fixture.render("a", "a", &parts);
+    let expected = body
+        .replacen(&first, &fixture.wire(r#"{"state":[1,2,3]}"#), 1)
+        .replacen(&last, &fixture.wire(r#"{"items":[4,5,6]}"#), 1);
+    for min_content_tokens in [0, 6] {
+        let report = compress_observations_with_receipts(
+            fixture.format,
+            body.as_bytes(),
+            &ObservationPolicy {
+                enabled: true,
+                min_content_tokens,
+            },
+            &lossless(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(report.outcome.bytes, expected.as_bytes());
+        assert_eq!(report.outcome.compressed_results, 1);
+        assert_eq!(
+            report
+                .units
+                .iter()
+                .filter(|unit| unit.lossless_proof.is_some())
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
+fn chat_tool_text_parts_prioritize_verified_edits_over_inline_notes() {
+    use std::time::{Duration, Instant};
+    use tokenfold_adapters::session::SessionLedger;
+
+    let fixture = &FIXTURES[0];
+    let mut parts: Vec<_> = (0..256)
+        .map(|index| json!({"type":"text","text":format!("unmodified note {index}")}))
+        .collect();
+    parts.push(json!({"type":"text","text":r#"{   "state": [ 1, 2, 3 ]   }"#}));
+    let body = fixture.render("a", "a", &serde_json::to_string(&parts).unwrap());
+    let ledger = SessionLedger::new(Duration::from_secs(60), 8);
+    let report = compress_observations_with_receipts(
+        fixture.format,
+        body.as_bytes(),
+        &enabled(),
+        &lossless(),
+        Some((&ledger, Some("parts"))),
+    )
+    .unwrap();
+    assert_eq!(report.outcome.disposition, Disposition::Compressed);
+    assert!(ledger.is_committed(Some("parts"), r#"{"state":[1,2,3]}"#, Instant::now()));
+}
+
 fn native_request(protocol: &str, request: &str, options: Value) -> Value {
     let wire = json!({"protocol":protocol,"request":request,"options":options});
     serde_json::from_str(&tokenfold_adapters::sdk::prepare_request_json(&wire.to_string()).unwrap())

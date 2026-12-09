@@ -178,7 +178,12 @@ explicitly clears the adapter's latest-user protection.
 
 In Chat Completions, tool results must match the preceding assistant's call
 IDs exactly and in order. An incomplete batch, duplicate ID, or result with
-no matching call is left unchanged by the observation adapter.
+no matching call is left unchanged by the observation adapter. Results can
+be strings or arrays of text parts. Each rewritten part keeps its position and
+metadata; ordinary notes stay inline. A malformed, non-text, or explicit cache
+breakpoint part keeps the whole parallel batch unchanged. Recognized build
+logs can be folded only when the exact text round trip and savings are verified;
+they do not produce retrieval references.
 
 The flags apply to explicitly selected Rust provider adapters, the
 [proxy observation routes](#provider-observation-routes), and local Chat

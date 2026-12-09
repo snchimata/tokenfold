@@ -1154,12 +1154,13 @@ fn plan_provider_call(
 
 #[doc(hidden)]
 pub fn stamp_provider_digest(report: &mut CompressionReport, protocol: &str) {
-    let digest = serde_json::to_vec(&(
-        "sdk-provider-feature-policy:1",
-        protocol,
-        &report.feature_digest,
-    ))
-    .expect("provider fingerprint is JSON-compatible");
+    let revision = if protocol == "openai_chat" {
+        "sdk-provider-feature-policy:2"
+    } else {
+        "sdk-provider-feature-policy:1"
+    };
+    let digest = serde_json::to_vec(&(revision, protocol, &report.feature_digest))
+        .expect("provider fingerprint is JSON-compatible");
     report.feature_digest = Some(crate::retrieval_store::hex_sha256(&digest));
 }
 
@@ -1235,6 +1236,31 @@ fn baseline_receipt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_policy_digest_tracks_the_chat_revision_without_changing_other_routes() {
+        for (protocol, version) in [
+            ("openai_chat", "sdk-provider-feature-policy:2"),
+            ("openai_responses", "sdk-provider-feature-policy:1"),
+            ("anthropic_messages", "sdk-provider-feature-policy:1"),
+        ] {
+            let mut receipt = baseline_receipt(
+                InputFormat::OpenAiJson,
+                &CompressionPolicy::builder().build().unwrap(),
+                100,
+                crate::token_estimator::ByteHeuristicEstimator.info(),
+                SupportMode::Optimize,
+                None,
+                None,
+            );
+            let key = serde_json::to_vec(&(version, protocol, &receipt.feature_digest)).unwrap();
+            stamp_provider_digest(&mut receipt, protocol);
+            assert_eq!(
+                receipt.feature_digest,
+                Some(crate::retrieval_store::hex_sha256(&key))
+            );
+        }
+    }
 
     #[test]
     fn sdk_data_preparation_spends_only_one_deadline() {

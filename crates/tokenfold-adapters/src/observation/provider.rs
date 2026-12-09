@@ -6,6 +6,7 @@ use super::{
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use tokenfold_core::InputFormat;
 use tokenfold_core::safety::{json_matches_minified_checked, parse_unambiguous_json_checked};
 
 struct RawResponses<'a> {
@@ -227,7 +228,8 @@ fn response_item_units<'a>(
                 wire,
                 content,
                 object: false,
-                role_format: None,
+                format: InputFormat::Json,
+                chat_part_of: None,
                 path: match part {
                     Some(part) => format!("/input/{index}/output/{part}/text"),
                     None => format!("/input/{index}/output"),
@@ -306,8 +308,8 @@ pub(super) fn compress_codex_mcp(
     estimator: &dyn tokenfold_core::token_estimator::TokenEstimator,
     expired: &dyn Fn() -> bool,
 ) -> Result<Option<Vec<u8>>, String> {
-    use super::{compress_result, proves_role_replacement};
-    use tokenfold_core::{InputFormat, Representation};
+    use super::{compress_result, proves_text_replacement};
+    use tokenfold_core::Representation;
 
     let Ok(Some(Value::Array(blocks))) = parse_unambiguous_json_checked(body.as_bytes(), expired)
     else {
@@ -356,7 +358,7 @@ pub(super) fn compress_codex_mcp(
         else {
             continue;
         };
-        if !proves_role_replacement(
+        if !proves_text_replacement(
             text,
             &replacement,
             InputFormat::Json,
@@ -621,7 +623,8 @@ fn gemini_latest_exchange<'a>(
                 wire,
                 content: wire,
                 object: true,
-                role_format: None,
+                format: InputFormat::Json,
+                chat_part_of: None,
                 path: format!(
                     "/contents/{}/parts/{index}/functionResponse/response",
                     contents.len() - 1

@@ -13,7 +13,7 @@
 //! - the selected content is a tool-result text span, or a Gemini function response object.
 //!   The latter is only minified, never folded or converted to a string;
 //! - the string (or an eligible framed MCP text block) parses as a JSON object or array
-//!   without duplicate keys;
+//!   without duplicate keys, or it is a recognized Chat tool build log;
 //! - it clears the caller's [`ObservationPolicy::min_content_tokens`] threshold, so a two-field
 //!   result is not churned for nothing.
 //!
@@ -28,8 +28,8 @@
 //!
 //! 1. **Byte-range splicing.** A selected string must match the original value at its
 //!    unambiguous wire location. Every byte outside the selected ranges is copied unchanged.
-//! 2. **Inner round-trip.** Each replacement must still parse, and its decoded bytes must match
-//!    the original inner JSON apart from insignificant whitespace.
+//! 2. **Inner round-trip.** Each replacement decodes to the same inner JSON apart from
+//!    insignificant whitespace, or to the exact bytes of the original log.
 //! 3. **Envelope parity and recount.** [`verify_shape_parity`] still
 //!    holds, and the complete serialized candidate is *smaller*. Segment counts are not additive,
 //!    so the assembled body is what is measured — never the sum of per-result savings.
@@ -42,6 +42,7 @@
 
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use tokenfold_core::codec::{DecodeFormat, OutputEncoding};
@@ -73,8 +74,16 @@ mod wire;
 
 /// The canonical OpenAI Chat Completions route.
 pub const CHAT_COMPLETIONS_ROUTE: &str = "/v1/chat/completions";
-/// Bump when observation eligibility or verification rules change.
 pub const OBSERVATION_POLICY_REVISION: &str = "1.1";
+
+/// The revision of the adapter's unit eligibility and verification rules.
+pub fn observation_policy_revision(format: AdapterFormat) -> &'static str {
+    if format == AdapterFormat::OpenAiChat {
+        "1.2"
+    } else {
+        OBSERVATION_POLICY_REVISION
+    }
+}
 
 /// Maps a request path to its generation adapter, without sniffing the body.
 pub fn format_for_route(route: &str) -> Option<AdapterFormat> {
@@ -166,7 +175,8 @@ struct Eligible<'a> {
     wire: &'a str,
     content: &'a str,
     object: bool,
-    role_format: Option<InputFormat>,
+    format: InputFormat,
+    chat_part_of: Option<usize>,
     path: String,
     role: &'a str,
     tool: Option<&'a str>,
@@ -219,9 +229,9 @@ impl UnitReceipts {
                         && !tokenfold_core::transforms::redaction::contains_secret(name.as_bytes())
                 })
                 .map(str::to_owned),
-            kind: match (unit.object, unit.role_format) {
+            kind: match (unit.object, unit.format) {
                 (true, _) => "json_object",
-                (_, Some(InputFormat::CommandOutput)) => "build_log",
+                (_, InputFormat::CommandOutput) => "build_log",
                 _ => "json_text",
             }
             .into(),
@@ -908,7 +918,7 @@ fn observe_with_receipts(
     }
     let fingerprint = serde_json::to_vec(&(
         "observation-feature-policy:1",
-        OBSERVATION_POLICY_REVISION,
+        observation_policy_revision(format),
         route,
         policy.enabled.then_some(policy.min_content_tokens),
         tokenfold_core::features::snapshot(compression).feature_digest,
@@ -1656,10 +1666,11 @@ fn observe_since(
     }
     let ledger_unavailable = std::cell::Cell::new(false);
     let timed = compression.deadline_ms.is_some();
-    let skip = |content: &str| {
-        if ledger_unavailable.get()
-            || (minimum != 0 && count(content.as_bytes()).is_none_or(|tokens| tokens < minimum))
-        {
+    let below_minimum = |content: &str| {
+        minimum != 0 && count(content.as_bytes()).is_none_or(|tokens| tokens < minimum)
+    };
+    let committed = |content: &str| {
+        if ledger_unavailable.get() {
             return true;
         }
         match session {
@@ -1673,6 +1684,8 @@ fn observe_since(
             _ => false,
         }
     };
+    let skip =
+        |content: &str| ledger_unavailable.get() || below_minimum(content) || committed(content);
     let unverified_session = || {
         keep(if expired() {
             Disposition::Deadline
@@ -1739,11 +1752,14 @@ fn observe_since(
                 eligible_results(
                     messages,
                     &raw,
-                    policy,
                     frozen,
-                    &skip,
-                    &expired,
-                    guard_numbers,
+                    ChatEligibility {
+                        policy,
+                        committed: &committed,
+                        below_minimum: &below_minimum,
+                        expired: &expired,
+                        guard_numbers,
+                    },
                 )
             };
             chat_raw = Some(raw);
@@ -1860,7 +1876,7 @@ fn observe_since(
             sdk.quality = None;
         }
         receipts.units.retain(|unit| unit.role == "tool");
-        eligible.retain(|item| item.role_format.is_some());
+        eligible.retain(|item| item.role != "tool");
         tool_count = 0;
         candidate = build_candidate(
             format,
@@ -1874,7 +1890,12 @@ fn observe_since(
     }
     match candidate {
         _ if expired() => Ok(keep(Disposition::Deadline)),
-        Ok((candidate_bytes, role_replacements)) => {
+        Ok(VerifiedCandidate {
+            bytes: candidate_bytes,
+            role_replacements,
+            chat_part_edits,
+            edited_chat_results,
+        }) => {
             let compressed_bytes = candidate_bytes.len();
             if compressed_bytes >= original_bytes {
                 return Ok(keep(Disposition::KeptBaseline {
@@ -1903,7 +1924,18 @@ fn observe_since(
             if !compression.is_preview()
                 && let Some((ledger, Some(id))) = session
             {
-                let mut contents = tool_result_contents(format, &candidate_bytes, &expired);
+                let mut contents = Vec::new();
+                // Commit edited text parts before incidental inline text can fill the ledger.
+                for span in chat_part_edits {
+                    let Ok(Some(text)) = tokenfold_core::transforms::json::read_json_checked(
+                        &candidate_bytes[span],
+                        &expired,
+                    ) else {
+                        return Ok(unverified_session());
+                    };
+                    contents.push(text);
+                }
+                contents.extend(tool_result_contents(format, &candidate_bytes, &expired));
                 contents.extend(role_replacements);
                 if expired() {
                     return Ok(keep(Disposition::Deadline));
@@ -1936,7 +1968,11 @@ fn observe_since(
                 ObservationOutcome {
                     bytes: candidate_bytes,
                     disposition: Disposition::Compressed,
-                    compressed_results: tool_count,
+                    compressed_results: if format == AdapterFormat::OpenAiChat {
+                        edited_chat_results
+                    } else {
+                        tool_count
+                    },
                     original_bytes,
                     compressed_bytes,
                 },
@@ -1975,7 +2011,8 @@ fn tool_result_contents(
     } else {
         messages
             .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
-            .filter_map(|m| m["content"].as_str().map(str::to_owned))
+            .flat_map(|m| result_text_parts(&m["content"], "text"))
+            .filter_map(|(_, text)| text.map(str::to_owned))
             .collect()
     }
 }
@@ -2017,6 +2054,14 @@ fn compress_result(
     Ok((compressed.len() < content.len()).then_some(compressed))
 }
 
+struct ChatEligibility<'a> {
+    policy: &'a ObservationPolicy,
+    committed: &'a dyn Fn(&str) -> bool,
+    below_minimum: &'a dyn Fn(&str) -> bool,
+    expired: &'a dyn Fn() -> bool,
+    guard_numbers: bool,
+}
+
 /// Collects the eligible OpenAI Chat results.
 ///
 /// A parallel group is all-or-nothing: consecutive tool results answering the same assistant
@@ -2025,11 +2070,14 @@ fn compress_result(
 fn eligible_results<'a>(
     messages: &'a [Value],
     raw: &RawChat<'a>,
-    policy: &ObservationPolicy,
     frozen: usize,
-    skip: &dyn Fn(&str) -> bool,
-    expired: &dyn Fn() -> bool,
-    guard_numbers: bool,
+    ChatEligibility {
+        policy,
+        committed,
+        below_minimum,
+        expired,
+        guard_numbers,
+    }: ChatEligibility<'_>,
 ) -> Vec<Eligible<'a>> {
     let mut eligible = Vec::new();
     let mut index = 0usize;
@@ -2065,27 +2113,67 @@ fn eligible_results<'a>(
             index = next;
             continue;
         };
-        let units: Option<Vec<_>> = group
-            .iter()
-            .zip(calls)
-            .enumerate()
-            .map(|(offset, (message, call))| {
-                let content = message["content"].as_str()?;
-                let wire = raw.messages.get(index + offset)?.content?;
-                (!expired()
-                    && !skip(content)
-                    && is_eligible_result(content, policy, expired, guard_numbers))
-                .then(|| Eligible {
-                    wire,
-                    content,
-                    object: false,
-                    role_format: None,
-                    path: format!("/messages/{}/content", index + offset),
-                    role: "tool",
-                    tool: call["function"]["name"].as_str(),
-                })
-            })
-            .collect();
+        let units = (|| {
+            let mut units = Vec::new();
+            for (offset, (message, call)) in group.iter().zip(calls).enumerate() {
+                let message_index = index + offset;
+                let content = &message["content"];
+                let wire = raw.messages.get(message_index)?.content?;
+                let parts = if let Some(parts) = content.as_array() {
+                    if parts.iter().any(|part| {
+                        expired()
+                            || part["type"] != "text"
+                            || part.get("prompt_cache_breakpoint").is_some()
+                    }) {
+                        return None;
+                    }
+                    RawBlock::read_array(wire, expired)?
+                } else {
+                    Vec::new()
+                };
+                let start = units.len();
+                for (part, text) in result_text_parts(content, "text") {
+                    let text = text?;
+                    if expired() {
+                        return None;
+                    }
+                    let Some(format) = chat_result_format(text, policy, expired, guard_numbers)
+                    else {
+                        continue;
+                    };
+                    if below_minimum(text) {
+                        if part.is_some() {
+                            continue;
+                        }
+                        return None;
+                    }
+                    if committed(text) {
+                        return None;
+                    }
+                    let (wire, path) = match part {
+                        Some(part) => (
+                            parts.get(part)?.text?,
+                            format!("/messages/{message_index}/content/{part}/text"),
+                        ),
+                        None => (wire, format!("/messages/{message_index}/content")),
+                    };
+                    units.push(Eligible {
+                        wire,
+                        content: text,
+                        object: false,
+                        format,
+                        chat_part_of: part.map(|_| message_index),
+                        path,
+                        role: "tool",
+                        tool: call["function"]["name"].as_str(),
+                    });
+                }
+                if start == units.len() {
+                    return None;
+                }
+            }
+            Some(units)
+        })();
         if let Some(units) = units {
             eligible.extend(units);
         }
@@ -2093,6 +2181,27 @@ fn eligible_results<'a>(
     }
 
     eligible
+}
+
+fn chat_result_format(
+    content: &str,
+    policy: &ObservationPolicy,
+    expired: &dyn Fn() -> bool,
+    guard_numbers: bool,
+) -> Option<InputFormat> {
+    use tokenfold_core::router::{self, ContentKind};
+
+    if is_eligible_result(content, policy, expired, guard_numbers) {
+        return Some(InputFormat::Json);
+    }
+    if expired() || content.len() < policy.min_content_tokens {
+        return None;
+    }
+    // Classify only the lead-in; the compressor and exact inverse still see the complete text.
+    let sample = &content.as_bytes()[..content.floor_char_boundary(16 * 1024)];
+    (router::detect(sample) == ContentKind::BuildLog
+        && !router::json_is_invalid(InputFormat::Auto, sample))
+    .then_some(InputFormat::CommandOutput)
 }
 
 fn anthropic_eligible_results<'a>(
@@ -2198,7 +2307,8 @@ fn anthropic_group<'a>(
                 wire,
                 content,
                 object: false,
-                role_format: None,
+                format: InputFormat::Json,
+                chat_part_of: None,
                 path: match part {
                     Some(part) => {
                         format!("/messages/{user_index}/content/{index}/content/{part}/text")
@@ -2288,6 +2398,13 @@ fn is_eligible_result(
             ) == Some(true))
 }
 
+struct VerifiedCandidate {
+    bytes: Vec<u8>,
+    role_replacements: Vec<String>,
+    chat_part_edits: Vec<Range<usize>>,
+    edited_chat_results: usize,
+}
+
 /// Builds and fully verifies the candidate, returning its serialized bytes or the reason it was
 /// rejected.
 fn build_candidate(
@@ -2302,9 +2419,12 @@ fn build_candidate(
         &mut UnitReceipts,
         Option<&mut SdkTools<'_>>,
     ),
-) -> Result<(Vec<u8>, Vec<String>), String> {
+) -> Result<VerifiedCandidate, String> {
     let mut candidate = Vec::with_capacity(payload.len());
     let mut role_replacements = Vec::new();
+    let mut part_results = HashMap::new();
+    let mut chat_part_edits = Vec::new();
+    let mut edited_chat_results = 0;
     policies
         .0
         .validate()
@@ -2358,8 +2478,22 @@ fn build_candidate(
             }
             .into());
         }
-        result?;
+        let edited = matches!(result?, UnitEdit::Lossless(_) | UnitEdit::Pruned(_));
+        if let Some(index) = item.chat_part_of {
+            *part_results.entry(index).or_insert(false) |= edited;
+            if edited {
+                chat_part_edits.push(candidate_start..candidate.len());
+            }
+        } else if format == AdapterFormat::OpenAiChat && item.role == "tool" && edited {
+            edited_chat_results += 1;
+        }
     }
+    // A part can stay inline without vetoing its message. Keep the legacy proxy rule that
+    // every selected result in a parallel batch must still have a verified edit.
+    if sdk.is_none() && part_results.values().any(|edited| !edited) {
+        return Err("selected Chat tool result did not compress or round-trip".into());
+    }
+    edited_chat_results += part_results.into_values().filter(|edited| *edited).count();
 
     if expired() {
         return Err("deadline".into());
@@ -2394,7 +2528,12 @@ fn build_candidate(
         return Err("assembled candidate does not reduce the local token estimate".to_string());
     }
 
-    Ok((candidate, role_replacements))
+    Ok(VerifiedCandidate {
+        bytes: candidate,
+        role_replacements,
+        chat_part_edits,
+        edited_chat_results,
+    })
 }
 
 fn splice_unit(
@@ -2427,7 +2566,7 @@ fn splice_unit(
             Some(false) => {}
             None => return Err("deadline".into()),
         }
-        if sdk.as_ref().is_some_and(|sdk| sdk.guard_numbers) {
+        if item.format == InputFormat::Json && sdk.as_ref().is_some_and(|sdk| sdk.guard_numbers) {
             let text = provider::codex_mcp_body(item.content).unwrap_or(item.content);
             match tokenfold_core::transforms::json::has_out_of_range_integer(
                 text.as_bytes(),
@@ -2528,7 +2667,7 @@ fn splice_unit(
     let sdk_tool = sdk
         .as_ref()
         .is_some_and(|sdk| sdk.reversible || sdk.pruning.is_some())
-        && item.role_format.is_none();
+        && item.role == "tool";
     if let Some(sdk) = sdk.filter(|_| sdk_tool) {
         if sdk.reversible && item.content.len() > tokenfold_core::sdk::MAX_RESTORE_BYTES {
             candidate.extend_from_slice(wire);
@@ -2545,7 +2684,10 @@ fn splice_unit(
                 .and_then(|n| n.parse::<usize>().ok())
                 .is_some_and(|n| n > index)
         });
-        if let Some(pruning) = sdk.pruning.filter(|_| after_assistant) {
+        if let Some(pruning) = sdk
+            .pruning
+            .filter(|_| after_assistant && item.format == InputFormat::Json)
+        {
             let (replacement, protected_rows) =
                 prune_tool_result(item, pruning, start, estimator, sdk)?;
             sdk.protected_rows_preserved |= protected_rows;
@@ -2563,13 +2705,13 @@ fn splice_unit(
             }
         }
     }
-    let format = item.role_format.unwrap_or(InputFormat::Json);
+    let format = item.format;
     let policy = role_policy
-        .filter(|_| item.role_format.is_some())
+        .filter(|_| item.role != "tool")
         .unwrap_or(compression);
     let replacement =
         compress_result(item.content, format, policy, start, estimator)?.filter(|replacement| {
-            proves_role_replacement(
+            proves_text_replacement(
                 item.content,
                 replacement,
                 format,
@@ -2581,7 +2723,7 @@ fn splice_unit(
         return Err("deadline".into());
     }
     let Some(replacement) = replacement else {
-        if item.role_format.is_none() && !allow_inline {
+        if item.role == "tool" && !allow_inline && item.chat_part_of.is_none() {
             return Err("selected tool result did not compress or round-trip".into());
         }
         candidate.extend_from_slice(wire);
@@ -2589,7 +2731,7 @@ fn splice_unit(
     };
     serde_json::to_writer(candidate, &replacement)
         .map_err(|_| "replacement cannot be serialized as a JSON string")?;
-    if item.role_format.is_some() {
+    if item.role != "tool" {
         role_replacements.push(replacement);
     }
     Ok(UnitEdit::Lossless(match (format, policy.representation) {
@@ -2651,7 +2793,7 @@ fn prune_tool_result(
     }
 }
 
-fn proves_role_replacement(
+fn proves_text_replacement(
     original: &str,
     replacement: &str,
     format: InputFormat,
@@ -2782,14 +2924,14 @@ mod tests {
             serde_json::to_string(&template).unwrap()
         );
         let checks = std::cell::Cell::new(0);
-        assert!(proves_role_replacement(
+        assert!(proves_text_replacement(
             &template,
             &replacement,
             InputFormat::CommandOutput,
             Some(Representation::Json),
             None,
         ));
-        assert!(!proves_role_replacement(
+        assert!(!proves_text_replacement(
             &template,
             &replacement,
             InputFormat::CommandOutput,
@@ -2813,7 +2955,8 @@ mod tests {
             wire: &body,
             content: &body,
             object: true,
-            role_format: None,
+            format: InputFormat::Json,
+            chat_part_of: None,
             path: "/contents/0/parts/0/functionResponse/response".into(),
             role: "tool",
             tool: Some("fixture"),
@@ -2867,7 +3010,8 @@ mod tests {
                 wire: &body[offset..offset + wire.len()],
                 content,
                 object: false,
-                role_format: (role == "system").then_some(InputFormat::Json),
+                format: InputFormat::Json,
+                chat_part_of: None,
                 path: format!("/messages/{}/content", usize::from(role == "tool")),
                 role,
                 tool: (role == "tool").then_some("lookup"),
@@ -4726,9 +4870,7 @@ mod tests {
     }
 
     #[test]
-    fn a_structured_content_array_is_left_alone() {
-        // Real and common, but this increment does not model it. Guessing at its shape is exactly
-        // what the route gate exists to prevent.
+    fn an_uncompressible_text_part_is_left_alone() {
         let mut value = chat_with_results(vec![shrinkable_result()]);
         value["messages"][2]["content"] = json!([{"type": "text", "text": "some result"}]);
         assert_eq!(run(&value).disposition, Disposition::NoEligibleResult);

@@ -2698,6 +2698,46 @@ fn stable_default_preserves_the_envelope_and_rewrites_only_an_eligible_unit() {
 }
 
 #[test]
+fn stable_chat_preserves_text_part_layout_and_replays_its_lossless_edits() {
+    use serde_json::json;
+
+    let (upstream_addr, received) = spawn_echo_upstream_for(2);
+    let proxy = ProxyProcess::start(
+        &format!("http://{upstream_addr}"),
+        &[
+            "--workers",
+            "1",
+            "--retrieval-backend",
+            "memory",
+            "--upstream-timeout-secs",
+            "5",
+        ],
+    );
+    let pretty = r#"{   "rows" : [ 1, 2, 3, 4 ]  }"#;
+    let mut body = chat_with_one_tool_result();
+    body["messages"][2]["content"] = json!([
+        {"type":"text", "text":pretty},
+        {"type":"text", "text":"Keep this note and treat the parts separately."}
+    ]);
+    let raw = serde_json::to_string_pretty(&body).unwrap();
+    let expected = raw.replacen(
+        &serde_json::to_string(pretty).unwrap(),
+        &serde_json::to_string(r#"{"rows":[1,2,3,4]}"#).unwrap(),
+        1,
+    );
+    let post = |wire: &str| {
+        ureq::post(proxy.url("/v1/chat/completions"))
+            .header("Content-Type", "application/json")
+            .header("X-TokenFold-Session-Id", "chat-parts-loopback")
+            .send(wire.as_bytes())
+            .unwrap();
+        assert_eq!(*received.lock().unwrap(), expected.as_bytes());
+    };
+    post(&raw);
+    post(&expected);
+}
+
+#[test]
 fn enabling_observations_shrinks_only_the_tool_result() {
     let (upstream_addr, received) = spawn_echo_upstream();
     let proxy = ProxyProcess::start(

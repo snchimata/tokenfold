@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 use tokenfold_adapters::observation::{
-    Disposition, OBSERVATION_POLICY_REVISION, compress_observations_with_pin_since,
+    Disposition, compress_observations_with_pin_since, observation_policy_revision,
     plan_reversible_forwarding_in_session,
 };
 use tokenfold_adapters::session::{SessionLedger, provider_lineage_anchor};
@@ -990,11 +990,12 @@ fn forwarding_feature_digest(
     } else if bypassed {
         ("client_bypass", None)
     } else if let Some(format) = observation_format(config, adapter) {
-        // Distinct adapters have distinct wire proofs. Preserve the existing Chat digest.
+        // Distinct adapters have distinct wire proofs and revisions.
+        let revision = observation_policy_revision(format);
         let revision = match format {
-            AdapterFormat::AnthropicMessages => format!("anthropic:{OBSERVATION_POLICY_REVISION}"),
-            AdapterFormat::OpenAiResponses => format!("responses:{OBSERVATION_POLICY_REVISION}"),
-            _ => OBSERVATION_POLICY_REVISION.to_owned(),
+            AdapterFormat::AnthropicMessages => format!("anthropic:{revision}"),
+            AdapterFormat::OpenAiResponses => format!("responses:{revision}"),
+            _ => revision.to_owned(),
         };
         (
             match (config.stable_cache, reversible) {
@@ -1577,6 +1578,7 @@ fn handle_passthrough(
                 match outcome {
                     Some(Ok(outcome)) if outcome.disposition.is_compressed() => {
                         observation = Some(ObservationRun {
+                            revision: observation_policy_revision(format),
                             min_content_tokens: effective_observation.as_ref().map_or(
                                 config.observations.min_content_tokens,
                                 |(_, threshold)| *threshold,
@@ -1935,8 +1937,8 @@ fn measurement_spec(
         // The route does not expose its verified envelope counts here; report only the
         // explicitly labeled whole-body byte heuristic, never the raw bytes as tokens.
         spec.policy_revision = Some(format!(
-            "observation:{OBSERVATION_POLICY_REVISION}:min_content_bytes={}",
-            run.min_content_tokens
+            "observation:{}:min_content_bytes={}",
+            run.revision, run.min_content_tokens
         ));
         spec.estimator = Some(ByteHeuristicEstimator.info());
         spec.local_before_tokens = Some(run.original_tokens);
@@ -1982,6 +1984,7 @@ fn provider_auth_kind(headers: &[Header]) -> AuthKind {
 /// Separate from [`ObservationPolicy`] on purpose: the policy is the operator's configuration and
 /// is identical for every request, while this is a per-attempt fact.
 struct ObservationRun {
+    revision: &'static str,
     min_content_tokens: usize,
     original_tokens: usize,
     compressed_tokens: usize,
