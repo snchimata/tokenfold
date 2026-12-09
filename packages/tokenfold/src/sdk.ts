@@ -77,6 +77,7 @@ export interface Stats {
   readonly skips: Readonly<Record<string, number>>;
   readonly retrieval: Readonly<{ hit: number; miss: number; expired: number }>;
   readonly hook_errors: number;
+  readonly unwrapped_calls: number;
 }
 
 export class TokenfoldError extends Error {
@@ -352,7 +353,9 @@ export class Tokenfold {
 
   retrieveTool(protocol: Protocol): JsonObject { return retrieveTool(protocol); }
 
-  stats(): Stats { return freeze({ ...reply<Stats>(this.#client.statsJson()), hook_errors: this.#hookErrors }); }
+  stats(): Stats {
+    return freeze({ ...reply<Stats>(this.#client.statsJson()), hook_errors: this.#hookErrors, unwrapped_calls: 0 });
+  }
   close(): void { this.#client.close(); }
 }
 

@@ -34,7 +34,7 @@ def fake_transport(sent, retry_once=False):
         sent.append((request.url.path, body, request.headers.get("x-fixture-copy")))
         if retry_once and len(sent) == 1:
             return httpx2.Response(503, json={"error": {"message": "fixture retry"}}, headers={"retry-after": "0.001"})
-        if request.url.path.endswith("/messages"):
+        if request.url.path.endswith(("/messages", ":rawPredict", "/invoke")):
             if body.get("stream"):
                 events = [
                     ("message_start", {"message": {**CLAUDE_MESSAGE, "content": []}}),

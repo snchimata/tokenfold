@@ -84,6 +84,7 @@ const replies = await Promise.all([prepare('first'), prepare('second')]);
 assert.deepEqual(replies.map(d => d.output), ['first', 'second']);
 assert.equal(await restore('ordinary text'), 'ordinary text');
 assert.equal(stats().calls, 2);
+assert.equal(stats().unwrapped_calls, 0);
 assert.deepEqual(stats().retrieval, { hit: 0, miss: 0, expired: 0 });`;
     execFileSync(process.execPath, ['--input-type=module', '-e', script, new URL('../dist/sdk.js', import.meta.url).href],
       { cwd, timeout: 20000, env: { ...process.env, TOKENFOLD_DATA_DIR: join(cwd, 'data'),

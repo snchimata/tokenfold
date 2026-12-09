@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from inspect import iscoroutine, iscoroutinefunction
 import json
+from logging import getLogger
 from threading import Lock
 from types import MappingProxyType
 from typing import Generic, Literal, TypedDict, TypeVar, Unpack, cast
@@ -23,6 +24,7 @@ Protocol = Literal["openai_chat", "openai_responses", "anthropic_messages"]
 RETRIEVE_TOOL_NAME = "tokenfold_retrieve"
 T = TypeVar("T")
 ReceiptHook = Callable[[Mapping[str, object]], None]
+_logger = getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -146,6 +148,7 @@ class Stats:
     skips: dict[str, int]
     retrieval: dict[str, int]
     hook_errors: int
+    unwrapped_calls: int
 
 
 def _wire(value: object, code: str = "not_json", *, path_errors: bool = False) -> str:
@@ -232,6 +235,8 @@ class Tokenfold:
             raise InputError("bad_option", "invalid SDK client options") from None
         self._wrap_skips: dict[str, int] = {}
         self._hook_errors = 0
+        self._unwrapped_calls = 0
+        self._unwrapped_entries: set[str] = set()
         self._wrap_lock = Lock()
 
     def prepare(self, value: JsonValue, **options: Unpack[PrepareOptions]) -> Decision[str]:
@@ -304,7 +309,7 @@ class Tokenfold:
         checked = _reply(self._client.validate_wrapper_options_json(f'{{"options":{wire}{templates}}}'))
         notify = (lambda receipt: self._notify(hook, receipt)) if hook is not None else None
         return cast(T, wrap_client(client, protocol, wire, self._client, self._count_wrap_skip,
-                                   notify, checked.get("receipts")))
+                                   notify, checked.get("receipts"), self._count_unwrapped))
 
     def _notify(self, hook: ReceiptHook, receipt: dict[str, JsonValue]) -> None:
         try:
@@ -337,10 +342,22 @@ class Tokenfold:
         with self._wrap_lock:
             self._wrap_skips[reason] = self._wrap_skips.get(reason, 0) + 1
 
+    def _count_unwrapped(self, name: str) -> None:
+        with self._wrap_lock:
+            self._unwrapped_calls += 1
+            if name in self._unwrapped_entries:
+                return
+            self._unwrapped_entries.add(name)
+        try:
+            _logger.debug("Passing through provider helper %s", name)
+        except Exception:
+            pass  # Diagnostics must not prevent the provider call.
+
     def stats(self) -> Stats:
         stats = _reply(self._client.stats_json())
         with self._wrap_lock:
             stats["hook_errors"] = self._hook_errors
+            stats["unwrapped_calls"] = self._unwrapped_calls
             stats["calls"] += sum(self._wrap_skips.values())
             for reason, count in self._wrap_skips.items():
                 stats["skips"][reason] = stats["skips"].get(reason, 0) + count

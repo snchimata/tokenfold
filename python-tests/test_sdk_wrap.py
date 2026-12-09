@@ -187,6 +187,8 @@ class TestProviderWrappers(unittest.TestCase):
         with self.assertRaises(InputError) as exc:
             tf.wrap(object())
         self.assertEqual(exc.exception.code, "unknown_client")
+        for path in ("chat.completions.create", "responses.create", "messages.create", "prepare_request"):
+            self.assertIn(path, str(exc.exception))
 
         shared = SyncChat()
         shallow = SyncChat()
@@ -195,6 +197,26 @@ class TestProviderWrappers(unittest.TestCase):
         with self.assertRaises(InputError):
             tf.wrap(shared)
         self.assertFalse(source.sent)
+
+    def test_missing_optional_helper_does_not_prevent_wrapping_or_read_credentials(self):
+        class GuardedChat(SyncChat):
+            @property
+            def api_key(self):
+                raise AssertionError("wrapper must not read credentials")
+
+            @property
+            def embeddings(self):
+                raise RuntimeError("optional resource could not be initialized")
+
+            @property
+            def responses(self):
+                return None
+
+        source = GuardedChat()
+        with Tokenfold() as tf:
+            wrapped = tf.wrap(source)
+            self.assertEqual(wrapped.chat.completions.create(**chat_args())["messages"][2]["content"], PATCHED)
+            self.assertEqual(tf.stats().unwrapped_calls, 0)
 
     def test_async_over_cap_runs_preparation_off_the_calling_thread(self):
         tf, source = Tokenfold(), AsyncChat()

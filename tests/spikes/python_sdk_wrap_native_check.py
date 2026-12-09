@@ -9,7 +9,7 @@ import openai
 
 from python_provider_wrap_check import BASE, KEY, ORIGINAL, PATCHED, chat, fake_transport, messages, responses
 from tokenfold import _native
-from tokenfold._sdk import Tokenfold
+from tokenfold._sdk import InputError, Tokenfold
 
 
 def chat_turn():
@@ -38,6 +38,25 @@ def anthropic_turn():
 
 def prewarm():
     _native.count("encoding", "o200k_base", "text", "rendered_text", '"prewarm"')
+
+
+def cloud_cases(async_client=False):
+    prefix = "Async" if async_client else ""
+    for name, fields, suffix in (
+        ("AnthropicFoundry", {"api_key": KEY}, "/messages"),
+        ("AnthropicVertex", {"access_token": KEY, "project_id": "fixture", "region": "us-central1"}, ":rawPredict"),
+        ("AnthropicBedrock", {"api_key": KEY, "aws_region": "us-east-1"}, "/invoke"),
+    ):
+        yield getattr(anthropic, prefix + name), fields, suffix
+
+
+def verify_cloud_tool_text(case, sent, suffix):
+    case.assertEqual(len(sent), 1)
+    path, body, _ = sent[0]
+    case.assertTrue(path.endswith(suffix), path)
+    tool = body["messages"][1]["content"][0]
+    case.assertEqual(tool["content"], PATCHED)
+    case.assertEqual(tool["cache_control"], {"type": "ephemeral"})
 
 
 class SyncNativeWrap(unittest.TestCase):
@@ -98,6 +117,79 @@ class SyncNativeWrap(unittest.TestCase):
             self.assertEqual((tf.stats().calls, len(sent)), (1, 1))
 
 
+    def test_sync_anthropic_stream_factory_keeps_native_type_and_lazy_send(self):
+        sent = []
+        with Tokenfold() as tf, httpx2.Client(transport=fake_transport(sent), trust_env=False) as http:
+            source = anthropic.Anthropic(api_key=KEY, base_url=BASE, http_client=http, max_retries=0)
+            wrapped = tf.wrap(source, protocol="anthropic_messages").with_options()
+            args = anthropic_turn()
+            manager = wrapped.messages.stream(**args)
+            self.assertIs(type(manager), type(source.messages.stream(**args)))
+            self.assertFalse(sent)
+            with manager as stream:
+                self.assertEqual("".join(stream.text_stream), "hello")
+            self.assertEqual(sent[0][1]["messages"][1]["content"][0]["content"], PATCHED)
+            self.assertEqual((tf.stats().calls, len(sent)), (1, 1))
+
+    def test_sync_anthropic_cloud_copies_use_mocked_provider_routes(self):
+        for provider, fields, suffix in cloud_cases():
+            sent = []
+            with self.subTest(provider=provider), Tokenfold() as tf:
+                with httpx2.Client(transport=fake_transport(sent), trust_env=False) as http:
+                    source = provider(base_url=BASE, http_client=http, max_retries=0, **fields)
+                    wrapped = tf.wrap(source).with_options().copy()
+                    self.assertIs(type(wrapped), type(source))
+                    self.assertEqual(wrapped.messages.create(**anthropic_turn()).id, "msg_fixture")
+                verify_cloud_tool_text(self, sent, suffix)
+                self.assertEqual((tf.stats().calls, tf.stats().changed), (1, 1))
+
+    def test_anthropic_tool_runner_stays_native_and_leaves_input_unmodified(self):
+        sent = []
+        with Tokenfold() as tf, httpx2.Client(transport=fake_transport(sent), trust_env=False) as http:
+            source = anthropic.Anthropic(api_key=KEY, base_url=BASE, http_client=http, max_retries=0)
+            args = {**anthropic_turn(), "tools": []}
+            runner = tf.wrap(source).beta.messages.tool_runner(**args)
+            self.assertIs(type(runner), type(source.beta.messages.tool_runner(**args)))
+            self.assertFalse(sent)
+            self.assertEqual([message.id for message in runner], ["msg_fixture"])
+            self.assertEqual(sent[0][1]["messages"][1]["content"][0]["content"], ORIGINAL)
+            self.assertEqual((tf.stats().calls, tf.stats().unwrapped_calls, len(sent)), (0, 1, 1))
+
+    def test_openai_unwrapped_helpers_send_original_input_and_count_once(self):
+        sent = []
+        response = fake_transport(sent)
+
+        def reply(request):
+            self.assertEqual(request.url.host, "provider.invalid")
+            if not request.url.path.endswith("/embeddings"):
+                return response.handle_request(request)
+            return httpx2.Response(200, json={
+                "object": "list", "data": [{"object": "embedding", "index": 0, "embedding": [1.0]}],
+                "model": "fixture", "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            })
+
+        with Tokenfold() as tf, httpx2.Client(transport=httpx2.MockTransport(reply), trust_env=False) as http:
+            source = openai.OpenAI(api_key=KEY, base_url=BASE, http_client=http, max_retries=0)
+            with self.assertRaises(InputError) as wrong:
+                tf.wrap(source, protocol="anthropic_messages")
+            self.assertEqual(wrong.exception.code, "unknown_client")
+            wrapped = tf.wrap(source).with_options().copy()
+            args = chat_turn()
+            args.pop("tools")  # The provider parser requires strict schemas when tools are supplied.
+            with self.assertLogs("tokenfold._sdk", level="DEBUG") as logs:
+                for _ in range(2):
+                    self.assertEqual(wrapped.chat.completions.parse(**args).id, "chat_fixture")
+                self.assertEqual(wrapped.embeddings.create(
+                    model="fixture", input="ordinary text", encoding_format="float",
+                ).data[0].embedding, [1.0])
+            self.assertEqual([item[1]["messages"][1]["content"] for item in sent], [ORIGINAL] * 2)
+            self.assertEqual((tf.stats().calls, tf.stats().unwrapped_calls), (0, 3))
+            self.assertEqual(len(logs.output), 2)
+            self.assertIn("chat.completions.parse", logs.output[0])
+            self.assertIn("embeddings.create", logs.output[1])
+            self.assertNotIn("ordinary text", str(logs.output))
+
+
 class AsyncNativeWrap(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
@@ -130,6 +222,40 @@ class AsyncNativeWrap(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(raw.parse().id, "chat_fixture")
                 self.assertEqual(sent[1][1]["messages"][1]["content"], PATCHED)
                 self.assertEqual(hooks, [0, 1])
+
+
+    async def test_async_azure_responses_raw_and_streaming_response_views(self):
+        sent = []
+        async with httpx2.AsyncClient(transport=fake_transport(sent), trust_env=False) as http:
+            source = openai.AsyncAzureOpenAI(
+                api_key=KEY, api_version="2024-10-21", base_url=BASE, http_client=http, max_retries=0,
+            )
+            with Tokenfold() as tf:
+                wrapped = tf.wrap(source, protocol="openai_responses").copy()
+                self.assertIs(type(wrapped), type(source))
+                raw = await wrapped.responses.with_raw_response.create(**response_turn())
+                self.assertEqual(raw.parse().id, "resp_fixture")
+                async with wrapped.responses.with_streaming_response.create(**response_turn()) as reply:
+                    self.assertEqual((await reply.parse()).id, "resp_fixture")
+                self.assertEqual((await wrapped.chat.completions.create(**chat_turn())).id, "chat_fixture")
+                self.assertEqual((await wrapped.responses.parse(**response_turn())).id, "resp_fixture")
+                self.assertEqual(tf.stats().calls, 2)
+                self.assertEqual(tf.stats().unwrapped_calls, 1)
+                self.assertEqual([b["input"][1]["output"] for _, b, _ in sent[:2]], [PATCHED] * 2)
+                self.assertEqual(sent[2][1]["messages"][1]["content"], ORIGINAL)
+                self.assertEqual(sent[3][1]["input"][1]["output"], ORIGINAL)
+
+    async def test_anthropic_cloud_copies_use_mocked_provider_routes(self):
+        for provider, fields, suffix in cloud_cases(async_client=True):
+            sent = []
+            with self.subTest(provider=provider), Tokenfold() as tf:
+                async with httpx2.AsyncClient(transport=fake_transport(sent), trust_env=False) as http:
+                    source = provider(base_url=BASE, http_client=http, max_retries=0, **fields)
+                    wrapped = tf.wrap(source).with_options().copy()
+                    self.assertIs(type(wrapped), type(source))
+                    self.assertEqual((await wrapped.messages.create(**anthropic_turn())).id, "msg_fixture")
+                verify_cloud_tool_text(self, sent, suffix)
+                self.assertEqual((tf.stats().calls, tf.stats().changed), (1, 1))
 
 
 if __name__ == "__main__":

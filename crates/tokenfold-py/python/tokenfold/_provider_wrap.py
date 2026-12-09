@@ -14,6 +14,17 @@ _ROUTES = {
     "openai_responses": (("responses",), ("create",)),
     "anthropic_messages": (("messages",), ("create", "stream")),
 }
+_UNWRAPPED = {
+    "openai": (
+        (("chat", "completions"), ("parse",)),
+        (("responses",), ("parse",)),
+        (("embeddings",), ("create",)),
+    ),
+    "anthropic": (
+        (("messages",), ("parse", "count_tokens")),
+        (("beta", "messages"), ("parse", "count_tokens", "tool_runner")),
+    ),
+}
 _COPY = "_tokenfold_original_copy"
 
 
@@ -231,10 +242,28 @@ def _resource(client, path, get):
 
 
 def _unknown():
-    return InputError("unknown_client", "cannot safely copy a supported OpenAI or Anthropic client; use prepare_request")
+    return InputError(
+        "unknown_client",
+        "cannot safely copy this client; supported shapes are OpenAI chat.completions.create or "
+        "responses.create and Anthropic messages.create; use prepare_request",
+    )
 
 
-def wrap_client(source, protocol, options, native, skip, notify, templates):
+def _unwrapped(method, count, name):
+    if iscoroutinefunction(unwrap(method)):
+        @wraps(method)
+        async def call(*args, **kwargs):
+            count(name)
+            return await method(*args, **kwargs)
+    else:
+        @wraps(method)
+        def call(*args, **kwargs):
+            count(name)
+            return method(*args, **kwargs)
+    return call
+
+
+def wrap_client(source, protocol, options, native, skip, notify, templates, count_unwrapped):
     if protocol is not None and (type(protocol) is not str or protocol not in _ROUTES):
         raise InputError("bad_option", "unsupported wrapper protocol")
     known = next((cls.__module__.split(".")[0] for cls in type(source).__mro__
@@ -268,6 +297,19 @@ def wrap_client(source, protocol, options, native, skip, notify, templates):
             raise _unknown()
         for target, attr, method in edits:
             setattr(target, attr, method)
+        for path, methods in _UNWRAPPED[next(iter(families))]:
+            try:
+                item = _resource(client, path, getattr)
+                if item is None or item is _resource(origin, path, getattr_static):
+                    continue
+                for attr in methods:
+                    method = getattr(item, attr, None)
+                    if callable(method):
+                        name = ".".join((*path, attr))
+                        setattr(item, attr, _unwrapped(method, count_unwrapped, name))
+            except Exception:
+                # Telemetry is optional when a helper cannot be isolated on the copy.
+                continue
         setattr(client, _COPY, original_copy)
 
         def copying(method):
