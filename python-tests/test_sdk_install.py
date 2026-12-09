@@ -9,6 +9,7 @@ import sys
 import tomllib
 
 from packaging.requirements import Requirement
+from packaging.tags import parse_tag
 from packaging.version import Version
 
 
@@ -47,14 +48,16 @@ print(tokenfold.__file__)
 
 def test_installed_metadata_typing_and_abi():
     distribution = importlib.metadata.distribution("tokenfold")
-    assert distribution.metadata["Requires-Python"] == ">=3.12"
+    assert distribution.metadata["Requires-Python"] == ">=3.11"
     names = {str(path).replace("\\", "/") for path in distribution.files}
     assert "tokenfold/py.typed" in names and "tokenfold/_native.pyi" in names
     assert "tokenfold/types.py" in names
     assert any(path.endswith("/LICENSE") for path in names)
     assert not any("torch" in requirement.lower() for requirement in distribution.requires or ())
     wheel = distribution.read_text("WHEEL")
-    assert "cp312-abi3" in wheel
+    tags = {tag for line in wheel.splitlines() if line.startswith("Tag: ")
+            for tag in parse_tag(line.removeprefix("Tag: "))}
+    assert {(tag.interpreter, tag.abi) for tag in tags} == {("cp311", "abi3")}
 
 
 def test_missing_native_wheel_component_fails_at_import(tmp_path):

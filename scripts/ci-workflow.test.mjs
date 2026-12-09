@@ -109,6 +109,19 @@ test("Linux SDK wheels use pinned manylinux tooling without the release-archive 
   assert.match(sdk, /python -m pip install --no-deps dist\/\*\.whl\s+python -m pytest python-tests -q/);
 });
 
+test("Python SDK artifact gates exercise the 3.11 floor and reuse the release wheel", () => {
+  const sdk = readFileSync(new URL("../.github/workflows/sdk-artifacts.yml", import.meta.url), "utf8");
+  const publish = readFileSync(new URL("../.github/workflows/publish-packages.yml", import.meta.url), "utf8");
+  assert.match(sdk, /python: '3\.11', node: 22/);
+  assert.match(sdk, /Lightweight runtime package without ML\s+if: matrix\.runtime\.python != '3\.11'/);
+  assert.match(sdk, /installed sdist \(Python 3\.11\)/);
+  const wheels = publish.slice(publish.indexOf("\n  python-wheels:"), publish.indexOf("\n  python-sdist:"));
+  assert.match(wheels, /python-version: "3\.11"[\s\S]*?Install and test wheel on Python 3\.11/);
+  assert.match(wheels, /python-version: "3\.13"[\s\S]*?Verify abi3 wheel on Python 3\.13/);
+  assert.equal((wheels.match(/uses: PyO3\/maturin-action/g) ?? []).length, 1);
+  assert.equal((wheels.match(/dist\/\*\.whl\s*\r?\n\s*python -m pytest/g) ?? []).length, 2);
+});
+
 test("SDK jobs use their installed Rust toolchain instead of a runner alias", () => {
   const sdk = readFileSync(new URL("../.github/workflows/sdk-artifacts.yml", import.meta.url), "utf8");
   const version = sdk.match(/^  RUSTUP_TOOLCHAIN: ([\d.]+)$/m)?.[1];

@@ -39,7 +39,7 @@
 
 ### Python SDK
 
-The 0.7 development SDK prepares text, JSON values and provider request bodies
+The 0.7 development SDK supports CPython 3.11+ and prepares text, JSON values and provider request bodies
 in-process. It does not send requests, launch the CLI, or download models. Use the
 0.7 wheel built from this branch to try the API below; the older published API is
 documented in the [0.6 migration guide](docs/sdk-migration-0.6.md).
@@ -481,7 +481,7 @@ decision = prepare_request(body, protocol="openai_chat")
 assert decision.output is body  # No eligible tool text in this example.
 ```
 
-### Runnable examples (Python >=3.12, Node.js >=22, Rust >=1.98)
+### Runnable examples (Python >=3.11, Node.js >=22, Rust >=1.98)
 
 After building and installing the SDK, run the examples under [`examples/`](examples):
 

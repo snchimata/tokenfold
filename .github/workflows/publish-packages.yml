@@ -133,13 +133,13 @@ jobs:
           ref: ${{ needs.validate.outputs.commit }}
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: "3.11"
       - uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
           args: --release --locked --out dist -m crates/tokenfold-py/Cargo.toml
           manylinux: auto
-      - name: Install and test wheel
+      - name: Install and test wheel on Python 3.11
         shell: bash
         run: |
           python -m pip install -r python-tests/requirements-sdk.txt dist/*.whl
@@ -166,7 +166,7 @@ jobs:
           ref: ${{ needs.validate.outputs.commit }}
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: "3.11"
       - run: python -m pip install "maturin>=1.5,<2.0" twine
       - run: python -m maturin sdist --out dist -m crates/tokenfold-py/Cargo.toml
       - run: python -m twine check dist/*

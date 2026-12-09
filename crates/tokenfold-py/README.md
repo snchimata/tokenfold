@@ -1,6 +1,6 @@
 # Tokenfold for Python
 
-This branch implements the 0.7 in-process SDK. Build and install its wheel to try
+This branch implements the 0.7 in-process SDK for CPython 3.11 and later. Build and install its wheel to try
 the new interface. Use the [0.6 guide](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration-0.6.md)
 if you are still using the old fit API.
 
@@ -14,6 +14,7 @@ assert json.loads(restore(decision.output)) == value
 ```
 
 The base package does not call a provider, launch the CLI, or download models.
+The separate historical Select runtime still requires Python 3.12 or later.
 `prepare_request(body, protocol="openai_chat")` changes only eligible tool text;
 it does not send the request. `wrap(client)` returns a new provider client of the
 same type for covered OpenAI and Anthropic methods.
