@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+from asyncio import CancelledError
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from inspect import iscoroutine, iscoroutinefunction
 import json
 from threading import Lock
+from types import MappingProxyType
 from typing import Generic, Literal, TypedDict, TypeVar, Unpack, cast
+from uuid import uuid4
 
 from . import _native
 from .errors import InvalidInputError
@@ -16,6 +21,7 @@ Fidelity = Literal["lossless", "reversible"]
 Protocol = Literal["openai_chat", "openai_responses", "anthropic_messages"]
 RETRIEVE_TOOL_NAME = "tokenfold_retrieve"
 T = TypeVar("T")
+ReceiptHook = Callable[[Mapping[str, object]], None]
 
 
 class Policy(TypedDict, total=False):
@@ -24,7 +30,11 @@ class Policy(TypedDict, total=False):
     frozen_prefix_messages: int
 
 
-class RequestOptions(TypedDict, total=False):
+class _ReceiptOptions(TypedDict, total=False):
+    on_receipt: ReceiptHook | None
+
+
+class RequestOptions(_ReceiptOptions, total=False):
     mode: Mode
     fidelity: Fidelity
     representation: Literal["json", "folded"]
@@ -39,7 +49,7 @@ class PrepareOptions(RequestOptions, total=False):
     format: Literal["auto", "json", "text"]
 
 
-class WrapOptions(TypedDict, total=False):
+class WrapOptions(_ReceiptOptions, total=False):
     mode: Mode
     fidelity: Fidelity
     representation: Literal["json", "folded"]
@@ -112,6 +122,7 @@ class Stats:
     by_tool: dict[str, int]
     skips: dict[str, int]
     retrieval: dict[str, int]
+    hook_errors: int
 
 
 def _wire(value: object, code: str = "not_json", *, path_errors: bool = False) -> str:
@@ -128,6 +139,20 @@ def _reply(wire: str):
         cls = _ERRORS.get(error["class"], TokenfoldError)
         raise cls(error["code"], error["message"], error["retryable"], error.get("receipt"))
     return result
+
+
+def _receipt_hook(hook: ReceiptHook | None) -> ReceiptHook | None:
+    if hook is not None and (not callable(hook) or iscoroutinefunction(hook)):
+        raise InputError("bad_option", "on_receipt must be a synchronous callable or None")
+    return hook
+
+
+def _freeze_receipt(value):
+    if isinstance(value, dict):
+        return MappingProxyType({key: _freeze_receipt(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return tuple(map(_freeze_receipt, value))
+    return value
 
 
 def _reuse(original, output):
@@ -153,6 +178,7 @@ def _reuse(original, output):
 class Tokenfold:
     def __init__(self, *, store: bool = False, namespace: str | None = None,
                  data_dir: str | None = None, **defaults: Unpack[PrepareOptions]) -> None:
+        self._on_receipt = _receipt_hook(defaults.pop("on_receipt", None))
         config = _wire({"store": store, "namespace": namespace, "data_dir": data_dir,
                         "defaults": defaults}, "bad_option")
         try:
@@ -162,20 +188,23 @@ class Tokenfold:
                 raise UnavailableError("needs_store", "this operation needs a store") from None
             raise InputError("bad_option", "invalid SDK client options") from None
         self._wrap_skips: dict[str, int] = {}
+        self._hook_errors = 0
         self._wrap_lock = Lock()
 
     def prepare(self, value: JsonValue, **options: Unpack[PrepareOptions]) -> Decision[str]:
+        hook = _receipt_hook(options.pop("on_receipt", self._on_receipt))
         kind, field = ("text", "text") if isinstance(value, str) else ("json", "value")
         source = _wire(value, path_errors=True)
         opts = _wire(options, "bad_option")
         wire = f'{{"input":{{"kind":"{kind}","{field}":{source}}},"options":{opts}}}'
-        return Decision(**_reply(self._client.prepare_json(wire)))
+        return Decision(**self._completed_reply(self._client.prepare_json(wire), hook))
 
     def prepare_request(self, body: T, *, protocol: Protocol,
                         **options: Unpack[RequestOptions]) -> Decision[T]:
+        hook = _receipt_hook(options.pop("on_receipt", self._on_receipt))
         source = _wire(body)
         wire = _wire({"request": source, "protocol": protocol, "options": options}, "bad_option")
-        result = _reply(self._client.prepare_request_json(wire))
+        result = self._completed_reply(self._client.prepare_request_json(wire), hook)
         result["output"] = _reuse(body, json.loads(result["output"])) if result["changed"] else body
         return cast(Decision[T], Decision(**result))
 
@@ -190,9 +219,37 @@ class Tokenfold:
     def wrap(self, client: T, *, protocol: Protocol | None = None, **options: Unpack[WrapOptions]) -> T:
         from ._provider_wrap import wrap_client
 
+        hook = _receipt_hook(options.pop("on_receipt", self._on_receipt))
         wire = _wire(options, "bad_option")
-        _reply(self._client.validate_wrapper_options_json(f'{{"options":{wire}}}'))
-        return cast(T, wrap_client(client, protocol, wire, self._client, self._count_wrap_skip))
+        templates = ',"receipt_templates":true' if hook is not None else ''
+        checked = _reply(self._client.validate_wrapper_options_json(f'{{"options":{wire}{templates}}}'))
+        notify = (lambda receipt: self._notify(hook, receipt)) if hook is not None else None
+        return cast(T, wrap_client(client, protocol, wire, self._client, self._count_wrap_skip,
+                                   notify, checked.get("receipts")))
+
+    def _notify(self, hook: ReceiptHook, receipt: dict[str, JsonValue]) -> None:
+        try:
+            if not receipt.get("request_id"):
+                receipt["request_id"] = str(uuid4())
+            result = cast(Callable[[Mapping[str, object]], object], hook)(_freeze_receipt(receipt))
+            if not iscoroutine(result):
+                return
+            result.close()
+        except (Exception, CancelledError):
+            pass
+        with self._wrap_lock:
+            self._hook_errors += 1
+
+    def _completed_reply(self, wire: str, hook: ReceiptHook | None):
+        try:
+            result = _reply(wire)
+        except TokenfoldError as error:
+            if hook is not None and error.receipt is not None:
+                self._notify(hook, error.receipt)
+            raise
+        if hook is not None:
+            self._notify(hook, result["receipt"])
+        return result
 
     def _count_wrap_skip(self, reason: str) -> None:
         with self._wrap_lock:
@@ -201,6 +258,7 @@ class Tokenfold:
     def stats(self) -> Stats:
         stats = _reply(self._client.stats_json())
         with self._wrap_lock:
+            stats["hook_errors"] = self._hook_errors
             stats["calls"] += sum(self._wrap_skips.values())
             for reason, count in self._wrap_skips.items():
                 stats["skips"][reason] = stats["skips"].get(reason, 0) + count

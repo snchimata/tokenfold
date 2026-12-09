@@ -172,7 +172,17 @@ def _apply(original, baseline, patches):
     return copy(original, baseline, edits) if edits else original
 
 
-def _method(method, protocol, options, native, skip):
+def _method(method, protocol, options, native, skip, notify, template):
+    def bypass(kwargs, reason):
+        skip(reason)
+        return kwargs, reason
+
+    def deliver(receipt):
+        if notify is not None:
+            if isinstance(receipt, str):
+                receipt = {**template, "bypass": {"source": "sdk", "reason": receipt}}
+            notify(receipt)
+
     def prepare(kwargs, cap):
         try:
             baseline = _Projection(cap).request(protocol, kwargs)
@@ -183,30 +193,33 @@ def _method(method, protocol, options, native, skip):
         except _InlineCap:
             raise
         except Exception:
-            skip("unsupported_shape")
-            return kwargs
+            return bypass(kwargs, "unsupported_shape")
         try:
-            patches = _reply(native.prepare_wrapper_json(wire))["patches"]
-            return _apply(kwargs, baseline, patches)
+            reply = _reply(native.prepare_wrapper_json(wire))
+            return _apply(kwargs, baseline, reply["patches"]), reply["receipt"]
         except Exception:
-            return kwargs
+            return kwargs, "preparation_failed"
+
+    def inline(args, kwargs):
+        return bypass(kwargs, "unsupported_shape") if args else prepare(kwargs, _INLINE_BYTES)
 
     if iscoroutinefunction(unwrap(method)):
         @wraps(method)
         async def call(*args, **kwargs):
             try:
-                prepared = prepare(kwargs, _INLINE_BYTES) if not args else kwargs
+                prepared, receipt = inline(args, kwargs)
             except _InlineCap:
-                prepared = await to_thread(prepare, kwargs, None)
+                prepared, receipt = await to_thread(prepare, kwargs, None)
+            deliver(receipt)
             return await method(*args, **prepared)
     else:
         @wraps(method)
         def call(*args, **kwargs):
             try:
-                prepared = prepare(kwargs, _INLINE_BYTES) if not args else kwargs
+                prepared, receipt = inline(args, kwargs)
             except _InlineCap:
-                skip("inline_cap")
-                prepared = kwargs
+                prepared, receipt = bypass(kwargs, "inline_cap")
+            deliver(receipt)
             return method(*args, **prepared)
     return call
 
@@ -221,7 +234,7 @@ def _unknown():
     return InputError("unknown_client", "cannot safely copy a supported OpenAI or Anthropic client; use prepare_request")
 
 
-def wrap_client(source, protocol, options, native, skip):
+def wrap_client(source, protocol, options, native, skip, notify, templates):
     if protocol is not None and (type(protocol) is not str or protocol not in _ROUTES):
         raise InputError("bad_option", "unsupported wrapper protocol")
     known = next((cls.__module__.split(".")[0] for cls in type(source).__mro__
@@ -243,10 +256,11 @@ def wrap_client(source, protocol, options, native, skip):
             if old is item or (not known and not callable(getattr_static(old, "create", None))):
                 raise _unknown()
             families.add(family)
+            template = templates[route] if templates is not None else None
             for attr in methods:
                 method = getattr(item, attr, None)
                 if callable(method):
-                    edits.append((item, attr, _method(method, route, options, native, skip)))
+                    edits.append((item, attr, _method(method, route, options, native, skip, notify, template)))
         if len(families) != 1:
             raise _unknown()
         original_copy = getattr(client, "copy", None)

@@ -75,6 +75,33 @@ class TestProviderWrappers(unittest.TestCase):
         self.assertIs(kept["messages"], args["messages"])
         self.assertEqual(len(source.sent), 2)
 
+    def test_wrapper_receipt_runs_before_each_send_including_passthrough(self):
+        tf, source = Tokenfold(), SyncChat()
+        seen = []
+
+        def hook(receipt):
+            seen.append((len(source.sent), receipt))
+            receipt["estimator"]["is_exact"] = False
+
+        wrapped = tf.wrap(source, on_receipt=hook)
+        edited = wrapped.chat.completions.create(**chat_args())
+        self.assertEqual(edited["messages"][2]["content"], PATCHED)
+        big = chat_args("x" * (33 * 1024))
+        self.assertIs(wrapped.chat.completions.create(**big)["messages"], big["messages"])
+        self.assertEqual([sends for sends, _ in seen], [0, 1])
+        self.assertNotEqual(seen[0][1]["request_id"], seen[1][1]["request_id"])
+        self.assertEqual(seen[1][1]["bypass"]["reason"], "inline_cap")
+        self.assertEqual(seen[1][1]["schema_version"], seen[0][1]["schema_version"])
+        self.assertEqual(seen[1][1]["feature_digest"], seen[0][1]["feature_digest"])
+        self.assertEqual(seen[1][1]["sdk_accounting"]["counter_id"], "tokenfold:wrapper-skeleton")
+        self.assertEqual(seen[1][1]["sdk_accounting"]["original"]["basis"], "unavailable")
+        self.assertIsNone(seen[1][1]["sdk_accounting"]["original"]["tokens"])
+        self.assertEqual((tf.stats().calls, tf.stats().hook_errors), (2, 2))
+        tf.close()
+        wrapped.chat.completions.create(**chat_args())
+        self.assertEqual([sends for sends, _ in seen], [0, 1, 2])
+        self.assertEqual(seen[2][1]["bypass"]["reason"], "preparation_failed")
+
     def test_rejects_bad_options_and_unsafe_copies_before_send(self):
         tf, source = Tokenfold(), SyncChat()
         with self.assertRaises(InputError) as exc:
@@ -108,7 +135,8 @@ class TestProviderWrappers(unittest.TestCase):
                 return native.prepare_wrapper_json(wire)
 
         tf._client = Spy()
-        wrapped = tf.wrap(source, protocol="openai_chat")
+        callbacks = []
+        wrapped = tf.wrap(source, protocol="openai_chat", on_receipt=lambda _: callbacks.append(get_ident()))
         args = chat_args("x" * (33 * 1024))
 
         async def run():
@@ -118,9 +146,11 @@ class TestProviderWrappers(unittest.TestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await pending
             self.assertEqual((threads, source.sent), ([], []))
+            self.assertEqual(callbacks, [])
             result = await wrapped.chat.completions.create(**args)
             self.assertIs(result["messages"], args["messages"])
             self.assertEqual(len(threads), 1)
             self.assertNotEqual(threads[0], loop_thread)
+            self.assertEqual(callbacks, [loop_thread])
 
         asyncio.run(run())

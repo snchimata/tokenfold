@@ -889,13 +889,7 @@ fn plan_provider_call(
     if preparation.original_tokens.is_none() {
         mark_native_count_unavailable(&mut report, &policy);
     }
-    let digest = serde_json::to_vec(&(
-        "sdk-provider-feature-policy:1",
-        &protocol,
-        &report.feature_digest,
-    ))
-    .expect("provider fingerprint is JSON-compatible");
-    report.feature_digest = Some(crate::retrieval_store::hex_sha256(&digest));
+    stamp_provider_digest(&mut report, &protocol);
     let mut output = CompressionOutput {
         bytes: Vec::new(),
         report,
@@ -934,6 +928,16 @@ fn plan_provider_call(
         report: output.report,
         publication,
     })
+}
+
+fn stamp_provider_digest(report: &mut CompressionReport, protocol: &str) {
+    let digest = serde_json::to_vec(&(
+        "sdk-provider-feature-policy:1",
+        protocol,
+        &report.feature_digest,
+    ))
+    .expect("provider fingerprint is JSON-compatible");
+    report.feature_digest = Some(crate::retrieval_store::hex_sha256(&digest));
 }
 
 fn mark_native_count_unavailable(report: &mut CompressionReport, policy: &CompressionPolicy) {

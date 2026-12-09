@@ -47,8 +47,8 @@ class SyncNativeWrap(unittest.TestCase):
 
     def test_openai_and_azure_keep_provider_types_and_reprepare_only_each_method(self):
         for client_type, extra in [(openai.OpenAI, {}), (openai.AzureOpenAI, {"api_version": "2024-10-21"})]:
-            with self.subTest(client_type=client_type), Tokenfold() as tf:
-                sent = []
+            sent, hooks = [], []
+            with self.subTest(client_type=client_type), Tokenfold(on_receipt=lambda r: hooks.append((len(sent), r))) as tf:
                 with httpx2.Client(transport=fake_transport(sent, retry_once=True), trust_env=False) as http:
                     source = client_type(api_key=KEY, base_url=BASE, http_client=http, max_retries=1, **extra)
                     wrapped = tf.wrap(source).with_options(default_headers={"x-fixture-copy": "yes"}).copy()
@@ -60,6 +60,8 @@ class SyncNativeWrap(unittest.TestCase):
                     self.assertEqual(source.chat.completions.create(**chat_turn()).id, "chat_fixture")
                 self.assertEqual([b["messages"][1]["content"] if "messages" in b else b["input"][1]["output"]
                                   for _, b, _ in sent], [PATCHED, PATCHED, PATCHED, ORIGINAL])
+                self.assertEqual([prior for prior, _ in hooks], [0, 2])
+                self.assertEqual(len({receipt["request_id"] for _, receipt in hooks}), 2)
                 self.assertEqual(tf.stats().calls, 2)
 
     def test_anthropic_and_foundry_keep_raw_types_and_opaque_blocks(self):
@@ -102,8 +104,8 @@ class AsyncNativeWrap(unittest.IsolatedAsyncioTestCase):
         prewarm()
 
     async def test_async_anthropic_factory_and_openai_cancellation(self):
-        sent = []
-        with Tokenfold() as tf:
+        sent, hooks = [], []
+        with Tokenfold(on_receipt=lambda _: hooks.append(len(sent))) as tf:
             async with httpx2.AsyncClient(transport=fake_transport(sent), trust_env=False) as http:
                 claude = anthropic.AsyncAnthropic(api_key=KEY, base_url=BASE, http_client=http, max_retries=0)
                 wrapped = tf.wrap(claude).copy()
@@ -123,9 +125,11 @@ class AsyncNativeWrap(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(asyncio.CancelledError):
                     await pending
                 self.assertEqual((len(sent), tf.stats().calls), (1, 1))
+                self.assertEqual(hooks, [0])
                 raw = await wrapped.chat.completions.with_raw_response.create(**chat_turn())
                 self.assertEqual(raw.parse().id, "chat_fixture")
                 self.assertEqual(sent[1][1]["messages"][1]["content"], PATCHED)
+                self.assertEqual(hooks, [0, 1])
 
 
 if __name__ == "__main__":

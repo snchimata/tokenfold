@@ -96,6 +96,53 @@ test('raw out-of-range integers keep the original representation', async () => {
   }
 });
 
+test('receipt hooks are immutable, receive unique IDs and cannot change decisions', async () => {
+  const seen = [];
+  const tf = new Tokenfold({ onReceipt: receipt => {
+    seen.push(receipt);
+    receipt.estimator.backend = 'should not write';
+  } });
+  try {
+    const d = await tf.prepare('hello', { mode: 'passthrough' });
+    assert.equal(d.output, 'hello');
+    assert.equal(d.receipt.request_id, seen[0].request_id);
+    assert.ok(d.receipt.request_id);
+    assert.ok(Object.isFrozen(seen[0].estimator));
+    assert.notEqual(d.receipt.estimator.backend, 'should not write');
+    await assert.rejects(tf.prepare('keep enough words '.repeat(20), { targetTokens: 1, requireTarget: true }),
+      error => error instanceof sdk.BudgetError && error.receipt.request_id === seen[1].request_id);
+    assert.notEqual(seen[0].request_id, seen[1].request_id);
+    await tf.prepare('suppressed', { onReceipt: null });
+    assert.equal(seen.length, 2);
+    assert.equal(tf.stats().hook_errors, 2);
+  } finally { tf.close(); }
+  await assert.rejects(prepare('x', { onReceipt: 42 }), { name: 'InputError', code: 'bad_option' });
+  let invoked = false;
+  await assert.rejects(prepare('x', { get onReceipt() { invoked = true; return () => {}; } }),
+    { name: 'InputError', code: 'bad_option' });
+  assert.equal(invoked, false);
+});
+
+test('provider preparation accepts a per-call hook without serializing it', { timeout: 5000 }, async () => {
+  const defaults = [], calls = [];
+  const body = { model: 'gpt-4o', messages: [] };
+  const tf = new Tokenfold({ onReceipt: receipt => defaults.push(receipt) });
+  const d = await tf.prepareRequest(body, { protocol: 'openai_chat', onReceipt: receipt => calls.push(receipt) });
+  assert.equal(d.output, body);
+  assert.equal(defaults.length, 0);
+  assert.deepEqual(calls.map(receipt => receipt.request_id), [d.receipt.request_id]);
+  assert.ok(d.receipt.request_id);
+  // An async rejection is isolated, and even a pending hook cannot delay the decision.
+  let reject;
+  const pending = new Promise((_, fail) => { reject = fail; });
+  await tf.prepare('x', { onReceipt: () => pending });
+  assert.equal(tf.stats().hook_errors, 0);
+  reject(Error('hook-private error'));
+  await Promise.resolve();
+  assert.equal(tf.stats().hook_errors, 1);
+  tf.close();
+});
+
 test('reads the off switch on each call', async () => {
   const prior = process.env.TOKENFOLD_SDK_OFF;
   const tf = new Tokenfold();

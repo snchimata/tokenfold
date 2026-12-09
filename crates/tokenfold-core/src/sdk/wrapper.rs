@@ -8,11 +8,15 @@ use serde_json::Value;
 
 use super::{
     Code, Decision, Draft, ErrorData, PrepareOptions, ProviderAdapter, ProviderCall, SdkClient,
-    baseline_receipt, client::CallKind, finish, plan_provider_call, prepare_policy,
-    serialize_reply,
+    baseline_receipt, client::CallKind, finish, mark_native_count_unavailable, plan_provider_call,
+    prepare_policy, serialize_reply, stamp_provider_digest,
 };
+use crate::InputFormat;
 use crate::fit::TokenCount;
-use crate::report::{CompressionReport, SdkAccounting, SupportMode};
+use crate::report::{CompressionReport, EstimatorInfo, SdkAccounting, SupportMode};
+
+const DEFAULT_DEADLINE_MS: u64 = 250;
+const SKELETON_COUNTER: &str = "tokenfold:wrapper-skeleton";
 
 #[derive(Serialize)]
 struct Patch {
@@ -29,6 +33,7 @@ struct Reply {
 
 impl SdkClient {
     /// Check wrapper options before the host touches the provider client.
+    /// Hosts with receipt hooks can request templates for calls that skip native preparation.
     #[doc(hidden)]
     pub fn validate_wrapper_options_json(&self, wire: &str) -> serde_json::Result<String> {
         #[derive(Deserialize)]
@@ -36,12 +41,49 @@ impl SdkClient {
         struct Call {
             #[serde(default)]
             options: PrepareOptions,
+            #[serde(default)]
+            receipt_templates: bool,
         }
         serialize_reply(
             self.decode::<Call>(wire, CallKind::Wrapper)
-                .and_then(|call| {
-                    prepare_policy(&call.options, SupportMode::Optimize, self.store.as_ref())
-                        .map(|_| serde_json::json!({"valid": true}))
+                .and_then(|mut call| {
+                    call.options
+                        .policy
+                        .deadline_ms
+                        .get_or_insert(DEFAULT_DEADLINE_MS);
+                    let mode = call.options.mode;
+                    let policy = prepare_policy(&call.options, mode, self.store.as_ref())?;
+                    if !call.receipt_templates {
+                        return Ok(serde_json::json!({"valid": true}));
+                    }
+                    // Keep receipt formatting in Core even if the host bypasses preparation.
+                    let mut receipts = serde_json::Map::new();
+                    for (protocol, format) in [
+                        ("openai_chat", InputFormat::OpenAiJson),
+                        ("openai_responses", InputFormat::OpenAiJson),
+                        ("anthropic_messages", InputFormat::AnthropicJson),
+                    ] {
+                        let mut report = baseline_receipt(
+                            format,
+                            &policy,
+                            0,
+                            EstimatorInfo {
+                                backend: "unavailable".into(),
+                                model: None,
+                                is_exact: false,
+                            },
+                            mode,
+                            None,
+                            None,
+                        );
+                        stamp_provider_digest(&mut report, protocol);
+                        mark_native_count_unavailable(&mut report, &policy);
+                        if let Some(accounting) = &mut report.sdk_accounting {
+                            accounting.counter_id = SKELETON_COUNTER.into();
+                        }
+                        receipts.insert(protocol.into(), serde_json::json!(report));
+                    }
+                    Ok(serde_json::json!({"valid": true, "receipts": receipts}))
                 }),
         )
     }
@@ -58,7 +100,11 @@ impl SdkClient {
         let result = self
             .decode::<ProviderCall>(wire, CallKind::Wrapper)
             .and_then(|mut call| {
-                let deadline = *call.options.policy.deadline_ms.get_or_insert(250);
+                let deadline = *call
+                    .options
+                    .policy
+                    .deadline_ms
+                    .get_or_insert(DEFAULT_DEADLINE_MS);
                 let mut draft = plan_provider_call(call, false, adapter, Some(self), start)?;
                 if let Some(planned) = project(&draft, || {
                     deadline > 0 && start.elapsed() >= Duration::from_millis(deadline)
@@ -150,7 +196,7 @@ impl Reply {
         };
         let mut receipt = decision.receipt;
         receipt.sdk_accounting = Some(SdkAccounting {
-            counter_id: "tokenfold:wrapper-skeleton".into(),
+            counter_id: SKELETON_COUNTER.into(),
             original: decision
                 .tokens_before
                 .map_or_else(TokenCount::unavailable, count),

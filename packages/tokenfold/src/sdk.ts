@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { types as nodeTypes } from 'node:util';
 import { native, type NativeSdkClient } from './native.js';
 import { InvalidInputError } from './errors.js';
 import { freeze, json, type JsonObject, type JsonValue } from './types.js';
@@ -6,6 +8,7 @@ type Mode = 'optimize' | 'observe' | 'passthrough';
 type Fidelity = 'lossless' | 'reversible';
 export type Protocol = 'openai_chat' | 'openai_responses' | 'anthropic_messages';
 export const RETRIEVE_TOOL_NAME = 'tokenfold_retrieve';
+export type ReceiptHook = (receipt: JsonObject & { readonly request_id: string }) => void;
 export interface Policy {
   deadlineMs?: number;
   keepRatio?: number;
@@ -21,6 +24,7 @@ export interface PrepareOptions {
   disable?: readonly string[];
   policy?: Policy;
   format?: 'auto' | 'json' | 'text';
+  onReceipt?: ReceiptHook | null;
 }
 export interface RequestOptions extends Omit<PrepareOptions, 'format'> { protocol: Protocol }
 export interface RestoreOptions { query?: string }
@@ -56,6 +60,7 @@ export interface Stats {
   readonly by_tool: Readonly<Record<string, number>>;
   readonly skips: Readonly<Record<string, number>>;
   readonly retrieval: Readonly<{ hit: number; miss: number; expired: number }>;
+  readonly hook_errors: number;
 }
 
 export class TokenfoldError extends Error {
@@ -82,12 +87,13 @@ interface ErrorData {
   retryable: boolean;
   receipt?: JsonObject;
 }
-function reply<T>(source: string): T {
+function reply<T>(source: string, notify?: (receipt: JsonObject) => JsonObject): T {
   const value = JSON.parse(source) as T | { error: ErrorData };
   if (typeof value === 'object' && value !== null && 'error' in value) {
     const error = value.error as ErrorData;
     const ErrorType = errors.get(error.class) ?? TokenfoldError;
-    throw new ErrorType(error.code, error.message, error.retryable, freeze(error.receipt));
+    const receipt = error.receipt && notify ? notify(error.receipt) : freeze(error.receipt);
+    throw new ErrorType(error.code, error.message, error.retryable, receipt);
   }
   return value as T;
 }
@@ -104,6 +110,18 @@ function optionObject(value: unknown): Record<string, unknown> {
     throw new InputError('bad_option', 'invalid SDK options');
   }
   return snapshot as Record<string, unknown>;
+}
+function splitOptions(value: PrepareOptions, inherited: ReceiptHook | null = null) {
+  if (nodeTypes.isProxy(value)) throw new InputError('bad_option', 'invalid SDK options');
+  const slot = value && Object.getOwnPropertyDescriptor(value, 'onReceipt');
+  if (!slot) return { options: optionObject(value), hook: inherited };
+  if (!slot.enumerable || !('value' in slot) || (slot.value !== null && typeof slot.value !== 'function')) {
+    throw new InputError('bad_option', 'onReceipt must be a callable or null');
+  }
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  delete descriptors.onReceipt;
+  const options = optionObject(Object.create(Object.getPrototypeOf(value), descriptors));
+  return { options, hook: slot.value as ReceiptHook | null };
 }
 function rename(options: Record<string, unknown>, names: Record<string, string>) {
   return Object.fromEntries(Object.entries(options).map(([key, value]) => {
@@ -143,7 +161,7 @@ function reuse(original: unknown, output: unknown): unknown {
 }
 
 function decision<T>(fields: Decision<T>): Decision<T> {
-  freeze(fields.receipt);
+  if (!Object.isFrozen(fields.receipt)) freeze(fields.receipt);
   Object.defineProperty(fields, 'toString', { value: () => {
     const { changed, exact, fidelity, kind, reason, tokens_before: before, tokens_after: after } = fields;
     const count = before === null || after === null ? 'unknown local token count' :
@@ -156,9 +174,12 @@ function decision<T>(fields: Decision<T>): Decision<T> {
 
 export class Tokenfold {
   readonly #client: NativeSdkClient;
+  readonly #onReceipt: ReceiptHook | null;
+  #hookErrors = 0;
 
   constructor(options: ClientOptions = {}) {
-    const { store = false, namespace, dataDir, ...defaults } = optionObject(options);
+    const { options: { store = false, namespace, dataDir, ...defaults }, hook } = splitOptions(options);
+    this.#onReceipt = hook;
     const config = JSON.stringify({ store, namespace, data_dir: dataDir, defaults: nativeOptions(defaults) });
     const Client = native()._SdkClient;
     try { this.#client = new Client(config); }
@@ -174,17 +195,36 @@ export class Tokenfold {
   async prepare(value: JsonValue, options: PrepareOptions = {}): Promise<Decision<string>> {
     const source = wire(value, 'not_json', true);
     const input = typeof value === 'string' ? `{"kind":"text","text":${source}}` : `{"kind":"json","value":${source}}`;
-    const opts = JSON.stringify(nativeOptions(optionObject(options)));
-    return decision(reply<Decision<string>>(await this.#client.prepareJson(`{"input":${input},"options":${opts}}`)));
+    const { options: settings, hook } = splitOptions(options, this.#onReceipt);
+    const opts = JSON.stringify(nativeOptions(settings));
+    return decision(this.#completedReply(await this.#client.prepareJson(`{"input":${input},"options":${opts}}`), hook));
   }
 
   async prepareRequest<B extends object>(body: B, options: RequestOptions): Promise<Decision<B>> {
     const request = wire(body);
-    const { protocol, ...rest } = optionObject(options);
+    const { options: { protocol, ...rest }, hook } = splitOptions(options, this.#onReceipt);
     const input = JSON.stringify({ request, protocol, options: nativeOptions(rest) });
-    const fields = reply<Decision<string>>(await this.#client.prepareRequestJson(input));
+    const fields = this.#completedReply(await this.#client.prepareRequestJson(input), hook);
     const output = fields.changed ? reuse(body, JSON.parse(fields.output)) as B : body;
     return decision({ ...fields, output });
+  }
+
+  #completedReply(wire: string, hook: ReceiptHook | null): Decision<string> {
+    if (!hook) return reply<Decision<string>>(wire);
+    const notify = (receipt: JsonObject) => {
+      let snapshot = receipt;
+      const failed = () => { this.#hookErrors++; };
+      try {
+        const request_id = typeof receipt.request_id === 'string' && receipt.request_id || randomUUID();
+        const correlated = freeze({ ...receipt, request_id });
+        snapshot = correlated;
+        const result = hook(correlated) as unknown;
+        if (nodeTypes.isPromise(result)) Promise.prototype.then.call(result, undefined, failed);
+      } catch { failed(); }
+      return snapshot;
+    };
+    const result = reply<Decision<string>>(wire, notify);
+    return { ...result, receipt: notify(result.receipt) };
   }
 
   async restore(textOrRef: string, options: RestoreOptions = {}): Promise<string> {
@@ -198,7 +238,7 @@ export class Tokenfold {
 
   retrieveTool(protocol: Protocol): JsonObject { return retrieveTool(protocol); }
 
-  stats(): Stats { return freeze(reply<Stats>(this.#client.statsJson())); }
+  stats(): Stats { return freeze({ ...reply<Stats>(this.#client.statsJson()), hook_errors: this.#hookErrors }); }
   close(): void { this.#client.close(); }
 }
 

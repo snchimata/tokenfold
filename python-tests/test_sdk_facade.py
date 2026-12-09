@@ -93,6 +93,40 @@ class TestSdkFacade(unittest.TestCase):
                 self.assertEqual((d.output, d.changed, d.reason), (source, False, "unsafe_number"))
                 self.assertEqual(d.receipt["bypass"]["reason"], "unsafe_number")
 
+    def test_receipt_hook_observes_success_and_refusal_without_mutating_them(self):
+        seen = []
+
+        def hook(receipt):
+            seen.append(receipt)
+            receipt["estimator"]["backend"] = "should not write"
+
+        with Tokenfold(on_receipt=hook) as tf:
+            d = tf.prepare("hello", mode="passthrough")
+            self.assertEqual(d.output, "hello")
+            self.assertEqual(d.receipt["request_id"], seen[0]["request_id"])
+            self.assertTrue(d.receipt["request_id"])
+            self.assertNotEqual(d.receipt["estimator"]["backend"], "should not write")
+            with self.assertRaises(BudgetError) as refused:
+                tf.prepare("keep lots of tokens " * 20, target_tokens=1, require_target=True)
+            self.assertEqual(refused.exception.receipt["request_id"], seen[1]["request_id"])
+            self.assertNotEqual(seen[0]["request_id"], seen[1]["request_id"])
+            tf.prepare("suppressed", on_receipt=None)
+            self.assertEqual(len(seen), 2)
+            self.assertEqual(tf.stats().hook_errors, 2)
+        with self.assertRaises(InputError) as invalid:
+            prepare("x", on_receipt=42)
+        self.assertEqual(invalid.exception.code, "bad_option")
+
+    def test_request_receipt_hook_can_override_the_client_default(self):
+        original = {"model": "gpt-4o", "messages": []}
+        defaults, calls = [], []
+        with Tokenfold(on_receipt=defaults.append) as tf:
+            d = tf.prepare_request(original, protocol="openai_chat", on_receipt=calls.append)
+            self.assertIs(d.output, original)
+            self.assertEqual(defaults, [])
+            self.assertEqual([item["request_id"] for item in calls], [d.receipt["request_id"]])
+            self.assertTrue(d.receipt["request_id"])
+
     def test_read_switch_on_every_call(self):
         with Tokenfold() as tf, patch.dict("os.environ", {"TOKENFOLD_SDK_OFF": "1"}):
             source = '{ "rows" : [ 1, 2 ] }'
