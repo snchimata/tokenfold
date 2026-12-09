@@ -971,7 +971,8 @@ fn prepare_provider_request(
         && retrieve_choice_allows(format, &wire);
     let retrieve =
         reversible && (inject_tool || sdk_retrieve_tool(format, &wire, forwarding.is_some()));
-    let last_assistant = if (reversible || irreversible) && policy.target_tokens.is_some() {
+    let sdk_surface = forwarding.is_none();
+    let last_assistant = if (sdk_surface || reversible) && policy.target_tokens.is_some() {
         let items = if format == AdapterFormat::OpenAiResponses {
             &wire["input"]
         } else {
@@ -1067,13 +1068,17 @@ fn prepare_provider_request(
     }
 
     // An envelope-level target must not suppress or fit individual tool spans.
-    let unit_policy = tokenfold_core::sdk::untargeted(policy);
+    let mut unit_policy = tokenfold_core::sdk::untargeted(policy);
+    if sdk_surface && let Some(index) = last_assistant {
+        // A target authorizes changes only to the new turn, even for lossless edits.
+        let frozen = &mut unit_policy.role_policy.frozen_prefix_messages;
+        *frozen = (*frozen).max(index + 1);
+    }
     let target_already_met = !stepped
         && prepared.estimator.is_exact
         && policy
             .target_tokens
             .is_some_and(|target| original_tokens <= target);
-    let sdk_surface = forwarding.is_none();
     let mut sdk = (sdk_surface || reversible).then(|| SdkTools {
         guard_numbers: sdk_surface,
         reversible,
@@ -1081,7 +1086,7 @@ fn prepare_provider_request(
             && !target_already_met
             && unit_policy.pruning.is_some())
         .then_some(&unit_policy),
-        last_assistant,
+        last_assistant: last_assistant.filter(|_| !sdk_surface),
         originals: Vec::new(),
         protected_rows_preserved: false,
         quality: None,
@@ -2321,6 +2326,7 @@ fn splice_unit(
         candidate.extend_from_slice(&replacement);
         return Ok(UnitEdit::Lossless("framed_json_whitespace_only"));
     }
+    let allow_inline = sdk.is_some();
     let sdk_tool = sdk
         .as_ref()
         .is_some_and(|sdk| sdk.reversible || sdk.pruning.is_some())
@@ -2377,7 +2383,7 @@ fn splice_unit(
         return Err("deadline".into());
     }
     let Some(replacement) = replacement else {
-        if item.role_format.is_none() && !sdk_tool {
+        if item.role_format.is_none() && !allow_inline {
             return Err("selected tool result did not compress or round-trip".into());
         }
         candidate.extend_from_slice(wire);

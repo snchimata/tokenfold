@@ -10,6 +10,70 @@ import * as sdk from '../dist/sdk.js';
 import { native } from '../dist/native.js';
 import { InputError, Tokenfold, UnavailableError, prepare } from '../dist/sdk.js';
 
+test('three-turn cache replay survives two clients, overlapping conversations and restart', async () => {
+  function append(body, label, turn, targeted) {
+    const id = `${label}-${turn}`;
+    const rows = targeted
+      ? Array.from({ length: 18 }, (_, i) => ({ id: i, detail: `${id} fixture detail `.repeat(32) }))
+      : [id, 2, 3, 4, 5];
+    return { ...body, messages: [...body.messages,
+      { role: 'assistant', tool_calls: [{ id, type: 'function', function: { name: 'lookup', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: id, content: JSON.stringify({ rows }, null, 1) },
+    ] };
+  }
+  async function conversation(label, targeted, clients) {
+    let history = { model: 'gpt-4o', messages: [{ role: 'user', content: label }] };
+    if (targeted) history.tools = [clients[0].retrieveTool('openai_chat')];
+    let originals = history, request;
+    for (let turn = 0; turn < 3; turn++) {
+      const client = clients[turn % 2];
+      request = append(history, label, turn, targeted);
+      if (!targeted) originals = append(originals, label, turn, targeted);
+      const d = await client.prepareRequest(request, { protocol: 'openai_chat' });
+      assert.equal(d.changed, true, d.reason);
+      assert.equal(JSON.stringify(d.output.messages.slice(0, -2)), JSON.stringify(history.messages));
+      assert.notEqual(d.output.messages.at(-1).content, request.messages.at(-1).content);
+      if (targeted) assert.ok(d.output.messages.at(-1).content.includes('$tf_ref'));
+      const fixed = await client.prepareRequest(d.output, { protocol: 'openai_chat' });
+      assert.equal(fixed.changed, false);
+      assert.equal(fixed.output, d.output);
+      history = d.output;
+    }
+    return [targeted ? request : originals, history];
+  }
+  const dataDir = mkdtempSync(join(tmpdir(), 'tokenfold-sdk-replay-'));
+  try {
+    const checks = [];
+    for (const targeted of [false, true]) {
+      const config = targeted ? { store: true, dataDir, fidelity: 'reversible', targetTokens: 1 } : {};
+      const left = new Tokenfold(config), right = new Tokenfold(config);
+      try {
+        checks.push([config, await Promise.all([
+          conversation('left', targeted, [left, right]), conversation('right', targeted, [right, left]),
+        ])]);
+      } finally { left.close(); right.close(); }
+    }
+    const child = `
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+const { Tokenfold } = await import(process.argv[1]);
+for (const [config, pairs] of JSON.parse(readFileSync(0, 'utf8'))) {
+  const client = new Tokenfold(config);
+  for (const [request, expected] of pairs) {
+    const d = await client.prepareRequest(request, { protocol: 'openai_chat' });
+    assert.equal(d.changed, true);
+    assert.equal(JSON.stringify(d.output), JSON.stringify(expected));
+    const fixed = await client.prepareRequest(d.output, { protocol: 'openai_chat' });
+    assert.equal(fixed.changed, false);
+    assert.equal(fixed.output, d.output);
+  }
+  client.close();
+}`;
+    execFileSync(process.execPath, ['--input-type=module', '-e', child, new URL('../dist/sdk.js', import.meta.url).href],
+      { input: JSON.stringify(checks), env: { ...process.env, TOKENFOLD_SDK_OFF: '0' }, timeout: 20000 });
+  } finally { rmSync(dataDir, { recursive: true, force: true }); }
+});
+
 test('staged root has one stateless default in a fresh process', () => {
   const cwd = mkdtempSync(join(tmpdir(), 'tokenfold-sdk-root-'));
   try {

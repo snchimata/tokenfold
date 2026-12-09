@@ -14,6 +14,62 @@ from tokenfold._sdk import BudgetError, InputError, Tokenfold, UnavailableError,
 
 
 class TestSdkFacade(unittest.TestCase):
+    def test_three_turn_cache_replay_across_clients_workers_and_restart(self):
+        def append(body, label, turn, targeted):
+            key = f"{label}-{turn}"
+            data = {"rows": [{"id": i, "detail": f"{key} fixture detail " * 32}
+                             for i in range(18)]} if targeted else {"rows": [key, 2, 3, 4, 5]}
+            return {**body, "messages": [*body["messages"],
+                {"role": "assistant", "tool_calls": [{"id": key, "type": "function",
+                    "function": {"name": "lookup", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": key, "content": json.dumps(data)}]}
+
+        def conversation(label, targeted, clients):
+            history = {"model": "gpt-4o", "messages": [{"role": "user", "content": label}]}
+            if targeted:
+                history["tools"] = [clients[0].retrieve_tool("openai_chat")]
+            originals = history
+            for turn in range(3):
+                client = clients[turn % 2]
+                request = append(history, label, turn, targeted)
+                if not targeted:
+                    originals = append(originals, label, turn, targeted)
+                result = client.prepare_request(request, protocol="openai_chat")
+                self.assertTrue(result.changed, result.reason)
+                self.assertEqual(json.dumps(result.output["messages"][:-2]), json.dumps(history["messages"]))
+                self.assertNotEqual(result.output["messages"][-1]["content"], request["messages"][-1]["content"])
+                if targeted:
+                    self.assertIn("$tf_ref", result.output["messages"][-1]["content"])
+                fixed = client.prepare_request(result.output, protocol="openai_chat")
+                self.assertFalse(fixed.changed)
+                self.assertIs(fixed.output, result.output)
+                history = result.output
+            return [request, history] if targeted else [originals, history]
+
+        code = """
+import json, sys
+from tokenfold._sdk import Tokenfold
+for config, cases in json.load(sys.stdin):
+    with Tokenfold(**config) as client:
+        for request, expected in cases:
+            d = client.prepare_request(request, protocol="openai_chat")
+            assert d.changed
+            assert json.dumps(d.output) == json.dumps(expected)
+            fixed = client.prepare_request(d.output, protocol="openai_chat")
+            assert not fixed.changed and fixed.output is d.output
+"""
+        with TemporaryDirectory() as directory:
+            checks = []
+            for targeted in (False, True):
+                config = {"store": True, "data_dir": directory, "fidelity": "reversible",
+                          "target_tokens": 1} if targeted else {}
+                with Tokenfold(**config) as left, Tokenfold(**config) as right, ThreadPoolExecutor(2) as pool:
+                    first = pool.submit(conversation, "left", targeted, (left, right))
+                    second = pool.submit(conversation, "right", targeted, (right, left))
+                    checks.append([config, [first.result(), second.result()]])
+            subprocess.run([sys.executable, "-B", "-c", code], input=json.dumps(checks), text=True,
+                           env={**os.environ, "TOKENFOLD_SDK_OFF": "0"}, check=True)
+
     def test_staged_root_has_one_stateless_default_in_a_fresh_process(self):
         code = """
 from concurrent.futures import ThreadPoolExecutor

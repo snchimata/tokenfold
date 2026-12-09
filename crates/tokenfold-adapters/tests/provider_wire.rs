@@ -933,6 +933,45 @@ fn reversible_request_target_does_not_prune_earlier_turns() {
 }
 
 #[test]
+fn sdk_cache_replay_changes_only_the_fresh_tool_result() {
+    let source = r#"{ "rows" : [ 1, 2, 3, 4, 5 ] }"#;
+    let compact = r#"{"rows":[1,2,3,4,5]}"#;
+    for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
+        .into_iter()
+        .zip(&FIXTURES)
+    {
+        let key = if protocol == "openai_responses" {
+            "input"
+        } else {
+            "messages"
+        };
+        let fresh: Value =
+            serde_json::from_str(&fixture.render("fresh", "fresh", &fixture.wire(source))).unwrap();
+        for (earlier, options) in [(compact, json!({})), (source, json!({"target_tokens":1}))] {
+            let mut history: Value =
+                serde_json::from_str(&fixture.render("earlier", "earlier", &fixture.wire(earlier)))
+                    .unwrap();
+            history[key]
+                .as_array_mut()
+                .unwrap()
+                .extend(fresh[key].as_array().unwrap().iter().cloned());
+            let wire = history.to_string();
+            let reply = native_request(protocol, &wire, options.clone());
+            assert_eq!(reply["changed"], true, "{protocol} {options}: {reply}");
+            let (prefix, suffix) = wire.rsplit_once(&fixture.wire(source)).unwrap();
+            assert_eq!(
+                reply["output"],
+                format!("{prefix}{}{suffix}", fixture.wire(compact)),
+                "{protocol} {options}: bytes outside the fresh tool text changed"
+            );
+            let fixed = native_request(protocol, reply["output"].as_str().unwrap(), options);
+            assert_eq!(fixed["changed"], false, "{protocol}");
+            assert_eq!(fixed["output"], reply["output"]);
+        }
+    }
+}
+
+#[test]
 fn native_provider_freeze_keeps_wire_prefix_on_all_three_protocols() {
     for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
         .into_iter()
