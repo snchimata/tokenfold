@@ -15,6 +15,35 @@ from tokenfold.lowlevel import detect
 
 
 class TestSdkFacade(unittest.TestCase):
+    def test_protected_unit_skip_is_counted_once_per_request_in_optimize_and_observe(self):
+        canary = "ghp_" + "Ab3" * 12
+        private = json.dumps({"value": canary})
+        safe = '{ "items" : [ 1, 2, 3, 4, 5 ] }'
+        with TemporaryDirectory() as root, tokenfold.Tokenfold(store=True, data_dir=root) as tf:
+            body = {"model": "gpt-4o", "tools": [tf.retrieve_tool("openai_chat")],
+                    "messages": [{"role": "user", "content": "offline fixture"}]}
+            for i, content in enumerate((private, private, safe)):
+                key = str(i)
+                body["messages"].extend([
+                    {"role": "assistant", "tool_calls": [{"type": "function", "id": key,
+                       "function": {"name": "read", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": key, "content": content},
+                ])
+            result = tf.prepare_request(body, protocol="openai_chat", fidelity="reversible")
+            self.assertTrue(result.changed)
+            self.assertEqual(result.output["messages"][2]["content"], private)
+            self.assertEqual(result.output["messages"][4]["content"], private)
+            self.assertNotEqual(result.output["messages"][6]["content"], safe)
+            self.assertEqual(sum(u.get("skip_reason") == "secret_detected" for u in result.receipt["units"]), 2)
+            stats = tf.stats()
+            self.assertEqual((stats.calls, stats.changed, stats.skips.get("secret_detected")), (1, 1, 1))
+            observed = tf.prepare_request(body, protocol="openai_chat", fidelity="reversible", mode="observe")
+            self.assertIs(observed.output, body)
+            self.assertFalse(observed.receipt.get("units"))
+            self.assertEqual(tf.stats().skips.get("secret_detected"), 2)
+            self.assertNotIn(canary, str(result.receipt) + str(observed.receipt) + str(tf.stats()))
+            self.assertFalse(list(Path(root).rglob("*.bin")))
+
     def test_format_hints_do_not_treat_business_objects_as_provider_requests(self):
         body = {"messages": [{"role": "tool", "content": '{ "result": [ 1, 2 ] }'}], "id": 1}
         source = json.dumps(body, indent=2)

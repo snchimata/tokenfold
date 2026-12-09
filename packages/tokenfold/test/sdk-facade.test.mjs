@@ -10,6 +10,35 @@ import * as sdk from '../dist/sdk.js';
 import { native } from '../dist/native.js';
 import { InputError, Tokenfold, UnavailableError, prepare } from '../dist/sdk.js';
 
+test('SDK counts a protected tool skip even when an independent result compresses', async () => {
+  const canary = 'ghp_' + 'Ab3'.repeat(12);
+  const store = mkdtempSync(join(tmpdir(), 'tokenfold-sdk-protected-stats-'));
+  const tf = new Tokenfold({store:true, dataDir:store});
+  const secret = JSON.stringify({value:canary}), safe = '{ "items" : [ 1, 2, 3, 4, 5 ] }';
+  const body = {model:'gpt-4o', tools:[tf.retrieveTool('openai_chat')],
+    messages:[{role:'user', content:'offline fixture'}, ...[secret, secret, safe].flatMap((content, i) => [
+      {role:'assistant', tool_calls:[{type:'function', id:String(i), function:{name:'read', arguments:'{}'}}]},
+      {role:'tool', tool_call_id:String(i), content},
+    ])]};
+  try {
+    const opts = {protocol:'openai_chat', fidelity:'reversible'};
+    const d = await tf.prepareRequest(body, opts);
+    assert.equal(d.changed, true);
+    assert.equal(d.output.messages[2].content, secret);
+    assert.equal(d.output.messages[4].content, secret);
+    assert.notEqual(d.output.messages[6].content, safe);
+    assert.equal(d.receipt.units.filter(unit => unit.skip_reason === 'secret_detected').length, 2);
+    assert.equal(tf.stats().skips.secret_detected, 1);
+    const observed = await tf.prepareRequest(body, {...opts, mode:'observe'});
+    assert.equal(observed.output, body);
+    assert.equal(tf.stats().skips.secret_detected, 2);
+    assert.ok(!JSON.stringify([d.receipt, observed.receipt, tf.stats()]).includes(canary));
+  } finally {
+    tf.close();
+    rmSync(store, {recursive:true, force:true});
+  }
+});
+
 test('default provider preparation ignores a broken configured model registry', () => {
   const config = mkdtempSync(join(tmpdir(), 'tokenfold-sdk-model-isolation-'));
   const script = `

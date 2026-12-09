@@ -55,6 +55,10 @@ raises `BudgetError` if it cannot verify that limit; it does not return a payloa
 on that error. This is not a provider billing measurement. `mode="observe"`
 returns the original and reports projected savings separately.
 
+`stats().skips` counts each reason once per call, even when more than one
+unit was skipped for that reason. A call can both compress one unit and
+report a skip on another. The counters do not expose the protected text.
+
 For direct provider preparation, `policy.reserve_output_tokens`
 (`reserveOutputTokens` in Node) uses the model named in the request to set a
 local input limit. If `target_tokens` is also set, the stricter limit wins.

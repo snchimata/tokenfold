@@ -47,6 +47,20 @@ class TestProviderWrappers(unittest.TestCase):
     def setUpClass(cls):
         _native.count("encoding", "o200k_base", "text", "rendered_text", '"prewarm"')
 
+    def test_reversible_wrapper_counts_an_unchanged_secret_unit_without_logging_it(self):
+        canary = "ghp_" + "Ab3" * 12
+        args = chat_args(json.dumps({"value": canary}))
+        source, receipts = SyncChat(), []
+        with TemporaryDirectory() as root, Tokenfold(store=True, data_dir=root) as tf:
+            args["tools"] = [tf.retrieve_tool("openai_chat")]
+            wrapped = tf.wrap(source, fidelity="reversible", on_receipt=receipts.append)
+            reply = wrapped.chat.completions.create(**args)
+            self.assertIs(reply["messages"], args["messages"])
+            self.assertEqual(len(source.sent), 1)
+            self.assertEqual(tf.stats().skips.get("secret_detected"), 1)
+            self.assertNotIn(canary, str(receipts) + str(tf.stats()))
+            self.assertFalse(list(Path(root).rglob("*.bin")))
+
     def test_irreversible_wrapper_requires_consent_before_sending_and_edits_only_tool_text(self):
         source = SyncChat()
         rows = [{"id": i, "note": "fixture tool detail, " * 40} for i in range(20)]

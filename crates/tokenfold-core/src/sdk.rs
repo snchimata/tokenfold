@@ -1,5 +1,6 @@
 //! Internal native wire contract for 0.7 bindings. The Fit API remains independent.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -226,6 +227,8 @@ struct Decision {
     exact: bool,
     budget_status: Option<Budget>,
     receipt: CompressionReport,
+    #[serde(skip)]
+    unit_skips: BTreeSet<String>,
 }
 
 /// One-shot preparation and dry runs with the built-in counter.
@@ -382,6 +385,7 @@ struct Draft {
     mode: SupportMode,
     policy: CompressionPolicy,
     report: CompressionReport,
+    unit_skips: BTreeSet<String>,
     publication: Option<Publication>,
 }
 
@@ -597,6 +601,7 @@ fn prepare(
                 mode,
                 policy,
                 report,
+                unit_skips: BTreeSet::new(),
                 publication: None,
             });
         }
@@ -709,6 +714,7 @@ fn prepare(
         mode,
         policy,
         report,
+        unit_skips: BTreeSet::new(),
         publication,
     })
 }
@@ -777,6 +783,7 @@ fn finish_until(
         mode,
         policy,
         mut report,
+        unit_skips,
         publication,
     } = draft;
     let rendered = if mode == SupportMode::Optimize {
@@ -882,6 +889,7 @@ fn finish_until(
             mode,
             policy,
             report: fallback,
+            unit_skips,
             publication: None,
         });
     }
@@ -922,6 +930,7 @@ fn finish_until(
         exact,
         budget_status,
         receipt: report,
+        unit_skips,
     })
 }
 
@@ -1055,6 +1064,12 @@ fn plan_provider_call(
         report.warnings.push(Warning::row_preservation());
     }
     stamp_provider_digest(&mut report, &protocol);
+    // Retain only reason codes when observe or a fallback suppresses unit receipts.
+    let unit_skips = preparation
+        .units
+        .iter()
+        .filter_map(|unit| unit.skip_reason.clone())
+        .collect();
     let mut output = CompressionOutput {
         bytes: Vec::new(),
         report,
@@ -1092,6 +1107,7 @@ fn plan_provider_call(
         mode,
         policy,
         report: output.report,
+        unit_skips,
         publication,
     })
 }

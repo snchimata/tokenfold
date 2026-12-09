@@ -484,7 +484,14 @@ impl PreparationActivity {
                 {
                     increment(&mut stats.by_tool, tool);
                 }
-                decision.reason.clone()
+                for reason in &decision.unit_skips {
+                    increment(&mut stats.skips, reason);
+                }
+                decision
+                    .reason
+                    .as_ref()
+                    .filter(|reason| !decision.unit_skips.contains(*reason))
+                    .cloned()
             }
             Err(error) => serde_json::to_value(error.code)
                 .ok()
