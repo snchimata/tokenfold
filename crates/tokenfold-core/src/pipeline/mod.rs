@@ -1890,10 +1890,12 @@ fn apply_lossy_reduction(
         }
     }
 
-    let (final_bytes, tokens_after_candidate, violates_protected_segments) = if marker_count > 0 {
-        // Atomic publication commits this already-verified payload. Dropping its
-        // markers after a slow write would orphan the originals we just stored.
-        deadline.expired();
+    let (final_bytes, tokens_after_candidate, violates_protected_segments) = if restore.is_empty() {
+        // The proof still applies to an unchanged projection. Once committed, do not
+        // discard the verified markers for originals that have already been published.
+        if deadline.expired() && marker_count == 0 {
+            return Ok(deadline_hit());
+        }
         (best_case_bytes, best_case_tokens, false)
     } else {
         let final_json = transforms::json_prune::revert_markers(&outcome.json, &restore);

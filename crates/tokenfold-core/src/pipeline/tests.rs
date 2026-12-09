@@ -549,6 +549,59 @@ fn optional_prune_cannot_publish_a_byte_growing_marker_candidate() {
 }
 
 #[test]
+fn unchanged_reversible_preview_reuses_the_verified_candidate_count() {
+    struct CountMarkerDocuments(Cell<usize>);
+    impl TokenEstimator for CountMarkerDocuments {
+        fn info(&self) -> EstimatorInfo {
+            ByteHeuristicEstimator.info()
+        }
+
+        fn count_bytes(&self, bytes: &[u8]) -> usize {
+            if bytes.starts_with(br#"{"items":[{"$tf_ref":"#) {
+                self.0.set(self.0.get() + 1);
+            }
+            ByteHeuristicEstimator.count_bytes(bytes)
+        }
+    }
+
+    let bytes = serde_json::to_vec(&serde_json::json!({"items": (0..6)
+        .map(|id| serde_json::json!({"id":id,"description":"fixture row ".repeat(35)}))
+        .collect::<Vec<_>>() }))
+    .unwrap();
+    let policy = CompressionPolicy::builder()
+        .fidelity(Fidelity::Reversible)
+        .lossy(crate::budget::LossyPath::Heuristic)
+        .lossy_ratio(0.0)
+        .preview(true)
+        .build()
+        .unwrap();
+    let estimator = CountMarkerDocuments(Cell::new(0));
+    let original = estimator.count_bytes(&bytes);
+    let mut retrieval = None;
+    let mut pruning = None;
+    let (output, count, report) = apply_lossy_reduction(
+        &bytes,
+        original,
+        original,
+        &policy,
+        InputFormat::Json,
+        &estimator,
+        &[],
+        &mut retrieval,
+        &mut pruning,
+        None,
+        &Deadline::new(None, None),
+        None,
+    )
+    .unwrap();
+    assert_eq!(report.status, TransformStatus::Applied);
+    assert_eq!(count, ByteHeuristicEstimator.count_bytes(&output));
+    assert_eq!(pruning.unwrap().pruned_items, 6);
+    assert!(retrieval.is_none());
+    assert_eq!(estimator.0.get(), 1);
+}
+
+#[test]
 fn optional_prune_rechecks_byte_size_after_restoring_refused_items() {
     struct LiteralCounter;
     impl TokenEstimator for LiteralCounter {

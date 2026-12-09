@@ -1518,6 +1518,117 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "tiktoken")]
+    #[test]
+    #[ignore = "manual release-mode C13 full Core request latency measurement"]
+    fn thousand_row_pruning_end_to_end_with_exact_tokens() {
+        use std::{
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+
+        use crate::{
+            CompressionInput, CompressionPolicy, Fidelity, Representation,
+            budget::LossyPath,
+            compress_with_estimator,
+            retrieval_store::{RetrievalOutcome, RetrievalStore},
+        };
+
+        let estimator = crate::token_estimator::TiktokenEstimator::o200k_base().unwrap();
+        let items = thousand_pruning_rows();
+        let input = serde_json::to_vec(&serde_json::json!({"items":items})).unwrap();
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        for (fidelity, preview) in [
+            (Fidelity::Lossy, false),
+            (Fidelity::Reversible, true),
+            (Fidelity::Reversible, false),
+        ] {
+            let persists = fidelity == Fidelity::Reversible && !preview;
+            let mut times = vec![Duration::ZERO; if persists { 3 } else { 9 }];
+            let mut warmup = Duration::ZERO;
+            for elapsed in std::iter::once(&mut warmup).chain(&mut times) {
+                let nonce = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos();
+                let root = temp.join(format!(
+                    "tokenfold-c13-probe-{}-{nonce}",
+                    std::process::id()
+                ));
+                let store = Arc::new(RetrievalStore::filesystem(&root));
+                let policy = CompressionPolicy::builder()
+                    .representation(Representation::Json)
+                    // Measure the pruning route, not competing lossless dictionary transforms.
+                    .disable("json_field_fold")
+                    .disable("json_value_dict")
+                    .fidelity(fidelity)
+                    .allow_unrecoverable(fidelity == Fidelity::Lossy)
+                    .lossy(LossyPath::Heuristic)
+                    .lossy_ratio(0.0)
+                    .preview(preview)
+                    .retrieval_store_handle(Arc::clone(&store))
+                    .build()
+                    .unwrap();
+                let request = CompressionInput::json(input.clone());
+                let start = Instant::now();
+                let result = compress_with_estimator(request, &policy, &estimator).unwrap();
+                *elapsed = start.elapsed();
+                let output: Value = serde_json::from_slice(&result.bytes).unwrap();
+                let rows = output["items"].as_array().unwrap();
+                let live: Vec<_> = rows
+                    .iter()
+                    .filter(|row| row.get("$tf_ref").is_none())
+                    .collect();
+                assert!(
+                    live.len() <= 20,
+                    "pruning did not apply: {fidelity:?}, preview={preview}"
+                );
+                for id in PRUNING_ERROR_IDS {
+                    assert!(live.contains(&&items[id]), "removed failure {id}");
+                }
+                let pruning = result.report.pruning.unwrap();
+                assert!(pruning.applied);
+                assert_eq!(pruning.pruned_items + live.len(), items.len());
+                if fidelity == Fidelity::Reversible {
+                    assert_eq!(rows.len(), items.len());
+                    for (row, original) in rows.iter().zip(&items) {
+                        let Some(marker) = row.get("$tf_ref") else {
+                            assert_eq!(row, original);
+                            continue;
+                        };
+                        let fetched = store.retrieve(
+                            marker["hash"].as_str().unwrap(),
+                            marker["namespace"].as_str().unwrap(),
+                        );
+                        if preview {
+                            assert!(!matches!(fetched, RetrievalOutcome::Found(_)));
+                        } else {
+                            assert_eq!(
+                                fetched,
+                                RetrievalOutcome::Found(serde_json::to_vec(original).unwrap())
+                            );
+                        }
+                    }
+                } else {
+                    assert_eq!(rows.len(), live.len());
+                }
+                assert_eq!(root.exists(), persists);
+                if persists {
+                    assert_eq!(root.canonicalize().unwrap(), root);
+                    std::fs::remove_dir_all(root).unwrap();
+                }
+            }
+            times.sort_unstable();
+            eprintln!(
+                "C13 Core: {fidelity:?} preview={preview}, {} bytes, {} samples, median={:?}, max={:?}",
+                input.len(),
+                times.len(),
+                times[times.len() / 2],
+                times[times.len() - 1]
+            );
+        }
+    }
+
     #[test]
     fn exact_trials_do_not_recount_an_unchanged_array() {
         let p = padding();
