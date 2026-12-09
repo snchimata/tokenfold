@@ -237,6 +237,14 @@ per-item retrieval evidence.
 
 Use `--keep-ratio` (the approximate share to retain) or `--target-tokens`
 with a pruning mode. Repeat `--preserve PATH` for arrays that must stay intact.
+Repeat `--preserve-pattern REGEX` to protect matching rows. Patterns match
+decoded JSON keys and scalar values. If pruning would drop a matching row,
+Tokenfold keeps that entire array inline and adds a receipt warning, without
+writing per-row retrieval entries for that array. An independently authorized
+whole-input backup is unaffected. Other arrays can still be pruned. Patterns
+are limited to 32 expressions and 4,096 bytes total; they do not enable pruning.
+The MCP and local `/v1/compress` option is `preserve_patterns` (an array of
+strings). This is separate from the legacy path-based protection.
 Trusted config can set `[policy].keep_ratio = 0.7` as a default for the CLI,
 MCP, and local proxy. It is a best-effort retention hint, not a hard output
 limit. The value must be greater than zero and at most one.

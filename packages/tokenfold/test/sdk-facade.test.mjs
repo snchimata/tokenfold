@@ -8,6 +8,37 @@ import * as sdk from '../dist/sdk.js';
 import { native } from '../dist/native.js';
 import { InputError, Tokenfold, UnavailableError, prepare } from '../dist/sdk.js';
 
+test('preserve patterns protect decoded tool arrays and warn before publishing originals', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tokenfold-preserve-row-'));
+  const rows = Array.from({ length: 14 }, (_, id) => ({ id, note: 'fixture detail, '.repeat(55) }));
+  rows[9].note += '\ninline-only-tag';
+  const sibling = Array.from({ length: 14 }, (_, id) => ({ id, note: 'independent detail, '.repeat(55) }));
+  const data = { guarded: rows, other: sibling };
+  const pattern = '(?m)^inline-only-tag$';
+  const tf = new Tokenfold({ store: true, dataDir, preservePatterns: [pattern] });
+  const args = { fidelity: 'reversible', policy: { keepRatio: 0.12 } };
+  try {
+    const body = { model: 'gpt-4o', tools: [tf.retrieveTool('openai_chat')], messages: [
+      { role: 'assistant', tool_calls: [{ id: 'call-1', type: 'function', function: { name: 'lookup', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'call-1', content: JSON.stringify(data) },
+    ] };
+    const result = await tf.prepareRequest(body, { protocol: 'openai_chat', ...args });
+    const text = result.output.messages[1].content;
+    assert.deepEqual(JSON.parse(text).guarded, rows);
+    assert.ok(JSON.parse(text).other.some(row => '$tf_ref' in row));
+    assert.deepEqual(JSON.parse(await tf.restore(text)), data);
+    assert.ok(result.receipt.warnings.some(w => w.code === 'safety_downgrade' && w.message.includes('protected row')));
+    assert.ok(!JSON.stringify(result.receipt).includes(pattern));
+    const files = readdirSync(dataDir, { recursive: true }).filter(path => path.endsWith('.bin'));
+    assert.ok(files.length > 0);
+    for (const path of files) assert.ok(sibling.some(row => JSON.stringify(row) === readFileSync(join(dataDir, path), 'utf8')));
+    const control = await tf.prepare(data, { ...args, preservePatterns: [] });
+    assert.ok('$tf_ref' in JSON.parse(control.output).guarded[9]);
+  } finally { tf.close(); rmSync(dataDir, { recursive: true, force: true }); }
+  await assert.rejects(prepare('text', { preservePatterns: ['[fixture-private'] }),
+    error => error instanceof InputError && error.code === 'bad_option' && !error.message.includes('fixture-private'));
+});
+
 test('prepare query prioritizes relevant decoded rows and keeps exact recoverability', async () => {
   const rows = Array.from({ length: 24 }, (_, id) => ({ id, note: 'ordinary fixture content, '.repeat(32) }));
   rows[8].note += '\nORCHARD';

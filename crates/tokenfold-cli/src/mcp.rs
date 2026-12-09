@@ -173,6 +173,10 @@ fn tool_input_schema() -> Value {
             "encoding": {"type": "string", "enum": ["json", "toon"]},
             "representation": {"type": "string", "enum": ["json", "folded"]},
             "fidelity": {"type": "string", "enum": ["lossless", "reversible"]},
+            "preserve_patterns": {
+                "type": "array", "items": {"type": "string"}, "maxItems": 32,
+                "description": "Bounded regexes on decoded JSON row keys and values; a matching proposed drop keeps the entire array inline."
+            },
             "compressors": {
                 "type": "array", "items": {"type": "string"},
                 "description": "Optional compressor IDs to allow. Can only narrow host settings.",
@@ -498,6 +502,13 @@ fn build_policy(
             "toon" => OutputEncoding::Toon,
             value => return Err(format!("unknown encoding: {value}")),
         });
+    }
+    if let Some(value) = arguments.get("preserve_patterns") {
+        let patterns = serde_json::from_value::<Vec<String>>(value.clone())
+            .map_err(|_| "preserve_patterns must be an array of strings")?;
+        builder = builder
+            .preserve_patterns(&patterns)
+            .map_err(|error| error.to_string())?;
     }
     let default_pruning = json!({});
     let pruning = arguments.get("pruning").or_else(|| {

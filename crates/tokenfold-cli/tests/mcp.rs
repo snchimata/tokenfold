@@ -5,6 +5,87 @@
 use serde_json::json;
 
 #[test]
+fn cli_and_mcp_preserve_patterns_warn_and_leave_matching_arrays_inline() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let rows: Vec<_> = (0..14)
+        .map(|index| {
+            json!({
+                "id": index, "note": format!("{}{}", "fixture detail, ".repeat(55),
+                    if index == 9 { "\ninline-only-tag" } else { "" }),
+            })
+        })
+        .collect();
+    let input = json!({"rows": rows});
+    let text = input.to_string();
+    let root = unique_temp_path("row_preservation");
+    let pattern = "(?m)^inline-only-tag$";
+    let mut child = Command::new(bin())
+        .args([
+            "compress",
+            "--format",
+            "json",
+            "--fidelity",
+            "reversible",
+            "--keep-ratio",
+            "0.12",
+            "--preserve-pattern",
+            pattern,
+        ])
+        .env("TOKENFOLD_RETRIEVAL_STORE_PATH", &root)
+        .env("TOKENFOLD_ANALYTICS_ENABLED", "false")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let cli_receipt: tokenfold_core::report::CompressionReport =
+        serde_json::from_slice(&result.stderr).unwrap();
+    assert!(cli_receipt.protected_rows_preserved());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap(),
+        input
+    );
+
+    let msg = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+        "name":"tokenfold_compress","arguments":{"content":text,"format":"json","fidelity":"reversible",
+            "pruning":{"keep_ratio":0.12},"preserve_patterns":[pattern]}}});
+    let replies = run_mcp_with_env(
+        &format!("{msg}\n"),
+        &[
+            ("TOKENFOLD_RETRIEVAL_STORE_PATH", root.to_str().unwrap()),
+            ("TOKENFOLD_ANALYTICS_ENABLED", "false"),
+        ],
+    );
+    let reply = &replies[0]["result"]["structuredContent"];
+    let receipt: tokenfold_core::report::CompressionReport =
+        serde_json::from_value(reply["report"].clone()).unwrap();
+    assert!(receipt.protected_rows_preserved());
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(reply["content"].as_str().unwrap()).unwrap(),
+        input
+    );
+    assert!(!root.join("default").exists());
+    if root.exists() {
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn retrieval_stats_are_local_to_one_mcp_session_and_do_not_echo_inputs() {
     use tokenfold_core::retrieval_store::RetrievalStore;
 

@@ -10,6 +10,40 @@ from tokenfold._sdk import BudgetError, InputError, Tokenfold, UnavailableError,
 
 
 class TestSdkFacade(unittest.TestCase):
+    def test_preserve_patterns_protect_the_entire_array_before_store_publication(self):
+        rows = [{"id": i, "note": "fixture detail, " * 55} for i in range(14)]
+        rows[9]["note"] += "\ninline-only-tag"
+        other = [{"id": i, "note": "independent detail, " * 55} for i in range(14)]
+        data = {"guarded": rows, "other": other}
+        options = {"fidelity": "reversible", "policy": {"keep_ratio": 0.12}}
+        pattern = "(?m)^inline-only-tag$"
+        with TemporaryDirectory() as path, Tokenfold(store=True, data_dir=path) as tf:
+            options["preserve_patterns"] = [pattern]
+            no_pruning = tf.prepare(data, fidelity="reversible", preserve_patterns=[pattern])
+            self.assertEqual(json.loads(no_pruning.output), data)
+            self.assertFalse(list(Path(path).rglob("*.bin")))
+            kept = tf.prepare(data, **options)
+            rendered = json.loads(kept.output)
+            self.assertEqual(rendered["guarded"], rows)
+            self.assertTrue(any("$tf_ref" in row for row in rendered["other"]))
+            self.assertEqual(json.loads(tf.restore(kept.output)), data)
+            self.assertTrue(any(w["code"] == "safety_downgrade" and "protected row" in w["message"]
+                                for w in kept.receipt["warnings"]))
+            self.assertNotIn(pattern, json.dumps(kept.receipt))
+            files = [json.loads(p.read_bytes()) for p in Path(path).rglob("*.bin")]
+            self.assertTrue(files and all(row in other for row in files))
+
+            blocked = tf.prepare({"guarded": rows}, representation="folded", **options)
+            self.assertEqual(json.loads(blocked.output), {"guarded": rows})
+            self.assertTrue(blocked.receipt["warnings"])
+            control = tf.prepare(data, **{**options, "preserve_patterns": []})
+            self.assertIn("$tf_ref", json.loads(control.output)["guarded"][9])
+
+        with self.assertRaises(InputError) as invalid:
+            prepare("text", preserve_patterns=["[fixture-private"])
+        self.assertEqual(invalid.exception.code, "bad_option")
+        self.assertNotIn("fixture-private", str(invalid.exception))
+
     def test_prepare_query_prioritizes_relevant_rows_without_losing_originals(self):
         rows = [{"id": i, "note": "ordinary fixture content, " * 32} for i in range(24)]
         rows[8]["note"] += "\nORCHARD"

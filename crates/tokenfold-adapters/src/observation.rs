@@ -925,6 +925,7 @@ fn prepare_provider_request(
         units: Vec::new(),
         reverted_units: 0,
         originals: Vec::new(),
+        protected_rows_preserved: false,
     };
     let reversible = policy.fidelity == Some(Fidelity::Reversible);
     let strict = reversible && mode != SupportMode::Passthrough;
@@ -1037,6 +1038,7 @@ fn prepare_provider_request(
         units: Vec::new(),
         reverted_units: 0,
         originals: Vec::new(),
+        protected_rows_preserved: false,
     };
     if mode == SupportMode::Passthrough {
         return Ok(prepared);
@@ -1061,6 +1063,7 @@ fn prepare_provider_request(
             .then_some(&unit_policy),
         last_assistant,
         originals: Vec::new(),
+        protected_rows_preserved: false,
     });
     let mut receipts = UnitReceipts {
         route: Some(route),
@@ -1089,6 +1092,8 @@ fn prepare_provider_request(
         },
     )
     .map_err(|_| ProviderError::Internal)?;
+    prepared.protected_rows_preserved =
+        sdk.as_ref().is_some_and(|sdk| sdk.protected_rows_preserved);
     if deadline_elapsed(policy, start) || outcome.disposition == Disposition::Deadline {
         receipts.revert();
         prepared.reason = Some("deadline");
@@ -1249,6 +1254,7 @@ struct SdkTools<'a> {
     pruning: Option<&'a CompressionPolicy>,
     last_assistant: Option<usize>,
     originals: Vec<DroppedItem>,
+    protected_rows_preserved: bool,
 }
 
 struct ObservationScope<'a, 'policy> {
@@ -2306,12 +2312,18 @@ fn splice_unit(
                 .and_then(|n| n.parse::<usize>().ok())
                 .is_some_and(|n| n > index)
         });
-        if let Some(pruning) = sdk.pruning.filter(|_| after_assistant)
-            && let Some(replacement) =
-                reversible_tool_result(item, pruning, start, estimator, &mut sdk.originals)?
-        {
-            candidate.extend_from_slice(&replacement);
-            return Ok(UnitEdit::Reversible);
+        if let Some(pruning) = sdk.pruning.filter(|_| after_assistant) {
+            let (replacement, protected_rows) =
+                reversible_tool_result(item, pruning, start, estimator, &mut sdk.originals)?;
+            sdk.protected_rows_preserved |= protected_rows;
+            if let Some(replacement) = replacement {
+                candidate.extend_from_slice(&replacement);
+                return Ok(UnitEdit::Reversible);
+            }
+            if protected_rows {
+                candidate.extend_from_slice(wire);
+                return Ok(UnitEdit::Inline("protected_rows"));
+            }
         }
     }
     let format = item.role_format.unwrap_or(InputFormat::Json);
@@ -2356,7 +2368,7 @@ fn reversible_tool_result(
     start: Instant,
     estimator: &dyn TokenEstimator,
     selected: &mut Vec<DroppedItem>,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<(Option<Vec<u8>>, bool), String> {
     let mut originals = Vec::new();
     let Ok(output) = pipeline::plan_sdk_pruning(
         CompressionInput::json(item.content.as_bytes().to_vec()),
@@ -2365,13 +2377,14 @@ fn reversible_tool_result(
         Some(estimator),
         &mut originals,
     ) else {
-        return Ok(None);
+        return Ok((None, false));
     };
     if deadline_elapsed(policy, start) {
         return Err("deadline".into());
     }
+    let protected_rows = output.report.protected_rows_preserved();
     if originals.is_empty() {
-        return Ok(None);
+        return Ok((None, protected_rows));
     }
     let text = std::str::from_utf8(&output.bytes).map_err(|_| "reversible output is not UTF-8")?;
     let wire = serde_json::to_vec(text).map_err(|_| "reversible output is not a wire string")?;
@@ -2382,9 +2395,9 @@ fn reversible_tool_result(
             .is_some_and(|(before, after)| after < before)
     {
         selected.extend(originals);
-        Ok(Some(wire))
+        Ok((Some(wire), protected_rows))
     } else {
-        Ok(None)
+        Ok((None, protected_rows))
     }
 }
 

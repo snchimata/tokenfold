@@ -31,7 +31,9 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::fmt;
 
+use regex::{RegexSet, RegexSetBuilder};
 use serde_json::{Map, Value};
 
 use crate::relevance::{Bm25Index, Chunk, PruningQuery};
@@ -40,6 +42,53 @@ use crate::token_estimator::TokenEstimator;
 
 pub const TRANSFORM_ID: &str = "json_prune";
 pub const TRANSFORM_VERSION: &str = "1.0.0";
+
+/// Bounded regexes over decoded JSON keys or scalar values, never encoded wire fragments.
+#[derive(Clone)]
+pub(crate) struct PreservePatterns(RegexSet);
+
+impl PreservePatterns {
+    pub(crate) fn compile(patterns: &[String]) -> Result<Option<Self>, crate::TokenFoldError> {
+        let invalid = || crate::TokenFoldError::ConfigError("invalid preserve patterns".into());
+        if patterns.is_empty() {
+            return Ok(None);
+        }
+        if patterns.len() > 32
+            || patterns.iter().any(|p| p.is_empty() || p.len() > 4096)
+            || patterns.iter().map(String::len).sum::<usize>() > 4096
+        {
+            return Err(invalid());
+        }
+        RegexSetBuilder::new(patterns)
+            .size_limit(1 << 20)
+            .build()
+            .map(|compiled| Some(Self(compiled)))
+            .map_err(|_| invalid())
+    }
+
+    fn matches(&self, value: &Value) -> bool {
+        match value {
+            Value::String(text) => self.0.is_match(text),
+            Value::Array(items) => items.iter().any(|item| self.matches(item)),
+            Value::Object(fields) => fields
+                .iter()
+                .any(|(key, item)| self.0.is_match(key) || self.matches(item)),
+            value => self.0.is_match(&value.to_string()),
+        }
+    }
+}
+
+impl fmt::Debug for PreservePatterns {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreservePatterns").finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for PreservePatterns {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.patterns() == other.0.patterns()
+    }
+}
 
 /// Arrays with fewer items than this are never worth pruning — same threshold `json_field_fold`
 /// uses for its own "worth folding" early-out (`json_fold::MIN_ROWS`).
@@ -132,18 +181,19 @@ fn prune_with_min_items(
     min_items: usize,
 ) -> Result<Option<PruneOutcome>, JsonPruneError> {
     Ok(
-        match prune_with_counts(input, options, min_items, false, None, |bytes| {
+        match prune_with_counts(input, options, min_items, false, None, None, |bytes| {
             Some(estimator.count_bytes(bytes))
         })? {
-            PruneAttempt::Selected(outcome) => Some(outcome),
-            PruneAttempt::Unchanged | PruneAttempt::Uncounted => None,
+            PruneAttempt::Selected(outcome, _) => Some(outcome),
+            PruneAttempt::Unchanged | PruneAttempt::ProtectedRows | PruneAttempt::Uncounted => None,
         },
     )
 }
 
 pub(crate) enum PruneAttempt {
-    Selected(PruneOutcome),
+    Selected(PruneOutcome, bool),
     Unchanged,
+    ProtectedRows,
     Uncounted,
 }
 
@@ -208,6 +258,7 @@ pub(crate) fn prune_with_counts(
     min_items: usize,
     remove: bool,
     query: Option<&mut QueryRanking<'_>>,
+    patterns: Option<&PreservePatterns>,
     mut count: impl FnMut(&[u8]) -> Option<usize>,
 ) -> Result<PruneAttempt, JsonPruneError> {
     if input.is_empty() || options.ratio >= 1.0 {
@@ -222,7 +273,7 @@ pub(crate) fn prune_with_counts(
         return Ok(PruneAttempt::Unchanged);
     }
 
-    let preserved_array: Vec<bool> = arrays
+    let mut preserved_array: Vec<bool> = arrays
         .iter()
         .map(|a| is_preserved(&a.path, &options.preserve_paths))
         .collect();
@@ -260,13 +311,6 @@ pub(crate) fn prune_with_counts(
         .collect();
 
     let total_candidates: usize = arrays.iter().map(|a| a.items.len()).sum();
-    let preserved_candidates: usize = arrays
-        .iter()
-        .zip(&preserved_array)
-        .filter(|&(_, &p)| p)
-        .map(|(a, _)| a.items.len())
-        .sum();
-
     let mut candidates = Vec::new();
     for (array_idx, array) in arrays.iter().enumerate() {
         if preserved_array[array_idx] {
@@ -445,6 +489,28 @@ pub(crate) fn prune_with_counts(
         }
     }
 
+    // Audit every proposed drop before creating the output or handing originals to a store.
+    let mut protected_rows = false;
+    if let Some(patterns) = patterns {
+        for ((array, kept), preserved) in arrays.iter().zip(&kept_mask).zip(&mut preserved_array) {
+            if !*preserved
+                && array
+                    .items
+                    .iter()
+                    .zip(kept)
+                    .any(|(row, kept)| !kept && patterns.matches(row))
+            {
+                *preserved = true;
+                protected_rows = true;
+            }
+        }
+    }
+    let preserved_candidates = arrays
+        .iter()
+        .zip(&preserved_array)
+        .filter(|&(_, &kept)| kept)
+        .map(|(array, _)| array.items.len())
+        .sum::<usize>();
     let mut cursor = 0usize;
     let pruned = rewrite_tree(
         &value,
@@ -458,11 +524,7 @@ pub(crate) fn prune_with_counts(
     let mut dropped = Vec::new();
     let mut dropped_candidates = 0;
     for (array_idx, mask) in kept_mask.iter().enumerate() {
-        // Preserved arrays are never candidates in the first place (see the loop that builds
-        // `candidates` above), so their `kept_mask` row is left all-`false` by construction —
-        // NOT because every item was dropped. `rewrite_tree` already knows this and leaves them
-        // untouched; this loop must agree, or every preserved item gets wrongly reported (and
-        // persisted to the retrieval store by `pipeline::apply_lossy_reduction`) as dropped.
+        // Path-protected and audit-rolled-back arrays must not contribute any store writes.
         if preserved_array[array_idx] {
             continue;
         }
@@ -483,20 +545,27 @@ pub(crate) fn prune_with_counts(
     }
 
     if dropped_candidates == 0 {
-        return Ok(PruneAttempt::Unchanged);
+        return Ok(if protected_rows {
+            PruneAttempt::ProtectedRows
+        } else {
+            PruneAttempt::Unchanged
+        });
     }
 
-    Ok(PruneAttempt::Selected(PruneOutcome {
-        json: pruned,
-        dropped,
-        report: PruneReport {
-            eligible_arrays: arrays.len(),
-            total_candidates,
-            preserved_candidates,
-            kept_candidates: total_candidates - preserved_candidates - dropped_candidates,
-            dropped_candidates,
+    Ok(PruneAttempt::Selected(
+        PruneOutcome {
+            json: pruned,
+            dropped,
+            report: PruneReport {
+                eligible_arrays: arrays.len(),
+                total_candidates,
+                preserved_candidates,
+                kept_candidates: total_candidates - preserved_candidates - dropped_candidates,
+                dropped_candidates,
+            },
         },
-    }))
+        protected_rows,
+    ))
 }
 
 struct RankKey {

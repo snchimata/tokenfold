@@ -57,6 +57,11 @@ pub struct CompressionReport {
 }
 
 impl CompressionReport {
+    /// Whether pruning kept at least one array inline to protect a matching row.
+    pub fn protected_rows_preserved(&self) -> bool {
+        self.warnings.iter().any(Warning::is_row_preservation)
+    }
+
     /// Whether this report can establish that a required input budget was met.
     pub fn meets_exact_target(&self) -> bool {
         self.estimator.is_exact
@@ -426,6 +431,24 @@ pub struct Warning {
     pub severity: Severity,
     pub transform: Option<String>,
     pub message: String,
+}
+
+impl Warning {
+    const ROW_PRESERVATION_MESSAGE: &str =
+        "Kept a JSON array unchanged because pruning would remove a protected row.";
+
+    pub(crate) fn row_preservation() -> Self {
+        Self {
+            code: WarningCode::SafetyDowngrade,
+            severity: Severity::Warn,
+            transform: Some(crate::transforms::json_prune::TRANSFORM_ID.into()),
+            message: Self::ROW_PRESERVATION_MESSAGE.into(),
+        }
+    }
+
+    pub(crate) fn is_row_preservation(&self) -> bool {
+        self.code == WarningCode::SafetyDowngrade && self.message == Self::ROW_PRESERVATION_MESSAGE
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

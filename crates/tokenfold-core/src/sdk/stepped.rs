@@ -222,6 +222,7 @@ impl PrepareSession {
             };
             if let Some(reason) = reason {
                 draft.candidate = None;
+                let protected_rows = draft.report.protected_rows_preserved();
                 let digest = draft.report.feature_digest.take();
                 draft.report = baseline_receipt(
                     draft.format,
@@ -232,6 +233,12 @@ impl PrepareSession {
                     Some(reason),
                     None,
                 );
+                if protected_rows {
+                    draft
+                        .report
+                        .warnings
+                        .push(crate::report::Warning::row_preservation());
+                }
                 draft.report.feature_digest = digest;
             }
             // A native budget tally cannot certify a target set on the host basis.

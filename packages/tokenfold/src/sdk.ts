@@ -32,6 +32,7 @@ export interface PrepareOptions {
   requireTarget?: boolean;
   compressors?: readonly string[];
   disable?: readonly string[];
+  preservePatterns?: readonly string[];
   policy?: Policy;
   format?: 'auto' | 'json' | 'text';
   query?: string | null;
@@ -185,7 +186,7 @@ function nativeOptions(options: Record<string, unknown>) {
       deadlineMs: 'deadline_ms', keepRatio: 'keep_ratio', frozenPrefixMessages: 'frozen_prefix_messages',
     });
   }
-  return rename(options, { targetTokens: 'target_tokens', requireTarget: 'require_target' });
+  return rename(options, { targetTokens: 'target_tokens', requireTarget: 'require_target', preservePatterns: 'preserve_patterns' });
 }
 
 function reuse(original: unknown, output: unknown): unknown {

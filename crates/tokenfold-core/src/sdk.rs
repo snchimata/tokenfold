@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::report::{
     BudgetReport, BypassReport, CompressionReport, EstimatorInfo, RetrievalReport, SupportMode,
-    UnitReport,
+    UnitReport, Warning,
 };
 use crate::retrieval_store::{DEFAULT_TTL_SECONDS, RetrievalStore, RetrievalStrategy};
 use crate::transforms::json_prune;
@@ -83,6 +83,7 @@ struct PrepareOptions {
     require_target: bool,
     compressors: Option<Vec<String>>,
     disable: Vec<String>,
+    preserve_patterns: Vec<String>,
     policy: PreparePolicy,
 }
 
@@ -290,6 +291,9 @@ fn prepare_policy(
     for id in &options.disable {
         builder = builder.disable(id.as_str());
     }
+    builder = builder
+        .preserve_patterns(&options.preserve_patterns)
+        .map_err(bad_option)?;
     let mut policy = builder.build().map_err(bad_option)?;
     if policy.pruning_enabled() {
         policy.pruning_query = query;
@@ -569,18 +573,20 @@ fn prepare(
             } else {
                 None
             };
-            (
-                candidate,
-                baseline_receipt(
-                    format,
-                    &policy,
-                    report.original_tokens,
-                    report.estimator,
-                    mode,
-                    Some(reason),
-                    projected,
-                ),
-            )
+            let protected_rows = report.protected_rows_preserved();
+            let mut baseline = baseline_receipt(
+                format,
+                &policy,
+                report.original_tokens,
+                report.estimator,
+                mode,
+                Some(reason),
+                projected,
+            );
+            if protected_rows {
+                baseline.warnings.push(Warning::row_preservation());
+            }
+            (candidate, baseline)
         } else {
             if let Some(pruning) = &mut report.pruning {
                 pruning.preview = false;
@@ -748,6 +754,7 @@ fn finish_until(
         if cancellation.is_some_and(SdkCancellation::cancelled) {
             return Err(ErrorData::new(Code::Cancelled));
         }
+        let protected_rows = report.protected_rows_preserved();
         let mut fallback = baseline_receipt(
             format,
             &policy,
@@ -757,6 +764,9 @@ fn finish_until(
             Some(reason),
             None,
         );
+        if protected_rows {
+            fallback.warnings.push(Warning::row_preservation());
+        }
         // A refused write changes the outcome, not the policy or provider that was evaluated.
         fallback.feature_digest = report.feature_digest;
         fallback.sdk_accounting = report.sdk_accounting.map(|mut counts| {
@@ -828,6 +838,7 @@ pub struct ProviderPreparation {
     pub units: Vec<UnitReport>,
     pub reverted_units: usize,
     pub originals: Vec<json_prune::DroppedItem>,
+    pub protected_rows_preserved: bool,
 }
 
 #[doc(hidden)]
@@ -934,6 +945,9 @@ fn plan_provider_call(
     );
     if preparation.original_tokens.is_none() {
         mark_native_count_unavailable(&mut report, &policy);
+    }
+    if preparation.protected_rows_preserved {
+        report.warnings.push(Warning::row_preservation());
     }
     stamp_provider_digest(&mut report, &protocol);
     let mut output = CompressionOutput {

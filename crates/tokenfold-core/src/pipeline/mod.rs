@@ -1123,6 +1123,7 @@ fn apply_transforms(
         ));
     }
     if prune && !deadline.expired() {
+        let mut protected_rows = false;
         // The lossless branch, computed on a clone: exactly what a run without `--lossy` would
         // have emitted from this point on.
         let mut lossless_bytes = bytes.clone();
@@ -1182,6 +1183,13 @@ fn apply_transforms(
                 planned_originals,
             )?;
             lossy_applied = lossy_report.status == TransformStatus::Applied;
+            protected_rows = lossy_report
+                .warnings
+                .iter()
+                .any(Warning::is_row_preservation);
+            if protected_rows {
+                warnings.push(Warning::row_preservation());
+            }
             if lossy_applied {
                 bytes = new_bytes;
                 current_tokens = new_tokens;
@@ -1189,11 +1197,9 @@ fn apply_transforms(
             transform_reports.push(lossy_report);
         }
 
-        if lossy_applied {
-            // The deferred transforms stay off: their restructuring would rewrite an array that
-            // now carries `$tf_ref` markers, and the preserve paths the user named still describe
-            // the pre-fold shape. Reported explicitly rather than vanishing from the report, so
-            // "why didn't json_field_fold run?" has an answer.
+        if lossy_applied || protected_rows {
+            // Keep marker-bearing and pattern-protected arrays in their current inline shape;
+            // a deferred fold must not hide either behind a different representation.
             for entry in deferred {
                 transform_reports.push(skipped(
                     entry,
@@ -1553,6 +1559,14 @@ fn apply_lossy_reduction(
 ) -> Result<(Vec<u8>, usize, TransformReport), TokenFoldError> {
     use transforms::json_prune::{PruneAttempt, QueryRanking, prune_with_counts};
 
+    let protected_rows = std::cell::Cell::new(false);
+    let protection_warnings = || {
+        protected_rows
+            .get()
+            .then(Warning::row_preservation)
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
     let noop = |status, reason| TransformReport {
         id: transforms::json_prune::TRANSFORM_ID.to_string(),
         version: transforms::json_prune::TRANSFORM_VERSION.to_string(),
@@ -1563,7 +1577,7 @@ fn apply_lossy_reduction(
         elapsed_micros: None,
         status,
         skipped_reason: reason,
-        warnings: Vec::new(),
+        warnings: protection_warnings(),
     };
     let deadline_hit = || {
         (
@@ -1639,6 +1653,7 @@ fn apply_lossy_reduction(
             min_items,
             irreversible,
             query.as_mut(),
+            policy.preserve_patterns.as_ref(),
             count,
         )
     };
@@ -1646,7 +1661,7 @@ fn apply_lossy_reduction(
     if deadline.expired() {
         return Ok(deadline_hit());
     }
-    if let (Some(target), Ok(PruneAttempt::Selected(minimum))) = (target, &selected) {
+    if let (Some(target), Ok(PruneAttempt::Selected(minimum, _))) = (target, &selected) {
         let Some(minimum_tokens) = count(&serde_json::to_vec(&minimum.json).unwrap_or_default())
         else {
             return Ok(uncounted());
@@ -1662,7 +1677,7 @@ fn apply_lossy_reduction(
                 options.ratio = ratio;
                 let candidate = select(&options);
                 let meets = match &candidate {
-                    Ok(PruneAttempt::Selected(outcome)) => {
+                    Ok(PruneAttempt::Selected(outcome, _)) => {
                         let Some(tokens) =
                             count(&serde_json::to_vec(&outcome.json).unwrap_or_default())
                         else {
@@ -1683,9 +1698,13 @@ fn apply_lossy_reduction(
         }
     }
     let outcome = match selected {
-        Ok(PruneAttempt::Selected(outcome)) => outcome,
+        Ok(PruneAttempt::Selected(outcome, preserved)) => {
+            protected_rows.set(preserved);
+            outcome
+        }
         Ok(PruneAttempt::Uncounted) => return Ok(uncounted()),
-        Ok(PruneAttempt::Unchanged) => {
+        Ok(attempt @ (PruneAttempt::Unchanged | PruneAttempt::ProtectedRows)) => {
+            protected_rows.set(matches!(attempt, PruneAttempt::ProtectedRows));
             return Ok((
                 bytes.to_vec(),
                 tokens_before,
@@ -1976,13 +1995,12 @@ fn apply_lossy_reduction(
         }
     }
 
-    let report_warnings = if status == TransformStatus::RolledBack && violates_protected_segments {
-        vec![safety_downgrade_warning(
+    let mut report_warnings = protection_warnings();
+    if status == TransformStatus::RolledBack && violates_protected_segments {
+        report_warnings.push(safety_downgrade_warning(
             transforms::json_prune::TRANSFORM_ID,
-        )]
-    } else {
-        Vec::new()
-    };
+        ));
+    }
 
     Ok((
         bytes_out,

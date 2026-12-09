@@ -1,4 +1,7 @@
 import asyncio
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import get_ident
 from types import SimpleNamespace
 import unittest
@@ -55,6 +58,24 @@ class TestProviderWrappers(unittest.TestCase):
         self.assertIs(edited["extra_headers"], args["extra_headers"])
         self.assertEqual(source.chat.completions.create(**args)["messages"][2]["content"], ORIGINAL)
         self.assertEqual(tf.stats().calls, 1)
+
+    def test_wrapper_preserve_patterns_keep_the_original_tool_text_and_reason(self):
+        source = SyncChat()
+        rows = [{"id": i, "note": "fixture tool detail, " * 55} for i in range(14)]
+        rows[9]["note"] += "\ninline-only-tag"
+        text = json.dumps({"rows": rows})
+        seen = []
+        with TemporaryDirectory() as path, Tokenfold(store=True, data_dir=path) as tf:
+            args = {**chat_args(text), "tools": [tf.retrieve_tool("openai_chat")]}
+            wrapped = tf.wrap(source, fidelity="reversible", preserve_patterns=["(?m)^inline-only-tag$"],
+                              policy={"keep_ratio": 0.12, "deadline_ms": 3000},
+                              on_receipt=lambda receipt: seen.append((len(source.sent), receipt)))
+            sent = wrapped.chat.completions.create(**args)
+            self.assertIs(sent["messages"], args["messages"])
+            self.assertEqual(len(source.sent), 1)
+            self.assertEqual(seen[0][0], 0)
+            self.assertTrue(any("protected row" in warning["message"] for warning in seen[0][1]["warnings"]))
+            self.assertFalse(list(Path(path).rglob("*.bin")))
 
     def test_sync_over_cap_passes_original_and_records_skip(self):
         source, tf = SyncChat(), Tokenfold()

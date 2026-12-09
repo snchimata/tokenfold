@@ -132,6 +132,7 @@ pub struct CompressionPolicy {
     /// arrays must never be pruned. Ignored when `lossy` is `None`.
     pub lossy_preserve: Vec<String>,
     pub(crate) pruning_query: Option<crate::relevance::PruningQuery>,
+    pub(crate) preserve_patterns: Option<crate::transforms::json_prune::PreservePatterns>,
     /// True for a side-effect-free preview (`tokenfold inspect` / `compress --dry-run`): the
     /// projected output/savings are computed exactly as a real run would, but
     /// `pipeline::maybe_store_originals`/`apply_lossy_reduction` must not perform any real
@@ -421,6 +422,7 @@ pub struct CompressionPolicyBuilder {
     lossy: Option<LossyPath>,
     lossy_ratio: Option<f64>,
     lossy_preserve: Vec<String>,
+    preserve_patterns: Option<crate::transforms::json_prune::PreservePatterns>,
     preview: bool,
 }
 
@@ -504,6 +506,13 @@ impl CompressionPolicyBuilder {
         }
         self.pruning = Some(pruning);
         self
+    }
+
+    /// Protect rows matching any bounded pattern. This does not authorize pruning.
+    pub fn preserve_patterns(mut self, patterns: &[String]) -> Result<Self, TokenFoldError> {
+        self.preserve_patterns =
+            crate::transforms::json_prune::PreservePatterns::compile(patterns)?;
+        Ok(self)
     }
 
     pub fn preserve_latest_user_message(mut self, preserve: bool) -> Self {
@@ -635,6 +644,7 @@ impl CompressionPolicyBuilder {
             lossy_ratio: self.lossy_ratio.unwrap_or(0.3),
             lossy_preserve: self.lossy_preserve,
             pruning_query: None,
+            preserve_patterns: self.preserve_patterns,
             preview: self.preview,
         };
         policy.validate()?;

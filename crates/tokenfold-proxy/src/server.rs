@@ -879,6 +879,13 @@ fn build_policy(
     let mut builder = compression_builder(config, preset, target)
         .fidelity(fidelity)
         .role_policy(roles);
+    if let Some(value) = value.get("preserve_patterns") {
+        let patterns = serde_json::from_value::<Vec<String>>(value.clone())
+            .map_err(|_| "preserve_patterns must be an array of strings")?;
+        builder = builder
+            .preserve_patterns(&patterns)
+            .map_err(|error| error.to_string())?;
+    }
     if let Some(value) = value.get("representation") {
         let representation = serde_json::from_value::<Representation>(value.clone())
             .map_err(|_| "representation must be json or folded")?;

@@ -4469,6 +4469,42 @@ fn reversible_proxy_fidelity_only_publishes_retrievable_markers_with_consent() {
         !store.exists(),
         "do not emit markers the caller cannot retrieve"
     );
+    let mut guarded = original.clone();
+    guarded["rows"][8]["detail"] = serde_json::json!(format!(
+        "{}\ninline-only-tag",
+        "preserve this item in the trusted evidence store ".repeat(12)
+    ));
+    let protected_request = serde_json::json!({
+        "content":guarded.to_string(),"format":"json","fidelity":"reversible","keep_ratio":0.1,
+        "preserve_patterns":["(?m)^inline-only-tag$"]
+    });
+    let protected = client
+        .post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .header("X-TokenFold-Store-Originals", "true")
+        .send(protected_request.to_string().as_bytes())
+        .unwrap();
+    assert_eq!(protected.status(), 200);
+    let protected: serde_json::Value = serde_json::from_str(&body_text(protected)).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(protected["content"].as_str().unwrap()).unwrap(),
+        guarded
+    );
+    let audit: tokenfold_core::report::CompressionReport =
+        serde_json::from_value(protected["report"].clone()).unwrap();
+    assert!(audit.protected_rows_preserved());
+    let blobs: Vec<_> = std::fs::read_dir(store.join("default"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "bin"))
+        .collect();
+    // Consent still allows the ordinary whole-input backup, but no per-row evidence.
+    assert_eq!(blobs.len(), 1);
+    assert_eq!(
+        std::fs::read(&blobs[0]).unwrap(),
+        guarded.to_string().as_bytes()
+    );
+
     let response = client
         .post(proxy.url("/v1/compress"))
         .header("Content-Type", "application/json")

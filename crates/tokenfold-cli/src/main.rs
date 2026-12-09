@@ -86,6 +86,9 @@ struct FidelityArgs {
     /// Explicitly authorize dropping data without a restore marker.
     #[arg(long)]
     allow_unrecoverable: bool,
+    /// Keep an entire JSON array inline if pruning would remove a row matching this regex.
+    #[arg(long = "preserve-pattern")]
+    preserve_patterns: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -789,7 +792,8 @@ fn build_policy(
             && (keep_ratio.is_some() || effective.target_tokens.is_some() || !preserve.is_empty()));
     builder = builder
         .fidelity(fidelity)
-        .allow_unrecoverable(args.allow_unrecoverable);
+        .allow_unrecoverable(args.allow_unrecoverable)
+        .preserve_patterns(&args.preserve_patterns)?;
     if prune {
         if fidelity == Fidelity::Reversible
             && !effective.retrieval_authorized_namespaces.is_empty()
