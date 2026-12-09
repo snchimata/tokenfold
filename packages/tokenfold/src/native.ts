@@ -44,11 +44,13 @@ let addon: Addon | undefined;
 export function native(): Addon {
   if (addon) return addon;
   const require = createRequire(import.meta.url);
-  const platform = `${process.platform}-${process.arch}`;
-  const supported = ['linux-x64', 'linux-arm64', 'darwin-x64', 'darwin-arm64', 'win32-x64'];
+  const musl = process.platform === 'linux'
+    && !(process.report.getReport() as {header?: {glibcVersionRuntime?: string}}).header?.glibcVersionRuntime;
+  const platform = `${process.platform}-${process.arch}${musl ? '-musl' : ''}`;
+  const supported = ['linux-x64', 'linux-arm64', 'linux-x64-musl', 'linux-arm64-musl',
+    'darwin-x64', 'darwin-arm64', 'win32-x64'];
   try {
     if (!supported.includes(platform)) throw Error();
-    if (process.platform === 'linux' && !(process.report.getReport() as {header?: {glibcVersionRuntime?: string}}).header?.glibcVersionRuntime) throw Error();
     const local = fileURLToPath(new URL('../native/tokenfold.node', import.meta.url));
     const loaded: Addon = require(existsSync(local) ? local : `@tokenfold/native-${platform}`);
     if (loaded.version() !== require('../package.json').version) throw Error();

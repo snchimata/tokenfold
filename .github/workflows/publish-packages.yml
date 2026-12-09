@@ -7,7 +7,7 @@ on:
         description: Existing GitHub release version with paired CLI/proxy archives
         required: true
       native_artifacts:
-        description: npm addon handoff receipt from the Release run summary (run ID and five artifact IDs)
+        description: npm addon handoff receipt from the Release run summary (run ID and seven artifact IDs)
         required: true
       qualification_only:
         description: Validate release packages without publishing them to registries
@@ -157,6 +157,13 @@ jobs:
           name: python-${{ matrix.target }}
           path: dist/*.whl
 
+  python-musl-wheels:
+    needs: validate
+    uses: ./.github/workflows/sdk-musl.yml
+    with:
+      ref: ${{ needs.validate.outputs.commit }}
+      build_addons: false
+
   python-sdist:
     needs: validate
     runs-on: ubuntu-latest
@@ -204,7 +211,7 @@ jobs:
           path: dist-runtime/*
 
   publish-python:
-    needs: [publish-crates, python-wheels, python-sdist, runtime-python]
+    needs: [publish-crates, python-wheels, python-musl-wheels, python-sdist, runtime-python]
     if: ${{ !inputs.qualification_only }}
     runs-on: ubuntu-latest
     permissions:
@@ -282,13 +289,18 @@ jobs:
           path: target/npm-tarballs/*.tgz
 
   npm-smoke:
-    needs: npm-pack
+    needs: [npm-pack, validate]
     strategy:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-15-intel, macos-15, windows-latest]
         node: [22, 24]
     runs-on: ${{ matrix.os }}
     steps:
+      - if: runner.os == 'Linux'
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: ${{ matrix.node }}
@@ -341,9 +353,14 @@ jobs:
             headers=$(readelf -l "$binary")
             if grep -q INTERP <<< "$headers"; then exit 1; fi
           done
+      - if: runner.os == 'Linux'
+        name: Install the pinned musl addon and CLI packages on Alpine
+        run: |
+          docker run --rm --network none --volume "$GITHUB_WORKSPACE:/io:ro" "node:${{ matrix.node }}-alpine" \
+            sh /io/scripts/smoke-sdk-musl-node.sh /io/tarballs "$VERSION"
 
   release-ready:
-    needs: [validate, python-wheels, python-sdist, runtime-python, npm-smoke]
+    needs: [validate, python-wheels, python-musl-wheels, python-sdist, runtime-python, npm-smoke]
     runs-on: ubuntu-latest
     steps:
       - run: echo "All registry artifacts passed their pre-publication checks."
@@ -389,7 +406,7 @@ jobs:
           publish @tokenfold/cli-linux-arm64 "./tarballs/tokenfold-cli-linux-arm64-$VERSION.tgz"
           publish @tokenfold/cli-linux-x64 "./tarballs/tokenfold-cli-linux-x64-$VERSION.tgz"
           publish @tokenfold/cli-win32-x64 "./tarballs/tokenfold-cli-win32-x64-$VERSION.tgz"
-          for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-x64; do
+          for platform in darwin-arm64 darwin-x64 linux-arm64 linux-arm64-musl linux-x64 linux-x64-musl win32-x64; do
             publish "@tokenfold/native-$platform" "./tarballs/tokenfold-native-$platform-$VERSION.tgz"
           done
           publish tokenfold "./tarballs/tokenfold-$VERSION.tgz"

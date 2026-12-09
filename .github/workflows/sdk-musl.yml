@@ -1,0 +1,94 @@
+name: SDK musl artifacts
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        default: ''
+      build_addons:
+        type: boolean
+        default: true
+      native_artifact_retention_days:
+        type: number
+        default: 1
+permissions:
+  contents: read
+env:
+  RUST_ALPINE: rust:1.98.1-alpine3.23@sha256:94a43bda4fd9b71fa3a74621c0982a646f83c7d1a3ba52bb4b7ddfd76d4dca93
+  PYTHON_FLOOR_ALPINE: python:3.11-alpine@sha256:a10f809ab1427854290907316e1b8a76e4e2ab781cbf1138f42cdeb70f4c665c
+  PYTHON_NEWER_ALPINE: python:3.13-alpine@sha256:758d04216452bb905dc25d2c34792b88c111eb4306b754a4cabb655293fca8a5
+  NODE_FLOOR_ALPINE: node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694
+  NODE_NEWER_ALPINE: node:24-alpine@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54
+jobs:
+  installed:
+    name: installed musl (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-22.04, target: x86_64-unknown-linux-musl, platform: linux-x64-musl}
+          - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, platform: linux-arm64-musl}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Build the audited wheel and optional Node addon on native musl
+        env:
+          MUSL_TARGET: ${{ matrix.target }}
+          BUILD_ADDONS: ${{ inputs.build_addons }}
+        run: |
+          mkdir -p target/sdk-musl
+          kind=wheel-only
+          if [ "$BUILD_ADDONS" = true ]; then kind=all; fi
+          docker run --rm --volume "$GITHUB_WORKSPACE:/io" -w /io \
+            -e "RUSTUP_TOOLCHAIN=1.98.1-$MUSL_TARGET" "$RUST_ALPINE" \
+            sh -ec 'apk add --no-cache python3 py3-pip patchelf && sh scripts/build-musl-sdk.sh "$@"' \
+            builder "$MUSL_TARGET" target/sdk-musl "$kind"
+      - name: Install the exact wheel offline on Alpine
+        run: |
+          for image in "$PYTHON_FLOOR_ALPINE" "$PYTHON_NEWER_ALPINE"; do
+            docker run --rm --network none --volume "$GITHUB_WORKSPACE:/io:ro" "$image" sh -ec '
+                python -m pip install --no-index --no-deps /io/target/sdk-musl/*.whl
+                python -I /io/scripts/smoke-sdk-musl.py
+              '
+          done
+      - uses: actions/upload-artifact@v7
+        if: ${{ !inputs.build_addons }}
+        with:
+          name: python-${{ matrix.target }}
+          path: target/sdk-musl/*.whl
+          if-no-files-found: error
+      - uses: actions/setup-node@v6
+        if: inputs.build_addons
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: packages/tokenfold/package-lock.json
+      - name: Pack and install the SDK and matching addon on Alpine
+        if: inputs.build_addons
+        env:
+          NATIVE_PLATFORM: ${{ matrix.platform }}
+        run: |
+          npm ci --prefix packages/tokenfold --omit=optional
+          mkdir -p target/sdk-musl-stage target/sdk-musl-tarballs target/sdk-musl-addons
+          cp "crates/tokenfold-node/npm/$NATIVE_PLATFORM/package.json" target/sdk-musl-stage/
+          cp target/sdk-musl/tokenfold.node LICENSE target/sdk-musl-stage/
+          npm pack ./target/sdk-musl-stage --pack-destination target/sdk-musl-tarballs
+          npm pack ./packages/tokenfold --pack-destination target/sdk-musl-tarballs
+          version=$(node -p "require('./packages/tokenfold/package.json').version")
+          for image in "$NODE_FLOOR_ALPINE" "$NODE_NEWER_ALPINE"; do
+            docker run --rm --network none --volume "$GITHUB_WORKSPACE:/io:ro" "$image" \
+              sh /io/scripts/smoke-sdk-musl-node.sh /io/target/sdk-musl-tarballs "$version"
+          done
+          addon="tokenfold-native-$NATIVE_PLATFORM-$version.tgz"
+          cp "target/sdk-musl-tarballs/$addon" target/sdk-musl-addons/
+          (cd target/sdk-musl-addons && sha256sum "$addon" > "$addon.sha256")
+      - uses: actions/upload-artifact@v7
+        if: inputs.build_addons
+        with:
+          name: sdk-native-${{ matrix.target }}
+          path: target/sdk-musl-addons/*
+          if-no-files-found: error
+          retention-days: ${{ inputs.native_artifact_retention_days }}

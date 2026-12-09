@@ -10,8 +10,8 @@ import tarfile
 import zlib
 
 
-# Keep in sync with the release and SDK build matrices. CLI Linux uses musl;
-# the Node addons use GNU (manylinux), but share the platform package names.
+# Keep in sync with the CLI release matrix. The historical public fallback
+# uses the GNU Linux addons, while the new musl addons stay in the handoff.
 PLATFORMS = {
     "x86_64-apple-darwin": "darwin-x64",
     "aarch64-apple-darwin": "darwin-arm64",
@@ -120,6 +120,7 @@ def stage(version: str, dist: Path, output: Path) -> None:
         raise ValueError(f"invalid release version: {version}")
     assets = {}
     checksummed = set()
+    private = set()
     cli_archives = []
     appimages = []
 
@@ -140,6 +141,10 @@ def stage(version: str, dist: Path, output: Path) -> None:
         # Public fallback until publishing can retrieve the exact release-run artifacts.
         addon = f"sdk-native-{target.replace('-musl', '-gnu')}"
         add(addon, f"tokenfold-native-{platform}-{version}.tgz", checksum=True)
+        if target.endswith("-musl"):
+            name = f"tokenfold-native-{platform}-musl-{version}.tgz"
+            add(f"sdk-native-{target}", name, checksum=True)
+            private.update((name, name + ".sha256"))
 
     for arch in ("x86_64", "aarch64"):
         image = f"tokenfold-{version}-anylinux-{arch}.AppImage"
@@ -186,9 +191,10 @@ def stage(version: str, dist: Path, output: Path) -> None:
     verify_sboms(assets["tokenfold-sboms.tar.gz"], version)
 
     output.mkdir()  # A retry must not reuse a partially staged directory.
-    for name, path in sorted(assets.items()):
-        shutil.copyfile(path, output / name)
-    print(f"Staged {len(assets)} validated public assets")
+    public = assets.keys() - private
+    for name in sorted(public):
+        shutil.copyfile(assets[name], output / name)
+    print(f"Staged {len(public)} validated public assets")
 
 
 if __name__ == "__main__":

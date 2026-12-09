@@ -11,7 +11,7 @@ import unittest
 
 
 SCRIPT = Path(__file__).with_name("stage-release-assets.py")
-VERSION = "0.7.0-alpha.1"
+VERSION = "0.7.0-beta.1"
 TARGETS = (
     ("x86_64-apple-darwin", "darwin-x64"),
     ("aarch64-apple-darwin", "darwin-arm64"),
@@ -39,6 +39,10 @@ class StageAssets(unittest.TestCase):
             ])
             self.asset(f"sdk-native-{target.replace('-musl', '-gnu')}",
                        f"tokenfold-native-{platform}-{VERSION}.tgz", checksum=True)
+            if target.endswith("-musl"):
+                name = f"tokenfold-native-{platform}-musl-{VERSION}.tgz"
+                self.asset(f"sdk-native-{target}", name, checksum=True)
+                self.expected.difference_update({name, name + ".sha256"})
         for arch in ("x86_64", "aarch64"):
             name = f"tokenfold-{VERSION}-anylinux-{arch}.AppImage"
             self.asset(f"tokenfold-anylinux-{arch}", name, checksum=True)
@@ -105,6 +109,11 @@ class StageAssets(unittest.TestCase):
         self.assertEqual({p.name for p in self.out.iterdir()}, self.expected)
         for path in self.out.iterdir():
             self.assertEqual(path.read_bytes(), next(self.dist.glob(f"*/{path.name}")).read_bytes())
+
+    def test_rejects_corruption_in_a_private_musl_addon(self):
+        tarball = next(self.dist.glob("sdk-native-*-musl/*.tgz"))
+        tarball.write_bytes(b"wrong private artifact")
+        self.assert_refused("checksum mismatch")
 
     def test_stages_windows_sha256sum_binary_sidecars(self):
         directory = self.dist / "tokenfold-x86_64-pc-windows-msvc"

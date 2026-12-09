@@ -13,6 +13,8 @@ PLATFORMS = {
     "sdk-native-x86_64-apple-darwin": "darwin-x64",
     "sdk-native-aarch64-unknown-linux-gnu": "linux-arm64",
     "sdk-native-x86_64-unknown-linux-gnu": "linux-x64",
+    "sdk-native-aarch64-unknown-linux-musl": "linux-arm64-musl",
+    "sdk-native-x86_64-unknown-linux-musl": "linux-x64-musl",
     "sdk-native-x86_64-pc-windows-msvc": "win32-x64",
 }
 
@@ -49,10 +51,13 @@ def pin(run_id: str, artifacts_path: str) -> str:
 
 
 def select(receipt: str, repo: str, version: str, sha: str, run_path: str, artifacts_path: str) -> str:
-    if not re.fullmatch(r"[1-9][0-9]*:(?:[1-9][0-9]*,){4}[1-9][0-9]*", receipt):
-        raise ValueError("expected native addon receipt RUN_ID:ID,ID,ID,ID,ID")
+    if not re.fullmatch(r"[1-9][0-9]*:[1-9][0-9]*(?:,[1-9][0-9]*)*", receipt):
+        raise ValueError("expected native addon receipt RUN_ID:ID[,ID...]")
     run_id, id_list = receipt.split(":")
-    pinned = set(map(int, id_list.split(",")))
+    ids = list(map(int, id_list.split(",")))
+    if len(ids) != len(PLATFORMS):
+        raise ValueError(f"expected {len(PLATFORMS)} native addon artifact IDs")
+    pinned = set(ids)
     if len(pinned) != len(PLATFORMS):
         raise ValueError("expected unique artifact IDs")
 

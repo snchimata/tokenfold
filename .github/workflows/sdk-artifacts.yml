@@ -112,6 +112,12 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ inputs.native_artifact_retention_days }}
 
+  musl:
+    uses: ./.github/workflows/sdk-musl.yml
+    with:
+      ref: ${{ inputs.ref }}
+      native_artifact_retention_days: ${{ inputs.native_artifact_retention_days }}
+
   sdist:
     name: installed sdist (Python 3.11)
     runs-on: ubuntu-latest

@@ -238,6 +238,7 @@ test("npm packaging uses the pinned release-run addons, never the public copies 
   const workflow = readFileSync(new URL("../.github/workflows/publish-packages.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
   const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
   const sdk = readFileSync(new URL("../.github/workflows/sdk-artifacts.yml", import.meta.url), "utf8");
+  const musl = readFileSync(new URL("../.github/workflows/sdk-musl.yml", import.meta.url), "utf8");
   const receipt = readFileSync(new URL("./native-addon-handoff.py", import.meta.url), "utf8");
   const pack = workflow.slice(workflow.indexOf("\n  npm-pack:"), workflow.indexOf("\n  npm-smoke:"));
   assert.doesNotMatch(workflow, /uses: .*sdk-artifacts\.yml|build:native/);
@@ -252,8 +253,25 @@ test("npm packaging uses the pinned release-run addons, never the public copies 
   assert.match(release, /native-addon-handoff\.py pin "\$GITHUB_RUN_ID" release-artifacts\.json/);
   assert.match(release, /native_artifact_retention_days: \$\{\{ github\.event_name == 'push' && 30 \|\| 1 \}\}/);
   assert.match(sdk, /retention-days: \$\{\{ inputs\.native_artifact_retention_days \}\}/);
+  assert.match(sdk, /uses: \.\/\.github\/workflows\/sdk-musl\.yml[\s\S]*?native_artifact_retention_days: \$\{\{ inputs\.native_artifact_retention_days \}\}/);
+  assert.match(musl, /retention-days: \$\{\{ inputs\.native_artifact_retention_days \}\}/);
   assert.deepEqual([...receipt.matchAll(/^    "sdk-native-([^"]+)": "[^"]+",$/gm)].map(m => m[1]).sort(),
-    [...sdk.matchAll(/, target: ([\w-]+)\}/g)].map(m => m[1]).sort());
+    [...(sdk + musl).matchAll(/, target: ([\w-]+)[,}]/g)].map(m => m[1]).sort());
+});
+
+test("musl SDK packages are built and installed separately from the GNU addons", () => {
+  const musl = readFileSync(new URL("../.github/workflows/sdk-musl.yml", import.meta.url), "utf8");
+  const build = readFileSync(new URL("./build-musl-sdk.sh", import.meta.url), "utf8");
+  const workflow = readFileSync(new URL("../.github/workflows/publish-packages.yml", import.meta.url), "utf8");
+  assert.match(musl, /target: x86_64-unknown-linux-musl, platform: linux-x64-musl/);
+  assert.match(musl, /target: aarch64-unknown-linux-musl, platform: linux-arm64-musl/);
+  assert.match(build, /--compatibility musllinux_1_2/);
+  assert.match(build, /target-feature=-crt-static/);
+  assert.match(musl, /--network none[\s\S]*?smoke-sdk-musl\.py/);
+  assert.match(musl, /--network none[\s\S]*?smoke-sdk-musl-node\.sh/);
+  assert.match(workflow, /python-musl-wheels:[\s\S]*?build_addons: false/);
+  assert.match(workflow, /Install the pinned musl addon and CLI packages on Alpine/);
+  assert.match(workflow, /for platform in [^\r\n]*linux-arm64-musl[^\r\n]*linux-x64-musl/);
 });
 
 test("registry publishing is opt-in, and qualification still runs the full release-ready gate", () => {
@@ -263,7 +281,7 @@ test("registry publishing is opt-in, and qualification still runs the full relea
     const body = workflow.slice(workflow.indexOf(`\n  ${job}:`)).split(/\n  [a-z][\w-]*:/)[1];
     assert.match(body, /if: \$\{\{ !inputs\.qualification_only \}\}/);
   }
-  assert.match(workflow, /release-ready:\s+needs: \[validate, python-wheels, python-sdist, runtime-python, npm-smoke\]/);
+  assert.match(workflow, /release-ready:\s+needs: \[validate, python-wheels, python-musl-wheels, python-sdist, runtime-python, npm-smoke\]/);
 });
 
 test("all registry artifacts use one validated release tag commit", () => {
@@ -273,7 +291,7 @@ test("all registry artifacts use one validated release tag commit", () => {
   assert.match(workflow, /"\$GITHUB_REF" != "refs\/tags\/v\$VERSION"/);
   assert.match(workflow, /git rev-parse "refs\/tags\/v\$VERSION\^\{commit\}"/);
   assert.match(workflow, /git rev-parse "\$GITHUB_SHA\^\{commit\}"/);
-  for (const job of ["publish-crates", "python-wheels", "python-sdist", "runtime-python", "npm-pack"]) {
+  for (const job of ["publish-crates", "python-wheels", "python-musl-wheels", "python-sdist", "runtime-python", "npm-pack"]) {
     const body = workflow.slice(workflow.indexOf(`\n  ${job}:`)).split(/\n  [a-z][\w-]*:/)[1];
     assert.match(body, /needs: .*validate/);
     assert.match(body, /ref: \$\{\{ needs\.validate\.outputs\.commit \}\}/);

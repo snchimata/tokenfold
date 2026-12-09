@@ -9,14 +9,18 @@ import { pathToFileURL } from 'node:url';
 const root=resolve(import.meta.dirname,'../../..');
 const facade=join(root,'packages/tokenfold');
 const version=JSON.parse(readFileSync(join(facade,'package.json'))).version;
-test('five native manifests are synchronized and install never compiles',()=>{
+test('native manifests are synchronized, select the correct Linux libc and never compile on install',()=>{
   const pkg=JSON.parse(readFileSync(join(facade,'package.json')));
-  for(const platform of ['darwin-x64','darwin-arm64','linux-x64','linux-arm64','win32-x64']){
+  for(const platform of ['darwin-x64','darwin-arm64','linux-x64','linux-arm64','linux-x64-musl','linux-arm64-musl','win32-x64']){
     const m=JSON.parse(readFileSync(join(root,'crates/tokenfold-node/npm',platform,'package.json')));
     assert.equal(m.name,`@tokenfold/native-${platform}`);assert.equal(m.version,version);
     assert.equal(pkg.optionalDependencies[m.name],version);assert.equal(m.main,'tokenfold.node');
     assert.equal(m.repository.url,pkg.repository.url);
     assert.equal(m.repository.directory,`crates/tokenfold-node/npm/${platform}`);
+    if (platform.startsWith('linux-')) {
+      assert.deepEqual(m.libc, [platform.endsWith('-musl') ? 'musl' : 'glibc']);
+      assert.deepEqual(m.cpu, [platform.split('-')[1]]);
+    }
     assert.equal(m.scripts?.install,undefined);assert.equal(m.scripts?.postinstall,undefined);
   }
   assert.equal(pkg.scripts.install,undefined);assert.equal(pkg.scripts.postinstall,undefined);
@@ -27,7 +31,8 @@ test('fresh packed install outside checkout: public SDK, CLI launcher, missing a
     const npm=process.env.npm_execpath ?? join(dirname(process.execPath),'node_modules/npm/bin/npm-cli.js');
     const call=(args,cwd=temp)=>execFileSync(process.execPath,[npm,...args],{cwd,encoding:'utf8',stdio:['ignore','pipe','pipe']});
     const pack=(dir)=>JSON.parse(call(['pack','--json','--ignore-scripts','--pack-destination',temp],dir))[0];
-    const platform=`${process.platform}-${process.arch}`;
+    const musl=process.platform==='linux' && !process.report.getReport().header.glibcVersionRuntime;
+    const platform=`${process.platform}-${process.arch}${musl?'-musl':''}`;
     const stage=join(temp,'native');mkdirSync(stage);
     copyFileSync(join(root,'crates/tokenfold-node/npm',platform,'package.json'),join(stage,'package.json'));
     copyFileSync(join(facade,'native/tokenfold.node'),join(stage,'tokenfold.node'));

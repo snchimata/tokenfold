@@ -11,7 +11,7 @@ import unittest
 
 SCRIPT = Path(__file__).with_name("native-addon-handoff.py")
 REPO = "snchimata/tokenfold"
-VERSION = "0.7.0-alpha.1"
+VERSION = "0.7.0-beta.1"
 COMMIT = "a" * 40
 RUN_ID = 123456
 ADDONS = {
@@ -19,6 +19,8 @@ ADDONS = {
     "sdk-native-x86_64-apple-darwin": "darwin-x64",
     "sdk-native-aarch64-unknown-linux-gnu": "linux-arm64",
     "sdk-native-x86_64-unknown-linux-gnu": "linux-x64",
+    "sdk-native-aarch64-unknown-linux-musl": "linux-arm64-musl",
+    "sdk-native-x86_64-unknown-linux-musl": "linux-x64-musl",
     "sdk-native-x86_64-pc-windows-msvc": "win32-x64",
 }
 
@@ -38,7 +40,7 @@ class NativeHandoff(unittest.TestCase):
              "expires_at": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()}
             for number, name in enumerate(ADDONS, 101)
         ]
-        self.receipt = f"{RUN_ID}:101,102,103,104,105"
+        self.receipt = f"{RUN_ID}:101,102,103,104,105,106,107"
 
     def command(self, action, *args):
         pages = self.temp / "artifacts.json"
@@ -56,13 +58,19 @@ class NativeHandoff(unittest.TestCase):
         self.assertEqual(result.stdout.strip(), self.receipt)
         result = self.command("select")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "101,102,103,104,105")
+        self.assertEqual(result.stdout.strip(), "101,102,103,104,105,106,107")
         self.artifacts.append(dict(self.artifacts[0], id=999))  # same name does not alter the pin
         result = self.command("select")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "101,102,103,104,105")
+        self.assertEqual(result.stdout.strip(), "101,102,103,104,105,106,107")
         self.artifacts.pop(0)
         self.assert_refused(self.command("select"), "pinned artifact ID")
+
+    def test_requires_musl_artifact_ids_as_well_as_the_original_five(self):
+        self.receipt = f"{RUN_ID}:101,102,103,104,107"
+        self.assert_refused(self.command("select"), "expected 7")
+        self.artifacts = [item for item in self.artifacts if not item["name"].endswith("-musl")]
+        self.assert_refused(self.command("pin"), "missing or unexpected")
 
     def test_rejects_wrong_run_tag_commit_or_workflow(self):
         for key, bad in (("event", "workflow_dispatch"), ("id", 123), ("path", ".github/workflows/ci.yml"),
