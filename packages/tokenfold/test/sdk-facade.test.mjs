@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -45,6 +45,44 @@ test('typed facade refuses non-JSON and preserves native error codes', async () 
   await assert.rejects(prepare('x', { requireTarget: true }), { name: 'InputError', code: 'bad_option' });
   assert.throws(() => new Tokenfold({ fidelity: 'reversible' }), (err) =>
     err instanceof UnavailableError && err.code === 'needs_store');
+});
+
+test('typed JSON uses the shared number baseline and restores text digits', async () => {
+  const fixture = JSON.parse(readFileSync(new URL('../../../tests/fixtures/sdk-fit/numbers.json', import.meta.url)));
+  const expected = fixture.canonical_json;
+  const expectedTokens = (await prepare(expected, { mode: 'passthrough' })).tokens_before;
+  assert.notEqual(expectedTokens, null);
+  for (const value of fixture.equivalent_inputs) {
+    for (const mode of ['optimize', 'observe', 'passthrough']) {
+      const decision = await prepare(value, { mode });
+      assert.deepEqual([decision.output, decision.tokens_before], [expected, expectedTokens]);
+      // JSON numbers have one zero in the shared typed snapshot; JS identity distinguishes -0.
+      assert.deepEqual(JSON.parse(await sdk.restore(decision.output)), JSON.parse(JSON.stringify(value)));
+    }
+  }
+  const digits = ['100000000000000001', '100000000000000002', '18446744073709551615', '-9223372036854775808'];
+  const text = `[${digits.map(n => `{"long_record_identifier":${n},"long_record_current_state":"ready"}`).join(',')}]`;
+  assert.equal(await sdk.restore((await prepare(text, { representation: 'json' })).output), text);
+  const folded = await prepare(text, { representation: 'folded' });
+  assert.equal(folded.changed, true);
+  assert.equal(await sdk.restore(folded.output), text);
+});
+
+test('typed JSON error reports a position without user keys, values or traps', async () => {
+  for (const [bad, label] of [[NaN, 'non-finite number'], [Infinity, 'non-finite number'],
+    [2 ** 53, 'unsafe integer'], [999n, 'bigint'], ['\ud800', 'invalid Unicode string']]) {
+    await assert.rejects(prepare({ good: 0, 'private key': [false, bad] }), err =>
+      err instanceof InputError && err.code === 'not_json' && err.message.includes(label) &&
+      err.message.includes('$[member 1][1]') && !err.message.includes('private'));
+  }
+  let touched = false;
+  const trapped = new Proxy({}, { ownKeys() { touched = true; throw new Error('private trap'); } });
+  await assert.rejects(prepare(trapped), { name: 'InputError', code: 'not_json', message: 'unsupported object at $' });
+  class TypedItems extends Array {
+    toJSON() { touched = true; return ['private value']; }
+  }
+  await assert.rejects(prepare(new TypedItems(1, 2)), { name: 'InputError', code: 'not_json', message: 'unsupported object at $' });
+  assert.equal(touched, false);
 });
 
 test('reads the off switch on each call', async () => {

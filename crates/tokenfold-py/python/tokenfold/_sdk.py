@@ -114,9 +114,9 @@ class Stats:
     retrieval: dict[str, int]
 
 
-def _wire(value: object, code: str = "not_json") -> str:
+def _wire(value: object, code: str = "not_json", *, path_errors: bool = False) -> str:
     try:
-        return _json(value)
+        return _json(value, path_errors=path_errors)
     except InvalidInputError as error:
         raise InputError(code, str(error)) from None
 
@@ -165,10 +165,11 @@ class Tokenfold:
         self._wrap_lock = Lock()
 
     def prepare(self, value: JsonValue, **options: Unpack[PrepareOptions]) -> Decision[str]:
-        source = _wire({"kind": "text", "text": value} if isinstance(value, str)
-                       else {"kind": "json", "value": value})
+        kind, field = ("text", "text") if isinstance(value, str) else ("json", "value")
+        source = _wire(value, path_errors=True)
         opts = _wire(options, "bad_option")
-        return Decision(**_reply(self._client.prepare_json(f'{{"input":{source},"options":{opts}}}')))
+        wire = f'{{"input":{{"kind":"{kind}","{field}":{source}}},"options":{opts}}}'
+        return Decision(**_reply(self._client.prepare_json(wire)))
 
     def prepare_request(self, body: T, *, protocol: Protocol,
                         **options: Unpack[RequestOptions]) -> Decision[T]:

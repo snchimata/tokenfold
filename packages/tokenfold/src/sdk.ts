@@ -1,4 +1,5 @@
 import { native, type NativeSdkClient } from './native.js';
+import { InvalidInputError } from './errors.js';
 import { freeze, json, type JsonObject, type JsonValue } from './types.js';
 
 type Mode = 'optimize' | 'observe' | 'passthrough';
@@ -90,9 +91,12 @@ function reply<T>(source: string): T {
   }
   return value as T;
 }
-function wire(value: unknown, code = 'not_json'): string {
-  try { return json(value); }
-  catch { throw new InputError(code, code === 'not_json' ? 'invalid JSON input' : 'invalid SDK options'); }
+function wire(value: unknown, code = 'not_json', pathErrors = false): string {
+  try { return json(value, pathErrors); }
+  catch (error) {
+    if (pathErrors && error instanceof InvalidInputError) throw new InputError(code, error.message);
+    throw new InputError(code, code === 'not_json' ? 'invalid JSON input' : 'invalid SDK options');
+  }
 }
 function optionObject(value: unknown): Record<string, unknown> {
   const snapshot: unknown = JSON.parse(wire(value, 'bad_option'));
@@ -168,7 +172,8 @@ export class Tokenfold {
   }
 
   async prepare(value: JsonValue, options: PrepareOptions = {}): Promise<Decision<string>> {
-    const input = wire(typeof value === 'string' ? { kind: 'text', text: value } : { kind: 'json', value });
+    const source = wire(value, 'not_json', true);
+    const input = typeof value === 'string' ? `{"kind":"text","text":${source}}` : `{"kind":"json","value":${source}}`;
     const opts = JSON.stringify(nativeOptions(optionObject(options)));
     return decision(reply<Decision<string>>(await this.#client.prepareJson(`{"input":${input},"options":${opts}}`)));
   }

@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -50,6 +51,39 @@ class TestSdkFacade(unittest.TestCase):
         with self.assertRaises(UnavailableError) as refused:
             Tokenfold(fidelity="reversible")
         self.assertEqual(refused.exception.code, "needs_store")
+
+    def test_typed_json_uses_the_shared_number_baseline_and_restores_text_digits(self):
+        path = Path(__file__).resolve().parents[1] / "tests/fixtures/sdk-fit/numbers.json"
+        fixture = json.loads(path.read_bytes())
+        expected = fixture["canonical_json"]
+        expected_tokens = _sdk.prepare(expected, mode="passthrough").tokens_before
+        self.assertIsNotNone(expected_tokens)
+        for value in fixture["equivalent_inputs"]:
+            for mode in ("optimize", "observe", "passthrough"):
+                with self.subTest(value=value, mode=mode):
+                    decision = prepare(value, mode=mode)
+                    self.assertEqual((decision.output, decision.tokens_before), (expected, expected_tokens))
+                    self.assertEqual(json.loads(_sdk.restore(decision.output)), value)
+        digits = ["100000000000000001", "100000000000000002", "18446744073709551615", "-9223372036854775808"]
+        source = "[" + ",".join(
+            f'{{"long_record_identifier":{n},"long_record_current_state":"ready"}}' for n in digits
+        ) + "]"
+        self.assertEqual(_sdk.restore(prepare(source, representation="json").output), source)
+        folded = prepare(source, representation="folded")
+        self.assertTrue(folded.changed)
+        self.assertEqual(_sdk.restore(folded.output), source)
+
+    def test_typed_json_error_reports_a_position_without_user_keys_or_values(self):
+        for bad, label in [(float("nan"), "non-finite number"), (float("inf"), "non-finite number"),
+                           (2**53, "unsafe integer"), (10**500, "unsafe integer"),
+                           ("\ud800", "invalid Unicode string"), (b"private value", "unsupported object")]:
+            with self.subTest(label=label), self.assertRaises(InputError) as refused:
+                prepare({"good": 0, "private key": [False, bad]})
+            self.assertEqual(refused.exception.code, "not_json")
+            message = str(refused.exception)
+            self.assertIn(label, message)
+            self.assertIn("$[member 1][1]", message)
+            self.assertNotIn("private", message)
 
     def test_read_switch_on_every_call(self):
         with Tokenfold() as tf, patch.dict("os.environ", {"TOKENFOLD_SDK_OFF": "1"}):
