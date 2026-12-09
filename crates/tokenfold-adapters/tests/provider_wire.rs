@@ -811,6 +811,120 @@ fn explicit_local_reversible_provider_keeps_baseline_on_mask_preview_hard_miss_a
 }
 
 #[test]
+fn local_reversible_session_refusal_rolls_back_the_entire_row_batch() {
+    use std::time::Duration;
+    use tokenfold_adapters::{observation::compress_local_in_session, session::SessionLedger};
+    use tokenfold_core::{Fidelity, budget::PruningPolicy};
+
+    let fixture = &FIXTURES[0];
+    let raw = catalog_prefix(
+        &fixture.render("a", "a", &fixture.wire(&reversible_rows().to_string())),
+        &retrieve_catalog("openai_chat"),
+    );
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold-local-session-rollback-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let ledger_path = root.join("ledger.json");
+    let ledger = SessionLedger::open_persistent(&ledger_path, Duration::from_secs(60), 8).unwrap();
+    // Force the ledger's atomic replacement to fail while the evidence store is healthy.
+    std::fs::create_dir(&ledger_path).unwrap();
+    let store = root.join("restore");
+    let policy = CompressionPolicy::builder()
+        .fidelity(Fidelity::Reversible)
+        .representation(Representation::Json)
+        .pruning(PruningPolicy {
+            keep_ratio: Some(0.4),
+            preserve_paths: Vec::new(),
+            retrieval_store: Some(store.clone()),
+            retrieval_namespace: Some("sdk".into()),
+        })
+        .build()
+        .unwrap();
+    let input = tokenfold_core::CompressionInput::openai_json(raw.as_bytes().to_vec());
+    let result =
+        compress_local_in_session(input, &policy, "local", Some((&ledger, "one"))).unwrap();
+    assert!(
+        result.bytes == raw.as_bytes(),
+        "failed ledger emitted a reversible candidate"
+    );
+    assert!(result.report.retrieval.is_none());
+    assert_eq!(
+        result
+            .report
+            .bypass
+            .as_ref()
+            .map(|bypass| bypass.reason.as_str()),
+        Some("session_unavailable")
+    );
+    assert!(
+        !std::fs::read_dir(store.join("sdk"))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .any(|entry| entry.path().extension().is_some_and(|ext| ext == "bin")),
+        "failed ledger left a published original"
+    );
+    assert!(ledger.is_empty());
+    drop(ledger);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn local_reversible_session_leaves_hard_target_publication_to_the_caller() {
+    use std::time::Duration;
+    use tokenfold_adapters::{observation::compress_local_in_session, session::SessionLedger};
+    use tokenfold_core::{Fidelity, budget::PruningPolicy};
+
+    let fixture = &FIXTURES[0];
+    let raw = catalog_prefix(
+        &fixture
+            .render("a", "a", &fixture.wire(&reversible_rows().to_string()))
+            .replace("\"fixture\"", "\"gpt-4o\""),
+        &retrieve_catalog("openai_chat"),
+    );
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold-local-session-hard-target-{}",
+        std::process::id()
+    ));
+    let builder = || {
+        CompressionPolicy::builder()
+            .fidelity(Fidelity::Reversible)
+            .representation(Representation::Json)
+            .pruning(PruningPolicy {
+                keep_ratio: Some(0.4),
+                preserve_paths: Vec::new(),
+                retrieval_store: Some(root.clone()),
+                retrieval_namespace: Some("sdk".into()),
+            })
+    };
+    let request = || tokenfold_core::CompressionInput::openai_json(raw.as_bytes().to_vec());
+    let preview = compress_local_in_session(
+        request(),
+        &builder().preview(true).build().unwrap(),
+        "local",
+        None,
+    )
+    .unwrap();
+    assert!(preview.report.estimator.is_exact && preview.report.saved_tokens > 0);
+    let policy = builder()
+        .target_tokens(preview.report.compressed_tokens)
+        .require_target(true)
+        .build()
+        .unwrap();
+    let ledger = SessionLedger::new(Duration::from_secs(60), 8);
+    let result =
+        compress_local_in_session(request(), &policy, "local", Some((&ledger, "one"))).unwrap();
+    assert!(
+        ledger.is_empty(),
+        "committed before the caller's publication gate"
+    );
+    assert!(result.report.retrieval.is_none());
+    assert!(!root.exists());
+}
+
+#[test]
 fn reversible_provider_publication_failure_keeps_its_policy_fingerprint() {
     let root = std::env::temp_dir().join(format!(
         "tokenfold-sdk-provider-store-failure-{}",

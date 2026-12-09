@@ -255,7 +255,7 @@ Provider request envelopes are not pruned. With an explicit OpenAI or
 Anthropic format, reversible pruning can reduce eligible tool-result text
 when the request already declares a compatible retrieval tool. This mode
 does not inject that tool or store the whole provider request.
-Local HTTP replay sessions keep their existing policy. `--require-target` exits 7 if the
+`--require-target` exits 7 if the
 target cannot be verified with an exact count; it writes the receipt but
 publishes neither the payload nor pruning evidence or a whole-input backup.
 TOON cannot be combined with pruning. Explicit TOON compression refuses output
@@ -919,8 +919,8 @@ the retrieval tool itself, are kept byte-for-byte by the observation adapter.
 Set `session_id` in a `/v1/compress` JSON request, or use
 `X-TokenFold-Session-Id`. If you send both, they must match. Use a distinct ID
 for each conversation. A session selects the observation adapter for provider
-payloads. Generic data remains stateless; bypassed and rejected calls do not
-make commitments. The forwarding `--observe` flag does not change local
+payloads. Generic data remains stateless; calls that keep the baseline or reject
+the request do not make commitments. The forwarding `--observe` flag does not change local
 compression calls.
 
 Replay the returned provider bytes under the same session ID. Already
@@ -929,6 +929,14 @@ supplied, even if a later request changes representation. New results can
 still be compressed. The ledger does not reconstruct a caller-edited prefix,
 and unknown, expired or evicted sessions have no replay guarantee. Combine
 this with `frozen_prefix_messages` when the caller knows the prefix boundary.
+
+Explicit reversible provider requests use the same replay contract when pruning
+is authorized and the request declares a compatible retrieval tool. The proxy
+returns new retrieval references only after it stores the originals and records
+the verified session output. If either step fails, it returns the masked
+baseline without new references. Preview does not write either store.
+Reversible edits that would exceed the session's fingerprint capacity also keep
+the baseline rather than returning output that the session cannot record.
 
 ### Restart-safe observation commitments
 

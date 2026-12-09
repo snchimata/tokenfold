@@ -401,6 +401,7 @@ impl Publication {
         policy: &CompressionPolicy,
         report: &mut CompressionReport,
         cancellation: Option<&SdkCancellation>,
+        finalize: Option<&mut dyn FnMut() -> Result<(), &'static str>>,
     ) -> Result<(), &'static str> {
         let expired = || {
             cancellation.is_some_and(SdkCancellation::cancelled)
@@ -422,13 +423,29 @@ impl Publication {
             .collect();
         let strategy =
             RetrievalStrategy::new(json_prune::TRANSFORM_ID, json_prune::TRANSFORM_VERSION);
-        match self.store.store_batch_with_commit_until(
-            &entries,
-            policy.retrieval_max_store_bytes(),
-            Some(&strategy),
-            expired,
-            || cancellation.is_none_or(SdkCancellation::commit),
-        ) {
+        let quota = policy.retrieval_max_store_bytes();
+        let mut late_result = Ok(());
+        let stored = if let Some(finalize) = finalize {
+            self.store.store_batch_with_finalizer_until(
+                &entries,
+                quota,
+                Some(&strategy),
+                expired,
+                || {
+                    late_result = finalize();
+                    late_result.is_ok()
+                },
+            )
+        } else {
+            self.store.store_batch_with_commit_until(
+                &entries,
+                quota,
+                Some(&strategy),
+                expired,
+                || cancellation.is_none_or(SdkCancellation::commit),
+            )
+        };
+        match stored {
             Ok(Some(_)) => {
                 report.retrieval = Some(RetrievalReport {
                     store_namespace: policy.retrieval_namespace.clone(),
@@ -443,7 +460,7 @@ impl Publication {
                 }
                 Ok(())
             }
-            Ok(None) => Err("deadline"),
+            Ok(None) => late_result.and(Err("deadline")),
             Err(_) => Err("store_unavailable"),
         }
     }
@@ -456,6 +473,7 @@ pub fn publish_provider_originals(
     policy: &CompressionPolicy,
     report: &mut CompressionReport,
     start: Instant,
+    finalize: Option<&mut dyn FnMut() -> Result<(), &'static str>>,
 ) -> Result<(), &'static str> {
     if policy.is_preview() {
         return Err("preview");
@@ -468,7 +486,7 @@ pub fn publish_provider_originals(
         store,
         start,
     }
-    .publish(policy, report, None)
+    .publish(policy, report, None, finalize)
 }
 
 fn prepare(
@@ -876,7 +894,7 @@ fn finish_until(
     }
     if rendered.is_some()
         && let Some(publication) = publication
-        && let Err(reason) = publication.publish(&policy, &mut report, cancellation)
+        && let Err(reason) = publication.publish(&policy, &mut report, cancellation, None)
     {
         if cancellation.is_some_and(SdkCancellation::cancelled) {
             return Err(ErrorData::new(Code::Cancelled));

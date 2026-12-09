@@ -255,7 +255,7 @@ impl SessionLedger {
     /// that has never been seen is created here; that is what makes the *next*
     /// request `Trusted`.
     pub fn commit(&self, session_id: Option<&str>, emitted: &[String], now: Instant) {
-        self.commit_inner(session_id, emitted, now, None, None);
+        self.commit_inner(session_id, emitted, now, None, None, false);
     }
 
     // Checks the deadline before publication. Individual filesystem calls are synchronous.
@@ -266,7 +266,24 @@ impl SessionLedger {
         now: Instant,
         expires_with_headroom: &dyn Fn(Duration) -> bool,
     ) -> bool {
-        self.commit_inner(session_id, emitted, now, Some(expires_with_headroom), None)
+        self.commit_inner(
+            session_id,
+            emitted,
+            now,
+            Some(expires_with_headroom),
+            None,
+            false,
+        )
+    }
+
+    pub(crate) fn commit_required_until(
+        &self,
+        session_id: &str,
+        emitted: &[String],
+        now: Instant,
+        deadline: Option<&dyn Fn(Duration) -> bool>,
+    ) -> bool {
+        self.commit_inner(Some(session_id), emitted, now, deadline, None, true)
     }
 
     /// Read a live pin without renewing its lifetime. None is an unavailable read,
@@ -306,7 +323,7 @@ impl SessionLedger {
         now: Instant,
         deadline: Option<&dyn Fn(Duration) -> bool>,
     ) -> bool {
-        self.commit_inner(session_id, emitted, now, deadline, Some(pin))
+        self.commit_inner(session_id, emitted, now, deadline, Some(pin), false)
     }
 
     fn commit_inner(
@@ -316,6 +333,7 @@ impl SessionLedger {
         now: Instant,
         deadline: Option<&dyn Fn(Duration) -> bool>,
         proposal: Option<&ObservationPin>,
+        required: bool,
     ) -> bool {
         let expires_with_headroom = |headroom| deadline.is_some_and(|check| check(headroom));
         let expired = || expires_with_headroom(Duration::ZERO);
@@ -323,7 +341,7 @@ impl SessionLedger {
             return false;
         }
         let Some(id) = session_key(session_id) else {
-            return true;
+            return !required;
         };
         let mut state = if deadline.is_some() {
             let Ok(state) = self.state.try_lock() else {
@@ -345,7 +363,9 @@ impl SessionLedger {
                 oldest = Some((key, time));
             }
         }
-        if state.persistence_failed && proposal.is_some() {
+        if (state.persistence_failed && (proposal.is_some() || required))
+            || (required && (self.max_sessions == 0 || emitted.is_empty()))
+        {
             return false;
         }
         if state.persistence_failed
@@ -381,7 +401,7 @@ impl SessionLedger {
             None
         };
         for content in emitted {
-            if digests.len() >= MAX_COMMITMENTS {
+            if !required && digests.len() >= MAX_COMMITMENTS {
                 break;
             }
             let hash = if deadline.is_some() {
@@ -393,6 +413,9 @@ impl SessionLedger {
                 hex_sha256(content.as_bytes())
             };
             digests.insert(hash);
+            if digests.len() > MAX_COMMITMENTS {
+                return false;
+            }
         }
         if expired() {
             return false;
@@ -412,7 +435,7 @@ impl SessionLedger {
                     state.last_seen.clear();
                     state.pins.clear();
                     state.persistence_failed = true;
-                    return proposal.is_none() && !expired();
+                    return !required && proposal.is_none() && !expired();
                 }
             }
         }

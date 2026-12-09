@@ -294,11 +294,9 @@ pub fn compress_local_in_session(
     );
     let explicit_lossless_provider =
         explicit_provider && compression.fidelity == Some(Fidelity::Lossless);
-    // A session must not commit new marker bytes before their originals are published.
     let explicit_reversible_provider = explicit_provider
         && compression.fidelity == Some(Fidelity::Reversible)
-        && compression.pruning.is_some()
-        && session.is_none();
+        && compression.pruning.is_some();
     if session.is_none()
         && !explicit_lossless_provider
         && !explicit_reversible_provider
@@ -362,13 +360,15 @@ pub fn compress_local_in_session(
     {
         return Ok(output);
     }
-    if explicit_reversible_provider {
+    // A Rust caller with its own hard gate must not publish evidence or session history yet.
+    if explicit_reversible_provider && (session.is_none() || !compression.require_target) {
         return Ok(complete_local_reversible(
             output,
             compression,
             protocol,
             route,
             start,
+            session,
         ));
     }
     let mut receipts = UnitReceipts {
@@ -405,6 +405,7 @@ pub fn compress_local_in_session(
             gemini_model: None,
             sdk: sdk_guards.as_mut(),
             pin: None,
+            deferred_replay: None,
         },
     )?;
     // observe_since already checked the deadline before a successful session
@@ -437,6 +438,7 @@ fn complete_local_reversible(
     protocol: &str,
     route: &'static str,
     start: Instant,
+    session: Option<(&SessionLedger, &str)>,
 ) -> CompressionOutput {
     let mark_bypass = |report: &mut CompressionReport, reason: &str| {
         report.bypass = Some(BypassReport {
@@ -449,6 +451,7 @@ fn complete_local_reversible(
         return output;
     }
     let mode = tokenfold_core::report::SupportMode::Optimize;
+    let mut replay = Vec::new();
     let Ok(prepared) = prepare_provider_request(
         protocol,
         &output.bytes,
@@ -456,7 +459,10 @@ fn complete_local_reversible(
         mode,
         false,
         start,
-        ProviderPreparationKind::Local,
+        ProviderPreparationKind::Local {
+            session,
+            replay: &mut replay,
+        },
     ) else {
         return output;
     };
@@ -480,15 +486,41 @@ fn complete_local_reversible(
         mark_bypass(&mut output.report, "deadline");
         return output;
     }
-    if !prepared.originals.is_empty()
-        && !policy.is_preview()
-        && let Err(reason) = tokenfold_core::sdk::publish_provider_originals(
+    let mut commit = || {
+        let Some((ledger, id)) = session else {
+            return Ok(());
+        };
+        let headroom = |margin| deadline_elapsed_with_headroom(policy, start, margin);
+        if ledger.commit_required_until(
+            id,
+            &replay,
+            Instant::now(),
+            policy
+                .deadline_ms
+                .map(|_| &headroom as &dyn Fn(Duration) -> bool),
+        ) {
+            return Ok(());
+        }
+        Err(if deadline_elapsed(policy, start) {
+            "deadline"
+        } else {
+            "session_unavailable"
+        })
+    };
+    let publication = if policy.is_preview() {
+        Ok(())
+    } else if prepared.originals.is_empty() {
+        commit()
+    } else {
+        tokenfold_core::sdk::publish_provider_originals(
             prepared.originals,
             policy,
             &mut output.report,
             start,
+            session.map(|_| &mut commit as &mut dyn FnMut() -> Result<(), &'static str>),
         )
-    {
+    };
+    if let Err(reason) = publication {
         mark_bypass(&mut output.report, reason);
         return output;
     }
@@ -657,6 +689,7 @@ pub fn compress_observations_in_session_since(
             gemini_model: None,
             sdk: None,
             pin: None,
+            deferred_replay: None,
         },
     )
     .map(|(outcome, _)| outcome)
@@ -771,6 +804,7 @@ pub fn compress_observations_with_pin_since(
             gemini_model: None,
             sdk: None,
             pin: Some((&pin, !new_pin)),
+            deferred_replay: None,
         },
     )?;
     if new_pin
@@ -866,6 +900,7 @@ fn observe_with_receipts(
             gemini_model,
             sdk: None,
             pin: None,
+            deferred_replay: None,
         },
     )?;
     if !outcome.disposition.is_compressed() {
@@ -991,7 +1026,10 @@ struct ForwardingScope<'a> {
 }
 
 enum ProviderPreparationKind<'a> {
-    Local,
+    Local {
+        session: Option<(&'a SessionLedger, &'a str)>,
+        replay: &'a mut Vec<String>,
+    },
     Request,
     Wrapper,
     Forwarding(ForwardingScope<'a>),
@@ -1010,10 +1048,15 @@ fn prepare_provider_request(
     use tokenfold_core::sdk::{ProviderError, ProviderPreparation};
 
     let wrapper = matches!(kind, ProviderPreparationKind::Wrapper);
-    let local = matches!(kind, ProviderPreparationKind::Local);
-    let forwarding = match kind {
-        ProviderPreparationKind::Forwarding(scope) => Some(scope),
-        _ => None,
+    let local = matches!(kind, ProviderPreparationKind::Local { .. });
+    let (forwarding, local_session, deferred_replay) = match kind {
+        ProviderPreparationKind::Forwarding(scope) => (Some(scope), None, None),
+        ProviderPreparationKind::Local { session, replay } => (
+            None,
+            session.map(|(ledger, id)| (ledger, Some(id))),
+            Some(replay),
+        ),
+        _ => (None, None, None),
     };
 
     let (format, model_format, route) = match protocol {
@@ -1254,7 +1297,7 @@ fn prepare_provider_request(
                 min_content_tokens: 0,
             }),
         &unit_policy,
-        forwarding.and_then(|scope| scope.session),
+        local_session.or_else(|| forwarding.and_then(|scope| scope.session)),
         ObservationScope {
             start,
             receipts: &mut receipts,
@@ -1263,6 +1306,7 @@ fn prepare_provider_request(
             gemini_model: None,
             sdk: sdk.as_mut(),
             pin: None,
+            deferred_replay,
         },
     )
     .map_err(|_| ProviderError::Internal)?;
@@ -1445,6 +1489,8 @@ struct ObservationScope<'a, 'policy> {
     sdk: Option<&'a mut SdkTools<'policy>>,
     /// The proposed recipe and whether the session already has that recipe.
     pin: Option<(&'a ObservationPin, bool)>,
+    /// For proposals with a separate evidence store, read back now but commit at publication.
+    deferred_replay: Option<&'a mut Vec<String>>,
 }
 
 fn observe_since(
@@ -1461,6 +1507,7 @@ fn observe_since(
         gemini_model,
         mut sdk,
         pin,
+        deferred_replay,
     }: ObservationScope<'_, '_>,
 ) -> Result<(ObservationOutcome, Option<usize>), TokenFoldError> {
     let (pin, established) =
@@ -1861,7 +1908,9 @@ fn observe_since(
                 if expired() {
                     return Ok(keep(Disposition::Deadline));
                 }
-                if let Some(pin) = pin {
+                if let Some(replay) = deferred_replay {
+                    *replay = contents;
+                } else if let Some(pin) = pin {
                     let headroom =
                         |margin| deadline_elapsed_with_headroom(compression, start, margin);
                     if !ledger.commit_pinned(

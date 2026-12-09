@@ -415,8 +415,47 @@ impl RetrievalStore {
         entries: &[(&[u8], &str, Option<u64>)],
         max_store_bytes: Option<u64>,
         strategy: Option<&RetrievalStrategy>,
+        expired: impl FnMut() -> bool,
+        commit: impl FnOnce() -> bool,
+    ) -> Result<Option<Vec<RetrievalMarker>>, TokenFoldError> {
+        self.store_batch_transaction(
+            entries,
+            max_store_bytes,
+            strategy,
+            expired,
+            commit,
+            None::<fn() -> bool>,
+        )
+    }
+
+    /// Finalize a dependent write only after the originals are staged under the store lock.
+    /// The finalizer must not access the same store. Refusal rolls back this batch.
+    pub(crate) fn store_batch_with_finalizer_until(
+        &self,
+        entries: &[(&[u8], &str, Option<u64>)],
+        max_store_bytes: Option<u64>,
+        strategy: Option<&RetrievalStrategy>,
+        expired: impl FnMut() -> bool,
+        finalize: impl FnOnce() -> bool,
+    ) -> Result<Option<Vec<RetrievalMarker>>, TokenFoldError> {
+        self.store_batch_transaction(
+            entries,
+            max_store_bytes,
+            strategy,
+            expired,
+            || true,
+            Some(finalize),
+        )
+    }
+
+    fn store_batch_transaction(
+        &self,
+        entries: &[(&[u8], &str, Option<u64>)],
+        max_store_bytes: Option<u64>,
+        strategy: Option<&RetrievalStrategy>,
         mut expired: impl FnMut() -> bool,
         commit: impl FnOnce() -> bool,
+        finalize: Option<impl FnOnce() -> bool>,
     ) -> Result<Option<Vec<RetrievalMarker>>, TokenFoldError> {
         if expired() {
             return Ok(None);
@@ -462,7 +501,7 @@ impl RetrievalStore {
                             .is_some_and(|entry| entry.meta.expired_removed_at.is_none())
                     },
                 )?;
-                if expired() || !commit() {
+                if expired() || !commit() || !finalize.is_none_or(|finalize| finalize()) {
                     return Ok(None);
                 }
                 for (bytes, meta, marker) in &prepared {
@@ -502,29 +541,28 @@ impl RetrievalStore {
                     return Ok(None);
                 }
                 let mut published = Vec::new();
-                for (bytes, meta, marker) in &prepared {
-                    match store_filesystem_entry(root, bytes, meta, marker) {
-                        Ok(previous) => published.push((marker, previous)),
-                        Err(error) => {
-                            // Unwind in reverse: the same content key can occur twice in a batch.
-                            for (marker, (previous, had_data)) in published.into_iter().rev() {
-                                let dir = root.join(&marker.namespace);
-                                let path = dir.join(format!("{}.meta.json", marker.hash));
-                                if !had_data {
-                                    std::fs::remove_file(dir.join(format!("{}.bin", marker.hash)))
-                                        .ok();
-                                }
-                                if let Some(previous) = previous {
-                                    if let Ok(temp) = stage_file(&path, &previous) {
-                                        publish_file(&temp, &path).ok();
-                                    }
-                                } else {
-                                    std::fs::remove_file(path).ok();
-                                }
+                let writes = prepared.iter().try_for_each(|(bytes, meta, marker)| {
+                    let previous = store_filesystem_entry(root, bytes, meta, marker)?;
+                    published.push((marker, previous));
+                    Ok::<_, TokenFoldError>(())
+                });
+                if writes.is_err() || !finalize.is_none_or(|finalize| !expired() && finalize()) {
+                    // Unwind in reverse: the same content key can occur twice in a batch.
+                    for (marker, (previous, had_data)) in published.into_iter().rev() {
+                        let dir = root.join(&marker.namespace);
+                        let path = dir.join(format!("{}.meta.json", marker.hash));
+                        if !had_data {
+                            std::fs::remove_file(dir.join(format!("{}.bin", marker.hash))).ok();
+                        }
+                        if let Some(previous) = previous {
+                            if let Ok(temp) = stage_file(&path, &previous) {
+                                publish_file(&temp, &path).ok();
                             }
-                            return Err(error);
+                        } else {
+                            std::fs::remove_file(path).ok();
                         }
                     }
+                    return writes.map(|()| None);
                 }
             }
         }
@@ -2385,6 +2423,72 @@ mod tests {
                 RetrievalOutcome::Found(bytes.to_vec())
             );
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn refused_finalizer_restores_existing_metadata_and_removes_new_entries() {
+        let root = temp_root("refused_finalizer");
+        let store = RetrievalStore::filesystem(&root);
+        let existing = b"already stored";
+        let fresh = b"new original";
+        let marker = store.store(existing, "default", Some(60)).unwrap();
+        let metadata = root
+            .join("default")
+            .join(format!("{}.meta.json", marker.hash));
+        let before = std::fs::read(&metadata).unwrap();
+        let batch = [
+            (existing.as_slice(), "default", Some(3600)),
+            (fresh.as_slice(), "default", Some(3600)),
+            (fresh.as_slice(), "default", Some(3600)),
+        ];
+        let fresh_data = root
+            .join("default")
+            .join(format!("{}.bin", hex_sha256(fresh)));
+        assert!(
+            store
+                .store_batch_with_finalizer_until(
+                    &batch,
+                    None,
+                    None,
+                    || false,
+                    || {
+                        assert!(
+                            fresh_data.is_file(),
+                            "finalized before the original was written"
+                        );
+                        false
+                    }
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(std::fs::read(&metadata).unwrap(), before);
+        assert_eq!(
+            store.retrieve(&marker.hash, "default"),
+            RetrievalOutcome::Found(existing.to_vec())
+        );
+        assert!(!fresh_data.exists());
+        assert_eq!(
+            store.retrieve(&hex_sha256(fresh), "default"),
+            RetrievalOutcome::Missing
+        );
+
+        // A failed physical write must not commit the dependent ledger.
+        std::fs::create_dir(fresh_data.with_extension("meta.json")).unwrap();
+        assert!(
+            store
+                .store_batch_with_finalizer_until(
+                    &batch,
+                    None,
+                    None,
+                    || false,
+                    || { panic!("finalized an unwritable row") }
+                )
+                .is_err()
+        );
+        assert_eq!(std::fs::read(metadata).unwrap(), before);
+        assert!(!fresh_data.exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 

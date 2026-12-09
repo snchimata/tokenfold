@@ -2112,6 +2112,101 @@ fn reversible_provider_inputs(
 }
 
 #[test]
+fn explicit_local_reversible_session_keeps_verified_history_across_restart() {
+    use serde_json::{Value, json};
+    let root = unique_temp_path("durable-reversible-local-session");
+    let ledger = root.join("ledger.json");
+    let store = root.join("retrieve");
+    let options = [
+        "--workers",
+        "1",
+        "--observation-ledger-path",
+        ledger.to_str().unwrap(),
+        "--retrieval-store-path",
+        store.to_str().unwrap(),
+    ];
+    let rows = reversible_tool_rows();
+    let [(_, unit_path, _, chat), ..] = reversible_provider_inputs(&rows);
+    let mut chat: Value = serde_json::from_str(&chat).unwrap();
+    let pretty = serde_json::to_string_pretty(&rows).unwrap();
+    *chat.pointer_mut(unit_path).unwrap() = json!(pretty);
+    chat["tools"] = json!([serde_json::from_str::<Value>(
+        &tokenfold_adapters::sdk::retrieve_tool_json("openai_chat").unwrap(),
+    )
+    .unwrap()]);
+    let post = |proxy: &ProxyProcess, content: &str, ratio: f64| -> Value {
+        let body = json!({"content":content,"format":"openai_json","fidelity":"reversible",
+                         "keep_ratio":ratio,"session_id":"local-reversible-replay"});
+        let response = ureq::post(proxy.url("/v1/compress"))
+            .header("Content-Type", "application/json")
+            .header("X-TokenFold-Store-Originals", "true")
+            .header("X-TokenFold-Retrieve-Store", "sdk")
+            .send(body.to_string().as_bytes())
+            .unwrap();
+        serde_json::from_str(&body_text(response)).unwrap()
+    };
+    let first = ProxyProcess::start("http://127.0.0.1:1", &options);
+    let initial = post(&first, &chat.to_string(), 1.0);
+    let wire = initial["content"].as_str().unwrap();
+    let mut next: Value = serde_json::from_str(wire).unwrap();
+    let frozen = next
+        .pointer(unit_path)
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(frozen.len() < pretty.len());
+    assert_eq!(frozen, rows.to_string());
+    let snapshot = std::fs::read_to_string(&ledger).unwrap();
+    assert!(!snapshot.contains("local-reversible-replay") && !snapshot.contains("$tf_ref"));
+    assert!(
+        snapshot.contains(&tokenfold_core::retrieval_store::hex_sha256(
+            frozen.as_bytes()
+        ))
+    );
+    drop(first);
+
+    let second = ProxyProcess::start("http://127.0.0.1:1", &options);
+    let replay = post(&second, wire, 0.4);
+    assert_eq!(replay["content"], wire);
+    assert!(replay["report"]["retrieval"].is_null());
+    assert_eq!(std::fs::read_to_string(&ledger).unwrap(), snapshot);
+    let mut new_rows = rows;
+    new_rows["rows"][0]["id"] = json!(9001);
+    next["messages"].as_array_mut().unwrap().extend([
+        json!({"role":"assistant","tool_calls":[{"id":"queue-next","type":"function",
+               "function":{"name":"queue","arguments":"{}"}}]}),
+        json!({"role":"tool","tool_call_id":"queue-next","content":new_rows.to_string()}),
+    ]);
+    let next = post(&second, &next.to_string(), 0.4);
+    let edited_wire = next["content"].as_str().unwrap();
+    let parsed: Value = serde_json::from_str(edited_wire).unwrap();
+    assert_eq!(parsed.pointer(unit_path).unwrap(), &frozen);
+    let fresh = parsed["messages"][4]["content"].as_str().unwrap();
+    assert!(fresh.contains("$tf_ref"));
+    assert!(
+        next["report"]["retrieval"]["marker_count"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    let snapshot = std::fs::read_to_string(&ledger).unwrap();
+    assert!(
+        snapshot.contains(&tokenfold_core::retrieval_store::hex_sha256(
+            fresh.as_bytes()
+        ))
+    );
+    drop(second);
+    let third = ProxyProcess::start("http://127.0.0.1:1", &options);
+    let replay = post(&third, edited_wire, 0.6);
+    assert_eq!(replay["content"], edited_wire);
+    assert!(replay["report"]["retrieval"].is_null());
+    assert_eq!(std::fs::read_to_string(&ledger).unwrap(), snapshot);
+    drop(third);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn local_provider_session_replays_verified_output_after_restart() {
     use serde_json::{Value, json};
 
