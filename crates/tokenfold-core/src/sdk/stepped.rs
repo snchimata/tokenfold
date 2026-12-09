@@ -9,7 +9,8 @@ use crate::fit::{AccountingScope, CountBasis, TokenCount};
 use crate::report::{SdkAccounting, SupportMode, TransformStatus};
 
 use super::{
-    Code, Draft, ErrorData, ProviderAdapter, baseline_receipt, client::PreparationActivity,
+    Code, Draft, ErrorData, ProviderAdapter, SdkCancellation, baseline_receipt,
+    client::PreparationActivity,
 };
 
 const PROTOCOL: &str = "InvalidSdkStep";
@@ -173,6 +174,14 @@ impl PrepareSession {
     }
 
     pub fn finish(&mut self) -> Result<String, &'static str> {
+        self.finish_with_cancellation(None)
+    }
+
+    #[doc(hidden)]
+    pub fn finish_with_cancellation(
+        &mut self,
+        cancellation: Option<&SdkCancellation>,
+    ) -> Result<String, &'static str> {
         let Phase::Done(before, after) = self.phase else {
             return Err(PROTOCOL);
         };
@@ -235,8 +244,14 @@ impl PrepareSession {
                 require_target: draft.policy.require_target,
                 would_save,
             });
-            super::finish(draft)
+            super::finish_until(draft, cancellation)
         });
+        if cancellation.is_some_and(|cancel| !cancel.commit()) {
+            return super::serialize_reply(Err::<super::Decision, _>(ErrorData::new(
+                Code::Cancelled,
+            )))
+            .map_err(|_| PROTOCOL);
+        }
         if let Some(activity) = &self.activity {
             activity.record(&result);
         }

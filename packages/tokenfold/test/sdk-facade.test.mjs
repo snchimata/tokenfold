@@ -8,6 +8,163 @@ import * as sdk from '../dist/sdk.js';
 import { native } from '../dist/native.js';
 import { InputError, Tokenfold, UnavailableError, prepare } from '../dist/sdk.js';
 
+test('custom async counter accounts for exact original and candidate payloads', async () => {
+  const seen = [];
+  const counter = Object.assign(async action => {
+    assert.ok(Object.isFrozen(action));
+    seen.push(action);
+    return [action.purpose === 'original' ? 12 : 4, 'exact'];
+  }, { id: 'fixture-counter' });
+  const text = '{ "items" : [ 1, 2, 3 ] }';
+  const body = { model: 'gpt-4o', messages: [
+    { role: 'assistant', tool_calls: [{ id: 'call-1', type: 'function', function: { name: 'lookup', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'call-1', content: text },
+  ] };
+  const tf = new Tokenfold({ counter, targetTokens: 5, requireTarget: true });
+  try {
+    const a = await tf.prepare(text);
+    const b = await tf.prepareRequest(body, { protocol: 'openai_chat' });
+    assert.equal(a.output, '{"items":[1,2,3]}');
+    assert.equal(b.output.messages[1].content, a.output);
+    assert.equal(b.output.messages[0], body.messages[0]);
+    assert.deepEqual(seen.map(({scope, purpose}) => [scope, purpose]), [
+      ['rendered_text', 'original'], ['rendered_text', 'candidate'],
+      ['provider_request', 'original'], ['provider_request', 'candidate'],
+    ]);
+    assert.deepEqual(JSON.parse(seen[2].payload), body);
+    assert.deepEqual(JSON.parse(seen[3].payload), b.output);
+    for (const d of [a, b]) {
+      assert.deepEqual([d.tokens_before, d.tokens_after, d.saved, d.budget_status], [12, 4, 8, 'met']);
+      assert.equal(d.receipt.sdk_accounting.counter_id, 'fixture-counter');
+    }
+    await tf.prepare('builtin', { counter: null, targetTokens: 100 });
+    assert.equal(seen.length, 4);
+  } finally { tf.close(); }
+});
+
+test('custom counter errors, invalid counts and estimates cannot prove a hard target', async () => {
+  const tf = new Tokenfold();
+  try {
+    for (const counter of [async () => { throw Error('private hook exception'); },
+      () => [1, 'estimated'], () => [true, 'exact']]) {
+      await assert.rejects(tf.prepare('plain text', { counter, targetTokens: 1, requireTarget: true }),
+        error => error instanceof sdk.BudgetError && error.code === 'unknown' &&
+          !!error.receipt && !error.message.includes('private hook exception'));
+    }
+    assert.equal(tf.stats().hook_errors, 2);
+  } finally { tf.close(); }
+});
+
+test('abort while a custom counter awaits prevents another callback and a decision', { timeout: 7000 }, async () => {
+  const abort = new AbortController();
+  const reason = { label: 'cancel during counter' };
+  const { promise: began, resolve: admitted } = Promise.withResolvers();
+  const { promise: blocked, resolve: release } = Promise.withResolvers();
+  let calls = 0;
+  const receipts = [];
+  const tf = new Tokenfold({ onReceipt: receipt => receipts.push(receipt) });
+  try {
+    const pending = tf.prepare('{ "items" : [ 1, 2, 3 ] }', { signal: abort.signal, async counter() {
+      calls++;
+      admitted();
+      return blocked;
+    } });
+    const rejected = assert.rejects(pending, value => value === reason);
+    await Promise.race([began, rejected]);
+    abort.abort(reason);
+    await rejected;
+    release([12, 'exact']);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls, 1);
+    assert.deepEqual(receipts, []);
+    assert.equal(tf.stats().calls, 0);
+  } finally { release([12, 'exact']); tf.close(); }
+});
+
+test('stepped reversible finish cannot publish originals after a winning abort', { timeout: 7000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tokenfold-custom-counter-abort-'));
+  const tf = new Tokenfold({ store: true, dataDir });
+  const abort = new AbortController();
+  const reason = new Error('fixture aborted before publication');
+  const { promise: parked, resolve: reachedFinish } = Promise.withResolvers();
+  const { promise: gate, resolve: releaseFinish } = Promise.withResolvers();
+  const proto = native()._SdkClient.prototype;
+  const original = proto.beginPrepare;
+  let finishing;
+  proto.beginPrepare = async function (...args) {
+    const real = await original.apply(this, args);
+    return {
+      action: () => real.action(), step: wire => real.step(wire),
+      finish: token => {
+        finishing = gate.then(() => real.finish(token));
+        reachedFinish();
+        return finishing;
+      },
+    };
+  };
+  try {
+    const rows = Array.from({ length: 28 }, (_, id) => ({ id, note: 'bounded fixture words, '.repeat(28) }));
+    const patterns = [];
+    const pending = tf.prepare(rows, { fidelity: 'reversible', policy: { keepRatio: 0.35, deadlineMs: 5000 },
+      signal: abort.signal, counter(action) {
+        patterns.push(action.payload.includes('$tf_ref'));
+        return [action.purpose === 'original' ? 1000 : 40, 'exact'];
+      } });
+    const rejected = assert.rejects(pending, value => value === reason);
+    await Promise.race([parked, rejected]);
+    assert.deepEqual(patterns, [false, true]);
+    abort.abort(reason);
+    await rejected;
+    releaseFinish();
+    assert.equal(JSON.parse(await finishing).error.code, 'cancelled');
+    assert.ok(!readdirSync(dataDir, { recursive: true }).some(name => name.endsWith('.bin')));
+    assert.equal(tf.stats().calls, 0);
+  } finally {
+    releaseFinish();
+    proto.beginPrepare = original;
+    tf.close();
+    await finishing?.catch(() => {});
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('a counter failure does not change stats when its native decision is cancelled', { timeout: 7000 }, async () => {
+  const tf = new Tokenfold();
+  const abort = new AbortController();
+  const reason = { label: 'discard the pending decision' };
+  const { promise: parked, resolve: reachedFinish } = Promise.withResolvers();
+  const { promise: gate, resolve: releaseFinish } = Promise.withResolvers();
+  const proto = native()._SdkClient.prototype;
+  const original = proto.beginPrepare;
+  let finishing;
+  proto.beginPrepare = async function (...args) {
+    const real = await original.apply(this, args);
+    return {
+      action: () => real.action(), step: wire => real.step(wire),
+      finish: token => {
+        finishing = gate.then(() => real.finish(token));
+        reachedFinish();
+        return finishing;
+      },
+    };
+  };
+  try {
+    const pending = tf.prepare('text', { signal: abort.signal, counter() { throw Error('private failure'); } });
+    const rejected = assert.rejects(pending, value => value === reason);
+    await Promise.race([parked, rejected]);
+    abort.abort(reason);
+    await rejected;
+    releaseFinish();
+    assert.equal(JSON.parse(await finishing).error.code, 'cancelled');
+    assert.deepEqual([tf.stats().calls, tf.stats().hook_errors], [0, 0]);
+  } finally {
+    releaseFinish();
+    proto.beginPrepare = original;
+    tf.close();
+    await finishing?.catch(() => {});
+  }
+});
+
 test('typed facade distinguishes text, data, and explicit requests', async () => {
   assert.equal(Object.hasOwn(root, 'prepare'), false); // switched only at paired cutover
   const source = '{ "rows" : [ 1, 2 ] }';

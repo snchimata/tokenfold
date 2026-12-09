@@ -13,8 +13,9 @@ from typing import Generic, Literal, TypedDict, TypeVar, Unpack, cast
 from uuid import uuid4
 
 from . import _native
+from .accounting import TokenCount
 from .errors import InvalidInputError
-from .types import JsonValue, _json
+from .types import AccountingScope, CountBasis, JsonValue, _json
 
 Mode = Literal["optimize", "observe", "passthrough"]
 Fidelity = Literal["lossless", "reversible"]
@@ -22,6 +23,16 @@ Protocol = Literal["openai_chat", "openai_responses", "anthropic_messages"]
 RETRIEVE_TOOL_NAME = "tokenfold_retrieve"
 T = TypeVar("T")
 ReceiptHook = Callable[[Mapping[str, object]], None]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class CountInput:
+    payload: str
+    scope: AccountingScope
+    purpose: Literal["original", "candidate"]
+
+
+CounterHook = Callable[[CountInput], tuple[int | None, CountBasis]]
 
 
 class Policy(TypedDict, total=False):
@@ -35,6 +46,7 @@ class _ReceiptOptions(TypedDict, total=False):
 
 
 class RequestOptions(_ReceiptOptions, total=False):
+    counter: CounterHook | None
     mode: Mode
     fidelity: Fidelity
     representation: Literal["json", "folded"]
@@ -147,6 +159,25 @@ def _receipt_hook(hook: ReceiptHook | None) -> ReceiptHook | None:
     return hook
 
 
+def _counter_hook(counter: CounterHook | None) -> CounterHook | None:
+    if counter is not None and (not callable(counter) or iscoroutinefunction(counter)):
+        raise InputError("bad_option", "counter must be a synchronous callable or None")
+    return counter
+
+
+def _counter_id(counter: CounterHook) -> str:
+    try:
+        value = getattr(counter, "id", None)
+        if value is None:
+            value = getattr(counter, "__qualname__", type(counter).__qualname__)
+        if type(value) is str:
+            value.encode("utf-8")
+            return value
+    except Exception:
+        pass
+    raise InputError("bad_option", "invalid counter id")
+
+
 def _freeze_receipt(value):
     if isinstance(value, dict):
         return MappingProxyType({key: _freeze_receipt(item) for key, item in value.items()})
@@ -179,6 +210,7 @@ class Tokenfold:
     def __init__(self, *, store: bool = False, namespace: str | None = None,
                  data_dir: str | None = None, **defaults: Unpack[PrepareOptions]) -> None:
         self._on_receipt = _receipt_hook(defaults.pop("on_receipt", None))
+        self._counter = _counter_hook(defaults.pop("counter", None))
         config = _wire({"store": store, "namespace": namespace, "data_dir": data_dir,
                         "defaults": defaults}, "bad_option")
         try:
@@ -193,20 +225,54 @@ class Tokenfold:
 
     def prepare(self, value: JsonValue, **options: Unpack[PrepareOptions]) -> Decision[str]:
         hook = _receipt_hook(options.pop("on_receipt", self._on_receipt))
+        counter = _counter_hook(options.pop("counter", self._counter))
         kind, field = ("text", "text") if isinstance(value, str) else ("json", "value")
         source = _wire(value, path_errors=True)
         opts = _wire(options, "bad_option")
         wire = f'{{"input":{{"kind":"{kind}","{field}":{source}}},"options":{opts}}}'
-        return Decision(**self._completed_reply(self._client.prepare_json(wire), hook))
+        result = self._prepare(wire, False, counter)
+        return Decision(**self._completed_reply(result, hook))
 
     def prepare_request(self, body: T, *, protocol: Protocol,
                         **options: Unpack[RequestOptions]) -> Decision[T]:
         hook = _receipt_hook(options.pop("on_receipt", self._on_receipt))
+        counter = _counter_hook(options.pop("counter", self._counter))
         source = _wire(body)
         wire = _wire({"request": source, "protocol": protocol, "options": options}, "bad_option")
-        result = self._completed_reply(self._client.prepare_request_json(wire), hook)
+        result = self._completed_reply(self._prepare(wire, True, counter), hook)
         result["output"] = _reuse(body, json.loads(result["output"])) if result["changed"] else body
         return cast(Decision[T], Decision(**result))
+
+    def _prepare(self, wire: str, request: bool, counter: CounterHook | None) -> str:
+        if counter is None:
+            return (self._client.prepare_request_json if request else self._client.prepare_json)(wire)
+        counter_id = _counter_id(counter)
+        try:
+            session = self._client.begin_prepare(wire, counter_id, request)
+        except InvalidInputError:
+            raise InputError("bad_option", "invalid counter id") from None
+        action = json.loads(session.action())
+        hook_errors = 0
+        while action["action"] == "count":
+            try:
+                if _counter_id(counter) != counter_id:
+                    raise ValueError()
+                raw = cast(Callable[[CountInput], object], counter)(
+                    CountInput(action["payload"], action["scope"], action["purpose"]))
+                if iscoroutine(raw):
+                    raw.close()
+                if type(raw) is not tuple or len(raw) != 2 or type(raw[1]) is not str or _counter_id(counter) != counter_id:
+                    raise ValueError()
+                count = TokenCount(*raw)
+            except Exception:
+                hook_errors += 1
+                count = TokenCount(None, "unavailable")
+            action = json.loads(session.step(json.dumps({"candidate_id": action["candidate_id"],
+                "counter_id": counter_id, "tokens": count.tokens, "basis": count.basis})))
+        result = session.finish()
+        if hook_errors:
+            self._count_hook_error(hook_errors)
+        return result
 
     def restore(self, text_or_ref: str, *, query: str | None = None) -> str:
         wire = _wire({"text": text_or_ref, "query": query})
@@ -237,8 +303,11 @@ class Tokenfold:
             result.close()
         except (Exception, CancelledError):
             pass
+        self._count_hook_error()
+
+    def _count_hook_error(self, count: int = 1) -> None:
         with self._wrap_lock:
-            self._hook_errors += 1
+            self._hook_errors += count
 
     def _completed_reply(self, wire: str, hook: ReceiptHook | None):
         try:

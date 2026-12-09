@@ -1,15 +1,24 @@
 import { randomUUID } from 'node:crypto';
 import { addAbortListener } from 'node:events';
 import { types as nodeTypes } from 'node:util';
-import { native, type NativeSdkClient } from './native.js';
+import { native, type NativeCancellation, type NativeSdkClient } from './native.js';
 import { InvalidInputError } from './errors.js';
-import { freeze, json, type JsonObject, type JsonValue } from './types.js';
+import { freeze, json, tokenCount, type AccountingScope, type CountBasis, type JsonObject, type JsonValue, type TokenCount } from './types.js';
 
 type Mode = 'optimize' | 'observe' | 'passthrough';
 type Fidelity = 'lossless' | 'reversible';
 export type Protocol = 'openai_chat' | 'openai_responses' | 'anthropic_messages';
 export const RETRIEVE_TOOL_NAME = 'tokenfold_retrieve';
 export type ReceiptHook = (receipt: JsonObject & { readonly request_id: string }) => void;
+export interface CountInput {
+  readonly payload: string;
+  readonly scope: AccountingScope;
+  readonly purpose: 'original' | 'candidate';
+}
+type CountReply = readonly [number | null, CountBasis];
+export type CounterHook = ((input: CountInput) => CountReply | Promise<CountReply>) & { readonly id?: string };
+type CountAction = { action: 'done' } | (CountInput & { action: 'count'; candidate_id: number });
+interface CountedReply { wire: string; hookErrors: number }
 export interface Policy {
   deadlineMs?: number;
   keepRatio?: number;
@@ -26,6 +35,7 @@ export interface PrepareOptions {
   policy?: Policy;
   format?: 'auto' | 'json' | 'text';
   onReceipt?: ReceiptHook | null;
+  counter?: CounterHook | null;
   signal?: AbortSignal;
 }
 export interface RequestOptions extends Omit<PrepareOptions, 'format'> { protocol: Protocol }
@@ -117,14 +127,22 @@ function optionObject(value: unknown): Record<string, unknown> {
   }
   return snapshot as Record<string, unknown>;
 }
-function splitOptions(value: PrepareOptions, inherited: ReceiptHook | null = null, allowSignal = true) {
+function splitOptions(value: PrepareOptions, inherited: ReceiptHook | null = null,
+                      inheritedCounter: CounterHook | null = null, allowSignal = true) {
   if (nodeTypes.isProxy(value)) throw new InputError('bad_option', 'invalid SDK options');
   const hookSlot = value && Object.getOwnPropertyDescriptor(value, 'onReceipt');
   const signalSlot = value && Object.getOwnPropertyDescriptor(value, 'signal');
-  if (!hookSlot && !signalSlot) return { options: optionObject(value), hook: inherited, signal: undefined };
+  const counterSlot = value && Object.getOwnPropertyDescriptor(value, 'counter');
+  if (!hookSlot && !signalSlot && !counterSlot) {
+    return { options: optionObject(value), hook: inherited, counter: inheritedCounter, signal: undefined };
+  }
   if (hookSlot && (!hookSlot.enumerable || !('value' in hookSlot) ||
       (hookSlot.value !== null && typeof hookSlot.value !== 'function'))) {
     throw new InputError('bad_option', 'onReceipt must be a callable or null');
+  }
+  if (counterSlot && (!counterSlot.enumerable || !('value' in counterSlot) ||
+      (counterSlot.value !== null && typeof counterSlot.value !== 'function'))) {
+    throw new InputError('bad_option', 'counter must be a callable or null');
   }
   const signal = signalSlot?.value as AbortSignal | undefined;
   if (signalSlot) {
@@ -136,9 +154,19 @@ function splitOptions(value: PrepareOptions, inherited: ReceiptHook | null = nul
   const descriptors = Object.getOwnPropertyDescriptors(value);
   delete descriptors.onReceipt;
   delete descriptors.signal;
+  delete descriptors.counter;
   const options = optionObject(Object.create(Object.getPrototypeOf(value), descriptors));
   const hook = hookSlot ? hookSlot.value as ReceiptHook | null : inherited;
-  return { options, hook, signal };
+  const counter = counterSlot ? counterSlot.value as CounterHook | null : inheritedCounter;
+  return { options, hook, counter, signal };
+}
+
+function counterIdentity(counter: CounterHook): string {
+  try {
+    const id = counter.id ?? (counter.name || 'anonymous');
+    if (typeof id === 'string' && id.isWellFormed()) return id;
+  } catch { /* Hook properties are user code. */ }
+  throw new InputError('bad_option', 'invalid counter id');
 }
 function rename(options: Record<string, unknown>, names: Record<string, string>) {
   return Object.fromEntries(Object.entries(options).map(([key, value]) => {
@@ -192,11 +220,13 @@ function decision<T>(fields: Decision<T>): Decision<T> {
 export class Tokenfold {
   readonly #client: NativeSdkClient;
   readonly #onReceipt: ReceiptHook | null;
+  readonly #counter: CounterHook | null;
   #hookErrors = 0;
 
   constructor(options: ClientOptions = {}) {
-    const { options: { store = false, namespace, dataDir, ...defaults }, hook } = splitOptions(options, null, false);
+    const { options: { store = false, namespace, dataDir, ...defaults }, hook, counter } = splitOptions(options, null, null, false);
     this.#onReceipt = hook;
+    this.#counter = counter;
     const config = JSON.stringify({ store, namespace, data_dir: dataDir, defaults: nativeOptions(defaults) });
     const Client = native()._SdkClient;
     try { this.#client = new Client(config); }
@@ -210,27 +240,35 @@ export class Tokenfold {
   }
 
   async prepare(value: JsonValue, options: PrepareOptions = {}): Promise<Decision<string>> {
-    const { options: settings, hook, signal } = splitOptions(options, this.#onReceipt);
+    const { options: settings, hook, counter, signal } = splitOptions(options, this.#onReceipt, this.#counter);
     if (signal) throwIfAborted.call(signal);
     const source = wire(value, 'not_json', true);
     const input = typeof value === 'string' ? `{"kind":"text","text":${source}}` : `{"kind":"json","value":${source}}`;
     const opts = JSON.stringify(nativeOptions(settings));
-    return decision(await this.#prepare('prepareJson', `{"input":${input},"options":${opts}}`, hook, signal));
+    return decision(await this.#prepare('prepareJson', `{"input":${input},"options":${opts}}`, hook, counter, signal));
   }
 
   async prepareRequest<B extends object>(body: B, options: RequestOptions): Promise<Decision<B>> {
-    const { options: { protocol, ...rest }, hook, signal } = splitOptions(options, this.#onReceipt);
+    const { options: { protocol, ...rest }, hook, counter, signal } = splitOptions(options, this.#onReceipt, this.#counter);
     if (signal) throwIfAborted.call(signal);
     const request = wire(body);
     const input = JSON.stringify({ request, protocol, options: nativeOptions(rest) });
-    const fields = await this.#prepare('prepareRequestJson', input, hook, signal);
+    const fields = await this.#prepare('prepareRequestJson', input, hook, counter, signal);
     const output = fields.changed ? reuse(body, JSON.parse(fields.output)) as B : body;
     return decision({ ...fields, output });
   }
 
   async #prepare(method: 'prepareJson' | 'prepareRequestJson', wire: string, hook: ReceiptHook | null,
-                 signal?: AbortSignal): Promise<Decision<string>> {
-    if (!signal) return this.#completedReply(await this.#client[method](wire), hook);
+                 counter: CounterHook | null, signal?: AbortSignal): Promise<Decision<string>> {
+    const run = (cancel?: NativeCancellation) => counter
+      ? this.#countedPrepare(wire, method === 'prepareRequestJson', counter, cancel, signal)
+      : this.#client[method](wire, cancel);
+    const complete = (result: string | CountedReply) => {
+      if (typeof result === 'string') return this.#completedReply(result, hook, signal);
+      this.#hookErrors += result.hookErrors;
+      return this.#completedReply(result.wire, hook, signal);
+    };
+    if (!signal) return complete(await run());
     throwIfAborted.call(signal);
     const cancel = new (native().NativeCancellation)();
     const stopped = Promise.withResolvers<never>();
@@ -239,9 +277,43 @@ export class Tokenfold {
     });
     try {
       // Only native can say that cancellation won before an irreversible publication.
-      const result = await Promise.race([this.#client[method](wire, cancel), stopped.promise]);
-      return this.#completedReply(result, hook, signal);
+      const result = await Promise.race([run(cancel), stopped.promise]);
+      return complete(result);
     } finally { subscription[Symbol.dispose](); }
+  }
+
+  async #countedPrepare(wire: string, request: boolean, counter: CounterHook, cancel?: NativeCancellation,
+                        signal?: AbortSignal): Promise<CountedReply> {
+    const counter_id = counterIdentity(counter);
+    if (signal) throwIfAborted.call(signal);
+    const session = await this.#client.beginPrepare(wire, counter_id, request).catch(() => {
+      throw new InputError('bad_option', 'invalid counter id');
+    });
+    if (signal) throwIfAborted.call(signal);
+    let action = JSON.parse(await session.action()) as CountAction;
+    let hookErrors = 0;
+    while (action.action === 'count') {
+      if (signal) throwIfAborted.call(signal);
+      let count: TokenCount;
+      try {
+        if (counterIdentity(counter) !== counter_id) throw Error();
+        if (signal) throwIfAborted.call(signal);
+        const raw = await counter(Object.freeze({ payload: action.payload, scope: action.scope, purpose: action.purpose }));
+        if (signal) throwIfAborted.call(signal);
+        if (!Array.isArray(raw) || nodeTypes.isProxy(raw) || raw.length !== 2 || counterIdentity(counter) !== counter_id) {
+          throw Error();
+        }
+        count = tokenCount({ tokens: raw[0], basis: raw[1] });
+      } catch {
+        if (signal) throwIfAborted.call(signal);
+        hookErrors++;
+        count = { tokens: null, basis: 'unavailable' };
+      }
+      if (signal) throwIfAborted.call(signal);
+      action = JSON.parse(await session.step(JSON.stringify({ candidate_id: action.candidate_id, counter_id, ...count }))) as CountAction;
+    }
+    if (signal) throwIfAborted.call(signal);
+    return { wire: await session.finish(cancel), hookErrors };
   }
 
   #completedReply(wire: string, hook: ReceiptHook | null, signal?: AbortSignal): Decision<string> {

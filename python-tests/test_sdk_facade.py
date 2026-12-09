@@ -10,6 +10,55 @@ from tokenfold._sdk import BudgetError, InputError, Tokenfold, UnavailableError,
 
 
 class TestSdkFacade(unittest.TestCase):
+    def test_custom_counter_drives_standalone_and_full_request_decisions(self):
+        seen = []
+
+        def count(action):
+            seen.append((action.scope, action.purpose, action.payload))
+            return (12 if action.purpose == "original" else 4, "exact")
+
+        count.id = "fixture-counter"
+        text = '{ "items" : [ 1, 2, 3 ] }'
+        body = {"model": "gpt-4o", "messages": [
+            {"role": "assistant", "tool_calls": [{"id": "call-1", "type": "function",
+                                                   "function": {"name": "lookup", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "call-1", "content": text},
+        ]}
+        with Tokenfold(counter=count, target_tokens=5, require_target=True) as tf:
+            a = tf.prepare(text)
+            b = tf.prepare_request(body, protocol="openai_chat")
+            self.assertEqual(a.output, '{"items":[1,2,3]}')
+            self.assertEqual(b.output["messages"][1]["content"], a.output)
+            self.assertIs(b.output["messages"][0], body["messages"][0])
+            self.assertEqual([(scope, purpose) for scope, purpose, _ in seen], [
+                ("rendered_text", "original"), ("rendered_text", "candidate"),
+                ("provider_request", "original"), ("provider_request", "candidate"),
+            ])
+            self.assertEqual(json.loads(seen[2][2]), body)
+            self.assertEqual(json.loads(seen[3][2]), b.output)
+            for result in (a, b):
+                self.assertEqual((result.tokens_before, result.tokens_after, result.saved, result.budget_status),
+                                 (12, 4, 8, "met"))
+                self.assertEqual(result.receipt["sdk_accounting"]["counter_id"], "fixture-counter")
+            tf.prepare("ignored", counter=None, target_tokens=100)
+            self.assertEqual(len(seen), 4)
+
+    def test_custom_counter_failure_and_estimates_never_satisfy_a_hard_target(self):
+        def fails(_):
+            raise ValueError("private hook exception")
+
+        with Tokenfold() as tf:
+            for counter in (fails, lambda _: (1, "estimated"), lambda _: (True, "exact")):
+                with self.subTest(counter=counter):
+                    with self.assertRaises(BudgetError) as failure:
+                        tf.prepare("plain text", target_tokens=1, require_target=True, counter=counter)
+                    self.assertEqual(failure.exception.code, "unknown")
+                    self.assertNotIn("private hook exception", str(failure.exception))
+                    self.assertIsNotNone(failure.exception.receipt)
+            self.assertEqual(tf.stats().hook_errors, 2)
+            with self.assertRaises(InputError):
+                tf.wrap(object(), counter=fails)
+
     def test_distinguishes_text_data_and_explicit_requests(self):
         self.assertFalse(hasattr(tokenfold, "prepare"))  # switched only at paired cutover
         source = '{ "rows" : [ 1, 2 ] }'

@@ -19,9 +19,15 @@ export interface NativeClient {
 export interface NativeSdkClient {
   prepareJson(wire: string, cancellation?: NativeCancellation): Promise<string>;
   prepareRequestJson(wire: string, cancellation?: NativeCancellation): Promise<string>;
+  beginPrepare(wire: string, counterId: string, request: boolean): Promise<NativeSdkPreparation>;
   restoreJson(wire: string): Promise<string>;
   statsJson(): string;
   close(): void;
+}
+interface NativeSdkPreparation {
+  action(): Promise<string>;
+  step(reply: string): Promise<string>;
+  finish(cancellation?: NativeCancellation): Promise<string>;
 }
 interface Addon {
   version(): string;

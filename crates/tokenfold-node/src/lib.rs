@@ -238,15 +238,18 @@ impl SdkPreparation {
         ))
     }
     #[napi]
-    pub fn finish(&self) -> AsyncTask<SdkCountTask> {
-        AsyncTask::new(SdkCountTask(Arc::clone(&self.0), SdkCountOperation::Finish))
+    pub fn finish(&self, cancel: Option<&NativeCancellation>) -> AsyncTask<SdkCountTask> {
+        AsyncTask::new(SdkCountTask(
+            Arc::clone(&self.0),
+            SdkCountOperation::Finish(cancel.map(|cancel| Arc::clone(&cancel.inner))),
+        ))
     }
 }
 
 enum SdkCountOperation {
     Action,
     Step(String),
-    Finish,
+    Finish(Option<Arc<Cancel>>),
 }
 pub struct SdkCountTask(
     Arc<Mutex<tokenfold_adapters::sdk::PrepareSession>>,
@@ -261,7 +264,9 @@ impl Task for SdkCountTask {
         match &self.1 {
             SdkCountOperation::Action => session.action(),
             SdkCountOperation::Step(reply) => session.step(reply),
-            SdkCountOperation::Finish => session.finish(),
+            SdkCountOperation::Finish(cancel) => {
+                session.finish_with_cancellation(cancel.as_ref().map(|cancel| &cancel.sdk))
+            }
         }
         .map_err(error)
     }
