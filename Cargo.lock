@@ -2050,6 +2050,7 @@ version = "0.6.2"
 dependencies = [
  "chunked_transfer",
  "ctrlc",
+ "httpdate",
  "rcgen",
  "rustls",
  "rustls-native-certs",

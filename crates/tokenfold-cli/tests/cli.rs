@@ -3390,6 +3390,7 @@ fn config_show_reports_proxy_value_sources_without_exposing_paths_or_credentials
         .env("TOKENFOLD_PROXY_OBSERVE", "true")
         .env("TOKENFOLD_PROXY_MAX_COMPRESS_BYTES", " 43 ")
         .env("TOKENFOLD_PROXY_RESPONSE_TIMEOUT_SECS", "11")
+        .env("TOKENFOLD_PROXY_RETRY_MAX_ATTEMPTS", " 1 ")
         .env_remove("TOKENFOLD_PROXY_CONNECT_TIMEOUT_SECS")
         .env_remove("TOKENFOLD_PROXY_STREAM_TIMEOUT_SECS")
         .env("TOKENFOLD_RETRIEVAL_TTL_SECONDS", " 240 ")
@@ -3432,6 +3433,10 @@ fn config_show_reports_proxy_value_sources_without_exposing_paths_or_credentials
     assert_eq!(
         report["proxy"]["stream_timeout_secs"],
         serde_json::json!({"value":null,"source":"default"})
+    );
+    assert_eq!(
+        report["proxy"]["retry_max_attempts"],
+        serde_json::json!({"value":1,"source":"environment"})
     );
     assert_eq!(
         report["proxy"]["retrieval_ttl_secs"],

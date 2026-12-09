@@ -80,6 +80,9 @@ pub struct ProxyArgs {
     /// Optional upstream response-body phase limit, including SSE (not an idle timer).
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=86400))]
     pub stream_timeout_secs: Option<u64>,
+    /// Maximum extra attempts on upstream 429, 529 or a verified connection failure (0 disables).
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=3))]
+    pub retry_max_attempts: u8,
     /// Drain deadline after a termination signal; forced exit is code 6.
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=300))]
     pub shutdown_timeout_secs: u64,
@@ -219,6 +222,7 @@ impl ResolvedProxyArgs {
             ("connect_timeout_secs", json!(a.connect_timeout_secs)),
             ("response_timeout_secs", json!(a.response_timeout_secs)),
             ("stream_timeout_secs", json!(a.stream_timeout_secs)),
+            ("retry_max_attempts", json!(a.retry_max_attempts)),
             ("shutdown_timeout_secs", json!(a.shutdown_timeout_secs)),
             ("idle_exit_secs", json!(a.idle_exit_secs)),
             ("stateless", json!(a.stateless)),
@@ -564,6 +568,7 @@ fn numeric_setting(id: &str) -> bool {
             | "connect_timeout_secs"
             | "response_timeout_secs"
             | "stream_timeout_secs"
+            | "retry_max_attempts"
             | "shutdown_timeout_secs"
             | "idle_exit_secs"
             | "target_tokens"
@@ -632,6 +637,22 @@ fn extend(args: &mut Vec<OsString>, long: &str, values: Values) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_retries_default_off_and_accept_one_extra_attempt() {
+        let command = ProxyArgs::command();
+        let args = command
+            .try_get_matches_from(["tokenfold-proxy", "--retry-max-attempts", "1"])
+            .unwrap();
+        assert_eq!(args.get_one::<u8>("retry_max_attempts"), Some(&1));
+        assert_eq!(
+            ProxyArgs::command()
+                .get_matches_from(["tokenfold-proxy"])
+                .get_one::<u8>("retry_max_attempts"),
+            Some(&0)
+        );
+        assert!(ProxyArgs::try_parse_from(["tokenfold-proxy", "--retry-max-attempts=4"]).is_err());
+    }
 
     #[test]
     fn request_body_limit_defaults_to_100_mib() {

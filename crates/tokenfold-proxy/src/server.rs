@@ -118,6 +118,7 @@ pub struct ProxyConfig {
     pub workers: usize,
     pub queue_capacity: usize,
     pub upstream_agent: ureq::Agent,
+    pub retry_max_attempts: u8,
     pub routes: Routes,
     pub admission: guard::Admission,
     pub analytics: AnalyticsSettings,
@@ -1871,7 +1872,7 @@ fn handle_passthrough(
         eprintln!("warning: invalid Anthropic cache_control layout: {warning}");
     }
     let (status, mut response) =
-        match send_upstream(&config.upstream_agent, uri, method, headers, &forward_body) {
+        match forward_with_retries(config, uri, &method, headers, &forward_body, &mut spec) {
             Ok(response) => {
                 let applied_report = report.as_ref().filter(|_| !config.observe);
                 build_upstream_response(
@@ -1886,7 +1887,7 @@ fn handle_passthrough(
             Err(e) => {
                 // An attempt that never reached the provider still gets its terminal event, so the
                 // request is visible in accounting instead of silently missing.
-                if matches!(e, ureq::Error::Timeout(_)) {
+                if crate::upstream::timed_out(&e) {
                     sink(spec.finish(CompletionState::TimedOut, None, UsageDisposition::Absent));
                     error_response(504, "upstream deadline exceeded")
                 } else {
@@ -2068,27 +2069,101 @@ fn should_forward_header(name: &str) -> bool {
     ) && !name.to_ascii_lowercase().starts_with("x-tokenfold-")
 }
 
+fn forward_with_retries(
+    config: &ProxyConfig,
+    uri: Uri,
+    method: &Method,
+    headers: &[Header],
+    body: &[u8],
+    spec: &mut MeasurementSpec,
+) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    const MAX_RETRY_WAIT: Duration = Duration::from_secs(30);
+    // The native connector may round a TCP attempt up to 10 ms.
+    const MIN_RETRY_BUDGET: Duration = Duration::from_millis(10);
+    let agent = &config.upstream_agent;
+    if config.retry_max_attempts == 0 {
+        return send_upstream(agent, uri, method, headers, body, None);
+    }
+    let deadline = agent
+        .config()
+        .timeouts()
+        .global
+        .and_then(|cap| Instant::now().checked_add(cap));
+    let remaining = || deadline?.checked_duration_since(Instant::now());
+    let mut result = send_upstream(agent, uri.clone(), method, headers, body, deadline);
+
+    for _ in 0..config.retry_max_attempts {
+        let (delay, previous_status, completion) = match &result {
+            Ok(response) if matches!(response.status().as_u16(), 429 | 529) => {
+                let Some(delay) =
+                    crate::upstream::retry_after(response.headers(), SystemTime::now())
+                else {
+                    break;
+                };
+                let completion =
+                    if *method == Method::Head || response.body().content_length() == Some(0) {
+                        CompletionState::Completed
+                    } else {
+                        CompletionState::Cancelled
+                    };
+                (delay, Some(response.status().as_u16()), completion)
+            }
+            Err(error) if crate::upstream::retryable_connect_error(error) => {
+                let completion = if crate::upstream::timed_out(error) {
+                    CompletionState::TimedOut
+                } else {
+                    CompletionState::Failed
+                };
+                (crate::upstream::RETRY_BACKOFF, None, completion)
+            }
+            _ => break,
+        };
+        if delay > MAX_RETRY_WAIT
+            || remaining().is_none_or(|budget| delay.saturating_add(MIN_RETRY_BUDGET) > budget)
+        {
+            break;
+        }
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        // Keep the intermediate event separate from the client's single analytics row.
+        let mut event = spec.finish(completion, None, UsageDisposition::Absent);
+        event.upstream_status = previous_status;
+        if remaining().is_none_or(|budget| budget < MIN_RETRY_BUDGET) {
+            break;
+        }
+        drop(result);
+        spec.attempt += 1;
+        spec.local_transform_micros = None; // reuse the admitted bytes without re-compressing
+        result = send_upstream(agent, uri.clone(), method, headers, body, deadline);
+        log_event(&event);
+    }
+    result
+}
+
 fn send_upstream(
     agent: &ureq::Agent,
     url: Uri,
-    method: Method,
+    method: &Method,
     headers: &[Header],
     body: &[u8],
+    deadline: Option<Instant>,
 ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
     match method {
-        Method::Post => with_headers(agent.post(url), headers).send(body),
-        Method::Put => with_headers(agent.put(url), headers).send(body),
-        Method::Patch => with_headers(agent.patch(url), headers).send(body),
-        Method::Delete => with_headers(agent.delete(url), headers).call(),
-        Method::Head => with_headers(agent.head(url), headers).call(),
-        Method::Options => with_headers(agent.options(url), headers).call(),
-        _ => with_headers(agent.get(url), headers).call(),
+        Method::Post => upstream_request(agent.post(url), headers, deadline).send(body),
+        Method::Put => upstream_request(agent.put(url), headers, deadline).send(body),
+        Method::Patch => upstream_request(agent.patch(url), headers, deadline).send(body),
+        Method::Delete => upstream_request(agent.delete(url), headers, deadline).call(),
+        Method::Head => upstream_request(agent.head(url), headers, deadline).call(),
+        Method::Options => upstream_request(agent.options(url), headers, deadline).call(),
+        _ => upstream_request(agent.get(url), headers, deadline).call(),
     }
 }
 
-fn with_headers<B>(
+fn upstream_request<B>(
     mut builder: ureq::RequestBuilder<B>,
     headers: &[Header],
+    deadline: Option<Instant>,
 ) -> ureq::RequestBuilder<B> {
     for header in headers {
         let name = header.field.as_str().as_str();
@@ -2099,6 +2174,10 @@ fn with_headers<B>(
         {
             builder = builder.header(name, header.value.as_str());
         }
+    }
+    if let Some(deadline) = deadline {
+        let budget = deadline.saturating_duration_since(Instant::now());
+        builder = builder.config().timeout_global(Some(budget)).build();
     }
     builder
 }
@@ -2812,7 +2891,9 @@ mod response_tests {
                     timeouts,
                     ureq::tls::RootCerts::WebPki,
                     false,
+                    false,
                 ),
+                retry_max_attempts: 0,
                 routes: Routes::parse(&format!("http://{}", upstream.server_addr()), &[], true)
                     .unwrap(),
                 admission: guard::Admission::load(&[], None, false).unwrap(),
@@ -2849,7 +2930,8 @@ mod response_tests {
                 panic_next_compression: AtomicBool::new(true),
             };
             let stopping = AtomicBool::new(false);
-            let client = crate::upstream::agent(timeouts, ureq::tls::RootCerts::WebPki, false);
+            let client =
+                crate::upstream::agent(timeouts, ureq::tls::RootCerts::WebPki, false, false);
             let url = format!("http://{}", server.server_addr());
             let (first, second, with_secret, local, blocked_provider, blocked_local, seen) =
                 std::thread::scope(|scope| {

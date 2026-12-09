@@ -328,7 +328,8 @@ Requests must use a slash-prefixed path and an optional query; ambiguous paths
 return HTTP 400.
 SSE responses stream through unbuffered with a whole-exchange
 `--upstream-timeout-secs` deadline. The proxy returns the upstream status, body,
-and `Retry-After` header without following redirects. It buffers ordinary responses
+and `Retry-After` header without following redirects or retrying by default.
+See [opt-in upstream retries](docs/configuration.md#upstream-retries). It buffers ordinary responses
 with a known length up to 1 MiB and streams larger responses. A transport failure
 before sending response headers returns an `error` JSON message with status 502 or 504.
 HEAD, 204 and 304 responses end at the headers. The proxy records them as completed

@@ -619,6 +619,27 @@ has begun ends the stream and records a timed-out attempt without rewriting
 its status. A proxy with custom upstream timeouts is not offered for automatic
 launcher reuse.
 
+### Upstream retries
+
+The proxy does not retry by default. Set `--retry-max-attempts N` (0–3 extra
+attempts) in trusted startup configuration to retry HTTP 429, HTTP 529 or a
+temporary failure while establishing the upstream connection. The proxy
+resends the same admitted bytes to the same destination. Transport failures
+after sending the request, including read errors and stalls in a started
+response body, are not retried.
+
+The proxy honors both forms of [`Retry-After`](https://www.rfc-editor.org/rfc/rfc9110.html#name-retry-after):
+delay seconds and an HTTP date. The whole-exchange deadline includes the wait
+and all attempts. Invalid or repeated hints, waits over 30 seconds, or waits
+that will not fit the remaining deadline leave the original upstream response
+intact. Without a hint (or after a connection failure), the proxy waits
+100 milliseconds before retrying. Enabling retries opts a proxy out of
+automatic launcher reuse.
+
+Measurement events share the request ID and number each actual attempt
+starting at 1. An intermediate refusal body that the proxy discards cannot
+report usage. The analytics ledger keeps one row per client request.
+
 ### Local proxy discovery
 
 Once bound, the native proxy publishes its actual socket in

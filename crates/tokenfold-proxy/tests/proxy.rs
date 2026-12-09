@@ -127,6 +127,7 @@ impl ProxyProcess {
             .env_remove("TOKENFOLD_PROXY_CONNECT_TIMEOUT_SECS")
             .env_remove("TOKENFOLD_PROXY_RESPONSE_TIMEOUT_SECS")
             .env_remove("TOKENFOLD_PROXY_STREAM_TIMEOUT_SECS")
+            .env_remove("TOKENFOLD_PROXY_RETRY_MAX_ATTEMPTS")
             .env_remove("TOKENFOLD_PROXY_STATELESS")
             .env_remove("TOKENFOLD_PROXY_IDLE_EXIT_SECS")
             .env_remove("TOKENFOLD_CONFIG")
@@ -1211,6 +1212,7 @@ fn redirected_or_idling_proxies_do_not_offer_launcher_reuse() {
         ["--connect-timeout-secs", "3"],
         ["--response-timeout-secs", "3"],
         ["--stream-timeout-secs", "3"],
+        ["--retry-max-attempts", "1"],
     ] {
         let proxy = ProxyProcess::start("https://example.invalid", &args);
         let health: tokenfold_core::proxy_registry::ProxyIdentity =
@@ -6637,6 +6639,321 @@ fn upstream_http_errors_preserve_status_body_and_retry_after() {
             "measurement status {status}"
         );
     }
+}
+
+#[test]
+fn upstream_retry_replays_identical_bytes_after_the_rate_limit_and_records_two_attempts() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let ledger = unique_temp_path("proxy_retry").with_extension("db");
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{}", upstream.server_addr()),
+        &[
+            "--workers",
+            "1",
+            "--retry-max-attempts",
+            "1",
+            "--upstream-timeout-secs",
+            "5",
+        ],
+        &[
+            ("TOKENFOLD_ANALYTICS_ENABLED", "true"),
+            ("TOKENFOLD_ANALYTICS_LEDGER_DB", ledger.to_str().unwrap()),
+        ],
+    );
+    let handled = thread::spawn(move || {
+        let recv = || {
+            upstream
+                .recv_timeout(Duration::from_secs(4))
+                .unwrap()
+                .unwrap()
+        };
+        let mut first = recv();
+        let mut bytes = Vec::new();
+        first.as_reader().read_to_end(&mut bytes).unwrap();
+        assert_eq!(first.url(), "/v1/chat/completions?fixture=retry");
+        let first_at = Instant::now();
+        first
+            .respond(
+                Response::from_string("rate-limited body")
+                    .with_status_code(429)
+                    .with_header(Header::from_bytes("Retry-After", "1").unwrap()),
+            )
+            .unwrap();
+        let mut second = recv();
+        assert!(
+            first_at.elapsed() >= Duration::from_secs(1),
+            "retried before Retry-After"
+        );
+        let mut replay = Vec::new();
+        second.as_reader().read_to_end(&mut replay).unwrap();
+        assert_eq!(second.url(), "/v1/chat/completions?fixture=retry");
+        assert_eq!(replay, bytes);
+        second
+            .respond(
+                Response::from_string(r#"{"usage":{"prompt_tokens":7}}"#)
+                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap()),
+            )
+            .unwrap();
+    });
+    let response = ureq::post(proxy.url("/v1/chat/completions?fixture=retry"))
+        .header("Content-Type", "application/json")
+        .send(chat_with_one_tool_result().to_string().as_bytes())
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(body_text(response), r#"{"usage":{"prompt_tokens":7}}"#);
+    handled.join().unwrap();
+    let events = wait_for_events(&proxy, 2);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].request_id, events[1].request_id);
+    assert_eq!(
+        (events[0].attempt, events[0].upstream_status),
+        (1, Some(429))
+    );
+    assert_eq!(
+        (events[1].attempt, events[1].upstream_status),
+        (2, Some(200))
+    );
+    assert_eq!(events[0].completion, CompletionState::Cancelled);
+    assert!(events[0].provider_usage.is_none());
+    assert_eq!(events[1].provider_usage.unwrap().prompt_tokens, Some(7));
+    assert_eq!(std::fs::read_to_string(&ledger).unwrap().lines().count(), 1);
+    drop(proxy);
+    std::fs::remove_file(ledger.with_extension("db.lock")).unwrap();
+    std::fs::remove_file(ledger).unwrap();
+}
+
+#[test]
+fn upstream_retry_refuses_bad_hints_and_leaves_unrelated_statuses_unchanged() {
+    for (status, hint, expected_sends) in [
+        (529, "0", 2),
+        (500, "0", 1),
+        (429, "2", 1),
+        (529, "not an HTTP date", 1),
+    ] {
+        let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let proxy = ProxyProcess::start(
+            &format!("http://{}", upstream.server_addr()),
+            &[
+                "--workers",
+                "1",
+                "--retry-max-attempts",
+                "1",
+                "--upstream-timeout-secs",
+                "2",
+            ],
+        );
+        let handled = thread::spawn(move || {
+            let first = upstream
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            first
+                .respond(
+                    Response::from_string("original refusal")
+                        .with_status_code(status)
+                        .with_header(Header::from_bytes("Retry-After", hint).unwrap()),
+                )
+                .unwrap();
+            if expected_sends == 2 {
+                let second = upstream
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .unwrap();
+                second.respond(Response::from_string("accepted")).unwrap();
+            }
+        });
+        let client: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(4)))
+            .build()
+            .into();
+        let head = expected_sends == 2;
+        let response = if head {
+            client.head(proxy.url("/v1/models")).call().unwrap()
+        } else {
+            client.get(proxy.url("/v1/models")).call().unwrap()
+        };
+        if expected_sends == 2 {
+            assert_eq!(response.status(), 200);
+            assert_eq!(body_text(response), "");
+        } else {
+            assert_eq!(response.status(), status);
+            assert_eq!(response.headers()["retry-after"], hint);
+            assert_eq!(body_text(response), "original refusal");
+        }
+        handled.join().unwrap();
+        let events = wait_for_events(&proxy, expected_sends);
+        assert_eq!(events.len(), expected_sends);
+        if head {
+            assert!(
+                events
+                    .iter()
+                    .all(|e| e.completion == CompletionState::Completed)
+            );
+        }
+    }
+}
+
+#[test]
+fn upstream_retry_repeats_connect_failures_but_not_a_sent_request_without_headers() {
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(4)))
+        .build()
+        .into();
+    let args = [
+        "--workers",
+        "1",
+        "--retry-max-attempts",
+        "1",
+        "--connect-timeout-secs",
+        "1",
+        "--upstream-timeout-secs",
+        "5",
+    ];
+    let refused = ProxyProcess::start(&format!("http://{}", free_addr()), &args);
+    let result = client.get(refused.url("/v1/models")).call().unwrap();
+    let events = wait_for_events(&refused, 2);
+    assert_eq!(events.len(), 2, "{}", refused.stderr_snapshot());
+    assert_eq!((events[0].attempt, events[1].attempt), (1, 2));
+    assert_eq!(events[0].request_id, events[1].request_id);
+    assert!(events.iter().all(|event| {
+        event.upstream_status.is_none()
+            && matches!(
+                event.completion,
+                CompletionState::Failed | CompletionState::TimedOut
+            )
+    }));
+    assert_eq!(
+        result.status(),
+        if events[1].completion == CompletionState::TimedOut {
+            504
+        } else {
+            502
+        }
+    );
+    drop(refused);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(&format!("http://{}", listener.local_addr().unwrap()), &args);
+    let upstream = thread::spawn(move || {
+        // The peer received the request headers but dropped the connection before a response.
+        drop(receive_fixture_request(&listener));
+    });
+    let result = client.post(proxy.url("/v1/models")).send("").unwrap();
+    assert_eq!(result.status(), 502);
+    upstream.join().unwrap();
+    assert_eq!(wait_for_events(&proxy, 1).len(), 1);
+}
+
+#[test]
+fn upstream_retry_uses_only_the_remaining_exchange_budget() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(
+        &format!("http://{}", upstream.server_addr()),
+        &[
+            "--workers",
+            "1",
+            "--retry-max-attempts",
+            "1",
+            "--upstream-timeout-secs",
+            "2",
+        ],
+    );
+    let handled = thread::spawn(move || {
+        let first = upstream
+            .recv_timeout(Duration::from_secs(4))
+            .unwrap()
+            .unwrap();
+        first
+            .respond(
+                Response::from_string("rate limit")
+                    .with_status_code(429)
+                    .with_header(Header::from_bytes("Retry-After", "1").unwrap()),
+            )
+            .unwrap();
+        let second = upstream
+            .recv_timeout(Duration::from_secs(4))
+            .unwrap()
+            .unwrap();
+        thread::sleep(Duration::from_millis(1500));
+        let _ = second.respond(Response::from_string("too late"));
+    });
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    let response = client.get(proxy.url("/v1/models")).call().unwrap();
+    assert_eq!(
+        response.status(),
+        504,
+        "the retry must not get a fresh two seconds"
+    );
+    let events = wait_for_events(&proxy, 2);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].upstream_status, Some(429));
+    assert_eq!(events[1].attempt, 2);
+    assert_eq!(events[1].upstream_status, None);
+    assert_eq!(events[1].completion, CompletionState::TimedOut);
+    handled.join().unwrap();
+}
+
+#[test]
+fn upstream_retry_stops_sse_trickle_after_the_shared_deadline() {
+    const EARLY: &[u8] = b"data: tick\n\n";
+    const LATE: &[u8] = b"data: late_after_deadline\n\n";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        &[
+            "--workers",
+            "1",
+            "--retry-max-attempts",
+            "1",
+            "--upstream-timeout-secs",
+            "1",
+        ],
+    );
+    let upstream = thread::spawn(move || {
+        let mut first = receive_fixture_request(&listener);
+        first.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        drop(first);
+        let mut second = receive_fixture_request(&listener);
+        let ticks = 9;
+        write!(second, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            ticks * EARLY.len() + LATE.len()
+        ).unwrap();
+        for _ in 0..ticks {
+            if second.write_all(EARLY).is_err() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        let _ = second.write_all(LATE);
+    });
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(4)))
+        .build()
+        .into();
+    let response = client.get(proxy.url("/v1/models")).call().unwrap();
+    assert_eq!(response.status(), 200);
+    let mut received = Vec::new();
+    let _ = response
+        .into_body()
+        .into_reader()
+        .read_to_end(&mut received);
+    assert!(received.starts_with(EARLY));
+    assert!(
+        !received.ends_with(LATE),
+        "trickling bytes exceeded the shared deadline"
+    );
+    let events = wait_for_events(&proxy, 2);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].upstream_status, Some(200));
+    assert_eq!(events[1].attempt, 2);
+    assert_eq!(events[1].completion, CompletionState::TimedOut);
+    upstream.join().unwrap();
 }
 
 #[test]

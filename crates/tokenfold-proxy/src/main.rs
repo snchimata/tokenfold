@@ -208,6 +208,7 @@ fn main() {
         && cli.connect_timeout_secs.is_none()
         && cli.response_timeout_secs.is_none()
         && cli.stream_timeout_secs.is_none()
+        && cli.retry_max_attempts == 0
         && (upstream.starts_with("https://") || direct_loopback);
     let config = server::ProxyConfig {
         identity,
@@ -223,7 +224,9 @@ fn main() {
             },
             tls_roots,
             direct_loopback,
+            cli.retry_max_attempts > 0,
         ),
+        retry_max_attempts: cli.retry_max_attempts,
         routes,
         admission,
         max_body_bytes: cli.max_body_bytes,

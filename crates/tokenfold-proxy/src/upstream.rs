@@ -1,6 +1,6 @@
 use std::io::{self, Read};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use rustls::pki_types::{
     CertificateDer,
@@ -8,10 +8,15 @@ use rustls::pki_types::{
 };
 use tokenfold_core::transforms::redaction::contains_secret;
 use ureq::http::{
-    Uri,
+    HeaderMap, Uri,
+    header::RETRY_AFTER,
     uri::{Authority, PathAndQuery, Scheme},
 };
 use ureq::tls::{Certificate, RootCerts, TlsConfig};
+use ureq::unversioned::{
+    resolver::DefaultResolver,
+    transport::{Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport},
+};
 
 use crate::guard::{MAX_URI_BYTES, request_target};
 
@@ -23,7 +28,12 @@ pub(crate) struct Timeouts {
     pub(crate) stream: Option<Duration>,
 }
 
-pub(crate) fn agent(timeouts: Timeouts, roots: RootCerts, direct_loopback: bool) -> ureq::Agent {
+pub(crate) fn agent(
+    timeouts: Timeouts,
+    roots: RootCerts,
+    direct_loopback: bool,
+    retry_connect: bool,
+) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(timeouts.exchange))
         .timeout_connect(timeouts.connect)
@@ -38,7 +48,145 @@ pub(crate) fn agent(timeouts: Timeouts, roots: RootCerts, direct_loopback: bool)
     } else {
         config
     };
-    config.build().into()
+    let config = config.build();
+    if retry_connect {
+        ureq::Agent::with_parts(
+            config,
+            StageConnector(DefaultConnector::default()),
+            DefaultResolver::default(),
+        )
+    } else {
+        config.into()
+    }
+}
+
+#[derive(Debug)]
+struct StageConnector(DefaultConnector);
+
+#[derive(Debug)]
+struct ConnectFailure(ureq::Error);
+
+impl std::fmt::Display for ConnectFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for ConnectFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+impl Connector for StageConnector {
+    type Out = DeadlineTransport;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails<'_>,
+        chained: Option<()>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        // A later request write can report a Connect deadline. Only this phase proves
+        // that no provider HTTP bytes were sent.
+        reject_expired(details.timeout)
+            .and_then(|()| self.0.connect(details, chained))
+            .map(|transport| transport.map(DeadlineTransport))
+            .map_err(|error| {
+                let retryable = match &error {
+                    ureq::Error::Timeout(_) => true,
+                    ureq::Error::Io(error) => matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionRefused
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::HostUnreachable
+                            | io::ErrorKind::NetworkUnreachable
+                            | io::ErrorKind::NotConnected
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::UnexpectedEof
+                    ),
+                    _ => false,
+                };
+                if retryable {
+                    ureq::Error::Other(Box::new(ConnectFailure(error)))
+                } else {
+                    error
+                }
+            })
+    }
+}
+
+#[derive(Debug)]
+struct DeadlineTransport(Box<dyn Transport>);
+
+impl Transport for DeadlineTransport {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.0.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        reject_expired(timeout)?;
+        self.0.transmit_output(amount, timeout)
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        reject_expired(timeout)?;
+        self.0.await_input(timeout)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.0.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.0.is_tls()
+    }
+}
+
+fn reject_expired(timeout: NextTimeout) -> Result<(), ureq::Error> {
+    // ureq's native sockets otherwise turn an expired wait into a fresh one-second timeout.
+    if timeout.after.is_zero() {
+        Err(ureq::Error::Timeout(timeout.reason))
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) const RETRY_BACKOFF: Duration = Duration::from_millis(100);
+
+fn connection_failure(error: &ureq::Error) -> Option<&ConnectFailure> {
+    match error {
+        ureq::Error::Other(cause) => cause.downcast_ref::<ConnectFailure>(),
+        _ => None,
+    }
+}
+
+pub(crate) fn retryable_connect_error(error: &ureq::Error) -> bool {
+    matches!(error, ureq::Error::ConnectionFailed) || connection_failure(error).is_some()
+}
+
+pub(crate) fn timed_out(error: &ureq::Error) -> bool {
+    matches!(
+        connection_failure(error).map_or(error, |failure| &failure.0),
+        ureq::Error::Timeout(_),
+    )
+}
+
+pub(crate) fn retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
+    let all = headers.get_all(RETRY_AFTER);
+    let mut values = all.iter();
+    let Some(value) = values.next() else {
+        return Some(RETRY_BACKOFF);
+    };
+    if values.next().is_some() {
+        return None;
+    }
+    let value = value.to_str().ok()?.trim_ascii();
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return value.parse().ok().map(Duration::from_secs);
+    }
+    let at = httpdate::parse_http_date(value).ok()?;
+    Some(at.duration_since(now).unwrap_or_default())
 }
 
 pub fn tls_roots(bundle: Option<&Path>) -> Result<RootCerts, &'static str> {
@@ -184,6 +332,39 @@ impl Upstream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_retry_needs_connector_provenance_even_for_a_connect_named_timeout() {
+        // The pinned transport can attach this phase name to a later request write.
+        let ambiguous = ureq::Error::Timeout(ureq::Timeout::Connect);
+        assert!(!retryable_connect_error(&ambiguous));
+        let ambiguous = ureq::Error::Io(io::ErrorKind::ConnectionRefused.into());
+        assert!(!retryable_connect_error(&ambiguous));
+    }
+
+    #[test]
+    fn upstream_retry_after_parses_seconds_dates_and_refuses_ambiguity() {
+        let now = httpdate::parse_http_date("Wed, 09 Dec 2026 12:00:00 GMT").unwrap();
+        let mut headers = HeaderMap::new();
+        assert_eq!(retry_after(&headers, now), Some(RETRY_BACKOFF));
+        for (value, expected) in [
+            ("8", Some(8)),
+            ("Wed, 09 Dec 2026 12:00:03 GMT", Some(3)),
+            ("Wed, 09 Dec 2026 11:58:00 GMT", Some(0)),
+            ("+4", None),
+            ("18446744073709551616", None),
+            ("", None),
+        ] {
+            headers.insert(RETRY_AFTER, value.parse().unwrap());
+            assert_eq!(
+                retry_after(&headers, now),
+                expected.map(Duration::from_secs),
+                "{value}"
+            );
+        }
+        headers.append(RETRY_AFTER, "2".parse().unwrap());
+        assert!(retry_after(&headers, now).is_none());
+    }
 
     #[test]
     fn upstream_tls_keeps_bundled_mozilla_roots() {
