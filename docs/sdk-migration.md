@@ -22,13 +22,20 @@ milestones.
 Regular SDK calls and client constructors do not read a config file. Use
 `Tokenfold.from_config()` in Python or `Tokenfold.fromConfig()` in Node to opt
 in to the CLI's config discovery, or pass an explicit TOML path. The SDK reads
-the default token target, compressor restrictions, and the supported
-`auto`, `json` and `text` formats (also `plain_text`). It reads the policy
+the default token target, compressor restrictions, and format hints.
+CLI aliases such as `plain_text`, `command_output` and `git_diff` work in the
+config file. The SDK also reads the policy
 deadline and size thresholds. Only trusted config can set the keep ratio,
 savings profile, provider role defaults, or an output reserve.
 Per-call options override client defaults, which override file defaults.
 Compressor allowlists and disables from config remain restrictions. Config
 does not enable storage or authorize a change in fidelity.
+
+In `prepare`, use `format="auto"`, `"text"`, or a detector label such as
+`"json"`, `"build_log"`, `"diff"`, or `"code:rust"`. Passing
+`"json_messages"` treats the input as JSON data, not a provider request:
+it cannot rewrite embedded message content. Other detector hints are for
+string inputs.
 
 For direct provider preparation, `policy.compress_system` and
 `policy.compress_user_messages` opt eligible system or earlier user text

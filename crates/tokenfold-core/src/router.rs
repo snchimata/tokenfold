@@ -19,6 +19,32 @@ pub enum ContentKind {
     Binary,
 }
 
+impl ContentKind {
+    pub(crate) fn from_label(label: &str) -> Option<Self> {
+        Some(match label {
+            "json" => Self::Json,
+            "json_messages" => Self::JsonMessages,
+            "search" => Self::Search,
+            "build_log" => Self::BuildLog,
+            "diff" => Self::Diff,
+            "html" => Self::Html,
+            "table" => Self::Table,
+            "config" => Self::Config,
+            "prose" => Self::Prose,
+            "git_status" => Self::GitStatus,
+            "binary" => Self::Binary,
+            _ => {
+                let language = label.strip_prefix("code:")?;
+                let known = canonical_code_language(language);
+                if known != language {
+                    return None;
+                }
+                Self::Code(known)
+            }
+        })
+    }
+}
+
 impl std::fmt::Display for ContentKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -594,7 +620,13 @@ fn fenced_language(line: &str) -> Option<&'static str> {
     let info = line
         .strip_prefix("```")
         .or_else(|| line.strip_prefix("~~~"))?;
-    Some(match info.split_whitespace().next().unwrap_or("") {
+    Some(canonical_code_language(
+        info.split_whitespace().next().unwrap_or(""),
+    ))
+}
+
+fn canonical_code_language(label: &str) -> &'static str {
+    match label {
         "rs" | "rust" => "rust",
         "py" | "python" => "python",
         "js" | "javascript" => "javascript",
@@ -606,7 +638,7 @@ fn fenced_language(line: &str) -> Option<&'static str> {
         "java" => "java",
         "cs" | "csharp" => "csharp",
         _ => "unknown",
-    })
+    }
 }
 
 fn code_language<'a>(line: &str, mut rest: impl Iterator<Item = &'a str>) -> Option<&'static str> {

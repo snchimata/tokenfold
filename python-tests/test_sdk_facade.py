@@ -11,9 +11,42 @@ from unittest.mock import patch
 import tokenfold
 from tokenfold import _sdk
 from tokenfold._sdk import BudgetError, InputError, Tokenfold, UnavailableError, prepare
+from tokenfold.lowlevel import detect
 
 
 class TestSdkFacade(unittest.TestCase):
+    def test_format_hints_do_not_treat_business_objects_as_provider_requests(self):
+        body = {"messages": [{"role": "tool", "content": '{ "result": [ 1, 2 ] }'}], "id": 1}
+        source = json.dumps(body, indent=2)
+        self.assertEqual(detect(source), "json_messages")
+        with tokenfold.Tokenfold() as tf:
+            result = tf.prepare(source, format="json_messages")
+            self.assertEqual(result.kind, "json_messages")
+            self.assertEqual(json.loads(result.output), body)
+            self.assertEqual(tf.prepare(body, format="json_messages").output, result.output)
+            self.assertEqual(tf.prepare(source, format="text").output, source)
+            with self.assertRaises(InputError) as malformed:
+                tf.prepare("{ invalid", format="json_messages")
+            self.assertEqual(malformed.exception.code, "not_json")
+            with self.assertRaises(InputError):
+                tf.prepare(body, format="build_log")
+            with self.assertRaises(InputError):
+                tf.prepare(source, format="code:private-fixture-name")
+
+    def test_config_maps_the_cli_aliases_to_sdk_format_hints(self):
+        with TemporaryDirectory() as root:
+            path = Path(root, "tokenfold.toml")
+            path.write_text('[compression]\nformat = "command_output"\n', encoding="utf-8")
+            with tokenfold.Tokenfold.from_config(path) as tf:
+                result = tf.prepare("fixture output")
+                self.assertEqual(result.kind, "build_log")
+                self.assertEqual(result.receipt["format"], "command_output")
+            path.write_text('[compression]\nformat = "git_diff"\n', encoding="utf-8")
+            with tokenfold.Tokenfold.from_config(path) as tf:
+                diff = tf.prepare("--- before\n+++ after\n@@ -1 +1 @@\n-old\n+new\n")
+                self.assertEqual(diff.kind, "diff")
+                self.assertEqual(diff.receipt["format"], "git_diff")
+
     def test_provider_reserve_clamps_native_and_host_budgets(self):
         body = {"model": "gpt-4o", "messages": [{"role": "user", "content": "keep the complete request"}]}
         reserve = {"reserve_output_tokens": 127_999}

@@ -10,6 +10,19 @@ import * as sdk from '../dist/sdk.js';
 import { native } from '../dist/native.js';
 import { InputError, Tokenfold, UnavailableError, prepare } from '../dist/sdk.js';
 
+test('the SDK accepts detector format labels without guessing a protocol', async () => {
+  assert.equal((await prepare('fixture log', {format:'build_log'})).kind, 'build_log');
+  const code = 'fn main() { println!("fixture"); }';
+  assert.equal((await prepare(code, {format:'code:rust'})).output, code);
+  const source = '{ "messages" : [ { "role" : "user", "content" : "hi" } ] }';
+  const data = await prepare(source, {format:'json_messages'});
+  assert.equal(data.kind, 'json_messages');
+  assert.deepEqual(JSON.parse(data.output), JSON.parse(source));
+  assert.equal(data.receipt.format, 'json');
+  await assert.rejects(prepare('not JSON', {format:'json_messages'}), {code:'not_json'});
+  await assert.rejects(prepare('private fixture', {format:'code:not-a-label'}), {code:'bad_option'});
+});
+
 test('provider output reserve uses the wire model even with a tokenizer override', async () => {
   const body = {model:'gpt-4o', messages:[{role:'user', content:'keep the whole request'}]};
   const tf = new Tokenfold();

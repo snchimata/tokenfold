@@ -10,6 +10,7 @@ use crate::report::{
     UnitReport, Warning,
 };
 use crate::retrieval_store::{DEFAULT_TTL_SECONDS, RetrievalStore, RetrievalStrategy};
+use crate::router::ContentKind;
 use crate::token_estimator::TokenEstimator;
 use crate::transforms::json_prune;
 use crate::{
@@ -53,13 +54,36 @@ enum PrepareInput {
     Json { value: serde_json::Value },
 }
 
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Default)]
 enum Format {
     #[default]
     Auto,
-    Json,
     Text,
+    Kind(ContentKind),
+}
+
+impl Format {
+    fn parse(label: &str) -> Option<Self> {
+        match label {
+            "auto" => Some(Self::Auto),
+            "text" => Some(Self::Text),
+            _ => ContentKind::from_label(label).map(Self::Kind),
+        }
+    }
+
+    fn is_json(self) -> bool {
+        matches!(
+            self,
+            Self::Kind(ContentKind::Json | ContentKind::JsonMessages)
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for Format {
+    fn deserialize<D: serde::Deserializer<'de>>(value: D) -> Result<Self, D::Error> {
+        Self::parse(&String::deserialize(value)?)
+            .ok_or_else(|| serde::de::Error::custom("unknown SDK format"))
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -456,6 +480,10 @@ fn prepare(
             )
         }
     };
+    let hint = options.format.unwrap_or_default();
+    if typed && matches!(hint, Format::Kind(_)) && !hint.is_json() {
+        return Err(ErrorData::new(Code::BadOption));
+    }
     let expired = || {
         policy
             .deadline_ms
@@ -463,8 +491,8 @@ fn prepare(
     };
     let raw_number_skip = if !typed
         && mode != SupportMode::Passthrough
-        && (matches!(options.format, Some(Format::Json))
-            || (!matches!(options.format, Some(Format::Text))
+        && (hint.is_json()
+            || (matches!(hint, Format::Auto)
                 && matches!(
                     text.as_bytes().trim_ascii_start().first(),
                     Some(b'{' | b'[')
@@ -477,17 +505,24 @@ fn prepare(
     } else {
         None
     };
-    let (kind, format) = match options.format.unwrap_or_default() {
+    let (kind, format) = match hint {
         Format::Text => ("text".into(), InputFormat::PlainText),
-        Format::Json => ("json".into(), InputFormat::Json),
+        Format::Kind(kind) => (
+            kind.to_string(),
+            match kind {
+                // A label cannot opt into provider protocol or role transforms.
+                ContentKind::Json | ContentKind::JsonMessages => InputFormat::Json,
+                ContentKind::BuildLog => InputFormat::CommandOutput,
+                ContentKind::Diff => InputFormat::GitDiff,
+                _ => InputFormat::PlainText,
+            },
+        ),
         Format::Auto if typed => ("json".into(), InputFormat::Json),
         Format::Auto if raw_number_skip == Some("unsafe_number") => {
             ("json".into(), InputFormat::Json)
         }
         Format::Auto => match crate::router::detect(text.as_bytes()) {
-            crate::router::ContentKind::Json | crate::router::ContentKind::JsonMessages => {
-                ("json".into(), InputFormat::Json)
-            }
+            ContentKind::Json | ContentKind::JsonMessages => ("json".into(), InputFormat::Json),
             kind => (kind.to_string(), InputFormat::PlainText),
         },
     };

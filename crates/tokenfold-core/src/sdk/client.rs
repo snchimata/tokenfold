@@ -72,12 +72,15 @@ fn config_defaults(
         defaults.insert("target_tokens".into(), target.into());
     }
     if let Some(format) = env_string("TOKENFOLD_COMPRESSION_FORMAT").or(cfg.compression.format) {
-        let format = match format.to_ascii_lowercase().as_str() {
-            "auto" => "auto",
+        let format = format.to_ascii_lowercase();
+        let format = match format.as_str() {
             "plain_text" | "text" => "text",
-            "json" => "json",
-            _ => return Err("bad_option"),
+            "command" | "command_output" => "build_log",
+            "git_diff" => "diff",
+            "openai" | "openai_json" | "anthropic" | "anthropic_json" => "json_messages",
+            label => label,
         };
+        super::Format::parse(format).ok_or("bad_option")?;
         defaults.insert("format".into(), format.into());
     }
     let mut policy = Map::new();

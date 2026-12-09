@@ -34,6 +34,9 @@ export interface Policy {
   minItems?: number;
   shellLossyMinChars?: number;
 }
+export type FormatHint = 'auto' | 'text' | 'json' | 'json_messages' | 'search' | 'build_log' |
+  'diff' | 'html' | 'table' | 'config' | 'prose' | 'git_status' | 'binary' |
+  `code:${'rust' | 'python' | 'javascript' | 'typescript' | 'shell' | 'go' | 'c' | 'cpp' | 'java' | 'csharp' | 'unknown'}`;
 export interface PrepareOptions {
   mode?: Mode;
   fidelity?: Fidelity;
@@ -46,7 +49,7 @@ export interface PrepareOptions {
   preservePatterns?: readonly string[];
   model?: string | null;
   policy?: Policy;
-  format?: 'auto' | 'json' | 'text';
+  format?: FormatHint;
   query?: string | null;
   onReceipt?: ReceiptHook | null;
   counter?: CounterHook | null;

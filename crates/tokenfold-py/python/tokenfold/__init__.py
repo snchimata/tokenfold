@@ -11,6 +11,7 @@ from ._sdk import (
     CountInput as CountInput,
     CounterHook as CounterHook,
     Decision as Decision,
+    FormatHint as FormatHint,
     InputError as InputError,
     MissingError as MissingError,
     PrepareOptions as PrepareOptions,

@@ -1,7 +1,9 @@
-import { prepare, prepareRequest, restore, Tokenfold, type CounterHook, type Decision, type JsonObject } from 'tokenfold';
+import { prepare, prepareRequest, restore, Tokenfold, type CounterHook, type Decision, type FormatHint, type JsonObject } from 'tokenfold';
 import { count, detect, parseReport, type CompressionReport, type TokenCount } from 'tokenfold/lowlevel';
 
 const text: Promise<Decision<string>> = prepare('text', { targetTokens: 20 });
+const hint: FormatHint = 'code:rust';
+const hinted: Promise<Decision<string>> = prepare('fn main() {}', { format: hint });
 const data: Promise<Decision<string>> = prepare({ z: [1], a: true }, { representation: 'folded' });
 const request = { model: 'gpt-4o', messages: [] as object[] };
 const provider: Promise<Decision<typeof request>> = prepareRequest(request, { protocol: 'openai_chat' });
@@ -25,4 +27,4 @@ prepare({}, { representation: 'xml' });
 prepareRequest('text', { protocol: 'openai_chat' });
 // @ts-expect-error accounting views are immutable
 client.stats().calls = 0;
-void [text, data, provider, precise, label, restored, tokens, digest, wrong, parseReport, configured];
+void [text, hinted, data, provider, precise, label, restored, tokens, digest, wrong, parseReport, configured];

@@ -70,8 +70,16 @@ class RequestOptions(_ReceiptOptions, total=False):
     policy: Policy
 
 
+FormatHint = Literal[
+    "auto", "text", "json", "json_messages", "search", "build_log", "diff", "html",
+    "table", "config", "prose", "git_status", "binary", "code:rust", "code:python",
+    "code:javascript", "code:typescript", "code:shell", "code:go", "code:c", "code:cpp",
+    "code:java", "code:csharp", "code:unknown",
+]
+
+
 class PrepareOptions(RequestOptions, total=False):
-    format: Literal["auto", "json", "text"]
+    format: FormatHint
     query: str | None
 
 

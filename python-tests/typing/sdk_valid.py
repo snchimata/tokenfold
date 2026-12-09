@@ -1,10 +1,12 @@
 from pathlib import Path
 from typing import Literal, assert_type
-from tokenfold import CountInput, Decision, JsonObject, Tokenfold, prepare, prepare_request, restore
+from tokenfold import CountInput, Decision, FormatHint, JsonObject, Tokenfold, prepare, prepare_request, restore
 from tokenfold.lowlevel import TokenCount, count, detect
 
 assert_type(prepare("text", target_tokens=10), Decision[str])
 assert_type(prepare({"x": 1}).output, str)
+hint: FormatHint = "code:rust"
+assert_type(prepare("fn main() {}", format=hint).output, str)
 assert_type(restore("text"), str)
 assert_type(detect(b"{}"), str)
 assert_type(count("text", encoding="cl100k_base"), TokenCount)
