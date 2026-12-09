@@ -413,8 +413,8 @@ pub(crate) fn prune_with_counts(
     let budget_tokens = pool_tokens
         + ((real_total_tokens - pool_tokens) as f64 * options.ratio.clamp(0.0, 1.0)).round() as i64;
     let mut accepted = 0usize;
-    // Tier 3 re-serializes and re-tokenizes the WHOLE candidate's array on every call — O(array
-    // length), not O(1). Left uncapped, an array where many candidates land right at the budget
+    // Tier 3 re-serializes and re-tokenizes the WHOLE trial array — O(array length), not O(1).
+    // Left uncapped, an array where many candidates land right at the budget
     // boundary (a realistic shape: uniform-size items) falls through to tier 3 for most of them,
     // turning the walk into O(n^2) for that array. Capping how many exact calls any one array
     // may spend bounds tier 3's total cost to O(array length) regardless of how many candidates
@@ -422,11 +422,13 @@ pub(crate) fn prune_with_counts(
     // reject, never a wrong accept: the outer pipeline's own final exact-recount regression check
     // still gates the whole transform, so a slightly-too-conservative per-candidate decision here
     // can only under-prune, never produce a silent regression).
-    const MAX_EXACT_TIER_CALLS_PER_ARRAY: usize = 16;
-    let mut exact_calls_used = vec![0usize; arrays.len()];
+    const MAX_EXACT_TRIALS_PER_ARRAY: usize = 16;
+    let mut exact_trials_used = vec![0usize; arrays.len()];
+    let mut exact_array_counts = vec![None; arrays.len()];
 
     for &idx in &walk_order {
         let c = &candidates[idx];
+        let a = c.array_idx;
         let marker_len = c.marker_bytes.len() as i64;
         let marker_tok = marker_tokens_cache[idx];
         let real_len = c.bytes.len() as i64;
@@ -451,31 +453,43 @@ pub(crate) fn prune_with_counts(
             // expensive joint-assembly exact call.
             || trial_tokens + margin <= budget_tokens
             // Tier 3 (exact, the only real decider when 1/2 are inconclusive, capped above): re-
-            // tokenize this candidate's OWN array as currently assembled, with and without it
-            // upgraded — a real joint re-tokenize, never a summed independent estimate, of the
-            // one place non-additive BPE boundary effects actually occur (adjacent items in the
-            // same array). The resulting delta is charged against the shared global budget.
-            || (exact_calls_used[c.array_idx] < MAX_EXACT_TIER_CALLS_PER_ARRAY && {
-                exact_calls_used[c.array_idx] += 1;
-                kept_mask[c.array_idx][c.item_idx] = true;
-                let Some(with) = count(&assemble(&arrays[c.array_idx], &kept_mask[c.array_idx], &markers[c.array_idx])) else {
+            // tokenize this candidate's OWN array, comparing against its current exact count
+            // (not an independent sum that would miss BPE effects across adjacent items).
+            || (exact_trials_used[a] < MAX_EXACT_TRIALS_PER_ARRAY && {
+                exact_trials_used[a] += 1;
+                let without = if let Some(tokens) = exact_array_counts[a] {
+                    tokens
+                } else {
+                    let Some(tokens) = count(&assemble(&arrays[a], &kept_mask[a], &markers[a])) else {
+                        return Ok(PruneAttempt::Uncounted);
+                    };
+                    exact_array_counts[a] = Some(tokens);
+                    tokens
+                };
+                kept_mask[a][c.item_idx] = true;
+                let Some(with) = count(&assemble(&arrays[a], &kept_mask[a], &markers[a])) else {
                     return Ok(PruneAttempt::Uncounted);
                 };
-                kept_mask[c.array_idx][c.item_idx] = false;
-                let Some(without) = count(&assemble(&arrays[c.array_idx], &kept_mask[c.array_idx], &markers[c.array_idx])) else {
-                    return Ok(PruneAttempt::Uncounted);
-                };
+                kept_mask[a][c.item_idx] = false;
                 let delta = with as i64 - without as i64;
-                exact_delta = Some(delta);
-                pool_tokens + delta <= budget_tokens
+                if pool_tokens + delta <= budget_tokens {
+                    exact_array_counts[a] = Some(with);
+                    exact_delta = Some(delta);
+                    true
+                } else {
+                    false
+                }
             });
 
         if fits {
-            kept_mask[c.array_idx][c.item_idx] = true;
+            kept_mask[a][c.item_idx] = true;
             pool_bytes = trial_bytes;
             pool_tokens = match exact_delta {
                 Some(delta) => pool_tokens + delta,
-                None => trial_tokens,
+                None => {
+                    exact_array_counts[a] = None;
+                    trial_tokens
+                }
             };
             accepted += 1;
         }
@@ -642,20 +656,14 @@ fn diversity_walk_order(candidates: &[Candidate], eligible: &[usize]) -> Vec<usi
 }
 
 fn assemble(array: &EligibleArray, kept_mask: &[bool], markers: &[Option<Value>]) -> Vec<u8> {
-    let items: Vec<Value> = array
+    let items: Vec<&Value> = array
         .items
         .iter()
         .zip(kept_mask)
         .zip(markers)
-        .filter_map(|((item, &kept), marker)| {
-            if kept {
-                Some(item.clone())
-            } else {
-                marker.clone()
-            }
-        })
+        .filter_map(|((item, &kept), marker)| kept.then_some(item).or(marker.as_ref()))
         .collect();
-    serde_json::to_vec(&Value::Array(items)).unwrap_or_default()
+    serde_json::to_vec(&items).unwrap_or_default()
 }
 
 fn marker_json(hash: &str, namespace: &str) -> Value {
@@ -1295,10 +1303,9 @@ mod tests {
         assert_eq!(arr[10]["success"], serde_json::json!(false));
     }
 
-    #[test]
-    fn pruning_keeps_every_error_row_before_allocating_the_optional_pool() {
-        use crate::retrieval_store::{RetrievalOutcome, RetrievalStore};
+    const PRUNING_ERROR_IDS: [usize; 10] = [14, 106, 349, 601, 782, 907, 943, 967, 993, 997];
 
+    fn thousand_pruning_rows() -> Vec<Value> {
         let detail = "Queue scan finished with complete original evidence for item 42. ".repeat(4);
         let mut items: Vec<Value> = (0..1000)
             .map(|id| serde_json::json!({"id":id,"success":true,"error_count":0,"detail":detail}))
@@ -1313,7 +1320,14 @@ mod tests {
         items[967]["is_error"] = true.into();
         items[993]["error"] = serde_json::json!({"message":"failed to load item"});
         items[997]["errors"] = serde_json::json!([{"message":"failed to read source"}]);
-        let error_ids = [14usize, 106, 349, 601, 782, 907, 943, 967, 993, 997];
+        items
+    }
+
+    #[test]
+    fn pruning_keeps_every_error_row_before_allocating_the_optional_pool() {
+        use crate::retrieval_store::{RetrievalOutcome, RetrievalStore};
+
+        let items = thousand_pruning_rows();
         let input = serde_json::to_vec(&serde_json::json!({"items":items})).unwrap();
         let options = opts(0.0);
         for remove in [false, true] {
@@ -1330,7 +1344,7 @@ mod tests {
                 .iter()
                 .filter(|row| row.get("$tf_ref").is_none())
                 .collect();
-            for id in error_ids {
+            for id in PRUNING_ERROR_IDS {
                 assert!(
                     live.contains(&&items[id]),
                     "removed failure {id} with remove={remove}"
@@ -1368,6 +1382,95 @@ mod tests {
                 assert!(dropped.next().is_none());
             }
         }
+    }
+
+    #[cfg(feature = "tiktoken")]
+    #[test]
+    #[ignore = "manual release-mode C13 selector latency qualification"]
+    fn thousand_row_pruning_latency_with_exact_tokens() {
+        use std::time::{Duration, Instant};
+
+        let estimator = crate::token_estimator::TiktokenEstimator::o200k_base().unwrap();
+        let items = thousand_pruning_rows();
+        let input = serde_json::to_vec(&serde_json::json!({"items":items})).unwrap();
+        let options = opts(0.0);
+        let mut slowest = Duration::ZERO;
+        for remove in [false, true] {
+            let select = || {
+                let PruneAttempt::Selected(outcome, false) =
+                    prune_with_counts(&input, &options, 0, remove, None, None, |bytes| {
+                        Some(estimator.count_bytes(bytes))
+                    })
+                    .unwrap()
+                else {
+                    panic!("expected pruning with remove={remove}");
+                };
+                outcome
+            };
+            select(); // Warm the estimator's request path before collecting timings.
+            let mut times = [Duration::ZERO; 9];
+            for elapsed in &mut times {
+                let start = Instant::now();
+                let outcome = select();
+                *elapsed = start.elapsed();
+                let live: Vec<_> = outcome.json["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|row| row.get("$tf_ref").is_none())
+                    .collect();
+                assert!(live.len() <= 20);
+                assert_eq!(outcome.report.kept_candidates, live.len());
+                assert_eq!(outcome.report.dropped_candidates + live.len(), items.len());
+                assert_eq!(
+                    outcome.dropped.len(),
+                    if remove { 0 } else { items.len() - live.len() }
+                );
+                for id in PRUNING_ERROR_IDS {
+                    assert!(live.contains(&&items[id]), "removed failure {id}");
+                }
+            }
+            times.sort_unstable();
+            // With nine samples nearest-rank p95 is the maximum.
+            let p95 = times[8];
+            eprintln!(
+                "C13: remove={remove}, {} bytes, p50={:?}, p95={p95:?}",
+                input.len(),
+                times[4]
+            );
+            slowest = slowest.max(p95);
+        }
+        assert!(
+            slowest < Duration::from_millis(20),
+            "warmed selector p95: {slowest:?}"
+        );
+    }
+
+    #[test]
+    fn exact_trials_do_not_recount_an_unchanged_array() {
+        let p = padding();
+        let input = serde_json::to_vec(&serde_json::json!({
+            "items": (0..6).map(|i| serde_json::json!({"id": i, "pad": p})).collect::<Vec<_>>(),
+        }))
+        .unwrap();
+        let mut empty_array_counts = 0;
+        let mut single_row_trials = 0;
+        let PruneAttempt::Selected(outcome, false) =
+            prune_with_counts(&input, &opts(0.0), 0, true, None, None, |bytes| {
+                if bytes == b"[]" {
+                    empty_array_counts += 1;
+                } else if bytes.starts_with(b"[{") {
+                    single_row_trials += 1;
+                }
+                Some(ByteHeuristicEstimator.count_bytes(bytes))
+            })
+            .unwrap()
+        else {
+            panic!("expected all optional rows to be removed");
+        };
+        assert_eq!(outcome.json["items"], serde_json::json!([]));
+        assert_eq!(single_row_trials, 6);
+        assert_eq!(empty_array_counts, 1);
     }
 
     #[test]
