@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -13,6 +14,23 @@ from tokenfold._sdk import BudgetError, InputError, Tokenfold, UnavailableError,
 
 
 class TestSdkFacade(unittest.TestCase):
+    def test_staged_root_has_one_stateless_default_in_a_fresh_process(self):
+        code = """
+from concurrent.futures import ThreadPoolExecutor
+from tokenfold._sdk import prepare, restore, stats
+with ThreadPoolExecutor(max_workers=2) as pool:
+    assert [d.output for d in pool.map(prepare, ["first", "second"])] == ["first", "second"]
+assert restore("ordinary text") == "ordinary text"
+assert stats().calls == 2
+assert stats().retrieval == {"hit": 0, "miss": 0, "expired": 0}
+"""
+        with TemporaryDirectory() as directory:
+            base = Path(directory)
+            env = {**os.environ, "TOKENFOLD_DATA_DIR": str(base / "data"),
+                   "TOKENFOLD_CONFIG_DIR": str(base / "config"), "TOKENFOLD_SDK_OFF": "0"}
+            subprocess.run([sys.executable, "-B", "-c", code], cwd=base, env=env, check=True)
+            self.assertEqual(list(base.iterdir()), [])
+
     def test_irreversible_pruning_requires_consent_and_does_not_write_originals(self):
         rows = [{"id": i, "note": "fixture detail, " * 45} for i in range(20)]
         data = {"rows": rows}
@@ -351,7 +369,7 @@ with Tokenfold(model="test-local-cl100k") as tf:
             self.assertIsNotNone(refused.exception.receipt)
             self.assertFalse(hasattr(refused.exception, "output"))
 
-    def test_retrieval_is_opt_in_and_counts_explicit_lookups(self):
+    def test_retrieval_is_opt_in_and_counts_parallel_lookup_outcomes(self):
         self.assertEqual(_sdk.restore("plain text"), "plain text")
         rows = [{"id": str(2**64 - 1 - i), "detail": "original record " * 42} for i in range(20)]
         source = json.dumps({"rows": rows}, separators=(",", ":"))
@@ -376,6 +394,40 @@ with Tokenfold(model="test-local-cl100k") as tf:
                 tf.restore(reference, query="nonmatching")
             self.assertEqual(refused.exception.code, "not_found")
             self.assertEqual(tf.stats().retrieval, {"hit": 1, "miss": 1, "expired": 0})
+
+            expired = next(item["$tf_ref"] for item in marked[index + 1:] if "$tf_ref" in item)
+            # Age one real SDK entry in this disposable store; no clock sleeps or production hooks.
+            metadata = Path(directory, "retrieve", "facade", f'{expired["hash"]}.meta.json')
+            entry = json.loads(metadata.read_text(encoding="utf-8"))
+            self.assertGreater(entry["ttl_seconds"], 0)
+            entry["stored_at_unix"] = 1
+            metadata.write_text(json.dumps(entry), encoding="utf-8")
+            expired_ref = json.dumps(expired)
+            absent_ref = json.dumps({**expired, "hash": "0" * 64})
+
+            def lookup(text):
+                try:
+                    return json.loads(tf.restore(text, query="record"))
+                except _sdk.MissingError as error:
+                    return error.code
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                outcomes = list(pool.map(lookup, [reference, absent_ref, expired_ref] * 4))
+            self.assertEqual(outcomes, [rows[index], "not_found", "expired"] * 4)
+            self.assertEqual(tf.stats().retrieval, {"hit": 5, "miss": 5, "expired": 4})
+            self.assertEqual(tf.stats().calls, 1)
+
+            with Tokenfold(store=True, namespace="other", data_dir=directory) as other:
+                for text in (reference, absent_ref, expired_ref):
+                    with self.assertRaises(_sdk.RefusedError) as denied:
+                        other.restore(text)
+                    self.assertEqual(denied.exception.code, "namespace_denied")
+                self.assertEqual(other.stats().retrieval, {"hit": 0, "miss": 0, "expired": 0})
+            tf.close()
+            with self.assertRaises(UnavailableError) as closed:
+                tf.restore(reference)
+            self.assertEqual(closed.exception.code, "closed")
+            self.assertEqual(tf.stats().retrieval, {"hit": 5, "miss": 5, "expired": 4})
         with self.assertRaises(InputError) as refused:
             _sdk.retrieve_tool("unrecognized")
         self.assertEqual(refused.exception.code, "bad_option")

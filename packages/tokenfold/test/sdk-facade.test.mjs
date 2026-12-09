@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +9,24 @@ import * as root from '../dist/index.js';
 import * as sdk from '../dist/sdk.js';
 import { native } from '../dist/native.js';
 import { InputError, Tokenfold, UnavailableError, prepare } from '../dist/sdk.js';
+
+test('staged root has one stateless default in a fresh process', () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'tokenfold-sdk-root-'));
+  try {
+    const script = `
+import assert from 'node:assert/strict';
+const { prepare, restore, stats } = await import(process.argv[1]);
+const replies = await Promise.all([prepare('first'), prepare('second')]);
+assert.deepEqual(replies.map(d => d.output), ['first', 'second']);
+assert.equal(await restore('ordinary text'), 'ordinary text');
+assert.equal(stats().calls, 2);
+assert.deepEqual(stats().retrieval, { hit: 0, miss: 0, expired: 0 });`;
+    execFileSync(process.execPath, ['--input-type=module', '-e', script, new URL('../dist/sdk.js', import.meta.url).href],
+      { cwd, timeout: 20000, env: { ...process.env, TOKENFOLD_DATA_DIR: join(cwd, 'data'),
+        TOKENFOLD_CONFIG_DIR: join(cwd, 'config'), TOKENFOLD_SDK_OFF: '0' } });
+    assert.deepEqual(readdirSync(cwd), []);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
 
 test('irreversible preparation requires consent and never publishes row originals', async () => {
   const rows = Array.from({ length: 20 }, (_, id) => ({ id, note: 'fixture detail, '.repeat(45) }));
@@ -597,7 +615,7 @@ test('decision display and required budget do not publish content', async () => 
   }
 });
 
-test('retrieval is opt-in and counts explicit lookups', async () => {
+test('retrieval is opt-in and counts parallel lookup outcomes', async () => {
   assert.equal(await sdk.restore('plain text'), 'plain text');
   const rows = Array.from({ length: 20 }, (_, i) => ({
     id: String(18446744073709551615n - BigInt(i)), detail: 'original record '.repeat(42),
@@ -622,6 +640,36 @@ test('retrieval is opt-in and counts explicit lookups', async () => {
     assert.deepEqual(JSON.parse(await tf.restore(reference, { query: 'record' })), rows[index]);
     await assert.rejects(tf.restore(reference, { query: 'nonmatching' }), { name: 'MissingError', code: 'not_found' });
     assert.deepEqual(tf.stats().retrieval, { hit: 1, miss: 1, expired: 0 });
+
+    const expired = marked.slice(index + 1).find(row => '$tf_ref' in row).$tf_ref;
+    // Age one real SDK entry in this disposable store without racing a short TTL.
+    const metadata = join(dataDir, 'retrieve', 'facade', `${expired.hash}.meta.json`);
+    const entry = JSON.parse(readFileSync(metadata, 'utf8'));
+    assert.ok(entry.ttl_seconds > 0);
+    writeFileSync(metadata, JSON.stringify({ ...entry, stored_at_unix: 1 }));
+    const expiredRef = JSON.stringify(expired);
+    const absentRef = JSON.stringify({ ...expired, hash: '0'.repeat(64) });
+    const batch = await Promise.all(Array.from({ length: 4 }, async () => {
+      const hit = tf.restore(reference, { query: 'record' }).then(JSON.parse);
+      const miss = assert.rejects(tf.restore(absentRef), { name: 'MissingError', code: 'not_found' });
+      const stale = assert.rejects(tf.restore(expiredRef), { name: 'MissingError', code: 'expired' });
+      const [row] = await Promise.all([hit, miss, stale]);
+      return row;
+    }));
+    assert.deepEqual(batch, Array(4).fill(rows[index]));
+    assert.deepEqual(tf.stats().retrieval, { hit: 5, miss: 5, expired: 4 });
+    assert.equal(tf.stats().calls, 1);
+
+    const other = new Tokenfold({ store: true, namespace: 'other', dataDir });
+    try {
+      for (const text of [reference, absentRef, expiredRef]) {
+        await assert.rejects(other.restore(text), { name: 'RefusedError', code: 'namespace_denied' });
+      }
+      assert.deepEqual(other.stats().retrieval, { hit: 0, miss: 0, expired: 0 });
+    } finally { other.close(); }
+    tf.close();
+    await assert.rejects(tf.restore(reference), { name: 'UnavailableError', code: 'closed' });
+    assert.deepEqual(tf.stats().retrieval, { hit: 5, miss: 5, expired: 4 });
   } finally {
     tf.close();
     rmSync(dataDir, { recursive: true });

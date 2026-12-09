@@ -1,5 +1,6 @@
 import asyncio
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import get_ident
@@ -83,6 +84,22 @@ class TestProviderWrappers(unittest.TestCase):
         self.assertIs(edited["extra_headers"], args["extra_headers"])
         self.assertEqual(source.chat.completions.create(**args)["messages"][2]["content"], ORIGINAL)
         self.assertEqual(tf.stats().calls, 1)
+
+    def test_fifty_parallel_wrapper_calls_prepare_once_without_busy_skips(self):
+        source = SyncChat()
+        args = [chat_args(f'{{ "row" : [{index}, 2, 3, 4, 5] }}') for index in range(50)]
+        with Tokenfold() as tf, ThreadPoolExecutor(max_workers=2) as pool:
+            send = tf.wrap(source).chat.completions.create
+            replies = list(pool.map(lambda request: send(**request), args))
+            for index, (reply, request) in enumerate(zip(replies, args, strict=True)):
+                self.assertEqual(reply["messages"][2]["content"], f'{{"row":[{index},2,3,4,5]}}')
+                self.assertIs(reply["messages"][0], request["messages"][0])
+                self.assertIs(reply["messages"][1], request["messages"][1])
+                self.assertIs(reply["extra_headers"], request["extra_headers"])
+            self.assertEqual(len(source.sent), 50)
+            self.assertEqual(tf.stats().calls, 50)
+            self.assertEqual(tf.stats().changed, 50)
+            self.assertEqual(tf.stats().skips, {})
 
     def test_wrapper_named_model_counts_without_rewriting_the_provider_model(self):
         receipts = []
