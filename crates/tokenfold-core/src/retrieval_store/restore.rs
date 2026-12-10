@@ -1,8 +1,8 @@
 use serde_json::Value;
 
 use super::{
-    RetrievalOutcome, RetrievalReference, RetrievalStore, hex_sha256, restore_size_refusal,
-    validate_reference,
+    RetrievalOutcome, RetrievalReference, RetrievalStore, TEXT_FRAME_KEY, hex_sha256,
+    restore_size_refusal, validate_reference,
 };
 use crate::errors::TokenFoldError;
 use crate::safety::parse_unambiguous_json;
@@ -14,6 +14,7 @@ pub enum MarkerKind {
     Hash,
     Json,
     LegacyText,
+    Text,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,7 +24,7 @@ pub struct ResolvedMarkers {
     pub kind: Option<MarkerKind>,
 }
 
-/// Restore a standalone reference, all JSON row markers, or a legacy wrap capture.
+/// Restore a standalone reference, all JSON row markers, a text frame, or a legacy wrap capture.
 ///
 /// Plain input is returned unchanged. A marker in an original is data: this function resolves
 /// only markers present in the supplied input. A failed lookup returns no bytes. The optional
@@ -63,6 +64,12 @@ pub fn resolve_markers(
     if matches!(trimmed.first(), Some(b'[' | b'{')) {
         match parse_unambiguous_json(trimmed) {
             Ok(value) => {
+                if let Some(parts) = value.get(TEXT_FRAME_KEY) {
+                    if value.as_object().is_none_or(|fields| fields.len() != 1) {
+                        return Err(invalid_marker());
+                    }
+                    return resolver.text(parts.as_array().ok_or_else(invalid_marker)?);
+                }
                 if let Some(reference) = wrapped_json_reference(&value)? {
                     return resolver.single(reference, MarkerKind::Json, None);
                 }
@@ -146,13 +153,15 @@ fn contains_marker_key(input: &[u8], mut expired: impl FnMut() -> bool) -> Optio
                 escaped = true;
             } else if byte == b'"' {
                 start = None;
-                // A seven-character key with every character escaped cannot exceed 44 bytes.
-                if end - open < 44 {
+                // A quoted key contains at most six bytes per escaped ASCII character.
+                if end - open <= 6 * TEXT_FRAME_KEY.len() + 1 {
                     let key = &input[open..=end];
                     if (key == br#""$tf_ref""#
+                        || key == br#""$tf_text_v1""#
                         || (key.contains(&b'\\')
-                            && serde_json::from_slice::<String>(key)
-                                .is_ok_and(|key| key == "$tf_ref")))
+                            && serde_json::from_slice::<String>(key).is_ok_and(|key| {
+                                matches!(key.as_str(), "$tf_ref" | TEXT_FRAME_KEY)
+                            })))
                         && input[end + 1..].trim_ascii_start().starts_with(b":")
                     {
                         return (!expired()).then_some(true);
@@ -175,6 +184,57 @@ struct Resolver<'a> {
 }
 
 impl Resolver<'_> {
+    fn text(
+        &mut self,
+        parts: &[Value],
+    ) -> Result<RetrievalOutcome<ResolvedMarkers>, TokenFoldError> {
+        let references = parts
+            .iter()
+            .map(|part| {
+                if part.is_string() {
+                    Ok(None)
+                } else {
+                    wrapped_json_reference(part)?
+                        .map(Some)
+                        .ok_or_else(invalid_marker)
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let marker_count = references.iter().flatten().count();
+        if marker_count == 0 {
+            return Err(invalid_marker());
+        }
+        let mut bytes = Vec::new();
+        for (part, reference) in parts.iter().zip(references) {
+            let original = if let Some(reference) = reference {
+                match self.read(&reference)? {
+                    RetrievalOutcome::Found(original) => Some(original),
+                    other => return Ok(other.map(|_| unreachable!("found handled above"))),
+                }
+            } else {
+                None
+            };
+            let span = if let Some(original) = original.as_deref() {
+                std::str::from_utf8(original)
+                    .map_err(|_| invalid_marker())?
+                    .as_bytes()
+            } else {
+                part.as_str().ok_or_else(invalid_marker)?.as_bytes()
+            };
+            if let Some(refused) =
+                restore_size_refusal(bytes.len().saturating_add(span.len()), self.limit)
+            {
+                return Ok(refused);
+            }
+            bytes.extend_from_slice(span);
+        }
+        Ok(RetrievalOutcome::Found(ResolvedMarkers {
+            bytes,
+            marker_count,
+            kind: Some(MarkerKind::Text),
+        }))
+    }
+
     fn read(&mut self, reference: &RetrievalReference) -> Result<RetrievalOutcome, TokenFoldError> {
         let namespace = reference
             .namespace

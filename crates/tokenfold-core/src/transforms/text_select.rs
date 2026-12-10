@@ -1,13 +1,63 @@
-//! Deterministic extractive prose selection. This planner does not publish or encode markers.
+//! Deterministic extractive prose selection and reversible frame proposals.
 
 use std::ops::Range;
 
 use crate::relevance::{Bm25Index, Chunk};
+use crate::retrieval_store::{
+    TEXT_FRAME_KEY, contains_inline_marker_checked, hex_sha256, is_safe_path_component,
+};
+use crate::transforms::json_prune::{DroppedItem, marker_json};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectionSpan {
     pub range: Range<usize>,
     pub keep: bool,
+}
+
+/// A screened frame that is not yet publishable. Its originals must be committed
+/// atomically, and the complete wire representation must pass the caller's budget.
+#[derive(Debug)]
+pub struct ReversibleTextPlan {
+    pub wire: Vec<u8>,
+    pub originals: Vec<DroppedItem>,
+}
+
+/// Encode one existing SHA-256 reference per dropped run. Does not open the store.
+pub fn plan_reversible(
+    text: &str,
+    query: &str,
+    visible_budget: usize,
+    namespace: &str,
+) -> Option<ReversibleTextPlan> {
+    if !is_safe_path_component(namespace)
+        || crate::transforms::redaction::contains_secret(text.as_bytes())
+        || contains_inline_marker_checked(text.as_bytes(), || false) != Some(false)
+    {
+        return None;
+    }
+    let spans = select(text, query, visible_budget)?;
+    let mut originals = Vec::new();
+    let parts: Vec<_> = spans
+        .into_iter()
+        .enumerate()
+        .map(|(index, span)| {
+            let exact = &text[span.range];
+            if span.keep {
+                serde_json::Value::String(exact.to_owned())
+            } else {
+                let hash = hex_sha256(exact.as_bytes());
+                let marker = marker_json(&hash, namespace);
+                originals.push(DroppedItem {
+                    hash,
+                    bytes: exact.as_bytes().to_vec(),
+                    pointer: format!("/{TEXT_FRAME_KEY}/{index}"),
+                });
+                marker
+            }
+        })
+        .collect();
+    let wire = serde_json::to_vec(&serde_json::json!({ (TEXT_FRAME_KEY): parts })).ok()?;
+    (wire.len() < text.len()).then_some(ReversibleTextPlan { wire, originals })
 }
 
 /// Rank intact text spans by BM25 against the caller's query. Preserve headings,
@@ -155,6 +205,66 @@ fn is_underline(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::select;
+    use crate::retrieval_store::{MarkerKind, RetrievalOutcome, RetrievalStore, resolve_markers};
+
+    #[test]
+    fn reversible_frame_restores_every_byte_and_fails_closed_without_all_originals() {
+        let filler = "The port staff checks the inventory before dispatch. ";
+        let answer = "線路的重試延遲是七秒。";
+        let input = format!(
+            "Intro.\r\n{}{}{}\r\nEnd.\r\n",
+            filler.repeat(10),
+            answer,
+            filler.repeat(10)
+        );
+        let plan = super::plan_reversible(&input, "線路重試延遲是多少？", input.len() / 4, "mine")
+            .unwrap();
+        assert!(plan.wire.len() < input.len());
+        assert!(
+            crate::retrieval_store::contains_inline_marker_checked(&plan.wire, || false).unwrap()
+        );
+        assert!(std::str::from_utf8(&plan.wire).unwrap().contains(answer));
+        assert!(plan.originals.len() >= 2);
+        let store = RetrievalStore::memory();
+        for item in &plan.originals[..plan.originals.len() - 1] {
+            assert_eq!(
+                store.store(&item.bytes, "mine", None).unwrap().hash,
+                item.hash
+            );
+        }
+        let allowed = ["mine".to_owned()];
+        let restore =
+            |budget| resolve_markers(&plan.wire, Some(&store), "mine", &allowed, budget).unwrap();
+        assert_eq!(restore(None), RetrievalOutcome::Missing);
+        let final_run = plan.originals.last().unwrap();
+        store.store(&final_run.bytes, "mine", None).unwrap();
+        let RetrievalOutcome::Found(restored) = restore(None) else {
+            panic!("text restore failed")
+        };
+        assert_eq!(restored.kind, Some(MarkerKind::Text));
+        assert_eq!(restored.marker_count, plan.originals.len());
+        assert_eq!(restored.bytes, input.as_bytes());
+        assert!(matches!(
+            restore(Some(input.len() - 1)),
+            RetrievalOutcome::OverBudget { .. }
+        ));
+        assert_eq!(
+            resolve_markers(&plan.wire, Some(&store), "other", &["other".into()], None).unwrap(),
+            RetrievalOutcome::Unauthorized
+        );
+    }
+
+    #[test]
+    fn malformed_versioned_text_frames_are_not_plain_passthrough() {
+        for malformed in [
+            br#"{"$tf_text_v1":[],"$tf_text_v1":[]}"#.as_slice(),
+            br#"{"$tf_text_v1":["inline only"]}"#,
+            br#"{"$tf_text_v1":["inline",17]}"#,
+            br#"{"$tf_text_v1":{}}"#,
+        ] {
+            assert!(resolve_markers(malformed, None, "default", &[], None).is_err());
+        }
+    }
 
     #[test]
     fn keeps_buried_answer_headings_and_edges_within_byte_budget() {

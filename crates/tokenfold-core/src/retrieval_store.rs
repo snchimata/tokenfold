@@ -32,6 +32,8 @@ pub use query::RetrievalQuery;
 pub(crate) use restore::contains_json_marker;
 pub use restore::{MarkerKind, ResolvedMarkers, contains_inline_marker_checked, resolve_markers};
 
+pub(crate) const TEXT_FRAME_KEY: &str = "$tf_text_v1";
+
 /// `tokenfold.toml`'s documented `[retrieval].ttl_seconds` default (7 days).
 pub const DEFAULT_TTL_SECONDS: u64 = 604_800;
 /// How long GC keeps only a hash/namespace and an expiry timestamp after deleting the original.
@@ -1611,7 +1613,7 @@ fn write_metadata_atomically(meta_path: &Path, meta: &EntryMeta) -> Result<(), T
 
 /// Rejects values that would let a namespace or hash escape the store root via path
 /// traversal (`..`, embedded separators) when used as a directory/file name component.
-fn is_safe_path_component(value: &str) -> bool {
+pub(crate) fn is_safe_path_component(value: &str) -> bool {
     !value.is_empty()
         && !value.contains('/')
         && !value.contains('\\')

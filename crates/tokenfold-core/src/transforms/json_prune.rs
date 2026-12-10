@@ -744,7 +744,7 @@ fn assemble(
     bytes
 }
 
-fn marker_json(hash: &str, namespace: &str) -> Value {
+pub(crate) fn marker_json(hash: &str, namespace: &str) -> Value {
     let mut inner = Map::new();
     inner.insert("hash".to_string(), Value::String(hash.to_string()));
     inner.insert("alg".to_string(), Value::String("sha256".to_string()));
