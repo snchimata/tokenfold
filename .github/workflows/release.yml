@@ -140,7 +140,7 @@ jobs:
           if [[ "$target" == *windows* ]]; then ext=".exe"; fi
           mkdir release-assets
           build="target/$target/release"
-          # The raw CLI filename is used by existing installers.
+          # Keep an internal reference binary to verify the packaged CLI byte for byte.
           cp "$build/tokenfold$ext" "release-assets/tokenfold-$target$ext"
           tar -czf "release-assets/tokenfold-$target.tar.gz" -C "$build" "tokenfold$ext" "tokenfold-proxy$ext"
           cd release-assets
@@ -231,7 +231,7 @@ jobs:
       - uses: softprops/action-gh-release@v3
         with:
           files: release/*
-          body: Download checksums are listed in `SHA256SUMS`. These files are checksummed, not signed.
+          body: Download the CLI and proxy in your platform archive. Check archives and AppImages against `SHA256SUMS`; these files are not signed.
           prerelease: ${{ steps.release-channel.outputs.prerelease }}
           generate_release_notes: true
           fail_on_unmatched_files: true

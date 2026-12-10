@@ -71,20 +71,22 @@ normalized Python version (e.g. `0.7.0a1`) in the runtime manifest and
 `__version__`, and pin the Python `select` extra to that exact runtime. For
 stable versions, keep the existing same-minor range.
 
-Before release, require the five-platform installed-artifact matrix (Python 3.12/3.13,
+Before release, require the five-platform installed-artifact matrix (Python 3.11/3.13,
 Node 22/24), wheel/sdist and packed addon execution, shared fixtures and lifecycle
 checks. GNU native addons and musl CLI binaries are distinct assets. A local Windows
 pass is not evidence for other targets. See [SDK migration](docs/sdk-migration.md).
 Alpha 1 Rust tests also run on Linux, Windows, and both macOS architectures in
 the existing workspace, Windows smoke, and cross-platform golden CI jobs.
 
-Release publication validates the names and SHA-256 sidecars of the raw CLI
-downloads, paired CLI/proxy archives, AppImages and npm addon tarballs before
-staging the public assets. The two AppImage `.zsync` files are required. One
-`tokenfold-sboms.tar.gz` contains indexed CLI and proxy CycloneDX inventories
-for all five release targets; it does not describe the AppImages or SDKs.
+Release publication validates the private build inputs and stages 11 public
+uploads: five paired CLI/proxy archives, two AppImages, two AppImage `.zsync`
+files, one SBOM bundle, and one `SHA256SUMS`. GitHub adds two source archives.
+The raw CLI binaries and individual checksum sidecars are used for validation
+but are not uploaded. `tokenfold-sboms.tar.gz` contains indexed CLI and proxy
+CycloneDX inventories for all five release targets; it does not describe the
+AppImages or SDKs.
 Each paired archive must contain the CLI and proxy executables, and the archived
-CLI must match the standalone download byte for byte.
+CLI must match the internal reference binary byte for byte.
 Each AppImage build checks its embedded updater selector. Staging checks that
 the corresponding `.zsync` file points to the same release asset and has the
 right size, digest, and block-table length. Verify the actual download URLs on
@@ -171,7 +173,7 @@ artifact digests and a fresh install. Existing tested artifacts remain the sourc
 
 Normal releases use the trusted publisher for each native npm package without
 falling back to the release token. npm smoke tests and publication use the
-exact checksum-verified native tarballs attached to the GitHub Release.
+exact checksum-verified native tarballs from the pinned Release workflow run.
 If native publication fails, verify that the package's trusted publisher
 authorizes this repository and workflow before rerunning the failed job.
 Don't disable 2FA or change the tag.

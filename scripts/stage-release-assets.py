@@ -131,22 +131,23 @@ def stage(version: str, dist: Path, output: Path) -> None:
         if checksum:
             checksummed.add(name)
             add(folder, name + ".sha256")
+            private.add(name + ".sha256")
 
     for target, platform in PLATFORMS.items():
         cli = f"tokenfold-{target}"
         extension = ".exe" if platform == "win32-x64" else ""
         add(cli, cli + extension, checksum=True)
         add(cli, cli + ".tar.gz", checksum=True)
-        private.add(cli + ".tar.gz.sha256")
+        private.add(cli + extension)
         cli_archives.append((cli + extension, cli + ".tar.gz", extension))
         addon = f"sdk-native-{target.replace('-musl', '-gnu')}"
         name = f"tokenfold-native-{platform}-{version}.tgz"
         add(addon, name, checksum=True)
-        private.update((name, name + ".sha256"))
+        private.add(name)
         if target.endswith("-musl"):
             name = f"tokenfold-native-{platform}-musl-{version}.tgz"
             add(f"sdk-native-{target}", name, checksum=True)
-            private.update((name, name + ".sha256"))
+            private.add(name)
 
     for arch in ("x86_64", "aarch64"):
         image = f"tokenfold-{version}-anylinux-{arch}.AppImage"
@@ -197,12 +198,11 @@ def stage(version: str, dist: Path, output: Path) -> None:
     checksums = []
     for name in sorted(public):
         shutil.copyfile(assets[name], output / name)
-        if not name.endswith(".sha256"):
-            digest = digests.get(name)
-            if digest is None:
-                with assets[name].open("rb") as asset:
-                    digest = hashlib.file_digest(asset, "sha256").hexdigest()
-            checksums.append(f"{digest}  {name}\n")
+        digest = digests.get(name)
+        if digest is None:
+            with assets[name].open("rb") as asset:
+                digest = hashlib.file_digest(asset, "sha256").hexdigest()
+        checksums.append(f"{digest}  {name}\n")
     (output / "SHA256SUMS").write_text("".join(checksums), encoding="ascii", newline="\n")
     print(f"Staged {len(public) + 1} validated public assets")
 

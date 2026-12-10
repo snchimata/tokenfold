@@ -251,8 +251,12 @@ build artifacts are not duplicated on the GitHub release page. To install the
 proxy through npm, install the matching
 `@tokenfold/cli-*` platform package directly, then run `npx --no-install tokenfold-proxy --version`.
 For example, on Linux x64 use `npm install @tokenfold/cli-linux-x64`.
-The standalone CLI downloads and their checksum URLs are unchanged.
-The Linux AppImage also includes the proxy; pass `tokenfold-proxy` as the first
+If a script downloads the standalone `tokenfold-<target>` or Windows `.exe`
+from the latest release, switch it to the matching `tokenfold-<target>.tar.gz`,
+check it against `SHA256SUMS`, and extract the CLI from the archive. Previously
+tagged downloads are unchanged.
+The Linux AppImage also includes the proxy. Verify it with `SHA256SUMS`; the
+`.zsync` auto-update files remain available. Pass `tokenfold-proxy` as the first
 argument, for example `./tokenfold-<version>-anylinux-<arch>.AppImage tokenfold-proxy --version`.
 
 The proxy listens on `127.0.0.1:8787` by default. Non-loopback binds require

@@ -32,18 +32,16 @@ class StageAssets(unittest.TestCase):
             folder = f"tokenfold-{target}"
             extension = ".exe" if platform.startswith("win32") else ""
             cli_name = folder + extension
-            self.asset(folder, cli_name, checksum=True)
+            self.asset(folder, cli_name, checksum=True, public=False)
             self.write_cli_archive(target, [
                 ("tokenfold" + extension, (self.dist / folder / cli_name).read_bytes()),
                 ("tokenfold-proxy" + extension, b"fixture:proxy"),
             ])
             addon = f"tokenfold-native-{platform}-{VERSION}.tgz"
-            self.asset(f"sdk-native-{target.replace('-musl', '-gnu')}", addon, checksum=True)
-            self.expected.difference_update({addon, addon + ".sha256"})
+            self.asset(f"sdk-native-{target.replace('-musl', '-gnu')}", addon, checksum=True, public=False)
             if target.endswith("-musl"):
                 name = f"tokenfold-native-{platform}-musl-{VERSION}.tgz"
-                self.asset(f"sdk-native-{target}", name, checksum=True)
-                self.expected.difference_update({name, name + ".sha256"})
+                self.asset(f"sdk-native-{target}", name, checksum=True, public=False)
         for arch in ("x86_64", "aarch64"):
             name = f"tokenfold-{VERSION}-anylinux-{arch}.AppImage"
             self.asset(f"tokenfold-anylinux-{arch}", name, checksum=True)
@@ -89,15 +87,15 @@ class StageAssets(unittest.TestCase):
                     inventories.append({"binary": binary, "target": target, "file": file, "sha256": digest})
             add("index.json", json.dumps({"version": version, "inventories": inventories}).encode())
 
-    def asset(self, folder, name, *, checksum=False):
+    def asset(self, folder, name, *, checksum=False, public=True):
         path = self.dist / folder / name
         path.parent.mkdir(parents=True, exist_ok=True)
         data = f"fixture:{name}".encode()
         path.write_bytes(data)
-        self.expected.add(name)
+        if public:
+            self.expected.add(name)
         if checksum:
             path.with_name(name + ".sha256").write_text(f"{hashlib.sha256(data).hexdigest()}  {name}\n")
-            self.expected.add(name + ".sha256")
 
     def run_stage(self):
         return subprocess.run([sys.executable, SCRIPT, VERSION, self.dist, self.out],
@@ -106,13 +104,13 @@ class StageAssets(unittest.TestCase):
     def test_stages_exact_public_inventory(self):
         result = self.run_stage()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(self.expected), 23)
+        self.assertEqual(len(self.expected), 11)
         self.assertEqual({p.name for p in self.out.iterdir()}, self.expected)
         for path in self.out.iterdir():
             if path.name != "SHA256SUMS":
                 self.assertEqual(path.read_bytes(), next(self.dist.glob(f"*/{path.name}")).read_bytes())
         sums = (self.out / "SHA256SUMS").read_text().splitlines()
-        downloads = sorted(name for name in self.expected - {"SHA256SUMS"} if not name.endswith(".sha256"))
+        downloads = sorted(self.expected - {"SHA256SUMS"})
         self.assertEqual(sums, [
             f"{hashlib.sha256((self.out / name).read_bytes()).hexdigest()}  {name}"
             for name in downloads

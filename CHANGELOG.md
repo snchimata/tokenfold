@@ -3,9 +3,11 @@
 
 ## [Unreleased]
 
-- Streamline GitHub Releases: keep native npm packages in the verified workflow
-  handoff and use one `SHA256SUMS` for downloads. Keep existing standalone CLI
-  checksum URLs and AppImage update files.
+- Streamline GitHub Releases: ship one paired CLI/proxy archive per platform,
+  the Linux AppImages and their update files, one SBOM bundle, and one
+  `SHA256SUMS`. Native npm builds stay in the verified workflow handoff.
+  Existing version-pinned standalone CLI downloads are unchanged; for new
+  releases, download the matching archive and verify it with `SHA256SUMS`.
 
 - Default provider forwarding to stable per-unit compression with session policy pins.
   Use `--cache-mode token --envelope-minify` for the previous Chat and Messages
