@@ -272,7 +272,7 @@ jobs:
       - name: Download GitHub release CLI/proxy archives and checksums
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern "tokenfold-*-*.tar.gz*" --dir target/npm-assets
+        run: gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern "tokenfold-*-*.tar.gz*" --pattern SHA256SUMS --dir target/npm-assets
       - run: node scripts/stage-npm-platform-packages.mjs "$VERSION" target/npm-assets target/npm-platforms
       - run: npm ci
         working-directory: packages/tokenfold

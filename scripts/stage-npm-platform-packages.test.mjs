@@ -1,7 +1,7 @@
 ﻿import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -77,6 +77,43 @@ test("rejects a mismatched platform checksum", async () => {
       }),
       error => /SHA-256 mismatch for tokenfold-x86_64-apple-darwin\.tar\.gz/.test(error.stderr),
     );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("stages the five platforms from one manifest with no public archive sidecars", async () => {
+  const { assets, directory, output } = await fixture();
+  try {
+    const sidecars = (await readdir(assets)).filter(name => name.endsWith(".sha256"));
+    const sums = await Promise.all(sidecars.map(name => readFile(join(assets, name), "utf8")));
+    await writeFile(join(assets, "SHA256SUMS"), sums.join(""));
+    for (const name of sidecars) await unlink(join(assets, name));
+    execFileSync(process.execPath, [script, version, assets, output], { cwd: root, stdio: "pipe" });
+    assert.equal((await readdir(output)).length, 5);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a present checksum manifest never falls back to archive sidecars", async () => {
+  const { assets, directory, output } = await fixture();
+  try {
+    const sidecars = (await readdir(assets)).filter(name => name.endsWith(".sha256"));
+    const sums = await Promise.all(sidecars.map(name => readFile(join(assets, name), "utf8")));
+    for (const [contents, error] of [
+      [[...sums, sums[0]].join(""), /duplicate SHA-256 entry/],
+      [sums.slice(1).join(""), /missing SHA-256 entry for tokenfold-/],
+      [sums.join("").replace(/^[a-f0-9]{64}/, "0".repeat(64)), /SHA-256 mismatch for tokenfold-/],
+      [sums.join("") + "invalid\n", /invalid SHA-256 entry/],
+    ]) {
+      await writeFile(join(assets, "SHA256SUMS"), contents);
+      assert.throws(() => execFileSync(process.execPath, [script, version, assets, output], {
+        cwd: root,
+        stdio: "pipe",
+      }), err => error.test(err.stderr));
+    }
+    await assert.rejects(stat(output), { code: "ENOENT" });
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

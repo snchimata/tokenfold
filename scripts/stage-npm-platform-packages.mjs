@@ -30,13 +30,40 @@ async function sha256(path) {
   return hash.digest("hex");
 }
 
+const checksumLine = /^([a-f0-9]{64}) [ *](tokenfold-[\w.+-]+)$/;
+const manifest = await readFile(join(assets, "SHA256SUMS"), "utf8").catch(error => {
+  if (error.code !== "ENOENT") throw error;
+  return null;
+});
+const expectedChecksums = new Map();
+if (manifest !== null) {
+  for (const line of manifest.replace(/\r?\n$/, "").split(/\r?\n/)) {
+    const match = checksumLine.exec(line);
+    if (!match) throw new Error("invalid SHA-256 entry in SHA256SUMS");
+    if (expectedChecksums.has(match[2])) throw new Error(`duplicate SHA-256 entry for ${match[2]}`);
+    expectedChecksums.set(match[2], match[1]);
+  }
+}
+
+// Check all input digests before staging any registry package directories.
+for (const [, , target] of packages) {
+  const name = `tokenfold-${target}.tar.gz`;
+  const archive = join(assets, name);
+  let expected = expectedChecksums.get(name);
+  if (manifest === null) {
+    // Older releases published one checksum file for each archive.
+    const match = checksumLine.exec((await readFile(`${archive}.sha256`, "utf8")).trimEnd());
+    if (match?.[2] === name) expected = match[1];
+  } else if (!expected) {
+    throw new Error(`missing SHA-256 entry for ${name}`);
+  }
+  if (expected !== await sha256(archive)) throw new Error(`SHA-256 mismatch for ${name}`);
+}
+
 for (const [os, cpu, target] of packages) {
   const packageDirectory = `cli-${os}-${cpu}`;
   const directory = join(output, packageDirectory);
   const archiveName = `tokenfold-${target}.tar.gz`;
-  const archive = join(assets, archiveName);
-  const expected = (await readFile(`${archive}.sha256`, "utf8")).trim().split(/\s+/)[0].toLowerCase();
-  if (expected !== await sha256(archive)) throw new Error(`SHA-256 mismatch for ${archiveName}`);
 
   const ext = os === "win32" ? ".exe" : "";
   const binaries = [`tokenfold${ext}`, `tokenfold-proxy${ext}`];

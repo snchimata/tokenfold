@@ -245,10 +245,13 @@ Works out-of-the-box with any client or framework that accepts a custom base URL
 <summary><strong>Proxy routing, streaming, and stderr telemetry details</strong></summary>
 
 Starting with 0.7, GitHub Releases provide a checksummed `tokenfold-<target>.tar.gz`
-with both executables. To install the proxy through npm, install the matching
+with both executables. Verify the archive against the release's `SHA256SUMS`.
+Python and Node packages are distributed through PyPI and npm; the native npm
+build artifacts are not duplicated on the GitHub release page. To install the
+proxy through npm, install the matching
 `@tokenfold/cli-*` platform package directly, then run `npx --no-install tokenfold-proxy --version`.
 For example, on Linux x64 use `npm install @tokenfold/cli-linux-x64`.
-The standalone CLI downloads are unchanged.
+The standalone CLI downloads and their checksum URLs are unchanged.
 The Linux AppImage also includes the proxy; pass `tokenfold-proxy` as the first
 argument, for example `./tokenfold-<version>-anylinux-<arch>.AppImage tokenfold-proxy --version`.
 

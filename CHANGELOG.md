@@ -3,6 +3,10 @@
 
 ## [Unreleased]
 
+- Streamline GitHub Releases: keep native npm packages in the verified workflow
+  handoff and use one `SHA256SUMS` for downloads. Keep existing standalone CLI
+  checksum URLs and AppImage update files.
+
 - Default provider forwarding to stable per-unit compression with session policy pins.
   Use `--cache-mode token --envelope-minify` for the previous Chat and Messages
   whole-envelope minifier. Unit telemetry labels local token estimates as approximate.

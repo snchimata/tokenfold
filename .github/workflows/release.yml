@@ -231,7 +231,7 @@ jobs:
       - uses: softprops/action-gh-release@v3
         with:
           files: release/*
-          body: SHA-256 checksummed; not signed.
+          body: Download checksums are listed in `SHA256SUMS`. These files are checksummed, not signed.
           prerelease: ${{ steps.release-channel.outputs.prerelease }}
           generate_release_notes: true
           fail_on_unmatched_files: true

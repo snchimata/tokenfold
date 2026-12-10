@@ -270,7 +270,7 @@ test("npm packaging uses the pinned release-run addons, never the public copies 
   assert.match(pack, /run-id: \$\{\{ steps\.release-addons\.outputs\.run-id \}\}/);
   assert.match(pack, /merge-multiple: false\s+path: target\/release-addons/);
   assert.match(pack, /native-addon-handoff\.py stage "\$VERSION" target\/release-addons target\/npm-tarballs/);
-  assert.match(pack, /gh release download "v\$VERSION" .* --pattern "tokenfold-\*-\*\.tar\.gz\*" --dir target\/npm-assets/);
+  assert.match(pack, /gh release download "v\$VERSION" .* --pattern "tokenfold-\*-\*\.tar\.gz\*" --pattern SHA256SUMS --dir target\/npm-assets/);
   assert.match(release, /native-addon-handoff\.py pin "\$GITHUB_RUN_ID" release-artifacts\.json/);
   assert.match(release, /native_artifact_retention_days: \$\{\{ github\.event_name == 'push' && 30 \|\| 1 \}\}/);
   assert.match(sdk, /retention-days: \$\{\{ inputs\.native_artifact_retention_days \}\}/);

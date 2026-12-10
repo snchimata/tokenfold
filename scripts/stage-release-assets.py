@@ -10,8 +10,8 @@ import tarfile
 import zlib
 
 
-# Keep in sync with the CLI release matrix. The historical public fallback
-# uses the GNU Linux addons, while the new musl addons stay in the handoff.
+# Keep in sync with the CLI release matrix. Both GNU and musl npm addons stay
+# in the workflow handoff, not on the public download page.
 PLATFORMS = {
     "x86_64-apple-darwin": "darwin-x64",
     "aarch64-apple-darwin": "darwin-arm64",
@@ -137,10 +137,12 @@ def stage(version: str, dist: Path, output: Path) -> None:
         extension = ".exe" if platform == "win32-x64" else ""
         add(cli, cli + extension, checksum=True)
         add(cli, cli + ".tar.gz", checksum=True)
+        private.add(cli + ".tar.gz.sha256")
         cli_archives.append((cli + extension, cli + ".tar.gz", extension))
-        # Public fallback until publishing can retrieve the exact release-run artifacts.
         addon = f"sdk-native-{target.replace('-musl', '-gnu')}"
-        add(addon, f"tokenfold-native-{platform}-{version}.tgz", checksum=True)
+        name = f"tokenfold-native-{platform}-{version}.tgz"
+        add(addon, name, checksum=True)
+        private.update((name, name + ".sha256"))
         if target.endswith("-musl"):
             name = f"tokenfold-native-{platform}-musl-{version}.tgz"
             add(f"sdk-native-{target}", name, checksum=True)
@@ -192,9 +194,17 @@ def stage(version: str, dist: Path, output: Path) -> None:
 
     output.mkdir()  # A retry must not reuse a partially staged directory.
     public = assets.keys() - private
+    checksums = []
     for name in sorted(public):
         shutil.copyfile(assets[name], output / name)
-    print(f"Staged {len(public)} validated public assets")
+        if not name.endswith(".sha256"):
+            digest = digests.get(name)
+            if digest is None:
+                with assets[name].open("rb") as asset:
+                    digest = hashlib.file_digest(asset, "sha256").hexdigest()
+            checksums.append(f"{digest}  {name}\n")
+    (output / "SHA256SUMS").write_text("".join(checksums), encoding="ascii", newline="\n")
+    print(f"Staged {len(public) + 1} validated public assets")
 
 
 if __name__ == "__main__":

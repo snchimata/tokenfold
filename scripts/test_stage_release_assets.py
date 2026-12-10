@@ -27,7 +27,7 @@ class StageAssets(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.dist = Path(temporary.name) / "dist"
         self.out = Path(temporary.name) / "release"
-        self.expected = set()
+        self.expected = {"SHA256SUMS"}
         for target, platform in TARGETS:
             folder = f"tokenfold-{target}"
             extension = ".exe" if platform.startswith("win32") else ""
@@ -37,8 +37,9 @@ class StageAssets(unittest.TestCase):
                 ("tokenfold" + extension, (self.dist / folder / cli_name).read_bytes()),
                 ("tokenfold-proxy" + extension, b"fixture:proxy"),
             ])
-            self.asset(f"sdk-native-{target.replace('-musl', '-gnu')}",
-                       f"tokenfold-native-{platform}-{VERSION}.tgz", checksum=True)
+            addon = f"tokenfold-native-{platform}-{VERSION}.tgz"
+            self.asset(f"sdk-native-{target.replace('-musl', '-gnu')}", addon, checksum=True)
+            self.expected.difference_update({addon, addon + ".sha256"})
             if target.endswith("-musl"):
                 name = f"tokenfold-native-{platform}-musl-{VERSION}.tgz"
                 self.asset(f"sdk-native-{target}", name, checksum=True)
@@ -68,7 +69,7 @@ class StageAssets(unittest.TestCase):
                 archive.addfile(entry, io.BytesIO(contents))
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         path.with_name(filename + ".sha256").write_text(f"{digest}  {filename}\n")
-        self.expected.update((filename, filename + ".sha256"))
+        self.expected.add(filename)
 
     def write_bundle(self, *, version=VERSION, bad_checksum=False):
         bundle = self.dist / "sbom/tokenfold-sboms.tar.gz"
@@ -105,10 +106,22 @@ class StageAssets(unittest.TestCase):
     def test_stages_exact_public_inventory(self):
         result = self.run_stage()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(self.expected), 37)
+        self.assertEqual(len(self.expected), 23)
         self.assertEqual({p.name for p in self.out.iterdir()}, self.expected)
         for path in self.out.iterdir():
-            self.assertEqual(path.read_bytes(), next(self.dist.glob(f"*/{path.name}")).read_bytes())
+            if path.name != "SHA256SUMS":
+                self.assertEqual(path.read_bytes(), next(self.dist.glob(f"*/{path.name}")).read_bytes())
+        sums = (self.out / "SHA256SUMS").read_text().splitlines()
+        downloads = sorted(name for name in self.expected - {"SHA256SUMS"} if not name.endswith(".sha256"))
+        self.assertEqual(sums, [
+            f"{hashlib.sha256((self.out / name).read_bytes()).hexdigest()}  {name}"
+            for name in downloads
+        ])
+
+    def test_rejects_corruption_in_a_private_gnu_addon(self):
+        tarball = next(self.dist.glob("sdk-native-*-gnu/*.tgz"))
+        tarball.write_bytes(b"wrong private artifact")
+        self.assert_refused("checksum mismatch")
 
     def test_rejects_corruption_in_a_private_musl_addon(self):
         tarball = next(self.dist.glob("sdk-native-*-musl/*.tgz"))
