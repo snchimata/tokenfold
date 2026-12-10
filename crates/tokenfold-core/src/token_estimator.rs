@@ -342,6 +342,7 @@ impl TokenEstimator for ByteHeuristicEstimator {
 pub struct TiktokenEstimator {
     model: &'static str,
     bpe: tiktoken_rs::CoreBPE,
+    special_prefix: Option<u8>,
 }
 
 #[cfg(feature = "tiktoken")]
@@ -349,25 +350,44 @@ impl TiktokenEstimator {
     pub fn o200k_base() -> Result<Self, crate::errors::TokenFoldError> {
         let bpe = tiktoken_rs::o200k_base()
             .map_err(|e| crate::errors::TokenFoldError::EstimatorError(e.to_string()))?;
-        Ok(Self {
-            model: "o200k_base",
-            bpe,
-        })
+        Ok(Self::with_bpe("o200k_base", bpe))
     }
 
     pub fn cl100k_base() -> Result<Self, crate::errors::TokenFoldError> {
         let bpe = tiktoken_rs::cl100k_base()
             .map_err(|e| crate::errors::TokenFoldError::EstimatorError(e.to_string()))?;
-        Ok(Self {
-            model: "cl100k_base",
+        Ok(Self::with_bpe("cl100k_base", bpe))
+    }
+
+    fn with_bpe(model: &'static str, bpe: tiktoken_rs::CoreBPE) -> Self {
+        let specials = bpe.special_tokens();
+        let special_prefix = specials
+            .iter()
+            .next()
+            .and_then(|token| token.as_bytes().first().copied())
+            .filter(|prefix| {
+                specials
+                    .iter()
+                    .all(|token| token.as_bytes().first() == Some(prefix))
+            });
+        Self {
+            model,
             bpe,
-        })
+            special_prefix,
+        }
     }
 
     fn count_uncached(&self, bytes: &[u8]) -> usize {
-        self.bpe
-            .encode_with_special_tokens(&String::from_utf8_lossy(bytes))
-            .len()
+        let text = String::from_utf8_lossy(bytes);
+        // Without the shared prefix, the special matcher cannot change the exact count.
+        if self
+            .special_prefix
+            .is_some_and(|byte| !text.as_bytes().contains(&byte))
+        {
+            self.bpe.encode_ordinary(&text).len()
+        } else {
+            self.bpe.encode_with_special_tokens(&text).len()
+        }
     }
 
     fn count_independent_lines(&self, bytes: &[u8]) -> Option<usize> {
@@ -629,6 +649,31 @@ fn exact_split(left: u8, right: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "tiktoken")]
+    #[test]
+    fn ordinary_fast_path_preserves_pinned_special_and_raw_counts() {
+        for encoding in ["o200k_base", "cl100k_base"] {
+            let estimator = bundled_encoding(encoding).unwrap();
+            let marker = br#"{"$tf_ref":{"hash":"9fc0d9700e6d4ed36bf12cf5a76d4328018fb9bf5f60499ff0c603dd5f344c6a","alg":"sha256","namespace":"default"}}"#;
+            for bytes in [
+                marker.as_slice(),
+                b"before <|endoftext|> after",
+                b"literal <, not special",
+                b"invalid \xff near <|endofprompt|>",
+                "مرحبا café 雪".as_bytes(),
+            ] {
+                let text = String::from_utf8_lossy(bytes);
+                assert_eq!(
+                    estimator.count_uncached(bytes),
+                    estimator.bpe.encode_with_special_tokens(&text).len(),
+                    "{encoding}: {text}"
+                );
+            }
+            assert_eq!(estimator.special_prefix, Some(b'<'));
+            assert_eq!(estimator.count_uncached(b"<|endoftext|>"), 1);
+        }
+    }
 
     #[cfg(feature = "tiktoken")]
     #[test]
