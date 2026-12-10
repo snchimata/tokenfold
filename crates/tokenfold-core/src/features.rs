@@ -81,6 +81,8 @@ pub struct FeatureSettings {
     pub compress_user_messages: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frozen_prefix_messages: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_exclusions_digest: Option<String>,
     pub store_originals: bool,
     pub keep_ratio: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -116,6 +118,9 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
         compress_system: policy.role_policy.compress_system,
         compress_user_messages: policy.role_policy.compress_user_messages,
         frozen_prefix_messages: Some(policy.role_policy.frozen_prefix_messages).filter(|&n| n != 0),
+        tool_exclusions_digest: (!policy.excluded_tools.is_empty()).then(|| {
+            hex_sha256(&serde_json::to_vec(&policy.excluded_tools).expect("tool names are strings"))
+        }),
         store_originals: policy.store_originals,
         keep_ratio: policy.pruning_enabled().then_some(policy.lossy_ratio),
         query_ranked: (policy.pruning_enabled() && policy.pruning_query.is_some()).then_some(true),

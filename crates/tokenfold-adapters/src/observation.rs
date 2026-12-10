@@ -42,7 +42,7 @@
 //! already works, so a candidate that cannot be proven safe is never emitted.
 
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -75,12 +75,12 @@ mod wire;
 
 /// The canonical OpenAI Chat Completions route.
 pub const CHAT_COMPLETIONS_ROUTE: &str = "/v1/chat/completions";
-pub const OBSERVATION_POLICY_REVISION: &str = "1.2";
+pub const OBSERVATION_POLICY_REVISION: &str = "1.3";
 
 /// The revision of the adapter's unit eligibility and verification rules.
 pub fn observation_policy_revision(format: AdapterFormat) -> &'static str {
     if format == AdapterFormat::OpenAiChat {
-        "1.3"
+        "1.4"
     } else {
         OBSERVATION_POLICY_REVISION
     }
@@ -1712,6 +1712,12 @@ fn observe_since(
         compression.role_policy.compress_system || compression.role_policy.compress_user_messages;
     let frozen = compression.role_policy.frozen_prefix_messages;
     let guard_numbers = sdk.as_ref().is_some_and(|sdk| sdk.guard_numbers);
+    let selection = roles::Selection {
+        compression,
+        observation: policy,
+        skip: &skip,
+        expired: &expired,
+    };
     let Ok(raw_wire) = std::str::from_utf8(payload) else {
         return Ok(keep(Disposition::NotAChatRequest));
     };
@@ -1725,18 +1731,10 @@ fn observe_since(
             {
                 return Ok(keep(Disposition::NotAChatRequest));
             }
-            provider::responses_units(
-                &baseline,
-                raw_wire,
-                policy,
-                frozen,
-                &skip,
-                &expired,
-                guard_numbers,
-            )
+            provider::responses_units(&baseline, raw_wire, &selection, guard_numbers)
         }
         AdapterFormat::GeminiGenerateContent => {
-            provider::gemini_units(&baseline, raw_wire, policy, frozen, &skip, &expired)
+            provider::gemini_units(&baseline, raw_wire, &selection)
         }
         _ => {
             let Some(messages) = baseline.get("messages").and_then(Value::as_array) else {
@@ -1752,15 +1750,7 @@ fn observe_since(
                 }));
             };
             let units = if format == AdapterFormat::AnthropicMessages {
-                anthropic_eligible_results(
-                    messages,
-                    &raw,
-                    policy,
-                    frozen,
-                    &skip,
-                    &expired,
-                    guard_numbers,
-                )
+                anthropic_eligible_results(messages, &raw, &selection, guard_numbers)
             } else {
                 eligible_results(
                     messages,
@@ -1768,6 +1758,7 @@ fn observe_since(
                     frozen,
                     ChatEligibility {
                         policy,
+                        excluded_tools: &compression.excluded_tools,
                         committed: &committed,
                         below_minimum: &below_minimum,
                         expired: &expired,
@@ -1781,12 +1772,6 @@ fn observe_since(
     };
     let mut tool_count = eligible.len();
     if role_units {
-        let selection = roles::Selection {
-            compression,
-            observation: policy,
-            skip: &skip,
-            expired: &expired,
-        };
         match format {
             AdapterFormat::OpenAiResponses => {
                 provider::responses_role_units(&baseline, raw_wire, &selection, &mut eligible);
@@ -2069,17 +2054,20 @@ fn compress_result(
 
 struct ChatEligibility<'a> {
     policy: &'a ObservationPolicy,
+    excluded_tools: &'a BTreeSet<String>,
     committed: &'a dyn Fn(&str) -> bool,
     below_minimum: &'a dyn Fn(&str) -> bool,
     expired: &'a dyn Fn() -> bool,
     guard_numbers: bool,
 }
 
-fn is_protected_file_tool(tool: Option<&str>) -> bool {
-    matches!(
-        tool,
-        Some("Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit")
-    )
+fn is_excluded_tool(tool: Option<&str>, additional: &BTreeSet<String>) -> bool {
+    tool.is_some_and(|name| {
+        matches!(
+            name,
+            "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "retrieve"
+        ) || additional.contains(name)
+    })
 }
 
 /// Collects the eligible OpenAI Chat results.
@@ -2093,6 +2081,7 @@ fn eligible_results<'a>(
     frozen: usize,
     ChatEligibility {
         policy,
+        excluded_tools,
         committed,
         below_minimum,
         expired,
@@ -2123,7 +2112,7 @@ fn eligible_results<'a>(
             calls.len() == group.len()
                 && calls.iter().zip(group).all(|(call, result)| {
                     !expired()
-                        && !is_protected_file_tool(call["function"]["name"].as_str())
+                        && !is_excluded_tool(call["function"]["name"].as_str(), excluded_tools)
                         && call["id"].as_str().is_some_and(|id| {
                             !id.is_empty()
                                 && ids.insert(id)
@@ -2228,20 +2217,16 @@ fn chat_result_format(
 fn anthropic_eligible_results<'a>(
     messages: &'a [Value],
     raw: &RawChat<'a>,
-    policy: &ObservationPolicy,
-    frozen: usize,
-    skip: &dyn Fn(&str) -> bool,
-    expired: &dyn Fn() -> bool,
+    selection: &roles::Selection<'_>,
     guard_numbers: bool,
 ) -> Vec<Eligible<'a>> {
     let mut eligible = Vec::new();
     for (index, (pair, wire)) in messages.windows(2).zip(raw.messages.windows(2)).enumerate() {
-        if expired() {
+        if (selection.expired)() {
             return Vec::new();
         }
-        if index + 1 >= frozen
-            && let Some(group) =
-                anthropic_group(pair, wire, index + 1, policy, skip, expired, guard_numbers)
+        if index + 1 >= selection.compression.role_policy.frozen_prefix_messages
+            && let Some(group) = anthropic_group(pair, wire, index + 1, selection, guard_numbers)
         {
             eligible.extend(group);
         }
@@ -2253,11 +2238,15 @@ fn anthropic_group<'a>(
     pair: &'a [Value],
     wire: &[RawMessage<'a>],
     user_index: usize,
-    policy: &ObservationPolicy,
-    skip: &dyn Fn(&str) -> bool,
-    expired: &dyn Fn() -> bool,
+    selection: &roles::Selection<'_>,
     guard_numbers: bool,
 ) -> Option<Vec<Eligible<'a>>> {
+    let roles::Selection {
+        observation: policy,
+        skip,
+        expired,
+        ..
+    } = *selection;
     let [assistant, user] = pair else { return None };
     if assistant.get("role").and_then(Value::as_str) != Some("assistant")
         || user.get("role").and_then(Value::as_str) != Some("user")
@@ -2270,7 +2259,7 @@ fn anthropic_group<'a>(
     for call in calls.iter().filter(|block| block["type"] == "tool_use") {
         let id = call["id"].as_str().filter(|id| !id.is_empty())?;
         let name = call["name"].as_str();
-        if expired() || is_protected_file_tool(name) || ids.insert(id, name).is_some() {
+        if expired() || selection.excludes_tool(name) || ids.insert(id, name).is_some() {
             return None;
         }
     }
@@ -2922,12 +2911,14 @@ mod tests {
         let units = provider::responses_units(
             &parsed,
             &body,
-            &active,
-            0,
-            &|_| false,
-            &|| {
-                polls.set(polls.get() + 1);
-                polls.get() >= 12
+            &roles::Selection {
+                compression: &compression_policy(),
+                observation: &active,
+                skip: &|_| false,
+                expired: &|| {
+                    polls.set(polls.get() + 1);
+                    polls.get() >= 12
+                },
             },
             false,
         );

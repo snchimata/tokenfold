@@ -49,6 +49,7 @@ struct CompressionSettings {
     thresholds: tokenfold_core::budget::SizeThresholds,
     reserve_output_tokens: usize,
     role_policy: tokenfold_core::budget::RolePolicy,
+    excluded_tools: std::collections::BTreeSet<String>,
     disabled: Vec<String>,
     selection: FeatureSelection,
     representation: Representation,
@@ -70,6 +71,7 @@ pub fn serve(
         thresholds: host_policy.thresholds,
         reserve_output_tokens: host_policy.reserve_output_tokens,
         role_policy: host_policy.role_policy,
+        excluded_tools: host_policy.excluded_tools(),
         disabled: CompressorControls::load_host(config)?
             .resolve(&overrides.compressors, &overrides.disable)?,
         selection: FeatureSelection::load_host(config, overrides)?,
@@ -450,6 +452,7 @@ fn build_policy(
         .thresholds(compression.thresholds)
         .reserve_output_tokens(compression.reserve_output_tokens)
         .role_policy(compression.role_policy)
+        .excluded_tools(compression.excluded_tools.clone())
         .task_scope(compression.selection.task_scope)
         .experimental(compression.selection.experimental)
         .preset(preset)

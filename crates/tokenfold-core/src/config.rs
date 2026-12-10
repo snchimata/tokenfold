@@ -1,7 +1,7 @@
 //! Config discovery and settings shared by the CLI and host services.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -54,6 +54,16 @@ pub struct PolicySection {
     pub thresholds: SizeThresholds,
     #[serde(flatten)]
     pub role_policy: RolePolicy,
+    #[serde(default)]
+    exclude_tools: BTreeSet<String>,
+    #[serde(default)]
+    tools: BTreeMap<String, ToolSettings>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ToolSettings {
+    skip: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +84,30 @@ struct SavingsCandidate {
 }
 
 impl PolicySection {
+    /// Project discovery may change local defaults, but it cannot shadow trusted protections.
+    pub fn trusted_excluded_tools(
+        &self,
+        from_project: bool,
+    ) -> Result<BTreeSet<String>, TokenFoldError> {
+        if from_project {
+            Ok(Self::load_host(None)?.excluded_tools())
+        } else {
+            Ok(self.excluded_tools())
+        }
+    }
+
+    /// A per-tool skip can add a protection, never cancel one.
+    pub fn excluded_tools(&self) -> BTreeSet<String> {
+        let mut excluded = self.exclude_tools.clone();
+        excluded.extend(
+            self.tools
+                .iter()
+                .filter(|(_, rule)| rule.skip)
+                .map(|(name, _)| name.clone()),
+        );
+        excluded
+    }
+
     /// Trusted policy values override profile defaults, but never authorize pruning.
     pub fn default_keep_ratio(
         &self,

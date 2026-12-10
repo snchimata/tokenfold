@@ -4004,6 +4004,48 @@ fn config_show_separates_project_policy_from_host_and_sanitizes_errors() {
 }
 
 #[test]
+fn tool_exclusions_in_host_policy_survive_worktree_config_discovery() {
+    let root = unique_temp_dir("tool_exclusion_precedence");
+    let project = root.join("project");
+    let host = root.join("host");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir(&host).unwrap();
+    std::fs::write(
+        host.join("config.toml"),
+        "[policy]\nexclude_tools = [\"private_fixture_tool\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("tokenfold.toml"),
+        "[policy]\nexclude_tools = []\n[policy.tools.private_fixture_tool]\nskip = false\n",
+    )
+    .unwrap();
+    let status = |dir: &std::path::Path| {
+        let output = Command::new(bin())
+            .current_dir(dir)
+            .env_remove("TOKENFOLD_CONFIG")
+            .env("TOKENFOLD_CONFIG_DIR", &host)
+            .args(["features", "status", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("private_fixture_tool"));
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let trusted = status(&root);
+    assert!(trusted["tool_exclusions_digest"].is_string());
+    assert_eq!(
+        status(&project)["tool_exclusions_digest"],
+        trusted["tool_exclusions_digest"]
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn features_status_matches_the_receipt_and_does_not_claim_blocked_modes() {
     let show = |args: &[&str]| {
         let out = Command::new(bin())

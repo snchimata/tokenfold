@@ -100,6 +100,7 @@ struct PreparePolicy {
     compress_system: Option<bool>,
     #[serde(deserialize_with = "present")]
     frozen_prefix_messages: Option<usize>,
+    exclude_tools: BTreeSet<String>,
     min_unit_tokens: usize,
     min_lossy_tokens: usize,
     min_items: usize,
@@ -314,6 +315,7 @@ fn prepare_policy(
             compress_system: settings.compress_system.unwrap_or_default(),
             frozen_prefix_messages,
         })
+        .excluded_tools(settings.exclude_tools.clone())
         .thresholds(thresholds)
         .reserve_output_tokens(reserve_output_tokens)
         .require_target(options.require_target)

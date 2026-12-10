@@ -106,6 +106,16 @@ fn config_defaults(
             policy.insert(key.into(), size.into());
         }
     }
+    let excluded = cfg
+        .policy
+        .trusted_excluded_tools(project)
+        .map_err(|_| "bad_option")?;
+    if !excluded.is_empty() {
+        policy.insert(
+            "exclude_tools".into(),
+            Value::Array(excluded.into_iter().map(Value::String).collect()),
+        );
+    }
     if !project {
         let roles = cfg.policy.role_policy;
         if cfg.policy.reserve_output_tokens != 0 {
@@ -140,11 +150,20 @@ fn config_defaults(
 
 fn merge_defaults(defaults: &mut Map<String, Value>, options: Map<String, Value>) {
     for (key, value) in options {
-        if key == "policy"
-            && let (Some(Value::Object(default)), Value::Object(given)) =
-                (defaults.get_mut("policy"), &value)
-        {
-            default.extend(given.clone());
+        if key == "policy" {
+            match (defaults.get_mut("policy"), value) {
+                (Some(Value::Object(default)), Value::Object(mut given)) => {
+                    if let (Some(Value::Array(host)), Some(Value::Array(request))) =
+                        (default.get("exclude_tools"), given.get_mut("exclude_tools"))
+                    {
+                        request.extend(host.iter().cloned());
+                    }
+                    default.extend(given);
+                }
+                (_, value) => {
+                    defaults.insert(key, value);
+                }
+            }
         } else {
             defaults.insert(key, value);
         }
@@ -511,6 +530,27 @@ fn increment(counts: &mut BTreeMap<String, u64>, key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_exclusions_from_config_defaults_and_calls_are_additive() {
+        let mut defaults = serde_json::Map::from_iter([(
+            "policy".to_owned(),
+            serde_json::json!({"exclude_tools":["configured"]}),
+        )]);
+        for options in [
+            serde_json::json!({"policy":{"exclude_tools":["client"]}}),
+            serde_json::json!({"policy":{"exclude_tools":["request"]}}),
+        ] {
+            merge_defaults(&mut defaults, options.as_object().unwrap().clone());
+        }
+        let parsed: PrepareOptions = serde_json::from_value(Value::Object(defaults)).unwrap();
+        assert_eq!(
+            parsed.policy.exclude_tools,
+            ["client", "configured", "request"]
+                .map(str::to_owned)
+                .into()
+        );
+    }
 
     #[test]
     fn cancelled_planning_does_not_settle_a_reply_or_update_stats() {

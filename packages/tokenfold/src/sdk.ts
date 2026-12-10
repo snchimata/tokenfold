@@ -25,6 +25,8 @@ export interface Policy {
   reserveOutputTokens?: number;
   keepRatio?: number;
   frozenPrefixMessages?: number;
+  /** Additional matched tool names whose result batches stay unchanged. */
+  excludeTools?: readonly string[];
   /** Only changes eligible earlier user text in prepareRequest. */
   compressUserMessages?: boolean;
   /** Only changes eligible system text in prepareRequest. */
@@ -200,6 +202,7 @@ function nativeOptions(options: Record<string, unknown>) {
   if (Object.hasOwn(options, 'policy')) {
     options.policy = rename(optionObject(options.policy), {
       deadlineMs: 'deadline_ms', keepRatio: 'keep_ratio', frozenPrefixMessages: 'frozen_prefix_messages',
+      excludeTools: 'exclude_tools',
       reserveOutputTokens: 'reserve_output_tokens',
       compressUserMessages: 'compress_user_messages', compressSystem: 'compress_system',
       minUnitTokens: 'min_unit_tokens', minLossyTokens: 'min_lossy_tokens', minItems: 'min_items',

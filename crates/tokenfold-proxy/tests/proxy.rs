@@ -4124,6 +4124,53 @@ fn frozen_host_prefix_keeps_full_parallel_batch_on_forward_and_local_routes() {
 }
 
 #[test]
+fn observation_tool_exclusions_merge_trusted_settings_with_defaults() {
+    use serde_json::json;
+
+    let config = unique_temp_path("proxy_tool_exclusions").with_extension("toml");
+    std::fs::write(
+        &config,
+        "[policy]\nexclude_tools = [\"lookup\"]\n[policy.tools.lookup]\nskip = false\n\
+         [policy.tools.search]\nskip = true\n[policy.tools.Read]\nskip = false\n",
+    )
+    .unwrap();
+    let (upstream, received) = spawn_echo_upstream_for(4);
+    let proxy = ProxyProcess::start(
+        &format!("http://{upstream}"),
+        &[
+            "--config",
+            config.to_str().unwrap(),
+            "--observations",
+            "--representation",
+            "folded",
+        ],
+    );
+    std::fs::remove_file(config).unwrap();
+
+    for tool in ["queue_status", "lookup", "search", "Read"] {
+        let mut fixture = chat_with_one_tool_result();
+        fixture["messages"][1]["tool_calls"][0]["id"] = json!(tool);
+        fixture["messages"][1]["tool_calls"][0]["function"]["name"] = json!(tool);
+        fixture["messages"][2]["tool_call_id"] = json!(tool);
+        let body = serde_json::to_vec(&fixture).unwrap();
+        let response = ureq::post(proxy.url("/v1/chat/completions"))
+            .header("Content-Type", "application/json")
+            .send(body.as_slice())
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let forwarded = received.lock().unwrap();
+        if tool == "queue_status" {
+            assert!(
+                forwarded.len() < body.len(),
+                "the allowed control must shrink"
+            );
+        } else {
+            assert!(forwarded.as_slice() == body, "{tool} must remain inline");
+        }
+    }
+}
+
+#[test]
 fn role_opt_ins_use_host_settings_on_the_existing_observation_route() {
     let config = unique_temp_path("proxy_role_opt_ins").with_extension("toml");
     std::fs::write(

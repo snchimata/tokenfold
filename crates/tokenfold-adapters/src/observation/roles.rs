@@ -1,6 +1,9 @@
 //! Explicit policy for instruction text in otherwise protected provider turns.
 
-use super::{Eligible, ObservationPolicy, RawBlock, RawChat, is_eligible, result_text_parts};
+use super::{
+    Eligible, ObservationPolicy, RawBlock, RawChat, is_eligible, is_excluded_tool,
+    result_text_parts,
+};
 use crate::AdapterFormat;
 use serde_json::Value;
 use tokenfold_core::router::{ContentKind, detect};
@@ -14,6 +17,10 @@ pub(super) struct Selection<'a> {
 }
 
 impl Selection<'_> {
+    pub(super) fn excludes_tool(&self, name: Option<&str>) -> bool {
+        is_excluded_tool(name, &self.compression.excluded_tools)
+    }
+
     pub(super) fn user_allowed(&self, index: usize, latest: Option<usize>) -> bool {
         self.compression.role_policy.compress_user_messages
             && (!self.compression.preserve_latest_user_message || latest != Some(index))

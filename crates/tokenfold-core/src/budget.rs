@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -67,6 +68,8 @@ pub struct CompressionPolicy {
     pub deadline_ms: Option<u64>,
     pub thresholds: SizeThresholds,
     pub role_policy: RolePolicy,
+    /// Additional tool results that must stay inline; defaults are always enforced by the adapter.
+    pub excluded_tools: BTreeSet<String>,
     pub reserve_output_tokens: usize,
     pub preset: Preset,
     pub task_scope: TaskScope,
@@ -405,6 +408,7 @@ pub struct CompressionPolicyBuilder {
     deadline_ms: Option<u64>,
     thresholds: SizeThresholds,
     role_policy: RolePolicy,
+    excluded_tools: BTreeSet<String>,
     reserve_output_tokens: Option<usize>,
     preset: Option<Preset>,
     task_scope: Option<TaskScope>,
@@ -461,6 +465,11 @@ impl CompressionPolicyBuilder {
 
     pub fn role_policy(mut self, role_policy: RolePolicy) -> Self {
         self.role_policy = role_policy;
+        self
+    }
+
+    pub fn excluded_tools(mut self, excluded_tools: BTreeSet<String>) -> Self {
+        self.excluded_tools = excluded_tools;
         self
     }
 
@@ -621,6 +630,7 @@ impl CompressionPolicyBuilder {
             deadline_ms: self.deadline_ms,
             thresholds: self.thresholds,
             role_policy: self.role_policy,
+            excluded_tools: self.excluded_tools,
             target_tokens: self.target_tokens,
             reserve_output_tokens: self.reserve_output_tokens.unwrap_or(0),
             preset: self.preset.unwrap_or(Preset::Balanced),

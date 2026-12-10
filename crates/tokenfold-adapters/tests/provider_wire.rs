@@ -730,6 +730,36 @@ fn reversible_request_requires_an_available_app_tool() {
 }
 
 #[test]
+fn native_tool_exclusions_keep_lossy_outputs_exact_and_change_the_policy_digest() {
+    for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
+        .into_iter()
+        .zip(&FIXTURES)
+    {
+        let rows = reversible_rows().to_string();
+        let body = fixture.render("queue-1", "queue-1", &fixture.wire(&rows));
+        let mut options =
+            json!({"fidelity":"lossy","allow_unrecoverable":true,"policy":{"keep_ratio":0.4}});
+        let allowed = native_request(protocol, &body, options.clone());
+        assert_ne!(
+            allowed["output"].as_str(),
+            Some(body.as_str()),
+            "{protocol}"
+        );
+        options["policy"]["exclude_tools"] = json!(["queue", "queue"]);
+        let excluded = native_request(protocol, &body, options);
+        assert_eq!(
+            excluded["output"].as_str(),
+            Some(body.as_str()),
+            "{protocol}"
+        );
+        assert_ne!(
+            allowed["receipt"]["feature_digest"], excluded["receipt"]["feature_digest"],
+            "{protocol}"
+        );
+    }
+}
+
+#[test]
 fn irreversible_request_prunes_only_the_proven_tool_span_without_retrieval() {
     let rows = reversible_rows();
     let options =

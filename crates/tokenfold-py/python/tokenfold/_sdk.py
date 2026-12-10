@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from asyncio import CancelledError
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from inspect import iscoroutine, iscoroutinefunction
 import json
@@ -43,6 +43,7 @@ class Policy(TypedDict, total=False):
     reserve_output_tokens: int
     keep_ratio: float
     frozen_prefix_messages: int
+    exclude_tools: Sequence[str]
     compress_user_messages: bool
     compress_system: bool
     min_unit_tokens: int

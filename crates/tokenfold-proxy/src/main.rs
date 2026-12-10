@@ -240,6 +240,7 @@ fn main() {
         thresholds: host_policy.thresholds,
         reserve_output_tokens: host_policy.reserve_output_tokens,
         role_policy: host_policy.role_policy,
+        excluded_tools: host_policy.excluded_tools(),
         representation: cli.representation,
         disabled_compressors,
         retrieval_store: Arc::new(retrieval_store),

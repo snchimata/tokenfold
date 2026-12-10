@@ -177,9 +177,23 @@ eligible as role text. The newest user text remains protected unless the caller
 explicitly clears the adapter's latest-user protection.
 
 The provider observation adapter leaves matched `Read`, `Edit`, `Write`,
-`MultiEdit`, and `NotebookEdit` results inline. If a parallel batch includes
-one of these tools, the adapter keeps the whole batch byte-for-byte after
-mandatory secret redaction.
+`MultiEdit`, `NotebookEdit`, and `retrieve` results inline. Add exact,
+case-sensitive names in trusted configuration:
+
+```toml
+[policy]
+exclude_tools = ["read_repository_file"]
+
+[policy.tools.lookup_fixture]
+skip = true
+```
+
+`skip = true` adds a protection; `skip = false` cannot remove one.
+An auto-discovered worktree config cannot replace the trusted exclusion list.
+If a parallel batch includes an excluded tool, the adapter keeps the whole
+batch byte-for-byte after mandatory secret redaction. Provider SDK calls can
+also add names with `policy.exclude_tools` (Python) or `policy.excludeTools`
+(TypeScript); these lists cannot clear trusted exclusions.
 
 In Chat Completions, tool results must match the preceding assistant's call
 IDs exactly and in order. An incomplete batch, duplicate ID, or result with

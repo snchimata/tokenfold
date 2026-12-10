@@ -1,8 +1,8 @@
 //! Explicit Responses and GenerateContent selectors. Selection is independent of proxy routing.
 
 use super::{
-    Eligible, ObservationPolicy, RawBlock, is_eligible, is_eligible_result, is_protected_file_tool,
-    result_text_parts, roles::Selection, wire,
+    Eligible, ObservationPolicy, RawBlock, is_eligible, is_eligible_result, result_text_parts,
+    roles::Selection, wire,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -67,12 +67,16 @@ fn is_output(item: &Value) -> bool {
 pub(super) fn responses_units<'a>(
     baseline: &'a Value,
     payload: &'a str,
-    policy: &ObservationPolicy,
-    frozen: usize,
-    skip: &dyn Fn(&str) -> bool,
-    expired: &dyn Fn() -> bool,
+    selection: &Selection<'_>,
     guard_numbers: bool,
 ) -> Vec<Eligible<'a>> {
+    let Selection {
+        compression,
+        observation: policy,
+        skip,
+        expired,
+    } = *selection;
+    let frozen = compression.role_policy.frozen_prefix_messages;
     let Some(items) = baseline["input"].as_array() else {
         return Vec::new();
     };
@@ -157,6 +161,7 @@ pub(super) fn responses_units<'a>(
         } else {
             return Vec::new();
         };
+        eligible_group &= !selection.excludes_tool(tool);
         if eligible_group {
             let units = response_item_units(
                 item,
@@ -189,8 +194,7 @@ fn response_item_units<'a>(
     expired: &dyn Fn() -> bool,
     guard_numbers: bool,
 ) -> Option<Vec<Eligible<'a>>> {
-    if is_protected_file_tool(tool) || (!item["status"].is_null() && item["status"] != "completed")
-    {
+    if !item["status"].is_null() && item["status"] != "completed" {
         return None;
     }
     let output = &item["output"];
@@ -550,20 +554,24 @@ fn exclusive_function_part(part: &Value, expected: &str) -> bool {
 pub(super) fn gemini_units<'a>(
     baseline: &'a Value,
     payload: &'a str,
-    policy: &ObservationPolicy,
-    frozen: usize,
-    skip: &dyn Fn(&str) -> bool,
-    expired: &dyn Fn() -> bool,
+    selection: &Selection<'_>,
 ) -> Vec<Eligible<'a>> {
+    let frozen = selection.compression.role_policy.frozen_prefix_messages;
     if baseline["contents"]
         .as_array()
         .is_some_and(|turns| turns.len() <= frozen)
     {
         return Vec::new();
     }
-    gemini_latest_exchange(baseline, payload, policy, skip, expired)
-        .filter(|units| !units.iter().any(|unit| is_protected_file_tool(unit.tool)))
-        .unwrap_or_default()
+    gemini_latest_exchange(
+        baseline,
+        payload,
+        selection.observation,
+        selection.skip,
+        selection.expired,
+    )
+    .filter(|units| !units.iter().any(|unit| selection.excludes_tool(unit.tool)))
+    .unwrap_or_default()
 }
 
 fn gemini_latest_exchange<'a>(
