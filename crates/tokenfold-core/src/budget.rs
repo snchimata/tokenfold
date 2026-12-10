@@ -341,6 +341,15 @@ impl CompressionPolicy {
                 .any(|id| id == crate::transforms::json_prune::TRANSFORM_ID)
     }
 
+    pub(crate) fn text_selection_enabled(&self) -> bool {
+        self.fidelity == Some(Fidelity::Reversible)
+            && self.pruning_query.is_some()
+            && !self
+                .disabled
+                .iter()
+                .any(|id| id == crate::transforms::text_select::TRANSFORM_ID)
+    }
+
     /// Re-checks the same invariants `CompressionPolicyBuilder::build` enforces, against the
     /// concrete built struct rather than the builder's `Option` fields. Every field here is
     /// `pub`, so a caller can construct or mutate a `CompressionPolicy` directly without ever
@@ -608,7 +617,10 @@ impl CompressionPolicyBuilder {
         let ids = crate::modes::ALL_ENTRIES
             .iter()
             .map(|entry| entry.transform_id.as_str())
-            .chain([crate::transforms::json_prune::TRANSFORM_ID]);
+            .chain([
+                crate::transforms::json_prune::TRANSFORM_ID,
+                crate::transforms::text_select::TRANSFORM_ID,
+            ]);
         for id in ids {
             if !allowed.iter().any(|value| value == id)
                 && !self.disabled.iter().any(|value| value == id)

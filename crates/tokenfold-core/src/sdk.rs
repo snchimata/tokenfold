@@ -13,7 +13,7 @@ use crate::report::{
 use crate::retrieval_store::{DEFAULT_TTL_SECONDS, RetrievalStore, RetrievalStrategy};
 use crate::router::ContentKind;
 use crate::token_estimator::TokenEstimator;
-use crate::transforms::json_prune;
+use crate::transforms::{json_prune, text_select};
 use crate::{
     CompressionInput, CompressionOutput, CompressionPolicy, Fidelity, InputFormat, PruningPolicy,
     Representation,
@@ -384,9 +384,7 @@ fn prepare_policy(
                 .ok_or_else(|| ErrorData::new(Code::BadOption))?,
         );
     }
-    if policy.pruning_enabled() {
-        policy.pruning_query = query;
-    }
+    policy.pruning_query = query;
     Ok(policy)
 }
 
@@ -406,6 +404,7 @@ struct Publication {
     originals: Vec<json_prune::DroppedItem>,
     store: Arc<RetrievalStore>,
     start: Instant,
+    strategy: RetrievalStrategy,
 }
 
 impl Publication {
@@ -434,15 +433,13 @@ impl Publication {
                 )
             })
             .collect();
-        let strategy =
-            RetrievalStrategy::new(json_prune::TRANSFORM_ID, json_prune::TRANSFORM_VERSION);
         let quota = policy.retrieval_max_store_bytes();
         let mut late_result = Ok(());
         let stored = if let Some(finalize) = finalize {
             self.store.store_batch_with_finalizer_until(
                 &entries,
                 quota,
-                Some(&strategy),
+                Some(&self.strategy),
                 expired,
                 || {
                     late_result = finalize();
@@ -453,7 +450,7 @@ impl Publication {
             self.store.store_batch_with_commit_until(
                 &entries,
                 quota,
-                Some(&strategy),
+                Some(&self.strategy),
                 expired,
                 || cancellation.is_none_or(SdkCancellation::commit),
             )
@@ -498,6 +495,7 @@ pub fn publish_provider_originals(
         originals,
         store,
         start,
+        strategy: RetrievalStrategy::new(json_prune::TRANSFORM_ID, json_prune::TRANSFORM_VERSION),
     }
     .publish(policy, report, None, finalize)
 }
@@ -525,7 +523,7 @@ fn prepare(
         Some(client) => client.store.clone(),
         None => resolve_store(store)?,
     };
-    let policy = prepare_policy(&options, mode, store.as_ref())?;
+    let mut policy = prepare_policy(&options, mode, store.as_ref())?;
     let (text, typed) = match input {
         PrepareInput::Text { text } => (text, false),
         PrepareInput::Json { value } => {
@@ -583,6 +581,14 @@ fn prepare(
             kind => (kind.to_string(), InputFormat::PlainText),
         },
     };
+    if format != InputFormat::Json
+        && !matches!(
+            hint,
+            Format::Auto | Format::Text | Format::Kind(ContentKind::Prose)
+        )
+    {
+        policy.pruning_query = None;
+    }
     let reversible_skip =
         if mode != SupportMode::Passthrough && options.fidelity == Fidelity::Reversible {
             if text.len() > restore::MAX_RESTORE_BYTES {
@@ -699,7 +705,7 @@ fn prepare(
                 .map_err(|_| ErrorData::new(Code::NotJson))?
                 .ok_or_else(|| ErrorData::new(Code::Busy))?;
             crate::pipeline::compress_sdk_unsafe_number(input, working)
-        } else if working.pruning_enabled() {
+        } else if working.pruning_enabled() || working.text_selection_enabled() {
             crate::pipeline::plan_sdk_pruning(input, working, start, None, &mut originals)
         } else {
             crate::pipeline::compress_since(input, working, start)
@@ -751,10 +757,20 @@ fn prepare(
         }
     };
     let publication = if mode == SupportMode::Optimize && !originals.is_empty() {
+        let strategy = if report
+            .transforms
+            .iter()
+            .any(|transform| transform.id == text_select::TRANSFORM_ID)
+        {
+            RetrievalStrategy::new(text_select::TRANSFORM_ID, text_select::TRANSFORM_VERSION)
+        } else {
+            RetrievalStrategy::new(json_prune::TRANSFORM_ID, json_prune::TRANSFORM_VERSION)
+        };
         store.map(|(_, store)| Publication {
             originals,
             store,
             start,
+            strategy,
         })
     } else {
         None
@@ -1141,6 +1157,10 @@ fn plan_provider_call(
                     store,
                     originals: preparation.originals,
                     start,
+                    strategy: RetrievalStrategy::new(
+                        json_prune::TRANSFORM_ID,
+                        json_prune::TRANSFORM_VERSION,
+                    ),
                 });
             }
             crate::pipeline::commit_provider_candidate(&mut output, bytes, tokens);

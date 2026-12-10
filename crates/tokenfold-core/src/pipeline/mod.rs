@@ -864,7 +864,7 @@ fn apply_transforms(
     deadline: &Deadline,
     reserve_exhausts_context: bool,
     protect_workflow: bool,
-    planned_originals: Option<&mut Vec<transforms::json_prune::DroppedItem>>,
+    mut planned_originals: Option<&mut Vec<transforms::json_prune::DroppedItem>>,
 ) -> Result<CompressionOutput, TokenFoldError> {
     let target = policy.target_tokens;
     let mut warnings = Vec::new();
@@ -1115,7 +1115,35 @@ fn apply_transforms(
     let mut retrieval = retrieval;
     let mut lossy_applied = false;
     let mut committed_pruning = None;
-    if policy.pruning_enabled() && !lossy_size_allowed && !deadline.expired() {
+    let text_plan = if planned_originals.is_some()
+        && policy.text_selection_enabled()
+        && input.format == InputFormat::PlainText
+        // Originals must reconstruct the byte stream the caller supplied, not an earlier rewrite.
+        && bytes == input.bytes
+        && lossy_size_allowed
+        && target.is_none_or(|target| current_tokens > target)
+        && protected.is_empty()
+        && policy.preserve_patterns.is_none()
+        && !deadline.expired()
+        && crate::router::detect(&bytes) == crate::router::ContentKind::Prose
+        && let (Ok(text), Some(query)) = (std::str::from_utf8(&bytes), &policy.pruning_query)
+    {
+        let budget = (text.len() as f64 * policy.lossy_ratio) as usize;
+        transforms::text_select::plan_reversible(
+            text,
+            query.as_str(),
+            budget,
+            &policy.retrieval_namespace,
+        )
+        .and_then(|plan| {
+            let count = deadline.count_candidate(estimator, &plan.wire)?;
+            (count < current_tokens).then_some((plan, count))
+        })
+    } else {
+        None
+    };
+    let text_selected = text_plan.is_some();
+    if !text_selected && policy.pruning_enabled() && !lossy_size_allowed && !deadline.expired() {
         transform_reports.push(skipped_at(
             transforms::json_prune::TRANSFORM_ID,
             transforms::json_prune::TRANSFORM_VERSION,
@@ -1123,7 +1151,24 @@ fn apply_transforms(
             SkippedReason::DisabledByUser,
         ));
     }
-    if prune && !deadline.expired() {
+    if let (Some((plan, count)), Some(originals)) = (text_plan, planned_originals.as_deref_mut()) {
+        transform_reports.push(TransformReport {
+            id: transforms::text_select::TRANSFORM_ID.into(),
+            version: transforms::text_select::TRANSFORM_VERSION.into(),
+            tokens_before: current_tokens,
+            tokens_after: count,
+            saved_tokens: current_tokens - count,
+            savings_ratio: ratio(current_tokens, count),
+            elapsed_micros: None,
+            status: TransformStatus::Applied,
+            skipped_reason: None,
+            warnings: Vec::new(),
+        });
+        originals.extend(plan.originals);
+        bytes = plan.wire;
+        current_tokens = count;
+        lossy_applied = true;
+    } else if prune && !deadline.expired() {
         let mut protected_rows = false;
         // The lossless branch, computed on a clone: exactly what a run without `--lossy` would
         // have emitted from this point on.
@@ -1255,7 +1300,7 @@ fn apply_transforms(
     }
     report.retrieval = retrieval;
     report.pruning = committed_pruning.or_else(|| {
-        (policy.pruning_enabled() && !deadline.expired()).then(|| {
+        (!text_selected && policy.pruning_enabled() && !deadline.expired()).then(|| {
             let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
             pruning_report(policy, count_array_slots(&value), 0, lossy_applied)
         })

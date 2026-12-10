@@ -8,6 +8,9 @@ use crate::retrieval_store::{
 };
 use crate::transforms::json_prune::{DroppedItem, marker_json};
 
+pub const TRANSFORM_ID: &str = "text_select";
+pub const TRANSFORM_VERSION: &str = "1.0.0";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectionSpan {
     pub range: Range<usize>,

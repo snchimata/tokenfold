@@ -474,6 +474,78 @@ fn reversible_sdk_publishes_only_markers_that_restore() {
 }
 
 #[test]
+fn reversible_sdk_selects_prose_and_publishes_only_an_admitted_frame() {
+    use serde_json::json;
+    use tokenfold_core::sdk::PrepareSession;
+
+    let root = std::env::temp_dir().join(format!("tokenfold-sdk-prose-{}", std::process::id()));
+    let filler = "The port staff checks the inventory before dispatch. ";
+    let answer = "線路的重試延遲是七秒。";
+    let original = format!(
+        "# Dispatch\r\nIntro.\r\n{}{answer}{}\r\nEnd.\r\n",
+        filler.repeat(28),
+        filler.repeat(28)
+    );
+    let store = json!({"namespace":"sdk", "data_dir":root});
+    let call = json!({"input":{"kind":"text","text":original}, "store":store,
+        "options":{"fidelity":"reversible","query":"線路重試延遲是多少？"}});
+    let mut preview = call.clone();
+    preview["options"]["mode"] = json!("observe");
+    let observed = prepare_wire(&preview);
+    assert_eq!(observed["output"], original);
+    assert!(
+        observed["would_save"].as_u64().unwrap_or_default() > 0,
+        "{observed}"
+    );
+    assert!(!root.exists());
+
+    let mut disabled = call.clone();
+    disabled["options"]["disable"] = json!(["text_select"]);
+    assert_eq!(prepare_wire(&disabled)["output"], original);
+    let mut code_hint = call.clone();
+    code_hint["options"]["format"] = json!("code:rust");
+    assert_eq!(prepare_wire(&code_hint)["output"], original);
+    let mut protected = call.clone();
+    protected["options"]["preserve_patterns"] = json!(["before dispatch"]);
+    assert_eq!(prepare_wire(&protected)["output"], original);
+    assert!(!root.exists());
+
+    let mut limited = call.clone();
+    limited["options"]["target_tokens"] = json!(100);
+    limited["options"]["require_target"] = json!(true);
+    let mut session = PrepareSession::begin(&limited.to_string(), "test").unwrap();
+    let count = |id, tokens| {
+        json!({"candidate_id":id,"counter_id":"test","tokens":tokens,"basis":"exact"}).to_string()
+    };
+    let action: serde_json::Value =
+        serde_json::from_str(&session.step(&count(1, 500)).unwrap()).unwrap();
+    assert_eq!(action["purpose"], "candidate");
+    assert!(action["payload"].as_str().unwrap().contains("$tf_text_v1"));
+    session.step(&count(2, 101)).unwrap();
+    let refusal: serde_json::Value = serde_json::from_str(&session.finish().unwrap()).unwrap();
+    assert_eq!(refusal["error"]["code"], "unmet");
+    assert!(!root.exists());
+
+    let mut allow_text_only = call;
+    allow_text_only["options"]["compressors"] = json!(["text_select"]);
+    let decision = prepare_wire(&allow_text_only);
+    let output = decision["output"].as_str().unwrap();
+    assert!(output.contains("$tf_text_v1") && output.contains(answer));
+    assert!(
+        decision["receipt"]["transforms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == "text_select" && t["status"] == "applied")
+    );
+    assert_eq!(
+        restore_wire(json!({"text":output, "store":store}))["output"],
+        original
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn sdk_keeps_exact_bytes_already_in_the_clients_store() {
     use serde_json::json;
     use tokenfold_core::retrieval_store::RetrievalStore;

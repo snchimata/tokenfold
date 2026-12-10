@@ -302,10 +302,12 @@ pub fn validate_compressor_id(id: &str, disable: bool) -> Result<(), String> {
         if disable {
             return Err("secret_redaction cannot be disabled".to_string());
         }
-    } else if id != crate::transforms::json_prune::TRANSFORM_ID
-        && !ALL_ENTRIES
-            .iter()
-            .any(|entry| entry.transform_id.as_str() == id)
+    } else if !matches!(
+        id,
+        crate::transforms::json_prune::TRANSFORM_ID | crate::transforms::text_select::TRANSFORM_ID
+    ) && !ALL_ENTRIES
+        .iter()
+        .any(|entry| entry.transform_id.as_str() == id)
     {
         return Err(format!("unknown compressor ID {id:?}"));
     }

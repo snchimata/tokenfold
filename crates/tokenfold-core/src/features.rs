@@ -103,6 +103,8 @@ pub struct FeatureSettings {
 /// tokens for a particular payload. The ordered catalog and fixed-field digest input are
 /// independent of hash-map iteration, OS paths, config source, and user input.
 pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
+    let text_selection = policy.text_selection_enabled();
+    let ranking = policy.pruning_enabled() || text_selection;
     let settings = FeatureSettings {
         preset: mode_label(policy.preset),
         task_scope: task_scope_label(policy.task_scope),
@@ -132,8 +134,8 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
             )
         }),
         store_originals: policy.store_originals,
-        keep_ratio: policy.pruning_enabled().then_some(policy.lossy_ratio),
-        query_ranked: (policy.pruning_enabled() && policy.pruning_query.is_some()).then_some(true),
+        keep_ratio: ranking.then_some(policy.lossy_ratio),
+        query_ranked: (ranking && policy.pruning_query.is_some()).then_some(true),
         protects_matching_rows: policy.preserve_patterns.is_some().then_some(true),
         sdk_tokenizer: policy.sdk_model.map(|model| model.tokenizer),
         sdk_tokenizer_is_exact: policy.sdk_model.map(|model| model.is_exact),
@@ -193,6 +195,18 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
         false,
         pruning,
     ));
+    if policy.fidelity == Some(Fidelity::Reversible) && policy.pruning_query.is_some() {
+        features.push(FeatureStatus::new(
+            crate::transforms::text_select::TRANSFORM_ID,
+            crate::transforms::text_select::TRANSFORM_VERSION,
+            false,
+            if text_selection {
+                FeatureReason::Explicit
+            } else {
+                FeatureReason::Disabled
+            },
+        ));
+    }
     let bytes = serde_json::to_vec(&(SNAPSHOT_VERSION, &settings, &features))
         .expect("the feature snapshot contains only JSON-compatible fields");
     FeatureSnapshot {
