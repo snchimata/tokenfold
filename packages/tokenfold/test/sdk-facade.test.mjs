@@ -742,7 +742,14 @@ test('pre-aborted prepare and prepareRequest reject with the original reason', a
   } finally { tf.close(); }
 });
 
-test('aborted native preparation does not report a decision or publish reversible originals', async () => {
+test('native preparation cancelled before commitment does not report or publish originals', async () => {
+  const proto = native()._SdkClient.prototype;
+  const originals = [
+    ['prepareJson', proto.prepareJson],
+    ['prepareRequestJson', proto.prepareRequestJson],
+  ];
+  const gate = Promise.withResolvers();
+  const queued = [];
   const dataDir = mkdtempSync(join(tmpdir(), 'tokenfold-sdk-cancel-'));
   const hooks = [];
   const tf = new Tokenfold({ store: true, dataDir, onReceipt: receipt => hooks.push(receipt) });
@@ -752,6 +759,14 @@ test('aborted native preparation does not report a decision or publish reversibl
   const reason = new Error('fixture cancelled');
   const options = { fidelity: 'reversible', policy: { keepRatio: 0.35, deadlineMs: 4000 } };
   try {
+    for (const [method, original] of originals) {
+      proto[method] = function (...args) {
+        // Let the abort win deterministically before a native worker can commit.
+        const task = gate.promise.then(() => original.apply(this, args));
+        queued.push(task);
+        return task;
+      };
+    }
     const pending = tf.prepare(input, { ...options, signal: abort.signal });
     abort.abort(reason);
     await assert.rejects(pending, error => error === reason);
@@ -766,12 +781,25 @@ test('aborted native preparation does not report a decision or publish reversibl
     const pendingRequest = tf.prepareRequest(request, { protocol: 'openai_chat', signal: requestAbort.signal });
     requestAbort.abort(reason);
     await assert.rejects(pendingRequest, error => error === reason);
+    assert.equal(queued.length, 2);
+    gate.resolve();
+    for (const wire of await Promise.all(queued)) {
+      assert.equal(JSON.parse(wire).error.code, 'cancelled');
+    }
     assert.equal(tf.stats().calls, 0);
+    assert.deepEqual(hooks, []);
+    assert.ok(!readdirSync(dataDir, { recursive: true }).some(name => name.endsWith('.bin')));
     const retry = await tf.prepare(input, { ...options, signal: new AbortController().signal });
     assert.equal(retry.changed, true);
     assert.match(retry.output, /\$tf_ref/);
     assert.equal(hooks.length, 1);
-  } finally { tf.close(); rmSync(dataDir, { recursive: true, force: true }); }
+  } finally {
+    gate.resolve();
+    for (const [method, original] of originals) proto[method] = original;
+    await Promise.allSettled(queued);
+    tf.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
 });
 
 test('abort does not wait for an unsettled native task, but cannot revoke a committed decision', async () => {
