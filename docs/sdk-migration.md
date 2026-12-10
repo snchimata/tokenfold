@@ -41,6 +41,10 @@ In `prepare`, use `format="auto"`, `"text"`, or a detector label such as
 it cannot rewrite embedded message content. Other detector hints are for
 string inputs.
 
+`format="search"` opts in to a lossless fold for repeated paths in
+`path:line:excerpt` search output. It preserves line numbers, excerpt bytes, and
+line endings. Pass the folded text to `restore` to recover the original.
+
 Lossless CLI, MCP and local HTTP calls that explicitly declare
 `openai_json` or `anthropic_json` use the same tool-result rules as SDK
 provider preparation. They still apply mandatory local redaction and report

@@ -367,6 +367,9 @@ fn prepare_policy(
     if let Some(allowed) = &options.compressors {
         builder = builder.restrict_compressors(allowed).map_err(bad_option)?;
     }
+    if matches!(options.format, Some(Format::Kind(ContentKind::Search))) {
+        builder = builder.enable(crate::transforms::search::TRANSFORM_ID);
+    }
     for id in &options.disable {
         builder = builder.disable(id.as_str());
     }

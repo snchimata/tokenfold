@@ -13,6 +13,7 @@ pub mod logs;
 pub mod record_select;
 pub mod redaction;
 pub mod schema;
+pub mod search;
 pub mod text_select;
 
 pub use crate::modes::TransformId;

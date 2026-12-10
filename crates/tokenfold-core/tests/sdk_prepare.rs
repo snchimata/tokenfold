@@ -546,6 +546,48 @@ fn reversible_sdk_selects_prose_and_publishes_only_an_admitted_frame() {
 }
 
 #[test]
+fn explicitly_selected_search_fold_restores_path_hits_exactly() {
+    use serde_json::json;
+    use tokenfold_core::{DecodeFormat, decode};
+
+    let path = r"C:\workspace\operations\incident-response\service-readiness\reference-manual\dispatch-guide.md";
+    let original = [
+        "active queue",
+        "heartbeat still runs",
+        "alternate route stays on hold",
+        "keep trailing space ",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, excerpt)| format!("{path}:00{}:2:{excerpt}", index + 1))
+    .collect::<Vec<_>>()
+    .join("\r\n");
+    let mut call = json!({"input":{"kind":"text","text":original},
+        "options":{"format":"search","compressors":["search_fold"],"fidelity":"lossless"}});
+    let decision = prepare_wire(&call);
+    assert_eq!(decision["changed"], true, "{}", decision["reason"]);
+    let folded = decision["output"].as_str().unwrap();
+    assert_eq!(
+        folded.matches(path.replace('\\', "\\\\").as_str()).count(),
+        1
+    );
+    assert!(
+        decision["receipt"]["transforms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|step| step["id"] == "search_fold" && step["status"] == "applied")
+    );
+    assert_eq!(
+        decode(folded.as_bytes(), DecodeFormat::Auto).unwrap(),
+        original.as_bytes()
+    );
+    assert_eq!(restore_wire(json!({"text":folded}))["output"], original);
+    call["options"]["format"] = json!("auto");
+    assert_eq!(prepare_wire(&call)["output"], original);
+}
+
+#[test]
 fn reversible_sdk_record_selection_keeps_whole_records_and_one_marker_per_run() {
     use serde_json::{Value, json};
 

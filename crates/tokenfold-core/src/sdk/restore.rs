@@ -7,7 +7,7 @@ use crate::codec::contains_folded_frame;
 use crate::report::SupportMode;
 use crate::retrieval_store::{RetrievalOutcome, RetrievalQuery, RetrievalStore, resolve_markers};
 use crate::stats::{RetrievalActivity, RetrievalEvent};
-use crate::transforms::{json_dict, json_fold, log_fold};
+use crate::transforms::{json_dict, json_fold, log_fold, search};
 
 // Bound compressed input, cumulative store reads, and each representation on restore.
 pub const MAX_RESTORE_BYTES: usize = 8 * 1024 * 1024;
@@ -176,6 +176,12 @@ fn restore(
 }
 
 fn restore_inline(bytes: Vec<u8>) -> Result<Vec<u8>, Code> {
+    if bytes.starts_with(search::HEADER.as_bytes()) {
+        let text = std::str::from_utf8(&bytes).map_err(|_| Code::BadOption)?;
+        return search::unfold_checked(text, MAX_RESTORE_BYTES, || false)
+            .map_err(|_| Code::BadOption)?
+            .ok_or(Code::TooLarge);
+    }
     if bytes.starts_with(b"__tf_logfold1__\n") {
         let text = std::str::from_utf8(&bytes).map_err(|_| Code::BadOption)?;
         return log_fold::unfold_log_limited(text, MAX_RESTORE_BYTES)

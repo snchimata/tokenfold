@@ -834,14 +834,16 @@ fn build_log_line(line: &str) -> bool {
 }
 
 fn search_line(line: &str) -> bool {
-    let line = match line.as_bytes() {
-        [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic() => &line[2..],
-        _ => line,
+    search_parts(line).is_some()
+}
+
+pub(crate) fn search_parts(line: &str) -> Option<(&str, &str)> {
+    let drive = match line.as_bytes() {
+        [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic() => 2,
+        _ => 0,
     };
-    let Some((path, rest)) = line.split_once(':') else {
-        return false;
-    };
-    looks_like_path(path) && line_hit(rest)
+    let (path, rest) = line[drive..].split_once(':')?;
+    (looks_like_path(path) && line_hit(rest)).then(|| line.split_at(drive + path.len()))
 }
 
 fn looks_like_path(path: &str) -> bool {

@@ -43,6 +43,7 @@ pub enum TransformId {
     JsonFieldFold,
     JsonValueDict,
     SchemaCompaction,
+    SearchFold,
     LogFieldFold,
     LogCompaction,
     DiffCompaction,
@@ -55,6 +56,7 @@ impl TransformId {
             TransformId::JsonFieldFold => "json_field_fold",
             TransformId::JsonValueDict => "json_value_dict",
             TransformId::SchemaCompaction => "schema_compaction",
+            TransformId::SearchFold => crate::transforms::search::TRANSFORM_ID,
             TransformId::LogFieldFold => "log_field_fold",
             TransformId::LogCompaction => "log_compaction",
             TransformId::DiffCompaction => "diff_compaction",
@@ -224,6 +226,20 @@ pub static ALL_ENTRIES: &[ModeEntry] = &[
         max_ratio_aggressive: 0.50,
         task_scopes: &[TaskScope::All],
         applicable_formats: &[InputFormat::OpenAiJson, InputFormat::AnthropicJson],
+    },
+    // Keep search folding opt-in until its default-level fidelity evidence is qualified.
+    ModeEntry {
+        transform_id: TransformId::SearchFold,
+        version: crate::transforms::search::TRANSFORM_VERSION,
+        conservative_enabled: false,
+        balanced_enabled: false,
+        aggressive_enabled: false,
+        experimental: false,
+        max_ratio_conservative: 1.0,
+        max_ratio_balanced: 1.0,
+        max_ratio_aggressive: 1.0,
+        task_scopes: &[TaskScope::All],
+        applicable_formats: &[InputFormat::PlainText, InputFormat::CommandOutput],
     },
     // log_field_fold (v0.4): reversible columnar fold of TEMPLATED log lines — the log-line
     // analogue of json_field_fold (emit each shared line skeleton once + per-line captured fields).

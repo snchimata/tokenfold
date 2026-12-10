@@ -933,6 +933,10 @@ What the flags mean:
   backend with TTL >= 24h (memory backends and near-immediate expiry are
   rejected); `$tf_ref` is reserved.
 
+For plain `path:line:excerpt` search output, `--enable search_fold` can fold
+repeated paths without dropping any result. `tokenfold decode --from text`
+restores the original search output. Mixed or ambiguous lines stay inline.
+
 Preview the projected savings with no store writes:
 
 ```bash

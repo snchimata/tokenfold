@@ -1680,6 +1680,15 @@ fn apply_single_transform(
                 transforms::schema::compact_schema(bytes, 1).map_err(|e| e.to_string())
             }
         }
+        TransformId::SearchFold => {
+            if crate::router::detect(bytes) != crate::router::ContentKind::Search {
+                return Ok(bytes.to_vec());
+            }
+            let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+            transforms::search::fold_checked(text, || deadline.expired())
+                .map(String::into_bytes)
+                .ok_or_else(|| "compression deadline reached".into())
+        }
         TransformId::LogFieldFold => {
             let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
             let min_lines = if policy.preset == Preset::Aggressive {
@@ -2298,6 +2307,19 @@ fn validate_safety(
         // invariant is exact reversibility: unfolding the output must reproduce the input bytes.
         TransformId::LogFieldFold => {
             if !transforms::log_fold::round_trips_checked(before, after, || deadline.expired()) {
+                return false;
+            }
+        }
+        TransformId::SearchFold => {
+            if !std::str::from_utf8(after)
+                .ok()
+                .and_then(|frame| {
+                    transforms::search::unfold_checked(frame, before.len(), || deadline.expired())
+                        .ok()
+                        .flatten()
+                })
+                .is_some_and(|decoded| decoded == before)
+            {
                 return false;
             }
         }

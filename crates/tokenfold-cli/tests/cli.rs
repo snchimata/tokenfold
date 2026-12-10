@@ -3189,6 +3189,51 @@ fn golden_reversible_provider_prose_cli_preserves_the_wire() {
 }
 
 #[test]
+fn golden_lossless_search_fold_cli_preserves_grep_hits() {
+    let path = "src/warehouse/dispatch/known-failures/incident-response/reference/data.rs";
+    let source = [
+        "match one",
+        "a different snippet",
+        "leave trailing space ",
+        "final hit",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, snippet)| format!("{path}:{}:{snippet}", index + 1))
+    .collect::<Vec<_>>()
+    .join("\r\n");
+    let output = run_stdin(
+        &[
+            "compress",
+            "--enable",
+            "search_fold",
+            "--fidelity",
+            "lossless",
+        ],
+        source.as_bytes(),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.starts_with(b"__tf_searchfold1__\n"));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout)
+            .matches(path)
+            .count(),
+        1
+    );
+    let restored = run_stdin(&["decode", "--from", "text"], &output.stdout);
+    assert!(
+        restored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    assert_eq!(restored.stdout, source.as_bytes());
+}
+
+#[test]
 fn golden_reversible_generic_json_cli_offloads_only_admitted_strings() {
     use serde_json::{Value, json};
     use tokenfold_core::retrieval_store::{

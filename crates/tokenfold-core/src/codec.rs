@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::TokenFoldError;
-use crate::transforms::{json_dict, json_fold, log_fold};
+use crate::transforms::{json_dict, json_fold, log_fold, search};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -136,6 +136,14 @@ pub fn decode(input: &[u8], from: DecodeFormat) -> Result<Vec<u8>, TokenFoldErro
             let text = std::str::from_utf8(input).map_err(|e| {
                 TokenFoldError::InvalidInput(format!("text is not valid UTF-8: {e}"))
             })?;
+            if text.starts_with(search::HEADER) {
+                return search::unfold_checked(text, crate::sdk::MAX_RESTORE_BYTES, || false)?
+                    .ok_or_else(|| {
+                        TokenFoldError::InvalidInput(
+                            "search frame exceeds the restore limit".into(),
+                        )
+                    });
+            }
             Ok(log_fold::unfold_log(text).into_bytes())
         }
         DecodeFormat::Auto => unreachable!("auto is resolved above"),
@@ -246,7 +254,7 @@ fn detect_decode_format(input: &[u8]) -> Result<DecodeFormat, TokenFoldError> {
     let text = std::str::from_utf8(input).map_err(|e| {
         TokenFoldError::InvalidInput(format!("encoded input is not valid UTF-8: {e}"))
     })?;
-    if text.starts_with("__tf_logfold1__\n") {
+    if text.starts_with("__tf_logfold1__\n") || text.starts_with(search::HEADER) {
         return Ok(DecodeFormat::Text);
     }
     let json = serde_json::from_slice::<Value>(input).is_ok();
