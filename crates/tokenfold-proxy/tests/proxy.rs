@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 #[path = "../../../tests/fixtures/sdk-prepare/provider_parity.rs"]
 mod provider_parity;
+#[path = "../../../tests/fixtures/sdk-prepare/provider_prose.rs"]
+mod provider_prose;
 
 use tiny_http::{Header, Response, StatusCode};
 use tokenfold_core::measurement::{
@@ -2497,6 +2499,60 @@ fn reversible_forwarding_stores_exact_rows_before_sending_markers_and_tool() {
         }
     }
     upstream_task.join().unwrap();
+    drop(proxy);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn golden_reversible_provider_prose_proxy_commits_before_forwarding() {
+    use serde_json::{Value, json};
+
+    let root = unique_temp_path("proxy-provider-prose");
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let upstream = server.server_addr().to_string();
+    let (mut expected, source) = provider_prose::request();
+    let original = expected.to_string();
+    let store_path = root.clone();
+    let upstream_task = thread::spawn(move || {
+        let mut request = server
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.url(), "/v1/chat/completions");
+        let mut wire = Vec::new();
+        request.as_reader().read_to_end(&mut wire).unwrap();
+        let frame = provider_prose::assert_published(&wire, &store_path, &source);
+        *expected.pointer_mut(provider_prose::PATH).unwrap() = json!(frame);
+        expected["tools"] = json!([serde_json::from_str::<Value>(
+            &tokenfold_adapters::sdk::retrieve_tool_json("openai_chat").unwrap()
+        )
+        .unwrap()]);
+        request.respond(Response::from_string("{}")).unwrap();
+        assert_eq!(wire, expected.to_string().as_bytes());
+    });
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{upstream}"),
+        &[
+            "--workers",
+            "1",
+            "--fidelity",
+            "reversible",
+            "--representation",
+            "json",
+            "--retrieval-store-path",
+            root.to_str().unwrap(),
+        ],
+        &[("TOKENFOLD_RETRIEVAL_AUTHORIZED_NAMESPACES", "default")],
+    );
+    let response = ureq::post(proxy.url("/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .header("X-TokenFold-Store-Originals", "true")
+        .send(original.as_bytes());
+    upstream_task.join().unwrap();
+    assert_eq!(
+        response.unwrap().headers()["x-tokenfold-status"],
+        "compressed"
+    );
     drop(proxy);
     std::fs::remove_dir_all(root).unwrap();
 }

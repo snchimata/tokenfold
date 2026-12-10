@@ -5,6 +5,9 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+#[path = "../../../tests/fixtures/sdk-prepare/provider_prose.rs"]
+mod provider_prose;
+
 /// Every test spawns the real `tokenfold` binary as a child process, and a plain
 /// `compress`/`wrap` run appends to the local analytics ledger by default
 /// (`[analytics].enabled = true`). Without this, every test in this file would silently write a
@@ -3122,6 +3125,45 @@ fn fidelity_hard_target_does_not_publish_evidence_for_suppressed_output() {
             "refused {fidelity} must not open its store"
         );
     }
+}
+
+#[test]
+fn golden_reversible_provider_prose_cli_preserves_the_wire() {
+    use serde_json::{Value, json};
+
+    let root = unique_temp_dir("cli-provider-prose");
+    let (mut request, source) = provider_prose::request();
+    request["tools"] = json!([serde_json::from_str::<Value>(
+        &tokenfold_adapters::sdk::retrieve_tool_json("openai_chat").unwrap()
+    )
+    .unwrap()]);
+    let raw = request.to_string();
+    let output = run_stdin(
+        &[
+            "compress",
+            "--format",
+            "openai_json",
+            "--fidelity",
+            "reversible",
+            "--keep-ratio",
+            "0.5",
+            "--retrieval-store",
+            root.to_str().unwrap(),
+        ],
+        raw.as_bytes(),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let frame = provider_prose::assert_published(&output.stdout, &root, &source);
+    *request.pointer_mut(provider_prose::PATH).unwrap() = json!(frame);
+    assert_eq!(output.stdout, request.to_string().as_bytes());
+    let receipt: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(receipt["units"][0]["kind"], "prose");
+    assert_eq!(receipt["quality"]["gate_passed"], false);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
