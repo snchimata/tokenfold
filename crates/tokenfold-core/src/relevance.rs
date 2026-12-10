@@ -51,6 +51,7 @@ pub struct RetrievedChunk {
 
 /// An in-memory Okapi BM25 index over a fixed corpus of [`Chunk`]s.
 pub struct Bm25Index {
+    tokenizer: fn(&str) -> Vec<String>,
     /// Chunk ids in original corpus order; parallel to `term_freqs` and `doc_lengths`.
     doc_ids: Vec<String>,
     /// Per-document term frequency (term -> count within that document), one map per document.
@@ -74,10 +75,63 @@ fn tokenize(text: &str) -> Vec<String> {
         .collect()
 }
 
+fn tokenize_prose(text: &str) -> Vec<String> {
+    if text.is_ascii() {
+        return tokenize(text);
+    }
+    let mut terms = Vec::new();
+    let mut word = String::new();
+    let mut previous = None;
+    for character in text.chars() {
+        if is_cjk(character) {
+            if !word.is_empty() {
+                terms.push(std::mem::take(&mut word));
+            }
+            terms.push(character.to_string());
+            if let Some(prior) = previous {
+                let mut pair = String::with_capacity(8);
+                pair.push(prior);
+                pair.push(character);
+                terms.push(pair);
+            }
+            previous = Some(character);
+        } else {
+            previous = None;
+            if character.is_alphanumeric() {
+                word.extend(character.to_lowercase());
+            } else if !word.is_empty() {
+                terms.push(std::mem::take(&mut word));
+            }
+        }
+    }
+    if !word.is_empty() {
+        terms.push(word);
+    }
+    terms
+}
+
+fn is_cjk(character: char) -> bool {
+    matches!(
+        character as u32,
+        0x3041..=0x30fa | 0x31f0..=0x31ff | 0xff66..=0xff9d
+            | 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff
+            | 0x20000..=0x2fa1f | 0x30000..=0x323af
+            | 0x1100..=0x11ff | 0x3130..=0x318f | 0xac00..=0xd7a3
+    )
+}
+
 impl Bm25Index {
     /// Build a BM25 index over `chunks`, computing document frequencies, per-document term
     /// frequencies, document lengths, and the corpus average document length.
     pub fn build(chunks: &[Chunk]) -> Self {
+        Self::build_with(chunks, tokenize)
+    }
+
+    pub(crate) fn build_for_prose(chunks: &[Chunk]) -> Self {
+        Self::build_with(chunks, tokenize_prose)
+    }
+
+    fn build_with(chunks: &[Chunk], tokenizer: fn(&str) -> Vec<String>) -> Self {
         let mut doc_ids = Vec::with_capacity(chunks.len());
         let mut term_freqs = Vec::with_capacity(chunks.len());
         let mut doc_freqs: HashMap<String, usize> = HashMap::new();
@@ -85,7 +139,7 @@ impl Bm25Index {
         let mut chunks_by_id = HashMap::with_capacity(chunks.len());
 
         for chunk in chunks {
-            let tokens = tokenize(&chunk.text);
+            let tokens = tokenizer(&chunk.text);
             doc_lengths.push(tokens.len());
 
             let mut tf: HashMap<String, usize> = HashMap::new();
@@ -108,6 +162,7 @@ impl Bm25Index {
         };
 
         Self {
+            tokenizer,
             doc_ids,
             term_freqs,
             doc_freqs,
@@ -150,7 +205,7 @@ impl Bm25Index {
     }
 
     pub(crate) fn scores(&self, query: &str) -> Vec<f64> {
-        let query_terms = tokenize(query);
+        let query_terms = (self.tokenizer)(query);
         if query_terms.is_empty() {
             return Vec::new();
         }

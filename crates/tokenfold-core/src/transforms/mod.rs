@@ -11,5 +11,6 @@ pub mod log_fold;
 pub mod logs;
 pub mod redaction;
 pub mod schema;
+pub mod text_select;
 
 pub use crate::modes::TransformId;
