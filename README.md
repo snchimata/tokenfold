@@ -921,6 +921,10 @@ What the flags mean:
   cannot reach it (`unreachable` when protected content alone exceeds the target).
 - `--preserve <path>` protects a named array; nested paths conservatively
   protect their nearest eligible ancestor.
+- With `--fidelity reversible`, generic JSON can offload eligible opaque string
+  values of at least 4 KiB. Tokenfold counts the complete result and keeps the
+  string inline if evidence cannot be stored. A failed `--require-target` does
+  not publish the offloaded strings.
 - Generic JSON only: lossy pruning does not run on OpenAI or Anthropic message
   payloads. Pass the same `--retrieval-store`/`--retrieval-namespace` to
   `tokenfold retrieve` that the compress run used.

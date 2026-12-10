@@ -614,15 +614,7 @@ fn compress_inner(
         && (!policy.require_target || output.report.meets_exact_target())
         && let Some(whole) = maybe_store_originals(&original, implicit_store, policy, &deadline)
     {
-        match &mut output.report.retrieval {
-            Some(current) => {
-                current.marker_count += whole.marker_count;
-                current.persisted_original_bytes += whole.persisted_original_bytes;
-                current.skipped_original_bytes += whole.skipped_original_bytes;
-                current.ttl_seconds = current.ttl_seconds.or(whole.ttl_seconds);
-            }
-            slot @ None => *slot = Some(whole),
-        }
+        merge_retrieval_report(&mut output.report.retrieval, whole);
     }
     if let Some(fidelity) = policy.fidelity {
         output.report.fidelity = Some(fidelity);
@@ -1265,9 +1257,9 @@ fn apply_transforms(
     }
 
     let mut offloaded = false;
-    if let Some(originals) = planned_originals
-        && policy.large_string_offload_enabled()
+    if policy.large_string_offload_enabled()
         && input.format == InputFormat::Json
+        && policy.encoding == crate::codec::OutputEncoding::Json
         && policy.representation != Some(Representation::Folded)
         && bytes.len() >= transforms::json_string_offload::MIN_LEAF_BYTES
         && lossy_size_allowed
@@ -1290,23 +1282,40 @@ fn apply_transforms(
         && let Some(count) = deadline.count_candidate(estimator, &candidate)
         && count < current_tokens
     {
-        transform_reports.push(TransformReport {
-            id: transforms::json_string_offload::TRANSFORM_ID.into(),
-            version: transforms::json_string_offload::TRANSFORM_VERSION.into(),
-            tokens_before: current_tokens,
-            tokens_after: count,
-            saved_tokens: current_tokens - count,
-            savings_ratio: ratio(current_tokens, count),
-            elapsed_micros: None,
-            status: TransformStatus::Applied,
-            skipped_reason: None,
-            warnings: Vec::new(),
-        });
-        originals.extend(dropped);
-        bytes = candidate;
-        current_tokens = count;
-        lossy_applied = true;
-        offloaded = true;
+        let admitted = match planned_originals {
+            Some(originals) => {
+                originals.extend(dropped);
+                true
+            }
+            None if policy.preview => true,
+            None if !policy.require_target
+                || budget_report(count, estimator_info.is_exact).status == BudgetStatus::Met =>
+            {
+                publish_leaf_offload(&dropped, policy, deadline).is_some_and(|published| {
+                    merge_retrieval_report(&mut retrieval, published);
+                    true
+                })
+            }
+            None => false,
+        };
+        if admitted {
+            transform_reports.push(TransformReport {
+                id: transforms::json_string_offload::TRANSFORM_ID.into(),
+                version: transforms::json_string_offload::TRANSFORM_VERSION.into(),
+                tokens_before: current_tokens,
+                tokens_after: count,
+                saved_tokens: current_tokens - count,
+                savings_ratio: ratio(current_tokens, count),
+                elapsed_micros: None,
+                status: TransformStatus::Applied,
+                skipped_reason: None,
+                warnings: Vec::new(),
+            });
+            bytes = candidate;
+            current_tokens = count;
+            lossy_applied = true;
+            offloaded = true;
+        }
     }
 
     let status = if bytes == input.bytes {
@@ -1360,6 +1369,52 @@ fn count_array_slots(value: &Value) -> usize {
         Value::Object(map) => map.values().map(count_array_slots).sum(),
         Value::Array(items) => items.len() + items.iter().map(count_array_slots).sum::<usize>(),
         _ => 0,
+    }
+}
+
+fn publish_leaf_offload(
+    dropped: &[transforms::json_prune::DroppedItem],
+    policy: &CompressionPolicy,
+    deadline: &Deadline,
+) -> Option<RetrievalReport> {
+    if deadline.expired() {
+        return None;
+    }
+    let store = policy.open_retrieval_store().ok()?;
+    let namespace = policy.retrieval_namespace.as_str();
+    let ttl = policy
+        .retrieval_ttl_seconds
+        .unwrap_or(retrieval_store::DEFAULT_TTL_SECONDS);
+    let entries: Vec<_> = dropped
+        .iter()
+        .map(|item| (item.bytes.as_slice(), namespace, Some(ttl)))
+        .collect();
+    store
+        .store_batch_with_entry_strategies_until(
+            &entries,
+            policy.retrieval_max_store_bytes(),
+            |index| Some(dropped[index].producer.strategy()),
+            || deadline.expired(),
+        )
+        .ok()??;
+    Some(RetrievalReport {
+        store_namespace: namespace.into(),
+        hash_algorithm: "sha256".into(),
+        marker_count: entries.len(),
+        ttl_seconds: Some(ttl),
+        persisted_original_bytes: dropped.iter().map(|item| item.bytes.len()).sum(),
+        skipped_original_bytes: 0,
+    })
+}
+
+fn merge_retrieval_report(current: &mut Option<RetrievalReport>, additional: RetrievalReport) {
+    if let Some(current) = current {
+        current.marker_count += additional.marker_count;
+        current.persisted_original_bytes += additional.persisted_original_bytes;
+        current.skipped_original_bytes += additional.skipped_original_bytes;
+        current.ttl_seconds = current.ttl_seconds.or(additional.ttl_seconds);
+    } else {
+        *current = Some(additional);
     }
 }
 

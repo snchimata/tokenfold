@@ -3189,6 +3189,80 @@ fn golden_reversible_provider_prose_cli_preserves_the_wire() {
 }
 
 #[test]
+fn golden_reversible_generic_json_cli_offloads_only_admitted_strings() {
+    use serde_json::{Value, json};
+    use tokenfold_core::retrieval_store::{
+        RetrievalOutcome, RetrievalStore, hex_sha256, resolve_markers,
+    };
+
+    let root = unique_temp_dir("cli-json-leaf");
+    let raw = json!({"data":{"opaque":"v8.4~Q_n-38:".repeat(420)},"keep":u64::MAX}).to_string();
+    let options = [
+        "--format",
+        "json",
+        "--fidelity",
+        "reversible",
+        "--keep-ratio",
+        "0.5",
+        "--representation",
+        "json",
+        "--retrieval-store",
+        root.to_str().unwrap(),
+    ];
+    let run = |command, rest: &[&str]| {
+        let mut args = vec![command];
+        args.extend_from_slice(&options);
+        args.extend_from_slice(rest);
+        run_stdin(&args, raw.as_bytes())
+    };
+    let preview = run("inspect", &[]);
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let report: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert!(report["saved_tokens"].as_u64().unwrap_or_default() > 0);
+    assert!(!root.exists());
+
+    let refused = run("compress", &["--require-target", "--target-tokens", "1"]);
+    assert_eq!(refused.status.code(), Some(7));
+    assert!(refused.stdout.is_empty());
+    assert!(!root.exists());
+
+    std::fs::write(&root, b"not a retrieval directory").unwrap();
+    let blocked = run("compress", &[]);
+    assert!(blocked.status.success());
+    assert_eq!(blocked.stdout, raw.as_bytes());
+    let report: Value = serde_json::from_slice(&blocked.stderr).unwrap();
+    assert!(report["retrieval"].is_null());
+    std::fs::remove_file(&root).unwrap();
+
+    let admitted = run("compress", &["--require-target", "--target-tokens", "256"]);
+    assert!(
+        admitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&admitted.stderr)
+    );
+    let mut expected: Value = serde_json::from_str(&raw).unwrap();
+    let hash = hex_sha256(expected["data"]["opaque"].to_string().as_bytes());
+    expected["data"]["opaque"] =
+        json!({"$tf_ref":{"hash":hash,"alg":"sha256","namespace":"default"}});
+    assert_eq!(admitted.stdout, expected.to_string().as_bytes());
+    let store = RetrievalStore::filesystem(&root);
+    let RetrievalOutcome::Found(restored) =
+        resolve_markers(&admitted.stdout, Some(&store), "default", &[], None).unwrap()
+    else {
+        panic!("CLI returned a marker without recoverable evidence");
+    };
+    assert_eq!(restored.bytes, raw.as_bytes());
+    let report: Value = serde_json::from_slice(&admitted.stderr).unwrap();
+    assert_eq!(report["budget"]["status"], "met");
+    assert_eq!(report["retrieval"]["marker_count"], 1);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn hard_target_refuses_an_unregistered_openai_model_with_no_payload() {
     let out = run_stdin(
         &["compress", "--target-tokens", "4096", "--require-target"],
