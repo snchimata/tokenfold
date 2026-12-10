@@ -28,6 +28,10 @@ jobs:
         runtime:
           - {python: '3.11', node: 22}
           - {python: '3.13', node: 24}
+        # The Intel run builds once and installs the same artifacts on both runtime pairs.
+        exclude:
+          - platform: {os: macos-15-intel, target: x86_64-apple-darwin}
+            runtime: {python: '3.11', node: 22}
     runs-on: ${{ matrix.platform.os }}
     steps:
       - uses: actions/checkout@v6
@@ -86,6 +90,11 @@ jobs:
           cd packages/tokenfold
           npm ci
           npm run build:native
+      - name: Fingerprint the Intel macOS SDK build
+        if: matrix.platform.os == 'macos-15-intel'
+        shell: bash
+        run: |
+          shasum -a 256 dist/*.whl packages/tokenfold/native/tokenfold.node target/release/tokenfold > "$RUNNER_TEMP/tokenfold-sdk-artifacts.sha256"
       - name: Shared fixtures, cancellation, concurrency and packed installed execution
         shell: bash
         run: |
@@ -104,6 +113,32 @@ jobs:
           cp packages/tokenfold/native/tokenfold.node LICENSE target/sdk-native-stage/
           npm pack ./target/sdk-native-stage --pack-destination target/sdk-native
           python -c "import hashlib,pathlib; [(p.with_name(p.name+'.sha256').write_text(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+'\n')) for p in pathlib.Path('target/sdk-native').glob('*.tgz')]"
+      - name: Intel macOS Python 3.11 setup
+        if: matrix.platform.os == 'macos-15-intel'
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Intel macOS Node 22 setup
+        if: matrix.platform.os == 'macos-15-intel'
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Test the Intel macOS SDK runtime floor
+        if: matrix.platform.os == 'macos-15-intel'
+        shell: bash
+        run: |
+          shasum -a 256 -c "$RUNNER_TEMP/tokenfold-sdk-artifacts.sha256"
+          python -m pip install -r python-tests/requirements-sdk.txt
+          python -m pip install --no-deps dist/*.whl
+          python -m pytest python-tests -q
+          python examples/sdk_fit.py
+          python scripts/check-release-versions.py
+          python scripts/test_release_versions.py
+          export TOKENFOLD_TEST_PYTHON="$(python -c 'import sys; print(sys.executable)')"
+          export TOKENFOLD_TEST_PARITY_PYTHON="$TOKENFOLD_TEST_PYTHON"
+          export TOKENFOLD_TEST_BINARY="$GITHUB_WORKSPACE/target/release/tokenfold"
+          (cd packages/tokenfold && npm ci && npm test)
+          shasum -a 256 -c "$RUNNER_TEMP/tokenfold-sdk-artifacts.sha256"
       - uses: actions/upload-artifact@v7
         if: matrix.runtime.node == 24
         with:

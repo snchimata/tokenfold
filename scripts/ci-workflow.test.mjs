@@ -13,6 +13,11 @@ function job(id) {
   return workflow.slice(jobs[index].index, jobs[index + 1]?.index);
 }
 
+function sdkTargets(workflow) {
+  // Count the platform entries, not values repeated in a matrix exclusion.
+  return [...workflow.matchAll(/^\s+- \{os: [^,]+, target: ([\w-]+)[,}]/gm)].map(m => m[1]).sort();
+}
+
 test("one Linux release build feeds both Node versions and evaluation", () => {
   assert.equal((workflow.match(/run: cargo build --release --locked -p tokenfold-cli/g) ?? []).length, 1);
   const producer = job("linux-binaries");
@@ -134,6 +139,20 @@ test("SDK jobs use their installed Rust toolchain instead of a runner alias", ()
   assert.ok(version.startsWith(`${channel}.`));
 });
 
+test("Intel macOS SDK pilot retains both installed runtime checks without rebuilding", () => {
+  const sdk = readFileSync(new URL("../.github/workflows/sdk-artifacts.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  assert.match(sdk, /exclude:\s+- platform: \{os: macos-15-intel, target: x86_64-apple-darwin\}\s+runtime: \{python: '3\.11', node: 22\}/);
+  assert.match(sdk, /name: Intel macOS Python 3\.11[^\n]*\s+if: matrix\.platform\.os == 'macos-15-intel'[\s\S]*?python-version: '3\.11'/);
+  assert.match(sdk, /name: Intel macOS Node 22[^\n]*\s+if: matrix\.platform\.os == 'macos-15-intel'[\s\S]*?node-version: 22/);
+  const floor = sdk.slice(sdk.indexOf("      - name: Test the Intel macOS SDK runtime floor"), sdk.indexOf("\n  musl:"));
+  assert.match(floor, /python -m pip install --no-deps dist\/\*\.whl\s+python -m pytest python-tests -q/);
+  assert.match(floor, /python examples\/sdk_fit\.py\s+python scripts\/check-release-versions\.py\s+python scripts\/test_release_versions\.py/);
+  assert.match(floor, /TOKENFOLD_TEST_PARITY_PYTHON[\s\S]*?npm test/);
+  assert.match(floor, /shasum -a 256 -c .*tokenfold-sdk-artifacts\.sha256/);
+  assert.doesNotMatch(floor, /maturin|cargo build|npm run build:native|continue-on-error/);
+  assert.ok(floor.indexOf("shasum -a 256 -c") < floor.indexOf("actions/upload-artifact"));
+});
+
 test("bounded hosted validation caps jobs and artifact retention without skipping checks", () => {
   for (const id of ["contextdoctor", "lint", "test", "windows-smoke", "linux-binaries", "node-api", "coverage", "security", "bench-smoke", "fidelity-smoke", "eval-harness"]) assert.match(job(id), /^    timeout-minutes: 10$/m);
   assert.ok(job("golden-cross-platform").split("\n").includes("    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 15 || 10 }}"));
@@ -169,7 +188,7 @@ test("release publication only sees assets checked by the allowlist", () => {
   const targets = [...catalog.matchAll(/^    "([^"]+)": "[^"]+",$/gm)].map(match => match[1]).sort();
   assert.deepEqual(targets, [...release.matchAll(/^\s+- target: (\S+)$/gm)].map(match => match[1]).sort());
   assert.deepEqual(targets.map(target => target.replace(/-musl$/, "-gnu")).sort(),
-    [...sdk.matchAll(/, target: ([\w-]+)\}/g)].map(match => match[1]).sort());
+    sdkTargets(sdk));
   const publish = release.slice(release.indexOf("\n  publish-github-release:"));
   assert.match(publish, /run: python3 scripts\/stage-release-assets\.py "\$\{GITHUB_REF_NAME#v\}" dist release/);
   assert.doesNotMatch(publish, /find dist|merge-multiple: true/);
@@ -257,7 +276,7 @@ test("npm packaging uses the pinned release-run addons, never the public copies 
   assert.match(sdk, /uses: \.\/\.github\/workflows\/sdk-musl\.yml[\s\S]*?native_artifact_retention_days: \$\{\{ inputs\.native_artifact_retention_days \}\}/);
   assert.match(musl, /retention-days: \$\{\{ inputs\.native_artifact_retention_days \}\}/);
   assert.deepEqual([...receipt.matchAll(/^    "sdk-native-([^"]+)": "[^"]+",$/gm)].map(m => m[1]).sort(),
-    [...(sdk + musl).matchAll(/, target: ([\w-]+)[,}]/g)].map(m => m[1]).sort());
+    sdkTargets(sdk + musl));
 });
 
 test("musl SDK packages are built and installed separately from the GNU addons", () => {
