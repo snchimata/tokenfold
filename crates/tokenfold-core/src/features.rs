@@ -135,7 +135,9 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
         }),
         store_originals: policy.store_originals,
         keep_ratio: ranking.then_some(policy.lossy_ratio),
-        query_ranked: (ranking && policy.pruning_query.is_some()).then_some(true),
+        query_ranked: (text_selection
+            || (policy.pruning_enabled() && policy.pruning_query.is_some()))
+        .then_some(true),
         protects_matching_rows: policy.preserve_patterns.is_some().then_some(true),
         sdk_tokenizer: policy.sdk_model.map(|model| model.tokenizer),
         sdk_tokenizer_is_exact: policy.sdk_model.map(|model| model.is_exact),
@@ -207,7 +209,7 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
             },
         ));
     }
-    if policy.fidelity == Some(Fidelity::Reversible) && policy.pruning_query.is_some() {
+    if policy.fidelity == Some(Fidelity::Reversible) && policy.prose_query().is_some() {
         features.push(FeatureStatus::new(
             crate::transforms::text_select::TRANSFORM_ID,
             crate::transforms::text_select::TRANSFORM_VERSION,

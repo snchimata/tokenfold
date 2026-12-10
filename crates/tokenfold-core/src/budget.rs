@@ -139,6 +139,7 @@ pub struct CompressionPolicy {
     /// arrays must never be pruned. Ignored when `lossy` is `None`.
     pub lossy_preserve: Vec<String>,
     pub(crate) pruning_query: Option<crate::relevance::PruningQuery>,
+    provider_prose_query: Option<crate::relevance::PruningQuery>,
     pub(crate) preserve_patterns: Option<crate::transforms::json_prune::PreservePatterns>,
     pub(crate) sdk_model: Option<&'static crate::models::ModelSpec>,
     /// True for a side-effect-free preview (`tokenfold inspect` / `compress --dry-run`): the
@@ -343,11 +344,17 @@ impl CompressionPolicy {
 
     pub(crate) fn text_selection_enabled(&self) -> bool {
         self.fidelity == Some(Fidelity::Reversible)
-            && self.pruning_query.is_some()
+            && self.prose_query().is_some()
             && !self
                 .disabled
                 .iter()
                 .any(|id| id == crate::transforms::text_select::TRANSFORM_ID)
+    }
+
+    pub(crate) fn prose_query(&self) -> Option<&crate::relevance::PruningQuery> {
+        self.provider_prose_query
+            .as_ref()
+            .or(self.pruning_query.as_ref())
     }
 
     pub(crate) fn large_string_offload_enabled(&self) -> bool {
@@ -360,11 +367,11 @@ impl CompressionPolicy {
                 .any(|id| id == crate::transforms::json_string_offload::TRANSFORM_ID)
     }
 
-    /// Derive a policy for one prose unit without changing the enclosing request policy.
+    /// Derive a policy for provider prose without changing JSON row ranking.
     #[doc(hidden)]
     pub fn for_prose_query(&self, query: &str) -> Option<Self> {
         let mut scoped = self.clone();
-        scoped.pruning_query = crate::relevance::PruningQuery::new(query);
+        scoped.provider_prose_query = Some(crate::relevance::PruningQuery::new(query)?);
         scoped.text_selection_enabled().then_some(scoped)
     }
 
@@ -753,6 +760,7 @@ impl CompressionPolicyBuilder {
             lossy_ratio: self.lossy_ratio.unwrap_or(0.3),
             lossy_preserve: self.lossy_preserve,
             pruning_query: None,
+            provider_prose_query: None,
             preserve_patterns: self.preserve_patterns,
             sdk_model: None,
             preview: self.preview,

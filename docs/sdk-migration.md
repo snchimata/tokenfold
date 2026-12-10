@@ -90,9 +90,10 @@ calls with `preserve_patterns` (`preservePatterns` in Node) bypass prose selecti
 
 With reversible JSON pruning enabled, eligible string values of at least 4 KiB
 can be replaced by a retrieval reference. A prose value with a query can instead
-use a nested text frame. The surrounding JSON structure and values are preserved,
-and `restore` recovers the exact string contents. This is not enabled in lossless
-mode.
+use a nested text frame. Eligible provider tool results use the latest user text
+for prose, without changing JSON row ranking. The surrounding JSON structure and
+values are preserved, and `restore` recovers the exact string contents. This is
+not enabled in lossless mode.
 
 The low-level interface is `tokenfold.lowlevel` in Python and `tokenfold/lowlevel`
 in Node. It offers detection, local token counting, and a versioned report reader.

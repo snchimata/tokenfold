@@ -1126,7 +1126,7 @@ fn apply_transforms(
         && policy.preserve_patterns.is_none()
         && !deadline.expired()
         && crate::router::detect(&bytes) == crate::router::ContentKind::Prose
-        && let (Ok(text), Some(query)) = (std::str::from_utf8(&bytes), &policy.pruning_query)
+        && let (Ok(text), Some(query)) = (std::str::from_utf8(&bytes), policy.prose_query())
     {
         let budget = (text.len() as f64 * policy.lossy_ratio) as usize;
         transforms::text_select::plan_reversible(
@@ -1281,7 +1281,7 @@ fn apply_transforms(
         && (committed_pruning.is_some() || safe_to_prune_typed_json(&input.bytes, &value))
         && let Some((candidate, dropped)) = transforms::json_string_offload::plan(
             value,
-            policy.pruning_query.as_ref().filter(|_| policy.text_selection_enabled()).map(|query| query.as_str()),
+            policy.prose_query().filter(|_| policy.text_selection_enabled()).map(|query| query.as_str()),
             policy.lossy_ratio,
             &policy.retrieval_namespace,
             &|| deadline.expired(),

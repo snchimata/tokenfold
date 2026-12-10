@@ -1044,9 +1044,10 @@ fn reversible_provider_prose_uses_latest_user_text_and_preserves_the_wire() {
     let root =
         std::env::temp_dir().join(format!("tokenfold-provider-prose-{}", std::process::id()));
     let store = json!({"namespace":"sdk","data_dir":root});
-    let filler = "The port staff checks inventory before dispatch. ".repeat(36);
+    let filler = "The port staff checks inventory before dispatch. ".repeat(55);
     let answer = "線路的重試延遲是七秒。";
-    let original = format!("# Dispatch\r\nIntro.\r\n{filler}{answer}{filler}\r\nEnd.\r\n");
+    let prose = format!("# Dispatch\r\nIntro.\r\n{filler}{answer}{filler}\r\nEnd.\r\n");
+    let nested = json!({"tool_data":{"memo":prose,"id":u64::MAX},"tag":"untouched"}).to_string();
     let query = "線路重試延遲是多少？";
     for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
         .into_iter()
@@ -1067,31 +1068,38 @@ fn reversible_provider_prose_uses_latest_user_text_and_preserves_the_wire() {
                 &format!(r#""text":"{topic}"}}]}}"#),
             )
         };
-        let unrelated = body(&original, "Unrelated question");
-        let unchanged = native_wire(&reversible_wire(protocol, &unrelated, &store));
-        assert_eq!(unchanged["output"], unrelated, "{protocol}");
+        for (original, kind) in [(&prose, "prose"), (&nested, "json_text")] {
+            let unrelated = body(original, "Unrelated question");
+            let unchanged = native_wire(&reversible_wire(protocol, &unrelated, &store));
+            assert_eq!(unchanged["output"], unrelated, "{protocol}: {kind}");
 
-        let request = body(&original, query);
-        let reply = native_wire(&reversible_wire(protocol, &request, &store));
-        assert_eq!(reply["changed"], true, "{protocol}: {}", reply["reason"]);
-        let output = reply["output"].as_str().unwrap();
-        let parsed: Value = serde_json::from_str(output).unwrap();
-        let marked = parsed.pointer(fixture.unit_path).unwrap().as_str().unwrap();
-        assert!(
-            marked.contains("$tf_text_v1") && marked.contains(answer),
-            "{protocol}"
-        );
-        assert_eq!(output, body(marked, query), "{protocol}");
-        let restored =
-            tokenfold_core::sdk::restore_json(&json!({"text":marked,"store":store}).to_string())
-                .unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&restored).unwrap()["output"],
-            original
-        );
-        assert_eq!(reply["receipt"]["units"][0]["fidelity"], "reversible");
-        assert_eq!(reply["receipt"]["units"][0]["kind"], "prose");
-        assert_eq!(reply["receipt"]["quality"]["gate_passed"], false);
+            let request = body(original, query);
+            let reply = native_wire(&reversible_wire(protocol, &request, &store));
+            assert_eq!(
+                reply["changed"], true,
+                "{protocol}: {kind}: {}",
+                reply["reason"]
+            );
+            let output = reply["output"].as_str().unwrap();
+            let parsed: Value = serde_json::from_str(output).unwrap();
+            let marked = parsed.pointer(fixture.unit_path).unwrap().as_str().unwrap();
+            assert!(
+                marked.contains("$tf_text_v1") && marked.contains(answer),
+                "{protocol}"
+            );
+            assert_eq!(output, body(marked, query), "{protocol}");
+            let restored = tokenfold_core::sdk::restore_json(
+                &json!({"text":marked,"store":store}).to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&restored).unwrap()["output"],
+                original.as_str()
+            );
+            assert_eq!(reply["receipt"]["units"][0]["fidelity"], "reversible");
+            assert_eq!(reply["receipt"]["units"][0]["kind"], kind);
+            assert_eq!(reply["receipt"]["quality"]["gate_passed"], false);
+        }
     }
     std::fs::remove_dir_all(root).unwrap();
 }

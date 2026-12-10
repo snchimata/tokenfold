@@ -3130,6 +3130,7 @@ fn fidelity_hard_target_does_not_publish_evidence_for_suppressed_output() {
 #[test]
 fn golden_reversible_provider_prose_cli_preserves_the_wire() {
     use serde_json::{Value, json};
+    use tokenfold_core::retrieval_store::{RetrievalOutcome, RetrievalStore, resolve_markers};
 
     let root = unique_temp_dir("cli-provider-prose");
     let (mut request, source) = provider_prose::request();
@@ -3137,32 +3138,53 @@ fn golden_reversible_provider_prose_cli_preserves_the_wire() {
         &tokenfold_adapters::sdk::retrieve_tool_json("openai_chat").unwrap()
     )
     .unwrap()]);
-    let raw = request.to_string();
-    let output = run_stdin(
-        &[
-            "compress",
-            "--format",
-            "openai_json",
-            "--fidelity",
-            "reversible",
-            "--keep-ratio",
-            "0.5",
-            "--retrieval-store",
-            root.to_str().unwrap(),
-        ],
-        raw.as_bytes(),
-    );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let frame = provider_prose::assert_published(&output.stdout, &root, &source);
-    *request.pointer_mut(provider_prose::PATH).unwrap() = json!(frame);
-    assert_eq!(output.stdout, request.to_string().as_bytes());
-    let receipt: Value = serde_json::from_slice(&output.stderr).unwrap();
-    assert_eq!(receipt["units"][0]["kind"], "prose");
-    assert_eq!(receipt["quality"]["gate_passed"], false);
+    let nested = json!({"record":{"memo":source,"keep":"metadata"}}).to_string();
+    for (original, kind) in [(&source, "prose"), (&nested, "json_text")] {
+        *request.pointer_mut(provider_prose::PATH).unwrap() = json!(original);
+        let output = run_stdin(
+            &[
+                "compress",
+                "--format",
+                "openai_json",
+                "--fidelity",
+                "reversible",
+                "--keep-ratio",
+                "0.5",
+                "--retrieval-store",
+                root.to_str().unwrap(),
+            ],
+            request.to_string().as_bytes(),
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let frame = if kind == "prose" {
+            provider_prose::assert_published(&output.stdout, &root, &source)
+        } else {
+            let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let marked = body
+                .pointer(provider_prose::PATH)
+                .unwrap()
+                .as_str()
+                .unwrap();
+            assert!(marked.contains("$tf_text_v1"));
+            let store = RetrievalStore::filesystem(&root);
+            let RetrievalOutcome::Found(restored) =
+                resolve_markers(marked.as_bytes(), Some(&store), "default", &[], None).unwrap()
+            else {
+                panic!("nested CLI result has no evidence");
+            };
+            assert_eq!(restored.bytes, original.as_bytes());
+            marked.to_owned()
+        };
+        *request.pointer_mut(provider_prose::PATH).unwrap() = json!(frame);
+        assert_eq!(output.stdout, request.to_string().as_bytes());
+        let receipt: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(receipt["units"][0]["kind"], kind);
+        assert_eq!(receipt["quality"]["gate_passed"], false);
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 

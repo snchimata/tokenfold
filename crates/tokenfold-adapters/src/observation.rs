@@ -56,7 +56,7 @@ use tokenfold_core::safety::{parse_unambiguous_json, parse_unambiguous_json_chec
 use tokenfold_core::token_estimator::{self, ByteHeuristicEstimator, TokenEstimator};
 use tokenfold_core::transforms::{
     json::{minify_json, parse_json_checked},
-    json_prune::DroppedItem,
+    json_prune::{DroppedItem, EvidenceProducer},
     redaction,
 };
 use tokenfold_core::{
@@ -1296,11 +1296,16 @@ fn prepare_provider_request(
         && reserve_target
             .or(policy.target_tokens)
             .is_some_and(|target| original_tokens <= target);
-    let prose = if retrieve && !target_already_met && unit_policy.pruning.is_some() {
-        latest_user_text(format, &wire, &expired)
+    let allow_prose = if retrieve
+        && !target_already_met
+        && unit_policy.pruning.is_some()
+        && let Some(scoped) = latest_user_text(format, &wire, &expired)
             .and_then(|query| unit_policy.for_prose_query(&query))
+    {
+        unit_policy = scoped;
+        true
     } else {
-        None
+        false
     };
     let mut sdk = (sdk_surface || reversible).then(|| SdkTools {
         guard_numbers: sdk_surface,
@@ -1309,7 +1314,7 @@ fn prepare_provider_request(
             && !target_already_met
             && unit_policy.pruning.is_some())
         .then_some(&unit_policy),
-        prose: prose.as_ref(),
+        prose: allow_prose.then_some(&unit_policy),
         last_assistant: last_assistant.filter(|_| !sdk_surface),
         originals: Vec::new(),
         protected_rows_preserved: false,
@@ -2958,10 +2963,14 @@ fn prune_tool_result(
             .zip(count(&wire))
             .is_some_and(|(before, after)| after < before)
     {
-        sdk.originals.extend(originals);
-        if !sdk.reversible || item.format == InputFormat::PlainText {
+        if !sdk.reversible
+            || originals
+                .iter()
+                .any(|item| item.producer != EvidenceProducer::JsonPrune)
+        {
             sdk.quality = output.report.quality;
         }
+        sdk.originals.extend(originals);
         Ok((Some(wire), protected_rows))
     } else {
         Ok((None, protected_rows))
