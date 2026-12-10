@@ -1105,6 +1105,50 @@ fn reversible_provider_prose_uses_latest_user_text_and_preserves_the_wire() {
 }
 
 #[test]
+fn reversible_provider_can_select_generic_line_records() {
+    let root =
+        std::env::temp_dir().join(format!("tokenfold-provider-records-{}", std::process::id()));
+    let store = json!({"namespace":"sdk","data_dir":root});
+    let fixture = &FIXTURES[0];
+    let catalog = retrieve_catalog("openai_chat");
+    let filler = "Dispatch staff counted reserve stock. Storage remained unchanged.\r\n".repeat(22);
+    let record = "Station nine retry delay is seven seconds. Its fallback remains enabled.\r\n";
+    let original = format!("Dispatch register.\r\n{filler}{record}{filler}End of register.\r\n");
+    let body = |text: &str| {
+        catalog_prefix(
+            &fixture.render("queue-1", "queue-1", &fixture.wire(text)),
+            &catalog,
+        )
+        .replace("Keep  this", "station nine retry delay")
+    };
+    let mut call = reversible_wire("openai_chat", &body(&original), &store);
+    call["options"]["compressors"] = json!(["record_select"]);
+    let reply = native_wire(&call);
+    let response = reply["output"].as_str().unwrap();
+    let parsed: Value = serde_json::from_str(response).unwrap();
+    let marked = parsed.pointer(fixture.unit_path).unwrap().as_str().unwrap();
+    let frame: Value = serde_json::from_str(marked).unwrap();
+    assert!(
+        frame["$tf_text_v1"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|part| part.contains(record))
+    );
+    assert_eq!(response, body(marked));
+    assert_eq!(reply["receipt"]["retrieval"]["marker_count"], 2);
+    let restored =
+        tokenfold_core::sdk::restore_json(&json!({"text":marked,"store":store}).to_string())
+            .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&restored).unwrap()["output"],
+        original
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn mixed_reversible_tool_result_publishes_each_marker_with_its_actual_producer() {
     use tokenfold_core::retrieval_store::{RetrievalOutcome, RetrievalStore};
 

@@ -10,6 +10,7 @@ pub mod json_prune;
 pub mod json_string_offload;
 pub mod log_fold;
 pub mod logs;
+pub mod record_select;
 pub mod redaction;
 pub mod schema;
 pub mod text_select;

@@ -546,6 +546,91 @@ fn reversible_sdk_selects_prose_and_publishes_only_an_admitted_frame() {
 }
 
 #[test]
+fn reversible_sdk_record_selection_keeps_whole_records_and_one_marker_per_run() {
+    use serde_json::{Value, json};
+
+    let root = std::env::temp_dir().join(format!("tokenfold-sdk-records-{}", std::process::id()));
+    let filler = "Dispatch staff counted reserve stock. Storage remained unchanged.\r\n".repeat(22);
+    let record = "Station nine retry delay is seven seconds. Its fallback remains enabled.\r\n";
+    let original = format!("Dispatch register.\r\n{filler}{record}{filler}End of register.\r\n");
+    let store = json!({"namespace":"sdk","data_dir":root});
+    let mut call = json!({"input":{"kind":"text","text":original},"store":store,
+        "options":{"fidelity":"reversible","query":"unmatched topic","compressors":["record_select"]}});
+    assert_eq!(prepare_wire(&call)["output"], original);
+    assert!(!root.exists());
+    call["options"]["query"] = json!("station nine retry delay");
+    let decision = prepare_wire(&call);
+    let output = decision["output"].as_str().unwrap();
+    let frame: Value = serde_json::from_str(output).unwrap();
+    let parts = frame["$tf_text_v1"].as_array().unwrap();
+    assert!(
+        parts
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|part| part.contains(record))
+    );
+    assert_eq!(
+        parts
+            .iter()
+            .filter(|part| part.get("$tf_ref").is_some())
+            .count(),
+        2
+    );
+    assert_eq!(decision["receipt"]["retrieval"]["marker_count"], 2);
+    assert!(
+        decision["receipt"]["transforms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|step| step["id"] == "record_select" && step["status"] == "applied")
+    );
+    assert_eq!(
+        restore_wire(json!({"text":output,"store":store}))["output"],
+        original
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn reversible_sdk_falls_back_when_sentence_markers_cannot_pay_for_themselves() {
+    use serde_json::json;
+
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold-sdk-record-fallback-{}",
+        std::process::id()
+    ));
+    let original = format!(
+        "Dispatch starts.\r\n{}Dispatch ends.\r\n",
+        "Needle match. Other details omitted.\r\n".repeat(40)
+    );
+    let store = json!({"namespace":"sdk","data_dir":root});
+    let mut call = json!({"input":{"kind":"text","text":original},"store":store,
+        "options":{"fidelity":"reversible","query":"needle","compressors":["text_select","record_select"],"disable":["record_select"]}});
+    let sentences_only = prepare_wire(&call);
+    assert_eq!(
+        sentences_only["changed"], false,
+        "{}",
+        sentences_only["receipt"]["transforms"]
+    );
+    assert!(!root.exists());
+    call["options"]["disable"] = json!([]);
+    let decision = prepare_wire(&call);
+    assert_eq!(decision["receipt"]["retrieval"]["marker_count"], 1);
+    assert!(
+        decision["receipt"]["transforms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|step| step["id"] == "record_select" && step["status"] == "applied")
+    );
+    assert_eq!(
+        restore_wire(json!({"text":decision["output"],"store":store}))["output"],
+        original
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn reversible_sdk_offloads_large_nested_json_strings() {
     use serde_json::{Value, json};
 

@@ -1108,7 +1108,7 @@ fn apply_transforms(
     let mut lossy_applied = false;
     let mut committed_pruning = None;
     let text_plan = if planned_originals.is_some()
-        && policy.text_selection_enabled()
+        && (policy.text_selection_enabled() || policy.record_selection_enabled())
         && input.format == InputFormat::PlainText
         // Originals must reconstruct the byte stream the caller supplied, not an earlier rewrite.
         && bytes == input.bytes
@@ -1121,16 +1121,36 @@ fn apply_transforms(
         && let (Ok(text), Some(query)) = (std::str::from_utf8(&bytes), policy.prose_query())
     {
         let budget = (text.len() as f64 * policy.lossy_ratio) as usize;
-        transforms::text_select::plan_reversible(
-            text,
-            query.as_str(),
-            budget,
-            &policy.retrieval_namespace,
-        )
-        .and_then(|plan| {
+        let admit = |plan: transforms::text_select::ReversibleTextPlan| {
             let count = deadline.count_candidate(estimator, &plan.wire)?;
-            (count < current_tokens).then_some((plan, count))
-        })
+            let strategy = plan.originals.first()?.producer.strategy();
+            (count < current_tokens).then_some((plan, count, strategy))
+        };
+        policy
+            .text_selection_enabled()
+            .then(|| {
+                transforms::text_select::plan_reversible(
+                    text,
+                    query.as_str(),
+                    budget,
+                    &policy.retrieval_namespace,
+                )
+            })
+            .flatten()
+            .and_then(&admit)
+            .or_else(|| {
+                (policy.record_selection_enabled() && !deadline.expired())
+                    .then(|| {
+                        transforms::record_select::plan_reversible(
+                            text,
+                            query.as_str(),
+                            budget,
+                            &policy.retrieval_namespace,
+                        )
+                    })
+                    .flatten()
+                    .and_then(admit)
+            })
     } else {
         None
     };
@@ -1143,10 +1163,12 @@ fn apply_transforms(
             SkippedReason::DisabledByUser,
         ));
     }
-    if let (Some((plan, count)), Some(originals)) = (text_plan, planned_originals.as_deref_mut()) {
+    if let (Some((plan, count, strategy)), Some(originals)) =
+        (text_plan, planned_originals.as_deref_mut())
+    {
         transform_reports.push(TransformReport {
-            id: transforms::text_select::TRANSFORM_ID.into(),
-            version: transforms::text_select::TRANSFORM_VERSION.into(),
+            id: strategy.id,
+            version: strategy.version,
             tokens_before: current_tokens,
             tokens_after: count,
             saved_tokens: current_tokens - count,

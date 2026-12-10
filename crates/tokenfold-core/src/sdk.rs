@@ -702,6 +702,7 @@ fn prepare(
             crate::pipeline::compress_sdk_unsafe_number(input, working)
         } else if working.pruning_enabled()
             || working.text_selection_enabled()
+            || working.record_selection_enabled()
             || working.large_string_offload_enabled()
         {
             crate::pipeline::plan_sdk_pruning(input, working, start, None, &mut originals)

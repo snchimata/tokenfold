@@ -32,6 +32,24 @@ pub fn plan_reversible(
     visible_budget: usize,
     namespace: &str,
 ) -> Option<ReversibleTextPlan> {
+    plan_with(
+        text,
+        query,
+        visible_budget,
+        namespace,
+        EvidenceProducer::TextSelect,
+        select,
+    )
+}
+
+pub(crate) fn plan_with(
+    text: &str,
+    query: &str,
+    visible_budget: usize,
+    namespace: &str,
+    producer: EvidenceProducer,
+    select: fn(&str, &str, usize) -> Option<Vec<SelectionSpan>>,
+) -> Option<ReversibleTextPlan> {
     if !is_safe_path_component(namespace)
         || crate::transforms::redaction::contains_secret(text.as_bytes())
         || contains_inline_marker_checked(text.as_bytes(), || false) != Some(false)
@@ -54,7 +72,7 @@ pub fn plan_reversible(
                     hash,
                     bytes: exact.as_bytes().to_vec(),
                     pointer: format!("/{TEXT_FRAME_KEY}/{index}"),
-                    producer: EvidenceProducer::TextSelect,
+                    producer,
                 });
                 marker
             }
@@ -70,10 +88,19 @@ pub fn plan_reversible(
 /// visible UTF-8 bytes, not token or marker overhead. With no query signal, no
 /// possible savings, or a budget below the protected floor, leave the input intact.
 pub fn select(text: &str, query: &str, budget: usize) -> Option<Vec<SelectionSpan>> {
+    select_units(text, query, budget, true)
+}
+
+pub(crate) fn select_units(
+    text: &str,
+    query: &str,
+    budget: usize,
+    split_sentences: bool,
+) -> Option<Vec<SelectionSpan>> {
     if budget >= text.len() || !query.chars().any(char::is_alphanumeric) {
         return None;
     }
-    let mut spans = segments(text);
+    let mut spans = segments(text, split_sentences);
     spans.first_mut()?.keep = true;
     spans.last_mut()?.keep = true;
     let protected = spans
@@ -109,6 +136,14 @@ pub fn select(text: &str, query: &str, budget: usize) -> Option<Vec<SelectionSpa
             remaining = rest;
         }
     }
+    // A relevant span that cannot fit must not turn an unrelated remainder into a selection.
+    if !spans
+        .iter()
+        .zip(scores)
+        .any(|(span, score)| span.keep && score > 0.0)
+    {
+        return None;
+    }
     let mut merged: Vec<SelectionSpan> = Vec::new();
     for span in spans {
         if let Some(last) = merged.last_mut().filter(|last| last.keep == span.keep) {
@@ -120,7 +155,7 @@ pub fn select(text: &str, query: &str, budget: usize) -> Option<Vec<SelectionSpa
     merged.iter().any(|span| !span.keep).then_some(merged)
 }
 
-fn segments(text: &str) -> Vec<SelectionSpan> {
+fn segments(text: &str, split_sentences: bool) -> Vec<SelectionSpan> {
     let mut spans: Vec<SelectionSpan> = Vec::new();
     let mut offset = 0;
     let mut fence: Option<(u8, usize)> = None;
@@ -155,7 +190,7 @@ fn segments(text: &str) -> Vec<SelectionSpan> {
             let heading =
                 is_heading(trimmed) || lines.peek().is_some_and(|line| is_underline(line.trim()));
             let mut start = spans.last().map_or(0, |previous| previous.range.end);
-            if !in_block && !heading {
+            if split_sentences && !in_block && !heading {
                 for (index, character) in line.char_indices() {
                     if offset + index < start
                         || !matches!(character, '.' | '!' | '?' | '。' | '！' | '？')

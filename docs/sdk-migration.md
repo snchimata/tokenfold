@@ -88,6 +88,11 @@ tool results against the latest user text when pruning is enabled and retrieval
 is available. The user turn is not rewritten. Lossless defaults do not change;
 calls with `preserve_patterns` (`preservePatterns` in Node) bypass prose selection.
 
+For generic text, `record_select` is a reversible fallback that keeps whole
+line records together and uses one reference per consecutive dropped run.
+Use `compressors=["record_select"]` when sentence-level splitting is undesirable.
+Record selection leaves records inline when no relevant record fits.
+
 With reversible JSON pruning enabled, eligible string values of at least 4 KiB
 can be replaced by a retrieval reference. A prose value with a query can instead
 use a nested text frame. Eligible provider tool results use the latest user text
