@@ -12,7 +12,7 @@ pub mod proxy;
 
 use crate::{
     TokenFoldError,
-    budget::{RolePolicy, SizeThresholds},
+    budget::{RolePolicy, SizeThresholds, ToolPruningLimits},
     stats::LedgerStore,
 };
 
@@ -65,6 +65,15 @@ pub struct PolicySection {
 #[serde(default)]
 struct ToolSettings {
     skip: bool,
+    max_items: Option<usize>,
+    keep_ratio: Option<f64>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ToolPolicySettings {
+    pub excluded_tools: BTreeSet<String>,
+    pub protect_reads: Option<bool>,
+    pub pruning: BTreeMap<String, ToolPruningLimits>,
 }
 
 #[derive(Debug, Clone)]
@@ -89,25 +98,36 @@ impl PolicySection {
     pub fn trusted_tool_policy(
         &self,
         from_project: bool,
-    ) -> Result<(BTreeSet<String>, Option<bool>), TokenFoldError> {
+    ) -> Result<ToolPolicySettings, TokenFoldError> {
         if from_project {
-            let host = Self::load_host(None)?;
-            Ok((host.excluded_tools(), host.protect_reads))
+            Self::load_host(None)?.tool_policy()
         } else {
-            Ok((self.excluded_tools(), self.protect_reads))
+            self.tool_policy()
         }
     }
 
     /// A per-tool skip can add a protection, never cancel one.
-    pub fn excluded_tools(&self) -> BTreeSet<String> {
+    pub fn tool_policy(&self) -> Result<ToolPolicySettings, TokenFoldError> {
         let mut excluded = self.exclude_tools.clone();
-        excluded.extend(
-            self.tools
-                .iter()
-                .filter(|(_, rule)| rule.skip)
-                .map(|(name, _)| name.clone()),
-        );
-        excluded
+        let mut pruning = BTreeMap::new();
+        for (name, rule) in &self.tools {
+            if rule.skip {
+                excluded.insert(name.clone());
+            }
+            let limits = ToolPruningLimits {
+                max_items: rule.max_items,
+                keep_ratio: rule.keep_ratio,
+            };
+            limits.validate()?;
+            if limits != ToolPruningLimits::default() {
+                pruning.insert(name.clone(), limits);
+            }
+        }
+        Ok(ToolPolicySettings {
+            excluded_tools: excluded,
+            protect_reads: self.protect_reads,
+            pruning,
+        })
     }
 
     /// Trusted policy values override profile defaults, but never authorize pruning.

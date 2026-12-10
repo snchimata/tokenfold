@@ -113,8 +113,7 @@ pub struct Effective {
     pub thresholds: tokenfold_core::budget::SizeThresholds,
     pub reserve_output_tokens: usize,
     pub role_policy: tokenfold_core::budget::RolePolicy,
-    pub excluded_tools: std::collections::BTreeSet<String>,
-    pub protect_reads: bool,
+    pub tool_policy: tokenfold_core::config::ToolPolicySettings,
     /// `None` means the user did not pin a format: detect it per input in core.
     pub format: Option<InputFormat>,
     pub task_scope: TaskScope,
@@ -481,7 +480,6 @@ fn resolve_loaded(
             cfg.filters.trust_project_filters.unwrap_or(false)
         };
 
-    let (excluded_tools, protect_reads) = cfg.policy.trusted_tool_policy(from_project)?;
     Ok(Resolved {
         effective: Effective {
             preset,
@@ -501,8 +499,7 @@ fn resolve_loaded(
             } else {
                 cfg.policy.role_policy
             },
-            excluded_tools,
-            protect_reads: protect_reads.unwrap_or(true),
+            tool_policy: cfg.policy.trusted_tool_policy(from_project)?,
             format,
             task_scope,
             disabled,

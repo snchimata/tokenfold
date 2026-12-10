@@ -187,6 +187,10 @@ protect_reads = true
 
 [policy.tools.lookup_fixture]
 skip = true
+
+[policy.tools.search_records]
+max_items = 12
+keep_ratio = 0.5
 ```
 
 `skip = true` adds a protection; `skip = false` cannot remove one.
@@ -195,6 +199,13 @@ If a parallel batch includes an excluded tool, the adapter keeps the whole
 batch byte-for-byte after mandatory secret redaction. Provider SDK calls can
 also add names with `policy.exclude_tools` (Python) or `policy.excludeTools`
 (TypeScript); these lists cannot clear trusted exclusions.
+
+For an already authorized pruning request, a matched tool's `keep_ratio`
+overrides the request's general ratio. `max_items` caps the number of inline
+items across eligible arrays in that result. Protected items are never dropped
+to fit the cap, so they can make the result exceed it. Reversible references do
+not count as inline items. Lossless requests ignore both pruning limits, and
+excluded or protected file reads are not pruned.
 
 `protect_reads` defaults to `true`. In pruning modes, recognized file reads
 such as `read_file`, `read_text_file`, and namespaced MCP equivalents stay

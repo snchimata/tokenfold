@@ -1,6 +1,6 @@
 //! Internal native wire contract for 0.7 bindings. The Fit API remains independent.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -103,6 +103,7 @@ struct PreparePolicy {
     exclude_tools: BTreeSet<String>,
     #[serde(deserialize_with = "present")]
     protect_reads: Option<bool>,
+    tools: BTreeMap<String, crate::budget::ToolPruningLimits>,
     min_unit_tokens: usize,
     min_lossy_tokens: usize,
     min_items: usize,
@@ -319,6 +320,7 @@ fn prepare_policy(
         })
         .excluded_tools(settings.exclude_tools.clone())
         .protect_reads(settings.protect_reads.unwrap_or(true))
+        .tool_pruning(settings.tools.clone())
         .thresholds(thresholds)
         .reserve_output_tokens(reserve_output_tokens)
         .require_target(options.require_target)
@@ -337,10 +339,15 @@ fn prepare_policy(
             .retrieval_namespace(namespace)
             .retrieval_store_handle(Arc::clone(store));
     }
+    let named_limits = settings
+        .tools
+        .values()
+        .any(|rule| rule.max_items.is_some() || rule.keep_ratio.is_some());
     if options.fidelity != Fidelity::Lossless
         && (options.target_tokens.is_some()
             || reserve_output_tokens != 0
             || options.policy.keep_ratio.is_some()
+            || named_limits
             || query.is_some())
     {
         builder = builder.pruning(PruningPolicy {
@@ -350,7 +357,8 @@ fn prepare_policy(
                 .or_else(|| (query.is_some() && options.target_tokens.is_none()).then_some(0.3))
                 .or_else(|| {
                     (reserve_output_tokens != 0 && options.target_tokens.is_none()).then_some(0.5)
-                }),
+                })
+                .or_else(|| (named_limits && options.target_tokens.is_none()).then_some(1.0)),
             retrieval_namespace: None,
             preserve_paths: Vec::new(),
             retrieval_store: None,

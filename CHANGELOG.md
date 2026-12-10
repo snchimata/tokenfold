@@ -111,6 +111,8 @@
   exclusions for provider observation batches.
 - Protect recognized file reads from pruning by default unless a matched
   call identifies one unambiguous data path.
+- Honor per-tool `max_items` and `keep_ratio` on eligible provider results
+  without weakening protected rows or reversible restoration.
 - Add an offline, bounded `benchmarks/run --seed N` smoke report with exact
   token counts, latency percentiles, and separate allocator measurements.
 - Preserve non-UTF-8 bytes outside secret masks in text and command output.

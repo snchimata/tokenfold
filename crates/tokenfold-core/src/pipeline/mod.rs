@@ -1645,7 +1645,7 @@ fn apply_lossy_reduction(
         ratio: policy.lossy_ratio,
         namespace: policy.retrieval_namespace.clone(),
     };
-    let min_items = policy.thresholds.min_items;
+    let item_limits = (policy.thresholds.min_items, policy.pruning_max_items);
     let mut query = policy.pruning_query.as_ref().map(QueryRanking::new);
     let mut select = |options: &transforms::json_prune::LossyOptions| {
         let mut expired = || deadline.expired();
@@ -1657,7 +1657,7 @@ fn apply_lossy_reduction(
         prune_with_counts(
             bytes,
             options,
-            min_items,
+            item_limits,
             irreversible,
             query.as_mut(),
             policy.preserve_patterns.as_ref(),

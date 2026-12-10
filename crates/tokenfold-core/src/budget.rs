@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -72,6 +72,8 @@ pub struct CompressionPolicy {
     pub excluded_tools: BTreeSet<String>,
     /// Keep recognized file reads protected from pruning unless the call identifies a data file.
     pub protect_reads: bool,
+    pub tool_pruning: BTreeMap<String, ToolPruningLimits>,
+    pub(crate) pruning_max_items: Option<usize>,
     pub reserve_output_tokens: usize,
     pub preset: Preset,
     pub task_scope: TaskScope,
@@ -230,6 +232,32 @@ pub struct PruningPolicy {
     pub retrieval_namespace: Option<String>,
 }
 
+/// Optional limits for a single matched provider tool result, not extra pruning permission.
+#[derive(Debug, Default, Clone, Copy, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ToolPruningLimits {
+    pub max_items: Option<usize>,
+    pub keep_ratio: Option<f64>,
+}
+
+impl ToolPruningLimits {
+    pub(crate) fn validate(self) -> Result<(), TokenFoldError> {
+        if self
+            .max_items
+            .is_some_and(|n| n == 0 || n as u64 > crate::fit::MAX_SAFE_INTEGER)
+            || self
+                .keep_ratio
+                .is_some_and(|ratio| !(0.0 < ratio && ratio <= 1.0))
+        {
+            return Err(TokenFoldError::ConfigError(
+                "tool max_items must be a positive safe integer and keep_ratio must be in (0, 1]"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskScope {
     All,
@@ -244,6 +272,20 @@ pub enum TaskScope {
 }
 
 impl CompressionPolicy {
+    /// Derive a preview policy for a matched tool, after the adapter has checked protections.
+    #[doc(hidden)]
+    pub fn for_tool_pruning(&self, name: &str) -> Option<Self> {
+        let limits = self.tool_pruning.get(name)?;
+        self.pruning.as_ref()?;
+        let mut scoped = self.clone();
+        if let Some(ratio) = limits.keep_ratio {
+            scoped.pruning.as_mut()?.keep_ratio = Some(ratio);
+            scoped.lossy_ratio = ratio;
+        }
+        scoped.pruning_max_items = limits.max_items;
+        Some(scoped)
+    }
+
     #[doc(hidden)]
     pub fn sdk_model(&self) -> Option<&'static crate::models::ModelSpec> {
         self.sdk_model
@@ -306,6 +348,9 @@ impl CompressionPolicy {
     /// policy it receives so a hand-built policy can't silently skip the same fail-closed
     /// guarantees a builder-built one gets for free.
     pub fn validate(&self) -> Result<(), TokenFoldError> {
+        for limits in self.tool_pruning.values() {
+            limits.validate()?;
+        }
         if self.require_target && self.target_tokens.is_none() {
             return Err(TokenFoldError::ConfigError(
                 "a required target must specify target_tokens".into(),
@@ -412,6 +457,7 @@ pub struct CompressionPolicyBuilder {
     role_policy: RolePolicy,
     excluded_tools: BTreeSet<String>,
     protect_reads: Option<bool>,
+    tool_pruning: BTreeMap<String, ToolPruningLimits>,
     reserve_output_tokens: Option<usize>,
     preset: Option<Preset>,
     task_scope: Option<TaskScope>,
@@ -478,6 +524,11 @@ impl CompressionPolicyBuilder {
 
     pub fn protect_reads(mut self, protect_reads: bool) -> Self {
         self.protect_reads = Some(protect_reads);
+        self
+    }
+    pub fn tool_pruning(mut self, mut limits: BTreeMap<String, ToolPruningLimits>) -> Self {
+        limits.retain(|_, rule| *rule != ToolPruningLimits::default());
+        self.tool_pruning = limits;
         self
     }
 
@@ -640,6 +691,8 @@ impl CompressionPolicyBuilder {
             role_policy: self.role_policy,
             excluded_tools: self.excluded_tools,
             protect_reads: self.protect_reads.unwrap_or(true),
+            tool_pruning: self.tool_pruning,
+            pruning_max_items: None,
             target_tokens: self.target_tokens,
             reserve_output_tokens: self.reserve_output_tokens.unwrap_or(0),
             preset: self.preset.unwrap_or(Preset::Balanced),

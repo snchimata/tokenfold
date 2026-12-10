@@ -741,8 +741,9 @@ fn build_policy(
         .thresholds(effective.thresholds)
         .reserve_output_tokens(effective.reserve_output_tokens)
         .role_policy(effective.role_policy)
-        .excluded_tools(effective.excluded_tools.clone())
-        .protect_reads(effective.protect_reads)
+        .excluded_tools(effective.tool_policy.excluded_tools.clone())
+        .protect_reads(effective.tool_policy.protect_reads.unwrap_or(true))
+        .tool_pruning(effective.tool_policy.pruning.clone())
         .experimental(effective.experimental)
         .store_originals(effective.retrieval_store_originals)
         .retrieval_namespace(effective.retrieval_namespace.clone())
@@ -786,7 +787,10 @@ fn build_policy(
     let keep_ratio = if fidelity == Fidelity::Lossless {
         None
     } else {
-        keep_ratio.or(effective.default_keep_ratio)
+        keep_ratio.or(effective.default_keep_ratio).or_else(|| {
+            (effective.target_tokens.is_none() && !effective.tool_policy.pruning.is_empty())
+                .then_some(1.0)
+        })
     };
     validate_compression_request(effective.target_tokens, require_target, prune, keep_ratio)?;
     let prune = prune

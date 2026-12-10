@@ -210,6 +210,10 @@ fn main() {
         && cli.stream_timeout_secs.is_none()
         && cli.retry_max_attempts == 0
         && (upstream.starts_with("https://") || direct_loopback);
+    let tool_policy = host_policy.tool_policy().unwrap_or_else(|error| {
+        eprintln!("error: {error}");
+        std::process::exit(error.exit_code());
+    });
     let config = server::ProxyConfig {
         identity,
         idle_exit: cli.idle_exit_secs.map(Duration::from_secs),
@@ -240,8 +244,7 @@ fn main() {
         thresholds: host_policy.thresholds,
         reserve_output_tokens: host_policy.reserve_output_tokens,
         role_policy: host_policy.role_policy,
-        excluded_tools: host_policy.excluded_tools(),
-        protect_reads: host_policy.protect_reads.unwrap_or(true),
+        tool_policy,
         representation: cli.representation,
         disabled_compressors,
         retrieval_store: Arc::new(retrieval_store),

@@ -49,8 +49,7 @@ struct CompressionSettings {
     thresholds: tokenfold_core::budget::SizeThresholds,
     reserve_output_tokens: usize,
     role_policy: tokenfold_core::budget::RolePolicy,
-    excluded_tools: std::collections::BTreeSet<String>,
-    protect_reads: bool,
+    tool_policy: tokenfold_core::config::ToolPolicySettings,
     disabled: Vec<String>,
     selection: FeatureSelection,
     representation: Representation,
@@ -72,8 +71,7 @@ pub fn serve(
         thresholds: host_policy.thresholds,
         reserve_output_tokens: host_policy.reserve_output_tokens,
         role_policy: host_policy.role_policy,
-        excluded_tools: host_policy.excluded_tools(),
-        protect_reads: host_policy.protect_reads.unwrap_or(true),
+        tool_policy: host_policy.tool_policy()?,
         disabled: CompressorControls::load_host(config)?
             .resolve(&overrides.compressors, &overrides.disable)?,
         selection: FeatureSelection::load_host(config, overrides)?,
@@ -454,8 +452,9 @@ fn build_policy(
         .thresholds(compression.thresholds)
         .reserve_output_tokens(compression.reserve_output_tokens)
         .role_policy(compression.role_policy)
-        .excluded_tools(compression.excluded_tools.clone())
-        .protect_reads(compression.protect_reads)
+        .excluded_tools(compression.tool_policy.excluded_tools.clone())
+        .protect_reads(compression.tool_policy.protect_reads.unwrap_or(true))
+        .tool_pruning(compression.tool_policy.pruning.clone())
         .task_scope(compression.selection.task_scope)
         .experimental(compression.selection.experimental)
         .preset(preset)
@@ -519,7 +518,9 @@ fn build_policy(
     let default_pruning = json!({});
     let pruning = arguments.get("pruning").or_else(|| {
         (fidelity == Fidelity::Reversible
-            && (target.is_some() || compression.default_keep_ratio.is_some()))
+            && (target.is_some()
+                || compression.default_keep_ratio.is_some()
+                || !compression.tool_policy.pruning.is_empty()))
         .then_some(&default_pruning)
     });
     if let Some(pruning) = pruning {
@@ -562,7 +563,10 @@ fn build_policy(
             .get("keep_ratio")
             .map(|value| value.as_f64().ok_or("keep_ratio must be a number"))
             .transpose()?
-            .or(compression.default_keep_ratio);
+            .or(compression.default_keep_ratio)
+            .or_else(|| {
+                (target.is_none() && !compression.tool_policy.pruning.is_empty()).then_some(1.0)
+            });
         let ttl = match compression.retrieval_ttl_flag {
             Some(ttl) => Some(ttl),
             None => env_u64("TOKENFOLD_RETRIEVAL_TTL_SECONDS")?,

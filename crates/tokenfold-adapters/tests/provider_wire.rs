@@ -730,6 +730,124 @@ fn reversible_request_requires_an_available_app_tool() {
 }
 
 #[test]
+fn native_per_tool_caps_and_ratios_override_defaults_without_dropping_protected_rows() {
+    let fixture = &FIXTURES[0];
+    let mut rows = reversible_rows();
+    rows["rows"][7]["status"] = json!("error");
+    let body = fixture.render("queue-1", "queue-1", &fixture.wire(&rows.to_string()));
+    let lossy = |policy| json!({"fidelity":"lossy","allow_unrecoverable":true,"policy":policy});
+    let read_rows = |reply: &Value| {
+        let wire: Value =
+            serde_json::from_str(reply["output"].as_str().expect("provider result")).unwrap();
+        let text = wire.pointer(fixture.unit_path).unwrap().as_str().unwrap();
+        serde_json::from_str::<Value>(text).unwrap()
+    };
+    let baseline = native_request("openai_chat", &body, lossy(json!({"keep_ratio":1.0})));
+    assert_eq!(read_rows(&baseline), rows);
+    let capped = native_request(
+        "openai_chat",
+        &body,
+        lossy(json!({"keep_ratio":1.0,"tools":{"queue":{"max_items":3}}})),
+    );
+    let selected = read_rows(&capped);
+    let kept = selected["rows"].as_array().unwrap();
+    assert_eq!(kept.len(), 3);
+    assert!(kept.contains(&rows["rows"][7]));
+    assert!(
+        kept.iter()
+            .all(|item| rows["rows"].as_array().unwrap().contains(item))
+    );
+
+    let globally_pruned = native_request("openai_chat", &body, lossy(json!({"keep_ratio":0.3})));
+    assert_ne!(read_rows(&globally_pruned), rows);
+    let overridden = native_request(
+        "openai_chat",
+        &body,
+        lossy(json!({"keep_ratio":0.3,"tools":{"queue":{"keep_ratio":1.0}}})),
+    );
+    assert_eq!(read_rows(&overridden), rows);
+
+    let unmatched = body.replacen(r#""name":"queue""#, r#""name":"other""#, 1);
+    let ordinary = native_request(
+        "openai_chat",
+        &unmatched,
+        lossy(json!({"keep_ratio":1.0,"tools":{"queue":{"max_items":3}}})),
+    );
+    assert_eq!(read_rows(&ordinary), rows);
+
+    let lossless = native_request(
+        "openai_chat",
+        &body,
+        json!({"policy":{"tools":{"queue":{"max_items":3}}}}),
+    );
+    assert_eq!(read_rows(&lossless), rows);
+}
+
+#[test]
+fn trusted_tool_limits_apply_and_reversible_caps_restore_exact_rows() {
+    use tokenfold_adapters::sdk::{SdkClient, client_prepare_request_json};
+
+    let fixture = &FIXTURES[0];
+    let protocol = "openai_chat";
+    let original = reversible_rows().to_string();
+    let body = fixture.render("queue-1", "queue-1", &fixture.wire(&original));
+    let text = |reply: &Value| {
+        let envelope: Value =
+            serde_json::from_str(reply["output"].as_str().expect("provider result")).unwrap();
+        envelope
+            .pointer(fixture.unit_path)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold-provider-tool-cap-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let config = root.join("policy.toml");
+    std::fs::write(&config, "[policy.tools.queue]\nmax_items = 3\n").unwrap();
+    let client = SdkClient::open(&json!({"config_path":config}).to_string()).unwrap();
+    let wire = json!({
+        "protocol":protocol, "request":body,
+        "options":{"fidelity":"lossy","allow_unrecoverable":true,
+                  "policy":{"tools":{"queue":{"max_items":18}}}}
+    });
+    let result: Value =
+        serde_json::from_str(&client_prepare_request_json(&client, &wire.to_string()).unwrap())
+            .unwrap();
+    let selected: Value = serde_json::from_str(&text(&result)).unwrap();
+    assert_eq!(selected["rows"].as_array().unwrap().len(), 3);
+
+    let store = json!({"namespace":"cap","data_dir":root});
+    let with_retrieve = catalog_prefix(&body, &retrieve_catalog(protocol));
+    let mut wire = reversible_wire(protocol, &with_retrieve, &store);
+    wire["options"]["policy"] = json!({"tools":{"queue":{"max_items":3}}});
+    let reversible = native_wire(&wire);
+    let marked = text(&reversible);
+    let marked_rows: Value = serde_json::from_str(&marked).unwrap();
+    let marked_rows = marked_rows["rows"].as_array().unwrap();
+    assert_eq!(marked_rows.len(), 20);
+    assert_eq!(
+        marked_rows
+            .iter()
+            .filter(|row| row.get("$tf_ref").is_none())
+            .count(),
+        3
+    );
+    let restored =
+        tokenfold_core::sdk::restore_json(&json!({"text":marked,"store":store}).to_string())
+            .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&restored).unwrap()["output"],
+        original
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn native_read_protection_requires_a_confident_single_data_path() {
     let lossy = json!({"fidelity":"lossy","allow_unrecoverable":true,"policy":{"keep_ratio":0.4}});
     for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]

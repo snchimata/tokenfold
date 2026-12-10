@@ -182,7 +182,7 @@ fn prune_with_min_items(
         match prune_with_counts(
             input,
             options,
-            min_items,
+            (min_items, None),
             false,
             None,
             None,
@@ -322,13 +322,13 @@ fn decoded_text(value: &Value, out: &mut String) {
 pub(crate) fn prune_with_counts(
     input: &[u8],
     options: &LossyOptions,
-    min_items: usize,
+    (min_items, max_items): (usize, Option<usize>),
     remove: bool,
     query: Option<&mut QueryRanking<'_>>,
     patterns: Option<&PreservePatterns>,
     mut counter: PruneCounter<'_>,
 ) -> Result<PruneAttempt, JsonPruneError> {
-    if input.is_empty() || options.ratio >= 1.0 {
+    if input.is_empty() || (options.ratio >= 1.0 && max_items.is_none()) {
         return Ok(PruneAttempt::Unchanged);
     }
     let value: Value = serde_json::from_slice(input)?;
@@ -362,6 +362,9 @@ pub(crate) fn prune_with_counts(
         .collect();
 
     let total_candidates: usize = arrays.iter().map(|a| a.items.len()).sum();
+    if options.ratio >= 1.0 && max_items.is_some_and(|cap| total_candidates <= cap) {
+        return Ok(PruneAttempt::Unchanged);
+    }
     let mut candidates = Vec::new();
     for (array_idx, array) in arrays.iter().enumerate() {
         if kept_mask[array_idx].iter().all(|&kept| kept) {
@@ -471,6 +474,9 @@ pub(crate) fn prune_with_counts(
     let budget_tokens = pool_tokens
         + ((real_total_tokens - pool_tokens) as f64 * options.ratio.clamp(0.0, 1.0)).round() as i64;
     let mut accepted = 0usize;
+    let max_upgrades = max_items.map_or(usize::MAX, |cap| {
+        cap.saturating_sub(kept_mask.iter().flatten().filter(|&&kept| kept).count())
+    });
     // A trial still serializes the full array and some estimators must recount it. Cap the
     // trials so uniform borderline rows cannot make Tier 3 quadratic in the array length.
     const MAX_EXACT_TRIALS_PER_ARRAY: usize = 16;
@@ -478,6 +484,9 @@ pub(crate) fn prune_with_counts(
     let mut exact_arrays = vec![None; arrays.len()];
 
     for &idx in &walk_order {
+        if accepted == max_upgrades {
+            break;
+        }
         let c = &candidates[idx];
         let a = c.array_idx;
         let marker_len = c.marker_bytes.len() as i64;
@@ -498,7 +507,8 @@ pub(crate) fn prune_with_counts(
 
         // Tier 1 (proven-safe): byte length is always >= token count, so if the byte-bound
         // trial already fits, the real token count fits too — free accept, no estimator call.
-        let fits = trial_bytes <= budget_tokens
+        let fits = options.ratio >= 1.0
+            || trial_bytes <= budget_tokens
             // Tier 2 (tested-safe): each unit's own real token count (independently computed,
             // no joint re-tokenize) plus an empirically-calibrated margin — accept without the
             // expensive joint-assembly exact call.
@@ -1454,7 +1464,7 @@ mod tests {
             let PruneAttempt::Selected(outcome, false) = prune_with_counts(
                 &input,
                 &options,
-                0,
+                (0, None),
                 remove,
                 None,
                 None,
@@ -1541,7 +1551,8 @@ mod tests {
                     PruneCounter::Unbounded(&estimator)
                 };
                 let PruneAttempt::Selected(outcome, false) =
-                    prune_with_counts(&input, &options, 0, remove, None, None, counter).unwrap()
+                    prune_with_counts(&input, &options, (0, None), remove, None, None, counter)
+                        .unwrap()
                 else {
                     panic!("expected pruning with remove={remove}");
                 };
@@ -1717,7 +1728,7 @@ mod tests {
         let PruneAttempt::Selected(outcome, false) = prune_with_counts(
             &input,
             &opts(0.0),
-            0,
+            (0, None),
             true,
             None,
             None,
@@ -1785,7 +1796,7 @@ mod tests {
             let outcome = prune_with_counts(
                 bytes,
                 &opts(0.0),
-                0,
+                (0, None),
                 remove,
                 None,
                 None,
@@ -1880,7 +1891,7 @@ mod tests {
                 let PruneAttempt::Selected(outcome, false) = prune_with_counts(
                     &input,
                     &opts(0.1),
-                    0,
+                    (0, None),
                     remove,
                     ranking.as_mut(),
                     None,

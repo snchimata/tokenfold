@@ -106,17 +106,29 @@ fn config_defaults(
             policy.insert(key.into(), size.into());
         }
     }
-    let (excluded, protect_reads) = cfg
+    let tools = cfg
         .policy
         .trusted_tool_policy(project)
         .map_err(|_| "bad_option")?;
-    if let Some(protect_reads) = protect_reads {
+    if let Some(protect_reads) = tools.protect_reads {
         policy.insert("protect_reads".into(), protect_reads.into());
     }
-    if !excluded.is_empty() {
+    if !tools.excluded_tools.is_empty() {
         policy.insert(
             "exclude_tools".into(),
-            Value::Array(excluded.into_iter().map(Value::String).collect()),
+            Value::Array(
+                tools
+                    .excluded_tools
+                    .into_iter()
+                    .map(Value::String)
+                    .collect(),
+            ),
+        );
+    }
+    if !tools.pruning.is_empty() {
+        policy.insert(
+            "tools".into(),
+            serde_json::to_value(tools.pruning).map_err(|_| "bad_option")?,
         );
     }
     if !project {
@@ -165,6 +177,12 @@ fn merge_defaults(defaults: &mut Map<String, Value>, options: Map<String, Value>
                         && given.get("protect_reads") == Some(&Value::Bool(false))
                     {
                         given.insert("protect_reads".into(), true.into());
+                    }
+                    if let (Some(Value::Object(host)), Some(Value::Object(request))) =
+                        (default.get("tools"), given.get_mut("tools"))
+                    {
+                        // A request may add tool settings, but cannot replace a trusted rule.
+                        request.extend(host.clone());
                     }
                     default.extend(given);
                 }

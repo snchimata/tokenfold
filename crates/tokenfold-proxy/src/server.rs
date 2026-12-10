@@ -133,8 +133,7 @@ pub struct ProxyConfig {
     pub thresholds: tokenfold_core::budget::SizeThresholds,
     pub reserve_output_tokens: usize,
     pub role_policy: tokenfold_core::budget::RolePolicy,
-    pub excluded_tools: std::collections::BTreeSet<String>,
-    pub protect_reads: bool,
+    pub tool_policy: tokenfold_core::config::ToolPolicySettings,
     pub representation: Representation,
     pub disabled_compressors: Vec<String>,
     pub retrieval_store: Arc<RetrievalStore>,
@@ -870,7 +869,12 @@ fn build_policy(
     if fidelity == Fidelity::Lossless && (keep_ratio.is_some() || !preserve_paths.is_empty()) {
         return Err("keep_ratio and preserve_paths require reversible fidelity".into());
     }
-    let keep_ratio = keep_ratio.or(config.default_keep_ratio);
+    let keep_ratio = keep_ratio.or(config.default_keep_ratio).or_else(|| {
+        (fidelity == Fidelity::Reversible
+            && target.is_none()
+            && !config.tool_policy.pruning.is_empty())
+        .then_some(1.0)
+    });
     let mut roles = config.role_policy;
     if let Some(value) = value.get("frozen_prefix_messages") {
         let requested = value
@@ -927,8 +931,9 @@ fn compression_builder(
         .thresholds(config.thresholds)
         .reserve_output_tokens(config.reserve_output_tokens)
         .role_policy(config.role_policy)
-        .excluded_tools(config.excluded_tools.clone())
-        .protect_reads(config.protect_reads);
+        .excluded_tools(config.tool_policy.excluded_tools.clone())
+        .protect_reads(config.tool_policy.protect_reads.unwrap_or(true))
+        .tool_pruning(config.tool_policy.pruning.clone());
     if let Some(target) = target {
         builder = builder.target_tokens(target);
     }
@@ -2918,8 +2923,7 @@ mod response_tests {
                 thresholds: Default::default(),
                 reserve_output_tokens: 0,
                 role_policy: Default::default(),
-                excluded_tools: Default::default(),
-                protect_reads: true,
+                tool_policy: Default::default(),
                 representation: Representation::Json,
                 disabled_compressors: Vec::new(),
                 retrieval_store: Arc::new(RetrievalStore::memory()),

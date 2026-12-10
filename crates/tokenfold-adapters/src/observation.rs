@@ -75,12 +75,12 @@ mod wire;
 
 /// The canonical OpenAI Chat Completions route.
 pub const CHAT_COMPLETIONS_ROUTE: &str = "/v1/chat/completions";
-pub const OBSERVATION_POLICY_REVISION: &str = "1.4";
+pub const OBSERVATION_POLICY_REVISION: &str = "1.5";
 
 /// The revision of the adapter's unit eligibility and verification rules.
 pub fn observation_policy_revision(format: AdapterFormat) -> &'static str {
     if format == AdapterFormat::OpenAiChat {
-        "1.5"
+        "1.6"
     } else {
         OBSERVATION_POLICY_REVISION
     }
@@ -2833,6 +2833,8 @@ fn prune_tool_result(
     estimator: &dyn TokenEstimator,
     sdk: &mut SdkTools<'_>,
 ) -> Result<(Option<Vec<u8>>, bool), String> {
+    let scoped = item.tool.and_then(|name| policy.for_tool_pruning(name));
+    let policy = scoped.as_ref().unwrap_or(policy);
     let mut originals = Vec::new();
     let Ok(output) = pipeline::plan_sdk_pruning(
         CompressionInput::json(item.content.as_bytes().to_vec()),
