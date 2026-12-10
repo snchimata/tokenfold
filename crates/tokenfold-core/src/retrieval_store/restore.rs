@@ -107,7 +107,9 @@ pub fn resolve_markers(
 pub(crate) fn contains_json_marker(value: &Value) -> bool {
     match value {
         Value::Object(fields) => {
-            fields.contains_key("$tf_ref") || fields.values().any(contains_json_marker)
+            fields.contains_key("$tf_ref")
+                || fields.contains_key(TEXT_FRAME_KEY)
+                || fields.values().any(contains_json_marker)
         }
         Value::Array(items) => items.iter().any(contains_json_marker),
         _ => false,
@@ -308,17 +310,34 @@ impl Resolver<'_> {
         require_exact_literals(input, &value)?;
         let mut pending = Vec::new();
         collect_markers(&mut value, &mut pending)?;
-        let count = pending.len();
-        for (node, reference) in pending {
-            let result = self.read(&reference)?;
-            let RetrievalOutcome::Found(bytes) = result else {
-                return Ok(result.map(|_| unreachable!("found handled above")));
-            };
-            let original = parse_unambiguous_json(&bytes).map_err(|_| {
-                TokenFoldError::InvalidInput("stored JSON original is not unambiguous JSON".into())
-            })?;
-            require_exact_literals(&bytes, &original)?;
-            *node = original;
+        let mut count = 0;
+        for (node, marker) in pending {
+            match marker {
+                NestedMarker::Reference(reference) => {
+                    let result = self.read(&reference)?;
+                    let RetrievalOutcome::Found(bytes) = result else {
+                        return Ok(result.map(|_| unreachable!("found handled above")));
+                    };
+                    let original = parse_unambiguous_json(&bytes).map_err(|_| {
+                        TokenFoldError::InvalidInput(
+                            "stored JSON original is not unambiguous JSON".into(),
+                        )
+                    })?;
+                    require_exact_literals(&bytes, &original)?;
+                    *node = original;
+                    count += 1;
+                }
+                NestedMarker::Text => {
+                    let parts = node[TEXT_FRAME_KEY].as_array().ok_or_else(invalid_marker)?;
+                    let result = self.text(parts)?;
+                    let RetrievalOutcome::Found(text) = result else {
+                        return Ok(result);
+                    };
+                    *node =
+                        Value::String(String::from_utf8(text.bytes).map_err(|_| invalid_marker())?);
+                    count += text.marker_count;
+                }
+            }
         }
         let bytes = encode_json(&value)?;
         Ok(
@@ -333,12 +352,22 @@ impl Resolver<'_> {
     }
 }
 
+enum NestedMarker {
+    Reference(RetrievalReference),
+    Text,
+}
+
 fn collect_markers<'a>(
     value: &'a mut Value,
-    refs: &mut Vec<(&'a mut Value, RetrievalReference)>,
+    refs: &mut Vec<(&'a mut Value, NestedMarker)>,
 ) -> Result<(), TokenFoldError> {
     if let Some(reference) = wrapped_json_reference(value)? {
-        refs.push((value, reference));
+        refs.push((value, NestedMarker::Reference(reference)));
+    } else if let Some(parts) = value.get(TEXT_FRAME_KEY) {
+        if !parts.is_array() || value.as_object().is_none_or(|fields| fields.len() != 1) {
+            return Err(invalid_marker());
+        }
+        refs.push((value, NestedMarker::Text));
     } else {
         match value {
             Value::Array(items) => {
@@ -484,5 +513,46 @@ fn require_exact_literals(input: &[u8], value: &Value) -> Result<(), TokenFoldEr
         Err(TokenFoldError::InvalidInput(
             "restore would change JSON literals".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn nested_text_frames_respect_authority_and_total_restore_budget() {
+        let store = RetrievalStore::memory();
+        let drop = store.store("雪\r\n".as_bytes(), "mine", None).unwrap();
+        let frame = json!({"leaf":{(TEXT_FRAME_KEY):["lead ", {"$tf_ref":{"hash":drop.hash,"alg":"sha256","namespace":"mine"}}, "tail"]}});
+        let wire = serde_json::to_vec(&frame).unwrap();
+        let expected = serde_json::to_vec(&json!({"leaf":"lead 雪\r\ntail"})).unwrap();
+        let restore = |allowed: &str, limit| {
+            resolve_markers(&wire, Some(&store), "mine", &[allowed.into()], limit).unwrap()
+        };
+        assert_eq!(restore("other", None), RetrievalOutcome::Unauthorized);
+        assert!(matches!(
+            restore("mine", Some(expected.len() - 1)),
+            RetrievalOutcome::OverBudget { .. }
+        ));
+        assert_eq!(
+            restore("mine", Some(expected.len())),
+            RetrievalOutcome::Found(ResolvedMarkers {
+                bytes: expected,
+                marker_count: 1,
+                kind: Some(MarkerKind::Json),
+            })
+        );
+        assert!(
+            resolve_markers(
+                br#"{"leaf":{"$tf_text_v1":["fake frame"]}}"#,
+                None,
+                "mine",
+                &[],
+                None
+            )
+            .is_err()
+        );
     }
 }

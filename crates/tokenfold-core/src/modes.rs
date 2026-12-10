@@ -304,7 +304,9 @@ pub fn validate_compressor_id(id: &str, disable: bool) -> Result<(), String> {
         }
     } else if !matches!(
         id,
-        crate::transforms::json_prune::TRANSFORM_ID | crate::transforms::text_select::TRANSFORM_ID
+        crate::transforms::json_prune::TRANSFORM_ID
+            | crate::transforms::json_string_offload::TRANSFORM_ID
+            | crate::transforms::text_select::TRANSFORM_ID
     ) && !ALL_ENTRIES
         .iter()
         .any(|entry| entry.transform_id.as_str() == id)

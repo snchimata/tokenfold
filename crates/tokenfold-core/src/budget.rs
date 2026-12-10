@@ -350,6 +350,16 @@ impl CompressionPolicy {
                 .any(|id| id == crate::transforms::text_select::TRANSFORM_ID)
     }
 
+    pub(crate) fn large_string_offload_enabled(&self) -> bool {
+        self.fidelity == Some(Fidelity::Reversible)
+            && self.pruning.is_some()
+            && self.lossy_ratio < 1.0
+            && !self
+                .disabled
+                .iter()
+                .any(|id| id == crate::transforms::json_string_offload::TRANSFORM_ID)
+    }
+
     /// Derive a policy for one prose unit without changing the enclosing request policy.
     #[doc(hidden)]
     pub fn for_prose_query(&self, query: &str) -> Option<Self> {
@@ -627,6 +637,7 @@ impl CompressionPolicyBuilder {
             .map(|entry| entry.transform_id.as_str())
             .chain([
                 crate::transforms::json_prune::TRANSFORM_ID,
+                crate::transforms::json_string_offload::TRANSFORM_ID,
                 crate::transforms::text_select::TRANSFORM_ID,
             ]);
         for id in ids {

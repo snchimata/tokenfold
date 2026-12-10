@@ -546,6 +546,53 @@ fn reversible_sdk_selects_prose_and_publishes_only_an_admitted_frame() {
 }
 
 #[test]
+fn reversible_sdk_offloads_large_nested_json_strings() {
+    use serde_json::{Value, json};
+
+    let root = std::env::temp_dir().join(format!("tokenfold-sdk-leaves-{}", std::process::id()));
+    let opaque = "v8.4~Q_n-38:".repeat(420);
+    let filler = "The port staff checks inventory before dispatch. ".repeat(55);
+    let answer = "線路的重試延遲是七秒。";
+    let prose = format!("# Dispatch\r\nIntro.\r\n{filler}{answer}{filler}\r\nEnd.\r\n");
+    let original =
+        json!({"payload":{"a/b~c": opaque,"memo":prose}, "tag":"keep", "id":u64::MAX}).to_string();
+    let store = json!({"namespace":"sdk", "data_dir":root});
+    let mut call = json!({"input":{"kind":"text","text":original}, "store":store,
+        "options":{"fidelity":"reversible","query":"線路重試延遲是多少？","mode":"observe"}});
+    let preview = prepare_wire(&call);
+    assert_eq!(preview["output"], original);
+    assert!(preview["would_save"].as_u64().unwrap_or_default() > 0);
+    assert!(!root.exists());
+    call["options"]["mode"] = json!("optimize");
+    let mut disabled = call.clone();
+    disabled["options"]["disable"] = json!(["json_string_offload"]);
+    assert_eq!(prepare_wire(&disabled)["output"], original);
+    assert!(!root.exists());
+    let mut keep = call.clone();
+    keep["options"]["policy"] = json!({"keep_ratio":1.0});
+    assert_eq!(prepare_wire(&keep)["changed"], false);
+    assert!(!root.exists());
+    let mut hard = call.clone();
+    hard["options"]["target_tokens"] = json!(1);
+    hard["options"]["require_target"] = json!(true);
+    assert_eq!(prepare_wire(&hard)["error"]["code"], "unmet");
+    assert!(!root.exists());
+    let admitted = prepare_wire(&call);
+    let marked = admitted["output"].as_str().unwrap();
+    let parsed: Value = serde_json::from_str(marked).unwrap();
+    assert!(parsed["payload"]["a/b~c"]["$tf_ref"]["hash"].is_string());
+    assert!(parsed["payload"]["memo"]["$tf_text_v1"].is_array() && marked.contains(answer));
+    assert_eq!(parsed["tag"], "keep");
+    assert_eq!(parsed["id"], u64::MAX);
+    assert!(admitted["receipt"]["pruning"].is_null());
+    assert_eq!(
+        restore_wire(json!({"text":marked,"store":store}))["output"],
+        original
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn sdk_keeps_exact_bytes_already_in_the_clients_store() {
     use serde_json::json;
     use tokenfold_core::retrieval_store::RetrievalStore;

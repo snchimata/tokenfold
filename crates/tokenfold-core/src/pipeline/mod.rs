@@ -1226,7 +1226,7 @@ fn apply_transforms(
                 &mut committed_pruning,
                 target,
                 deadline,
-                planned_originals,
+                planned_originals.as_deref_mut(),
             )?;
             lossy_applied = lossy_report.status == TransformStatus::Applied;
             protected_rows = lossy_report
@@ -1262,6 +1262,51 @@ fn apply_transforms(
             transform_reports.extend(lossless_reports);
             warnings.extend(lossless_warnings);
         }
+    }
+
+    let mut offloaded = false;
+    if let Some(originals) = planned_originals
+        && policy.large_string_offload_enabled()
+        && input.format == InputFormat::Json
+        && policy.representation != Some(Representation::Folded)
+        && bytes.len() >= transforms::json_string_offload::MIN_LEAF_BYTES
+        && lossy_size_allowed
+        && target.is_none_or(|target| current_tokens > target)
+        && protected.is_empty()
+        && policy.lossy_preserve.is_empty()
+        && policy.preserve_patterns.is_none()
+        && !deadline.expired()
+        && let Ok(Some(value)) = crate::safety::parse_unambiguous_json_checked(&bytes, || deadline.expired())
+        // A prior row-pruning proposal already proved the input and supplied its markers.
+        && (committed_pruning.is_some() || safe_to_prune_typed_json(&input.bytes, &value))
+        && let Some((candidate, dropped)) = transforms::json_string_offload::plan(
+            value,
+            policy.pruning_query.as_ref().filter(|_| policy.text_selection_enabled()).map(|query| query.as_str()),
+            policy.lossy_ratio,
+            &policy.retrieval_namespace,
+            &|| deadline.expired(),
+        )
+        && candidate.len() < bytes.len()
+        && let Some(count) = deadline.count_candidate(estimator, &candidate)
+        && count < current_tokens
+    {
+        transform_reports.push(TransformReport {
+            id: transforms::json_string_offload::TRANSFORM_ID.into(),
+            version: transforms::json_string_offload::TRANSFORM_VERSION.into(),
+            tokens_before: current_tokens,
+            tokens_after: count,
+            saved_tokens: current_tokens - count,
+            savings_ratio: ratio(current_tokens, count),
+            elapsed_micros: None,
+            status: TransformStatus::Applied,
+            skipped_reason: None,
+            warnings: Vec::new(),
+        });
+        originals.extend(dropped);
+        bytes = candidate;
+        current_tokens = count;
+        lossy_applied = true;
+        offloaded = true;
     }
 
     let status = if bytes == input.bytes {
@@ -1300,10 +1345,12 @@ fn apply_transforms(
     }
     report.retrieval = retrieval;
     report.pruning = committed_pruning.or_else(|| {
-        (!text_selected && policy.pruning_enabled() && !deadline.expired()).then(|| {
-            let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-            pruning_report(policy, count_array_slots(&value), 0, lossy_applied)
-        })
+        (!text_selected && !offloaded && policy.pruning_enabled() && !deadline.expired()).then(
+            || {
+                let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                pruning_report(policy, count_array_slots(&value), 0, false)
+            },
+        )
     });
     Ok(CompressionOutput { bytes, report })
 }

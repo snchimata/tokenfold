@@ -458,7 +458,11 @@ impl Publication {
                     skipped_original_bytes: 0,
                 });
                 if let Some(pruning) = &mut report.pruning {
-                    pruning.evidence_refs = entries.len();
+                    pruning.evidence_refs = self
+                        .originals
+                        .iter()
+                        .filter(|item| item.producer == json_prune::EvidenceProducer::JsonPrune)
+                        .count();
                 }
                 Ok(())
             }
@@ -696,7 +700,10 @@ fn prepare(
                 .map_err(|_| ErrorData::new(Code::NotJson))?
                 .ok_or_else(|| ErrorData::new(Code::Busy))?;
             crate::pipeline::compress_sdk_unsafe_number(input, working)
-        } else if working.pruning_enabled() || working.text_selection_enabled() {
+        } else if working.pruning_enabled()
+            || working.text_selection_enabled()
+            || working.large_string_offload_enabled()
+        {
             crate::pipeline::plan_sdk_pruning(input, working, start, None, &mut originals)
         } else {
             crate::pipeline::compress_since(input, working, start)

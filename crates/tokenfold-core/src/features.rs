@@ -195,6 +195,18 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
         false,
         pruning,
     ));
+    if policy.fidelity == Some(Fidelity::Reversible) && policy.pruning.is_some() {
+        features.push(FeatureStatus::new(
+            crate::transforms::json_string_offload::TRANSFORM_ID,
+            crate::transforms::json_string_offload::TRANSFORM_VERSION,
+            false,
+            if policy.large_string_offload_enabled() {
+                FeatureReason::Explicit
+            } else {
+                FeatureReason::Disabled
+            },
+        ));
+    }
     if policy.fidelity == Some(Fidelity::Reversible) && policy.pruning_query.is_some() {
         features.push(FeatureStatus::new(
             crate::transforms::text_select::TRANSFORM_ID,
