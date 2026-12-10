@@ -855,7 +855,7 @@ strict context budgets apply:
 | --- | --- | --- |
 | **What it does** | Minifies JSON; explicit `--representation folded` folds repeated keys into columns but keeps values inline | Adds deterministic ranking and retrieval markers for selected array rows |
 | **Best on** | Uniform records, schemas, logs, diffs | Search results, mixed event feeds, agent traces, long arrays |
-| **Measured here** | **37.9%** fewer local tokens on the 30-record API response with the native 0.7 default | **51.7-96.3%** fewer tokens in the saved pruning runs (40-event feed at 51.7-68.2%; 100-row showcase at 96.3%) |
+| **Measured here** | **37.9%** fewer local tokens on the 30-record API response with the native 0.7 default | **50.4-96.3%** fewer tokens in the pruning examples (40-event feed at 50.4-65.5%; 100-row showcase at 96.3%) |
 | **Recovery** | All data remains in the payload | Every emitted marker resolves through the local retrieval store |
 
 
@@ -874,13 +874,13 @@ To remove rows without keeping recoverable evidence, the local CLI requires
 both `--fidelity lossy` and `--allow-unrecoverable`. See
 [compression fidelity](docs/configuration.md#compression-fidelity).
 
-In the original benchmark on the bundled 40-event feed:
+With the current pruning policy on the bundled 40-event feed:
 
 | Mode | Exact tokens | Reduction | Events kept | Incident kept |
 | --- | ---: | ---: | ---: | :---: |
 | Lossless | 6,144 | 14.9% | 40 | Yes |
-| `--keep-ratio 0.35` | 3,485 | **51.7%** | 13 | Yes |
-| `--keep-ratio 0.05` | 2,294 | **68.2%** | 1 | Yes |
+| `--keep-ratio 0.35` | 3,576 | **50.4%** | 14 | Yes |
+| `--keep-ratio 0.05` | 2,486 | **65.5%** | 3 | Yes |
 
 The planted `503` with `success: false` and `retries: 7` survived every shown
 setting. Current pruning keeps recognized error rows inline even when there is

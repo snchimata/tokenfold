@@ -30,7 +30,7 @@
 //!    unambiguous wire location. Every byte outside the selected ranges is copied unchanged.
 //! 2. **Inner round-trip.** Each replacement decodes to the same inner JSON apart from
 //!    insignificant whitespace, or to the exact bytes of the original log.
-//! 3. **Envelope parity and recount.** [`verify_shape_parity`] still
+//! 3. **Envelope parity and recount.** [`verify_shape_parity`](crate::verify_shape_parity) still
 //!    holds, and the complete serialized candidate is *smaller*. Segment counts are not additive,
 //!    so the assembled body is what is measured — never the sum of per-result savings.
 //!
