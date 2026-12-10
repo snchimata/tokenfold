@@ -180,6 +180,7 @@ jobs:
     # A cold Intel macOS runner also builds the pinned tokenizer and runs the Alpha 1 suites.
     timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 15 || 10 }}
     strategy:
+      fail-fast: false
       matrix:
         os: [macos-15, macos-15-intel, ubuntu-latest]
     runs-on: ${{ matrix.os }}

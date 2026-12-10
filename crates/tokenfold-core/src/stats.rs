@@ -557,6 +557,15 @@ pub struct LedgerStore {
     path: PathBuf,
 }
 
+struct LedgerLock(File);
+
+impl Drop for LedgerLock {
+    fn drop(&mut self) {
+        // Closing alone may leave a lock held by a duplicated descriptor during fork/exec.
+        let _ = self.0.unlock();
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LedgerGcOutcome {
     pub kept: usize,
@@ -622,7 +631,7 @@ impl LedgerStore {
     pub fn gc(&self, retention_days: u64) -> Result<LedgerGcOutcome, TokenFoldError> {
         let (path, mut lock) = self.lock()?;
         let outcome = gc_ledger(&path, retention_days)?;
-        let _ = lock.write_all(b"1");
+        let _ = lock.0.write_all(b"1");
         Ok(outcome)
     }
 
@@ -634,13 +643,13 @@ impl LedgerStore {
         if !self.path.try_exists()? {
             return Ok(None);
         }
-        let (path, mut lock) = self.open_lock()?;
-        match lock.try_lock() {
-            Ok(()) => {}
+        let (path, lock) = self.open_lock()?;
+        let mut lock = match lock.try_lock() {
+            Ok(()) => LedgerLock(lock),
             Err(fs::TryLockError::WouldBlock) => return Ok(None),
             Err(fs::TryLockError::Error(error)) => return Err(error.into()),
-        }
-        let metadata = lock.metadata()?;
+        };
+        let metadata = lock.0.metadata()?;
         // A lock file is empty until the first successful maintenance pass.
         if metadata.len() != 0
             && metadata
@@ -652,14 +661,14 @@ impl LedgerStore {
             return Ok(None);
         }
         let outcome = gc_ledger(&path, retention_days)?;
-        let _ = lock.write_all(b"1");
+        let _ = lock.0.write_all(b"1");
         Ok(Some(outcome))
     }
 
-    fn lock(&self) -> io::Result<(PathBuf, File)> {
+    fn lock(&self) -> io::Result<(PathBuf, LedgerLock)> {
         let (path, lock) = self.open_lock()?;
         lock.lock()?;
-        Ok((path, lock))
+        Ok((path, LedgerLock(lock)))
     }
 
     fn open_lock(&self) -> io::Result<(PathBuf, File)> {
@@ -1529,6 +1538,31 @@ mod tests {
         assert_eq!(store.gc_if_due(90).unwrap().unwrap().removed, 1);
         fs::remove_file(path).unwrap();
         fs::remove_file(lock_path).unwrap();
+    }
+
+    #[test]
+    fn releasing_the_ledger_lock_does_not_wait_for_an_inherited_descriptor() {
+        let path = temp_ledger_path("gc_inherited");
+        let store = LedgerStore::new(&path);
+        store
+            .append(&sample_record("tc-old", "1970-01-01T00:00:00Z"))
+            .unwrap();
+        let (_, lock) = store.lock().unwrap();
+        // Model a forked child retaining the lock's open-file description until exec.
+        let inherited = lock.0.try_clone().unwrap();
+        assert_eq!(store.gc_if_due(90).unwrap(), None);
+        drop(lock);
+        assert_eq!(
+            store
+                .gc_if_due(90)
+                .unwrap()
+                .expect("explicit release")
+                .removed,
+            1
+        );
+        drop(inherited);
+        fs::remove_file(ledger_sidecar(&path, ".lock")).unwrap();
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

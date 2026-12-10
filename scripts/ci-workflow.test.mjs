@@ -102,6 +102,7 @@ test("existing CI jobs exercise the Alpha 1 Rust packages on all three operating
   assert.match(job("test"), /runs-on: ubuntu-latest[\s\S]*?run: cargo test --workspace --locked/);
   assert.ok(job("windows-smoke").includes(`run: ${alpha}`));
   const macAndLinux = job("golden-cross-platform");
+  assert.match(macAndLinux, /strategy:\s+fail-fast: false/);
   assert.match(macAndLinux, /os: \[macos-15, macos-15-intel, ubuntu-latest\]/);
   assert.ok(macAndLinux.includes(`if: runner.os == 'macOS'\n        run: ${alpha}`));
 });

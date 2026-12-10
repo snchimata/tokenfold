@@ -131,6 +131,8 @@
 - Capture nested provider usage and reported cache and reasoning tokens without changing response bytes.
 - Serialize local ledger writers across processes and compact the JSONL file atomically.
   CLI retention maintenance runs at most daily, outside appends.
+- Explicitly unlock the local savings ledger after each operation so a duplicated
+  descriptor cannot delay the next retention pass.
 - Share analytics settings across CLI, proxy, and MCP. Expose `mcp serve` in
   CLI help and count every MCP compression attempt without storing payloads or raw errors.
 - Record proxy attempts in the shared ledger and show reported cache counters in stats.
