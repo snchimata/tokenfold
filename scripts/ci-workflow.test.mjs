@@ -135,7 +135,8 @@ test("SDK jobs use their installed Rust toolchain instead of a runner alias", ()
 });
 
 test("bounded hosted validation caps jobs and artifact retention without skipping checks", () => {
-  for (const id of ["contextdoctor", "lint", "test", "windows-smoke", "linux-binaries", "node-api", "coverage", "golden-cross-platform", "security", "bench-smoke", "fidelity-smoke", "eval-harness"]) assert.match(job(id), /^    timeout-minutes: 10$/m);
+  for (const id of ["contextdoctor", "lint", "test", "windows-smoke", "linux-binaries", "node-api", "coverage", "security", "bench-smoke", "fidelity-smoke", "eval-harness"]) assert.match(job(id), /^    timeout-minutes: 10$/m);
+  assert.ok(job("golden-cross-platform").split("\n").includes("    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 15 || 10 }}"));
   assert.equal((workflow.match(/^          retention-days: 1$/gm) ?? []).length, 2);
   const security = readFileSync(new URL("../.github/workflows/security-analysis.yml", import.meta.url), "utf8");
   const codeql = security.slice(security.indexOf("  codeql:"), security.indexOf("  parser-property-stress:"));

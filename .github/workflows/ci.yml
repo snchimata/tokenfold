@@ -177,7 +177,8 @@ jobs:
 
   golden-cross-platform:
     name: golden-cross-platform
-    timeout-minutes: 10
+    # A cold Intel macOS runner also builds the pinned tokenizer and runs the Alpha 1 suites.
+    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 15 || 10 }}
     strategy:
       matrix:
         os: [macos-15, macos-15-intel, ubuntu-latest]
