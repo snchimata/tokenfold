@@ -140,12 +140,15 @@ test("SDK jobs use their installed Rust toolchain instead of a runner alias", ()
   assert.ok(version.startsWith(`${channel}.`));
 });
 
-test("Intel macOS SDK pilot retains both installed runtime checks without rebuilding", () => {
+test("each macOS SDK lane retains both installed runtime checks without rebuilding", () => {
   const sdk = readFileSync(new URL("../.github/workflows/sdk-artifacts.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
   assert.match(sdk, /exclude:\s+- platform: \{os: macos-15-intel, target: x86_64-apple-darwin\}\s+runtime: \{python: '3\.11', node: 22\}/);
-  assert.match(sdk, /name: Intel macOS Python 3\.11[^\n]*\s+if: matrix\.platform\.os == 'macos-15-intel'[\s\S]*?python-version: '3\.11'/);
-  assert.match(sdk, /name: Intel macOS Node 22[^\n]*\s+if: matrix\.platform\.os == 'macos-15-intel'[\s\S]*?node-version: 22/);
-  const floor = sdk.slice(sdk.indexOf("      - name: Test the Intel macOS SDK runtime floor"), sdk.indexOf("\n  musl:"));
+  assert.match(sdk, /- platform: \{os: macos-15, target: aarch64-apple-darwin\}\s+runtime: \{python: '3\.11', node: 22\}/);
+  assert.match(sdk, /name: Fingerprint the macOS SDK build\s+if: runner\.os == 'macOS'[\s\S]*?shasum -a 256 dist\/\*\.whl/);
+  assert.match(sdk, /name: macOS Python 3\.11 setup\s+if: runner\.os == 'macOS'[\s\S]*?python-version: '3\.11'/);
+  assert.match(sdk, /name: macOS Node 22 setup\s+if: runner\.os == 'macOS'[\s\S]*?node-version: 22/);
+  const floor = sdk.slice(sdk.indexOf("      - name: Test the macOS SDK runtime floor"), sdk.indexOf("\n  musl:"));
+  assert.match(floor, /if: runner\.os == 'macOS'/);
   assert.match(floor, /python -m pip install --no-deps dist\/\*\.whl\s+python -m pytest python-tests -q/);
   assert.match(floor, /python examples\/sdk_fit\.py\s+python scripts\/check-release-versions\.py\s+python scripts\/test_release_versions\.py/);
   assert.match(floor, /TOKENFOLD_TEST_PARITY_PYTHON[\s\S]*?npm test/);
@@ -156,7 +159,7 @@ test("Intel macOS SDK pilot retains both installed runtime checks without rebuil
 
 test("bounded hosted validation caps jobs and artifact retention without skipping checks", () => {
   for (const id of ["contextdoctor", "lint", "test", "windows-smoke", "linux-binaries", "node-api", "coverage", "security", "bench-smoke", "fidelity-smoke", "eval-harness"]) assert.match(job(id), /^    timeout-minutes: 10$/m);
-  assert.ok(job("golden-cross-platform").split("\n").includes("    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 15 || 10 }}"));
+  assert.ok(job("golden-cross-platform").split("\n").includes("    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 20 || 10 }}"));
   assert.equal((workflow.match(/^          retention-days: 1$/gm) ?? []).length, 2);
   const security = readFileSync(new URL("../.github/workflows/security-analysis.yml", import.meta.url), "utf8");
   const codeql = security.slice(security.indexOf("  codeql:"), security.indexOf("  parser-property-stress:"));
