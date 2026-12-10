@@ -27,6 +27,8 @@ export interface Policy {
   frozenPrefixMessages?: number;
   /** Additional matched tool names whose result batches stay unchanged. */
   excludeTools?: readonly string[];
+  /** Protect matched code and ambiguous file reads from pruning. Defaults to true. */
+  protectReads?: boolean;
   /** Only changes eligible earlier user text in prepareRequest. */
   compressUserMessages?: boolean;
   /** Only changes eligible system text in prepareRequest. */
@@ -202,7 +204,7 @@ function nativeOptions(options: Record<string, unknown>) {
   if (Object.hasOwn(options, 'policy')) {
     options.policy = rename(optionObject(options.policy), {
       deadlineMs: 'deadline_ms', keepRatio: 'keep_ratio', frozenPrefixMessages: 'frozen_prefix_messages',
-      excludeTools: 'exclude_tools',
+      excludeTools: 'exclude_tools', protectReads: 'protect_reads',
       reserveOutputTokens: 'reserve_output_tokens',
       compressUserMessages: 'compress_user_messages', compressSystem: 'compress_system',
       minUnitTokens: 'min_unit_tokens', minLossyTokens: 'min_lossy_tokens', minItems: 'min_items',

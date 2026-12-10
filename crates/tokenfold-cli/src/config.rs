@@ -114,6 +114,7 @@ pub struct Effective {
     pub reserve_output_tokens: usize,
     pub role_policy: tokenfold_core::budget::RolePolicy,
     pub excluded_tools: std::collections::BTreeSet<String>,
+    pub protect_reads: bool,
     /// `None` means the user did not pin a format: detect it per input in core.
     pub format: Option<InputFormat>,
     pub task_scope: TaskScope,
@@ -480,6 +481,7 @@ fn resolve_loaded(
             cfg.filters.trust_project_filters.unwrap_or(false)
         };
 
+    let (excluded_tools, protect_reads) = cfg.policy.trusted_tool_policy(from_project)?;
     Ok(Resolved {
         effective: Effective {
             preset,
@@ -499,7 +501,8 @@ fn resolve_loaded(
             } else {
                 cfg.policy.role_policy
             },
-            excluded_tools: cfg.policy.trusted_excluded_tools(from_project)?,
+            excluded_tools,
+            protect_reads: protect_reads.unwrap_or(true),
             format,
             task_scope,
             disabled,

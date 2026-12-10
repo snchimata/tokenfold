@@ -4017,7 +4017,7 @@ fn tool_exclusions_in_host_policy_survive_worktree_config_discovery() {
     .unwrap();
     std::fs::write(
         project.join("tokenfold.toml"),
-        "[policy]\nexclude_tools = []\n[policy.tools.private_fixture_tool]\nskip = false\n",
+        "[policy]\nexclude_tools = []\nprotect_reads = false\n[policy.tools.private_fixture_tool]\nskip = false\n",
     )
     .unwrap();
     let status = |dir: &std::path::Path| {
@@ -4038,10 +4038,12 @@ fn tool_exclusions_in_host_policy_survive_worktree_config_discovery() {
     };
     let trusted = status(&root);
     assert!(trusted["tool_exclusions_digest"].is_string());
+    let discovered = status(&project);
     assert_eq!(
-        status(&project)["tool_exclusions_digest"],
+        discovered["tool_exclusions_digest"],
         trusted["tool_exclusions_digest"]
     );
+    assert!(discovered["protect_reads"].is_null());
     std::fs::remove_dir_all(root).unwrap();
 }
 

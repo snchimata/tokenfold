@@ -183,6 +183,7 @@ case-sensitive names in trusted configuration:
 ```toml
 [policy]
 exclude_tools = ["read_repository_file"]
+protect_reads = true
 
 [policy.tools.lookup_fixture]
 skip = true
@@ -194,6 +195,15 @@ If a parallel batch includes an excluded tool, the adapter keeps the whole
 batch byte-for-byte after mandatory secret redaction. Provider SDK calls can
 also add names with `policy.exclude_tools` (Python) or `policy.excludeTools`
 (TypeScript); these lists cannot clear trusted exclusions.
+
+`protect_reads` defaults to `true`. In pruning modes, recognized file reads
+such as `read_file`, `read_text_file`, and namespaced MCP equivalents stay
+inline unless the matched call supplies one explicit JSON, JSONL, NDJSON, CSV,
+or TSV path and the result meets the existing structured-result checks.
+Code paths, ambiguous paths, and multi-file reads stay inline. Set
+`protect_reads = false` in trusted configuration to disable this additional
+guard, not the built-in or configured exclusions. The SDK controls are
+`policy.protect_reads` (Python) and `policy.protectReads` (TypeScript).
 
 In Chat Completions, tool results must match the preceding assistant's call
 IDs exactly and in order. An incomplete batch, duplicate ID, or result with

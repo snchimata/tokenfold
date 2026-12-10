@@ -742,6 +742,7 @@ fn build_policy(
         .reserve_output_tokens(effective.reserve_output_tokens)
         .role_policy(effective.role_policy)
         .excluded_tools(effective.excluded_tools.clone())
+        .protect_reads(effective.protect_reads)
         .experimental(effective.experimental)
         .store_originals(effective.retrieval_store_originals)
         .retrieval_namespace(effective.retrieval_namespace.clone())

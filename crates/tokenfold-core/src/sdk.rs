@@ -101,6 +101,8 @@ struct PreparePolicy {
     #[serde(deserialize_with = "present")]
     frozen_prefix_messages: Option<usize>,
     exclude_tools: BTreeSet<String>,
+    #[serde(deserialize_with = "present")]
+    protect_reads: Option<bool>,
     min_unit_tokens: usize,
     min_lossy_tokens: usize,
     min_items: usize,
@@ -316,6 +318,7 @@ fn prepare_policy(
             frozen_prefix_messages,
         })
         .excluded_tools(settings.exclude_tools.clone())
+        .protect_reads(settings.protect_reads.unwrap_or(true))
         .thresholds(thresholds)
         .reserve_output_tokens(reserve_output_tokens)
         .require_target(options.require_target)

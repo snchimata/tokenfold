@@ -106,10 +106,13 @@ fn config_defaults(
             policy.insert(key.into(), size.into());
         }
     }
-    let excluded = cfg
+    let (excluded, protect_reads) = cfg
         .policy
-        .trusted_excluded_tools(project)
+        .trusted_tool_policy(project)
         .map_err(|_| "bad_option")?;
+    if let Some(protect_reads) = protect_reads {
+        policy.insert("protect_reads".into(), protect_reads.into());
+    }
     if !excluded.is_empty() {
         policy.insert(
             "exclude_tools".into(),
@@ -157,6 +160,11 @@ fn merge_defaults(defaults: &mut Map<String, Value>, options: Map<String, Value>
                         (default.get("exclude_tools"), given.get_mut("exclude_tools"))
                     {
                         request.extend(host.iter().cloned());
+                    }
+                    if default.get("protect_reads") == Some(&Value::Bool(true))
+                        && given.get("protect_reads") == Some(&Value::Bool(false))
+                    {
+                        given.insert("protect_reads".into(), true.into());
                     }
                     default.extend(given);
                 }
@@ -535,11 +543,11 @@ mod tests {
     fn tool_exclusions_from_config_defaults_and_calls_are_additive() {
         let mut defaults = serde_json::Map::from_iter([(
             "policy".to_owned(),
-            serde_json::json!({"exclude_tools":["configured"]}),
+            serde_json::json!({"exclude_tools":["configured"],"protect_reads":true}),
         )]);
         for options in [
             serde_json::json!({"policy":{"exclude_tools":["client"]}}),
-            serde_json::json!({"policy":{"exclude_tools":["request"]}}),
+            serde_json::json!({"policy":{"exclude_tools":["request"],"protect_reads":false}}),
         ] {
             merge_defaults(&mut defaults, options.as_object().unwrap().clone());
         }
@@ -550,6 +558,7 @@ mod tests {
                 .map(str::to_owned)
                 .into()
         );
+        assert_eq!(parsed.policy.protect_reads, Some(true));
     }
 
     #[test]

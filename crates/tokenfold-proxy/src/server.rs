@@ -134,6 +134,7 @@ pub struct ProxyConfig {
     pub reserve_output_tokens: usize,
     pub role_policy: tokenfold_core::budget::RolePolicy,
     pub excluded_tools: std::collections::BTreeSet<String>,
+    pub protect_reads: bool,
     pub representation: Representation,
     pub disabled_compressors: Vec<String>,
     pub retrieval_store: Arc<RetrievalStore>,
@@ -926,7 +927,8 @@ fn compression_builder(
         .thresholds(config.thresholds)
         .reserve_output_tokens(config.reserve_output_tokens)
         .role_policy(config.role_policy)
-        .excluded_tools(config.excluded_tools.clone());
+        .excluded_tools(config.excluded_tools.clone())
+        .protect_reads(config.protect_reads);
     if let Some(target) = target {
         builder = builder.target_tokens(target);
     }
@@ -2917,6 +2919,7 @@ mod response_tests {
                 reserve_output_tokens: 0,
                 role_policy: Default::default(),
                 excluded_tools: Default::default(),
+                protect_reads: true,
                 representation: Representation::Json,
                 disabled_compressors: Vec::new(),
                 retrieval_store: Arc::new(RetrievalStore::memory()),

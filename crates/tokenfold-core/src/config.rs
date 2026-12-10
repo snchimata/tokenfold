@@ -56,6 +56,7 @@ pub struct PolicySection {
     pub role_policy: RolePolicy,
     #[serde(default)]
     exclude_tools: BTreeSet<String>,
+    pub protect_reads: Option<bool>,
     #[serde(default)]
     tools: BTreeMap<String, ToolSettings>,
 }
@@ -85,14 +86,15 @@ struct SavingsCandidate {
 
 impl PolicySection {
     /// Project discovery may change local defaults, but it cannot shadow trusted protections.
-    pub fn trusted_excluded_tools(
+    pub fn trusted_tool_policy(
         &self,
         from_project: bool,
-    ) -> Result<BTreeSet<String>, TokenFoldError> {
+    ) -> Result<(BTreeSet<String>, Option<bool>), TokenFoldError> {
         if from_project {
-            Ok(Self::load_host(None)?.excluded_tools())
+            let host = Self::load_host(None)?;
+            Ok((host.excluded_tools(), host.protect_reads))
         } else {
-            Ok(self.excluded_tools())
+            Ok((self.excluded_tools(), self.protect_reads))
         }
     }
 

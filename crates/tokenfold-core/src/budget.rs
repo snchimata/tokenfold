@@ -70,6 +70,8 @@ pub struct CompressionPolicy {
     pub role_policy: RolePolicy,
     /// Additional tool results that must stay inline; defaults are always enforced by the adapter.
     pub excluded_tools: BTreeSet<String>,
+    /// Keep recognized file reads protected from pruning unless the call identifies a data file.
+    pub protect_reads: bool,
     pub reserve_output_tokens: usize,
     pub preset: Preset,
     pub task_scope: TaskScope,
@@ -409,6 +411,7 @@ pub struct CompressionPolicyBuilder {
     thresholds: SizeThresholds,
     role_policy: RolePolicy,
     excluded_tools: BTreeSet<String>,
+    protect_reads: Option<bool>,
     reserve_output_tokens: Option<usize>,
     preset: Option<Preset>,
     task_scope: Option<TaskScope>,
@@ -470,6 +473,11 @@ impl CompressionPolicyBuilder {
 
     pub fn excluded_tools(mut self, excluded_tools: BTreeSet<String>) -> Self {
         self.excluded_tools = excluded_tools;
+        self
+    }
+
+    pub fn protect_reads(mut self, protect_reads: bool) -> Self {
+        self.protect_reads = Some(protect_reads);
         self
     }
 
@@ -631,6 +639,7 @@ impl CompressionPolicyBuilder {
             thresholds: self.thresholds,
             role_policy: self.role_policy,
             excluded_tools: self.excluded_tools,
+            protect_reads: self.protect_reads.unwrap_or(true),
             target_tokens: self.target_tokens,
             reserve_output_tokens: self.reserve_output_tokens.unwrap_or(0),
             preset: self.preset.unwrap_or(Preset::Balanced),

@@ -1,8 +1,8 @@
 //! Explicit Responses and GenerateContent selectors. Selection is independent of proxy routing.
 
 use super::{
-    Eligible, ObservationPolicy, RawBlock, is_eligible, is_eligible_result, result_text_parts,
-    roles::Selection, wire,
+    Eligible, ObservationPolicy, RawBlock, is_eligible, is_eligible_result, protects_file_read,
+    result_text_parts, roles::Selection, wire,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -41,7 +41,7 @@ struct RawResponseItem<'a> {
 impl<'a> RawResponseItem<'a> {
     fn read_array(input: &'a str, expired: &dyn Fn() -> bool) -> Option<Vec<Self>> {
         wire::array(input, expired, |item| {
-            let [_, _, _, _, _, _, output, content] = wire::object(
+            let [_, _, _, _, _, _, _, output, content] = wire::object(
                 item,
                 [
                     "type",
@@ -50,6 +50,7 @@ impl<'a> RawResponseItem<'a> {
                     "role",
                     "name",
                     "namespace",
+                    "arguments",
                     "output",
                     "content",
                 ],
@@ -147,21 +148,23 @@ pub(super) fn responses_units<'a>(
         if !answered.insert(id) {
             return Vec::new();
         }
-        let (tool, mcp) = if let Some(&(batch, call)) = calls.get(id) {
+        let (tool, mcp, arguments) = if let Some(&(batch, call)) = calls.get(id) {
             *group_counts.entry(batch).or_default() += 1;
             let mcp = call["namespace"]
                 .as_str()
                 .and_then(|ns| ns.strip_prefix("mcp__"))
                 .is_some_and(|server| !server.is_empty());
-            (call["name"].as_str(), mcp)
+            (call["name"].as_str(), mcp, &call["arguments"])
         } else if server_context {
             // A continuation can omit its initiating call. Do not infer its tool from caller text.
             eligible_group &= !protect_unresolved;
-            (item["name"].as_str(), false)
+            eligible_group &= !compression.protect_reads || compression.pruning.is_none();
+            (item["name"].as_str(), false, &Value::Null)
         } else {
             return Vec::new();
         };
         eligible_group &= !selection.excludes_tool(tool);
+        eligible_group &= !protects_file_read(tool, arguments, compression, expired);
         if eligible_group {
             let units = response_item_units(
                 item,

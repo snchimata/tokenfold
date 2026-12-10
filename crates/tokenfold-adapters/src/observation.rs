@@ -75,12 +75,12 @@ mod wire;
 
 /// The canonical OpenAI Chat Completions route.
 pub const CHAT_COMPLETIONS_ROUTE: &str = "/v1/chat/completions";
-pub const OBSERVATION_POLICY_REVISION: &str = "1.3";
+pub const OBSERVATION_POLICY_REVISION: &str = "1.4";
 
 /// The revision of the adapter's unit eligibility and verification rules.
 pub fn observation_policy_revision(format: AdapterFormat) -> &'static str {
     if format == AdapterFormat::OpenAiChat {
-        "1.4"
+        "1.5"
     } else {
         OBSERVATION_POLICY_REVISION
     }
@@ -602,7 +602,7 @@ impl<'a> RawChat<'a> {
                 wire::array(calls, expired, |call| {
                     let [_, function] = wire::object(call, ["id", "function"], expired)?;
                     if let Some(function) = function {
-                        wire::object(function, ["name"], expired)?;
+                        wire::object(function, ["name", "arguments"], expired)?;
                     }
                     Some(())
                 })?;
@@ -625,12 +625,13 @@ struct RawBlock<'a> {
 impl<'a> RawBlock<'a> {
     fn read_array(input: &'a str, expired: &dyn Fn() -> bool) -> Option<Vec<Self>> {
         wire::array(input, expired, |block| {
-            let [_, _, _, _, _, content, text] = wire::object(
+            let [_, _, _, _, _, _, content, text] = wire::object(
                 block,
                 [
                     "type",
                     "id",
                     "name",
+                    "input",
                     "tool_use_id",
                     "is_error",
                     "content",
@@ -1758,7 +1759,7 @@ fn observe_since(
                     frozen,
                     ChatEligibility {
                         policy,
-                        excluded_tools: &compression.excluded_tools,
+                        compression,
                         committed: &committed,
                         below_minimum: &below_minimum,
                         expired: &expired,
@@ -2054,7 +2055,7 @@ fn compress_result(
 
 struct ChatEligibility<'a> {
     policy: &'a ObservationPolicy,
-    excluded_tools: &'a BTreeSet<String>,
+    compression: &'a CompressionPolicy,
     committed: &'a dyn Fn(&str) -> bool,
     below_minimum: &'a dyn Fn(&str) -> bool,
     expired: &'a dyn Fn() -> bool,
@@ -2070,6 +2071,66 @@ fn is_excluded_tool(tool: Option<&str>, additional: &BTreeSet<String>) -> bool {
     })
 }
 
+fn protects_file_read(
+    tool: Option<&str>,
+    arguments: &Value,
+    compression: &CompressionPolicy,
+    expired: &dyn Fn() -> bool,
+) -> bool {
+    if !compression.protect_reads || compression.pruning.is_none() {
+        return false;
+    }
+    let Some(name) = tool else { return false };
+    let name = name
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.rsplit_once("__"))
+        .map_or(name, |(_, short)| short);
+    match name {
+        "read_multiple_files" => true,
+        "read" | "read_file" | "read_text_file" | "readFile" | "ReadFile" => {
+            if let Some(encoded) = arguments.as_str() {
+                return encoded.len() > 16 * 1024
+                    || !parse_unambiguous_json_checked(encoded.as_bytes(), expired)
+                        .ok()
+                        .flatten()
+                        .as_ref()
+                        .is_some_and(single_data_path);
+            }
+            !single_data_path(arguments)
+        }
+        _ => false,
+    }
+}
+
+fn single_data_path(arguments: &Value) -> bool {
+    let Some(args) = arguments.as_object().filter(|args| args.len() == 1) else {
+        return false;
+    };
+    let Some(path) = args
+        .get("file_path")
+        .or_else(|| args.get("path"))
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    let path = match path.as_bytes().get(..2) {
+        Some([drive, b':']) if drive.is_ascii_alphabetic() => &path[2..],
+        _ => path,
+    };
+    !path.contains(['*', '?', '\0', ':'])
+        && !path.split(['/', '\\']).any(|part| part == "..")
+        && path
+            .rsplit(['/', '\\'])
+            .next()
+            .and_then(|filename| filename.rsplit_once('.'))
+            .is_some_and(|(stem, ext)| {
+                !stem.is_empty()
+                    && ["json", "jsonl", "ndjson", "csv", "tsv"]
+                        .iter()
+                        .any(|format| ext.eq_ignore_ascii_case(format))
+            })
+}
+
 /// Collects the eligible OpenAI Chat results.
 ///
 /// A parallel group is all-or-nothing: consecutive tool results answering the same assistant
@@ -2081,7 +2142,7 @@ fn eligible_results<'a>(
     frozen: usize,
     ChatEligibility {
         policy,
-        excluded_tools,
+        compression,
         committed,
         below_minimum,
         expired,
@@ -2112,7 +2173,16 @@ fn eligible_results<'a>(
             calls.len() == group.len()
                 && calls.iter().zip(group).all(|(call, result)| {
                     !expired()
-                        && !is_excluded_tool(call["function"]["name"].as_str(), excluded_tools)
+                        && !is_excluded_tool(
+                            call["function"]["name"].as_str(),
+                            &compression.excluded_tools,
+                        )
+                        && !protects_file_read(
+                            call["function"]["name"].as_str(),
+                            &call["function"]["arguments"],
+                            compression,
+                            expired,
+                        )
                         && call["id"].as_str().is_some_and(|id| {
                             !id.is_empty()
                                 && ids.insert(id)
@@ -2259,7 +2329,11 @@ fn anthropic_group<'a>(
     for call in calls.iter().filter(|block| block["type"] == "tool_use") {
         let id = call["id"].as_str().filter(|id| !id.is_empty())?;
         let name = call["name"].as_str();
-        if expired() || selection.excludes_tool(name) || ids.insert(id, name).is_some() {
+        if expired()
+            || selection.excludes_tool(name)
+            || protects_file_read(name, &call["input"], selection.compression, expired)
+            || ids.insert(id, name).is_some()
+        {
             return None;
         }
     }

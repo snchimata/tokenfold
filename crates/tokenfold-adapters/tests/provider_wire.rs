@@ -730,6 +730,56 @@ fn reversible_request_requires_an_available_app_tool() {
 }
 
 #[test]
+fn native_read_protection_requires_a_confident_single_data_path() {
+    let lossy = json!({"fidelity":"lossy","allow_unrecoverable":true,"policy":{"keep_ratio":0.4}});
+    for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
+        .into_iter()
+        .zip(&FIXTURES)
+    {
+        let content = fixture.wire(&reversible_rows().to_string());
+        let request = fixture
+            .render("read-1", "read-1", &content)
+            .replacen(
+                r#""name":"queue""#,
+                r#""name":"mcp__filesystem__read_file""#,
+                1,
+            )
+            .replace(r#"\"z\": 1e+02"#, r#"\"file_path\": \"src/main.rs\""#)
+            .replace(r#""z": 1e+02"#, r#""file_path": "src/main.rs""#);
+        for path in [
+            "src/main.rs",
+            "Makefile",
+            "../export.json",
+            "main.rs:part.json",
+        ] {
+            let code = request.replace("src/main.rs", path);
+            let kept = native_request(protocol, &code, lossy.clone());
+            assert!(
+                kept["output"].as_str() == Some(code.as_str()),
+                "{protocol} must protect read of {path}"
+            );
+        }
+        let data = request.replace("src/main.rs", "exports/queue.json");
+        let shrunk = native_request(protocol, &data, lossy.clone());
+        assert!(
+            shrunk["output"]
+                .as_str()
+                .is_some_and(|wire| wire.len() < data.len()),
+            "{protocol} should still prune a matched data read"
+        );
+        let mut disabled = lossy.clone();
+        disabled["policy"]["protect_reads"] = json!(false);
+        let shrunk = native_request(protocol, &request, disabled);
+        assert!(
+            shrunk["output"]
+                .as_str()
+                .is_some_and(|wire| wire.len() < request.len()),
+            "{protocol} should honor the explicit alias opt-out"
+        );
+    }
+}
+
+#[test]
 fn native_tool_exclusions_keep_lossy_outputs_exact_and_change_the_policy_digest() {
     for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
         .into_iter()
