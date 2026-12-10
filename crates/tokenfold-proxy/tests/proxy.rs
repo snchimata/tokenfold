@@ -252,6 +252,7 @@ fn upstream_tls_combines_bundle_and_platform_roots_and_still_checks_hostname() {
                 ("NO_PROXY", "127.0.0.1"),
             ],
         );
+        let (body_read, wait_for_body_read) = std::sync::mpsc::channel();
         let provider = thread::spawn(move || -> std::io::Result<bool> {
             listener.set_nonblocking(true)?;
             let deadline = Instant::now() + Duration::from_secs(3);
@@ -287,6 +288,10 @@ fn upstream_tls_combines_bundle_and_platform_roots_and_still_checks_hostname() {
             stream.write_all(
                 b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
             )?;
+            // Keep the fixture from dropping the TLS socket before the client reads the reply.
+            wait_for_body_read
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(std::io::Error::other)?;
             Ok(true)
         });
         let client: ureq::Agent = ureq::Agent::config_builder()
@@ -294,14 +299,20 @@ fn upstream_tls_combines_bundle_and_platform_roots_and_still_checks_hostname() {
             .build()
             .into();
         let response = client.get(proxy.url("/v1/models")).call().unwrap();
-        assert_eq!(
-            response.status(),
-            if accepted { 200 } else { 502 },
-            "hostname={hostname}, configured bundle={}",
-            custom.is_some()
-        );
+        let expected_status = if accepted { 200 } else { 502 };
+        if response.status() != expected_status {
+            drop(body_read);
+            panic!(
+                "hostname={hostname}, configured bundle={}, routed={routed}, status={}, expected={expected_status}, provider={:?}: {}",
+                custom.is_some(),
+                response.status(),
+                provider.join().unwrap(),
+                proxy.stderr_snapshot()
+            );
+        }
         if accepted {
             assert_eq!(body_text(response), "ok");
+            body_read.send(()).unwrap();
         }
         assert_eq!(provider.join().unwrap().unwrap(), accepted);
     }
