@@ -580,10 +580,13 @@ fn prepare(
         },
     };
     if format != InputFormat::Json
-        && !matches!(
-            hint,
-            Format::Auto | Format::Text | Format::Kind(ContentKind::Prose)
-        )
+        && match hint {
+            Format::Auto | Format::Text | Format::Kind(ContentKind::Prose) => false,
+            Format::Kind(ContentKind::Search) => {
+                crate::router::detect(text.as_bytes()) != ContentKind::Search
+            }
+            _ => true,
+        }
     {
         policy.pruning_query = None;
     }
@@ -706,6 +709,7 @@ fn prepare(
         } else if working.pruning_enabled()
             || working.text_selection_enabled()
             || working.record_selection_enabled()
+            || working.search_selection_enabled()
             || working.large_string_offload_enabled()
         {
             crate::pipeline::plan_sdk_pruning(input, working, start, None, &mut originals)

@@ -48,7 +48,7 @@ pub(crate) fn plan_with(
     visible_budget: usize,
     namespace: &str,
     producer: EvidenceProducer,
-    select: fn(&str, &str, usize) -> Option<Vec<SelectionSpan>>,
+    select: impl FnOnce(&str, &str, usize) -> Option<Vec<SelectionSpan>>,
 ) -> Option<ReversibleTextPlan> {
     if !is_safe_path_component(namespace)
         || crate::transforms::redaction::contains_secret(text.as_bytes())
@@ -144,6 +144,10 @@ pub(crate) fn select_units(
     {
         return None;
     }
+    coalesce_spans(spans)
+}
+
+pub(crate) fn coalesce_spans(spans: Vec<SelectionSpan>) -> Option<Vec<SelectionSpan>> {
     let mut merged: Vec<SelectionSpan> = Vec::new();
     for span in spans {
         if let Some(last) = merged.last_mut().filter(|last| last.keep == span.keep) {

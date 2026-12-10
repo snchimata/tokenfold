@@ -105,7 +105,9 @@ pub struct FeatureSettings {
 pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
     let text_selection = policy.text_selection_enabled();
     let record_selection = policy.record_selection_enabled();
-    let ranking = policy.pruning_enabled() || text_selection || record_selection;
+    let search_selection = policy.search_selection_enabled();
+    let ranking =
+        policy.pruning_enabled() || text_selection || record_selection || search_selection;
     let settings = FeatureSettings {
         preset: mode_label(policy.preset),
         task_scope: task_scope_label(policy.task_scope),
@@ -138,6 +140,7 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
         keep_ratio: ranking.then_some(policy.lossy_ratio),
         query_ranked: (text_selection
             || record_selection
+            || search_selection
             || (policy.pruning_enabled() && policy.pruning_query.is_some()))
         .then_some(true),
         protects_matching_rows: policy.preserve_patterns.is_some().then_some(true),
@@ -222,6 +225,11 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
                 crate::transforms::record_select::TRANSFORM_ID,
                 crate::transforms::record_select::TRANSFORM_VERSION,
                 record_selection,
+            ),
+            (
+                crate::transforms::search::SELECT_ID,
+                crate::transforms::search::SELECT_VERSION,
+                search_selection,
             ),
         ] {
             features.push(FeatureStatus::new(

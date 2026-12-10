@@ -1149,6 +1149,66 @@ fn reversible_provider_can_select_generic_line_records() {
 }
 
 #[test]
+fn reversible_provider_search_keeps_exact_hits_and_preserves_the_envelope() {
+    let root =
+        std::env::temp_dir().join(format!("tokenfold-provider-search-{}", std::process::id()));
+    let store = json!({"namespace":"sdk","data_dir":root});
+    let path = "operations/service-readiness/dispatch-guide.md";
+    let hit = format!("{path}:27:incident needle is here\r\n");
+    let original = format!(
+        "{}{hit}{}",
+        format!("{path}:2:generic spare inventory count\r\n").repeat(20),
+        format!("{path}:41:generic dock inspection result\r\n").repeat(20)
+    );
+    for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
+        .into_iter()
+        .zip(&FIXTURES)
+    {
+        let catalog = retrieve_catalog(protocol);
+        let body = |text: &str, query: &str| {
+            catalog_prefix(
+                &fixture.render("queue-1", "queue-1", &fixture.wire(text)),
+                &catalog,
+            )
+            .replace("Keep  this", query)
+        };
+        let mut call = reversible_wire(protocol, &body(&original, "unmatched topic"), &store);
+        call["options"]["compressors"] = json!(["search_select"]);
+        let untouched = native_wire(&call);
+        assert_eq!(
+            untouched["output"],
+            body(&original, "unmatched topic"),
+            "{untouched}"
+        );
+        let mut call = reversible_wire(protocol, &body(&original, "incident needle"), &store);
+        call["options"]["compressors"] = json!(["search_select"]);
+        let reply = native_wire(&call);
+        assert_eq!(reply["changed"], true, "{protocol}: {reply}");
+        let response = reply["output"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(response).unwrap();
+        let marked = parsed.pointer(fixture.unit_path).unwrap().as_str().unwrap();
+        let frame: Value = serde_json::from_str(marked).unwrap();
+        assert!(
+            frame["$tf_text_v1"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|part| part == &hit)
+        );
+        assert_eq!(response, body(marked, "incident needle"));
+        assert_eq!(reply["receipt"]["retrieval"]["marker_count"], 2);
+        let restored =
+            tokenfold_core::sdk::restore_json(&json!({"text":marked,"store":store}).to_string())
+                .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&restored).unwrap()["output"],
+            original
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn mixed_reversible_tool_result_publishes_each_marker_with_its_actual_producer() {
     use tokenfold_core::retrieval_store::{RetrievalOutcome, RetrievalStore};
 

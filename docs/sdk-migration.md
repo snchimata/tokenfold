@@ -97,6 +97,13 @@ line records together and uses one reference per consecutive dropped run.
 Use `compressors=["record_select"]` when sentence-level splitting is undesirable.
 Record selection leaves records inline when no relevant record fits.
 
+For grep-style `path:line[:column]:excerpt` hits, `format="search"` enables
+lossless path folding. In reversible mode with a query and a store, `search_select`
+ranks complete hits, keeps error hits, and caps the result at eight hits per path
+and 64 overall. If the error hits cannot all fit, or the complete frame does
+not beat the lossless result, it does not replace that result. Eligible provider
+tool results use the latest user query. `restore` recovers the exact original hits.
+
 With reversible JSON pruning enabled, eligible string values of at least 4 KiB
 can be replaced by a retrieval reference. A prose value with a query can instead
 use a nested text frame. Eligible provider tool results use the latest user text

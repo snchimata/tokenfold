@@ -2566,9 +2566,12 @@ fn tool_result_format(
         && content.len() >= policy.min_content_tokens
         && !expired()
         && !matches!(bytes.trim_ascii_start().first(), Some(b'{' | b'['))
-        && tokenfold_core::router::detect(&bytes[..content.floor_char_boundary(16 * 1024)])
-            == tokenfold_core::router::ContentKind::Prose)
-        .then_some(InputFormat::PlainText)
+        && matches!(
+            tokenfold_core::router::detect(&bytes[..content.floor_char_boundary(16 * 1024)]),
+            tokenfold_core::router::ContentKind::Prose
+                | tokenfold_core::router::ContentKind::Search
+        ))
+    .then_some(InputFormat::PlainText)
 }
 
 struct VerifiedCandidate {

@@ -588,6 +588,79 @@ fn explicitly_selected_search_fold_restores_path_hits_exactly() {
 }
 
 #[test]
+fn reversible_search_keeps_ranked_hits_and_errors_within_the_path_cap() {
+    use serde_json::{Value, json};
+
+    let root = std::env::temp_dir().join(format!("tokenfold-sdk-search-{}", std::process::id()));
+    let path = r"C:\workspace\operations\incident-response\service-readiness\dispatch-guide.md";
+    let original = (0..36)
+        .map(|i| {
+            let excerpt = match i {
+                18 => "ERROR: dispatch is blocked",
+                34 => "incident needle needle needle needle needle needle",
+                20..=33 => "needle in a dispatch note",
+                _ => "unrelated stock inventory and scheduling note",
+            };
+            format!("{path}:{i:03}:2:{excerpt}")
+        })
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    let store = json!({"namespace":"sdk","data_dir":root});
+    let mut call = json!({"input":{"kind":"text","text":original},"store":store,
+        "options":{"format":"search","fidelity":"reversible","query":"unmatched topic","compressors":["search_select"]}});
+    assert_eq!(prepare_wire(&call)["output"], original);
+    assert!(!root.exists());
+    call["options"]["query"] = json!("incident needle");
+    let too_many_errors = original.replace("unrelated stock", "fatal: unrelated stock");
+    let mut protected = call.clone();
+    protected["input"]["text"] = json!(too_many_errors);
+    assert_eq!(prepare_wire(&protected)["output"], too_many_errors);
+    assert!(!root.exists());
+
+    let mut both = call.clone();
+    both["options"]["compressors"] = json!(["search_fold", "search_select"]);
+    let mut lossless = both.clone();
+    lossless["options"]["fidelity"] = json!("lossless");
+    let folded = prepare_wire(&lossless);
+    assert_eq!(folded["changed"], true);
+    both["options"]["target_tokens"] = folded["tokens_after"].clone();
+    both["options"]["require_target"] = json!(true);
+    assert_eq!(prepare_wire(&both)["output"], folded["output"]);
+    assert!(!root.exists());
+
+    let decision = prepare_wire(&call);
+    assert_eq!(decision["changed"], true, "{decision}");
+    let output = decision["output"].as_str().unwrap();
+    let frame: Value = serde_json::from_str(output).unwrap();
+    let kept = frame["$tf_text_v1"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .concat();
+    assert!(kept.contains(":018:2:ERROR: dispatch is blocked"));
+    assert!(kept.contains(":034:2:incident needle"));
+    assert_eq!(kept.matches(path).count(), 8);
+    assert!(
+        decision["receipt"]["transforms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|step| step["id"] == "search_select" && step["status"] == "applied")
+    );
+    assert_eq!(
+        restore_wire(json!({"text":output,"store":store}))["output"],
+        original
+    );
+    call["options"]["target_tokens"] = decision["tokens_after"].clone();
+    call["options"]["require_target"] = json!(true);
+    let targeted = prepare_wire(&call);
+    assert_eq!(targeted["output"], output, "{}", targeted["reason"]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn reversible_sdk_record_selection_keeps_whole_records_and_one_marker_per_run() {
     use serde_json::{Value, json};
 

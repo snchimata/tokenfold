@@ -1,12 +1,128 @@
-//! Exact path folding for unambiguous `path:line[:column]:excerpt` search output.
+//! Exact path folding and reversible ranking for `path:line[:column]:excerpt` search output.
 
 use std::collections::HashMap;
 
 use crate::TokenFoldError;
+use crate::relevance::{Bm25Index, Chunk};
+use crate::transforms::json_prune::EvidenceProducer;
+use crate::transforms::text_select::{
+    ReversibleTextPlan, SelectionSpan, coalesce_spans, plan_with,
+};
 
 pub const TRANSFORM_ID: &str = "search_fold";
 pub const TRANSFORM_VERSION: &str = "1.0.0";
+pub const SELECT_ID: &str = "search_select";
+pub const SELECT_VERSION: &str = "1.0.0";
 pub(crate) const HEADER: &str = "__tf_searchfold1__\n";
+const MAX_KEPT_PER_PATH: usize = 8;
+const MAX_KEPT: usize = 64;
+
+pub(crate) fn plan_selection(
+    text: &str,
+    query: &str,
+    budget: usize,
+    namespace: &str,
+    max_items: Option<usize>,
+    expired: impl Fn() -> bool,
+) -> Option<ReversibleTextPlan> {
+    if text.len() > crate::sdk::MAX_RESTORE_BYTES || text.contains('\0') || expired() {
+        return None;
+    }
+    let limit = max_items.unwrap_or(MAX_KEPT).min(MAX_KEPT);
+    plan_with(
+        text,
+        query,
+        budget,
+        namespace,
+        EvidenceProducer::SearchSelect,
+        |text, query, budget| {
+            let mut offset = 0;
+            let mut remaining = budget;
+            let mut available = limit;
+            let mut by_path = HashMap::new();
+            let mut spans = Vec::new();
+            let mut paths = Vec::new();
+            let mut chunks = Vec::new();
+            for line in text.split_inclusive('\n') {
+                if expired() {
+                    return None;
+                }
+                let (path, suffix) = crate::router::search_parts(line)?;
+                let (_, excerpt) = suffix[1..].split_once(':')?;
+                let excerpt = excerpt
+                    .split_once(':')
+                    .filter(|(column, _)| {
+                        !column.is_empty() && column.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+                    .map_or(excerpt, |(_, excerpt)| excerpt);
+                let keep = excerpt
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|word| {
+                        ["error", "fatal", "panic"]
+                            .iter()
+                            .any(|level| word.eq_ignore_ascii_case(level))
+                    });
+                if keep {
+                    let count = by_path.entry(path).or_insert(0);
+                    if *count >= MAX_KEPT_PER_PATH {
+                        return None;
+                    }
+                    remaining = remaining.checked_sub(line.len())?;
+                    available = available.checked_sub(1)?;
+                    *count += 1;
+                }
+                spans.push(SelectionSpan {
+                    range: offset..offset + line.len(),
+                    keep,
+                });
+                paths.push(path);
+                chunks.push(Chunk {
+                    id: spans.len().to_string(),
+                    text: format!("{path} {excerpt}"),
+                });
+                offset += line.len();
+            }
+            let scores = Bm25Index::build_for_prose(&chunks).scores(query);
+            if expired() || !scores.iter().any(|&score| score > 0.0) {
+                return None;
+            }
+            let mut ranked: Vec<_> = (0..spans.len())
+                .filter(|&i| !spans[i].keep && scores[i] > 0.0)
+                .collect();
+            ranked.sort_unstable_by(|&left, &right| {
+                scores[right]
+                    .total_cmp(&scores[left])
+                    .then_with(|| left.cmp(&right))
+            });
+            for index in ranked {
+                if expired() {
+                    return None;
+                }
+                if available == 0 {
+                    break;
+                }
+                let count = by_path.entry(paths[index]).or_insert(0);
+                let span = &mut spans[index];
+                if *count < MAX_KEPT_PER_PATH
+                    && let Some(rest) = remaining.checked_sub(span.range.len())
+                {
+                    span.keep = true;
+                    remaining = rest;
+                    available -= 1;
+                    *count += 1;
+                }
+            }
+            if !spans
+                .iter()
+                .zip(scores)
+                .any(|(span, score)| span.keep && score > 0.0)
+            {
+                return None;
+            }
+            coalesce_spans(spans)
+        },
+    )
+}
 
 pub(crate) fn fold_checked(input: &str, mut expired: impl FnMut() -> bool) -> Option<String> {
     if input.len() > crate::sdk::MAX_RESTORE_BYTES

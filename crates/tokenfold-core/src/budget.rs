@@ -350,6 +350,10 @@ impl CompressionPolicy {
         self.query_text_enabled(crate::transforms::record_select::TRANSFORM_ID)
     }
 
+    pub(crate) fn search_selection_enabled(&self) -> bool {
+        self.query_text_enabled(crate::transforms::search::SELECT_ID)
+    }
+
     fn query_text_enabled(&self, transform: &str) -> bool {
         self.fidelity == Some(Fidelity::Reversible)
             && self.prose_query().is_some()
@@ -372,12 +376,15 @@ impl CompressionPolicy {
                 .any(|id| id == crate::transforms::json_string_offload::TRANSFORM_ID)
     }
 
-    /// Derive a policy for provider prose without changing JSON row ranking.
+    /// Scope the latest user query to provider text results without changing JSON row ranking.
     #[doc(hidden)]
     pub fn for_prose_query(&self, query: &str) -> Option<Self> {
         let mut scoped = self.clone();
         scoped.provider_prose_query = Some(crate::relevance::PruningQuery::new(query)?);
-        (scoped.text_selection_enabled() || scoped.record_selection_enabled()).then_some(scoped)
+        (scoped.text_selection_enabled()
+            || scoped.record_selection_enabled()
+            || scoped.search_selection_enabled())
+        .then_some(scoped)
     }
 
     /// Re-checks the same invariants `CompressionPolicyBuilder::build` enforces, against the
@@ -652,6 +659,7 @@ impl CompressionPolicyBuilder {
                 crate::transforms::json_string_offload::TRANSFORM_ID,
                 crate::transforms::text_select::TRANSFORM_ID,
                 crate::transforms::record_select::TRANSFORM_ID,
+                crate::transforms::search::SELECT_ID,
             ]);
         for id in ids {
             if !allowed.iter().any(|value| value == id)
