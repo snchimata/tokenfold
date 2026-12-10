@@ -6918,8 +6918,10 @@ fn upstream_retry_stops_sse_trickle_after_the_shared_deadline() {
     let upstream = thread::spawn(move || {
         let mut first = receive_fixture_request(&listener);
         first.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-        drop(first);
+        // The zero-length 429 is framed without EOF. Closing too early can reset
+        // the first connection on Windows before the proxy reads that response.
         let mut second = receive_fixture_request(&listener);
+        drop(first);
         let ticks = 9;
         write!(second, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             ticks * EARLY.len() + LATE.len()
@@ -6933,11 +6935,12 @@ fn upstream_retry_stops_sse_trickle_after_the_shared_deadline() {
         let _ = second.write_all(LATE);
     });
     let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(4)))
         .build()
         .into();
     let response = client.get(proxy.url("/v1/models")).call().unwrap();
-    assert_eq!(response.status(), 200);
+    assert_eq!(response.status(), 200, "{}", proxy.stderr_snapshot());
     let mut received = Vec::new();
     let _ = response
         .into_body()
@@ -6950,6 +6953,7 @@ fn upstream_retry_stops_sse_trickle_after_the_shared_deadline() {
     );
     let events = wait_for_events(&proxy, 2);
     assert_eq!(events.len(), 2);
+    assert_eq!(events[0].upstream_status, Some(429));
     assert_eq!(events[1].upstream_status, Some(200));
     assert_eq!(events[1].attempt, 2);
     assert_eq!(events[1].completion, CompletionState::TimedOut);
