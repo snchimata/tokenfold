@@ -1644,10 +1644,11 @@ pub fn hex_sha256_checked(bytes: &[u8], mut expired: impl FnMut() -> bool) -> Op
 }
 
 fn hex_digest(digest: impl IntoIterator<Item = u8>) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut hex = String::with_capacity(64);
     for byte in digest {
-        use std::fmt::Write;
-        let _ = write!(hex, "{byte:02x}");
+        hex.push(char::from(HEX[usize::from(byte >> 4)]));
+        hex.push(char::from(HEX[usize::from(byte & 0xf)]));
     }
     hex
 }
@@ -2498,6 +2499,15 @@ mod tests {
         assert_eq!(
             hex_sha256(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn hex_digest_preserves_every_byte_in_lowercase() {
+        let bytes = 0..=u8::MAX;
+        assert_eq!(
+            hex_digest(bytes.clone()),
+            bytes.map(|byte| format!("{byte:02x}")).collect::<String>()
         );
     }
 

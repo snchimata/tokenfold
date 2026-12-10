@@ -270,7 +270,7 @@ impl<'a> QueryRanking<'a> {
         }
     }
 
-    fn scores(&mut self, arrays: &[EligibleArray], kept_mask: &[Vec<bool>]) -> &[Vec<f64>] {
+    fn scores(&mut self, arrays: &[EligibleArray<'_>], kept_mask: &[Vec<bool>]) -> &[Vec<f64>] {
         self.scores.get_or_insert_with(|| {
             arrays
                 .iter()
@@ -367,7 +367,7 @@ pub(crate) fn prune_with_counts(
         if kept_mask[array_idx].iter().all(|&kept| kept) {
             continue;
         }
-        let stats = numeric_field_stats(&array.items);
+        let stats = numeric_field_stats(array.items);
         let n = array.items.len();
         for (item_idx, item) in array.items.iter().enumerate() {
             if kept_mask[array_idx][item_idx] {
@@ -391,7 +391,7 @@ pub(crate) fn prune_with_counts(
                 marker_bytes,
                 rank: RankKey {
                     query_score: query_scores.map_or(0.0, |scores| scores[array_idx][item_idx]),
-                    change_point: is_numeric_change_point(&array.items, item_idx),
+                    change_point: is_numeric_change_point(array.items, item_idx),
                     outlier_score: numeric_outlier_score(item, &stats),
                     edge_bonus: item_idx == 0 || item_idx + 1 == n,
                 },
@@ -562,16 +562,6 @@ pub(crate) fn prune_with_counts(
         .filter(|&(_, &kept)| kept)
         .map(|(array, _)| array.items.len())
         .sum::<usize>();
-    let mut cursor = 0usize;
-    let pruned = rewrite_tree(
-        &value,
-        &mut cursor,
-        &preserved_array,
-        &kept_mask,
-        &markers,
-        min_items,
-    );
-
     let mut dropped = Vec::new();
     let mut dropped_candidates = 0;
     for Candidate {
@@ -604,12 +594,21 @@ pub(crate) fn prune_with_counts(
         });
     }
 
+    let eligible_arrays = arrays.len();
+    let pruned = rewrite_tree(
+        value,
+        &mut 0,
+        &preserved_array,
+        &kept_mask,
+        &mut markers,
+        min_items,
+    );
     Ok(PruneAttempt::Selected(
         PruneOutcome {
             json: pruned,
             dropped,
             report: PruneReport {
-                eligible_arrays: arrays.len(),
+                eligible_arrays,
                 total_candidates,
                 preserved_candidates,
                 kept_candidates: total_candidates - preserved_candidates - dropped_candidates,
@@ -703,7 +702,7 @@ fn diversity_walk_order(candidates: &[Candidate], eligible: &[usize]) -> Vec<usi
 }
 
 fn assemble(
-    array: &EligibleArray,
+    array: &EligibleArray<'_>,
     array_idx: usize,
     kept_mask: &[bool],
     candidates: &[Candidate],
@@ -748,10 +747,10 @@ fn marker_json(hash: &str, namespace: &str) -> Value {
     Value::Object(outer)
 }
 
-struct EligibleArray {
+struct EligibleArray<'a> {
     path: String,
     pointer: String,
-    items: Vec<Value>,
+    items: &'a [Value],
 }
 
 pub(crate) fn has_prunable_array(value: &Value, minimum: usize, preserved: &[String]) -> bool {
@@ -787,11 +786,11 @@ fn array_child_path(parent: &str, key: &str) -> String {
 /// this cut. Must stay traversal-identical to [`rewrite_tree`] — both increment their cursor in
 /// lockstep over the same `Value`, which is how the two passes stay correlated without needing a
 /// separate stable identity per array instance.
-fn collect_eligible_arrays(
-    value: &Value,
+fn collect_eligible_arrays<'a>(
+    value: &'a Value,
     path: String,
     pointer: String,
-    out: &mut Vec<EligibleArray>,
+    out: &mut Vec<EligibleArray<'a>>,
     min_items: usize,
 ) {
     match value {
@@ -799,7 +798,7 @@ fn collect_eligible_arrays(
             out.push(EligibleArray {
                 path,
                 pointer,
-                items: items.clone(),
+                items,
             });
         }
         Value::Array(items) => {
@@ -834,11 +833,11 @@ fn collect_eligible_arrays(
 /// `markers` (indexed by the same cursor order) to rebuild the document with dropped items
 /// replaced by their markers.
 fn rewrite_tree(
-    value: &Value,
+    value: Value,
     cursor: &mut usize,
     preserved_array: &[bool],
     kept_mask: &[Vec<bool>],
-    markers: &[Vec<Option<Value>>],
+    markers: &mut [Vec<Option<Value>>],
     min_items: usize,
 ) -> Value {
     match value {
@@ -846,16 +845,16 @@ fn rewrite_tree(
             let idx = *cursor;
             *cursor += 1;
             if preserved_array[idx] {
-                return value.clone();
+                return Value::Array(items);
             }
             let rebuilt: Vec<Value> = items
-                .iter()
+                .into_iter()
                 .enumerate()
                 .filter_map(|(i, item)| {
                     if kept_mask[idx][i] {
-                        Some(item.clone())
+                        Some(item)
                     } else {
-                        markers[idx][i].clone()
+                        markers[idx][i].take()
                     }
                 })
                 .collect();
@@ -863,7 +862,7 @@ fn rewrite_tree(
         }
         Value::Array(items) => Value::Array(
             items
-                .iter()
+                .into_iter()
                 .map(|item| {
                     rewrite_tree(item, cursor, preserved_array, kept_mask, markers, min_items)
                 })
@@ -873,13 +872,13 @@ fn rewrite_tree(
             let mut out = Map::new();
             for (k, v) in map {
                 out.insert(
-                    k.clone(),
+                    k,
                     rewrite_tree(v, cursor, preserved_array, kept_mask, markers, min_items),
                 );
             }
             Value::Object(out)
         }
-        _ => value.clone(),
+        _ => value,
     }
 }
 
@@ -1815,7 +1814,7 @@ mod tests {
         let arrays = [EligibleArray {
             path: "rows".into(),
             pointer: "/rows".into(),
-            items,
+            items: &items,
         }];
         let query = PruningQuery::new("alpha beta").unwrap();
         let mut ranking = QueryRanking::new(&query);
@@ -2154,5 +2153,13 @@ mod tests {
         let mut paths: Vec<&str> = arrays.iter().map(|a| a.path.as_str()).collect();
         paths.sort_unstable();
         assert_eq!(paths, vec!["a", "b.c"]);
+        for array in arrays {
+            let original = value.pointer(&array.pointer).unwrap().as_array().unwrap();
+            assert!(
+                std::ptr::eq(array.items.as_ptr(), original.as_ptr()),
+                "selection must borrow the input rows at {}",
+                array.pointer
+            );
+        }
     }
 }
