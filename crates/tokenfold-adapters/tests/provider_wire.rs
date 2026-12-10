@@ -1040,6 +1040,127 @@ fn reversible_request_restores_tool_results_without_rewriting_the_envelope() {
 }
 
 #[test]
+fn reversible_provider_prose_uses_latest_user_text_and_preserves_the_wire() {
+    let root =
+        std::env::temp_dir().join(format!("tokenfold-provider-prose-{}", std::process::id()));
+    let store = json!({"namespace":"sdk","data_dir":root});
+    let filler = "The port staff checks inventory before dispatch. ".repeat(36);
+    let answer = "線路的重試延遲是七秒。";
+    let original = format!("# Dispatch\r\nIntro.\r\n{filler}{answer}{filler}\r\nEnd.\r\n");
+    let query = "線路重試延遲是多少？";
+    for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
+        .into_iter()
+        .zip(&FIXTURES)
+    {
+        let catalog = retrieve_catalog(protocol);
+        let body = |text: &str, topic: &str| {
+            catalog_prefix(
+                &fixture.render("queue-1", "queue-1", &fixture.wire(text)),
+                &catalog,
+            )
+            .replace(
+                r#""content":"Keep  this""#,
+                &format!(r#""content":"{topic}""#),
+            )
+            .replace(
+                r#""text":"Keep  this"}]}"#,
+                &format!(r#""text":"{topic}"}}]}}"#),
+            )
+        };
+        let unrelated = body(&original, "Unrelated question");
+        let unchanged = native_wire(&reversible_wire(protocol, &unrelated, &store));
+        assert_eq!(unchanged["output"], unrelated, "{protocol}");
+
+        let request = body(&original, query);
+        let reply = native_wire(&reversible_wire(protocol, &request, &store));
+        assert_eq!(reply["changed"], true, "{protocol}: {}", reply["reason"]);
+        let output = reply["output"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(output).unwrap();
+        let marked = parsed.pointer(fixture.unit_path).unwrap().as_str().unwrap();
+        assert!(
+            marked.contains("$tf_text_v1") && marked.contains(answer),
+            "{protocol}"
+        );
+        assert_eq!(output, body(marked, query), "{protocol}");
+        let restored =
+            tokenfold_core::sdk::restore_json(&json!({"text":marked,"store":store}).to_string())
+                .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&restored).unwrap()["output"],
+            original
+        );
+        assert_eq!(reply["receipt"]["units"][0]["fidelity"], "reversible");
+        assert_eq!(reply["receipt"]["units"][0]["kind"], "prose");
+        assert_eq!(reply["receipt"]["quality"]["gate_passed"], false);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn mixed_reversible_tool_result_publishes_each_marker_with_its_actual_producer() {
+    use tokenfold_core::retrieval_store::{RetrievalOutcome, RetrievalStore};
+
+    let root =
+        std::env::temp_dir().join(format!("tokenfold-mixed-provider-{}", std::process::id()));
+    let rows = reversible_rows().to_string();
+    let filler = "The port staff checks inventory before dispatch. ".repeat(36);
+    let prose =
+        format!("# Dispatch\nIntro.\n{filler}The retry delay is seven seconds. {filler}\nEnd.\n");
+    let content = json!([{ "type":"text", "text":rows }, { "type":"text", "text":prose }]);
+    let body = catalog_prefix(
+        &FIXTURES[0]
+            .render("mixed", "mixed", &content.to_string())
+            .replace("Keep  this", "What is the retry delay?"),
+        &retrieve_catalog("openai_chat"),
+    );
+    let blocked = root.join("blocked");
+    std::fs::create_dir_all(&blocked).unwrap();
+    std::fs::write(blocked.join("retrieve"), b"not a directory").unwrap();
+    let no_store = json!({"namespace":"sdk", "data_dir":blocked});
+    let refused = native_wire(&reversible_wire("openai_chat", &body, &no_store));
+    assert_eq!(refused["output"], body);
+    assert!(refused["receipt"]["retrieval"].is_null());
+
+    let store = json!({"namespace":"sdk", "data_dir":root});
+    let decision = native_wire(&reversible_wire("openai_chat", &body, &store));
+    let output: Value = serde_json::from_str(decision["output"].as_str().unwrap()).unwrap();
+    let parts = output
+        .pointer("/messages/2/content")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    for (part, (key, producer, original)) in parts.iter().zip([
+        ("rows", "json_prune", rows.as_str()),
+        ("$tf_text_v1", "text_select", prose.as_str()),
+    ]) {
+        let text = part["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        let hash = parsed[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|part| part["$tf_ref"]["hash"].as_str())
+            .unwrap();
+        let evidence = RetrievalStore::filesystem(root.join("retrieve"));
+        let RetrievalOutcome::Found(found) =
+            evidence.retrieve_with_metadata_authorized(hash, "sdk", &["sdk".into()], None)
+        else {
+            panic!("missing committed {producer} evidence");
+        };
+        assert_eq!(found.strategies.len(), 1);
+        assert_eq!(found.strategies[0].id, producer);
+        let restored =
+            tokenfold_core::sdk::restore_json(&json!({"text":text,"store":store}).to_string())
+                .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&restored).unwrap()["output"],
+            original
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn explicit_local_reversible_formats_match_sdk_markers_and_restore_exact_rows() {
     use tokenfold_core::{Fidelity, InputFormat, budget::PruningPolicy};
 

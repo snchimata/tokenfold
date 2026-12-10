@@ -82,9 +82,11 @@ For standalone prose, pass a `query` with reversible fidelity and an authorized
 store. `text_select` ranks intact English and CJK spans and keeps headings,
 fences, and the opening and closing spans. The returned text may be a reversible
 frame rather than plain prose; pass it to `restore` to recover the original
-bytes. The whole frame must save tokens, including its markers. This opt-in does
-not change provider requests, code or log inputs, or lossless defaults. Calls
-with `preserve_patterns` (`preservePatterns` in Node) bypass prose selection.
+bytes. The whole frame must save tokens, including its markers. Reversible Chat
+Completions, Responses, and Messages preparation can also select eligible prose
+tool results against the latest user text when pruning is enabled and retrieval
+is available. The user turn is not rewritten. Lossless defaults do not change;
+calls with `preserve_patterns` (`preservePatterns` in Node) bypass prose selection.
 
 The low-level interface is `tokenfold.lowlevel` in Python and `tokenfold/lowlevel`
 in Node. It offers detection, local token counting, and a versioned report reader.

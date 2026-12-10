@@ -6,7 +6,7 @@ use crate::relevance::{Bm25Index, Chunk};
 use crate::retrieval_store::{
     TEXT_FRAME_KEY, contains_inline_marker_checked, hex_sha256, is_safe_path_component,
 };
-use crate::transforms::json_prune::{DroppedItem, marker_json};
+use crate::transforms::json_prune::{DroppedItem, EvidenceProducer, marker_json};
 
 pub const TRANSFORM_ID: &str = "text_select";
 pub const TRANSFORM_VERSION: &str = "1.0.0";
@@ -54,6 +54,7 @@ pub fn plan_reversible(
                     hash,
                     bytes: exact.as_bytes().to_vec(),
                     pointer: format!("/{TEXT_FRAME_KEY}/{index}"),
+                    producer: EvidenceProducer::TextSelect,
                 });
                 marker
             }

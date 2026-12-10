@@ -14,7 +14,8 @@
 //!   The latter is only minified, never folded or converted to a string;
 //! - the matched tool is not a protected file tool (Read, Edit, Write, MultiEdit, NotebookEdit);
 //! - the string (or an eligible framed MCP text block) parses as a JSON object or array
-//!   without duplicate keys, or it is a recognized Chat tool build log;
+//!   without duplicate keys, or it is a recognized Chat tool build log. Reversible
+//!   preparation with retrieval may also select prose against the latest user text;
 //! - it clears the caller's [`ObservationPolicy::min_content_tokens`] threshold, so a two-field
 //!   result is not churned for nothing.
 //!
@@ -233,6 +234,7 @@ impl UnitReceipts {
             kind: match (unit.object, unit.format) {
                 (true, _) => "json_object",
                 (_, InputFormat::CommandOutput) => "build_log",
+                (_, InputFormat::PlainText) => "prose",
                 _ => "json_text",
             }
             .into(),
@@ -1294,6 +1296,12 @@ fn prepare_provider_request(
         && reserve_target
             .or(policy.target_tokens)
             .is_some_and(|target| original_tokens <= target);
+    let prose = if retrieve && !target_already_met && unit_policy.pruning.is_some() {
+        latest_user_text(format, &wire, &expired)
+            .and_then(|query| unit_policy.for_prose_query(&query))
+    } else {
+        None
+    };
     let mut sdk = (sdk_surface || reversible).then(|| SdkTools {
         guard_numbers: sdk_surface,
         reversible,
@@ -1301,6 +1309,7 @@ fn prepare_provider_request(
             && !target_already_met
             && unit_policy.pruning.is_some())
         .then_some(&unit_policy),
+        prose: prose.as_ref(),
         last_assistant: last_assistant.filter(|_| !sdk_surface),
         originals: Vec::new(),
         protected_rows_preserved: false,
@@ -1498,6 +1507,7 @@ struct SdkTools<'a> {
     guard_numbers: bool,
     reversible: bool,
     pruning: Option<&'a CompressionPolicy>,
+    prose: Option<&'a CompressionPolicy>,
     last_assistant: Option<usize>,
     originals: Vec<DroppedItem>,
     protected_rows_preserved: bool,
@@ -1713,11 +1723,13 @@ fn observe_since(
         compression.role_policy.compress_system || compression.role_policy.compress_user_messages;
     let frozen = compression.role_policy.frozen_prefix_messages;
     let guard_numbers = sdk.as_ref().is_some_and(|sdk| sdk.guard_numbers);
+    let allow_tool_prose = sdk.as_ref().is_some_and(|sdk| sdk.prose.is_some());
     let selection = roles::Selection {
         compression,
         observation: policy,
         skip: &skip,
         expired: &expired,
+        allow_tool_prose,
     };
     let Ok(raw_wire) = std::str::from_utf8(payload) else {
         return Ok(keep(Disposition::NotAChatRequest));
@@ -1764,6 +1776,7 @@ fn observe_since(
                         below_minimum: &below_minimum,
                         expired: &expired,
                         guard_numbers,
+                        allow_tool_prose,
                     },
                 )
             };
@@ -2060,6 +2073,7 @@ struct ChatEligibility<'a> {
     below_minimum: &'a dyn Fn(&str) -> bool,
     expired: &'a dyn Fn() -> bool,
     guard_numbers: bool,
+    allow_tool_prose: bool,
 }
 
 fn is_excluded_tool(tool: Option<&str>, additional: &BTreeSet<String>) -> bool {
@@ -2147,6 +2161,7 @@ fn eligible_results<'a>(
         below_minimum,
         expired,
         guard_numbers,
+        allow_tool_prose,
     }: ChatEligibility<'_>,
 ) -> Vec<Eligible<'a>> {
     let mut eligible = Vec::new();
@@ -2217,7 +2232,8 @@ fn eligible_results<'a>(
                     if expired() {
                         return None;
                     }
-                    let Some(format) = chat_result_format(text, policy, expired, guard_numbers)
+                    let Some(format) =
+                        chat_result_format(text, policy, expired, guard_numbers, allow_tool_prose)
                     else {
                         continue;
                     };
@@ -2268,11 +2284,14 @@ fn chat_result_format(
     policy: &ObservationPolicy,
     expired: &dyn Fn() -> bool,
     guard_numbers: bool,
+    allow_tool_prose: bool,
 ) -> Option<InputFormat> {
     use tokenfold_core::router::{self, ContentKind};
 
-    if is_eligible_result(content, policy, expired, guard_numbers) {
-        return Some(InputFormat::Json);
+    if let Some(format) =
+        tool_result_format(content, policy, expired, guard_numbers, allow_tool_prose)
+    {
+        return Some(format);
     }
     if expired() || content.len() < policy.min_content_tokens {
         return None;
@@ -2378,12 +2397,16 @@ fn anthropic_group<'a>(
         let start = units.len();
         for (part, content) in result_text_parts(content, "text") {
             let content = content?;
-            if expired()
-                || skip(content)
-                || !is_eligible_result(content, policy, expired, guard_numbers)
-            {
+            if expired() || skip(content) {
                 return None;
             }
+            let format = tool_result_format(
+                content,
+                policy,
+                expired,
+                guard_numbers,
+                selection.allow_tool_prose,
+            )?;
             let wire = match part {
                 Some(index) => parts.get(index)?.text?,
                 None => raw,
@@ -2392,7 +2415,7 @@ fn anthropic_group<'a>(
                 wire,
                 content,
                 object: false,
-                format: InputFormat::Json,
+                format,
                 chat_part_of: None,
                 path: match part {
                     Some(part) => {
@@ -2428,6 +2451,46 @@ fn result_text_parts<'a>(
                 .filter(move |(_, block)| block["type"] == block_type)
                 .map(|(index, block)| (Some(index), block["text"].as_str())),
         )
+}
+
+fn latest_user_text(
+    format: AdapterFormat,
+    wire: &Value,
+    expired: &dyn Fn() -> bool,
+) -> Option<String> {
+    let responses = format == AdapterFormat::OpenAiResponses;
+    let (field, block) = if responses {
+        ("input", "input_text")
+    } else {
+        ("messages", "text")
+    };
+    for turn in wire[field].as_array()?.iter().rev() {
+        if expired() {
+            return None;
+        }
+        if turn["role"] != "user"
+            || (responses && !turn["type"].is_null() && turn["type"] != "message")
+        {
+            continue;
+        }
+        let mut query = String::new();
+        for (_, text) in result_text_parts(&turn["content"], block) {
+            let text = text?;
+            if expired() || text.len().saturating_add(query.len()) >= 4096 {
+                return None;
+            }
+            if !text.trim().is_empty() {
+                if !query.is_empty() {
+                    query.push('\n');
+                }
+                query.push_str(text);
+            }
+        }
+        if !query.is_empty() {
+            return Some(query);
+        }
+    }
+    None
 }
 
 fn preceding_tool_calls(messages: &[Value], result_start: usize) -> Option<&[Value]> {
@@ -2481,6 +2544,26 @@ fn is_eligible_result(
                 content.as_bytes(),
                 expired,
             ) == Some(true))
+}
+
+fn tool_result_format(
+    content: &str,
+    policy: &ObservationPolicy,
+    expired: &dyn Fn() -> bool,
+    guard_numbers: bool,
+    allow_tool_prose: bool,
+) -> Option<InputFormat> {
+    if is_eligible_result(content, policy, expired, guard_numbers) {
+        return Some(InputFormat::Json);
+    }
+    let bytes = content.as_bytes();
+    (allow_tool_prose
+        && content.len() >= policy.min_content_tokens
+        && !expired()
+        && !matches!(bytes.trim_ascii_start().first(), Some(b'{' | b'['))
+        && tokenfold_core::router::detect(&bytes[..content.floor_char_boundary(16 * 1024)])
+            == tokenfold_core::router::ContentKind::Prose)
+        .then_some(InputFormat::PlainText)
 }
 
 struct VerifiedCandidate {
@@ -2769,10 +2852,12 @@ fn splice_unit(
                 .and_then(|n| n.parse::<usize>().ok())
                 .is_some_and(|n| n > index)
         });
-        if let Some(pruning) = sdk
-            .pruning
-            .filter(|_| after_assistant && item.format == InputFormat::Json)
-        {
+        let pruning = match item.format {
+            InputFormat::Json => sdk.pruning,
+            InputFormat::PlainText => sdk.prose,
+            _ => None,
+        };
+        if let Some(pruning) = pruning.filter(|_| after_assistant) {
             let (replacement, protected_rows) =
                 prune_tool_result(item, pruning, start, estimator, sdk)?;
             sdk.protected_rows_preserved |= protected_rows;
@@ -2837,7 +2922,10 @@ fn prune_tool_result(
     let policy = scoped.as_ref().unwrap_or(policy);
     let mut originals = Vec::new();
     let Ok(output) = pipeline::plan_sdk_pruning(
-        CompressionInput::json(item.content.as_bytes().to_vec()),
+        CompressionInput {
+            format: item.format,
+            bytes: item.content.as_bytes().to_vec(),
+        },
         policy,
         start,
         Some(estimator),
@@ -2871,7 +2959,7 @@ fn prune_tool_result(
             .is_some_and(|(before, after)| after < before)
     {
         sdk.originals.extend(originals);
-        if !sdk.reversible {
+        if !sdk.reversible || item.format == InputFormat::PlainText {
             sdk.quality = output.report.quality;
         }
         Ok((Some(wire), protected_rows))
@@ -2957,6 +3045,7 @@ mod tests {
                 .build()
                 .unwrap(),
             observation: &active,
+            allow_tool_prose: false,
             skip: &|_| false,
             expired: &|| {
                 polls.set(polls.get() + 1);
@@ -2990,6 +3079,7 @@ mod tests {
             &roles::Selection {
                 compression: &compression_policy(),
                 observation: &active,
+                allow_tool_prose: false,
                 skip: &|_| false,
                 expired: &|| {
                     polls.set(polls.get() + 1);

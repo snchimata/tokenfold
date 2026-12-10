@@ -350,6 +350,14 @@ impl CompressionPolicy {
                 .any(|id| id == crate::transforms::text_select::TRANSFORM_ID)
     }
 
+    /// Derive a policy for one prose unit without changing the enclosing request policy.
+    #[doc(hidden)]
+    pub fn for_prose_query(&self, query: &str) -> Option<Self> {
+        let mut scoped = self.clone();
+        scoped.pruning_query = crate::relevance::PruningQuery::new(query);
+        scoped.text_selection_enabled().then_some(scoped)
+    }
+
     /// Re-checks the same invariants `CompressionPolicyBuilder::build` enforces, against the
     /// concrete built struct rather than the builder's `Option` fields. Every field here is
     /// `pub`, so a caller can construct or mutate a `CompressionPolicy` directly without ever

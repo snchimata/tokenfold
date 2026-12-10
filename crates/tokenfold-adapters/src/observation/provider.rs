@@ -1,8 +1,8 @@
 //! Explicit Responses and GenerateContent selectors. Selection is independent of proxy routing.
 
 use super::{
-    Eligible, ObservationPolicy, RawBlock, is_eligible, is_eligible_result, protects_file_read,
-    result_text_parts, roles::Selection, wire,
+    Eligible, ObservationPolicy, RawBlock, is_eligible, protects_file_read, result_text_parts,
+    roles::Selection, tool_result_format, wire,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -73,9 +73,8 @@ pub(super) fn responses_units<'a>(
 ) -> Vec<Eligible<'a>> {
     let Selection {
         compression,
-        observation: policy,
-        skip,
         expired,
+        ..
     } = *selection;
     let frozen = compression.role_policy.frozen_prefix_messages;
     let Some(items) = baseline["input"].as_array() else {
@@ -166,15 +165,8 @@ pub(super) fn responses_units<'a>(
         eligible_group &= !selection.excludes_tool(tool);
         eligible_group &= !protects_file_read(tool, arguments, compression, expired);
         if eligible_group {
-            let units = response_item_units(
-                item,
-                &raw,
-                (index, tool, mcp),
-                policy,
-                skip,
-                expired,
-                guard_numbers,
-            );
+            let units =
+                response_item_units(item, &raw, (index, tool, mcp), selection, guard_numbers);
             if let Some(mut units) = units {
                 group.append(&mut units);
             } else {
@@ -192,11 +184,16 @@ fn response_item_units<'a>(
     item: &'a Value,
     raw: &RawResponseItem<'a>,
     (index, tool, mcp): (usize, Option<&'a str>, bool),
-    policy: &ObservationPolicy,
-    skip: &dyn Fn(&str) -> bool,
-    expired: &dyn Fn() -> bool,
+    selection: &Selection<'_>,
     guard_numbers: bool,
 ) -> Option<Vec<Eligible<'a>>> {
+    let Selection {
+        observation: policy,
+        skip,
+        expired,
+        allow_tool_prose,
+        ..
+    } = *selection;
     if !item["status"].is_null() && item["status"] != "completed" {
         return None;
     }
@@ -222,12 +219,14 @@ fn response_item_units<'a>(
                                 expired,
                             ) == Some(true))
                 });
-            if expired()
-                || skip(content)
-                || !(framed || is_eligible_result(content, policy, expired, guard_numbers))
-            {
+            if expired() || skip(content) {
                 return None;
             }
+            let format = if framed {
+                InputFormat::Json
+            } else {
+                tool_result_format(content, policy, expired, guard_numbers, allow_tool_prose)?
+            };
             let wire = match part {
                 Some(index) => parts.get(index)?.text?,
                 None => wire,
@@ -236,7 +235,7 @@ fn response_item_units<'a>(
                 wire,
                 content,
                 object: false,
-                format: InputFormat::Json,
+                format,
                 chat_part_of: None,
                 path: match part {
                     Some(part) => format!("/input/{index}/output/{part}/text"),

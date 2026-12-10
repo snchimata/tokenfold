@@ -140,6 +140,26 @@ pub struct DroppedItem {
     pub bytes: Vec<u8>,
     /// RFC 6901 pointer to the exact marker generated for this item.
     pub pointer: String,
+    pub producer: EvidenceProducer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceProducer {
+    JsonPrune,
+    TextSelect,
+}
+
+impl EvidenceProducer {
+    pub fn strategy(self) -> crate::retrieval_store::RetrievalStrategy {
+        let (id, version) = match self {
+            Self::JsonPrune => (TRANSFORM_ID, TRANSFORM_VERSION),
+            Self::TextSelect => (
+                super::text_select::TRANSFORM_ID,
+                super::text_select::TRANSFORM_VERSION,
+            ),
+        };
+        crate::retrieval_store::RetrievalStrategy::new(id, version)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -592,6 +612,7 @@ pub(crate) fn prune_with_counts(
                 hash,
                 bytes,
                 pointer: format!("{}/{}", arrays[array_idx].pointer, item_idx),
+                producer: EvidenceProducer::JsonPrune,
             });
         }
     }

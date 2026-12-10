@@ -408,6 +408,23 @@ impl RetrievalStore {
         strategy: Option<&RetrievalStrategy>,
         expired: impl FnMut() -> bool,
     ) -> Result<Option<Vec<RetrievalMarker>>, TokenFoldError> {
+        self.store_batch_with_entry_strategies_until(
+            entries,
+            max_store_bytes,
+            |_| strategy.cloned(),
+            expired,
+        )
+    }
+
+    /// Publish a mixed-strategy batch atomically. Provenance comes from the planner, not marker text.
+    #[doc(hidden)]
+    pub fn store_batch_with_entry_strategies_until(
+        &self,
+        entries: &[(&[u8], &str, Option<u64>)],
+        max_store_bytes: Option<u64>,
+        strategy: impl Fn(usize) -> Option<RetrievalStrategy>,
+        expired: impl FnMut() -> bool,
+    ) -> Result<Option<Vec<RetrievalMarker>>, TokenFoldError> {
         self.store_batch_with_commit_until(entries, max_store_bytes, strategy, expired, || true)
     }
 
@@ -416,7 +433,7 @@ impl RetrievalStore {
         &self,
         entries: &[(&[u8], &str, Option<u64>)],
         max_store_bytes: Option<u64>,
-        strategy: Option<&RetrievalStrategy>,
+        strategy: impl Fn(usize) -> Option<RetrievalStrategy>,
         expired: impl FnMut() -> bool,
         commit: impl FnOnce() -> bool,
     ) -> Result<Option<Vec<RetrievalMarker>>, TokenFoldError> {
@@ -436,7 +453,7 @@ impl RetrievalStore {
         &self,
         entries: &[(&[u8], &str, Option<u64>)],
         max_store_bytes: Option<u64>,
-        strategy: Option<&RetrievalStrategy>,
+        strategy: impl Fn(usize) -> Option<RetrievalStrategy>,
         expired: impl FnMut() -> bool,
         finalize: impl FnOnce() -> bool,
     ) -> Result<Option<Vec<RetrievalMarker>>, TokenFoldError> {
@@ -454,7 +471,7 @@ impl RetrievalStore {
         &self,
         entries: &[(&[u8], &str, Option<u64>)],
         max_store_bytes: Option<u64>,
-        strategy: Option<&RetrievalStrategy>,
+        strategy: impl Fn(usize) -> Option<RetrievalStrategy>,
         mut expired: impl FnMut() -> bool,
         commit: impl FnOnce() -> bool,
         finalize: Option<impl FnOnce() -> bool>,
@@ -464,7 +481,8 @@ impl RetrievalStore {
         }
         let prepared: Vec<_> = entries
             .iter()
-            .map(|(bytes, namespace, ttl_seconds)| {
+            .enumerate()
+            .map(|(index, (bytes, namespace, ttl_seconds))| {
                 validate_store_input(bytes, namespace)?;
                 let hash = hex_sha256(bytes);
                 let meta = EntryMeta {
@@ -473,7 +491,7 @@ impl RetrievalStore {
                     ttl_seconds: *ttl_seconds,
                     bytes: bytes.len(),
                     leases: Vec::new(),
-                    strategies: strategy.cloned().into_iter().collect(),
+                    strategies: strategy(index).into_iter().collect(),
                     expired_removed_at: None,
                 };
                 let marker = RetrievalMarker {
@@ -2408,7 +2426,7 @@ mod tests {
         for store in [RetrievalStore::memory(), RetrievalStore::filesystem(&root)] {
             assert!(
                 store
-                    .store_batch_with_commit_until(&entries, None, None, || false, || false)
+                    .store_batch_with_commit_until(&entries, None, |_| None, || false, || false)
                     .unwrap()
                     .is_none()
             );
@@ -2418,7 +2436,7 @@ mod tests {
             );
 
             let markers = store
-                .store_batch_with_commit_until(&entries, None, None, || false, || true)
+                .store_batch_with_commit_until(&entries, None, |_| None, || false, || true)
                 .unwrap()
                 .unwrap();
             assert_eq!(
@@ -2453,7 +2471,7 @@ mod tests {
                 .store_batch_with_finalizer_until(
                     &batch,
                     None,
-                    None,
+                    |_| None,
                     || false,
                     || {
                         assert!(
@@ -2484,7 +2502,7 @@ mod tests {
                 .store_batch_with_finalizer_until(
                     &batch,
                     None,
-                    None,
+                    |_| None,
                     || false,
                     || { panic!("finalized an unwritable row") }
                 )

@@ -14,6 +14,7 @@ pub(super) struct Selection<'a> {
     pub observation: &'a ObservationPolicy,
     pub skip: &'a dyn Fn(&str) -> bool,
     pub expired: &'a dyn Fn() -> bool,
+    pub allow_tool_prose: bool,
 }
 
 impl Selection<'_> {

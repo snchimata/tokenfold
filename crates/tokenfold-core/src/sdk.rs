@@ -10,10 +10,10 @@ use crate::report::{
     BudgetReport, BypassReport, CompressionReport, EstimatorInfo, RetrievalReport, SupportMode,
     UnitReport, Warning,
 };
-use crate::retrieval_store::{DEFAULT_TTL_SECONDS, RetrievalStore, RetrievalStrategy};
+use crate::retrieval_store::{DEFAULT_TTL_SECONDS, RetrievalStore};
 use crate::router::ContentKind;
 use crate::token_estimator::TokenEstimator;
-use crate::transforms::{json_prune, text_select};
+use crate::transforms::json_prune;
 use crate::{
     CompressionInput, CompressionOutput, CompressionPolicy, Fidelity, InputFormat, PruningPolicy,
     Representation,
@@ -404,7 +404,6 @@ struct Publication {
     originals: Vec<json_prune::DroppedItem>,
     store: Arc<RetrievalStore>,
     start: Instant,
-    strategy: RetrievalStrategy,
 }
 
 impl Publication {
@@ -434,26 +433,19 @@ impl Publication {
             })
             .collect();
         let quota = policy.retrieval_max_store_bytes();
+        let strategy = |index: usize| Some(self.originals[index].producer.strategy());
         let mut late_result = Ok(());
         let stored = if let Some(finalize) = finalize {
-            self.store.store_batch_with_finalizer_until(
-                &entries,
-                quota,
-                Some(&self.strategy),
-                expired,
-                || {
+            self.store
+                .store_batch_with_finalizer_until(&entries, quota, strategy, expired, || {
                     late_result = finalize();
                     late_result.is_ok()
-                },
-            )
+                })
         } else {
-            self.store.store_batch_with_commit_until(
-                &entries,
-                quota,
-                Some(&self.strategy),
-                expired,
-                || cancellation.is_none_or(SdkCancellation::commit),
-            )
+            self.store
+                .store_batch_with_commit_until(&entries, quota, strategy, expired, || {
+                    cancellation.is_none_or(SdkCancellation::commit)
+                })
         };
         match stored {
             Ok(Some(_)) => {
@@ -495,7 +487,6 @@ pub fn publish_provider_originals(
         originals,
         store,
         start,
-        strategy: RetrievalStrategy::new(json_prune::TRANSFORM_ID, json_prune::TRANSFORM_VERSION),
     }
     .publish(policy, report, None, finalize)
 }
@@ -757,20 +748,10 @@ fn prepare(
         }
     };
     let publication = if mode == SupportMode::Optimize && !originals.is_empty() {
-        let strategy = if report
-            .transforms
-            .iter()
-            .any(|transform| transform.id == text_select::TRANSFORM_ID)
-        {
-            RetrievalStrategy::new(text_select::TRANSFORM_ID, text_select::TRANSFORM_VERSION)
-        } else {
-            RetrievalStrategy::new(json_prune::TRANSFORM_ID, json_prune::TRANSFORM_VERSION)
-        };
         store.map(|(_, store)| Publication {
             originals,
             store,
             start,
-            strategy,
         })
     } else {
         None
@@ -1157,10 +1138,6 @@ fn plan_provider_call(
                     store,
                     originals: preparation.originals,
                     start,
-                    strategy: RetrievalStrategy::new(
-                        json_prune::TRANSFORM_ID,
-                        json_prune::TRANSFORM_VERSION,
-                    ),
                 });
             }
             crate::pipeline::commit_provider_candidate(&mut output, bytes, tokens);

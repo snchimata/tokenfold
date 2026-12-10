@@ -43,16 +43,13 @@ use tokenfold_core::report::{
     CompressionReport, FIDELITY_SCHEMA_VERSION, RetrievalReport, TransformStatus,
 };
 use tokenfold_core::retrieval_store::{
-    DEFAULT_TTL_SECONDS, RetrievalOutcome, RetrievalQuery, RetrievalStore, RetrievalStrategy,
-    RetrievedOriginal, hex_sha256, parse_retrieval_reference,
+    DEFAULT_TTL_SECONDS, RetrievalOutcome, RetrievalQuery, RetrievalStore, RetrievedOriginal,
+    hex_sha256, parse_retrieval_reference,
 };
 use tokenfold_core::stats::{self, LedgerRecord, LedgerStore, RetrievalActivity};
 use tokenfold_core::status::Status;
 use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TokenEstimator};
-use tokenfold_core::transforms::{
-    json_prune,
-    redaction::{RedactionOutcome, contains_secret},
-};
+use tokenfold_core::transforms::redaction::{RedactionOutcome, contains_secret};
 use tokenfold_core::{
     CompressionInput, CompressionPolicy, Fidelity, InputFormat, Preset, PruningPolicy,
     Representation, TokenFoldError,
@@ -1136,6 +1133,7 @@ fn prepare_reversible_forwarding(
     report.schema_version = FIDELITY_SCHEMA_VERSION.into();
     report.fidelity = Some(Fidelity::Reversible);
     report.units = prepared.units;
+    report.quality = prepared.quality;
     let expired = || {
         policy
             .deadline_ms
@@ -1170,7 +1168,6 @@ fn prepare_reversible_forwarding(
             )
         })
         .collect();
-    let strategy = RetrievalStrategy::new(json_prune::TRANSFORM_ID, json_prune::TRANSFORM_VERSION);
     report.retrieval = Some(RetrievalReport {
         store_namespace: policy.retrieval_namespace.clone(),
         hash_algorithm: "sha256".into(),
@@ -1180,12 +1177,14 @@ fn prepare_reversible_forwarding(
         skipped_original_bytes: 0,
     });
     // Never release the marker-bearing candidate before the whole batch is admitted.
-    match config.retrieval_store.store_batch_with_strategy_until(
-        &entries,
-        policy.retrieval_max_store_bytes(),
-        Some(&strategy),
-        expired,
-    ) {
+    match config
+        .retrieval_store
+        .store_batch_with_entry_strategies_until(
+            &entries,
+            policy.retrieval_max_store_bytes(),
+            |index| Some(prepared.originals[index].producer.strategy()),
+            expired,
+        ) {
         Ok(Some(_)) => Ok(Some((bytes, report))),
         Ok(None) => Err("deadline"),
         Err(_) => Err("store_unavailable"),
