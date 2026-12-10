@@ -176,6 +176,11 @@ instructions. Assistant text, reasoning, media, and tool metadata are not
 eligible as role text. The newest user text remains protected unless the caller
 explicitly clears the adapter's latest-user protection.
 
+The provider observation adapter leaves matched `Read`, `Edit`, `Write`,
+`MultiEdit`, and `NotebookEdit` results inline. If a parallel batch includes
+one of these tools, the adapter keeps the whole batch byte-for-byte after
+mandatory secret redaction.
+
 In Chat Completions, tool results must match the preceding assistant's call
 IDs exactly and in order. An incomplete batch, duplicate ID, or result with
 no matching call is left unchanged by the observation adapter. Results can

@@ -12,6 +12,7 @@
 //! - the caller selected an explicit wire format, not a `messages`/`system` shape guess;
 //! - the selected content is a tool-result text span, or a Gemini function response object.
 //!   The latter is only minified, never folded or converted to a string;
+//! - the matched tool is not a protected file tool (Read, Edit, Write, MultiEdit, NotebookEdit);
 //! - the string (or an eligible framed MCP text block) parses as a JSON object or array
 //!   without duplicate keys, or it is a recognized Chat tool build log;
 //! - it clears the caller's [`ObservationPolicy::min_content_tokens`] threshold, so a two-field
@@ -74,12 +75,12 @@ mod wire;
 
 /// The canonical OpenAI Chat Completions route.
 pub const CHAT_COMPLETIONS_ROUTE: &str = "/v1/chat/completions";
-pub const OBSERVATION_POLICY_REVISION: &str = "1.1";
+pub const OBSERVATION_POLICY_REVISION: &str = "1.2";
 
 /// The revision of the adapter's unit eligibility and verification rules.
 pub fn observation_policy_revision(format: AdapterFormat) -> &'static str {
     if format == AdapterFormat::OpenAiChat {
-        "1.2"
+        "1.3"
     } else {
         OBSERVATION_POLICY_REVISION
     }
@@ -599,7 +600,11 @@ impl<'a> RawChat<'a> {
             )?;
             if let Some(calls) = calls {
                 wire::array(calls, expired, |call| {
-                    wire::object(call, ["id"], expired).map(|_| ())
+                    let [_, function] = wire::object(call, ["id", "function"], expired)?;
+                    if let Some(function) = function {
+                        wire::object(function, ["name"], expired)?;
+                    }
+                    Some(())
                 })?;
             }
             Some(RawMessage { content })
@@ -620,9 +625,17 @@ struct RawBlock<'a> {
 impl<'a> RawBlock<'a> {
     fn read_array(input: &'a str, expired: &dyn Fn() -> bool) -> Option<Vec<Self>> {
         wire::array(input, expired, |block| {
-            let [_, _, _, _, content, text] = wire::object(
+            let [_, _, _, _, _, content, text] = wire::object(
                 block,
-                ["type", "id", "tool_use_id", "is_error", "content", "text"],
+                [
+                    "type",
+                    "id",
+                    "name",
+                    "tool_use_id",
+                    "is_error",
+                    "content",
+                    "text",
+                ],
                 expired,
             )?;
             Some(Self { content, text })
@@ -2062,6 +2075,13 @@ struct ChatEligibility<'a> {
     guard_numbers: bool,
 }
 
+fn is_protected_file_tool(tool: Option<&str>) -> bool {
+    matches!(
+        tool,
+        Some("Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit")
+    )
+}
+
 /// Collects the eligible OpenAI Chat results.
 ///
 /// A parallel group is all-or-nothing: consecutive tool results answering the same assistant
@@ -2103,6 +2123,7 @@ fn eligible_results<'a>(
             calls.len() == group.len()
                 && calls.iter().zip(group).all(|(call, result)| {
                     !expired()
+                        && !is_protected_file_tool(call["function"]["name"].as_str())
                         && call["id"].as_str().is_some_and(|id| {
                             !id.is_empty()
                                 && ids.insert(id)
@@ -2248,7 +2269,8 @@ fn anthropic_group<'a>(
     let mut ids = HashMap::new();
     for call in calls.iter().filter(|block| block["type"] == "tool_use") {
         let id = call["id"].as_str().filter(|id| !id.is_empty())?;
-        if expired() || ids.insert(id, call["name"].as_str()).is_some() {
+        let name = call["name"].as_str();
+        if expired() || is_protected_file_tool(name) || ids.insert(id, name).is_some() {
             return None;
         }
     }
@@ -3769,6 +3791,27 @@ mod tests {
     }
 
     #[test]
+    fn protected_file_tools_keep_gemini_response_objects_inline() {
+        let request = r#"{"contents":[
+            {"role":"model","parts":[{"functionCall":{"name":"queue","id":"a","args":{}}}]},
+            {"role":"user","parts":[{"functionResponse":{"name":"queue","id":"a",
+                  "response":{ "output": { "path": "src/main.rs", "contents": "fn main() {}" } }}}]}
+        ]}"#;
+        let run = |wire: &str| {
+            compress_observations(
+                AdapterFormat::GeminiGenerateContent,
+                wire.as_bytes(),
+                &enabled(),
+                &compression_policy(),
+            )
+            .unwrap()
+        };
+        assert_eq!(run(request).compressed_results, 1);
+        let protected = request.replace("queue", "Read");
+        assert!(run(&protected).bytes == protected.as_bytes());
+    }
+
+    #[test]
     fn gemini_observation_rejects_mixed_parts_and_honors_token_target() {
         let body = r#"{"contents":[
             {"role":"model","parts":[{"functionCall":{"name":"queue"}}]},
@@ -4809,6 +4852,82 @@ mod tests {
         assert!(
             crate::verify_shape_parity(AdapterFormat::OpenAiChat, &payload, &outcome.bytes).is_ok()
         );
+    }
+
+    #[test]
+    fn protected_file_tools_keep_parallel_chat_results_byte_identical() {
+        let contents = vec![
+            serde_json::to_string_pretty(&json!({
+                "path": "src/main.rs",
+                "contents": "fn main() {\n    println!(\"hello\");\n}"
+            }))
+            .unwrap(),
+            shrinkable_result(),
+        ];
+        let mut payload = chat_with_results(contents);
+        payload["messages"][1]["tool_calls"][0]["function"]["arguments"] =
+            json!(r#"{"file_path":"src/main.rs"}"#);
+        assert_eq!(run(&payload).compressed_results, 2, "control must shrink");
+        for tool in ["Read", "Edit", "Write", "MultiEdit", "NotebookEdit"] {
+            payload["messages"][1]["tool_calls"][0]["function"]["name"] = json!(tool);
+            assert!(
+                run(&payload).bytes == payload.to_string().as_bytes(),
+                "{tool} must keep the whole parallel batch inline"
+            );
+        }
+    }
+
+    #[test]
+    fn protected_file_tools_keep_ambiguous_chat_names_inline() {
+        let wire = chat_with_results(vec![shrinkable_result()]).to_string();
+        let ambiguous = wire.replace(
+            r#""name":"queue_status""#,
+            r#""name":"Read","na\u006de":"queue_status""#,
+        );
+        let output = compress_observations(
+            AdapterFormat::OpenAiChat,
+            ambiguous.as_bytes(),
+            &enabled(),
+            &compression_policy(),
+        )
+        .unwrap();
+        assert!(
+            output.bytes == ambiguous.as_bytes(),
+            "a duplicate function name cannot override the protected name"
+        );
+    }
+
+    #[test]
+    fn protected_file_tools_keep_responses_and_anthropic_batches_inline() {
+        let first = shrinkable_result();
+        let second = first.replace("queue.status", "queue.details");
+        let responses = json!({
+            "model": "gpt-4",
+            "input": [
+                {"type":"function_call","call_id":"a","name":"queue","arguments":"{}"},
+                {"type":"function_call","call_id":"b","name":"queue","arguments":"{}"},
+                {"type":"function_call_output","call_id":"a","output":first},
+                {"type":"function_call_output","call_id":"b","output":second}
+            ]
+        });
+        for (format, value, path) in [
+            (AdapterFormat::OpenAiResponses, responses, "/input/0/name"),
+            (
+                AdapterFormat::AnthropicMessages,
+                anthropic_with_results(&first, &second),
+                "/messages/1/content/1/name",
+            ),
+        ] {
+            let run = |wire: &str| {
+                compress_observations(format, wire.as_bytes(), &enabled(), &compression_policy())
+                    .unwrap()
+            };
+            assert_eq!(run(&value.to_string()).compressed_results, 2, "{format:?}");
+            let mut protected = value;
+            *protected.pointer_mut(path).unwrap() = json!("Read");
+            let wire = protected.to_string();
+            assert!(run(&wire).bytes == wire.as_bytes(), "{format:?}");
+        }
     }
 
     #[test]

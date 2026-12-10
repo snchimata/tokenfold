@@ -1,8 +1,8 @@
 //! Explicit Responses and GenerateContent selectors. Selection is independent of proxy routing.
 
 use super::{
-    Eligible, ObservationPolicy, RawBlock, is_eligible, is_eligible_result, result_text_parts,
-    roles::Selection, wire,
+    Eligible, ObservationPolicy, RawBlock, is_eligible, is_eligible_result, is_protected_file_tool,
+    result_text_parts, roles::Selection, wire,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -189,7 +189,8 @@ fn response_item_units<'a>(
     expired: &dyn Fn() -> bool,
     guard_numbers: bool,
 ) -> Option<Vec<Eligible<'a>>> {
-    if !item["status"].is_null() && item["status"] != "completed" {
+    if is_protected_file_tool(tool) || (!item["status"].is_null() && item["status"] != "completed")
+    {
         return None;
     }
     let output = &item["output"];
@@ -560,7 +561,9 @@ pub(super) fn gemini_units<'a>(
     {
         return Vec::new();
     }
-    gemini_latest_exchange(baseline, payload, policy, skip, expired).unwrap_or_default()
+    gemini_latest_exchange(baseline, payload, policy, skip, expired)
+        .filter(|units| !units.iter().any(|unit| is_protected_file_tool(unit.tool)))
+        .unwrap_or_default()
 }
 
 fn gemini_latest_exchange<'a>(
@@ -645,14 +648,14 @@ pub(super) fn gemini_result_contents(body: &[u8], expired: &dyn Fn() -> bool) ->
     let Ok(body) = std::str::from_utf8(body) else {
         return Vec::new();
     };
-    gemini_units(
+    gemini_latest_exchange(
         &baseline,
         body,
         &ObservationPolicy::default(),
-        0,
         &|_| false,
         expired,
     )
+    .unwrap_or_default()
     .into_iter()
     .map(|unit| unit.wire.to_owned())
     .collect()

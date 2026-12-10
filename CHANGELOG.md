@@ -105,6 +105,8 @@
   with the same content labels as `tokenfold detect`.
 - Leave orphaned or ambiguously linked Chat tool results unchanged. The
   observation adapter rewrites only complete, ordered call/result batches.
+- Keep matched `Read`, `Edit`, `Write`, `MultiEdit`, and `NotebookEdit`
+  results and their parallel batches unchanged after mandatory secret redaction.
 - Add an offline, bounded `benchmarks/run --seed N` smoke report with exact
   token counts, latency percentiles, and separate allocator measurements.
 - Preserve non-UTF-8 bytes outside secret masks in text and command output.

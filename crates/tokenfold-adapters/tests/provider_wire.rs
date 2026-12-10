@@ -732,16 +732,14 @@ fn reversible_request_requires_an_available_app_tool() {
 #[test]
 fn irreversible_request_prunes_only_the_proven_tool_span_without_retrieval() {
     let rows = reversible_rows();
+    let options =
+        json!({"fidelity":"lossy","allow_unrecoverable":true,"policy":{"keep_ratio":0.4}});
     for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
         .into_iter()
         .zip(&FIXTURES)
     {
         let body = fixture.render("queue-1", "queue-1", &fixture.wire(&rows.to_string()));
-        let reply = native_request(
-            protocol,
-            &body,
-            json!({"fidelity":"lossy","allow_unrecoverable":true,"policy":{"keep_ratio":0.4}}),
-        );
+        let reply = native_request(protocol, &body, options.clone());
         let output = reply["output"].as_str().unwrap();
         let parsed: Value = serde_json::from_str(output).unwrap();
         let text = parsed.pointer(fixture.unit_path).unwrap().as_str().unwrap();
@@ -760,6 +758,18 @@ fn irreversible_request_prunes_only_the_proven_tool_span_without_retrieval() {
         assert!(reply["receipt"]["retrieval"].is_null());
         assert_eq!(reply["receipt"]["units"][0]["fidelity"], "lossy");
         assert_eq!(reply["receipt"]["quality"]["gate_passed"], false);
+
+        let read = body
+            .replacen(r#""name":"queue""#, r#""name":"Read""#, 1)
+            .replace(r#"\"z\": 1e+02"#, r#"\"file_path\": \"src/main.rs\""#)
+            .replace(r#""z": 1e+02"#, r#""file_path": "src/main.rs""#);
+        let protected = native_request(protocol, &read, options.clone());
+        assert_eq!(
+            protected["output"].as_str(),
+            Some(read.as_str()),
+            "{protocol}"
+        );
+        assert!(protected["receipt"]["retrieval"].is_null(), "{protocol}");
     }
 }
 
