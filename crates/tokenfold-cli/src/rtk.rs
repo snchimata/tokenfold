@@ -13,6 +13,7 @@
 //! effects).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tokenfold_core::TokenFoldError;
@@ -198,16 +199,26 @@ fn file_tee_confirmed(path: &Path) -> bool {
 /// Creates a fresh, per-run, owner-only directory for RTK's raw tee. Deleted after ingestion by
 /// [`CaptureDir`]'s `Drop`.
 fn make_capture_dir() -> Result<PathBuf, TokenFoldError> {
-    let dir =
-        std::env::temp_dir().join(format!("tokenfold-rtk-{}-{}", std::process::id(), nanos()));
-    std::fs::create_dir(&dir)?;
+    make_capture_dir_at(nanos())
+}
+
+fn make_capture_dir_at(stamp: u128) -> Result<PathBuf, TokenFoldError> {
+    // Parallel captures can share a timestamp on clocks with coarser precision.
+    static NEXT_CAPTURE: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT_CAPTURE.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "tokenfold-rtk-{}-{stamp}-{sequence}",
+        std::process::id()
+    ));
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
     }
     // ponytail: Windows relies on the per-user temp dir's default ACL rather than an explicit
     // 0700; tighten with a SetNamedSecurityInfo call only if a shared-temp threat model demands.
+    #[cfg(not(unix))]
+    std::fs::create_dir(&dir)?;
     Ok(dir)
 }
 
@@ -455,5 +466,21 @@ mod tests {
             let _g = CaptureDir(dir.clone());
         }
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn capture_dirs_are_distinct_at_the_same_clock_tick() {
+        let stamp = nanos();
+        let first = CaptureDir(make_capture_dir_at(stamp).unwrap());
+        let second = CaptureDir(make_capture_dir_at(stamp).unwrap());
+        assert_ne!(first.0, second.0);
+        #[cfg(unix)]
+        for dir in [&first.0, &second.0] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(dir).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
     }
 }
