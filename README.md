@@ -884,7 +884,9 @@ In the original benchmark on the bundled 40-event feed:
 
 The planted `503` with `success: false` and `retries: 7` survived every shown
 setting. Current pruning keeps recognized error rows inline even when there is
-no budget for optional rows. Long rows
+no budget for optional rows. Among optional rows with equal query relevance,
+the first row of a sustained numeric shift ranks ahead of isolated outliers.
+Long rows
 amortize marker overhead further: the 100-result showcase reaches **96.3% fewer tokens**
 (`--keep-ratio 0.02`, `examples/max_showcase.json`; see
 [`tests/fixtures/readme_metrics.json`](tests/fixtures/readme_metrics.json)).

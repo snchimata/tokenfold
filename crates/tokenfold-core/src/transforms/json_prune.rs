@@ -9,8 +9,8 @@
 //!
 //! - **Mandatory retention**: typed structural failures stay inline regardless of budget. Explicit
 //!   preserve paths and the regex audit can independently keep whole arrays intact.
-//! - **Per-item rank for optional rows**: opt-in BM25 relevance > per-array-field
-//!   median-absolute-deviation numeric outlier > edge position > original index.
+//! - **Per-item rank for optional rows**: opt-in BM25 relevance > sustained numeric change
+//!   point > per-array-field median-absolute-deviation outlier > edge position > original index.
 //!   Compared lexicographically, with no weighted sum.
 //! - **Diversity as a separate allocator step**: candidates are grouped by a coarse structural
 //!   fingerprint and walked round-robin across groups (in each group's own static-rank order),
@@ -39,7 +39,7 @@ use crate::retrieval_store::hex_sha256;
 use crate::token_estimator::TokenEstimator;
 
 pub const TRANSFORM_ID: &str = "json_prune";
-pub const TRANSFORM_VERSION: &str = "1.1.0";
+pub const TRANSFORM_VERSION: &str = "1.2.0";
 
 /// Bounded regexes over decoded JSON keys or scalar values, never encoded wire fragments.
 #[derive(Clone)]
@@ -389,6 +389,7 @@ pub(crate) fn prune_with_counts(
                 marker_bytes,
                 rank: RankKey {
                     query_score: query_scores.map_or(0.0, |scores| scores[array_idx][item_idx]),
+                    change_point: is_numeric_change_point(&array.items, item_idx),
                     outlier_score: numeric_outlier_score(item, &stats),
                     edge_bonus: item_idx == 0 || item_idx + 1 == n,
                 },
@@ -619,6 +620,7 @@ pub(crate) fn prune_with_counts(
 
 struct RankKey {
     query_score: f64,
+    change_point: bool,
     outlier_score: f64,
     edge_bonus: bool,
 }
@@ -630,6 +632,7 @@ impl RankKey {
     fn cmp(&self, other: &RankKey) -> Ordering {
         self.query_score
             .total_cmp(&other.query_score)
+            .then_with(|| self.change_point.cmp(&other.change_point))
             .then_with(|| {
                 self.outlier_score
                     .partial_cmp(&other.outlier_score)
@@ -1016,6 +1019,46 @@ fn numeric_outlier_score(item: &Value, stats: &BTreeMap<String, FieldStats>) -> 
             })
             .fold(0.0, f64::max),
         _ => 0.0,
+    }
+}
+
+fn is_numeric_change_point(items: &[Value], index: usize) -> bool {
+    const WINDOW: usize = 3;
+    let Some(start) = index.checked_sub(WINDOW) else {
+        return false;
+    };
+    let Some(window) = items.get(start..index + WINDOW) else {
+        return false;
+    };
+    let (before, after) = window.split_at(WINDOW);
+    let sustained_shift = |field: Option<&str>, new: f64| {
+        let sample = |row: &Value| field.map_or(Some(row), |key| row.get(key))?.as_f64();
+        let Some(old) = sample(&before[WINDOW - 1]) else {
+            return false;
+        };
+        let jump = (new - old).abs();
+        if jump == 0.0 || !jump.is_finite() {
+            return false;
+        }
+        // Support on both sides avoids rewarding a singleton spike or a uniform trend.
+        let drift = jump / 4.0;
+        before[..WINDOW - 1]
+            .iter()
+            .all(|row| sample(row).is_some_and(|value| (value - old).abs() <= drift))
+            && after[1..]
+                .iter()
+                .all(|row| sample(row).is_some_and(|value| (value - new).abs() <= drift))
+    };
+    match &after[0] {
+        Value::Number(value) => value
+            .as_f64()
+            .is_some_and(|value| sustained_shift(None, value)),
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            value
+                .as_f64()
+                .is_some_and(|value| sustained_shift(Some(key), value))
+        }),
+        _ => false,
     }
 }
 
@@ -1766,6 +1809,62 @@ mod tests {
             a.dropped.iter().map(|d| &d.hash).collect::<Vec<_>>(),
             b.dropped.iter().map(|d| &d.hash).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn change_point_requires_contiguous_support_on_both_sides() {
+        for (rows, expected) in [
+            (serde_json::json!([10, 11, 10, 30, 29, 31]), true),
+            (serde_json::json!([30, 29, 31, 10, 10, 11]), true),
+            (serde_json::json!([10, 10, 10, 30, 10, 10]), false),
+            (serde_json::json!([10, 11, 12, 13, 14, 15]), false),
+            (
+                serde_json::json!([{"ms":10}, {}, {"ms":10}, {"ms":30}, {"ms":30}, {"ms":30}]),
+                false,
+            ),
+        ] {
+            let items = rows.as_array().unwrap();
+            assert_eq!(is_numeric_change_point(items, 3), expected, "{rows}");
+            assert!(!is_numeric_change_point(items, 2));
+            assert!(!is_numeric_change_point(items, 4));
+        }
+    }
+
+    #[test]
+    fn a_tight_pruning_budget_keeps_the_start_of_a_sustained_numeric_shift() {
+        let p = padding();
+        let rows: Vec<_> = (0..12)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("{i:02}"),
+                    "latency_ms": if i < 6 { 100 } else { 200 },
+                    "note": if i == 3 { "urgent" } else { "steady" },
+                    "pad": p,
+                })
+            })
+            .collect();
+        let input = serde_json::to_vec(&serde_json::json!({"items":rows})).unwrap();
+        let query = PruningQuery::new("urgent").unwrap();
+        for remove in [false, true] {
+            // With one slot, an explicit query still outranks the detected boundary.
+            for (mut ranking, expected) in [(None, "06"), (Some(QueryRanking::new(&query)), "03")] {
+                let PruneAttempt::Selected(outcome, false) = prune_with_counts(
+                    &input,
+                    &opts(0.1),
+                    0,
+                    remove,
+                    ranking.as_mut(),
+                    None,
+                    PruneCounter::Unbounded(&ByteHeuristicEstimator),
+                )
+                .unwrap() else {
+                    panic!("expected a pruning proposal with remove={remove}");
+                };
+                let output = outcome.json["items"].as_array().unwrap();
+                let retained: Vec<_> = output.iter().filter_map(|row| row["id"].as_str()).collect();
+                assert_eq!(retained, [expected], "remove={remove}");
+            }
+        }
     }
 
     #[test]

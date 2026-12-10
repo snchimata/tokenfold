@@ -23,6 +23,8 @@
   a named profile, but not over a request's explicit ratio.
 - Count only this run's committed pruning references in receipts, not markers already
   present in the input. Previews report proposed drops without claiming evidence.
+- In opt-in JSON pruning, prioritize the first row of a sustained numeric shift over
+  isolated outliers within the same query rank. Error rows remain protected.
 - Reject byte- or token-growing wrap rewrites before Core compression, including RTK
   rewrites when a complete original capture is available.
 - Refuse explicit TOON compression when it would exceed the input's byte size or
