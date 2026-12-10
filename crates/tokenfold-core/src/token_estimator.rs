@@ -65,6 +65,19 @@ pub trait TokenEstimator {
         units.iter().map(|unit| self.count_bytes(unit)).collect()
     }
 
+    /// The deadline-aware form keeps the estimator's cooperative count behavior.
+    #[doc(hidden)]
+    fn count_json_units_until(
+        &self,
+        units: &[&[u8]],
+        expired: &mut dyn FnMut() -> bool,
+    ) -> Option<Vec<usize>> {
+        units
+            .iter()
+            .map(|unit| self.count_bytes_until(unit, expired).filter(|_| !expired()))
+            .collect()
+    }
+
     /// Count the replacement on the same basis. The supplied baseline must be this estimator's
     /// count of `before`. Estimators without proven independent cuts recount in full.
     #[doc(hidden)]
@@ -80,6 +93,16 @@ pub trait TokenEstimator {
     /// Return the exact replacement delta without a full baseline, when cuts are provable.
     #[doc(hidden)]
     fn count_replacement_delta(&self, _before: &[u8], _after: &[u8]) -> Option<i64> {
+        None
+    }
+
+    #[doc(hidden)]
+    fn count_replacement_delta_until(
+        &self,
+        _before: &[u8],
+        _after: &[u8],
+        _expired: &mut dyn FnMut() -> bool,
+    ) -> Option<i64> {
         None
     }
 
@@ -172,6 +195,14 @@ pub fn for_request_model(
             self.encoder().count_json_units(units)
         }
 
+        fn count_json_units_until(
+            &self,
+            units: &[&[u8]],
+            expired: &mut dyn FnMut() -> bool,
+        ) -> Option<Vec<usize>> {
+            self.encoder().count_json_units_until(units, expired)
+        }
+
         fn count_bytes_after_replacement(
             &self,
             before: &[u8],
@@ -184,6 +215,16 @@ pub fn for_request_model(
 
         fn count_replacement_delta(&self, before: &[u8], after: &[u8]) -> Option<i64> {
             self.encoder().count_replacement_delta(before, after)
+        }
+
+        fn count_replacement_delta_until(
+            &self,
+            before: &[u8],
+            after: &[u8],
+            expired: &mut dyn FnMut() -> bool,
+        ) -> Option<i64> {
+            self.encoder()
+                .count_replacement_delta_until(before, after, expired)
         }
 
         fn count_bytes_until(
@@ -407,33 +448,87 @@ fn json_parts(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 #[cfg(feature = "tiktoken")]
-fn replacement_middles<'a>(before: &'a [u8], after: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+fn replacement_middles<'a>(
+    before: &'a [u8],
+    after: &'a [u8],
+    expired: &mut (impl FnMut() -> bool + ?Sized),
+) -> Option<(&'a [u8], &'a [u8])> {
     if after.len() < 4096 {
         return None;
     }
     // Both bytes on each cut must be common, not just the byte on the unchanged side.
-    let prefix = before.iter().zip(after).take_while(|(a, b)| a == b).count();
-    let start = (1..prefix)
-        .rev()
-        .find(|&i| exact_split(before[i - 1], before[i]))
-        .unwrap_or(0);
-    let suffix = before[prefix..]
-        .iter()
-        .rev()
-        .zip(after[prefix..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let tail = (1..suffix)
-        .rev()
-        .find(|&len| {
-            let cut = before.len() - len;
-            exact_split(before[cut - 1], before[cut])
-        })
-        .unwrap_or(0);
+    let prefix = scan_until(before.iter().zip(after), |(a, b)| a != b, expired)?;
+    let start = prefix.saturating_sub(1)
+        - scan_until(
+            (1..prefix).rev(),
+            |i| exact_split(before[i - 1], before[i]),
+            expired,
+        )?;
+    let suffix = scan_until(
+        before[prefix..]
+            .iter()
+            .rev()
+            .zip(after[prefix..].iter().rev()),
+        |(a, b)| a != b,
+        expired,
+    )?;
+    let tail = suffix.saturating_sub(1)
+        - scan_until(
+            (1..suffix).rev(),
+            |len| {
+                let cut = before.len() - len;
+                exact_split(before[cut - 1], before[cut])
+            },
+            expired,
+        )?;
     let old_middle = &before[start..before.len() - tail];
     let new_middle = &after[start..after.len() - tail];
     (old_middle.len().saturating_add(new_middle.len()) < after.len())
         .then_some((old_middle, new_middle))
+}
+
+#[cfg(feature = "tiktoken")]
+fn scan_until<T>(
+    values: impl Iterator<Item = T>,
+    mut stop: impl FnMut(T) -> bool,
+    expired: &mut (impl FnMut() -> bool + ?Sized),
+) -> Option<usize> {
+    let mut skipped = 0usize;
+    for value in values {
+        if skipped.is_multiple_of(4096) && expired() {
+            return None;
+        }
+        if stop(value) {
+            break;
+        }
+        skipped += 1;
+    }
+    Some(skipped)
+}
+
+#[cfg(feature = "tiktoken")]
+fn count_bounded_chunks<'a>(
+    mut bytes: &'a [u8],
+    expired: &mut dyn FnMut() -> bool,
+    mut count: impl FnMut(&'a [u8]) -> usize,
+) -> Option<usize> {
+    let mut tokens = 0;
+    const CHUNK_BYTES: usize = 512;
+    while bytes.len() > CHUNK_BYTES {
+        if expired() {
+            return None;
+        }
+        let end = (1..=CHUNK_BYTES)
+            .rev()
+            .find(|&i| exact_split(bytes[i - 1], bytes[i]))?;
+        tokens += count(&bytes[..end]);
+        bytes = &bytes[end..];
+    }
+    if expired() {
+        return None;
+    }
+    tokens += count(bytes);
+    (!expired()).then_some(tokens)
 }
 
 #[cfg(feature = "tiktoken")]
@@ -464,13 +559,32 @@ impl TokenEstimator for TiktokenEstimator {
             .collect()
     }
 
+    fn count_json_units_until(
+        &self,
+        units: &[&[u8]],
+        expired: &mut dyn FnMut() -> bool,
+    ) -> Option<Vec<usize>> {
+        let mut cache = std::collections::HashMap::new();
+        units
+            .iter()
+            .map(|unit| {
+                count_bounded_chunks(unit, expired, |chunk| {
+                    json_parts(chunk)
+                        .map(|part| self.count_cached_part(part, &mut cache))
+                        .sum()
+                })
+            })
+            .collect()
+    }
+
     fn count_bytes_after_replacement(
         &self,
         before: &[u8],
         after: &[u8],
         original_tokens: usize,
     ) -> usize {
-        let Some((old_middle, new_middle)) = replacement_middles(before, after) else {
+        let Some((old_middle, new_middle)) = replacement_middles(before, after, &mut || false)
+        else {
             return self.count_bytes(after);
         };
 
@@ -481,32 +595,24 @@ impl TokenEstimator for TiktokenEstimator {
     }
 
     fn count_replacement_delta(&self, before: &[u8], after: &[u8]) -> Option<i64> {
-        let (old_middle, new_middle) = replacement_middles(before, after)?;
+        let (old_middle, new_middle) = replacement_middles(before, after, &mut || false)?;
         Some(self.count_bytes(new_middle) as i64 - self.count_bytes(old_middle) as i64)
     }
 
-    fn count_bytes_until(
+    fn count_replacement_delta_until(
         &self,
-        mut bytes: &[u8],
+        before: &[u8],
+        after: &[u8],
         expired: &mut dyn FnMut() -> bool,
-    ) -> Option<usize> {
-        let mut tokens = 0;
-        const CHUNK_BYTES: usize = 512;
-        while bytes.len() > CHUNK_BYTES {
-            if expired() {
-                return None;
-            }
-            let end = (1..=CHUNK_BYTES)
-                .rev()
-                .find(|&i| exact_split(bytes[i - 1], bytes[i]))?;
-            tokens += self.count_bytes(&bytes[..end]);
-            bytes = &bytes[end..];
-        }
-        if expired() {
-            return None;
-        }
-        tokens += self.count_bytes(bytes);
-        (!expired()).then_some(tokens)
+    ) -> Option<i64> {
+        let (old_middle, new_middle) = replacement_middles(before, after, expired)?;
+        let old = self.count_bytes_until(old_middle, expired)?;
+        let new = self.count_bytes_until(new_middle, expired)?;
+        Some(new as i64 - old as i64)
+    }
+
+    fn count_bytes_until(&self, bytes: &[u8], expired: &mut dyn FnMut() -> bool) -> Option<usize> {
+        count_bounded_chunks(bytes, expired, |chunk| self.count_bytes(chunk))
     }
 }
 
@@ -558,6 +664,31 @@ mod tests {
                 "{}",
                 estimator.model
             );
+            // A long unit without a cut still prevents bounded publication.
+            assert_eq!(estimator.count_json_units_until(&refs, &mut || false), None);
+            let supported: Vec<_> = refs
+                .iter()
+                .copied()
+                .filter(|row| row.len() <= 512)
+                .collect();
+            assert_eq!(
+                estimator.count_json_units_until(&supported, &mut || false),
+                Some(
+                    supported
+                        .iter()
+                        .map(|row| estimator.count_uncached(row))
+                        .collect()
+                )
+            );
+            let mut polls = 0;
+            assert_eq!(
+                estimator.count_json_units_until(&supported, &mut || {
+                    polls += 1;
+                    polls >= 5
+                }),
+                None,
+                "no partial vector should survive cancellation"
+            );
         }
     }
 
@@ -601,6 +732,19 @@ mod tests {
                     estimator.count_replacement_delta(before, after),
                     (index != 3).then_some(expected as i64 - original as i64),
                     "{encoding}, replacement case {index}"
+                );
+                assert_eq!(
+                    estimator.count_replacement_delta_until(before, after, &mut || false),
+                    (index != 3).then_some(expected as i64 - original as i64),
+                    "{encoding}, bounded replacement case {index}"
+                );
+                let mut polls = 0;
+                assert_eq!(
+                    estimator.count_replacement_delta_until(before, after, &mut || {
+                        polls += 1;
+                        polls >= 3
+                    }),
+                    None
                 );
             }
         }

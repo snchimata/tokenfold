@@ -1648,9 +1648,9 @@ fn apply_lossy_reduction(
     let min_items = policy.thresholds.min_items;
     let mut query = policy.pruning_query.as_ref().map(QueryRanking::new);
     let mut select = |options: &transforms::json_prune::LossyOptions| {
-        let mut timed_count = count;
+        let mut expired = || deadline.expired();
         let counter = if deadline.clock.is_some() {
-            PruneCounter::Bounded(&mut timed_count)
+            PruneCounter::Bounded(estimator, &mut expired)
         } else {
             PruneCounter::Unbounded(estimator)
         };

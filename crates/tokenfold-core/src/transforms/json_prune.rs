@@ -196,7 +196,7 @@ fn prune_with_min_items(
 
 pub(crate) enum PruneCounter<'a> {
     Unbounded(&'a dyn TokenEstimator),
-    Bounded(&'a mut dyn FnMut(&[u8]) -> Option<usize>),
+    Bounded(&'a dyn TokenEstimator, &'a mut dyn FnMut() -> bool),
 }
 
 impl PruneCounter<'_> {
@@ -208,22 +208,20 @@ impl PruneCounter<'_> {
                 }
                 None => estimator.count_bytes(bytes),
             }),
-            Self::Bounded(count) => count(bytes),
+            Self::Bounded(estimator, expired) => estimator
+                .count_bytes_until(bytes, *expired)
+                .filter(|_| !expired()),
         }
     }
 
     fn units(&mut self, units: &[&[u8]]) -> Option<Vec<i64>> {
-        match self {
-            Self::Unbounded(estimator) => {
-                let counts = estimator.count_json_units(units);
-                (counts.len() == units.len())
-                    .then(|| counts.into_iter().map(|n| n as i64).collect())
-            }
-            Self::Bounded(count) => units
-                .iter()
-                .map(|unit| count(unit).map(|n| n as i64))
-                .collect(),
-        }
+        let counts = match self {
+            Self::Unbounded(estimator) => estimator.count_json_units(units),
+            Self::Bounded(estimator, expired) => estimator
+                .count_json_units_until(units, *expired)
+                .filter(|_| !expired())?,
+        };
+        (counts.len() == units.len()).then(|| counts.into_iter().map(|n| n as i64).collect())
     }
 
     fn delta(
@@ -232,9 +230,13 @@ impl PruneCounter<'_> {
         after: &[u8],
         baseline: &mut Option<usize>,
     ) -> Option<(i64, Option<usize>)> {
-        if let Self::Unbounded(estimator) = self
-            && let Some(delta) = estimator.count_replacement_delta(before, after)
-        {
+        let localized = match self {
+            Self::Unbounded(estimator) => estimator.count_replacement_delta(before, after),
+            Self::Bounded(estimator, expired) => estimator
+                .count_replacement_delta_until(before, after, *expired)
+                .filter(|_| !expired()),
+        };
+        if let Some(delta) = localized {
             return Some((delta, None));
         }
         let without = if let Some(tokens) = *baseline {
@@ -1146,6 +1148,18 @@ mod tests {
     use super::*;
     use crate::token_estimator::ByteHeuristicEstimator;
 
+    struct ObserveCount<F>(F);
+
+    impl<F: Fn(&[u8]) -> usize> TokenEstimator for ObserveCount<F> {
+        fn info(&self) -> crate::report::EstimatorInfo {
+            ByteHeuristicEstimator.info()
+        }
+
+        fn count_bytes(&self, bytes: &[u8]) -> usize {
+            (self.0)(bytes)
+        }
+    }
+
     fn opts(ratio: f64) -> LossyOptions {
         LossyOptions {
             preserve_paths: Vec::new(),
@@ -1499,6 +1513,18 @@ mod tests {
     #[test]
     #[ignore = "manual release-mode C13 selector latency qualification"]
     fn thousand_row_pruning_latency_with_exact_tokens() {
+        measure_thousand_row_selector(false);
+    }
+
+    #[cfg(feature = "tiktoken")]
+    #[test]
+    #[ignore = "manual release-mode C13 cooperative selector latency qualification"]
+    fn thousand_row_pruning_latency_with_cooperative_counts() {
+        measure_thousand_row_selector(true);
+    }
+
+    #[cfg(feature = "tiktoken")]
+    fn measure_thousand_row_selector(bounded: bool) {
         use std::time::{Duration, Instant};
 
         let estimator = crate::token_estimator::TiktokenEstimator::o200k_base().unwrap();
@@ -1508,16 +1534,16 @@ mod tests {
         let mut slowest = Duration::ZERO;
         for remove in [false, true] {
             let select = || {
-                let PruneAttempt::Selected(outcome, false) = prune_with_counts(
-                    &input,
-                    &options,
-                    0,
-                    remove,
-                    None,
-                    None,
-                    PruneCounter::Unbounded(&estimator),
-                )
-                .unwrap() else {
+                let started = Instant::now();
+                let mut expired = || started.elapsed() >= Duration::from_secs(2);
+                let counter = if bounded {
+                    PruneCounter::Bounded(&estimator, &mut expired)
+                } else {
+                    PruneCounter::Unbounded(&estimator)
+                };
+                let PruneAttempt::Selected(outcome, false) =
+                    prune_with_counts(&input, &options, 0, remove, None, None, counter).unwrap()
+                else {
                     panic!("expected pruning with remove={remove}");
                 };
                 outcome
@@ -1549,7 +1575,7 @@ mod tests {
             // With nine samples nearest-rank p95 is the maximum.
             let p95 = times[8];
             eprintln!(
-                "C13: remove={remove}, {} bytes, p50={:?}, p95={p95:?}",
+                "C13: bounded={bounded}, remove={remove}, {} bytes, p50={:?}, p95={p95:?}",
                 input.len(),
                 times[4]
             );
@@ -1679,8 +1705,16 @@ mod tests {
             "items": (0..6).map(|i| serde_json::json!({"id": i, "pad": p})).collect::<Vec<_>>(),
         }))
         .unwrap();
-        let mut empty_array_counts = 0;
-        let mut single_row_trials = 0;
+        let empty_array_counts = std::cell::Cell::new(0);
+        let single_row_trials = std::cell::Cell::new(0);
+        let estimator = ObserveCount(|bytes: &[u8]| {
+            if bytes == b"[]" {
+                empty_array_counts.set(empty_array_counts.get() + 1);
+            } else if bytes.starts_with(b"[{") {
+                single_row_trials.set(single_row_trials.get() + 1);
+            }
+            ByteHeuristicEstimator.count_bytes(bytes)
+        });
         let PruneAttempt::Selected(outcome, false) = prune_with_counts(
             &input,
             &opts(0.0),
@@ -1688,21 +1722,14 @@ mod tests {
             true,
             None,
             None,
-            PruneCounter::Bounded(&mut |bytes| {
-                if bytes == b"[]" {
-                    empty_array_counts += 1;
-                } else if bytes.starts_with(b"[{") {
-                    single_row_trials += 1;
-                }
-                Some(ByteHeuristicEstimator.count_bytes(bytes))
-            }),
+            PruneCounter::Bounded(&estimator, &mut || false),
         )
         .unwrap() else {
             panic!("expected all optional rows to be removed");
         };
         assert_eq!(outcome.json["items"], serde_json::json!([]));
-        assert_eq!(single_row_trials, 6);
-        assert_eq!(empty_array_counts, 1);
+        assert_eq!(single_row_trials.get(), 6);
+        assert_eq!(empty_array_counts.get(), 1);
     }
 
     #[test]
@@ -1763,9 +1790,12 @@ mod tests {
                 remove,
                 None,
                 None,
-                PruneCounter::Bounded(&mut |_| {
-                    panic!("error-only input need not evaluate a candidate")
-                }),
+                PruneCounter::Bounded(
+                    &ObserveCount(|_: &[u8]| {
+                        panic!("error-only input need not evaluate a candidate")
+                    }),
+                    &mut || false,
+                ),
             )
             .unwrap();
             assert!(matches!(outcome, PruneAttempt::Unchanged));
