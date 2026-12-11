@@ -1989,7 +1989,9 @@ fn apply_lossy_reduction(
     deadline: &Deadline,
     planned_originals: Option<&mut Vec<transforms::json_prune::DroppedItem>>,
 ) -> Result<(Vec<u8>, usize, TransformReport), TokenFoldError> {
-    use transforms::json_prune::{PruneAttempt, PruneCounter, QueryRanking, prune_with_counts};
+    use transforms::json_prune::{
+        PruneAttempt, PruneCounter, PruneInput, QueryRanking, prune_with_counts,
+    };
 
     let protected_rows = std::cell::Cell::new(false);
     let protection_warnings = || {
@@ -2058,22 +2060,23 @@ fn apply_lossy_reduction(
             ),
         ));
     }
-    if policy.fidelity.is_some()
-        && !safety::parse_unambiguous_json_checked(bytes, || deadline.expired()).is_ok_and(
-            |value| {
-                value.is_some_and(|value| {
-                    safe_to_prune_typed_json(bytes, &value, || deadline.expired())
-                })
-            },
-        )
-    {
-        // Do not prune a document if parsing alone changes number spellings or drops keys.
-        return Ok((
-            bytes.to_vec(),
-            tokens_before,
-            noop(TransformStatus::RolledBack, None),
-        ));
-    }
+    let mut admitted = if policy.fidelity.is_some() {
+        let Some(value) = safety::parse_unambiguous_json_checked(bytes, || deadline.expired())
+            .ok()
+            .flatten()
+            .filter(|value| safe_to_prune_typed_json(bytes, value, || deadline.expired()))
+        else {
+            // Do not prune a document if parsing alone changes number spellings or drops keys.
+            return Ok((
+                bytes.to_vec(),
+                tokens_before,
+                noop(TransformStatus::RolledBack, None),
+            ));
+        };
+        Some(value)
+    } else {
+        None
+    };
 
     let irreversible = policy.fidelity == Some(Fidelity::Lossy);
     let mut options = transforms::json_prune::LossyOptions {
@@ -2091,7 +2094,10 @@ fn apply_lossy_reduction(
             PruneCounter::Unbounded(estimator)
         };
         prune_with_counts(
-            bytes,
+            // Retry from the original source, not the tree consumed by the previous trial.
+            admitted
+                .take()
+                .map_or(PruneInput::Raw(bytes), PruneInput::Admitted),
             options,
             item_limits,
             irreversible,

@@ -228,7 +228,7 @@ fn prune_with_min_items(
 ) -> Result<Option<PruneOutcome>, JsonPruneError> {
     Ok(
         match prune_with_counts(
-            input,
+            PruneInput::Raw(input),
             options,
             (min_items, None),
             false,
@@ -367,8 +367,18 @@ fn decoded_text(value: &Value, out: &mut String) {
     out.push(' ');
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static RAW_PRUNE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) enum PruneInput<'a> {
+    Raw(&'a [u8]),
+    Admitted(Value),
+}
+
 pub(crate) fn prune_with_counts(
-    input: &[u8],
+    input: PruneInput<'_>,
     options: &LossyOptions,
     (min_items, max_items): (usize, Option<usize>),
     remove: bool,
@@ -376,10 +386,18 @@ pub(crate) fn prune_with_counts(
     patterns: Option<&PreservePatterns>,
     mut counter: PruneCounter<'_>,
 ) -> Result<PruneAttempt, JsonPruneError> {
-    if input.is_empty() || (options.ratio >= 1.0 && max_items.is_none()) {
+    if options.ratio >= 1.0 && max_items.is_none() {
         return Ok(PruneAttempt::Unchanged);
     }
-    let value: Value = serde_json::from_slice(input)?;
+    let value = match input {
+        PruneInput::Admitted(value) => value,
+        PruneInput::Raw([]) => return Ok(PruneAttempt::Unchanged),
+        PruneInput::Raw(bytes) => {
+            #[cfg(test)]
+            RAW_PRUNE_PARSES.with(|count| count.set(count.get() + 1));
+            serde_json::from_slice(bytes)?
+        }
+    };
     let min_items = min_items.max(MIN_ARRAY_LEN);
 
     let mut arrays = Vec::new();
@@ -1511,7 +1529,7 @@ mod tests {
         let options = opts(0.0);
         for remove in [false, true] {
             let PruneAttempt::Selected(outcome, false) = prune_with_counts(
-                &input,
+                PruneInput::Raw(&input),
                 &options,
                 (0, None),
                 remove,
@@ -1611,10 +1629,16 @@ mod tests {
                 } else {
                     PruneCounter::Unbounded(&estimator)
                 };
-                let PruneAttempt::Selected(outcome, false) =
-                    prune_with_counts(&input, &options, (0, None), remove, None, None, counter)
-                        .unwrap()
-                else {
+                let PruneAttempt::Selected(outcome, false) = prune_with_counts(
+                    PruneInput::Raw(&input),
+                    &options,
+                    (0, None),
+                    remove,
+                    None,
+                    None,
+                    counter,
+                )
+                .unwrap() else {
                     panic!("expected pruning with remove={remove}");
                 };
                 outcome
@@ -1787,7 +1811,7 @@ mod tests {
             ByteHeuristicEstimator.count_bytes(bytes)
         });
         let PruneAttempt::Selected(outcome, false) = prune_with_counts(
-            &input,
+            PruneInput::Raw(&input),
             &opts(0.0),
             (0, None),
             true,
@@ -1855,7 +1879,7 @@ mod tests {
         let bytes = br#"{"items":[{"failed":true},{"error_count":1},{"status":503}]}"#;
         for remove in [false, true] {
             let outcome = prune_with_counts(
-                bytes,
+                PruneInput::Raw(bytes),
                 &opts(0.0),
                 (0, None),
                 remove,
@@ -1950,7 +1974,7 @@ mod tests {
             // With one slot, an explicit query still outranks the detected boundary.
             for (mut ranking, expected) in [(None, "06"), (Some(QueryRanking::new(&query)), "03")] {
                 let PruneAttempt::Selected(outcome, false) = prune_with_counts(
-                    &input,
+                    PruneInput::Raw(&input),
                     &opts(0.1),
                     (0, None),
                     remove,

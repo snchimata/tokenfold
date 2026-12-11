@@ -2856,6 +2856,47 @@ fn lossy_only_ever_runs_for_generic_json_never_openai_or_anthropic_format() {
 }
 
 #[test]
+fn typed_prune_reuses_the_admitted_tree_without_reparsing() {
+    use transforms::json_prune::RAW_PRUNE_PARSES;
+
+    let note = "東京: a work log with \"quoted\" text and a backslash \\. ".repeat(8);
+    let items: Vec<_> = (0..32)
+        .map(|id| serde_json::json!({"note": note, "reading": 1.25, "id": id, "tag": "é"}))
+        .collect();
+    let bytes =
+        serde_json::to_vec(&serde_json::json!({"z": true, "items": items, "a": false})).unwrap();
+    let run = |fidelity| {
+        let mut builder = CompressionPolicy::builder()
+            .representation(Representation::Json)
+            .disable("json_field_fold")
+            .disable("json_value_dict")
+            .lossy(crate::budget::LossyPath::Heuristic)
+            .lossy_ratio(0.0)
+            .preview(true);
+        if let Some(fidelity) = fidelity {
+            builder = builder.fidelity(fidelity);
+        }
+        let input = CompressionInput::json(bytes.clone());
+        let output =
+            compress_with_estimator(input, &builder.build().unwrap(), &ByteHeuristicEstimator)
+                .unwrap();
+        assert!(output.report.pruning.unwrap().applied);
+        assert!(output.report.retrieval.is_none());
+        output.bytes
+    };
+    RAW_PRUNE_PARSES.set(0);
+    let legacy = run(None);
+    assert_eq!(RAW_PRUNE_PARSES.get(), 1, "legacy reads the raw JSON once");
+    RAW_PRUNE_PARSES.set(0);
+    assert_eq!(
+        run(Some(Fidelity::Reversible)),
+        legacy,
+        "exact preview wire"
+    );
+    assert_eq!(RAW_PRUNE_PARSES.get(), 0, "typed JSON was already parsed");
+}
+
+#[test]
 fn lossy_preview_shows_projected_savings_without_any_real_storage_write() {
     // Regression test: `compress --dry-run`/`inspect` route through `policy.preview = true`.
     // A preview must show accurate projected lossy savings (so it's actually useful as a
