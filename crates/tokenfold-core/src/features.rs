@@ -85,6 +85,8 @@ pub struct FeatureSettings {
     pub tool_exclusions_digest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protect_reads: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protect_recent_turns: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_pruning_digest: Option<String>,
     pub store_originals: bool,
@@ -137,6 +139,7 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
             hex_sha256(&serde_json::to_vec(&policy.excluded_tools).expect("tool names are strings"))
         }),
         protect_reads: (!policy.protect_reads).then_some(false),
+        protect_recent_turns: Some(policy.protect_recent_turns).filter(|&turns| turns != 0),
         tool_pruning_digest: (!policy.tool_pruning.is_empty()).then(|| {
             hex_sha256(
                 &serde_json::to_vec(&policy.tool_pruning).expect("tool limits are serializable"),

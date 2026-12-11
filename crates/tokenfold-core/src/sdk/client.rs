@@ -113,6 +113,12 @@ fn config_defaults(
     if let Some(protect_reads) = tools.protect_reads {
         policy.insert("protect_reads".into(), protect_reads.into());
     }
+    if tools.protect_recent_turns != 0 {
+        policy.insert(
+            "protect_recent_turns".into(),
+            tools.protect_recent_turns.into(),
+        );
+    }
     if !tools.excluded_tools.is_empty() {
         policy.insert(
             "exclude_tools".into(),
@@ -177,6 +183,14 @@ fn merge_defaults(defaults: &mut Map<String, Value>, options: Map<String, Value>
                         && given.get("protect_reads") == Some(&Value::Bool(false))
                     {
                         given.insert("protect_reads".into(), true.into());
+                    }
+                    for key in ["protect_recent_turns", "frozen_prefix_messages"] {
+                        if let (Some(host), Some(request)) = (
+                            default.get(key).and_then(Value::as_u64),
+                            given.get(key).and_then(Value::as_u64),
+                        ) {
+                            given.insert(key.into(), host.max(request).into());
+                        }
                     }
                     if let (Some(Value::Object(host)), Some(Value::Object(request))) =
                         (default.get("tools"), given.get_mut("tools"))
@@ -437,7 +451,8 @@ impl SdkClient {
                         key,
                         "compress_system" | "compress_user_messages" | "reserve_output_tokens"
                     ))
-                    || (!provider && key == "frozen_prefix_messages")
+                    || (!provider
+                        && matches!(key, "frozen_prefix_messages" | "protect_recent_turns"))
             };
             if let Some(Value::Object(policy)) = defaults.get_mut("policy") {
                 policy.retain(|key, _| !inapplicable_policy(key));
@@ -577,6 +592,33 @@ mod tests {
                 .into()
         );
         assert_eq!(parsed.policy.protect_reads, Some(true));
+    }
+
+    #[test]
+    fn callers_cannot_lower_trusted_turn_or_prefix_protection() {
+        let mut defaults =
+            serde_json::json!({"policy":{"protect_recent_turns":3,"frozen_prefix_messages":5}})
+                .as_object()
+                .unwrap()
+                .clone();
+        merge_defaults(
+            &mut defaults,
+            serde_json::json!({"policy":{"protect_recent_turns":0,"frozen_prefix_messages":2}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        assert_eq!(defaults["policy"]["protect_recent_turns"], 3);
+        assert_eq!(defaults["policy"]["frozen_prefix_messages"], 5);
+        merge_defaults(
+            &mut defaults,
+            serde_json::json!({"policy":{"protect_recent_turns":4,"frozen_prefix_messages":6}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        assert_eq!(defaults["policy"]["protect_recent_turns"], 4);
+        assert_eq!(defaults["policy"]["frozen_prefix_messages"], 6);
     }
 
     #[test]

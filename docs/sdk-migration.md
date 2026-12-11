@@ -60,6 +60,15 @@ are ignored there. In Node use `compressSystem`, `compressUserMessages`,
 and `frozenPrefixMessages`. Wrapper preparation continues to touch only
 eligible tool results.
 
+`policy.protect_recent_turns` (`protectRecentTurns` in Node) keeps tool results
+in the newest N user-led turns free of omissions, including omissions that would
+otherwise use retrieval. It defaults to zero. Lossless edits remain available.
+Set it in trusted `[policy]` configuration or per provider request; a request
+can raise but cannot lower the trusted setting. Tool-result-only Anthropic user
+messages do not start a new turn. Independently, a clear leading analysis request
+such as “Please analyze …” or “Audit …” in the latest user text prevents omissions
+across the request. This is a narrow intent check, not a general classifier.
+
 A required budget needs an exact local count of the prepared scope. The SDK
 raises `BudgetError` if it cannot verify that limit; it does not return a payload
 on that error. This is not a provider billing measurement. `mode="observe"`

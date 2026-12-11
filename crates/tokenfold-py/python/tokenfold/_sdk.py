@@ -43,6 +43,7 @@ class Policy(TypedDict, total=False):
     reserve_output_tokens: int
     keep_ratio: float
     frozen_prefix_messages: int
+    protect_recent_turns: int
     exclude_tools: Sequence[str]
     protect_reads: bool
     compress_user_messages: bool

@@ -77,7 +77,8 @@ pub fn run(global: &GlobalFlags, args: ShowArgs) -> Result<i32, TokenFoldError> 
         "config": {"configured": resolved.config_path.is_some(), "source": file_source, "project": project},
         "compression": compression_view(&file, &resolved.effective, &overrides, global),
         "policy": policy_view(&file, resolved.effective.deadline_ms, resolved.effective.thresholds,
-            resolved.effective.reserve_output_tokens, resolved.effective.role_policy, project,
+            resolved.effective.reserve_output_tokens,
+            (resolved.effective.role_policy, resolved.effective.tool_policy.protect_recent_turns), project,
             (resolved.effective.savings_profile.as_ref(), resolved.effective.default_keep_ratio)),
         "output": output_view(&file, &resolved.effective, &overrides, global.no_truncate),
         "retrieval": retrieval_view(&file, &resolved.effective, &overrides),
@@ -154,7 +155,7 @@ fn proxy_sections(proxy: &ResolvedProxyArgs) -> Result<(Value, Value), TokenFold
             p.deadline_ms().map_err(invalid)?,
             p.thresholds,
             p.reserve_output_tokens,
-            p.role_policy,
+            (p.role_policy, p.tool_policy()?.protect_recent_turns),
             false,
             (proxy.savings_profile.as_ref(), proxy.default_keep_ratio),
         )),
@@ -318,7 +319,7 @@ fn policy_view(
     deadline: Option<u64>,
     thresholds: tokenfold_core::budget::SizeThresholds,
     reserve: usize,
-    roles: tokenfold_core::budget::RolePolicy,
+    (roles, recent_turns): (tokenfold_core::budget::RolePolicy, usize),
     project: bool,
     savings: (Option<&SavingsDefaults>, Option<f64>),
 ) -> Map<String, Value> {
@@ -355,6 +356,17 @@ fn policy_view(
         );
     }
     let (profile, keep_ratio) = savings;
+    view.insert(
+        "protect_recent_turns",
+        field(
+            json!(recent_turns),
+            source(
+                false,
+                false,
+                recent_turns != 0 || !project && view.has("protect_recent_turns"),
+            ),
+        ),
+    );
     if let Some(profile) = profile {
         view.insert("savings_profile", field(&profile.name, FILE));
     }

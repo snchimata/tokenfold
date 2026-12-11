@@ -972,6 +972,135 @@ fn irreversible_request_prunes_only_the_proven_tool_span_without_retrieval() {
 }
 
 #[test]
+fn recent_user_turns_allow_lossless_edits_but_never_omit_tool_rows() {
+    let rows = reversible_rows();
+    let pretty = serde_json::to_string_pretty(&rows).unwrap();
+    let lossy = json!({"fidelity":"lossy","allow_unrecoverable":true,
+        "policy":{"keep_ratio":0.4,"protect_recent_turns":1}});
+    for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
+        .into_iter()
+        .zip(&FIXTURES)
+    {
+        let responses = protocol == "openai_responses";
+        let field = if responses { "input" } else { "messages" };
+        let turn = |id: &str, prompt: &str| {
+            let mut body: Value =
+                serde_json::from_str(&fixture.render(id, id, &fixture.wire(&pretty))).unwrap();
+            let mut items = body[field].as_array_mut().unwrap().split_off(0);
+            if responses {
+                items.rotate_right(1);
+            } else if protocol == "anthropic_messages" {
+                items[2]["content"].as_array_mut().unwrap().truncate(1);
+            }
+            items[0]["content"] = json!(prompt);
+            items
+        };
+        let mut items = turn("older", "Analyze the older queue in detail.");
+        items.extend(turn("recent", "Run the regular queue check."));
+        let mut body = json!({"model":"fixture"});
+        body[field] = json!(items);
+        let body = body.to_string();
+        let reply = native_request(protocol, &body, lossy.clone());
+        assert_eq!(reply["changed"], true, "{protocol}: {reply}");
+        let output: Value = serde_json::from_str(reply["output"].as_str().unwrap()).unwrap();
+        let tail = fixture.unit_path.splitn(4, '/').nth(3).unwrap();
+        let first = if responses { 3 } else { 2 };
+        let second = if responses { 7 } else { 5 };
+        let old = output
+            .pointer(&format!("/{field}/{first}/{tail}"))
+            .unwrap()
+            .as_str()
+            .unwrap();
+        let new = output
+            .pointer(&format!("/{field}/{second}/{tail}"))
+            .unwrap()
+            .as_str()
+            .unwrap();
+        let old: Value = serde_json::from_str(old).unwrap();
+        assert!(
+            old["rows"].as_array().unwrap().len() < rows["rows"].as_array().unwrap().len(),
+            "{protocol}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(new).unwrap(),
+            rows,
+            "{protocol}"
+        );
+        assert!(
+            new.len() < pretty.len(),
+            "{protocol}: lossless fallback must still run"
+        );
+    }
+}
+
+#[test]
+fn latest_user_analysis_intent_blocks_omission_not_lossless_compression() {
+    let rows = reversible_rows();
+    let pretty = serde_json::to_string_pretty(&rows).unwrap();
+    let mut options =
+        json!({"fidelity":"lossy","allow_unrecoverable":true,"policy":{"keep_ratio":0.4}});
+    for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
+        .into_iter()
+        .zip(&FIXTURES)
+    {
+        let prompt = "Please analyze the original queue results in detail.";
+        let body = fixture
+            .render("first", "first", &fixture.wire(&pretty))
+            .replace("Keep  this", prompt);
+        let reply = native_request(protocol, &body, options.clone());
+        assert_eq!(
+            reply["changed"], true,
+            "{protocol}: lossless fallback must run"
+        );
+        let output: Value = serde_json::from_str(reply["output"].as_str().unwrap()).unwrap();
+        let text = output.pointer(fixture.unit_path).unwrap().as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text).unwrap(),
+            rows,
+            "{protocol}"
+        );
+        assert_eq!(
+            reply["receipt"]["units"][0]["lossless_proof"], "json_whitespace_only",
+            "{protocol}"
+        );
+    }
+    options["policy"]["protect_recent_turns"] = json!(null);
+    let body = FIXTURES[0].render("first", "first", &FIXTURES[0].wire(&pretty));
+    assert_eq!(
+        native_request("openai_chat", &body, options)["error"]["code"],
+        "bad_option"
+    );
+}
+
+#[test]
+fn analysis_and_recent_turn_protection_do_not_publish_reversible_evidence() {
+    let root = std::env::temp_dir().join(format!("tokenfold-turn-guard-{}", std::process::id()));
+    let store = json!({"namespace":"sdk","data_dir":root});
+    let fixture = &FIXTURES[0];
+    let rows = reversible_rows();
+    let pretty = serde_json::to_string_pretty(&rows).unwrap();
+    let template = catalog_prefix(
+        &fixture.render("first", "first", &fixture.wire(&pretty)),
+        &retrieve_catalog("openai_chat"),
+    );
+    for (prompt, recent) in [
+        ("Please audit the original data.", 0),
+        ("Run the regular queue check.", 1),
+    ] {
+        let body = template.replace("Keep  this", prompt);
+        let mut call = reversible_wire("openai_chat", &body, &store);
+        call["options"]["policy"]["protect_recent_turns"] = json!(recent);
+        let reply = native_wire(&call);
+        let output: Value = serde_json::from_str(reply["output"].as_str().unwrap()).unwrap();
+        let held = output.pointer(fixture.unit_path).unwrap().as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(held).unwrap(), rows);
+        assert!(held.len() < pretty.len());
+        assert!(reply["receipt"]["retrieval"].is_null());
+        assert!(!root.exists());
+    }
+}
+
+#[test]
 fn reversible_request_restores_tool_results_without_rewriting_the_envelope() {
     let root = std::env::temp_dir().join(format!(
         "tokenfold-sdk-provider-reversible-{}",

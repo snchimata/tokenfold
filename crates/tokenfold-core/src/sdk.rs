@@ -103,6 +103,8 @@ struct PreparePolicy {
     exclude_tools: BTreeSet<String>,
     #[serde(deserialize_with = "present")]
     protect_reads: Option<bool>,
+    #[serde(deserialize_with = "present")]
+    protect_recent_turns: Option<usize>,
     tools: BTreeMap<String, crate::budget::ToolPruningLimits>,
     min_unit_tokens: usize,
     min_lossy_tokens: usize,
@@ -298,6 +300,7 @@ fn prepare_policy(
     };
     if [
         frozen_prefix_messages,
+        settings.protect_recent_turns.unwrap_or_default(),
         reserve_output_tokens,
         thresholds.min_unit_tokens,
         thresholds.min_lossy_tokens,
@@ -320,6 +323,7 @@ fn prepare_policy(
         })
         .excluded_tools(settings.exclude_tools.clone())
         .protect_reads(settings.protect_reads.unwrap_or(true))
+        .protect_recent_turns(settings.protect_recent_turns.unwrap_or_default())
         .tool_pruning(settings.tools.clone())
         .thresholds(thresholds)
         .reserve_output_tokens(reserve_output_tokens)
@@ -527,6 +531,7 @@ fn prepare(
     if options.policy.compress_system.is_some()
         || options.policy.compress_user_messages.is_some()
         || options.policy.frozen_prefix_messages.is_some()
+        || options.policy.protect_recent_turns.is_some()
         || options.policy.reserve_output_tokens.is_some()
     {
         return Err(ErrorData::new(Code::BadOption));

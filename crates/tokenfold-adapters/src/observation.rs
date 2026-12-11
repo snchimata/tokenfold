@@ -1297,11 +1297,22 @@ fn prepare_provider_request(
         && reserve_target
             .or(policy.target_tokens)
             .is_some_and(|target| original_tokens <= target);
-    let allow_prose = if retrieve
-        && !target_already_met
-        && unit_policy.pruning.is_some()
-        && let Some(scoped) = latest_user_text(format, &wire, &expired)
-            .and_then(|query| unit_policy.for_prose_query(&query))
+    let can_omit =
+        (retrieve || irreversible) && !target_already_met && unit_policy.pruning.is_some();
+    let user_text = can_omit
+        .then(|| latest_user_text(format, &wire, &expired))
+        .flatten();
+    let analysis_intent = user_text.as_deref().is_some_and(has_analysis_intent);
+    let recent_from = if can_omit {
+        recent_user_boundary(format, &wire, unit_policy.protect_recent_turns, &expired)
+    } else {
+        None
+    };
+    let allow_prose = if can_omit
+        && retrieve
+        && let Some(scoped) = user_text
+            .as_deref()
+            .and_then(|query| unit_policy.for_prose_query(query))
     {
         unit_policy = scoped;
         true
@@ -1311,12 +1322,11 @@ fn prepare_provider_request(
     let mut sdk = (sdk_surface || reversible).then(|| SdkTools {
         guard_numbers: sdk_surface,
         reversible,
-        pruning: ((retrieve || irreversible)
-            && !target_already_met
-            && unit_policy.pruning.is_some())
-        .then_some(&unit_policy),
+        pruning: can_omit.then_some(&unit_policy),
         prose: allow_prose.then_some(&unit_policy),
         last_assistant: last_assistant.filter(|_| !sdk_surface),
+        recent_from,
+        analysis_intent,
         originals: Vec::new(),
         protected_rows_preserved: false,
         quality: None,
@@ -1515,6 +1525,8 @@ struct SdkTools<'a> {
     pruning: Option<&'a CompressionPolicy>,
     prose: Option<&'a CompressionPolicy>,
     last_assistant: Option<usize>,
+    recent_from: Option<usize>,
+    analysis_intent: bool,
     originals: Vec<DroppedItem>,
     protected_rows_preserved: bool,
     quality: Option<tokenfold_core::report::QualityReport>,
@@ -2456,44 +2468,146 @@ fn result_text_parts<'a>(
         )
 }
 
+fn conversation_items(format: AdapterFormat, wire: &Value) -> &Value {
+    match format {
+        AdapterFormat::OpenAiResponses => &wire["input"],
+        AdapterFormat::GeminiGenerateContent => &wire["contents"],
+        _ => &wire["messages"],
+    }
+}
+
+fn is_user_turn(format: AdapterFormat, item: &Value) -> bool {
+    if item["role"] != "user" {
+        return false;
+    }
+    match format {
+        AdapterFormat::OpenAiResponses => item["type"].is_null() || item["type"] == "message",
+        AdapterFormat::AnthropicMessages => {
+            item["content"].is_string()
+                || item["content"].as_array().is_some_and(|blocks| {
+                    blocks.iter().any(|block| {
+                        matches!(block["type"].as_str(), Some("text" | "image" | "document"))
+                    })
+                })
+        }
+        AdapterFormat::GeminiGenerateContent => item["parts"].as_array().is_some_and(|parts| {
+            parts.iter().any(|part| {
+                part["text"].is_string()
+                    || part["inlineData"].is_object()
+                    || part["fileData"].is_object()
+            })
+        }),
+        _ => true,
+    }
+}
+
+fn recent_user_boundary(
+    format: AdapterFormat,
+    wire: &Value,
+    turns: usize,
+    expired: &dyn Fn() -> bool,
+) -> Option<usize> {
+    if turns == 0 {
+        return None;
+    }
+    let items = conversation_items(format, wire)
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let mut remaining = turns;
+    for (index, item) in items.iter().enumerate().rev() {
+        if expired() {
+            break;
+        }
+        if is_user_turn(format, item) {
+            remaining -= 1;
+            if remaining == 0 {
+                return Some(index);
+            }
+        }
+    }
+    // With truncated or opaque history, protect everything we can see.
+    Some(0)
+}
+
 fn latest_user_text(
     format: AdapterFormat,
     wire: &Value,
     expired: &dyn Fn() -> bool,
 ) -> Option<String> {
-    let responses = format == AdapterFormat::OpenAiResponses;
-    let (field, block) = if responses {
-        ("input", "input_text")
+    const MAX_PROMPT_BYTES: usize = 4096;
+    let bounded = |text: &str| text[..text.floor_char_boundary(MAX_PROMPT_BYTES)].to_owned();
+    let items = conversation_items(format, wire);
+    if format == AdapterFormat::OpenAiResponses
+        && let Some(text) = items.as_str()
+    {
+        return Some(bounded(text));
+    }
+    let block = if format == AdapterFormat::OpenAiResponses {
+        "input_text"
     } else {
-        ("messages", "text")
+        "text"
     };
-    for turn in wire[field].as_array()?.iter().rev() {
+    for turn in items.as_array()?.iter().rev() {
         if expired() {
             return None;
         }
-        if turn["role"] != "user"
-            || (responses && !turn["type"].is_null() && turn["type"] != "message")
-        {
+        if !is_user_turn(format, turn) {
             continue;
         }
         let mut query = String::new();
-        for (_, text) in result_text_parts(&turn["content"], block) {
-            let text = text?;
-            if expired() || text.len().saturating_add(query.len()) >= 4096 {
-                return None;
-            }
-            if !text.trim().is_empty() {
+        let mut add_text = |text: &str| {
+            if !text.trim().is_empty() && query.len() < MAX_PROMPT_BYTES {
                 if !query.is_empty() {
                     query.push('\n');
                 }
-                query.push_str(text);
+                query.push_str(&text[..text.floor_char_boundary(MAX_PROMPT_BYTES - query.len())]);
             }
+            query.len() < MAX_PROMPT_BYTES && !expired()
+        };
+        if format == AdapterFormat::GeminiGenerateContent {
+            turn["parts"]
+                .as_array()?
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .all(&mut add_text);
+        } else {
+            result_text_parts(&turn["content"], block)
+                .filter_map(|(_, text)| text)
+                .all(&mut add_text);
         }
-        if !query.is_empty() {
-            return Some(query);
-        }
+        return (!query.trim().is_empty() && !expired()).then_some(query);
     }
     None
+}
+
+fn has_analysis_intent(text: &str) -> bool {
+    let mut words = text.split_whitespace();
+    let mut verb = words.next().unwrap_or_default();
+    if ["can", "could", "would"]
+        .iter()
+        .any(|word| verb.eq_ignore_ascii_case(word))
+        && words
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("you"))
+    {
+        verb = words.next().unwrap_or_default();
+    }
+    if verb.eq_ignore_ascii_case("please") {
+        verb = words.next().unwrap_or_default();
+    }
+    [
+        "analyze",
+        "analyse",
+        "audit",
+        "compare",
+        "debug",
+        "diagnose",
+        "inspect",
+        "investigate",
+        "review",
+    ]
+    .iter()
+    .any(|word| verb.trim_end_matches([':', ',']).eq_ignore_ascii_case(word))
 }
 
 fn preceding_tool_calls(messages: &[Value], result_start: usize) -> Option<&[Value]> {
@@ -2865,6 +2979,7 @@ fn splice_unit(
         return Ok(UnitEdit::Lossless("framed_json_whitespace_only"));
     }
     let allow_inline = sdk.is_some();
+    let mut omission_blocked = None;
     let sdk_tool = sdk
         .as_ref()
         .is_some_and(|sdk| sdk.reversible || sdk.pruning.is_some())
@@ -2878,13 +2993,14 @@ fn splice_unit(
             candidate.extend_from_slice(wire);
             return Ok(UnitEdit::Inline("secret_detected"));
         }
-        let after_assistant = sdk.last_assistant.is_none_or(|index| {
-            item.path
-                .split('/')
-                .nth(2)
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n > index)
-        });
+        let item_index = item
+            .path
+            .split('/')
+            .nth(2)
+            .and_then(|index| index.parse::<usize>().ok());
+        let after_assistant = sdk
+            .last_assistant
+            .is_none_or(|index| item_index.is_some_and(|item| item > index));
         let pruning = match item.format {
             InputFormat::Json => sdk.pruning,
             InputFormat::PlainText => sdk.prose,
@@ -2892,7 +3008,19 @@ fn splice_unit(
             InputFormat::GitDiff => sdk.pruning.filter(|p| p.diff_selection_enabled()),
             _ => None,
         };
-        if let Some(pruning) = pruning.filter(|_| after_assistant) {
+        if pruning.is_some() {
+            omission_blocked = if sdk.analysis_intent {
+                Some("analysis_intent")
+            } else if sdk
+                .recent_from
+                .is_some_and(|from| item_index.is_none_or(|item| item >= from))
+            {
+                Some("recent_turn")
+            } else {
+                None
+            };
+        }
+        if let Some(pruning) = pruning.filter(|_| after_assistant && omission_blocked.is_none()) {
             let (replacement, protected_rows) =
                 prune_tool_result(item, pruning, start, estimator, sdk)?;
             sdk.protected_rows_preserved |= protected_rows;
@@ -2932,7 +3060,9 @@ fn splice_unit(
             return Err("selected tool result did not compress or round-trip".into());
         }
         candidate.extend_from_slice(wire);
-        return Ok(UnitEdit::Inline("no_verified_savings"));
+        return Ok(UnitEdit::Inline(
+            omission_blocked.unwrap_or("no_verified_savings"),
+        ));
     };
     serde_json::to_writer(candidate, &replacement)
         .map_err(|_| "replacement cannot be serialized as a JSON string")?;

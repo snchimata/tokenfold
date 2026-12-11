@@ -25,6 +25,8 @@ export interface Policy {
   reserveOutputTokens?: number;
   keepRatio?: number;
   frozenPrefixMessages?: number;
+  /** Keeps tool results in the newest user-led turns lossless. Defaults to zero. */
+  protectRecentTurns?: number;
   /** Additional matched tool names whose result batches stay unchanged. */
   excludeTools?: readonly string[];
   /** Protect matched code and ambiguous file reads from pruning. Defaults to true. */
@@ -205,6 +207,7 @@ function nativeOptions(options: Record<string, unknown>) {
     options.policy = rename(optionObject(options.policy), {
       deadlineMs: 'deadline_ms', keepRatio: 'keep_ratio', frozenPrefixMessages: 'frozen_prefix_messages',
       excludeTools: 'exclude_tools', protectReads: 'protect_reads',
+      protectRecentTurns: 'protect_recent_turns',
       reserveOutputTokens: 'reserve_output_tokens',
       compressUserMessages: 'compress_user_messages', compressSystem: 'compress_system',
       minUnitTokens: 'min_unit_tokens', minLossyTokens: 'min_lossy_tokens', minItems: 'min_items',

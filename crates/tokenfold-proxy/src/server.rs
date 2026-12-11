@@ -883,6 +883,14 @@ fn build_policy(
     let mut builder = compression_builder(config, preset, target)
         .fidelity(fidelity)
         .role_policy(roles);
+    if let Some(value) = value.get("protect_recent_turns") {
+        let requested = value
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or("protect_recent_turns must be a nonnegative integer")?;
+        builder =
+            builder.protect_recent_turns(config.tool_policy.protect_recent_turns.max(requested));
+    }
     if let Some(value) = value.get("preserve_patterns") {
         let patterns = serde_json::from_value::<Vec<String>>(value.clone())
             .map_err(|_| "preserve_patterns must be an array of strings")?;
@@ -930,6 +938,7 @@ fn compression_builder(
         .role_policy(config.role_policy)
         .excluded_tools(config.tool_policy.excluded_tools.clone())
         .protect_reads(config.tool_policy.protect_reads.unwrap_or(true))
+        .protect_recent_turns(config.tool_policy.protect_recent_turns)
         .tool_pruning(config.tool_policy.pruning.clone());
     if let Some(target) = target {
         builder = builder.target_tokens(target);

@@ -743,6 +743,7 @@ fn build_policy(
         .role_policy(effective.role_policy)
         .excluded_tools(effective.tool_policy.excluded_tools.clone())
         .protect_reads(effective.tool_policy.protect_reads.unwrap_or(true))
+        .protect_recent_turns(effective.tool_policy.protect_recent_turns)
         .tool_pruning(effective.tool_policy.pruning.clone())
         .experimental(effective.experimental)
         .store_originals(effective.retrieval_store_originals)

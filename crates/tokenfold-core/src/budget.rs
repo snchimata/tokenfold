@@ -72,6 +72,8 @@ pub struct CompressionPolicy {
     pub excluded_tools: BTreeSet<String>,
     /// Keep recognized file reads protected from pruning unless the call identifies a data file.
     pub protect_reads: bool,
+    /// Number of most recent user-led turns to keep free of information-removing edits.
+    pub protect_recent_turns: usize,
     pub tool_pruning: BTreeMap<String, ToolPruningLimits>,
     pub(crate) pruning_max_items: Option<usize>,
     pub reserve_output_tokens: usize,
@@ -520,6 +522,7 @@ pub struct CompressionPolicyBuilder {
     role_policy: RolePolicy,
     excluded_tools: BTreeSet<String>,
     protect_reads: Option<bool>,
+    protect_recent_turns: usize,
     tool_pruning: BTreeMap<String, ToolPruningLimits>,
     reserve_output_tokens: Option<usize>,
     preset: Option<Preset>,
@@ -587,6 +590,11 @@ impl CompressionPolicyBuilder {
 
     pub fn protect_reads(mut self, protect_reads: bool) -> Self {
         self.protect_reads = Some(protect_reads);
+        self
+    }
+
+    pub fn protect_recent_turns(mut self, turns: usize) -> Self {
+        self.protect_recent_turns = turns;
         self
     }
     pub fn tool_pruning(mut self, mut limits: BTreeMap<String, ToolPruningLimits>) -> Self {
@@ -762,6 +770,7 @@ impl CompressionPolicyBuilder {
             role_policy: self.role_policy,
             excluded_tools: self.excluded_tools,
             protect_reads: self.protect_reads.unwrap_or(true),
+            protect_recent_turns: self.protect_recent_turns,
             tool_pruning: self.tool_pruning,
             pruning_max_items: None,
             target_tokens: self.target_tokens,

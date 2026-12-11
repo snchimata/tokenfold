@@ -118,6 +118,22 @@ test('provider role policy and size thresholds are explicit and scoped', async (
   } finally { tf.close(); }
 });
 
+test('protectRecentTurns keeps tool rows lossless and is provider-only', async () => {
+  const rows = { rows: Array.from({length: 20}, (_, id) => ({id, data: 'ordinary queue telemetry '.repeat(12)})) };
+  const content = JSON.stringify(rows, null, 2);
+  const body = {model:'gpt-4o', messages:[{role:'user', content:'Run the queue check.'},
+    {role:'assistant', tool_calls:[{type:'function', id:'check', function:{name:'queue', arguments:'{}'}}]},
+    {role:'tool', tool_call_id:'check', content}]};
+  const tf = new Tokenfold();
+  try {
+    const {output} = await tf.prepareRequest(body, {protocol:'openai_chat', fidelity:'lossy',
+      allowUnrecoverable:true, policy:{keepRatio:0.4, protectRecentTurns:1}});
+    assert.deepEqual(JSON.parse(output.messages[2].content), rows);
+    assert.ok(output.messages[2].content.length < content.length);
+    await assert.rejects(tf.prepare(content, {policy:{protectRecentTurns:1}}), {code:'bad_option'});
+  } finally { tf.close(); }
+});
+
 test('fromConfig discovers project config without granting storage authority', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tokenfold-sdk-config-'));
   const module = new URL('../dist/index.js', import.meta.url).href;
