@@ -16,7 +16,7 @@ pub const TRANSFORM_ID: &str = "diff_compaction";
 /// Semantic version of this transform's behavior, for future `TransformReport.version` wiring.
 pub const TRANSFORM_VERSION: &str = "1.0.0";
 pub(crate) const SELECT_ID: &str = "diff_select";
-pub(crate) const SELECT_VERSION: &str = "1.0.0";
+pub(crate) const SELECT_VERSION: &str = "1.1.0";
 const CONTEXT_LINES: usize = 2;
 const MAX_VISIBLE_HUNKS: usize = 16;
 
@@ -250,6 +250,14 @@ fn lock_path(line: &str) -> bool {
         .next()
         .unwrap_or_default()
         .trim_end_matches(['\r', '\n']);
+    let path = if let Some(quoted) = path.strip_prefix('"') {
+        let Some(path) = quoted.strip_suffix('"') else {
+            return false;
+        };
+        path
+    } else {
+        path
+    };
     matches!(
         path.rsplit('/').next(),
         Some(
@@ -362,6 +370,47 @@ pub(crate) fn compact_diff_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quoted_git_lockfile_headers_keep_body_behind_a_retrieval_reference() {
+        use crate::retrieval_store::{
+            RetrievalOutcome, RetrievalStore, TEXT_FRAME_KEY, resolve_markers,
+        };
+
+        let headers = concat!(
+            r#"diff --git "a/\303\251/Cargo.lock" "b/\303\251/Cargo.lock""#,
+            "\r\n",
+            r#"--- "a/\303\251/Cargo.lock""#,
+            "\r\n",
+            r#"+++ "b/\303\251/Cargo.lock""#,
+            "\r\n@@ -1 +1 @@\r\n",
+        );
+        let previous = "Original dependency metadata from the package archive. ".repeat(6);
+        let updated = "New dependency metadata for the released package. ".repeat(6);
+        let body = format!("-{previous}\r\n+{updated}\r\n");
+        let input = format!("{headers}{body}");
+        let plan = plan_selection(&input, input.len(), "test", None, || false)
+            .expect("a quoted lockfile hunk should be referenced");
+        let frame: serde_json::Value = serde_json::from_slice(&plan.wire).unwrap();
+        let parts = frame[TEXT_FRAME_KEY].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].as_str(), Some(headers));
+        let [omitted] = plan.originals.as_slice() else {
+            panic!("expected one contiguous lockfile body");
+        };
+        assert_eq!(omitted.bytes, body.as_bytes());
+        let store = RetrievalStore::memory();
+        store.store(&omitted.bytes, "test", None).unwrap();
+        let RetrievalOutcome::Found(restored) =
+            resolve_markers(&plan.wire, Some(&store), "test", &["test".into()], None).unwrap()
+        else {
+            panic!("expected exact lockfile restore");
+        };
+        assert_eq!(restored.bytes, input.as_bytes());
+
+        assert!(!lock_path("a/vendor/Cargo.lock\"\r\n"));
+        assert!(!lock_path("\"a/vendor/Cargo.lock\r\n"));
+    }
 
     #[test]
     fn reviewed_hunk_cap_keeps_all_headings_and_references_the_rest() {

@@ -11,7 +11,7 @@ use super::text_select::{ReversibleTextPlan, SelectionSpan, coalesce_spans, plan
 use super::{json, json_fold, log_fold};
 
 pub(crate) const ID: &str = "mixed_sections";
-pub(crate) const VERSION: &str = "1.0.0";
+pub(crate) const VERSION: &str = "1.1.0";
 pub(crate) const HEADER: &str = "__tf_mixed1__\n";
 const MAX_PATCHES: usize = 4096;
 const CHUNK_BYTES: usize = 4096;
