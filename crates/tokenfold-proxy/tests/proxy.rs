@@ -2577,6 +2577,7 @@ fn opt_in_receipts_keep_only_metadata_for_local_and_provider_compression() {
         .to_str()
         .unwrap()
         .to_owned();
+    let local_digest = local.headers()["x-tokenfold-feature-digest"].clone();
     let _ = body_text(local);
     let mut wire = chat_with_one_tool_result();
     wire["model"] = "provider-model-canary".into();
@@ -2591,18 +2592,22 @@ fn opt_in_receipts_keep_only_metadata_for_local_and_provider_compression() {
         .to_str()
         .unwrap()
         .to_owned();
+    let provider_digest = provider.headers()["x-tokenfold-feature-digest"].clone();
     assert_eq!(body_text(provider), r#"{"echo":true}"#);
     assert_ne!(*sent.lock().unwrap(), original.as_bytes());
     assert_ne!(local_id, provider_id);
     let lines = wait_for_attempt_log(&attempt_log, 1);
     assert_eq!(lines.lines().count(), 1);
+    let event = tokenfold_core::measurement::parse_event(&lines).unwrap();
+    assert_eq!(event.request_id, provider_id);
     assert_eq!(
-        tokenfold_core::measurement::parse_event(&lines)
-            .unwrap()
-            .request_id,
-        provider_id
+        event.feature_digest.as_deref(),
+        Some(provider_digest.to_str().unwrap())
     );
-    for (id, surface) in [(local_id, "local"), (provider_id, "provider")] {
+    for (id, surface, digest) in [
+        (local_id, "local", local_digest),
+        (provider_id, "provider", provider_digest),
+    ] {
         assert!(id.len() == 16 && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
         let path = root.join(format!("{id}.receipt.json"));
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2617,6 +2622,9 @@ fn opt_in_receipts_keep_only_metadata_for_local_and_provider_compression() {
         let receipt: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(receipt["request_id"], id);
         assert_eq!(receipt["surface"], surface);
+        let digest = digest.to_str().unwrap();
+        assert_eq!(digest.len(), 64);
+        assert_eq!(receipt["feature_digest"].as_str(), Some(digest));
         assert!(receipt["original_tokens"].as_u64().unwrap() > 0);
         if surface == "provider" {
             assert!(receipt["saved_tokens"].as_u64().unwrap() > 0);

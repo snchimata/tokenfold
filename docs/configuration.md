@@ -740,9 +740,10 @@ log is enabled, a forwarded request uses that same ID there. Caller-supplied
 request IDs are not used as filenames. Forwarding in observe mode and provider
 token-count requests do not create receipts; explicit local calls still do.
 
-Files contain compression status, available token counts, and budget and
-retrieval metadata. They do not contain request or response bodies, tool names,
-paths, original content, or credentials. The proxy writes owner-only files
+Files contain compression status, available token counts, budget and retrieval
+metadata, and the policy digest sent in `X-TokenFold-Feature-Digest`. Older files
+without the digest remain readable. Files do not contain request or response
+bodies, tool names, paths, original content, or credentials. The proxy writes owner-only files
 after responding; a stopped process or file error can leave a header without
 a saved receipt. It keeps the latest 256 receipts and reserves the
 `.tokenfold-receipts.lock` and `.tokenfold-receipt.pending` names for its use.

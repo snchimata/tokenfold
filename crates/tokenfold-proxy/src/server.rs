@@ -749,7 +749,7 @@ fn handle_compress(
                 .as_deref()
                 .filter(|_| config.receipts.is_some())
             {
-                accounting.receipt = Some(Receipt::from_report(opaque_id(id), true, &report));
+                accounting.receipt = Receipt::from_report(opaque_id(id), true, &report);
             }
             let (status, mut resp) = json_response(200, &response_value);
             let request_id = request_id_for(header_value(headers, "x-tokenfold-request-id"));
@@ -2192,7 +2192,7 @@ fn handle_passthrough(
                 accounting.receipt = if let Some(report) =
                     applied_report.filter(|report| report.status == Status::Compressed)
                 {
-                    Some(Receipt::from_report(opaque_id(id), false, report))
+                    Receipt::from_report(opaque_id(id), false, report)
                 } else {
                     observation.as_ref().map(|observed| {
                         Receipt::observation(
@@ -2200,6 +2200,7 @@ fn handle_passthrough(
                             observed.original_tokens,
                             observed.compressed_tokens,
                             observation_redacted,
+                            feature_digest.clone(),
                         )
                     })
                 };

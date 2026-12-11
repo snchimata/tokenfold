@@ -59,11 +59,15 @@ pub(crate) struct Receipt {
     modified_units: Option<usize>,
     retrieval_markers: usize,
     redacted: bool,
+    // Old version-1 receipts must still serialize to their original bytes for retention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    feature_digest: Option<String>,
 }
 
 impl Receipt {
-    pub(crate) fn from_report(id: String, local: bool, report: &CompressionReport) -> Self {
-        Self {
+    pub(crate) fn from_report(id: String, local: bool, report: &CompressionReport) -> Option<Self> {
+        let feature_digest = report.feature_digest.clone()?;
+        Some(Self {
             kind: Kind::TokenfoldProxyReceipt,
             schema_version: 1,
             request_id: id,
@@ -96,7 +100,8 @@ impl Receipt {
                 .as_ref()
                 .map_or(0, |retrieval| retrieval.marker_count),
             redacted: report.redaction_applied(),
-        }
+            feature_digest: Some(feature_digest),
+        })
     }
 
     pub(crate) fn observation(
@@ -104,6 +109,7 @@ impl Receipt {
         original: usize,
         compressed: usize,
         redacted: bool,
+        feature_digest: String,
     ) -> Self {
         Self {
             kind: Kind::TokenfoldProxyReceipt,
@@ -120,6 +126,7 @@ impl Receipt {
             modified_units: None,
             retrieval_markers: 0,
             redacted,
+            feature_digest: Some(feature_digest),
         }
     }
 }
@@ -143,8 +150,12 @@ fn managed_id(path: &Path) -> Option<&str> {
 }
 
 fn valid_id(id: &str) -> bool {
-    id.len() == 16
-        && id
+    valid_hex(id, 16)
+}
+
+fn valid_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
@@ -156,6 +167,10 @@ fn read_verified(file: File) -> io::Result<Receipt> {
         && let Ok(receipt) = serde_json::from_slice::<Receipt>(&bytes)
         && receipt.schema_version == 1
         && valid_id(&receipt.request_id)
+        && receipt
+            .feature_digest
+            .as_deref()
+            .is_none_or(|digest| valid_hex(digest, 64))
         && serde_json::to_vec(&receipt)? == bytes
     {
         return Ok(receipt);
@@ -228,7 +243,12 @@ impl ReceiptStore {
 
     fn publish(&self, files: &mut VecDeque<PathBuf>, receipt: &Receipt) -> io::Result<()> {
         let target = self.root.join(format!("{}{SUFFIX}", receipt.request_id));
-        if managed_id(&target) != Some(receipt.request_id.as_str()) {
+        if managed_id(&target) != Some(receipt.request_id.as_str())
+            || !receipt
+                .feature_digest
+                .as_deref()
+                .is_some_and(|digest| valid_hex(digest, 64))
+        {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         match fs::symlink_metadata(&target) {
@@ -283,12 +303,21 @@ mod tests {
         let unrelated = root.join("keep.txt");
         fs::write(&unrelated, b"untouched").unwrap();
         let path_for = |seq: u32| root.join(format!("{seq:016x}{SUFFIX}"));
-        let record = |store: &ReceiptStore, seq: u32| {
-            store.record(&Receipt::observation(format!("{seq:016x}"), 20, 10, false))
-        };
+        let observation =
+            |seq: u32| Receipt::observation(format!("{seq:016x}"), 20, 10, false, "ab".repeat(32));
+        let record = |store: &ReceiptStore, seq: u32| store.record(&observation(seq));
+        let legacy = concat!(
+            r#"{"kind":"tokenfold_proxy_receipt","schema_version":1,"request_id":"0000000000000001","surface":"provider","status":"compressed","fidelity":"lossless","#,
+            r#""original_tokens":20,"compressed_tokens":10,"saved_tokens":10,"estimator_is_exact":false,"budget":null,"modified_units":null,"retrieval_markers":0,"redacted":false}"#,
+        );
+        private_file::create_new(&path_for(1))
+            .unwrap()
+            .write_all(legacy.as_bytes())
+            .unwrap();
         let store = ReceiptStore::open(&root, 2).unwrap();
         assert!(ReceiptStore::open(&root, 2).is_err());
-        for seq in 1..=3 {
+        assert_eq!(fs::read(path_for(1)).unwrap(), legacy.as_bytes());
+        for seq in 2..=3 {
             record(&store, seq);
         }
         assert!(!path_for(1).exists());
@@ -308,18 +337,17 @@ mod tests {
         assert!(ReceiptStore::open(&root, 2).is_err());
         assert_eq!(fs::read(root.join(STAGING)).unwrap(), b"{partial");
         fs::remove_file(root.join(STAGING)).unwrap();
-        let mut known = private_file::create_new(&root.join(STAGING)).unwrap();
-        known
-            .write_all(
-                &serde_json::to_vec(&Receipt::observation(
-                    "0000000000000004".into(),
-                    20,
-                    10,
-                    false,
-                ))
-                .unwrap(),
-            )
+        let mut malformed = observation(4);
+        malformed.feature_digest = Some("not-a-digest".into());
+        private_file::create_new(&root.join(STAGING))
+            .unwrap()
+            .write_all(&serde_json::to_vec(&malformed).unwrap())
             .unwrap();
+        assert!(ReceiptStore::open(&root, 2).is_err());
+        assert!(root.join(STAGING).exists());
+        fs::remove_file(root.join(STAGING)).unwrap();
+        let mut known = private_file::create_new(&root.join(STAGING)).unwrap();
+        known.write_all(legacy.as_bytes()).unwrap();
         drop(known);
         let original = fs::read(path_for(3)).unwrap();
         assert!(private_file::publish_new(&root.join(STAGING), &path_for(3)).is_err());
@@ -332,7 +360,7 @@ mod tests {
         assert_eq!(fs::read(&unrelated).unwrap(), b"untouched");
         let collision = reopened.publish(
             &mut VecDeque::from([path_for(3), path_for(4)]),
-            &Receipt::observation("0000000000000004".into(), 40, 30, false),
+            &observation(4),
         );
         assert!(matches!(collision, Err(ref err) if err.kind() == io::ErrorKind::AlreadyExists));
         assert!(verify(&path_for(3)).is_ok());
