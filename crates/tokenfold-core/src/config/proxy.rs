@@ -180,6 +180,9 @@ pub struct ProxyArgs {
     /// Persist observation fingerprints across restarts. Host-owned, exclusively locked file.
     #[arg(long)]
     pub observation_ledger_path: Option<PathBuf>,
+    /// Write private, rotated provider attempt JSONL (no request or response bodies).
+    #[arg(long)]
+    pub log_file: Option<PathBuf>,
     /// Opt in to a private directory for bounded lossless result-cache snapshots.
     #[arg(long)]
     pub observation_cache_dir: Option<PathBuf>,
@@ -328,6 +331,7 @@ impl ResolvedProxyArgs {
             ("http_proxy", a.http_proxy.is_some()),
             ("ca_bundle", a.ca_bundle.is_some()),
             ("token_file", a.token_file.is_some()),
+            ("log_file", a.log_file.is_some()),
             ("retrieval_store_path", a.retrieval_store_path.is_some()),
             (
                 "observation_ledger_path",
@@ -479,6 +483,12 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
             let inherited = nonempty_env(&variable)
                 .map(|value| (&*variable, value))
                 .or_else(|| {
+                    (id == "log_file")
+                        .then(|| nonempty_env("TOKENFOLD_LOG"))
+                        .flatten()
+                        .map(|value| ("TOKENFOLD_LOG", value))
+                })
+                .or_else(|| {
                     let key = alias?.0;
                     nonempty_env(key).map(|value| (key, value))
                 });
@@ -509,6 +519,12 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
         ProxyArgsError::config("invalid proxy option from [proxy] or TOKENFOLD_PROXY_*; see --help")
     })?;
     args.config = loaded;
+    if args.stateless && args.log_file.is_some() {
+        return Err(invalid_value(
+            sources["log_file"],
+            "--stateless cannot use --log-file",
+        ));
+    }
     if args
         .upstream_provider
         .as_deref()

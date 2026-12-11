@@ -274,6 +274,8 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
             .env("TOKENFOLD_CONFIG_DIR", &scratch)
             .env("TOKENFOLD_PROXY_PRESET", "balanced")
             .env_remove("TOKENFOLD_PROXY_CONFIG")
+            .env_remove("TOKENFOLD_LOG")
+            .env_remove("TOKENFOLD_PROXY_LOG_FILE")
             .env_remove("TOKENFOLD_CONFIG")
             .env_remove("TOKENFOLD_PROXY_STATELESS")
             .env_remove("TOKENFOLD_PROXY_HTTP_PROXY")
@@ -3926,6 +3928,8 @@ fn config_show_reports_proxy_value_sources_without_exposing_paths_or_credentials
         .args(["config", "show"])
         .env("TOKENFOLD_PROXY_WORKERS", "3")
         .env("TOKENFOLD_PROXY_UPSTREAM_PROVIDER", "llama.cpp")
+        .env_remove("TOKENFOLD_PROXY_LOG_FILE")
+        .env("TOKENFOLD_LOG", "private-attempt-log.jsonl")
         .env("TOKENFOLD_PROXY_UPSTREAM_POOL_MAX_IDLE", " 0 ")
         .env_remove("TOKENFOLD_PROXY_UPSTREAM_POOL_MAX_IDLE_PER_HOST")
         .env("TOKENFOLD_PROXY_NO_COMPRESS", "false")
@@ -3964,12 +3968,17 @@ fn config_show_reports_proxy_value_sources_without_exposing_paths_or_credentials
         !text.contains("keep-this-out-of-output")
             && !text.contains("private-egress")
             && !text.contains("private-selection.invalid")
+            && !text.contains("private-attempt-log.jsonl")
             && !text.contains("TF_FIXTURE_CONFIG_ROUTE_HEADER")
             && !text.contains("keep-fixture-header-private")
             && !text.contains("fixture-private")
             && !text.contains("effective_proxy_config")
     );
     let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        report["proxy"]["log_file"],
+        serde_json::json!({"configured":true,"source":"environment"})
+    );
     assert_eq!(
         report["proxy"]["route_headers"],
         serde_json::json!({"count":1,"source":"environment"})

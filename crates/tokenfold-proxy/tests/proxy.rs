@@ -121,6 +121,8 @@ impl ProxyProcess {
         ]);
         cmd.args(extra_args)
             .env_remove("TOKENFOLD_PROXY_TOKEN")
+            .env_remove("TOKENFOLD_LOG")
+            .env_remove("TOKENFOLD_PROXY_LOG_FILE")
             .env_remove("TOKENFOLD_PROXY_ROUTE")
             .env_remove("TOKENFOLD_PROXY_ALLOW_CLIENT_UPSTREAM")
             .env_remove("TOKENFOLD_PROXY_ROUTE_HEADER")
@@ -2300,7 +2302,83 @@ fn upstream_idle_pool_can_be_disabled_by_either_operator_limit() {
 }
 
 #[test]
+fn private_attempt_log_keeps_retries_and_never_echoes_request_material() {
+    let root = unique_temp_path("private_attempt_log");
+    std::fs::create_dir(&root).unwrap();
+    let logfile = root.join("attempts.jsonl");
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", upstream.server_addr());
+    let proxy = ProxyProcess::start_with_env(
+        &base,
+        &[
+            "--no-env-proxy",
+            "--workers",
+            "1",
+            "--retry-max-attempts",
+            "1",
+        ],
+        &[
+            ("TOKENFOLD_LOG", logfile.to_str().unwrap()),
+            ("TOKENFOLD_ANALYTICS_ENABLED", "false"),
+        ],
+    );
+    let provider = thread::spawn(move || {
+        for status in [429, 200] {
+            let mut request = upstream
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            std::io::copy(request.as_reader(), &mut std::io::sink()).unwrap();
+            request
+                .respond(
+                    Response::from_string("response-canary")
+                        .with_status_code(StatusCode(status))
+                        .with_header(Header::from_bytes("Retry-After", "0").unwrap()),
+                )
+                .unwrap();
+        }
+    });
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    let response = client.post(proxy.url("/v1/chat/completions?path-canary=1"))
+        .header("Content-Type", "application/json")
+        .header("Authorization", "Bearer credential-canary")
+        .header("X-TokenFold-Request-Id", "user-id-canary")
+        .header("X-TokenFold-Session-Id", "session-canary")
+        .send(br#"{"model":"untrusted-model-canary","messages":[{"role":"user","content":"body-canary"}]}"#.as_slice()).unwrap();
+    assert_eq!(body_text(response), "response-canary");
+    provider.join().unwrap();
+    assert_eq!(wait_for_events(&proxy, 2).len(), 2);
+    let lines = wait_for_attempt_log(&logfile, 2);
+    assert!(!lines.contains("canary") && !lines.contains(&base));
+    let events: Vec<MeasurementEvent> = lines
+        .lines()
+        .map(|line| tokenfold_core::measurement::parse_event(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].request_id, events[1].request_id);
+    assert!(
+        events
+            .iter()
+            .all(|event| event.session_id.is_none() && event.auth_kind.is_none())
+    );
+    assert_eq!([events[0].attempt, events[1].attempt], [1, 2]);
+    assert_eq!(
+        [events[0].upstream_status, events[1].upstream_status],
+        [Some(429), Some(200)]
+    );
+    drop(proxy);
+    std::fs::remove_file(logfile).unwrap();
+    std::fs::remove_file(root.join("attempts.jsonl.lock")).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
 fn custom_transport_or_lifetime_proxies_do_not_offer_launcher_reuse() {
+    let attempt_log = unique_temp_path("no_reuse_log").with_extension("jsonl");
     for args in [
         ["--route", "/v1=https://other.invalid"],
         ["--route-header", "Authorization=ENV:TF_FIXTURE_REUSE_AUTH"],
@@ -2314,6 +2392,7 @@ fn custom_transport_or_lifetime_proxies_do_not_offer_launcher_reuse() {
         ["--upstream-pool-max-idle-per-host", "1"],
         ["--retry-max-attempts", "1"],
         ["--http-proxy", "http://127.0.0.1:1"],
+        ["--log-file", attempt_log.to_str().unwrap()],
     ] {
         let proxy = ProxyProcess::start_with_env(
             "https://example.invalid",
@@ -2326,6 +2405,8 @@ fn custom_transport_or_lifetime_proxies_do_not_offer_launcher_reuse() {
         assert!(health.registered);
         assert!(!health.reusable, "{args:?}");
     }
+    std::fs::remove_file(attempt_log.with_extension("jsonl.lock")).unwrap();
+    std::fs::remove_file(attempt_log).unwrap();
 }
 
 #[test]
@@ -2429,6 +2510,7 @@ fn stateless_refuses_explicit_persistent_storage_before_opening_it() {
     for options in [
         ["--retrieval-store-path", name],
         ["--observation-ledger-path", name],
+        ["--log-file", name],
         ["--retrieval-backend", "filesystem"],
         ["--fidelity", "reversible"],
     ] {
@@ -7785,6 +7867,21 @@ fn wait_for_events(proxy: &ProxyProcess, expected: usize) -> Vec<MeasurementEven
     }
 }
 
+fn wait_for_attempt_log(path: &std::path::Path, expected: usize) -> String {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let contents = std::fs::read_to_string(path).unwrap();
+        if contents.ends_with('\n') && contents.lines().count() >= expected {
+            return contents;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected {expected} persisted attempt lines"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn body_text(mut response: ureq::http::Response<ureq::Body>) -> String {
     let mut text = String::new();
     response
@@ -7947,6 +8044,7 @@ fn upstream_http_errors_preserve_status_body_and_retry_after() {
 fn upstream_retry_replays_identical_bytes_after_the_rate_limit_and_records_two_attempts() {
     let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let ledger = unique_temp_path("proxy_retry").with_extension("db");
+    let attempt_log = ledger.with_extension("jsonl");
     let proxy = ProxyProcess::start_with_env(
         &format!("http://{}", upstream.server_addr()),
         &[
@@ -7960,6 +8058,7 @@ fn upstream_retry_replays_identical_bytes_after_the_rate_limit_and_records_two_a
         &[
             ("TOKENFOLD_ANALYTICS_ENABLED", "true"),
             ("TOKENFOLD_ANALYTICS_LEDGER_DB", ledger.to_str().unwrap()),
+            ("TOKENFOLD_LOG", attempt_log.to_str().unwrap()),
         ],
     );
     let handled = thread::spawn(move || {
@@ -8019,9 +8118,21 @@ fn upstream_retry_replays_identical_bytes_after_the_rate_limit_and_records_two_a
     assert!(events[0].provider_usage.is_none());
     assert_eq!(events[1].provider_usage.unwrap().prompt_tokens, Some(7));
     assert_eq!(std::fs::read_to_string(&ledger).unwrap().lines().count(), 1);
+    let lines = wait_for_attempt_log(&attempt_log, 2);
+    let attempts: Vec<_> = lines
+        .lines()
+        .map(|line| {
+            tokenfold_core::measurement::parse_event(line)
+                .unwrap()
+                .attempt
+        })
+        .collect();
+    assert_eq!(attempts, [1, 2]);
     drop(proxy);
     std::fs::remove_file(ledger.with_extension("db.lock")).unwrap();
     std::fs::remove_file(ledger).unwrap();
+    std::fs::remove_file(attempt_log.with_extension("jsonl.lock")).unwrap();
+    std::fs::remove_file(attempt_log).unwrap();
 }
 
 #[test]

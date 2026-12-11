@@ -2063,6 +2063,7 @@ dependencies = [
  "tokenfold-core",
  "ureq",
  "webpki-root-certs",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

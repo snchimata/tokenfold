@@ -683,6 +683,26 @@ or via `TOKENFOLD_PROXY_UPSTREAM_POOL_MAX_IDLE` and
 effective values and their sources. Proxies with a nondefault pool are not
 eligible for launcher reuse.
 
+### Private provider attempt log
+
+`--log-file PATH` writes one JSON line per completed provider attempt, including
+retry attempts. It keeps the existing stderr output unchanged. Use a dedicated
+path in a directory you control. The proxy omits model names, uses a separate
+proxy-generated ID across retries, and never writes bodies, headers, upstream URLs or credentials to this
+file. `config show` reports only whether it is configured and its source.
+
+The proxy requires owner-only permissions, refuses links and foreign file
+formats, and reserves `PATH.lock` for its writer lock and `PATH.1` for its one
+rotated generation. Each active generation is capped at 4 MiB. The proxy writes
+after responding, so an abrupt stop can lose pending attempt records. An ongoing
+write failure stops diagnostic logging with a warning; it does not change the
+provider response. `--stateless` cannot use the attempt log, and a proxy with
+file logging is not eligible for launcher reuse.
+
+Use `[proxy].log_file` in trusted TOML or `TOKENFOLD_PROXY_LOG_FILE` in the
+environment. `TOKENFOLD_LOG` is a fallback path when the explicit environment
+variable is not set. The command-line flag takes precedence over both.
+
 ### Upstream timeouts
 
 `--upstream-timeout-secs` caps the whole upstream exchange, including response

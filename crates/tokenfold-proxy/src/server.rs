@@ -57,6 +57,7 @@ use tokenfold_core::{
 use ureq::http::{Uri, uri::PathAndQuery};
 
 use crate::{
+    attempt_log::AttemptLog,
     cache_layout, guard,
     routes::{Routes, count_generation_path, provider_adapter},
     thinking,
@@ -112,6 +113,7 @@ fn recover_compression<T>(_config: &ProxyConfig, work: impl FnOnce() -> T) -> Op
 
 pub struct ProxyConfig {
     pub identity: ProxyIdentity,
+    pub attempt_log: Option<Arc<AttemptLog>>,
     pub context_limits: crate::context_limit::Limits,
     pub idle_exit: Option<Duration>,
     pub workers: usize,
@@ -385,7 +387,10 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
             return status;
         }
     };
-    let mut ledger = None;
+    let mut accounting = ResponseAccounting {
+        ledger: None,
+        attempts: (config.attempt_log.is_some() && !is_control).then(Arc::default),
+    };
     let (status, resp) = match (method.clone(), path) {
         (Method::Get, "/livez") => text_response(200, "ok"),
         (Method::Get, "/readyz") => json_response(
@@ -421,12 +426,20 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
             &headers,
             body,
             *request.http_version() == (1, 1),
-            &mut ledger,
+            &mut accounting,
         ),
     };
     let _ = respond(request, resp);
-    if let Some(ledger) = ledger {
-        ledger.publish();
+    if let Some(ledger) = accounting.ledger {
+        ledger.publish(accounting.attempts.as_deref());
+    }
+    if let Some((log, pending)) = config.attempt_log.as_ref().zip(accounting.attempts) {
+        let events = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
+        let sequence = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let id = format!("{}:{sequence}", config.identity.instance_id);
+        for event in &events {
+            log.record(&id, event);
+        }
     }
     status
 }
@@ -1483,7 +1496,7 @@ fn handle_passthrough(
     headers: &[Header],
     body: Vec<u8>,
     allow_stream_projection: bool,
-    accounting: &mut Option<ProxyLedgerAttempt>,
+    accounting: &mut ResponseAccounting,
 ) -> (u16, Response<BodyReader>) {
     let path = target.path();
     let selection_enabled = config.routes.selection_enabled();
@@ -1954,7 +1967,7 @@ fn handle_passthrough(
         }
         spec.local_after_tokens = spec.local_before_tokens;
     }
-    *accounting = ledger.map(|store| {
+    accounting.ledger = ledger.map(|store| {
         // Client-supplied values never become raw IDs in persistent telemetry.
         let id = client_request_id
             .map_or_else(|| request_id.clone(), |id| format!("tc-{}", opaque_id(id)));
@@ -2019,7 +2032,7 @@ fn handle_passthrough(
             event: Arc::default(),
         }
     });
-    let sink = terminal_sink(accounting.as_ref());
+    let sink = terminal_sink(accounting.ledger.as_ref(), accounting.attempts.as_ref());
     let response_mode = if method == Method::Head {
         ResponseMode::Head
     } else if count_only {
@@ -2063,7 +2076,7 @@ fn handle_passthrough(
         &method,
         headers,
         &forward_body,
-        &mut spec,
+        (&mut spec, accounting.attempts.as_deref()),
         direct,
     );
     let check_context = adapter == Some(AdapterFormat::AnthropicMessages)
@@ -2255,7 +2268,13 @@ struct ObservationRun {
 
 /// Writes the one terminal event per attempt as a single JSON line on stderr, beside the access
 /// log. Counters, IDs and revisions only: never payload text, headers, or credentials.
-fn log_event(event: &MeasurementEvent) {
+fn log_event(event: &MeasurementEvent, attempts: Option<&Mutex<Vec<MeasurementEvent>>>) {
+    if let Some(attempts) = attempts {
+        attempts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(event.clone());
+    }
     if let Ok(line) = format_event_line(event) {
         eprintln!("{line}");
     }
@@ -2288,9 +2307,16 @@ struct ProxyLedgerAttempt {
     event: Arc<Mutex<Option<MeasurementEvent>>>,
 }
 
+struct ResponseAccounting {
+    ledger: Option<ProxyLedgerAttempt>,
+    // Bounded by the retry limit plus the terminal attempt. Disk writes must not consume the
+    // upstream retry budget or interrupt delivery of the response body.
+    attempts: Option<Arc<Mutex<Vec<MeasurementEvent>>>>,
+}
+
 impl ProxyLedgerAttempt {
     // Persist after tiny_http has sent the response, so compaction cannot delay this client.
-    fn publish(mut self) {
+    fn publish(mut self, attempts: Option<&Mutex<Vec<MeasurementEvent>>>) {
         let event = self.event.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(event) = event {
             if event.completion == CompletionState::Completed {
@@ -2299,18 +2325,24 @@ impl ProxyLedgerAttempt {
             if self.store.append(&self.record).is_err() {
                 eprintln!("analytics: could not append proxy ledger row");
             }
-            log_event(&event);
+            log_event(&event, attempts);
         }
     }
 }
 
-fn terminal_sink(ledger: Option<&ProxyLedgerAttempt>) -> EventSink {
+fn terminal_sink(
+    ledger: Option<&ProxyLedgerAttempt>,
+    attempts: Option<&Arc<Mutex<Vec<MeasurementEvent>>>>,
+) -> EventSink {
     match ledger {
         Some(ledger) => {
             let pending = Arc::clone(&ledger.event);
             Box::new(move |event| *pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(event))
         }
-        None => Box::new(|event| log_event(&event)),
+        None => {
+            let attempts = attempts.cloned();
+            Box::new(move |event| log_event(&event, attempts.as_deref()))
+        }
     }
 }
 
@@ -2320,9 +2352,10 @@ fn forward_with_retries(
     method: &Method,
     headers: &[Header],
     body: &[u8],
-    spec: &mut MeasurementSpec,
+    accounting: (&mut MeasurementSpec, Option<&Mutex<Vec<MeasurementEvent>>>),
     direct: bool,
 ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    let (spec, attempts) = accounting;
     const MAX_RETRY_WAIT: Duration = Duration::from_secs(30);
     // The native connector may round a TCP attempt up to 10 ms.
     const MIN_RETRY_BUDGET: Duration = Duration::from_millis(10);
@@ -2382,7 +2415,7 @@ fn forward_with_retries(
         spec.attempt += 1;
         spec.local_transform_micros = None; // reuse the admitted bytes without re-compressing
         result = send_upstream(agent, uri.clone(), method, headers, body, deadline, direct);
-        log_event(&event);
+        log_event(&event, attempts);
     }
     result
 }
@@ -3250,6 +3283,7 @@ mod response_tests {
                 stream: None,
             };
             let config = ProxyConfig {
+                attempt_log: None,
                 context_limits: crate::context_limit::Limits::default(),
                 identity: ProxyIdentity::new(
                     env!("CARGO_PKG_VERSION"),
@@ -3453,7 +3487,7 @@ mod response_tests {
             None,
             "tc-large-test",
             MeasurementSpec::new("tc-large-test"),
-            terminal_sink(None),
+            terminal_sink(None, None),
             ResponseMode::Standard,
             None,
         );
@@ -3481,7 +3515,7 @@ mod response_tests {
                 None,
                 "tc-stream-test",
                 MeasurementSpec::new("tc-stream-test"),
-                terminal_sink(None),
+                terminal_sink(None, None),
                 ResponseMode::AnthropicClientUsage {
                     saved: 3,
                     allow_stream,

@@ -30,5 +30,8 @@ webpki-root-certs = "1"
 # std has no portable signal-handler API; used only by the proxy shutdown boundary.
 ctrlc = { version = "3.5", features = ["termination"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+
 [dev-dependencies]
 rcgen = "0.14"

@@ -1,7 +1,9 @@
+mod attempt_log;
 mod cache_layout;
 mod client_usage;
 mod context_limit;
 mod guard;
+mod private_file;
 mod routes;
 mod server;
 mod thinking;
@@ -252,6 +254,7 @@ fn main() {
         && !cli.observe
         && cli.route_headers.is_empty()
         && cli.upstream_provider.is_none()
+        && cli.log_file.is_none()
         && !cli.no_env_proxy
         && cli.http_proxy.is_none()
         && !ambient_egress
@@ -268,8 +271,17 @@ fn main() {
         eprintln!("error: {error}");
         std::process::exit(error.exit_code());
     });
+    let attempt_log = cli.log_file.as_deref().map(|path| {
+        attempt_log::AttemptLog::open(path, attempt_log::MAX_BYTES)
+            .map(Arc::new)
+            .unwrap_or_else(|_| {
+                eprintln!("error: could not open or lock the owner-only proxy attempt log");
+                std::process::exit(5);
+            })
+    });
     let config = server::ProxyConfig {
         identity,
+        attempt_log,
         context_limits: context_limit::Limits::default(),
         idle_exit: cli.idle_exit_secs.map(Duration::from_secs),
         workers,
