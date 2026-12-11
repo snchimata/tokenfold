@@ -6,10 +6,35 @@ use crate::transforms::text_select::{
     ReversibleTextPlan, SelectionSpan, coalesce_spans, plan_with,
 };
 
-use super::signals::{LogSignal, diagnostic_continuation, log_signal};
+use super::signals::{
+    LogSignal, diagnostic_continuation, framework_diagnostic, log_signal, pytest_detail,
+};
 
 pub(crate) const TRANSFORM_ID: &str = "log_select";
-pub(crate) const TRANSFORM_VERSION: &str = "1.1.0";
+pub(crate) const TRANSFORM_VERSION: &str = "1.2.0";
+
+fn log_identity(line: &str) -> bool {
+    line.strip_prefix("Cargo build session: cb-")
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        || line.strip_prefix("commit ").is_some_and(|id| {
+            matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        || line
+            .strip_prefix("CI run: gh-run-")
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn cargo_progress(line: &str) -> bool {
+    line.strip_prefix("Compiling ")
+        .or_else(|| line.strip_prefix("Checking "))
+        .and_then(|rest| rest.split_once(" v"))
+        .is_some_and(|(name, version)| {
+            !name.is_empty()
+                && !name.contains(char::is_whitespace)
+                && version.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        })
+        || line.starts_with("Finished ") && line.contains(" profile")
+}
 
 pub(crate) fn plan_selection(
     text: &str,
@@ -29,7 +54,7 @@ pub(crate) fn plan_selection(
         namespace,
         EvidenceProducer::LogSelect,
         |text, query, budget| {
-            select_spans(text, query, budget, max_items, &expired).map(|(spans, _)| spans)
+            select_spans(text, query, budget, max_items, true, &expired).map(|(spans, _)| spans)
         },
     )
 }
@@ -39,6 +64,7 @@ pub(crate) fn select_spans(
     query: &str,
     budget: usize,
     max_items: Option<usize>,
+    whole_build_log: bool,
     expired: &impl Fn() -> bool,
 ) -> Option<(Vec<SelectionSpan>, usize)> {
     let mut spans = Vec::new();
@@ -53,19 +79,30 @@ pub(crate) fn select_spans(
             return None;
         }
         let signal = log_signal(line);
+        let trimmed = line.trim();
+        let identity = whole_build_log && log_identity(trimmed);
         let keep = match signal {
             LogSignal::Diagnostic | LogSignal::TraceStart | LogSignal::Summary => true,
             LogSignal::Other => {
-                in_diagnostic
-                    && (diagnostic_continuation(line)
-                        || line.trim().is_empty()
-                            && lines.peek().is_some_and(|next| {
-                                diagnostic_continuation(next)
-                                    || log_signal(next) == LogSignal::TraceStart
-                            }))
+                identity
+                    || whole_build_log
+                        && (framework_diagnostic(trimmed)
+                            || trimmed.starts_with(">  ")
+                                && lines
+                                    .peek()
+                                    .is_some_and(|next| pytest_detail(next).is_some()))
+                    || in_diagnostic
+                        && (whole_build_log && pytest_detail(line).is_some()
+                            || diagnostic_continuation(line)
+                                && !(whole_build_log && cargo_progress(trimmed))
+                            || trimmed.is_empty()
+                                && lines.peek().is_some_and(|next| {
+                                    diagnostic_continuation(next)
+                                        || log_signal(next) == LogSignal::TraceStart
+                                }))
             }
         };
-        in_diagnostic = keep && signal != LogSignal::Summary;
+        in_diagnostic = keep && !identity && signal != LogSignal::Summary;
         if keep {
             remaining = remaining.checked_sub(line.len())?;
             available = available.checked_sub(1)?;
@@ -128,12 +165,175 @@ mod tests {
     };
     use std::fmt::Write;
 
+    const JEST_FAILURE: &str = concat!(
+        "FAIL packages/media/src/resize.test.ts\r\n",
+        "  ● resize job › preserves portrait orientation\r\n",
+        "    Jest worker encountered 4 child process exceptions, exceeding retry limit of 3\r\n",
+        "    at ChildProcessWorker.initialize (jest-worker/ChildProcessWorker.js:181:21)\r\n",
+        "Worker 3: SIGABRT (core dumped)\r\n",
+    );
+    const JEST_SUMMARY: &str = concat!(
+        "Test Suites: 1 failed, 987 passed, 988 total\r\n",
+        "Tests:       1 failed, 987 passed, 988 total\r\n",
+    );
+
+    fn jest_log() -> String {
+        let mut input = String::from(concat!(
+            "$ jest --ci --maxWorkers=4\r\n",
+            "commit 0123456789abcdef0123456789abcdef01234567\r\n",
+            "CI run: gh-run-814593\r\n",
+            "Determining test suites to run across 988 workspace packages...\r\n",
+        ));
+        for suite in 0..987 {
+            writeln!(
+                input,
+                "PASS packages/orders/tests/report_{suite:03}.test.ts (0.{} s)\r",
+                200 + suite % 97
+            )
+            .unwrap();
+        }
+        input.push_str(JEST_FAILURE);
+        input.push_str("FAIL deployment/prod\r\n");
+        input.push_str(JEST_SUMMARY);
+        input.push_str("Ran all test suites.\r\n");
+        input
+    }
+
+    #[test]
+    fn jest_detection_does_not_need_to_see_the_late_failure() {
+        use crate::router::{ContentKind, detect};
+
+        let input = jest_log();
+        assert_eq!(input.lines().count(), 1000);
+        assert!(!input.lines().take(32).any(|line| line.starts_with("FAIL")));
+        for unrelated in [
+            "$ jest --ci --maxWorkers=4\nRun that command from the project root.",
+            "PASS packages/orders/tests/report_000.test.ts (0.200 s)\nCopy this line into the guide.",
+        ] {
+            assert_ne!(detect(unrelated.as_bytes()), ContentKind::BuildLog);
+        }
+        assert_eq!(detect(input.as_bytes()), ContentKind::BuildLog);
+        let no_progress = input.replace(
+            "Determining test suites to run across 988 workspace packages...\r\n",
+            "",
+        );
+        assert_eq!(detect(no_progress.as_bytes()), ContentKind::BuildLog);
+    }
+
+    #[test]
+    fn jest_keeps_failed_test_worker_signal_and_summary_inline() {
+        let input = jest_log();
+        let plan = plan_selection(&input, "", input.len() * 3 / 10, "sdk", None, || false)
+            .expect("the Jest log can be selected");
+        let frame: serde_json::Value = serde_json::from_slice(&plan.wire).unwrap();
+        let kept: Vec<_> = frame[TEXT_FRAME_KEY]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert!(
+            kept.iter().any(|part| part.contains(JEST_FAILURE)),
+            "failed test name, stack, and unindented worker signal must stay inline"
+        );
+        assert!(kept.iter().any(|part| part.contains(JEST_SUMMARY)));
+        for literal in ["0123456789abcdef0123456789abcdef01234567", "gh-run-814593"] {
+            assert!(kept.iter().any(|part| part.contains(literal)), "{literal}");
+        }
+        assert_wire_savings_and_restore(&input, &plan);
+        assert!(
+            !kept
+                .iter()
+                .any(|part| part.contains("FAIL deployment/prod"))
+        );
+    }
+
+    #[test]
+    fn framework_logs_keep_exact_assertions_locations_and_summary() {
+        let pytest_failure = concat!(
+            ">       assert ledger.remaining(batch) == 12\r\n",
+            "E       assert 9 == 12\r\n",
+        );
+        let cargo_failure = concat!(
+            "error[E0308]: mismatched types\r\n",
+            "   --> crates/dispatch/src/reserve.rs:57:13\r\n",
+            "    | expected a numeric reservation count\r\n",
+        );
+        let cases = [
+            (
+                "pytest",
+                "================== test session starts ==================\r\n",
+                "tests/test_reserve.py::test_weekly_batch PASSED [worker gw4]\r\n",
+                pytest_failure,
+                "tests/test_reserve.py:57: AssertionError\r\nFAILED tests/test_reserve.py::test_fenced_batch\r\n================== 1 failed, 993 passed ==================\r\n",
+            ),
+            (
+                "cargo",
+                "   Compiling dispatch v0.2.1\r\nCargo build session: cb-c031d03b71aa\r\n",
+                "   Compiling inventory_indexer v1.3.1 (workspace checks complete)\r\n",
+                cargo_failure,
+                "error: could not compile dispatch due to 1 previous error\r\n",
+            ),
+            (
+                "legacy npm",
+                "> warehouse@0.1.0 test\r\n> node scripts/check-reserves.js\r\n",
+                "npm http fetch GET 200 https://registry.example.invalid/task-metrics 90ms\r\n",
+                "npm ERR! code ERESOLVE\r\nnpm ERR! Could not resolve dependency @example/warehouse@2.4.1\r\n",
+                "npm ERR! A complete log can be found in: /tmp/npm-ledger.log\r\n",
+            ),
+            (
+                "modern npm",
+                "> warehouse@0.1.0 test\r\n> node scripts/check-reserves.js\r\n",
+                "npm http fetch GET 200 https://registry.example.invalid/task-metrics 90ms\r\n",
+                "npm error code ERESOLVE\r\nnpm error Could not resolve dependency @example/warehouse@2.4.1\r\n",
+                "npm error A complete log can be found in: /tmp/npm-ledger.log\r\n",
+            ),
+        ];
+        for (framework, header, filler, failure, summary) in cases {
+            let before = 66 - header.lines().count();
+            let after = 1000 - 66 - failure.lines().count() - summary.lines().count();
+            let input = format!(
+                "{header}{}{failure}{}{summary}",
+                filler.repeat(before),
+                filler.repeat(after)
+            );
+            assert_eq!(input.lines().count(), 1000);
+            assert_eq!(input.lines().nth(66), failure.lines().next());
+            assert_eq!(
+                crate::router::detect(input.as_bytes()),
+                crate::router::ContentKind::BuildLog,
+                "{framework}"
+            );
+            let plan = plan_selection(&input, "", input.len() * 3 / 10, "sdk", None, || false)
+                .expect(framework);
+            let frame: serde_json::Value = serde_json::from_slice(&plan.wire).unwrap();
+            let kept: Vec<_> = frame[TEXT_FRAME_KEY]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect();
+            for literal in [failure, summary] {
+                assert!(
+                    kept.iter().any(|part| part.contains(literal)),
+                    "{framework} must retain {literal:?} inline"
+                );
+            }
+            if framework == "cargo" {
+                assert!(kept.iter().any(|part| part.contains("cb-c031d03b71aa")));
+            }
+            assert!(!kept.iter().any(|part| part.contains(filler)));
+            assert_wire_savings_and_restore(&input, &plan);
+        }
+    }
+
     #[test]
     fn keeps_the_complete_chained_traceback_on_line_67() {
         let traceback = concat!(
             "Traceback (most recent call last):\r\n",
             "  File \"inventory.py\", line 41, in reserve\r\n",
-            "    ledger.fetch(batch)\r\n",
+            "    Compiling = ledger.fetch(batch)\r\n",
+            "                ^^^^^^^^^^^^^^^^^^^\r\n",
             "OSError: inventory ledger unavailable\r\n",
             "\r\n",
             "During handling of the above exception, another exception occurred:\r\n",
@@ -181,6 +381,10 @@ mod tests {
             "the entire chained traceback, including both blank separators, must stay inline"
         );
 
+        assert_wire_savings_and_restore(&input, &plan);
+    }
+
+    fn assert_wire_savings_and_restore(input: &str, plan: &ReversibleTextPlan) {
         let estimator = crate::token_estimator::configured_estimator();
         assert!(estimator.info().is_exact);
         let original = estimator.count_bytes(input.as_bytes());

@@ -14,6 +14,54 @@ pub(crate) enum LogSignal {
     Other,
 }
 
+pub(crate) fn jest_suite(line: &str, prefix: &str) -> bool {
+    line.strip_prefix(prefix)
+        .and_then(|rest| rest.split_ascii_whitespace().next())
+        .is_some_and(|path| {
+            path.starts_with("packages/") || path.contains(".test.") || path.contains(".spec.")
+        })
+}
+
+pub(super) fn pytest_detail(line: &str) -> Option<&str> {
+    line.strip_prefix("E  ").map(str::trim_start)
+}
+
+fn exception_header(line: &str) -> bool {
+    line.split_once(':')
+        .is_some_and(|(kind, _)| exception_kind(kind))
+}
+
+fn exception_kind(kind: &str) -> bool {
+    kind.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+        && kind.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        && (kind.ends_with("Error") || kind.ends_with("Exception"))
+}
+
+pub(super) fn framework_diagnostic(line: &str) -> bool {
+    jest_suite(line, "FAIL ")
+        || line
+            .strip_prefix("Worker ")
+            .and_then(|rest| rest.split_once(": SIG"))
+            .is_some_and(|(id, signal)| {
+                let signal = signal.split_ascii_whitespace().next().unwrap_or_default();
+                !id.is_empty()
+                    && id.bytes().all(|byte| byte.is_ascii_digit())
+                    && !signal.is_empty()
+                    && signal.bytes().all(|byte| byte.is_ascii_uppercase())
+            })
+        || line
+            .strip_prefix("FAILED ")
+            .is_some_and(|rest| rest.contains(".py::"))
+        || pytest_detail(line).is_some_and(exception_header)
+        || line.split_once(": ").is_some_and(|(prefix, rest)| {
+            prefix.rsplit_once(".py:").is_some_and(|(_, n)| {
+                !n.is_empty()
+                    && n.bytes().all(|byte| byte.is_ascii_digit())
+                    && (exception_kind(rest) || exception_header(rest))
+            })
+        })
+}
+
 pub(crate) fn log_signal(line: &str) -> LogSignal {
     let line = super::logs::strip_timestamp(line.trim());
     if line.starts_with("Traceback (most recent call last):")

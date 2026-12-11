@@ -71,6 +71,7 @@ pub(crate) fn plan_selection(
                         query,
                         local_budget,
                         available,
+                        false, // A mixed fragment may contain prose that resembles framework output.
                         &expired,
                     ),
                     SectionKind::Diff => {

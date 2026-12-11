@@ -777,6 +777,15 @@ fn build_log<'a>(first: &str, lines: impl Iterator<Item = &'a str> + Clone) -> b
     lines.clone().any(build_log_line)
         || (first == "Build succeeded." && lines.clone().any(|line| line.ends_with(" Error(s)")))
         || (first.starts_with("warning:") && lines.clone().any(|line| line.starts_with("--> ")))
+        || ((first.split_ascii_whitespace().take(2).eq(["$", "jest"])
+            || lines.clone().any(|line| {
+                line == "Determining test suites to run..."
+                    || line.starts_with("Determining test suites to run across ")
+            }))
+            && lines.clone().any(|line| {
+                crate::transforms::signals::jest_suite(line, "PASS ")
+                    || crate::transforms::signals::jest_suite(line, "FAIL ")
+            }))
         || (first.starts_with("> ")
             && first
                 .split_whitespace()
