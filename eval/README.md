@@ -369,7 +369,10 @@ therefore remain blocked; keep the experimental capability small.
 `no_effect`, and conditionally `beneficial_for_declared_scope`. Observed losses and
 safety violations are never erased by gains or lower token counts. Separate
 `quality_gate`, `economics_gate`, `evidence_complete`, and `claim_blockers` expose
-why a favorable point estimate is insufficient.
+why a favorable point estimate is insufficient. A `quality_gate` pass requires
+qualifying held-out pairs, verified changed treatment, complete declared operation
+records, and reviewed bounds within the frozen thresholds. Missing prices or
+billing evidence can block an economics claim without invalidating quality evidence.
 
 Claim mode requires held-out provenance, sufficient predeclared independent tasks
 and trials, lawful exposure/selection, complete comparable single-basis economics,

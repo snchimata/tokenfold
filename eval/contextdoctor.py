@@ -789,8 +789,11 @@ def _build_report(experiment):
         blockers.add("safety_violation")
     if regressions:
         blockers.add("observed_regressions")
-    quality_pass = quality_bounds is not None and not any(k in blockers for k in
-        ("quality_uncertainty_crosses_boundary", "invalid_method_review", "missing_reviewed_inference_policy", "observed_regressions", "safety_violation"))
+    # Only accounting and cost-improvement blockers may coexist with a quality pass.
+    quality_pass = quality_bounds is not None and blockers <= {
+        "unknown_cost_coverage", "missing_price_evidence", "unbound_billing_evidence",
+        "incomplete_cost_evidence", "no_positive_cost_improvement_interval",
+    }
     verdict = ("invalid" if outcomes["invalid"] or invalid_ledger else "regressed" if regressions or safety else
                "no_effect" if evidence_complete and not candidate_exposed else
                "beneficial_for_declared_scope" if not blockers else "inconclusive")

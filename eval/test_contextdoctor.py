@@ -459,6 +459,50 @@ class Reporting(Contracts):
         self.assertFalse(r["quality_gate"])
         self.assertIn("quality_uncertainty_crosses_boundary", r["claim_blockers"])
 
+    def test_quality_gate_requires_qualifying_evidence_even_when_bounds_pass(self):
+        # Fabricated evidence and permissive bounds exercise the gate, not model quality.
+        for blocker in ("not_held_out", "diagnostic_only", "inadequate_sample", "no_applied_treatment",
+                        "unknown_exposure", "missing_or_mismatched_operation_reference",
+                        "unfinished_operations", "missing_category_operations", "incomplete_cost_evidence"):
+            with self.subTest(blocker=blocker):
+                m, ep, ev = save_case(self.root, [(True, True)] * 8)
+                if blocker != "not_held_out":
+                    for task in m["tasks"]:
+                        task["provenance"]["class"] = "held_out"
+                a = m["analysis"]
+                a.update(mode="diagnostic" if blocker == "diagnostic_only" else "claim",
+                         min_tasks=9 if blocker == "inadequate_sample" else 8,
+                         method="task_hoeffding_bonferroni", confidence="0.75",
+                         noninferiority_margin="0.9", regression_ceiling="0.9")
+                if blocker == "no_applied_treatment":
+                    for e in ep:
+                        e["treatment"].update(disposition="no_op", output_hash=H)
+                elif blocker == "unknown_exposure":
+                    ep[1]["treatment"]["disposition"] = "unknown"
+                elif blocker == "missing_or_mismatched_operation_reference":
+                    ep[0]["operation_ids"].append("unrecorded-operation")
+                elif blocker == "unfinished_operations":
+                    ev.pop()  # Leave the last dispatch without a terminal event.
+                elif blocker == "missing_category_operations":
+                    ep[-1]["operation_ids"].clear()
+                    del ev[-2:]  # The last episode has no recorded model operation.
+                elif blocker == "incomplete_cost_evidence":
+                    ev[-1]["cost"] = ev[-2]["cost"].copy()
+                review = encode({"schema_version": "1.0", "kind": "contextdoctor.method_review",
+                                 "analysis_hash": cd.canonical_digest({k: v for k, v in a.items() if k != "review_hash"}),
+                                 "method": a["method"], "independent": True, "approved": True,
+                                 "reviewer": "synthetic-test-reviewer", "evidence_hash": H})
+                (self.root / "review.json").write_bytes(review)
+                a["review_hash"] = digest(review)
+                m["bindings"]["artifacts"][a["review_hash"]] = "review.json"
+                rebind(self.root, m, ep, ev)
+                report = self.report()
+                self.assertIn(blocker, report["claim_blockers"])
+                self.assertIsNotNone(report["quality_bounds"])
+                self.assertNotIn("quality_uncertainty_crosses_boundary", report["claim_blockers"])
+                self.assertFalse(report["economics_gate"])
+                self.assertEqual(report["quality_gate"], blocker == "incomplete_cost_evidence")
+
 
 class GoldenFixtures(unittest.TestCase):
     def test_public_synthetic_controls_have_stable_reports(self):
