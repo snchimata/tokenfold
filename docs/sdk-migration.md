@@ -31,6 +31,12 @@ Per-call options override client defaults, which override file defaults.
 Compressor allowlists and disables from config remain restrictions. Config
 does not enable storage or authorize a change in fidelity.
 
+A positive SDK deadline limits optional preparation. An unchanged fallback
+must still pass mandatory safety checks. A very small input can finish
+those checks after the optional deadline; if admission cannot be verified,
+the SDK returns no output. An unavailable token count never satisfies a hard
+target. An explicit zero deadline still skips optional preparation.
+
 By default, SDK provider calls use the bundled model registry. Naming a model
 in the request does not load local overrides. The explicit SDK `model` option
 can still select a trusted profile from the configured `models.toml`.

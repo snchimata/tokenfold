@@ -669,6 +669,11 @@ fn prepare(
             Some(if expired() { "deadline" } else { reason })
         });
     if let Some(ms) = policy.deadline_ms.filter(|&ms| ms > 0) {
+        // An interrupted positive-budget scan cannot authorize returning the
+        // original, regardless of whether the tokenizer is already warm.
+        if skip == Some("deadline") {
+            verify_unpriced_data(&text, format, &policy, expired)?;
+        }
         let limit = Duration::from_millis(ms);
         let ready = crate::token_estimator::prepare_sdk_data_estimator(
             policy.sdk_model,
@@ -844,8 +849,15 @@ fn verify_unpriced_data(
     mut expired: impl FnMut() -> bool,
 ) -> Result<(), ErrorData> {
     let bytes = text.as_bytes();
+    // A cold tokenizer worker may start after the optional deadline. Finish the
+    // mandatory proof only for a tiny baseline; larger checks stay deadline-bound.
+    const MAX_TINY_ADMISSION_BYTES: usize = 256;
+    let mut expired = || bytes.len() > MAX_TINY_ADMISSION_BYTES && expired();
     let not_json = |_| ErrorData::new(Code::NotJson);
     let busy = || ErrorData::new(Code::Busy);
+    if expired() {
+        return Err(busy());
+    }
     if format == InputFormat::Json {
         if policy.representation == Some(Representation::Folded) {
             let value = crate::transforms::json::parse_json_checked(bytes, &mut expired)
@@ -1344,6 +1356,62 @@ mod tests {
     }
 
     #[test]
+    fn tiny_unpriced_json_still_needs_admission_after_optional_expiry() {
+        let policy = CompressionPolicy::builder().build().unwrap();
+        let folded = CompressionPolicy::builder()
+            .representation(Representation::Folded)
+            .build()
+            .unwrap();
+        let expired = || true;
+        let verify = |text, policy| verify_unpriced_data(text, InputFormat::Json, policy, expired);
+        assert!(verify(r#"{ "items": [1, 2] }"#, &policy).is_ok());
+        assert!(matches!(
+            verify(r#"{ "items": [1,"#, &policy),
+            Err(ErrorData {
+                code: Code::NotJson,
+                ..
+            })
+        ));
+        assert!(matches!(
+            verify(r#"{"__tf_dict__":["v"],"__tf_data__":[[0]]}"#, &folded),
+            Err(ErrorData {
+                code: Code::NotJson,
+                ..
+            })
+        ));
+        assert!(matches!(
+            verify(r#"{ "key": "sk-TESTONLY0123456789abcdefghijkl" }"#, &policy),
+            Err(ErrorData {
+                code: Code::Busy,
+                ..
+            })
+        ));
+        let large = format!(r#"{{"text":"{}"}}"#, "x".repeat(4096));
+        assert!(matches!(
+            verify(&large, &policy),
+            Err(ErrorData {
+                code: Code::Busy,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn explicit_zero_deadline_still_returns_an_unchanged_large_baseline() {
+        let raw = format!(r#"{{ "text": "{}" }}"#, "abc ".repeat(100));
+        let wire = serde_json::json!({
+            "input": {"kind": "text", "text": raw},
+            "options": {"format": "json", "policy": {"deadline_ms": 0}}
+        });
+        let reply: serde_json::Value =
+            serde_json::from_str(&prepare_json(&wire.to_string()).unwrap()).unwrap();
+        assert_eq!(reply["output"], raw);
+        assert_eq!(reply["reason"], "deadline");
+        assert!(reply["tokens_before"].is_number());
+        assert_eq!(reply["tokens_before"], reply["tokens_after"]);
+    }
+
+    #[test]
     fn sdk_data_preparation_spends_only_one_deadline() {
         fn decide(text: &str, start: Instant) -> serde_json::Value {
             let call = serde_json::from_value(serde_json::json!({
@@ -1365,6 +1433,9 @@ mod tests {
         let late = decide(original, expired);
         assert_eq!(late["output"], original);
         assert_eq!(late["reason"], "deadline");
+        let malformed = decide(r#"{ "items": [1,"#, expired);
+        assert_eq!(malformed["error"]["code"], "not_json");
+        assert!(malformed.get("output").is_none());
 
         let credential = r#"{ "key": "sk-TESTONLY0123456789abcdefghijkl", "items": [1,2] }"#;
         let late = decide(credential, expired);

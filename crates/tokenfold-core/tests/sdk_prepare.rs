@@ -2061,7 +2061,7 @@ fn cold_data_preparation_respects_native_admission() {
     let reply = run(&wire);
     println!("standalone cold {case}: {:?}", start.elapsed());
     if case == "optional" {
-        assert_eq!(reply["output"], raw);
+        assert_eq!(reply["output"], raw, "cold optional admission: {reply}");
         assert_eq!(reply["reason"], "deadline");
         assert!(reply["tokens_before"].is_null());
         assert!(reply["tokens_after"].is_null());
