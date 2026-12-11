@@ -280,6 +280,7 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
             .env_remove("TOKENFOLD_PROXY_NO_ENV_PROXY")
             .env_remove("TOKENFOLD_PROXY_ALLOW_CLIENT_UPSTREAM")
             .env_remove("TOKENFOLD_PROXY_ROUTE_HEADER")
+            .env_remove("TOKENFOLD_PROXY_UPSTREAM_PROVIDER")
             .env_remove("TOKENFOLD_PROXY_UPSTREAM_POOL_MAX_IDLE")
             .env_remove("TOKENFOLD_PROXY_UPSTREAM_POOL_MAX_IDLE_PER_HOST")
             .env_remove("ALL_PROXY")
@@ -3924,6 +3925,7 @@ fn config_show_reports_proxy_value_sources_without_exposing_paths_or_credentials
         .arg(&config)
         .args(["config", "show"])
         .env("TOKENFOLD_PROXY_WORKERS", "3")
+        .env("TOKENFOLD_PROXY_UPSTREAM_PROVIDER", "llama.cpp")
         .env("TOKENFOLD_PROXY_UPSTREAM_POOL_MAX_IDLE", " 0 ")
         .env_remove("TOKENFOLD_PROXY_UPSTREAM_POOL_MAX_IDLE_PER_HOST")
         .env("TOKENFOLD_PROXY_NO_COMPRESS", "false")
@@ -3975,6 +3977,10 @@ fn config_show_reports_proxy_value_sources_without_exposing_paths_or_credentials
     assert_eq!(
         report["proxy"]["workers"],
         serde_json::json!({"value":3,"source":"environment"})
+    );
+    assert_eq!(
+        report["proxy"]["upstream_provider"],
+        serde_json::json!({"value":"llama.cpp","source":"environment"})
     );
     assert_eq!(
         report["proxy"]["upstream_pool_max_idle"],

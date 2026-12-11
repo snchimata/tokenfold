@@ -222,6 +222,8 @@ pub struct MeasurementSpec {
     pub upstream_status: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_kind: Option<AuthKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_label: Option<String>,
 }
 
 impl MeasurementSpec {
@@ -241,6 +243,7 @@ impl MeasurementSpec {
             local_transform_micros: None,
             upstream_status: None,
             auth_kind: None,
+            provider_label: None,
         }
     }
 
@@ -276,6 +279,7 @@ impl MeasurementSpec {
             completion,
             upstream_status: self.upstream_status,
             auth_kind: self.auth_kind,
+            provider_label: self.provider_label.clone(),
         }
     }
 }
@@ -317,6 +321,9 @@ pub struct MeasurementEvent {
     /// Fixed label only; absent for older events and surfaces without provider header metadata.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_kind: Option<AuthKind>,
+    /// Optional operator-selected backend label; not a model or usage estimate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_label: Option<String>,
 }
 
 /// Derives an opaque, stable session key from a caller-supplied identifier: 16 hex characters of
@@ -772,6 +779,7 @@ mod tests {
         let event = parse_event(legacy).unwrap();
         assert_eq!(event.request_id, "old");
         assert_eq!(event.auth_kind, None);
+        assert_eq!(event.provider_label, None);
         assert!(serde_json::to_value(event).unwrap()["upstream_status"].is_null());
 
         let future = include_str!("../../../tests/fixtures/measurement_event_v1_9.json");
@@ -792,6 +800,7 @@ mod tests {
         let mut spec = spec();
         spec.upstream_status = Some(200);
         spec.auth_kind = Some(AuthKind::Bearer);
+        spec.provider_label = Some("ollama".into());
         let digest = "01".repeat(32);
         spec.feature_digest = Some(digest.clone());
         let body = br#"{"usage":{"input_tokens":11,"output_tokens":7,"cache_read_input_tokens":5,"cache_creation_input_tokens":10,"cache_creation":{"ephemeral_1h_input_tokens":7}}}"#;
@@ -803,6 +812,7 @@ mod tests {
         assert_eq!(parse_event(json).unwrap(), events[0]);
         let mut expected: Value = serde_json::from_str(fixture).unwrap();
         expected["feature_digest"] = digest.into();
+        expected["provider_label"] = "ollama".into();
         assert_eq!(serde_json::from_str::<Value>(json).unwrap(), expected);
         let schema: Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/measurement_event_v1_1.schema.json"

@@ -1882,6 +1882,7 @@ fn handle_passthrough(
         observation.as_ref(),
     );
     spec.feature_digest = Some(feature_digest.clone());
+    spec.provider_label = upstream.provider_label.clone();
     if config.observe {
         spec.status = Some("observed".into());
         spec.projected_saved_tokens = projected_saved_tokens;
@@ -1992,7 +1993,8 @@ fn handle_passthrough(
     {
         eprintln!("warning: invalid Anthropic cache_control layout: {warning}");
     }
-    let direct = config.direct_default_request && config.routes.is_default(upstream);
+    let direct = upstream.direct_http
+        || (config.direct_default_request && config.routes.is_default(upstream));
     let upstream_result = forward_with_retries(
         config,
         uri.clone(),

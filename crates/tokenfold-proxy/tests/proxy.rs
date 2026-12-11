@@ -124,6 +124,7 @@ impl ProxyProcess {
             .env_remove("TOKENFOLD_PROXY_ROUTE")
             .env_remove("TOKENFOLD_PROXY_ALLOW_CLIENT_UPSTREAM")
             .env_remove("TOKENFOLD_PROXY_ROUTE_HEADER")
+            .env_remove("TOKENFOLD_PROXY_UPSTREAM_PROVIDER")
             .env_remove("TOKENFOLD_PROXY_CA_BUNDLE")
             .env_remove("TOKENFOLD_PROXY_CACHE_MODE")
             .env_remove("TOKENFOLD_PROXY_ENVELOPE_MINIFY")
@@ -1414,6 +1415,14 @@ fn trusted_routes_reject_invalid_settings_without_label_or_destination_disclosur
         (&["/x/../private-route=https://example.invalid"][..], false),
         (&["/x=https://private-route@example.invalid"][..], false),
         (&["/x=http://private-route.invalid"][..], false),
+        (
+            &["/x=https://example.invalid,provider=private-route"][..],
+            false,
+        ),
+        (
+            &["/x=https://example.invalid,provider=ollama,provider=vllm"][..],
+            false,
+        ),
         (&["/x=ftp://private-route.invalid"][..], true),
         (
             &["/x=https://example.invalid,name=private-route/invalid"][..],
@@ -1428,6 +1437,7 @@ fn trusted_routes_reject_invalid_settings_without_label_or_destination_disclosur
                 "--bind",
                 "127.0.0.1:0",
             ])
+            .env_remove("TOKENFOLD_PROXY_INSECURE_UPSTREAM")
             .env_remove("TOKENFOLD_CONFIG")
             .env_remove("TOKENFOLD_PROXY_CONFIG");
         if allow_http {
@@ -1662,6 +1672,126 @@ fn raw_request(addr: &str, raw: &str) -> String {
 }
 
 // ---- startup validation ----
+
+#[test]
+fn local_openai_compatible_routes_are_direct_and_label_actual_provider_attempts() {
+    const REQUEST: &str =
+        r#"{"model":"fixture-model","messages":[{"role":"user","content":"say hello"}]}"#;
+    const REPLY: &str = r#"{"choices":[{"message":{"role":"assistant","content":"hello"}}],"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}}"#;
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let gateway = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", upstream.server_addr());
+    let egress = format!("http://{}", gateway.server_addr());
+    let config = unique_temp_path("loopback_provider_config").with_extension("toml");
+    std::fs::write(&config, "[proxy]\n").unwrap();
+    let mut cmd = Command::new(bin());
+    cmd.arg("--config")
+        .arg(&config)
+        .env_remove("TOKENFOLD_PROXY_INSECURE_UPSTREAM")
+        .args([
+            "--bind",
+            "127.0.0.1:0",
+            "--workers",
+            "1",
+            "--stateless",
+            "--no-compress",
+            "--upstream",
+            &base,
+            "--upstream-provider",
+            "ollama",
+            "--http-proxy",
+            &egress,
+            "--upstream-timeout-secs",
+            "2",
+            "--route",
+            &format!("/edge={base},name=vllm,provider=vllm"),
+            "--route",
+            &format!("/llama={base},provider=llama.cpp,name=llama"),
+            "--allow-client-upstream",
+            &base,
+        ]);
+    let proxy = ProxyProcess::spawn_configured(cmd);
+    let fixture = thread::spawn(move || {
+        for path in [
+            "/v1/chat/completions",
+            "/edge/v1/chat/completions",
+            "/v1/chat/completions",
+            "/v1/chat/completions",
+        ] {
+            let mut req = upstream
+                .recv_timeout(Duration::from_secs(4))
+                .unwrap()
+                .unwrap();
+            assert_eq!(req.url(), path);
+            assert!(
+                !req.headers()
+                    .iter()
+                    .any(|h| h.field.equiv("X-TokenFold-Provider"))
+            );
+            let mut body = String::new();
+            req.as_reader().read_to_string(&mut body).unwrap();
+            assert_eq!(body, REQUEST);
+            req.respond(
+                Response::from_string(REPLY)
+                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap()),
+            )
+            .unwrap();
+        }
+    });
+    let client: ureq::Agent = ureq::Agent::config_builder().proxy(None).build().into();
+    for (path, selector) in [
+        ("/v1/chat/completions", None),
+        ("/edge/v1/chat/completions", None),
+        ("/v1/chat/completions", Some("llama")),
+        ("/v1/chat/completions", Some(base.as_str())),
+    ] {
+        let mut req = client
+            .post(proxy.url(path))
+            .header("Content-Type", "application/json")
+            .header("X-TokenFold-Provider", "forged");
+        if let Some(selector) = selector {
+            req = req.header("X-TokenFold-Upstream", selector);
+        }
+        assert_eq!(body_text(req.send(REQUEST.as_bytes()).unwrap()), REPLY);
+    }
+    fixture.join().unwrap();
+    assert!(
+        gateway
+            .recv_timeout(Duration::from_millis(25))
+            .unwrap()
+            .is_none()
+    );
+    let events = wait_for_events(&proxy, 4);
+    assert_eq!(events.len(), 4, "{}", proxy.stderr_snapshot());
+    for (event, expected) in
+        events
+            .iter()
+            .zip([Some("ollama"), Some("vllm"), Some("llama.cpp"), None])
+    {
+        let json = serde_json::to_value(event).unwrap();
+        assert_eq!(json["provider_label"].as_str(), expected);
+        assert_eq!(event.provider_usage.unwrap().total(), Some(10));
+    }
+    drop(proxy);
+    std::fs::remove_file(config).unwrap();
+}
+
+#[test]
+fn startup_rejects_unknown_default_provider_without_echoing_the_label() {
+    let output = Command::new(bin())
+        .args([
+            "--upstream",
+            "https://example.invalid",
+            "--upstream-provider",
+            "private-label-canary",
+        ])
+        .output()
+        .unwrap();
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(2), "{error}");
+    assert!(error.contains("--upstream-provider"));
+    assert!(!error.contains("private-label-canary"));
+}
 
 #[test]
 fn refuses_http_upstream_without_insecure_flag() {

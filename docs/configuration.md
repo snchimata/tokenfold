@@ -787,7 +787,7 @@ compression cap) and error responses up to 16 KiB.
 ### Trusted upstream routing
 
 `--upstream` remains required and handles forwarding requests with no matching
-route. Add repeatable `--route PREFIX=URL[,name=N]` settings to select other
+route. Add repeatable `--route PREFIX=URL[,name=N][,provider=LABEL]` settings to select other
 upstreams by path:
 
 ```sh
@@ -804,7 +804,7 @@ Local control endpoints always stay local, and provider errors do not fall back
 to the default.
 
 Every destination follows the same validation as `--upstream` (no credentials,
-query, or fragment; HTTP requires `--insecure-upstream`). A literal comma in a
+query, or fragment; non-loopback HTTP requires `--insecure-upstream`). A literal comma in a
 base URL path must be encoded as `%2C`. Prefixes and optional names must be
 unique; names use ASCII letters, digits, hyphens, or underscores.
 Only route count and source appear in
@@ -826,6 +826,33 @@ echoed. With client selection configured, unknown or repeated selectors give
 HTTP 400 before forwarding. Without any named routes or allowlisted origins,
 the header is ignored and stripped as before. Explicit forwarding-session
 pins are isolated by the selected base URL when this feature is enabled.
+
+### Local OpenAI-compatible servers
+
+Use a numeric loopback address (`127.0.0.1` or `[::1]`) for plaintext upstreams
+on the same machine. Without `--insecure-upstream`, these connections always
+go directly to loopback, even when other upstreams use an outbound proxy.
+Hostnames, including `localhost`, do not qualify for this exception.
+
+For a server already running on your machine, choose the corresponding
+Tokenfold command and point the OpenAI-compatible client at
+`http://127.0.0.1:8765/v1`. Do not append `/v1` to the upstream URL: the client
+already sends `/v1/chat/completions` or `/v1/models`.
+
+| Backend | Example Tokenfold command (adjust the upstream port if needed) |
+| --- | --- |
+| [Ollama](https://github.com/ollama/ollama/blob/main/docs/api/openai-compatibility.mdx) | `tokenfold-proxy --bind 127.0.0.1:8765 --upstream http://127.0.0.1:11434 --upstream-provider ollama` |
+| [vLLM](https://docs.vllm.ai/en/stable/getting_started/quickstart/) | `tokenfold-proxy --bind 127.0.0.1:8765 --upstream http://127.0.0.1:8000 --upstream-provider vllm` |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) | `tokenfold-proxy --bind 127.0.0.1:8765 --upstream http://127.0.0.1:9931 --upstream-provider llama.cpp` |
+
+The optional provider label only appears as `provider_label` in forwarding
+measurements; it does not change protocol detection or infer token usage. Use
+`--upstream-provider openai-compatible` for another compatible backend, or set
+the default label in `[proxy].upstream_provider` or `TOKENFOLD_PROXY_UPSTREAM_PROVIDER`.
+For a named route, set `provider=LABEL` in the route entry. An exact-origin
+selector does not inherit a label even if it matches the same origin.
+The proxy tests the shared wire contract against loopback fixtures; supported
+model features still depend on the backend and model you run.
 
 ### Operator-supplied route headers
 
@@ -858,6 +885,7 @@ proxy separately if that client process must not have access to the variables.
 Set `--http-proxy https://proxy.example.com:8443`,
 `TOKENFOLD_PROXY_HTTP_PROXY`, or `http_proxy` under `[proxy]` to use an
 HTTP(S) CONNECT proxy for outbound provider requests. Local control endpoints
+and plaintext numeric-loopback upstreams admitted without `--insecure-upstream`
 never use it. An explicit proxy overrides the ambient proxy and its bypass
 list. Use a trusted environment or config file for proxy credentials rather
 than putting them on the command line. Use HTTPS to protect proxy credentials

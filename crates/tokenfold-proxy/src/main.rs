@@ -99,6 +99,7 @@ fn main() {
         eprintln!("error: {message}");
         std::process::exit(5);
     });
+    routes.set_default_provider(cli.upstream_provider.as_deref());
     routes
         .bind_headers(&cli.route_headers)
         .unwrap_or_else(|message| {
@@ -250,6 +251,7 @@ fn main() {
         && !cli.no_compress
         && !cli.observe
         && cli.route_headers.is_empty()
+        && cli.upstream_provider.is_none()
         && !cli.no_env_proxy
         && cli.http_proxy.is_none()
         && !ambient_egress

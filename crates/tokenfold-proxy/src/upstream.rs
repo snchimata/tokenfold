@@ -466,6 +466,8 @@ pub struct Upstream {
     scheme: Scheme,
     authority: Authority,
     path_prefix: String,
+    pub(crate) provider_label: Option<String>,
+    pub(crate) direct_http: bool,
     route_headers: Vec<Header>,
     route_header_scope: Option<String>,
 }
@@ -598,12 +600,7 @@ impl Upstream {
         let uri: Uri = raw.parse().map_err(|_| INVALID)?;
         let scheme = match uri.scheme_str() {
             Some("https") => Scheme::HTTPS,
-            Some("http") if allow_http => Scheme::HTTP,
-            Some("http") => {
-                return Err(
-                    "--upstream uses HTTP without TLS; pass --insecure-upstream to allow this (not recommended)",
-                );
-            }
+            Some("http") => Scheme::HTTP,
             _ => return Err(INVALID),
         };
         let authority = uri.authority().ok_or(INVALID)?;
@@ -616,13 +613,22 @@ impl Upstream {
         {
             return Err(INVALID);
         }
-        Ok(Self {
+        let direct_http = scheme == Scheme::HTTP && !allow_http;
+        let upstream = Self {
             scheme,
             authority: authority.clone(),
             path_prefix: uri.path().trim_end_matches('/').to_owned(),
+            provider_label: None,
+            direct_http,
             route_headers: Vec::new(),
             route_header_scope: None,
-        })
+        };
+        if direct_http && !upstream.is_numeric_loopback() {
+            return Err(
+                "--upstream uses non-loopback HTTP without TLS; pass --insecure-upstream to allow this (not recommended)",
+            );
+        }
+        Ok(upstream)
     }
 
     pub fn request_uri(&self, target: &PathAndQuery) -> Option<Uri> {
@@ -747,12 +753,23 @@ mod tests {
     }
 
     #[test]
-    fn accepts_root_ipv6_upstream_with_opt_in_http() {
+    fn allows_direct_numeric_loopback_but_requires_an_opt_in_for_other_http() {
         let upstream = Upstream::parse("http://[::1]:8080", true).unwrap();
         let request = upstream
             .request_uri(&request_target("/v1/models").unwrap())
             .unwrap();
         assert_eq!(request.to_string(), "http://[::1]:8080/v1/models");
-        assert!(Upstream::parse("http://[::1]:8080", false).is_err());
+        assert!(!upstream.direct_http);
+        for raw in ["http://[::1]:8080", "http://127.0.0.1:8080"] {
+            assert!(Upstream::parse(raw, false).unwrap().direct_http);
+        }
+        for raw in [
+            "http://127.0.0.1.example.invalid",
+            "http://localhost",
+            "http://[::2]:8080",
+            "http://192.0.2.1",
+        ] {
+            assert!(Upstream::parse(raw, false).is_err(), "accepted {raw}");
+        }
     }
 }

@@ -15,6 +15,8 @@ pub const DEFAULT_MAX_COMPRESS_BYTES: usize = 256 * 1024;
 pub const DEFAULT_UPSTREAM_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_UPSTREAM_POOL_MAX_IDLE: u16 = 10;
 pub const DEFAULT_UPSTREAM_POOL_MAX_IDLE_PER_HOST: u16 = 3;
+pub const UPSTREAM_PROVIDER_LABELS: [&str; 4] =
+    ["ollama", "vllm", "llama.cpp", "openai-compatible"];
 
 /// HTTP proxy that compresses provider-shaped JSON requests before forwarding them upstream.
 /// Deliberately a separate binary rather than a `tokenfold` subcommand, so the HTTP server and
@@ -34,7 +36,10 @@ pub struct ProxyArgs {
     /// Default upstream base URL (e.g. <https://api.openai.com>), fixed at process start.
     #[arg(long)]
     pub upstream: Option<String>,
-    /// Trusted path route, PREFIX=URL[,name=N] (repeatable, longest whole prefix wins).
+    /// Optional default provider label: ollama, vllm, llama.cpp or openai-compatible.
+    #[arg(long)]
+    pub upstream_provider: Option<String>,
+    /// Trusted path route, `PREFIX=URL[,name=N][,provider=LABEL]` (repeatable).
     #[arg(long = "route")]
     pub routes: Vec<String>,
     /// Trusted provider header: `[ROUTE:]NAME=ENV:VARIABLE` (repeatable).
@@ -55,7 +60,7 @@ pub struct ProxyArgs {
     /// Address to bind. Defaults to loopback; use --allow-non-loopback-bind to change that.
     #[arg(long, default_value = "127.0.0.1:8787")]
     pub bind: String,
-    /// Allow a plain http:// upstream (default requires https://).
+    /// Permit plaintext upstreams beyond direct numeric loopback.
     #[arg(long)]
     pub insecure_upstream: bool,
     /// Allow binding a non-loopback address.
@@ -239,6 +244,7 @@ impl ResolvedProxyArgs {
                 json!({"loopback": bind.ip().to_canonical().is_loopback(), "port": bind.port()}),
             ),
             ("insecure_upstream", json!(a.insecure_upstream)),
+            ("upstream_provider", json!(a.upstream_provider)),
             ("no_env_proxy", json!(a.no_env_proxy)),
             ("allow_non_loopback_bind", json!(a.allow_non_loopback_bind)),
             (
@@ -503,6 +509,16 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
         ProxyArgsError::config("invalid proxy option from [proxy] or TOKENFOLD_PROXY_*; see --help")
     })?;
     args.config = loaded;
+    if args
+        .upstream_provider
+        .as_deref()
+        .is_some_and(|label| !UPSTREAM_PROVIDER_LABELS.contains(&label))
+    {
+        return Err(invalid_value(
+            sources["upstream_provider"],
+            "invalid --upstream-provider label",
+        ));
+    }
     let savings_profile = file
         .policy
         .savings_defaults()

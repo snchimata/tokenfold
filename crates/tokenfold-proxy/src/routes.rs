@@ -2,6 +2,7 @@ use std::{cmp::Reverse, collections::HashSet};
 
 use tiny_http::{Header, Method};
 use tokenfold_adapters::{AdapterFormat, observation::format_for_route};
+use tokenfold_core::config::proxy::UPSTREAM_PROVIDER_LABELS;
 use ureq::http::header::{HeaderName, HeaderValue};
 
 use crate::{
@@ -43,7 +44,7 @@ impl Routes {
         origins: &[String],
         allow_http: bool,
     ) -> Result<Self, &'static str> {
-        const SYNTAX: &str = "--route requires PREFIX=URL[,name=N]";
+        const SYNTAX: &str = "--route requires PREFIX=URL[,name=N][,provider=LABEL]";
         let default = Upstream::parse(default, allow_http)?;
         let (mut prefixes, mut names) = (HashSet::new(), HashSet::new());
         let mut by_prefix = Vec::with_capacity(entries.len());
@@ -59,10 +60,23 @@ impl Routes {
             if !prefixes.insert(prefix) {
                 return Err("duplicate --route path prefix");
             }
-            let (url, name) = if let Some((url, label)) = destination.split_once(',') {
-                let name = label.strip_prefix("name=").ok_or(SYNTAX)?;
-                if name.is_empty()
-                    || !name
+            let mut parts = destination.split(',');
+            let url = parts.next().ok_or(SYNTAX)?;
+            let (mut name, mut provider) = (None, None);
+            for option in parts {
+                if let Some(raw) = option.strip_prefix("provider=") {
+                    if provider.is_some() || !UPSTREAM_PROVIDER_LABELS.contains(&raw) {
+                        return Err("--route requires one supported provider label");
+                    }
+                    provider = Some(raw.to_owned());
+                    continue;
+                }
+                if name.is_some() {
+                    return Err(SYNTAX);
+                }
+                let raw = option.strip_prefix("name=").ok_or(SYNTAX)?;
+                if raw.is_empty()
+                    || !raw
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
                 {
@@ -70,16 +84,15 @@ impl Routes {
                         "--route name requires ASCII letters, digits, hyphens or underscores",
                     );
                 }
-                if !names.insert(name) {
+                if !names.insert(raw) {
                     return Err("duplicate --route name");
                 }
-                (url, Some(name.to_owned()))
-            } else {
-                (destination, None)
-            };
-            let upstream = Upstream::parse(url, allow_http).map_err(|_| {
-                "--route requires an HTTP(S) base URL without credentials, a query, or a fragment (HTTP requires --insecure-upstream)"
+                name = Some(raw.to_owned());
+            }
+            let mut upstream = Upstream::parse(url, allow_http).map_err(|_| {
+                "--route requires an HTTP(S) base URL without credentials, a query, or a fragment (non-loopback HTTP requires --insecure-upstream)"
             })?;
+            upstream.provider_label = provider;
             by_prefix.push(PathRoute {
                 prefix: prefix.to_owned(),
                 name,
@@ -90,7 +103,7 @@ impl Routes {
         let mut allowed_origins: Vec<Upstream> = Vec::with_capacity(origins.len());
         for origin in origins {
             let origin = Upstream::parse_origin(origin, allow_http).ok_or(
-                "--allow-client-upstream requires an exact HTTP(S) origin without credentials or a path (HTTP requires --insecure-upstream)",
+                "--allow-client-upstream requires an exact HTTP(S) origin without credentials or a path (non-loopback HTTP requires --insecure-upstream)",
             )?;
             if allowed_origins.iter().any(|old| old.same_origin(&origin)) {
                 return Err("duplicate --allow-client-upstream origin");
@@ -108,6 +121,10 @@ impl Routes {
 
     pub fn default_host(&self) -> &str {
         self.default.display_host()
+    }
+
+    pub(crate) fn set_default_provider(&mut self, label: Option<&str>) {
+        self.default.provider_label = label.map(str::to_owned);
     }
 
     pub(crate) fn bind_headers(&mut self, specs: &[String]) -> Result<(), &'static str> {
