@@ -4725,7 +4725,7 @@ fn anthropic_reversible_count_reuses_only_already_published_originals() {
         let sent = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         (headers, reply, sent)
     };
-    let (cold_headers, _, cold) = post(count, &count_input);
+    let (cold_headers, cold_count, cold) = post(count, &count_input);
     assert!(
         cold.get("tools").is_none(),
         "count sent a marker tool with no stored originals"
@@ -4733,6 +4733,11 @@ fn anthropic_reversible_count_reuses_only_already_published_originals() {
     assert!(!store.exists(), "count created retrieval state");
 
     let (generation_headers, generated, generation_wire) = post(messages, &input);
+    assert!(
+        cold_count["input_tokens"].as_u64().unwrap()
+            > generated["usage"]["input_tokens"].as_u64().unwrap(),
+        "the read-only count before publication is not the first reversible generation count"
+    );
     let marked: Value = serde_json::from_str(
         generation_wire
             .pointer(unit_path)
