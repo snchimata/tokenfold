@@ -186,6 +186,30 @@ pub(crate) fn write_json_limited_checked(
         .map(|complete| complete.then_some(bytes))
 }
 
+pub(crate) fn write_json_pretty_limited_checked(
+    value: &serde_json::Value,
+    indent: &[u8],
+    max_bytes: usize,
+    mut expired: impl FnMut() -> bool,
+) -> serde_json::Result<Option<Vec<u8>>> {
+    let mut writer = CheckedWriter {
+        output: Vec::new(),
+        until_poll: 0,
+        remaining: max_bytes,
+        stopped: false,
+        expired: &mut expired,
+    };
+    let formatter = serde_json::ser::PrettyFormatter::with_indent(indent);
+    let result = serde::Serialize::serialize(
+        value,
+        &mut serde_json::Serializer::with_formatter(&mut writer, formatter),
+    );
+    if writer.stopped || (writer.expired)() {
+        return Ok(None);
+    }
+    result.map(|()| Some(writer.output))
+}
+
 /// Return false at the size or time limit. The caller must discard partial output.
 #[doc(hidden)]
 pub fn write_json_to_limited_checked(

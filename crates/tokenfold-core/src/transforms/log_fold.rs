@@ -183,6 +183,37 @@ pub(crate) fn unfold_log_limited(input: &str, max_bytes: usize) -> Option<String
     }
 }
 
+pub(crate) fn unfold_log_frame_checked(
+    input: &str,
+    limit: usize,
+    mut expired: impl FnMut() -> bool,
+) -> Result<Option<Vec<u8>>, crate::TokenFoldError> {
+    let mut out = Vec::new();
+    let mut overflow = false;
+    let complete = write_unfolded(input, &mut expired, |part, check| {
+        if part.len() > limit - out.len() {
+            overflow = true;
+            return None;
+        }
+        for chunk in part.as_bytes().chunks(INVERSE_CHUNK_BYTES) {
+            if check() {
+                return None;
+            }
+            out.extend_from_slice(chunk);
+        }
+        Some(())
+    });
+    if overflow || expired() {
+        Ok(None)
+    } else if complete.is_some() {
+        Ok(Some(out))
+    } else {
+        Err(crate::TokenFoldError::InvalidInput(
+            "invalid mixed log frame".into(),
+        ))
+    }
+}
+
 const INVERSE_CHUNK_BYTES: usize = 4096;
 
 /// Like splitting on one ASCII delimiter, including an empty final part.

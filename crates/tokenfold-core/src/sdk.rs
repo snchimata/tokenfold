@@ -387,9 +387,11 @@ fn prepare_policy(
     if let Some(allowed) = &options.compressors {
         builder = builder.restrict_compressors(allowed).map_err(bad_option)?;
         for id in allowed.iter().filter(|id| {
-            id.as_str() == crate::transforms::terminal::ID
-                || (id.as_str() != crate::transforms::search::TRANSFORM_ID
-                    && crate::modes::is_native_fold_id(id))
+            matches!(
+                id.as_str(),
+                crate::transforms::terminal::ID | crate::transforms::mixed::ID
+            ) || (id.as_str() != crate::transforms::search::TRANSFORM_ID
+                && crate::modes::is_native_fold_id(id))
         }) {
             builder = builder.enable(id);
         }

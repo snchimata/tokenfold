@@ -3265,6 +3265,45 @@ fn golden_native_stanza_runs_decode_automatically_and_disable_as_a_group() {
 }
 
 #[test]
+fn golden_mixed_sections_restore_json_then_log_with_exact_boundaries() {
+    let json = serde_json::to_string_pretty(&(0..30).collect::<Vec<_>>())
+        .unwrap()
+        .replace('\n', "\r\n");
+    let log = (0..16)
+        .map(|id| {
+            format!("   Compiling tokenfold-inventory-worker-environment-dispatch-{id} v0.1.0\r\n")
+        })
+        .collect::<String>();
+    let source =
+        format!("dispatch report\r\npayload = {json}\r\nbuild follows\r\n{log}verbatim end");
+    let args = [
+        "compress",
+        "--format",
+        "command",
+        "--enable",
+        "mixed_sections",
+        "--compressors",
+        "mixed_sections",
+        "--fidelity",
+        "lossless",
+    ];
+    let compressed = run_stdin(&args, source.as_bytes());
+    assert!(
+        compressed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compressed.stderr)
+    );
+    let output = String::from_utf8(compressed.stdout).unwrap();
+    assert!(output.starts_with("__tf_mixed1__\n"));
+    assert!(output.contains("payload = [0,1,2,3,4"));
+    assert!(output.contains("__tf_logfold1__"));
+    assert!(output.ends_with("\r\nverbatim end"));
+    let decoded = run_stdin(&["decode"], output.as_bytes());
+    assert!(decoded.status.success());
+    assert_eq!(decoded.stdout, source.as_bytes());
+}
+
+#[test]
 fn golden_terminal_cleanup_restores_shell_output() {
     let row = "\x1b]2;inventory dispatch worker status monitor\x1b\\\x1b[1;38:2:4:8:16mInventory ready\x1b[0m\r\n";
     let source = row.repeat(16);

@@ -61,6 +61,14 @@ recovers the exact source. Reversible preparation with an authorized store
 can also replace runs of dense control-only lines with references. Visible
 lines remain inline; unsupported or unfinished controls are not rewritten.
 
+For mixed text and command output, opt in with `compressors=["mixed_sections"]`
+(CLI: `--enable mixed_sections`). Ordinary text and non-JSON code fences stay
+inline. Recognized JSON and build-log spans can be compacted in place while
+`restore` (CLI: `tokenfold decode`) reconstructs the original bytes. JSON
+layout is changed only when the original spelling and whitespace can be
+recovered exactly. `representation="json"` leaves JSON containers in their
+original shape; column folding requires a folded representation.
+
 Lossless CLI, MCP and local HTTP calls that explicitly declare
 `openai_json` or `anthropic_json` use the same tool-result rules as SDK
 provider preparation. They still apply mandatory local redaction and report

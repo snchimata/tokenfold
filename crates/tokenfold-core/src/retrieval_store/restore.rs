@@ -37,6 +37,19 @@ pub fn resolve_markers(
     authorized_namespaces: &[String],
     max_restore_bytes: Option<usize>,
 ) -> Result<RetrievalOutcome<ResolvedMarkers>, TokenFoldError> {
+    let literal = || {
+        restore_size_refusal(input.len(), max_restore_bytes).unwrap_or_else(|| {
+            RetrievalOutcome::Found(ResolvedMarkers {
+                bytes: input.to_vec(),
+                marker_count: 0,
+                kind: None,
+            })
+        })
+    };
+    // A mixed frame's visible body can end with marker-like text that is not a reference.
+    if input.starts_with(crate::transforms::mixed::HEADER.as_bytes()) {
+        return Ok(literal());
+    }
     let mut resolver = Resolver {
         store,
         default_namespace,
@@ -93,15 +106,7 @@ pub fn resolve_markers(
             _ => {}
         }
     }
-    Ok(
-        restore_size_refusal(input.len(), max_restore_bytes).unwrap_or_else(|| {
-            RetrievalOutcome::Found(ResolvedMarkers {
-                bytes: input.to_vec(),
-                marker_count: 0,
-                kind: None,
-            })
-        }),
-    )
+    Ok(literal())
 }
 
 pub(crate) fn contains_json_marker(value: &Value) -> bool {

@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::TokenFoldError;
-use crate::transforms::{json_dict, json_fold, log_fold, runs, search};
+use crate::transforms::{json_dict, json_fold, log_fold, mixed, runs, search};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -153,7 +153,9 @@ pub fn decode(input: &[u8], from: DecodeFormat) -> Result<Vec<u8>, TokenFoldErro
 }
 
 pub(crate) fn is_native_text_frame(input: &[u8]) -> bool {
-    input.starts_with(runs::HEADER.as_bytes()) || input.starts_with(search::HEADER.as_bytes())
+    input.starts_with(runs::HEADER.as_bytes())
+        || input.starts_with(search::HEADER.as_bytes())
+        || input.starts_with(mixed::HEADER.as_bytes())
 }
 
 pub(crate) fn unfold_native_text_checked(
@@ -163,6 +165,8 @@ pub(crate) fn unfold_native_text_checked(
 ) -> Result<Option<Vec<u8>>, TokenFoldError> {
     if text.starts_with(runs::HEADER) {
         runs::unfold_checked(text, limit, expired)
+    } else if text.starts_with(mixed::HEADER) {
+        mixed::unfold_checked(text, limit, expired)
     } else {
         search::unfold_checked(text, limit, expired)
     }

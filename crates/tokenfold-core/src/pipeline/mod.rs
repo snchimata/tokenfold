@@ -1729,7 +1729,9 @@ fn apply_single_transform(
     deadline: &Deadline,
 ) -> Result<Vec<u8>, String> {
     // The text decoder restores one frame; do not rewrite or wrap an existing native frame.
-    if bytes.starts_with(transforms::runs::HEADER.as_bytes()) {
+    if bytes.starts_with(transforms::runs::HEADER.as_bytes())
+        || bytes.starts_with(transforms::mixed::HEADER.as_bytes())
+    {
         return Ok(bytes.to_vec());
     }
     match transform_id {
@@ -1785,6 +1787,21 @@ fn apply_single_transform(
             transforms::runs::fold_checked(text, id, || deadline.expired())
                 .map(String::into_bytes)
                 .ok_or_else(|| "compression deadline reached".into())
+        }
+        TransformId::MixedSections => {
+            let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+            let min_lines = if policy.preset == Preset::Aggressive {
+                2
+            } else {
+                transforms::log_fold::MIN_LINES
+            };
+            transforms::mixed::fold_checked(
+                text,
+                policy.representation == Some(Representation::Folded),
+                min_lines,
+                || deadline.expired(),
+            )
+            .ok_or_else(|| "compression deadline reached".into())
         }
         TransformId::LogFieldFold => {
             let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
@@ -2411,7 +2428,8 @@ fn validate_safety(
         | TransformId::PathFold
         | TransformId::StanzaRuns
         | TransformId::LineRuns
-        | TransformId::TerminalCleanup => {
+        | TransformId::TerminalCleanup
+        | TransformId::MixedSections => {
             if !std::str::from_utf8(after).is_ok_and(|frame| {
                 crate::codec::text_roundtrip_checked(before, frame, || deadline.expired())
             }) {

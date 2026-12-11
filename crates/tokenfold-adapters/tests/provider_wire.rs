@@ -1448,6 +1448,40 @@ fn reversible_provider_logs_preserve_diagnostics_and_the_user_wire() {
 }
 
 #[test]
+fn opted_in_mixed_tool_sections_keep_the_provider_envelope_exact() {
+    let data = serde_json::to_string_pretty(&(0..128).collect::<Vec<_>>()).unwrap();
+    let prior = format!(
+        "Here are the dispatcher inventory snapshot values:\r\n{data}\r\nEnd of inventory."
+    );
+    for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
+        .into_iter()
+        .zip(&FIXTURES)
+    {
+        let body = |text: &str| fixture.render("mixed-1", "mixed-1", &fixture.wire(text));
+        let result = native_request(
+            protocol,
+            &body(&prior),
+            json!({
+                "fidelity":"lossless", "compressors":["mixed_sections"]
+            }),
+        );
+        assert_eq!(result["changed"], true, "{protocol}: {}", result["reason"]);
+        let output = result["output"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(output).unwrap();
+        let folded = parsed.pointer(fixture.unit_path).unwrap().as_str().unwrap();
+        assert!(
+            folded.starts_with("__tf_mixed1__\n"),
+            "{protocol}: {folded}"
+        );
+        assert_eq!(output, body(folded));
+        assert_eq!(
+            tokenfold_core::decode(folded.as_bytes(), tokenfold_core::DecodeFormat::Auto).unwrap(),
+            prior.as_bytes()
+        );
+    }
+}
+
+#[test]
 fn reversible_provider_terminal_cleanup_preserves_diagnostics_and_the_envelope() {
     let root = std::env::temp_dir().join(format!(
         "tokenfold-provider-terminal-{}",

@@ -375,6 +375,13 @@ impl CompressionPolicy {
     }
 
     #[doc(hidden)]
+    pub fn mixed_sections_enabled(&self) -> bool {
+        let id = crate::transforms::mixed::ID;
+        self.enable.iter().any(|value| value == id)
+            && !self.disabled.iter().any(|value| value == id)
+    }
+
+    #[doc(hidden)]
     pub fn diff_selection_enabled(&self) -> bool {
         self.reversible_selection_enabled(crate::transforms::diff::SELECT_ID)
     }

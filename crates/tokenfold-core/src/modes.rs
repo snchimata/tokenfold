@@ -48,6 +48,7 @@ pub enum TransformId {
     StanzaRuns,
     LineRuns,
     TerminalCleanup,
+    MixedSections,
     LogFieldFold,
     LogCompaction,
     DiffCompaction,
@@ -65,6 +66,7 @@ impl TransformId {
             TransformId::StanzaRuns => "stanza_runs",
             TransformId::LineRuns => "line_runs",
             TransformId::TerminalCleanup => crate::transforms::terminal::ID,
+            TransformId::MixedSections => crate::transforms::mixed::ID,
             TransformId::LogFieldFold => "log_field_fold",
             TransformId::LogCompaction => "log_compaction",
             TransformId::DiffCompaction => "diff_compaction",
@@ -286,6 +288,11 @@ pub static ALL_ENTRIES: &[ModeEntry] = &[
     },
     ModeEntry {
         transform_id: TransformId::LineRuns,
+        ..NATIVE_TEXT_FOLD
+    },
+    ModeEntry {
+        transform_id: TransformId::MixedSections,
+        version: crate::transforms::mixed::VERSION,
         ..NATIVE_TEXT_FOLD
     },
     ModeEntry {

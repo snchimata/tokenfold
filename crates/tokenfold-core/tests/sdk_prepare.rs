@@ -821,6 +821,46 @@ fn native_lossless_folds_restore_path_lines_and_stanzas_with_one_disable_switch(
 }
 
 #[test]
+fn mixed_sections_splice_json_and_restore_exact_crlf_and_unicode() {
+    use serde_json::json;
+
+    let rows = (0..22)
+        .map(|i| {
+            json!({
+                "very_long_repeated_worker_route_identifier": i,
+                "long_repeated_worker_status_description": "inventory ready",
+                "long_repeated_timestamp_checkpoint_value": u64::MAX,
+            })
+        })
+        .collect::<Vec<_>>();
+    let compact = serde_json::to_string(&rows).unwrap();
+    let pretty = serde_json::to_string_pretty(&rows)
+        .unwrap()
+        .replace('\n', "\r\n");
+    let code = "```rust\r\nlet same = r#\"{\"do not edit\": true}\"#;\r\n```\r\n";
+    let prefix = "結果: worker report follows\r\n";
+    let suffix = "\r\nend of report\r\n[tokenfold:retrieve literal SDK log text]";
+    for (span, representation) in [(&compact, "folded"), (&pretty, "json")] {
+        let original = format!("{prefix}{code}~~~json\r\n{span}\r\n~~~{suffix}");
+        let mut call = json!({"input":{"kind":"text","text":original},
+            "options":{"format":"text","fidelity":"lossless","representation":representation,
+                       "compressors":["mixed_sections"]}});
+        let decision = prepare_wire(&call);
+        assert_eq!(decision["changed"], true, "{}", decision["error"]);
+        let frame = decision["output"].as_str().unwrap();
+        assert!(frame.contains(&format!("{prefix}{code}~~~json\r\n")));
+        assert!(frame.ends_with(&format!("\r\n~~~{suffix}")));
+        assert!(!frame.contains(span));
+        assert_eq!(restore_wire(json!({"text":frame}))["output"], original);
+        call["input"]["text"] = json!(frame);
+        assert_eq!(prepare_wire(&call)["output"], frame);
+        call["input"]["text"] = json!(original);
+        call["options"]["disable"] = json!(["mixed_sections"]);
+        assert_eq!(prepare_wire(&call)["output"], original);
+    }
+}
+
+#[test]
 fn terminal_cleanup_folds_complete_controls_and_restores_exact_bytes() {
     use serde_json::json;
 

@@ -451,6 +451,53 @@ fn frame_parts(map: &Map<String, Value>) -> Option<(&[Value], &[Value])> {
     Some((cols, rows))
 }
 
+/// The mixed codec accepts only well-formed column frames, not legacy dictionary
+/// frames or the standalone JSON decoder's permissive duplicate-column fallback.
+pub(crate) fn checked_column_frames(
+    value: &Value,
+    mut expired: impl FnMut() -> bool,
+) -> Option<bool> {
+    fn walk(value: &Value, found: &mut bool, expired: &mut impl FnMut() -> bool) -> bool {
+        if expired() {
+            return false;
+        }
+        match value {
+            Value::Object(fields) => {
+                if fields.len() == 2 {
+                    if fields.contains_key("__tf_dict__") && fields.contains_key("__tf_data__") {
+                        return false;
+                    }
+                    if fields.contains_key(COLS) && fields.contains_key(ROWS) {
+                        let Some((cols, rows)) = frame_parts(fields) else {
+                            return false;
+                        };
+                        let mut names = HashSet::with_capacity(cols.len());
+                        if cols.is_empty()
+                            || rows.len() < MIN_ROWS
+                            || cols.iter().any(|name| {
+                                expired() || !name.as_str().is_some_and(|name| names.insert(name))
+                            })
+                            || rows.iter().any(|row| {
+                                expired()
+                                    || row.as_array().is_none_or(|cells| cells.len() != cols.len())
+                            })
+                        {
+                            return false;
+                        }
+                        *found = true;
+                    }
+                }
+                fields.values().all(|child| walk(child, found, expired))
+            }
+            Value::Array(items) => items.iter().all(|child| walk(child, found, expired)),
+            _ => true,
+        }
+    }
+    let mut found = false;
+    let valid = walk(value, &mut found, &mut expired);
+    (!expired()).then_some(valid && found)
+}
+
 fn try_unfold_node(map: &Map<String, Value>) -> Option<Value> {
     let (cols, rows) = frame_parts(map)?;
     let col_names: Vec<&str> = cols.iter().map(|c| c.as_str()).collect::<Option<_>>()?;
