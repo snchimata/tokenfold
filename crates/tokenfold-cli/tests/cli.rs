@@ -1720,6 +1720,29 @@ fn claude_config_preview_does_not_expose_config_bytes_or_create_state() {
 }
 
 #[test]
+fn claude_config_preview_and_install_refuse_an_oversized_result() {
+    let dir = unique_temp_dir("claude_oversized_mcp_preview");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join(".mcp.json");
+    let mut before = b"{}".to_vec();
+    // The original fits exactly, and inserting the MCP entry retains all existing bytes.
+    before.resize(4 * 1024 * 1024, b' ');
+    std::fs::write(&path, &before).unwrap();
+
+    let preview = run_agent_config(&dir, "init", &["--dry-run", "--json"]);
+    assert_eq!(preview.status.code(), Some(5), "{preview:?}");
+    assert!(preview.stdout.is_empty(), "{preview:?}");
+    assert!(String::from_utf8_lossy(&preview.stderr).contains("would exceed the size limit"));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    let applied = run_agent_config(&dir, "init", &[]);
+    assert_eq!(applied.status.code(), Some(5), "{applied:?}");
+    assert!(String::from_utf8_lossy(&applied.stderr).contains("would exceed the size limit"));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
 fn claude_config_rejects_ambiguous_members_and_invalid_jsonc() {
     let dir = unique_temp_dir("claude_invalid_jsonc");
     std::fs::create_dir(&dir).unwrap();

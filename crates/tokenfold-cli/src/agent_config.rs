@@ -149,11 +149,6 @@ pub(super) fn install(path: &Path, dry_run: bool) -> Result<bool, TokenFoldError
         }
         return Ok(false);
     };
-    if installed.len() as u64 > MAX_FILE {
-        return Err(config_error(
-            "installed MCP config would exceed the size limit",
-        ));
-    }
     let installed_hash = hex_sha256(&installed);
     match journal {
         Some(manifest) => {
@@ -284,6 +279,11 @@ fn candidate(current: Option<&[u8]>) -> Result<Option<Vec<u8>>, TokenFoldError> 
         ));
     }
     let installed = config.installed();
+    if installed.len() as u64 > MAX_FILE {
+        return Err(config_error(
+            "installed MCP config would exceed the size limit",
+        ));
+    }
     Config::parse(&installed)?;
     Ok(Some(installed))
 }
