@@ -62,3 +62,16 @@ where the direct and uncompressed clients compact on the same turn at the same
 `pre_tokens`. Provider-only mode must not compact in the latter case. This verifies the client's
 compaction behavior for the recorded fixture, not calibration against a live
 Anthropic tokenizer or billing service.
+
+## Stock Codex HTTP fallback (A5 prerequisite)
+
+```sh
+python -B tests/spikes/codex_http_fallback.py --codex /path/to/codex
+```
+
+The probe uses the built-in `openai` provider, a disposable Codex home, and a
+loopback fixture. It requires a WebSocket handshake followed by a completed
+HTTP/SSE Responses turn after the fixture returns 426. The `exec` routing
+override is passed to the subcommand, not only to the parent command. Verified
+with Codex CLI 0.147.0 on Windows. This qualifies the client's fallback against
+the fixture, not Tokenfold launcher routing, a WebSocket relay, or a live provider.
