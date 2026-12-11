@@ -303,6 +303,19 @@ fn launch_codex_refuses_unqualified_arguments_and_auth_without_side_effects() {
     let root = unique_temp_dir("launch_codex_refusals");
     for (args, api_key, access_token, diagnostic) in [
         (
+            &["login"][..],
+            None,
+            None,
+            "unsupported interactive Codex arguments",
+        ),
+        (
+            &["resume", "some-thread"][..],
+            None,
+            None,
+            "unsupported interactive Codex arguments",
+        ),
+        (&["--no-alt-screen"][..], None, None, "requires a terminal"),
+        (
             &["exec", "review"][..],
             None,
             None,

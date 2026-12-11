@@ -192,7 +192,8 @@ tokenfold launch claude --dry-run --1m --tool-search auto:5
 tokenfold launch claude -- --continue
 tokenfold launch codex --dry-run -- exec --json
 tokenfold launch codex -- exec --json "Summarize the working tree"
-tokenfold launch codex -- e resume --last "List the open questions"
+tokenfold launch codex -- -- "Summarize the working tree"
+tokenfold launch codex -- resume --last "List the open questions"
 ```
 
 The JSON preview lists only Tokenfold-managed environment and argument values;
@@ -204,17 +205,25 @@ custom provider or a ChatGPT sign-in route. Put `exec` or `e` immediately after
 Tokenfold's `--` to preview the matching subcommand overrides. Use Codex's own
 `--` before a literal prompt that resembles a CLI option.
 
-Codex live launch currently requires the native Codex CLI **0.147.0** on `PATH`
-and an explicit `CODEX_API_KEY` with no `CODEX_ACCESS_TOKEN`. It supports `exec`
-(or `e`), `resume --last`, one prompt, `--json`, `--ephemeral`,
-`--skip-git-repo-check`, `--model`, and `--sandbox read-only|workspace-write`
-(put `--sandbox` before `resume`, if used). Use Codex's `--` for a literal
-`review` or `help` prompt.
+Codex live launch requires the native Codex CLI **0.147.0** on `PATH`, an
+explicit `CODEX_API_KEY`, and no `CODEX_ACCESS_TOKEN`. Interactive use requires
+a terminal and an existing native Codex API-key login with the same key.
+Tokenfold checks the login type without changing it; the proxy rejects a
+different key before sending anything upstream. The interactive launcher
+supports `resume --last`, `--no-alt-screen`, `--model`, and
+`--sandbox read-only|workspace-write`. For an initial interactive prompt, put
+Codex's literal `--` after Tokenfold's own `--`, as shown above.
+Use native `--` after `resume --last` as well if the prompt resembles a command.
+
+For non-interactive use, put `exec` (or `e`) immediately after Tokenfold's
+`--`. That mode also supports `--json`, `--ephemeral`, and
+`--skip-git-repo-check`; put `--sandbox` before `resume --last`, if used.
+Use Codex's `--` for a literal `review` or `help` prompt.
 Tokenfold starts a stateless loopback proxy for that command, checks the
 launch bearer before forwarding requests, and closes the proxy when Codex exits.
 The launcher does not rewrite saved Codex credentials or session history. It
-uses the built-in OpenAI route over HTTP/SSE; interactive mode, ChatGPT sign-in,
-managed auth, custom routes, operator route headers, and WebSocket relay are
+uses the built-in OpenAI route over HTTP/SSE; ChatGPT sign-in, managed auth,
+custom routes, operator route headers, and WebSocket relay are
 not supported by this launcher path. The only alternate upstream accepted by
 live Codex launch is numeric loopback HTTP for local testing; use a synthetic
 key there. The launcher is not a network sandbox.

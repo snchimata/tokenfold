@@ -1,6 +1,8 @@
 mod reuse;
 mod runtime;
+mod terminal;
 
+use std::io::{self, IsTerminal};
 use std::{collections::BTreeMap, env, ffi::OsString, path::Path};
 
 use clap::{Args, ValueEnum};
@@ -99,8 +101,7 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
     let mut env = BTreeMap::new();
     let mut argv = Vec::new();
     let port = port()?;
-    let stateless =
-        args.stateless || (agent == Agent::Codex && codex_exec_prefix(&args.forwarded).is_some());
+    let stateless = args.stateless || agent == Agent::Codex;
     let local = format!("http://127.0.0.1:{port}");
     match agent {
         Agent::Claude => {
@@ -139,42 +140,47 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
     }
     if !args.dry_run {
         if agent == Agent::Codex {
-            let command = codex_exec_prefix(&args.forwarded).ok_or_else(|| invalid(
-                "Codex launch currently supports API-key exec and e; use --dry-run for interactive or other modes",
-            ))?;
-            check_live_codex_exec(&args.forwarded[1..])?;
+            let exec = codex_exec_prefix(&args.forwarded);
+            let forwarded = &args.forwarded[usize::from(exec.is_some())..];
+            check_live_codex_args(forwarded, exec.is_some())?;
+            if exec.is_none() && !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+                return Err(invalid(
+                    "interactive Codex launch requires a terminal; use exec for non-interactive runs or --dry-run to preview",
+                ));
+            }
             // runtime::upstream only admits plaintext HTTP on numeric loopback.
             if upstream != target.upstream && !upstream.starts_with("http://") {
                 return Err(invalid(
-                    "Codex exec launch requires the OpenAI API or a numeric loopback HTTP upstream",
+                    "Codex launch requires the OpenAI API or a numeric loopback HTTP upstream",
                 ));
             }
-            let mut child = runtime::codex_command()?;
-            return runtime::run(agent, config, &upstream, port, stateless, |address| {
-                let local = format!("http://{address}");
-                child
-                    .args(codex_route(Some(command), &local))
-                    .args(["-c", "cli_auth_credentials_store=\"ephemeral\""])
-                    .args(&args.forwarded[1..]);
-                for key in [
-                    "HTTP_PROXY",
-                    "HTTPS_PROXY",
-                    "ALL_PROXY",
-                    "http_proxy",
-                    "https_proxy",
-                    "all_proxy",
-                ] {
-                    child.env(key, &local);
-                }
-                child
-                    .env("NO_PROXY", "127.0.0.1")
-                    .env("no_proxy", "127.0.0.1");
-                child
-            });
+            let mut child = runtime::codex_command(exec.is_none())?;
+            let terminal = exec
+                .is_none()
+                .then(terminal::TerminalState::capture)
+                .transpose()?;
+            return runtime::run(
+                agent,
+                config,
+                &upstream,
+                port,
+                stateless,
+                terminal,
+                |address| {
+                    let local = format!("http://{address}");
+                    child.args(codex_route(exec, &local));
+                    if exec.is_some() {
+                        child.args(["-c", "cli_auth_credentials_store=\"ephemeral\""]);
+                    }
+                    child.args(forwarded);
+                    runtime::codex_http_proxy(&mut child, &local, "127.0.0.1");
+                    child
+                },
+            );
         }
         let mut child = runtime::claude_command()?;
         child.args(&argv).args(&args.forwarded).envs(env);
-        return runtime::run(agent, config, &upstream, port, stateless, |address| {
+        return runtime::run(agent, config, &upstream, port, stateless, None, |address| {
             child.env("ANTHROPIC_BASE_URL", format!("http://{address}"));
             child
         });
@@ -293,17 +299,20 @@ fn codex_route(command: Option<&str>, local: &str) -> Vec<String> {
         .collect()
 }
 
-fn check_live_codex_exec(forwarded: &[OsString]) -> Result<(), TokenFoldError> {
+fn check_live_codex_args(forwarded: &[OsString], exec: bool) -> Result<(), TokenFoldError> {
     let invalid_args = || {
-        invalid(
-            "unsupported Codex exec arguments; launch accepts --json, --ephemeral, --skip-git-repo-check, --model, --sandbox, resume --last and one prompt",
-        )
+        invalid(if exec {
+            "unsupported Codex exec arguments; launch accepts --json, --ephemeral, --skip-git-repo-check, --model, --sandbox, resume --last and one prompt"
+        } else {
+            "unsupported interactive Codex arguments; launch accepts --no-alt-screen, --model, --sandbox, resume --last and one prompt (put a root prompt after Codex's --)"
+        })
     };
     let mut args = forwarded.iter();
     let mut resumed = false;
     while let Some(arg) = args.next() {
         match arg.to_str().ok_or_else(invalid_args)? {
-            "--json" | "--ephemeral" | "--skip-git-repo-check" => {}
+            "--json" | "--ephemeral" | "--skip-git-repo-check" if exec => {}
+            "--no-alt-screen" if !exec => {}
             "--model" | "-m" => {
                 if !args
                     .next()
@@ -313,7 +322,7 @@ fn check_live_codex_exec(forwarded: &[OsString]) -> Result<(), TokenFoldError> {
                     return Err(invalid_args());
                 }
             }
-            "--sandbox" | "-s" if !resumed => {
+            "--sandbox" | "-s" if !resumed || !exec => {
                 if !args
                     .next()
                     .and_then(|value| value.to_str())
@@ -331,7 +340,11 @@ fn check_live_codex_exec(forwarded: &[OsString]) -> Result<(), TokenFoldError> {
             "--" if args.len() <= 1 => return Ok(()),
             // Native exec treats these as subcommands unless disambiguated by "--".
             "review" | "help" if !resumed => return Err(invalid_args()),
-            prompt if (!prompt.starts_with('-') || prompt == "-") && args.len() == 0 => {
+            prompt
+                if (exec || resumed)
+                    && (!prompt.starts_with('-') || prompt == "-")
+                    && args.len() == 0 =>
+            {
                 return Ok(());
             }
             _ => return Err(invalid_args()),

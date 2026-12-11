@@ -81,5 +81,10 @@ checks a local 426 on each owned proxy. Both modes resume the same stored thread
 with ordered user messages intact and retain the `openai` provider on disk.
 Add `--launcher` with `--tokenfold` to exercise the real API-key `exec` launcher
 and its default stateless proxy. The probe checks unchanged scratch auth/config,
-no registered run, and closed ports. None of these modes qualifies interactive
-launch, a WebSocket relay, or a commercial provider.
+no registered run, and closed ports. On Windows, add `--interactive` to test
+stock Codex and `resume --last` in a pseudoterminal. This optional spike needs
+`pywinpty==3.1.2` in the test Python environment; it is not a Tokenfold
+dependency. It uses a disposable native API-key login and checks that the
+launcher refuses to start without one. Omit `--launcher` to use only the
+interactive preview argv. None of these modes qualifies ChatGPT auth, a
+WebSocket relay, or a commercial provider.

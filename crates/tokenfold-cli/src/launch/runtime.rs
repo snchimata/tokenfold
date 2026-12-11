@@ -83,55 +83,105 @@ pub(super) fn claude_command() -> Result<Command, TokenFoldError> {
     Ok(command)
 }
 
-pub(super) fn codex_command() -> Result<Command, TokenFoldError> {
+pub(super) fn codex_command(interactive: bool) -> Result<Command, TokenFoldError> {
     if !env::var("CODEX_API_KEY").is_ok_and(|key| !key.trim().is_empty())
         || env::var_os("CODEX_ACCESS_TOKEN").is_some_and(|token| !token.is_empty())
     {
         return Err(super::invalid(
-            "Codex exec launch requires CODEX_API_KEY and no CODEX_ACCESS_TOKEN",
+            "Codex launch requires CODEX_API_KEY and no CODEX_ACCESS_TOKEN",
         ));
     }
     let exe = format!("codex{}", env::consts::EXE_SUFFIX);
     let path = crate::find_on_path(&exe).ok_or_else(|| {
         TokenFoldError::ConfigError("native Codex executable not found on PATH".into())
     })?;
-    let unsupported =
-        || super::invalid("Codex exec launch requires the verified Codex CLI version 0.147.0");
-    let mut version = Command::new(&path)
-        .arg("--version")
+    let version = format!("codex-cli {}", super::CODEX_VERSION);
+    if !codex_probe(&path, &["--version"], false).is_some_and(|output| output.trim() == version) {
+        return Err(super::invalid(&format!(
+            "Codex launch requires the verified Codex CLI version {}",
+            super::CODEX_VERSION
+        )));
+    }
+    // The stock TUI only uses a native saved login. The proxy checks the actual key.
+    if interactive
+        && !codex_probe(&path, &["login", "status"], true).is_some_and(|output| {
+            output
+                .lines()
+                .any(|line| line.starts_with("Logged in using an API key - "))
+        })
+    {
+        return Err(super::invalid(
+            "interactive Codex launch requires a native saved API-key login matching CODEX_API_KEY",
+        ));
+    }
+    Ok(Command::new(path))
+}
+
+fn codex_probe(path: &Path, args: &[&str], read_stderr: bool) -> Option<String> {
+    let mut command = Command::new(path);
+    codex_http_proxy(&mut command, "http://127.0.0.1:0", "");
+    command
+        .args(args)
+        .env_remove("CODEX_API_KEY")
+        .env_remove("CODEX_ACCESS_TOKEN")
+        .env_remove("OPENAI_API_KEY")
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stdout(if read_stderr {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .stderr(if read_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+    let mut child = command.spawn().ok()?;
+    let pipe: Box<dyn Read + Send> = if read_stderr {
+        Box::new(child.stderr.take().expect("probe stderr is piped"))
+    } else {
+        Box::new(child.stdout.take().expect("probe stdout is piped"))
+    };
+    const LIMIT: u64 = 4096;
     let deadline = Instant::now() + Duration::from_secs(3);
-    let stdout = version.stdout.take().expect("version stdout is piped");
     let (send, recv) = mpsc::channel();
     thread::spawn(move || {
-        let mut output = Vec::new();
-        if stdout.take(65).read_to_end(&mut output).is_ok() {
-            let _ = send.send(output);
+        let mut bytes = Vec::new();
+        if pipe.take(LIMIT).read_to_end(&mut bytes).is_ok() && bytes.len() < LIMIT as usize {
+            let _ = send.send(bytes);
         }
     });
     let status = loop {
-        match version.try_wait() {
+        match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => thread::sleep(POLL),
             _ => {
-                kill_and_wait(&mut version);
-                return Err(unsupported());
+                kill_and_wait(&mut child);
+                return None;
             }
         }
     };
-    let output = recv
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .map_err(|_| unsupported())?;
-    if !status.success()
-        || output.len() == 65
-        || String::from_utf8_lossy(&output).trim() != format!("codex-cli {}", super::CODEX_VERSION)
-    {
-        return Err(unsupported());
+    if !status.success() {
+        return None;
     }
-    Ok(Command::new(path))
+    let bytes = recv
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+pub(super) fn codex_http_proxy(command: &mut Command, base: &str, no_proxy: &str) {
+    for name in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        command.env(name, base);
+    }
+    command.env("NO_PROXY", no_proxy).env("no_proxy", no_proxy);
 }
 
 pub(super) fn run(
@@ -140,6 +190,7 @@ pub(super) fn run(
     upstream: &str,
     port: u16,
     stateless: bool,
+    terminal: Option<super::terminal::TerminalState>,
     prepare_agent: impl FnOnce(SocketAddr) -> Command,
 ) -> Result<i32, TokenFoldError> {
     let codex = agent == super::Agent::Codex;
@@ -206,8 +257,14 @@ pub(super) fn run(
         owned.as_mut().map(|proxy| &mut proxy.0),
         &interrupted,
     );
-    if !matches!(agent.try_wait(), Ok(Some(_))) {
+    let forced = !matches!(agent.try_wait(), Ok(Some(_)));
+    if forced {
         kill_and_wait(&mut agent);
+    }
+    if let Some(terminal) = terminal
+        && (forced || result.is_err() || interrupted.load(Ordering::SeqCst))
+    {
+        terminal.restore();
     }
     result
 }
