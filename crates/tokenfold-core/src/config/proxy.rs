@@ -35,6 +35,12 @@ pub struct ProxyArgs {
     /// Trusted path route, PREFIX=URL[,name=N] (repeatable, longest whole prefix wins).
     #[arg(long = "route")]
     pub routes: Vec<String>,
+    /// Explicit HTTP(S) CONNECT proxy for provider requests.
+    #[arg(long)]
+    pub http_proxy: Option<String>,
+    /// Ignore ambient proxy settings for provider requests.
+    #[arg(long)]
+    pub no_env_proxy: bool,
     /// Add PEM CA certificates to upstream TLS trust (verification remains enabled).
     #[arg(long)]
     pub ca_bundle: Option<PathBuf>,
@@ -59,7 +65,7 @@ pub struct ProxyArgs {
     /// Reject request bodies larger than this many bytes.
     #[arg(long, default_value_t = 100 * 1024 * 1024)]
     pub max_body_bytes: usize,
-    /// Forward larger admitted bodies unchanged without inspecting or compressing them.
+    /// Forward larger admitted bodies unchanged without attempting compression.
     #[arg(long, default_value_t = DEFAULT_MAX_COMPRESS_BYTES)]
     pub max_compress_bytes: usize,
     /// Worker count (default: CPU count clamped to 2-16).
@@ -215,6 +221,7 @@ impl ResolvedProxyArgs {
                 json!({"loopback": bind.ip().to_canonical().is_loopback(), "port": bind.port()}),
             ),
             ("insecure_upstream", json!(a.insecure_upstream)),
+            ("no_env_proxy", json!(a.no_env_proxy)),
             ("allow_non_loopback_bind", json!(a.allow_non_loopback_bind)),
             (
                 "allow_unauthenticated_bind",
@@ -289,6 +296,7 @@ impl ResolvedProxyArgs {
         for (id, configured) in [
             ("config", source("config") != ProxySource::Default),
             ("upstream", a.upstream.is_some()),
+            ("http_proxy", a.http_proxy.is_some()),
             ("ca_bundle", a.ca_bundle.is_some()),
             ("token_file", a.token_file.is_some()),
             ("retrieval_store_path", a.retrieval_store_path.is_some()),

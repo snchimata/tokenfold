@@ -1,5 +1,9 @@
 use std::io::{self, Read};
 use std::path::Path;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, SystemTime};
 
 use rustls::pki_types::{
@@ -15,7 +19,10 @@ use ureq::http::{
 use ureq::tls::{Certificate, RootCerts, TlsConfig};
 use ureq::unversioned::{
     resolver::DefaultResolver,
-    transport::{Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport},
+    transport::{
+        Buffers, ConnectProxyConnector, ConnectionDetails, Connector, DefaultConnector, Either,
+        NextTimeout, RustlsConnector, TcpConnector, Transport, time,
+    },
 };
 
 use crate::guard::{MAX_URI_BYTES, request_target};
@@ -31,9 +38,15 @@ pub(crate) struct Timeouts {
 pub(crate) fn agent(
     timeouts: Timeouts,
     roots: RootCerts,
-    direct_loopback: bool,
+    proxy: Option<ureq::Proxy>,
     retry_connect: bool,
 ) -> ureq::Agent {
+    let connect_proxy = proxy.as_ref().is_some_and(|proxy| {
+        matches!(
+            proxy.protocol(),
+            ureq::ProxyProtocol::Http | ureq::ProxyProtocol::Https
+        )
+    });
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(timeouts.exchange))
         .timeout_connect(timeouts.connect)
@@ -42,14 +55,23 @@ pub(crate) fn agent(
         .http_status_as_error(false)
         .max_redirects(0)
         .accept_encoding(ureq::config::AutoHeaderValue::None)
-        .tls_config(TlsConfig::builder().root_certs(roots).build());
-    let config = if direct_loopback {
-        config.proxy(None)
-    } else {
-        config
-    };
-    let config = config.build();
-    if retry_connect {
+        .tls_config(TlsConfig::builder().root_certs(roots).build())
+        .proxy(proxy)
+        .build();
+    if connect_proxy {
+        let connector = BoundedTunnel::default()
+            .chain(TcpConnector::default())
+            .chain(RustlsConnector::default());
+        if retry_connect {
+            ureq::Agent::with_parts(
+                config,
+                StageConnector(connector),
+                DefaultResolver::default(),
+            )
+        } else {
+            ureq::Agent::with_parts(config, connector, DefaultResolver::default())
+        }
+    } else if retry_connect {
         ureq::Agent::with_parts(
             config,
             StageConnector(DefaultConnector::default()),
@@ -60,8 +82,157 @@ pub(crate) fn agent(
     }
 }
 
+#[derive(Debug, Default)]
+struct BoundedTunnel {
+    connect: ConnectProxyConnector,
+    gateway_tls: Arc<RustlsConnector>,
+}
+
+impl Connector for BoundedTunnel {
+    type Out = DeadlineTransport<Either<(), Box<dyn Transport>>>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails<'_>,
+        chained: Option<()>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        if details
+            .config
+            .proxy()
+            .is_none_or(|proxy| proxy.is_no_proxy(details.uri))
+        {
+            return Ok(None);
+        }
+        reject_expired(details.timeout)?;
+        let setup = ConnectBudget {
+            active: Arc::new(AtomicBool::new(true)),
+            deadline: details.now + details.timeout.after,
+            clock: details.current_time.clone(),
+            next: details.timeout,
+        };
+        let active = setup.active.clone();
+        let gateway_tls = self.gateway_tls.clone();
+        let mut bounded = with_timeout(details, details.timeout);
+        bounded.run_connector = Arc::new(move |gateway| {
+            // Account for DNS time before dialing, then check each socket I/O below gateway TLS.
+            let mut gateway = with_timeout(gateway, setup.clamp(gateway.timeout)?);
+            gateway.now = (setup.clock)();
+            let inner = TcpConnector::default()
+                .connect(&gateway, None::<()>)?
+                .ok_or(ureq::Error::ConnectionFailed)?;
+            let timed = DeadlineTransport {
+                inner,
+                tunnel: false,
+                setup: Some(setup.clone()),
+            };
+            gateway_tls
+                .connect(&gateway, Some(timed))?
+                .map(Transport::boxed)
+                .ok_or(ureq::Error::ConnectionFailed)
+        });
+        let tunnel = self.connect.connect(&bounded, chained);
+        active.store(false, Ordering::Relaxed);
+        tunnel.map(|transport| {
+            transport.map(|inner| DeadlineTransport {
+                inner,
+                // Gateway TLS authenticates the gateway, not the provider inside the tunnel.
+                tunnel: true,
+                setup: None,
+            })
+        })
+    }
+}
+
+fn with_timeout<'a>(
+    details: &ConnectionDetails<'a>,
+    timeout: NextTimeout,
+) -> ConnectionDetails<'a> {
+    let mut addrs = details.resolver.empty();
+    for addr in details.addrs.iter() {
+        addrs.push(*addr);
+    }
+    ConnectionDetails {
+        uri: details.uri,
+        addrs,
+        config: details.config,
+        request_level: details.request_level,
+        resolver: details.resolver,
+        now: details.now,
+        timeout,
+        current_time: details.current_time.clone(),
+        run_connector: details.run_connector.clone(),
+    }
+}
+
+#[derive(Clone)]
+struct ConnectBudget {
+    active: Arc<AtomicBool>,
+    deadline: time::Instant,
+    clock: Arc<dyn Fn() -> time::Instant + Send + Sync>,
+    next: NextTimeout,
+}
+
+impl ConnectBudget {
+    fn clamp(&self, mut timeout: NextTimeout) -> Result<NextTimeout, ureq::Error> {
+        if let (time::Instant::Exact(end), time::Instant::Exact(now)) =
+            (self.deadline, (self.clock)())
+        {
+            let remaining = end.saturating_duration_since(now);
+            if remaining <= *timeout.after {
+                timeout = NextTimeout {
+                    after: time::Duration::Exact(remaining),
+                    reason: self.next.reason,
+                };
+            }
+        }
+        reject_expired(timeout)?;
+        Ok(timeout)
+    }
+}
+
+impl std::fmt::Debug for ConnectBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectBudget")
+            .field("next", &self.next)
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) fn provider_proxy(
+    explicit: Option<&str>,
+    use_env: bool,
+) -> Result<Option<ureq::Proxy>, &'static str> {
+    let Some(raw) = explicit else {
+        return Ok(use_env.then(ureq::Proxy::try_from_env).flatten());
+    };
+    const INVALID: &str = "invalid --http-proxy; expected an HTTP(S) proxy URL without a path, query, fragment, or escaped credentials";
+    if raw.len() > MAX_URI_BYTES || raw.contains(['?', '#', '\\']) {
+        return Err(INVALID);
+    }
+    let uri: Uri = raw.parse().map_err(|_| INVALID)?;
+    let authority = uri.authority().ok_or(INVALID)?;
+    let (userinfo, host_port) = authority
+        .as_str()
+        .rsplit_once('@')
+        .map_or((None, authority.as_str()), |(user, target)| {
+            (Some(user), target)
+        });
+    let host = authority.host();
+    let port = host_port.strip_prefix(host).ok_or(INVALID)?;
+    if !matches!(uri.scheme_str(), Some("http" | "https"))
+        || uri.path() != "/"
+        || host.is_empty()
+        || userinfo.is_some_and(|user| user.is_empty() || user.contains(['@', '%']))
+        || (!port.is_empty()
+            && (!port.starts_with(':') || authority.port_u16().is_none_or(|port| port == 0)))
+    {
+        return Err(INVALID);
+    }
+    ureq::Proxy::new(raw).map(Some).map_err(|_| INVALID)
+}
+
 #[derive(Debug)]
-struct StageConnector(DefaultConnector);
+struct StageConnector<C>(C);
 
 #[derive(Debug)]
 struct ConnectFailure(ureq::Error);
@@ -78,8 +249,8 @@ impl std::error::Error for ConnectFailure {
     }
 }
 
-impl Connector for StageConnector {
-    type Out = DeadlineTransport;
+impl<C: Connector> Connector for StageConnector<C> {
+    type Out = DeadlineTransport<C::Out>;
 
     fn connect(
         &self,
@@ -90,7 +261,13 @@ impl Connector for StageConnector {
         // that no provider HTTP bytes were sent.
         reject_expired(details.timeout)
             .and_then(|()| self.0.connect(details, chained))
-            .map(|transport| transport.map(DeadlineTransport))
+            .map(|transport| {
+                transport.map(|inner| DeadlineTransport {
+                    inner,
+                    tunnel: false,
+                    setup: None,
+                })
+            })
             .map_err(|error| {
                 let retryable = match &error {
                     ureq::Error::Timeout(_) => true,
@@ -117,29 +294,46 @@ impl Connector for StageConnector {
 }
 
 #[derive(Debug)]
-struct DeadlineTransport(Box<dyn Transport>);
+struct DeadlineTransport<T> {
+    inner: T,
+    tunnel: bool,
+    setup: Option<ConnectBudget>,
+}
 
-impl Transport for DeadlineTransport {
+impl<T> DeadlineTransport<T> {
+    fn timeout(&mut self, timeout: NextTimeout) -> Result<NextTimeout, ureq::Error> {
+        if let Some(setup) = &self.setup {
+            if setup.active.load(Ordering::Relaxed) {
+                return setup.clamp(timeout);
+            }
+            self.setup = None;
+        }
+        reject_expired(timeout)?;
+        Ok(timeout)
+    }
+}
+
+impl<T: Transport> Transport for DeadlineTransport<T> {
     fn buffers(&mut self) -> &mut dyn Buffers {
-        self.0.buffers()
+        self.inner.buffers()
     }
 
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
-        reject_expired(timeout)?;
-        self.0.transmit_output(amount, timeout)
+        let timeout = self.timeout(timeout)?;
+        self.inner.transmit_output(amount, timeout)
     }
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
-        reject_expired(timeout)?;
-        self.0.await_input(timeout)
+        let timeout = self.timeout(timeout)?;
+        self.inner.await_input(timeout)
     }
 
     fn is_open(&mut self) -> bool {
-        self.0.is_open()
+        self.inner.is_open()
     }
 
     fn is_tls(&self) -> bool {
-        self.0.is_tls()
+        !self.tunnel && self.inner.is_tls()
     }
 }
 
@@ -252,6 +446,10 @@ pub struct Upstream {
 }
 
 impl Upstream {
+    pub fn uses_tls(&self) -> bool {
+        self.scheme == Scheme::HTTPS
+    }
+
     pub fn is_numeric_loopback(&self) -> bool {
         self.authority
             .host()

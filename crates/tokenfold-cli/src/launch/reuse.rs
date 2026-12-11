@@ -21,6 +21,9 @@ pub(super) fn find(port: u16, upstream: &str, options: &[OsString]) -> Option<So
         || args.idle_exit_secs.is_some()
         || args.no_compress
         || args.observe
+        || args.http_proxy.is_some()
+        || args.no_env_proxy
+        || ureq::Proxy::try_from_env().is_some_and(|proxy| ambient_proxy_applies(upstream, &proxy))
         || args.cache_mode != "stable"
         || args.fidelity != "lossless"
     {
@@ -67,6 +70,21 @@ pub(super) fn find(port: u16, upstream: &str, options: &[OsString]) -> Option<So
         })
 }
 
+fn ambient_proxy_applies(upstream: &str, proxy: &ureq::Proxy) -> bool {
+    let Ok(origin) = upstream.parse::<ureq::http::Uri>() else {
+        return true;
+    };
+    let is_numeric_loopback = origin
+        .host()
+        .and_then(|host| {
+            host.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .ok()
+        })
+        .is_some_and(|ip| ip.is_loopback());
+    !is_numeric_loopback && !proxy.is_no_proxy(&origin)
+}
+
 fn health(local: &ureq::Agent, addr: SocketAddr) -> Option<ProxyIdentity> {
     let mut response = local.get(format!("http://{addr}/health")).call().ok()?;
     if response.status() != 200 {
@@ -79,4 +97,22 @@ fn health(local: &ureq::Agent, addr: SocketAddr) -> Option<ProxyIdentity> {
         .read_to_vec()
         .ok()?;
     serde_json::from_slice(&body).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ambient_gateway_only_blocks_reuse_where_it_affects_egress() {
+        let proxy = ureq::Proxy::builder(ureq::ProxyProtocol::Http)
+            .host("proxy.invalid")
+            .no_proxy("excluded.invalid")
+            .build()
+            .unwrap();
+        assert!(!ambient_proxy_applies("https://127.0.0.1:8000", &proxy));
+        assert!(!ambient_proxy_applies("https://[::1]:8000", &proxy));
+        assert!(!ambient_proxy_applies("https://excluded.invalid", &proxy));
+        assert!(ambient_proxy_applies("https://different.invalid", &proxy));
+    }
 }

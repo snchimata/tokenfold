@@ -106,8 +106,19 @@ fn main() {
         std::process::exit(5);
     }
     let direct_loopback = cli.routes.is_empty() && routes.upstream("/").is_numeric_loopback();
-    if cli.launch_stdio && upstream.starts_with("http://") && !direct_loopback {
-        eprintln!("error: launcher-owned proxy requires numeric loopback for a plaintext upstream");
+    let default_uses_tls = routes.upstream("/").uses_tls();
+    let outbound_proxy = upstream::provider_proxy(
+        cli.http_proxy.as_deref(),
+        !cli.no_env_proxy && !direct_loopback,
+    )
+    .unwrap_or_else(|message| {
+        eprintln!("error: {message}");
+        std::process::exit(5);
+    });
+    if cli.launch_stdio && !default_uses_tls && (!direct_loopback || outbound_proxy.is_some()) {
+        eprintln!(
+            "error: launcher-owned proxy requires direct numeric loopback for a plaintext upstream"
+        );
         std::process::exit(5);
     }
     if remote_bind && !cli.allow_non_loopback_bind {
@@ -206,6 +217,11 @@ fn main() {
         routes.default_fingerprint(),
         !cli.stateless,
     );
+    let ambient_egress = outbound_proxy.as_ref().is_some_and(|proxy| {
+        upstream
+            .parse::<ureq::http::Uri>()
+            .map_or(true, |origin| !proxy.is_no_proxy(&origin))
+    });
     identity.uncompressed_client_usage = cli.client_usage == "uncompressed";
     identity.reusable = identity.registered
         && !cli.launch_stdio
@@ -214,6 +230,9 @@ fn main() {
         && cli.idle_exit_secs.is_none()
         && !cli.no_compress
         && !cli.observe
+        && !cli.no_env_proxy
+        && cli.http_proxy.is_none()
+        && !ambient_egress
         && cli.cache_mode == "stable"
         && cli.fidelity == "lossless"
         && cli.upstream_timeout_secs == DEFAULT_UPSTREAM_TIMEOUT_SECS
@@ -221,7 +240,7 @@ fn main() {
         && cli.response_timeout_secs.is_none()
         && cli.stream_timeout_secs.is_none()
         && cli.retry_max_attempts == 0
-        && (upstream.starts_with("https://") || direct_loopback);
+        && (default_uses_tls || direct_loopback);
     let tool_policy = host_policy.tool_policy().unwrap_or_else(|error| {
         eprintln!("error: {error}");
         std::process::exit(error.exit_code());
@@ -240,7 +259,7 @@ fn main() {
                 stream: cli.stream_timeout_secs.map(Duration::from_secs),
             },
             tls_roots,
-            direct_loopback,
+            outbound_proxy,
             cli.retry_max_attempts > 0,
         ),
         retry_max_attempts: cli.retry_max_attempts,

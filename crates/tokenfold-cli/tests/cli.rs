@@ -276,6 +276,14 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
             .env_remove("TOKENFOLD_PROXY_CONFIG")
             .env_remove("TOKENFOLD_CONFIG")
             .env_remove("TOKENFOLD_PROXY_STATELESS")
+            .env_remove("TOKENFOLD_PROXY_HTTP_PROXY")
+            .env_remove("TOKENFOLD_PROXY_NO_ENV_PROXY")
+            .env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("http_proxy")
             .env("TOKENFOLD_TEST_PROXY_VERSION", version)
             .env("TOKENFOLD_TEST_PROXY_EXITED", &ended)
             .env(
@@ -3901,10 +3909,11 @@ fn retrieval_gc_does_not_follow_auto_discovered_project_settings() {
 fn config_show_reports_proxy_value_sources_without_exposing_paths_or_credentials() {
     let config = unique_temp_dir("effective_proxy_config").with_extension("toml");
     let upstream = "https://example-user:keep-this-out-of-output@example.invalid/private";
+    let egress = "https://fixture:private-egress@example.invalid";
     let token_file = "E:/fixture-private/token.path";
     std::fs::write(
         &config,
-        format!("[proxy]\nupstream = {upstream:?}\ntoken_file = {token_file:?}\nmax_body_bytes = 50\nmax_compress_bytes = 40\nretrieval_ttl_secs = 120\nno_compress = true\nretrieval_store_path = \"--allow-non-loopback-bind\"\nconnect_timeout_secs = 7\nresponse_timeout_secs = 13\n"),
+        format!("[proxy]\nupstream = {upstream:?}\nhttp_proxy = {egress:?}\ntoken_file = {token_file:?}\nmax_body_bytes = 50\nmax_compress_bytes = 40\nretrieval_ttl_secs = 120\nno_compress = true\nretrieval_store_path = \"--allow-non-loopback-bind\"\nconnect_timeout_secs = 7\nresponse_timeout_secs = 13\n"),
     ).unwrap();
     let result = Command::new(bin())
         .arg("--config")
@@ -3912,6 +3921,8 @@ fn config_show_reports_proxy_value_sources_without_exposing_paths_or_credentials
         .args(["config", "show"])
         .env("TOKENFOLD_PROXY_WORKERS", "3")
         .env("TOKENFOLD_PROXY_NO_COMPRESS", "false")
+        .env("TOKENFOLD_PROXY_NO_ENV_PROXY", "true")
+        .env_remove("TOKENFOLD_PROXY_HTTP_PROXY")
         .env("TOKENFOLD_PROXY_OBSERVE", "true")
         .env("TOKENFOLD_PROXY_MAX_COMPRESS_BYTES", " 43 ")
         .env("TOKENFOLD_PROXY_RESPONSE_TIMEOUT_SECS", "11")
@@ -3931,6 +3942,7 @@ fn config_show_reports_proxy_value_sources_without_exposing_paths_or_credentials
     let text = String::from_utf8(result.stdout).unwrap();
     assert!(
         !text.contains("keep-this-out-of-output")
+            && !text.contains("private-egress")
             && !text.contains("fixture-private")
             && !text.contains("effective_proxy_config")
     );
@@ -3970,6 +3982,14 @@ fn config_show_reports_proxy_value_sources_without_exposing_paths_or_credentials
     assert_eq!(
         report["proxy"]["upstream"],
         serde_json::json!({"configured":true,"source":"config_file"})
+    );
+    assert_eq!(
+        report["proxy"]["http_proxy"],
+        serde_json::json!({"configured":true,"source":"config_file"})
+    );
+    assert_eq!(
+        report["proxy"]["no_env_proxy"],
+        serde_json::json!({"value":true,"source":"environment"})
     );
     assert_eq!(
         report["proxy"]["no_compress"],

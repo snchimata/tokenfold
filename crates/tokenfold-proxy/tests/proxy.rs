@@ -197,6 +197,51 @@ impl ProxyProcess {
 
 #[test]
 fn upstream_tls_combines_bundle_and_platform_roots_and_still_checks_hostname() {
+    fn accept_connect(socket: &mut (impl Read + Write), authority: &str) -> std::io::Result<bool> {
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(false);
+        }
+        assert_eq!(line, format!("CONNECT {authority} HTTP/1.1\r\n"));
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                return Ok(false);
+            }
+            if line == "\r\n" {
+                break;
+            }
+        }
+        reader
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")?;
+        reader.get_mut().flush()?;
+        Ok(true)
+    }
+    fn serve_tls_provider(
+        mut stream: impl Read + Write,
+        body_read: std::sync::mpsc::Receiver<()>,
+    ) -> std::io::Result<bool> {
+        let mut reader = BufReader::new(&mut stream);
+        let mut line = String::new();
+        if !matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
+            return Ok(false);
+        }
+        assert_eq!(line, "GET /v1/models HTTP/1.1\r\n");
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")?;
+        stream.flush()?;
+        body_read
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(std::io::Error::other)?;
+        Ok(true)
+    }
     let test_ca = || {
         let mut params = rcgen::CertificateParams::default();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -213,31 +258,116 @@ fn upstream_tls_combines_bundle_and_platform_roots_and_still_checks_hostname() {
     let ca_path = ca_file.to_str().unwrap();
     let bundle_path = bundle_file.to_str().unwrap();
     let unrelated_path = unrelated_file.to_str().unwrap();
-
-    for (hostname, custom, system, routed, accepted) in [
-        ("127.0.0.1", None, unrelated_path, false, false),
-        ("127.0.0.1", Some(bundle_path), unrelated_path, false, true),
-        ("127.0.0.1", Some(unrelated_path), ca_path, true, true),
-        ("wrong.invalid", Some(ca_path), unrelated_path, false, false),
-    ] {
-        let leaf_key = rcgen::KeyPair::generate().unwrap();
+    let tls_for = |hostname: &str| {
+        let key = rcgen::KeyPair::generate().unwrap();
         let leaf = rcgen::CertificateParams::new(vec![hostname.into()])
             .unwrap()
-            .signed_by(&leaf_key, &ca)
+            .signed_by(&key, &ca)
             .unwrap();
-        let tls_config = rustls::ServerConfig::builder()
+        rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![leaf.der().clone()],
-                rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
+                rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
             )
-            .unwrap();
+            .unwrap()
+    };
+
+    for (hostname, custom, system, routed, connect, accepted) in [
+        ("127.0.0.1", None, unrelated_path, false, None, false),
+        (
+            "127.0.0.1",
+            Some(bundle_path),
+            unrelated_path,
+            false,
+            None,
+            true,
+        ),
+        ("127.0.0.1", Some(unrelated_path), ca_path, true, None, true),
+        (
+            "wrong.invalid",
+            Some(ca_path),
+            unrelated_path,
+            false,
+            None,
+            false,
+        ),
+        (
+            "127.0.0.1",
+            Some(ca_path),
+            unrelated_path,
+            false,
+            Some("http"),
+            true,
+        ),
+        (
+            "wrong.invalid",
+            Some(ca_path),
+            unrelated_path,
+            false,
+            Some("http"),
+            false,
+        ),
+        (
+            "127.0.0.1",
+            Some(ca_path),
+            unrelated_path,
+            false,
+            Some("https"),
+            true,
+        ),
+        (
+            "wrong.invalid",
+            Some(ca_path),
+            unrelated_path,
+            false,
+            Some("https"),
+            false,
+        ),
+        (
+            "p42-origin.invalid",
+            Some(ca_path),
+            unrelated_path,
+            false,
+            Some("nested"),
+            true,
+        ),
+        (
+            "wrong.invalid",
+            Some(ca_path),
+            unrelated_path,
+            false,
+            Some("nested"),
+            false,
+        ),
+    ] {
+        let nested = connect == Some("nested");
+        let tls_config = tls_for(if nested { "127.0.0.1" } else { hostname });
+        let origin_tls = nested.then(|| tls_for(hostname));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("https://{}", listener.local_addr().unwrap());
+        let addr = listener.local_addr().unwrap();
+        let scheme = if connect == Some("https") {
+            "http"
+        } else {
+            "https"
+        };
+        let authority = if nested {
+            "p42-origin.invalid:443".into()
+        } else {
+            addr.to_string()
+        };
+        let base = format!("{scheme}://{authority}");
+        let gateway = connect.map(|transport| {
+            let transport = if nested { "https" } else { transport };
+            format!("{transport}://{addr}")
+        });
         let route = format!("/v1={base}");
         let mut args = vec!["--workers", "1", "--upstream-timeout-secs", "2"];
         if let Some(bundle) = custom {
             args.extend(["--ca-bundle", bundle]);
+        }
+        if let Some(gateway) = &gateway {
+            args.extend(["--http-proxy", gateway]);
         }
         let default = if routed {
             args.extend(["--route", &route]);
@@ -258,7 +388,7 @@ fn upstream_tls_combines_bundle_and_platform_roots_and_still_checks_hostname() {
         let provider = thread::spawn(move || -> std::io::Result<bool> {
             listener.set_nonblocking(true)?;
             let deadline = Instant::now() + Duration::from_secs(3);
-            let socket = loop {
+            let mut socket = loop {
                 match listener.accept() {
                     Ok((socket, _)) => break socket,
                     Err(error)
@@ -273,28 +403,24 @@ fn upstream_tls_combines_bundle_and_platform_roots_and_still_checks_hostname() {
             socket.set_nonblocking(false)?;
             socket.set_read_timeout(Some(Duration::from_secs(3)))?;
             socket.set_write_timeout(Some(Duration::from_secs(3)))?;
-            let connection = rustls::ServerConnection::new(Arc::new(tls_config)).unwrap();
-            let mut stream = rustls::StreamOwned::new(connection, socket);
-            let mut reader = BufReader::new(&mut stream);
-            let mut line = String::new();
-            if !matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
+            if connect == Some("http") && !accept_connect(&mut socket, &authority)? {
                 return Ok(false);
             }
-            assert_eq!(line, "GET /v1/models HTTP/1.1\r\n");
-            loop {
-                line.clear();
-                if reader.read_line(&mut line)? == 0 || line == "\r\n" {
-                    break;
-                }
+            let connection = rustls::ServerConnection::new(Arc::new(tls_config)).unwrap();
+            let mut stream = rustls::StreamOwned::new(connection, socket);
+            if (connect == Some("https") || nested)
+                && !accept_connect(&mut stream, &authority).unwrap_or(false)
+            {
+                return Ok(false);
             }
-            stream.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-            )?;
-            // Keep the fixture from dropping the TLS socket before the client reads the reply.
-            wait_for_body_read
-                .recv_timeout(Duration::from_secs(3))
-                .map_err(std::io::Error::other)?;
-            Ok(true)
+            if let Some(origin_tls) = origin_tls {
+                let provider_tls = rustls::ServerConnection::new(Arc::new(origin_tls)).unwrap();
+                return serve_tls_provider(
+                    rustls::StreamOwned::new(provider_tls, stream),
+                    wait_for_body_read,
+                );
+            }
+            serve_tls_provider(stream, wait_for_body_read)
         });
         let client: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
@@ -305,7 +431,7 @@ fn upstream_tls_combines_bundle_and_platform_roots_and_still_checks_hostname() {
         if response.status() != expected_status {
             drop(body_read);
             panic!(
-                "hostname={hostname}, configured bundle={}, routed={routed}, status={}, expected={expected_status}, provider={:?}: {}",
+                "hostname={hostname}, configured bundle={}, routed={routed}, CONNECT={connect:?}, status={}, expected={expected_status}, provider={:?}: {}",
                 custom.is_some(),
                 response.status(),
                 provider.join().unwrap(),
@@ -321,6 +447,270 @@ fn upstream_tls_combines_bundle_and_platform_roots_and_still_checks_hostname() {
     std::fs::remove_file(ca_file).unwrap();
     std::fs::remove_file(bundle_file).unwrap();
     std::fs::remove_file(unrelated_file).unwrap();
+}
+
+#[test]
+fn outbound_proxy_explicit_connect_is_only_for_provider_traffic() {
+    let gateway = TcpListener::bind("127.0.0.1:0").unwrap();
+    gateway.set_nonblocking(true).unwrap();
+    let proxy_url = format!("http://fixture:secret@{}", gateway.local_addr().unwrap());
+    let proxy = ProxyProcess::start_with_env(
+        "http://127.0.0.1:9",
+        &[
+            "--http-proxy",
+            &proxy_url,
+            "--no-env-proxy",
+            "--upstream-timeout-secs",
+            "3",
+        ],
+        &[("ALL_PROXY", "http://127.0.0.1:1"), ("NO_PROXY", "*")],
+    );
+    let client: ureq::Agent = ureq::Agent::config_builder().proxy(None).build().into();
+    assert_eq!(
+        client.get(proxy.url("/readyz")).call().unwrap().status(),
+        200
+    );
+    assert_eq!(
+        client.get(proxy.url("/stats")).call().unwrap().status(),
+        200
+    );
+    assert_eq!(
+        gateway.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    let (done, done_rx) = std::sync::mpsc::channel();
+    let tunnel = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let socket = loop {
+            match gateway.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                result => panic!("CONNECT not received: {result:?}"),
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut tunnel = BufReader::new(socket);
+        let head = |tunnel: &mut BufReader<TcpStream>| {
+            let mut headers = String::new();
+            loop {
+                let mut line = String::new();
+                assert!(tunnel.read_line(&mut line).unwrap() > 0, "{headers}");
+                headers.push_str(&line);
+                if line == "\r\n" {
+                    return headers;
+                }
+            }
+        };
+        let connect = head(&mut tunnel);
+        assert!(connect.starts_with("CONNECT 127.0.0.1:9 HTTP/1.1\r\n"));
+        assert!(connect.contains("Proxy-Authorization: basic Zml4dHVyZTpzZWNyZXQ=\r\n"));
+        tunnel
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .unwrap();
+        let provider = head(&mut tunnel);
+        assert!(provider.starts_with("GET /v1/models HTTP/1.1\r\n"));
+        assert!(
+            !provider
+                .to_ascii_lowercase()
+                .contains("proxy-authorization")
+        );
+        assert!(!provider.contains("inbound-canary"));
+        tunnel
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\ntunnel")
+            .unwrap();
+        done_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    });
+    let response = client
+        .get(proxy.url("/v1/models"))
+        .header("Proxy-Authorization", "Basic inbound-canary")
+        .call()
+        .unwrap();
+    assert_eq!(body_text(response), "tunnel");
+    done.send(()).unwrap();
+    tunnel.join().unwrap();
+}
+
+#[test]
+fn outbound_proxy_no_env_proxy_bypasses_the_ambient_gateway() {
+    let gateway = TcpListener::bind("127.0.0.1:0").unwrap();
+    gateway.set_nonblocking(true).unwrap();
+    let ambient = format!("http://{}", gateway.local_addr().unwrap());
+    let origin = spawn_json_upstream(r#"{"route":"direct"}"#, "application/json");
+    let origin = format!("http://{origin}");
+    let route = format!("/v1={origin}");
+    let proxy = ProxyProcess::start_with_env(
+        &origin,
+        &[
+            "--route",
+            &route,
+            "--no-env-proxy",
+            "--upstream-timeout-secs",
+            "2",
+        ],
+        &[("ALL_PROXY", &ambient), ("NO_PROXY", ""), ("no_proxy", "")],
+    );
+    let client: ureq::Agent = ureq::Agent::config_builder().proxy(None).build().into();
+    let response = client.get(proxy.url("/v1/models")).call().unwrap();
+    assert_eq!(body_text(response), r#"{"route":"direct"}"#);
+    assert_eq!(
+        gateway.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    // Without the opt-out, this routed request really does select the same ambient listener.
+    let inherited = ProxyProcess::start_with_env(
+        &origin,
+        &["--route", &route, "--upstream-timeout-secs", "1"],
+        &[("ALL_PROXY", &ambient), ("NO_PROXY", ""), ("no_proxy", "")],
+    );
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let response = client.get(inherited.url("/v1/models")).call().unwrap();
+    assert!(!response.status().is_success());
+    let (socket, _) = gateway.accept().expect("ambient provider CONNECT");
+    socket.set_nonblocking(false).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut request_line = String::new();
+    BufReader::new(socket).read_line(&mut request_line).unwrap();
+    assert_eq!(
+        request_line,
+        format!(
+            "CONNECT {} HTTP/1.1\r\n",
+            origin.trim_start_matches("http://")
+        )
+    );
+}
+
+#[test]
+fn outbound_proxy_refuses_invalid_urls_without_echoing_credentials() {
+    for url in [
+        "socks5://fixture:private-canary@127.0.0.1:80",
+        "http://fixture:private-canary@127.0.0.1:0",
+        "http://fixture:private-canary@127.0.0.1:99999",
+        "https://fixture:private-canary@127.0.0.1/private",
+        "http://fixture:private-canary@127.0.0.1?secret=private-canary",
+        "https://fixture:private-canary%40escaped@127.0.0.1:80",
+        "fixture:private-canary@127.0.0.1",
+    ] {
+        let result = Command::new(bin())
+            .args(["--upstream", "https://example.invalid", "--http-proxy", url])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(5), "{stderr}");
+        assert!(stderr.contains("invalid --http-proxy"), "{stderr}");
+        assert!(!stderr.contains("private-canary"), "{stderr}");
+    }
+    for upstream in ["http://127.0.0.1:1", "HTTP://127.0.0.1:1"] {
+        let local_launch = Command::new(bin())
+            .args([
+                "--launch-stdio",
+                "--upstream",
+                upstream,
+                "--insecure-upstream",
+                "--http-proxy",
+                "http://127.0.0.1:2",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(local_launch.status.code(), Some(5));
+        assert!(
+            String::from_utf8_lossy(&local_launch.stderr)
+                .contains("requires direct numeric loopback")
+        );
+    }
+}
+
+#[test]
+fn outbound_proxy_https_gateway_handshake_honors_connect_timeout() {
+    for trickle in [false, true] {
+        let gateway = TcpListener::bind("127.0.0.1:0").unwrap();
+        let gateway_url = format!("https://{}", gateway.local_addr().unwrap());
+        let proxy = ProxyProcess::start(
+            "https://p42-origin.invalid",
+            &[
+                "--http-proxy",
+                &gateway_url,
+                "--connect-timeout-secs",
+                "1",
+                "--upstream-timeout-secs",
+                "6",
+            ],
+        );
+        let (stop, stop_rx) = std::sync::mpsc::channel();
+        let gateway = thread::spawn(move || {
+            gateway.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let mut socket = loop {
+                match gateway.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    result => panic!("TLS gateway was not contacted: {result:?}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut record_type = [0];
+            socket.read_exact(&mut record_type).unwrap();
+            assert_eq!(
+                record_type,
+                [22],
+                "the gateway must receive a TLS handshake"
+            );
+            if trickle {
+                // An incomplete loopback handshake record forces multiple socket reads.
+                socket.write_all(&[22, 3, 3, 4, 0]).unwrap();
+                for _ in 0..15 {
+                    if !matches!(
+                        stop_rx.recv_timeout(Duration::from_millis(200)),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    ) || socket.write_all(&[0]).is_err()
+                    {
+                        break;
+                    }
+                }
+            } else {
+                let _ = stop_rx.recv_timeout(Duration::from_secs(3));
+            }
+        });
+        let client: ureq::Agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let started = Instant::now();
+        let response = client.get(proxy.url("/v1/models")).call().unwrap();
+        let elapsed = started.elapsed();
+        let _ = stop.send(());
+        gateway.join().unwrap();
+        assert_eq!(response.status(), 504, "trickle={trickle}");
+        assert!(
+            elapsed < Duration::from_millis(2500),
+            "trickle={trickle}: {elapsed:?}"
+        );
+    }
 }
 
 #[test]
@@ -1235,6 +1625,7 @@ fn redirected_or_idling_proxies_do_not_offer_launcher_reuse() {
         ["--response-timeout-secs", "3"],
         ["--stream-timeout-secs", "3"],
         ["--retry-max-attempts", "1"],
+        ["--http-proxy", "http://127.0.0.1:1"],
     ] {
         let proxy = ProxyProcess::start("https://example.invalid", &args);
         let health: tokenfold_core::proxy_registry::ProxyIdentity =

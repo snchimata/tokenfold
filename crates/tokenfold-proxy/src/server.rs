@@ -3113,7 +3113,7 @@ mod response_tests {
                 upstream_agent: crate::upstream::agent(
                     timeouts,
                     ureq::tls::RootCerts::WebPki,
-                    false,
+                    None,
                     false,
                 ),
                 retry_max_attempts: 0,
@@ -3155,7 +3155,7 @@ mod response_tests {
             };
             let stopping = AtomicBool::new(false);
             let client =
-                crate::upstream::agent(timeouts, ureq::tls::RootCerts::WebPki, false, false);
+                crate::upstream::agent(timeouts, ureq::tls::RootCerts::WebPki, None, false);
             let url = format!("http://{}", server.server_addr());
             let (first, second, with_secret, local, blocked_provider, blocked_local, seen) =
                 std::thread::scope(|scope| {

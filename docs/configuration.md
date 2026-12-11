@@ -794,6 +794,28 @@ reserved for future named selection. Only route count and source appear in
 `TOKENFOLD_PROXY_ROUTE` and the `routes` array under the `[proxy]` TOML table.
 Each higher-priority source replaces the entire route list.
 
+### Outbound corporate proxy
+
+Set `--http-proxy https://proxy.example.com:8443`,
+`TOKENFOLD_PROXY_HTTP_PROXY`, or `http_proxy` under `[proxy]` to use an
+HTTP(S) CONNECT proxy for outbound provider requests. Local control endpoints
+never use it. An explicit proxy overrides the ambient proxy and its bypass
+list. Use a trusted environment or config file for proxy credentials rather
+than putting them on the command line. Use HTTPS to protect proxy credentials
+in transit; Tokenfold does not include the proxy URL in `config show` or errors.
+
+With no explicit proxy, the default honors `ALL_PROXY`, `HTTPS_PROXY`,
+`HTTP_PROXY` and their lowercase variants, plus `NO_PROXY`. A standalone
+numeric-loopback upstream with no extra routes stays direct by default. Use
+`--no-env-proxy`, `TOKENFOLD_PROXY_NO_ENV_PROXY=true`, or `no_env_proxy = true`
+under `[proxy]` to ignore ambient settings. This does not disable a proxy
+configured explicitly. Launcher-owned plaintext upstreams must be direct
+numeric loopback, and the launcher will not borrow a proxy with custom egress.
+Explicit proxy URLs support simple Basic credentials in userinfo; percent
+escapes there are rejected rather than sent as literal password characters.
+CONNECT setup is checked against the connect deadline, including HTTPS gateway
+TLS. HTTPS providers still require a separate, verified origin TLS handshake.
+
 ### Upstream TLS trust
 
 HTTPS uses the bundled Mozilla roots plus the operating system's trusted roots:
@@ -804,8 +826,9 @@ for the **system** source; the bundled roots still apply.
 For a private CA, set `--ca-bundle PATH`, `TOKENFOLD_PROXY_CA_BUNDLE`, or
 `ca_bundle` in the trusted `[proxy]` table. The file must contain one or more
 valid PEM CA certificates, not private keys. That bundle adds trust for
-**all** configured upstreams; it does not replace the other roots or disable
-hostname verification. An unreadable or invalid explicit bundle stops startup.
+**all** configured upstreams and any HTTPS CONNECT proxy; it does not replace
+the other roots or disable hostname verification. An unreadable or invalid
+explicit bundle stops startup.
 The proxy reads trust roots at startup; restart after changing them.
 `tokenfold config show` reports only whether the bundle is configured and its
 source. `--insecure-upstream` permits explicitly configured HTTP destinations
@@ -817,7 +840,9 @@ but does not weaken HTTPS checks.
 rejects requests above it with HTTP 413. `--max-compress-bytes` instead limits
 inspection and compression of bodies admitted for forwarding. It defaults to
 256 KiB (262,144 bytes). Over that cap, the proxy sends the body byte-for-byte
-unchanged, without JSON parsing, redaction, or local storage. It returns the
+unchanged, without compression-path parsing, redaction, or local storage.
+The independently bounded context advisory can still inspect Anthropic
+Messages. The proxy returns the
 upstream response with `X-TokenFold-Skip-Reason: oversized`, unless another
 passthrough reason applies. A body exactly at the cap is still eligible for
 compression. Set the cap to `0` to skip inspection of all nonempty forwarding
