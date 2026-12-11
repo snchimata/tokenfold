@@ -1690,6 +1690,8 @@ fn safe_to_prune_typed_json(
                                 | "reasoning"
                                 | "function_call"
                                 | "function_call_output"
+                                | "custom_tool_call"
+                                | "custom_tool_call_output"
                         )
                     )
             })

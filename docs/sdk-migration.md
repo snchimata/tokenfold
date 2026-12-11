@@ -139,6 +139,8 @@ of stored rows, choose `fidelity="reversible"` on a client configured with a sto
 provider requests must already declare the Tokenfold retrieval tool. For
 irreversible pruning, caller consent requires both `fidelity="lossy"` and
 `allow_unrecoverable=True` (`allowUnrecoverable: true` in Node).
+A generic JSON hint does not authorize pruning of recognized Responses tool calls
+or results, even when the request's `input` has no model field.
 
 For JSON arrays, explicitly select `compressors: ["scalar_array_fold"]` with
 the folded representation to group values by JSON type and store duplicate

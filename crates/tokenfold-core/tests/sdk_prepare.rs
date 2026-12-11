@@ -607,6 +607,38 @@ fn lossless_sdk_ignores_keep_ratio() {
 }
 
 #[test]
+fn typed_sdk_does_not_prune_model_less_responses_tool_history() {
+    use serde_json::json;
+
+    let detail = "An ordinary dispatch audit recorded complete inventory notes. ".repeat(12);
+    for (kind, field, protected) in [
+        ("job", "input", false),
+        ("function_call", "arguments", true),
+        ("function_call_output", "output", true),
+        ("custom_tool_call", "input", true),
+        ("custom_tool_call_output", "output", true),
+    ] {
+        let entries: Vec<_> = (0..20)
+            .map(|id| json!({"type":kind,"call_id":format!("warehouse_{id}"),(field):detail}))
+            .collect();
+        let text = json!({"input":entries}).to_string();
+        let decision = prepare_wire(&json!({
+            "input":{"kind":"text","text":text},
+            "options":{"format":"json","fidelity":"lossy","allow_unrecoverable":true,
+                "compressors":["json_prune"],"policy":{"keep_ratio":0.1}}
+        }));
+        let output = decision["output"].as_str().expect("a successful response");
+        if protected {
+            assert!(output == text, "{kind} history must stay byte-identical");
+        } else {
+            let pruned: serde_json::Value = serde_json::from_str(output).unwrap();
+            assert!(pruned["input"].as_array().unwrap().len() < entries.len());
+        }
+        assert!(decision["receipt"]["retrieval"].is_null(), "{kind}");
+    }
+}
+
+#[test]
 fn reversible_sdk_publishes_only_markers_that_restore() {
     use serde_json::json;
 
