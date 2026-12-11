@@ -123,6 +123,7 @@ impl ProxyProcess {
             .env_remove("TOKENFOLD_PROXY_TOKEN")
             .env_remove("TOKENFOLD_LOG")
             .env_remove("TOKENFOLD_PROXY_LOG_FILE")
+            .env_remove("TOKENFOLD_PROXY_RECEIPTS_DIR")
             .env_remove("TOKENFOLD_PROXY_ROUTE")
             .env_remove("TOKENFOLD_PROXY_ALLOW_CLIENT_UPSTREAM")
             .env_remove("TOKENFOLD_PROXY_ROUTE_HEADER")
@@ -2377,6 +2378,164 @@ fn private_attempt_log_keeps_retries_and_never_echoes_request_material() {
 }
 
 #[test]
+fn opt_in_receipts_keep_only_metadata_for_local_and_provider_compression() {
+    let root = unique_temp_path("private_receipts");
+    std::fs::create_dir(&root).unwrap();
+    let attempt_log = root.join("attempts.jsonl");
+    let (upstream, sent) = spawn_echo_upstream();
+    let base = format!("http://{upstream}");
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    let disabled = ProxyProcess::start(&base, &["--workers", "1"]);
+    let post = |proxy: &ProxyProcess, route: &str, bytes: &[u8]| {
+        client
+            .post(proxy.url(route))
+            .header("Content-Type", "application/json")
+            .header("Authorization", "Bearer fixture-credential-canary")
+            .header("X-TokenFold-Request-Id", "../../caller-id-canary")
+            .header("X-TokenFold-Session-Id", "fixture-session-canary")
+            .send(bytes)
+            .unwrap()
+    };
+    let local = br#"{"content":"fixture-body-canary","format":"text"}"#;
+    assert!(
+        post(&disabled, "/v1/compress", local)
+            .headers()
+            .get("x-tokenfold-receipt-id")
+            .is_none()
+    );
+    drop(disabled);
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+
+    let proxy = ProxyProcess::start(
+        &base,
+        &[
+            "--workers",
+            "1",
+            "--observations",
+            "--observation-min-content-bytes",
+            "0",
+            "--receipts-dir",
+            root.to_str().unwrap(),
+            "--log-file",
+            attempt_log.to_str().unwrap(),
+        ],
+    );
+    let local = post(&proxy, "/v1/compress", local);
+    let local_id = local.headers()["x-tokenfold-receipt-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let _ = body_text(local);
+    let mut wire = chat_with_one_tool_result();
+    wire["model"] = "provider-model-canary".into();
+    wire["messages"][1]["tool_calls"][0]["function"]["name"] = "provider-tool-canary".into();
+    let raw = wire["messages"][2]["content"].as_str().unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(raw).unwrap();
+    value["marker"] = "provider-body-canary".into();
+    wire["messages"][2]["content"] = serde_json::to_string_pretty(&value).unwrap().into();
+    let original = wire.to_string();
+    let provider = post(&proxy, "/v1/chat/completions", original.as_bytes());
+    let provider_id = provider.headers()["x-tokenfold-receipt-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(body_text(provider), r#"{"echo":true}"#);
+    assert_ne!(*sent.lock().unwrap(), original.as_bytes());
+    assert_ne!(local_id, provider_id);
+    let lines = wait_for_attempt_log(&attempt_log, 1);
+    assert_eq!(lines.lines().count(), 1);
+    assert_eq!(
+        tokenfold_core::measurement::parse_event(&lines)
+            .unwrap()
+            .request_id,
+        provider_id
+    );
+    for (id, surface) in [(local_id, "local"), (provider_id, "provider")] {
+        assert!(id.len() == 16 && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let path = root.join(format!("{id}.receipt.json"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let raw = loop {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                break raw;
+            }
+            assert!(Instant::now() < deadline, "receipt publication timed out");
+            thread::sleep(Duration::from_millis(25));
+        };
+        assert!(!raw.contains("canary") && !raw.contains("queue_status"));
+        let receipt: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(receipt["request_id"], id);
+        assert_eq!(receipt["surface"], surface);
+        assert!(receipt["original_tokens"].as_u64().unwrap() > 0);
+        if surface == "provider" {
+            assert!(receipt["saved_tokens"].as_u64().unwrap() > 0);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+    drop(proxy);
+    std::fs::remove_file(root.join(".tokenfold-receipts.lock")).unwrap();
+    std::fs::remove_file(attempt_log.with_extension("jsonl.lock")).unwrap();
+    std::fs::remove_file(attempt_log).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn provider_receipts_skip_passthrough_count_observe_and_failed_sends() {
+    let root = unique_temp_path("declined_receipts");
+    std::fs::create_dir(&root).unwrap();
+    let (upstream, _) = spawn_echo_upstream_for(3);
+    let base = format!("http://{upstream}");
+    let mut args = vec!["--workers", "1", "--receipts-dir", root.to_str().unwrap()];
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    let post = |proxy: &ProxyProcess, path, body: &[u8], status| {
+        let response = client
+            .post(proxy.url(path))
+            .header("Content-Type", "application/json")
+            .send(body)
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert!(
+            response.headers().get("x-tokenfold-receipt-id").is_none(),
+            "unexpected receipt on {path}"
+        );
+        body_text(response);
+    };
+    let proxy = ProxyProcess::start(&base, &args);
+    let simple = br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#;
+    post(&proxy, "/v1/chat/completions", simple, 200);
+    post(&proxy, "/v1/messages/count_tokens", simple, 200);
+    drop(proxy);
+    let mut request = chat_with_one_tool_result();
+    let tool: serde_json::Value =
+        serde_json::from_str(request["messages"][2]["content"].as_str().unwrap()).unwrap();
+    request["messages"][2]["content"] = serde_json::to_string_pretty(&tool).unwrap().into();
+    let payload = request.to_string();
+    args.push("--observe");
+    let observe = ProxyProcess::start(&base, &args);
+    post(&observe, "/v1/chat/completions", payload.as_bytes(), 200);
+    drop(observe);
+    args.pop();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let failing = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = thread::spawn(move || drop(receive_fixture_request(&listener)));
+    let proxy = ProxyProcess::start(&failing, &args);
+    post(&proxy, "/v1/chat/completions", payload.as_bytes(), 502);
+    upstream.join().unwrap();
+    drop(proxy);
+    std::fs::remove_file(root.join(".tokenfold-receipts.lock")).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
 fn custom_transport_or_lifetime_proxies_do_not_offer_launcher_reuse() {
     let attempt_log = unique_temp_path("no_reuse_log").with_extension("jsonl");
     for args in [
@@ -2511,6 +2670,7 @@ fn stateless_refuses_explicit_persistent_storage_before_opening_it() {
         ["--retrieval-store-path", name],
         ["--observation-ledger-path", name],
         ["--log-file", name],
+        ["--receipts-dir", name],
         ["--retrieval-backend", "filesystem"],
         ["--fidelity", "reversible"],
     ] {
@@ -8045,6 +8205,8 @@ fn upstream_retry_replays_identical_bytes_after_the_rate_limit_and_records_two_a
     let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let ledger = unique_temp_path("proxy_retry").with_extension("db");
     let attempt_log = ledger.with_extension("jsonl");
+    let receipts = ledger.with_extension("receipts");
+    std::fs::create_dir(&receipts).unwrap();
     let proxy = ProxyProcess::start_with_env(
         &format!("http://{}", upstream.server_addr()),
         &[
@@ -8054,6 +8216,11 @@ fn upstream_retry_replays_identical_bytes_after_the_rate_limit_and_records_two_a
             "1",
             "--upstream-timeout-secs",
             "5",
+            "--observations",
+            "--observation-min-content-bytes",
+            "0",
+            "--receipts-dir",
+            receipts.to_str().unwrap(),
         ],
         &[
             ("TOKENFOLD_ANALYTICS_ENABLED", "true"),
@@ -8096,11 +8263,20 @@ fn upstream_retry_replays_identical_bytes_after_the_rate_limit_and_records_two_a
             )
             .unwrap();
     });
+    let mut request = chat_with_one_tool_result();
+    let tool: serde_json::Value =
+        serde_json::from_str(request["messages"][2]["content"].as_str().unwrap()).unwrap();
+    request["messages"][2]["content"] = serde_json::to_string_pretty(&tool).unwrap().into();
     let response = ureq::post(proxy.url("/v1/chat/completions?fixture=retry"))
         .header("Content-Type", "application/json")
-        .send(chat_with_one_tool_result().to_string().as_bytes())
+        .send(request.to_string().as_bytes())
         .unwrap();
     assert_eq!(response.status(), 200);
+    let receipt_id = response.headers()["x-tokenfold-receipt-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(receipt_id.len() == 16 && receipt_id.bytes().all(|byte| byte.is_ascii_hexdigit()));
     assert_eq!(body_text(response), r#"{"usage":{"prompt_tokens":7}}"#);
     handled.join().unwrap();
     let events = wait_for_events(&proxy, 2);
@@ -8121,18 +8297,33 @@ fn upstream_retry_replays_identical_bytes_after_the_rate_limit_and_records_two_a
     let lines = wait_for_attempt_log(&attempt_log, 2);
     let attempts: Vec<_> = lines
         .lines()
-        .map(|line| {
-            tokenfold_core::measurement::parse_event(line)
-                .unwrap()
-                .attempt
-        })
+        .map(|line| tokenfold_core::measurement::parse_event(line).unwrap())
         .collect();
-    assert_eq!(attempts, [1, 2]);
+    assert_eq!(
+        attempts
+            .iter()
+            .map(|event| event.attempt)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert!(attempts.iter().all(|event| event.request_id == receipt_id));
+    let receipt = receipts.join(format!("{receipt_id}.receipt.json"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !receipt.exists() {
+        assert!(Instant::now() < deadline, "receipt publication timed out");
+        thread::sleep(Duration::from_millis(25));
+    }
+    let persisted: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&receipt).unwrap()).unwrap();
+    assert_eq!(persisted["request_id"], receipt_id);
     drop(proxy);
     std::fs::remove_file(ledger.with_extension("db.lock")).unwrap();
     std::fs::remove_file(ledger).unwrap();
     std::fs::remove_file(attempt_log.with_extension("jsonl.lock")).unwrap();
     std::fs::remove_file(attempt_log).unwrap();
+    std::fs::remove_file(receipt).unwrap();
+    std::fs::remove_file(receipts.join(".tokenfold-receipts.lock")).unwrap();
+    std::fs::remove_dir(receipts).unwrap();
 }
 
 #[test]

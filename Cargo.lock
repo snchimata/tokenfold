@@ -2052,6 +2052,7 @@ dependencies = [
  "ctrlc",
  "httpdate",
  "rcgen",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "serde",

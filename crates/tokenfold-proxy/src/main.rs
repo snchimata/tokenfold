@@ -4,6 +4,7 @@ mod client_usage;
 mod context_limit;
 mod guard;
 mod private_file;
+mod receipt_store;
 mod routes;
 mod server;
 mod thinking;
@@ -255,6 +256,7 @@ fn main() {
         && cli.route_headers.is_empty()
         && cli.upstream_provider.is_none()
         && cli.log_file.is_none()
+        && cli.receipts_dir.is_none()
         && !cli.no_env_proxy
         && cli.http_proxy.is_none()
         && !ambient_egress
@@ -279,9 +281,16 @@ fn main() {
                 std::process::exit(5);
             })
     });
+    let receipts = cli.receipts_dir.as_deref().map(|path| {
+        receipt_store::ReceiptStore::open(path, receipt_store::LIMIT).unwrap_or_else(|_| {
+            eprintln!("error: could not open or lock the private proxy receipt directory");
+            std::process::exit(5);
+        })
+    });
     let config = server::ProxyConfig {
         identity,
         attempt_log,
+        receipts,
         context_limits: context_limit::Limits::default(),
         idle_exit: cli.idle_exit_secs.map(Duration::from_secs),
         workers,

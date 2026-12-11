@@ -183,6 +183,9 @@ pub struct ProxyArgs {
     /// Write private, rotated provider attempt JSONL (no request or response bodies).
     #[arg(long)]
     pub log_file: Option<PathBuf>,
+    /// Store private metadata-only compression receipts in this existing directory.
+    #[arg(long)]
+    pub receipts_dir: Option<PathBuf>,
     /// Opt in to a private directory for bounded lossless result-cache snapshots.
     #[arg(long)]
     pub observation_cache_dir: Option<PathBuf>,
@@ -332,6 +335,7 @@ impl ResolvedProxyArgs {
             ("ca_bundle", a.ca_bundle.is_some()),
             ("token_file", a.token_file.is_some()),
             ("log_file", a.log_file.is_some()),
+            ("receipts_dir", a.receipts_dir.is_some()),
             ("retrieval_store_path", a.retrieval_store_path.is_some()),
             (
                 "observation_ledger_path",
@@ -523,6 +527,12 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
         return Err(invalid_value(
             sources["log_file"],
             "--stateless cannot use --log-file",
+        ));
+    }
+    if args.stateless && args.receipts_dir.is_some() {
+        return Err(invalid_value(
+            sources["receipts_dir"],
+            "--stateless cannot use --receipts-dir",
         ));
     }
     if args

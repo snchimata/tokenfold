@@ -59,6 +59,7 @@ use ureq::http::{Uri, uri::PathAndQuery};
 use crate::{
     attempt_log::AttemptLog,
     cache_layout, guard,
+    receipt_store::{Receipt, ReceiptStore},
     routes::{Routes, count_generation_path, provider_adapter},
     thinking,
     upstream::should_forward_header,
@@ -114,6 +115,7 @@ fn recover_compression<T>(_config: &ProxyConfig, work: impl FnOnce() -> T) -> Op
 pub struct ProxyConfig {
     pub identity: ProxyIdentity,
     pub attempt_log: Option<Arc<AttemptLog>>,
+    pub receipts: Option<ReceiptStore>,
     pub context_limits: crate::context_limit::Limits,
     pub idle_exit: Option<Duration>,
     pub workers: usize,
@@ -387,11 +389,18 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
             return status;
         }
     };
+    let log_attempts = config.attempt_log.is_some() && !is_control;
+    let save_receipt = config.receipts.is_some() && (!is_control || path == "/v1/compress");
     let mut accounting = ResponseAccounting {
         ledger: None,
-        attempts: (config.attempt_log.is_some() && !is_control).then(Arc::default),
+        attempts: log_attempts.then(Arc::default),
+        trace_key: (log_attempts || save_receipt).then(|| {
+            let sequence = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            format!("{}:{sequence}", config.identity.instance_id)
+        }),
+        receipt: None,
     };
-    let (status, resp) = match (method.clone(), path) {
+    let (status, mut resp) = match (method.clone(), path) {
         (Method::Get, "/livez") => text_response(200, "ok"),
         (Method::Get, "/readyz") => json_response(
             200,
@@ -411,7 +420,7 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
             }
             json_response(200, &health)
         }
-        (Method::Post, "/v1/compress") => handle_compress(config, &headers, &body),
+        (Method::Post, "/v1/compress") => handle_compress(config, &headers, &body, &mut accounting),
         (Method::Post, "/v1/retrieve") => handle_retrieve_post(config, &headers, &body),
         (Method::Get, "/v1/retrieve/stats") => handle_retrieve_stats(config),
         (Method::Get, p) if p.starts_with("/v1/retrieve/") => {
@@ -429,17 +438,28 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
             &mut accounting,
         ),
     };
+    if let Some(receipt) = accounting.receipt.as_ref() {
+        resp.add_header(
+            Header::from_bytes("X-TokenFold-Receipt-Id", receipt.request_id.as_bytes())
+                .expect("receipt IDs are hex"),
+        );
+    }
     let _ = respond(request, resp);
     if let Some(ledger) = accounting.ledger {
         ledger.publish(accounting.attempts.as_deref());
     }
     if let Some((log, pending)) = config.attempt_log.as_ref().zip(accounting.attempts) {
         let events = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
-        let sequence = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let id = format!("{}:{sequence}", config.identity.instance_id);
+        let id = accounting
+            .trace_key
+            .as_deref()
+            .expect("attempt logging has a trace key");
         for event in &events {
-            log.record(&id, event);
+            log.record(id, event);
         }
+    }
+    if let Some((store, receipt)) = config.receipts.as_ref().zip(accounting.receipt) {
+        store.record(&receipt);
     }
     status
 }
@@ -666,6 +686,7 @@ fn handle_compress(
     config: &ProxyConfig,
     headers: &[Header],
     body: &[u8],
+    accounting: &mut ResponseAccounting,
 ) -> (u16, Response<BodyReader>) {
     let value: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
@@ -684,6 +705,13 @@ fn handle_compress(
     };
     match run_compress(config, headers, &value) {
         Ok((response_value, report)) => {
+            if let Some(id) = accounting
+                .trace_key
+                .as_deref()
+                .filter(|_| config.receipts.is_some())
+            {
+                accounting.receipt = Some(Receipt::from_report(opaque_id(id), true, &report));
+            }
             let (status, mut resp) = json_response(200, &response_value);
             let request_id = request_id_for(header_value(headers, "x-tokenfold-request-id"));
             for header in report_headers(&report, &request_id) {
@@ -2115,6 +2143,28 @@ fn handle_passthrough(
     let (status, mut response) = match upstream_result {
         Ok(response) => {
             let applied_report = report.as_ref().filter(|_| !config.observe);
+            if let Some(id) = accounting.trace_key.as_deref()
+                && config.receipts.is_some()
+                && !count_only
+                && !config.observe
+                && !forward_body.is_empty()
+                && matches!(method, Method::Post | Method::Put | Method::Patch)
+            {
+                accounting.receipt = if let Some(report) =
+                    applied_report.filter(|report| report.status == Status::Compressed)
+                {
+                    Some(Receipt::from_report(opaque_id(id), false, report))
+                } else {
+                    observation.as_ref().map(|observed| {
+                        Receipt::observation(
+                            opaque_id(id),
+                            observed.original_tokens,
+                            observed.compressed_tokens,
+                            observation_redacted,
+                        )
+                    })
+                };
+            }
             let probe = if response.status().as_u16() == 400
                 && let Some((key, model)) = context_key.as_ref().zip(context_model)
                 && model_is_unambiguous(model)
@@ -2312,6 +2362,8 @@ struct ResponseAccounting {
     // Bounded by the retry limit plus the terminal attempt. Disk writes must not consume the
     // upstream retry budget or interrupt delivery of the response body.
     attempts: Option<Arc<Mutex<Vec<MeasurementEvent>>>>,
+    trace_key: Option<String>,
+    receipt: Option<Receipt>,
 }
 
 impl ProxyLedgerAttempt {
@@ -3284,6 +3336,7 @@ mod response_tests {
             };
             let config = ProxyConfig {
                 attempt_log: None,
+                receipts: None,
                 context_limits: crate::context_limit::Limits::default(),
                 identity: ProxyIdentity::new(
                     env!("CARGO_PKG_VERSION"),

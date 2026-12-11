@@ -11,15 +11,37 @@ fn unsafe_file() -> io::Error {
 
 /// Open only an owner-only, unlinked regular file. The parent directory is operator-controlled.
 pub(crate) fn open(path: &Path) -> io::Result<File> {
-    open_impl(path, true)
+    open_impl(path, OpenMode::OrCreate)
 }
 
 pub(crate) fn open_existing(path: &Path) -> io::Result<File> {
-    open_impl(path, false)
+    open_impl(path, OpenMode::Existing)
+}
+
+pub(crate) fn create_new(path: &Path) -> io::Result<File> {
+    open_impl(path, OpenMode::New)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn publish_new(staging: &Path, target: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, staging, CWD, target, RenameFlags::NOREPLACE).map_err(io::Error::from)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub(crate) fn publish_new(staging: &Path, target: &Path) -> io::Result<()> {
+    std::fs::hard_link(staging, target)?;
+    std::fs::remove_file(staging)
+}
+
+enum OpenMode {
+    Existing,
+    OrCreate,
+    New,
 }
 
 #[cfg(unix)]
-fn open_impl(path: &Path, create: bool) -> io::Result<File> {
+fn open_impl(path: &Path, mode: OpenMode) -> io::Result<File> {
     use std::fs::{self, Metadata, OpenOptions};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
@@ -43,7 +65,8 @@ fn open_impl(path: &Path, create: bool) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
-        .create(create)
+        .create(matches!(mode, OpenMode::OrCreate))
+        .create_new(matches!(mode, OpenMode::New))
         .truncate(false)
         .mode(0o600)
         .open(path)?;
@@ -85,8 +108,11 @@ fn verify_no_extended_acl(file: &File) -> io::Result<()> {
 use windows::open_impl;
 
 #[cfg(windows)]
+pub(crate) use windows::publish_new;
+
+#[cfg(windows)]
 mod windows {
-    use super::{File, Path, io, unsafe_file};
+    use super::{File, OpenMode, Path, io, unsafe_file};
     use std::ffi::c_void;
     use std::os::windows::{
         ffi::OsStrExt,
@@ -106,14 +132,32 @@ mod windows {
         SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT,
+        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        GetFileInformationByHandle, OPEN_ALWAYS, OPEN_EXISTING,
+        GetFileInformationByHandle, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     // Protected DACL; grant full access only to the file's owner rights SID.
     const OWNER_DACL: &str = "D:P(A;;FA;;;OW)";
+
+    fn name(path: &Path) -> io::Result<Vec<u16>> {
+        let mut name: Vec<_> = path.as_os_str().encode_wide().collect();
+        if name.contains(&0) {
+            return Err(unsafe_file());
+        }
+        name.push(0);
+        Ok(name)
+    }
+
+    pub(crate) fn publish_new(staging: &Path, target: &Path) -> io::Result<()> {
+        let (staging, target) = (name(staging)?, name(target)?);
+        // SAFETY: both paths are terminated and live. Zero flags prohibit replacing a target.
+        if unsafe { MoveFileExW(staging.as_ptr(), target.as_ptr(), 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 
     struct Allocation(*mut c_void);
 
@@ -157,18 +201,14 @@ mod windows {
         Ok(storage)
     }
 
-    pub(super) fn open_impl(path: &Path, create: bool) -> io::Result<File> {
+    pub(super) fn open_impl(path: &Path, mode: OpenMode) -> io::Result<File> {
         if path
             .file_name()
             .is_none_or(|name| name.encode_wide().any(|c| c == u16::from(b':')))
         {
             return Err(unsafe_file());
         }
-        let mut name: Vec<_> = path.as_os_str().encode_wide().collect();
-        if name.contains(&0) {
-            return Err(unsafe_file());
-        }
-        name.push(0);
+        let name = name(path)?;
         let user = token_user()?;
         // SAFETY: token_user returned a populated TOKEN_USER with its SID inside the live buffer.
         let owner = unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid };
@@ -215,7 +255,11 @@ mod windows {
                 GENERIC_READ | GENERIC_WRITE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 &attrs,
-                if create { OPEN_ALWAYS } else { OPEN_EXISTING },
+                match mode {
+                    OpenMode::Existing => OPEN_EXISTING,
+                    OpenMode::OrCreate => OPEN_ALWAYS,
+                    OpenMode::New => CREATE_NEW,
+                },
                 FILE_FLAG_OPEN_REPARSE_POINT,
                 null_mut(),
             )

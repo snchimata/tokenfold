@@ -703,6 +703,29 @@ Use `[proxy].log_file` in trusted TOML or `TOKENFOLD_PROXY_LOG_FILE` in the
 environment. `TOKENFOLD_LOG` is a fallback path when the explicit environment
 variable is not set. The command-line flag takes precedence over both.
 
+### Opt-in compression receipts
+
+Use `--receipts-dir PATH`, `[proxy].receipts_dir`, or
+`TOKENFOLD_PROXY_RECEIPTS_DIR` to store metadata-only receipts in an existing,
+dedicated directory that other users cannot write. A successful local
+compression or a forwarded request with an applied rewrite and an upstream
+response can carry an opaque
+`X-TokenFold-Receipt-Id` header. Look for `<id>.receipt.json`; when the attempt
+log is enabled, a forwarded request uses that same ID there. Caller-supplied
+request IDs are not used as filenames. Forwarding in observe mode and provider
+token-count requests do not create receipts; explicit local calls still do.
+
+Files contain compression status, available token counts, and budget and
+retrieval metadata. They do not contain request or response bodies, tool names,
+paths, original content, or credentials. The proxy writes owner-only files
+after responding; a stopped process or file error can leave a header without
+a saved receipt. It keeps the latest 256 receipts and reserves the
+`.tokenfold-receipts.lock` and `.tokenfold-receipt.pending` names for its use.
+If an interrupted write leaves an unreadable pending file, startup refuses
+the directory rather than deleting a file it cannot verify.
+Stateless proxies cannot write receipts; proxies configured to write them are
+not eligible for launcher reuse.
+
 ### Upstream timeouts
 
 `--upstream-timeout-secs` caps the whole upstream exchange, including response
