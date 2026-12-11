@@ -5205,23 +5205,35 @@ fn legacy_envelope_forwarding_uses_the_route_without_reinterpreting_the_body() {
 }
 
 #[test]
-fn unrelated_routes_keep_chat_shaped_json_byte_identical() {
-    let raw = serde_json::to_vec_pretty(&serde_json::json!({
+fn unrelated_routes_keep_non_chat_and_chat_shaped_json_byte_identical() {
+    // A reserialization would lose the original escapes, format, and number spelling.
+    let inventory = br#" {
+        "sku": "\u0041\/17",
+        "items": [ {"stock": 1.00e+02, "enabled": true}, null ]
+    } "#;
+    let chat_shaped = serde_json::to_vec_pretty(&serde_json::json!({
         "model": "gpt-4o-mini",
         "messages": [{"role": "user", "content": "hello"}],
         "unrelated": [1, 2, 3]
     }))
     .unwrap();
-    let (upstream_addr, received) = spawn_echo_upstream();
+    let cases = [
+        ("/v1/inventory", inventory.as_slice()),
+        ("/v1/custom-operation", chat_shaped.as_slice()),
+    ];
+    let (upstream_addr, received) = spawn_echo_upstream_for(cases.len());
     let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), &[]);
 
-    let response = ureq::post(proxy.url("/v1/custom-operation"))
-        .header("Content-Type", "application/json")
-        .send(&raw)
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    assert_eq!(*received.lock().unwrap(), raw);
-    assert!(!response.headers().contains_key("x-tokenfold-status"));
+    for (route, raw) in cases {
+        let response = ureq::post(proxy.url(route))
+            .header("Content-Type", "application/json")
+            .send(raw)
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(!response.headers().contains_key("x-tokenfold-status"));
+        assert_eq!(body_text(response), r#"{"echo":true}"#);
+        assert_eq!(received.lock().unwrap().as_slice(), raw, "{route}");
+    }
 }
 
 #[test]
