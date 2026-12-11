@@ -21,8 +21,8 @@ use std::sync::{
 use std::time::Duration;
 
 use tokenfold_core::config::proxy::{
-    DEFAULT_UPSTREAM_TIMEOUT_SECS, ProxyArgsError, ProxySource, ResolvedProxyArgs,
-    proxy_bind_address, proxy_preset, resolve_proxy_args,
+    ProxyArgsError, ProxySource, ResolvedProxyArgs, proxy_bind_address, proxy_preset,
+    resolve_proxy_args,
 };
 use tokenfold_core::config::{AnalyticsSettings, CompressorControls, RetrievalRetention};
 use tokenfold_core::proxy_registry::{
@@ -195,7 +195,7 @@ fn main() {
     }
     let workers = cli.worker_count();
     let queue_capacity = cli.effective_queue_capacity();
-    let default_upstream_pool = cli.uses_default_upstream_pool();
+    let default_upstream_transport = cli.uses_default_upstream_transport();
     let session_ttl = Duration::from_secs(cli.observation_session_ttl_secs);
     let sessions = match cli.observation_ledger_path {
         Some(path) => {
@@ -284,12 +284,7 @@ fn main() {
         && !ambient_egress
         && cli.cache_mode == "stable"
         && cli.fidelity == "lossless"
-        && cli.upstream_timeout_secs == DEFAULT_UPSTREAM_TIMEOUT_SECS
-        && cli.connect_timeout_secs.is_none()
-        && cli.response_timeout_secs.is_none()
-        && cli.stream_timeout_secs.is_none()
-        && default_upstream_pool
-        && cli.retry_max_attempts == 0
+        && default_upstream_transport
         && (default_uses_tls || direct_loopback);
     let tool_policy = host_policy.tool_policy().unwrap_or_else(|error| {
         eprintln!("error: {error}");

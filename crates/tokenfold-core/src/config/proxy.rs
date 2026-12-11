@@ -228,6 +228,16 @@ impl ProxyArgs {
         self.upstream_pool_max_idle == DEFAULT_UPSTREAM_POOL_MAX_IDLE
             && self.upstream_pool_max_idle_per_host == DEFAULT_UPSTREAM_POOL_MAX_IDLE_PER_HOST
     }
+
+    /// Launcher reuse supports only the standard upstream deadlines, pool and retries.
+    pub fn uses_default_upstream_transport(&self) -> bool {
+        self.uses_default_upstream_pool()
+            && self.upstream_timeout_secs == DEFAULT_UPSTREAM_TIMEOUT_SECS
+            && self.connect_timeout_secs.is_none()
+            && self.response_timeout_secs.is_none()
+            && self.stream_timeout_secs.is_none()
+            && self.retry_max_attempts == 0
+    }
 }
 
 impl ResolvedProxyArgs {

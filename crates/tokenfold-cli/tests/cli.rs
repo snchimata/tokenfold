@@ -473,11 +473,14 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
     std::fs::copy(&agent, &proxy).unwrap();
     let ended = root.join("proxy-exited");
 
-    let run = |version: &str, port: u16, stateless: bool| {
+    let run = |version: &str, port: u16, stateless: bool, config: Option<&std::path::Path>| {
         let mut command = Command::new(&launcher);
         command.args(["launch", "claude"]);
         if stateless {
             command.arg("--stateless");
+        }
+        if let Some(config) = config {
+            command.arg("--config").arg(config);
         }
         command
             .args([
@@ -506,6 +509,11 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
             .env_remove("TOKENFOLD_PROXY_UPSTREAM_PROVIDER")
             .env_remove("TOKENFOLD_PROXY_UPSTREAM_POOL_MAX_IDLE")
             .env_remove("TOKENFOLD_PROXY_UPSTREAM_POOL_MAX_IDLE_PER_HOST")
+            .env_remove("TOKENFOLD_PROXY_UPSTREAM_TIMEOUT_SECS")
+            .env_remove("TOKENFOLD_PROXY_CONNECT_TIMEOUT_SECS")
+            .env_remove("TOKENFOLD_PROXY_RESPONSE_TIMEOUT_SECS")
+            .env_remove("TOKENFOLD_PROXY_STREAM_TIMEOUT_SECS")
+            .env_remove("TOKENFOLD_PROXY_RETRY_MAX_ATTEMPTS")
             .env_remove("ALL_PROXY")
             .env_remove("all_proxy")
             .env_remove("HTTPS_PROXY")
@@ -523,7 +531,7 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
             .output()
             .unwrap()
     };
-    let success = run(env!("CARGO_PKG_VERSION"), 0, true);
+    let success = run(env!("CARGO_PKG_VERSION"), 0, true, None);
     assert_eq!(success.status.code(), Some(47), "{success:?}");
     let text = String::from_utf8(success.stdout).unwrap();
     let addr = text.trim().strip_prefix("agent reached ").unwrap();
@@ -532,7 +540,7 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
     assert_eq!(std::fs::read(&ended).unwrap(), b"closed");
     std::fs::remove_file(&ended).unwrap();
 
-    let mismatch = run("wrong-version", 0, true);
+    let mismatch = run("wrong-version", 0, true, None);
     assert_eq!(mismatch.status.code(), Some(6), "{mismatch:?}");
     assert!(mismatch.stdout.is_empty());
     assert!(String::from_utf8_lossy(&mismatch.stderr).contains("proxy identity"));
@@ -552,7 +560,7 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
 fn launch_reuse_checks(
     data: &std::path::Path,
     ended: &std::path::Path,
-    run: impl Fn(&str, u16, bool) -> std::process::Output,
+    run: impl Fn(&str, u16, bool, Option<&std::path::Path>) -> std::process::Output,
 ) {
     use std::net::TcpStream;
     use std::sync::{
@@ -604,19 +612,37 @@ fn launch_reuse_checks(
         std::fs::write(&record, serde_json::to_vec(&value).unwrap()).unwrap();
     };
     publish(&identity);
-    let stale = run(env!("CARGO_PKG_VERSION"), addr.port(), false);
+    let stale = run(env!("CARGO_PKG_VERSION"), addr.port(), false, None);
 
     lock.try_lock().unwrap();
-    let borrowed = run(env!("CARGO_PKG_VERSION"), addr.port(), false);
-    let discovered = run(env!("CARGO_PKG_VERSION"), 0, false);
+    let borrowed = run(env!("CARGO_PKG_VERSION"), addr.port(), false, None);
+    let discovered = run(env!("CARGO_PKG_VERSION"), 0, false, None);
     let net_open = TcpStream::connect(addr).is_ok();
     let unchanged = !ended.exists();
 
-    let fresh = run(env!("CARGO_PKG_VERSION"), 0, true);
+    let fresh = run(env!("CARGO_PKG_VERSION"), 0, true, None);
     let stateless_created = ended.exists();
     if stateless_created {
         std::fs::remove_file(ended).unwrap();
     }
+    let config = data.join("custom-transport.toml");
+    let custom = [
+        "upstream_timeout_secs = 660",
+        "connect_timeout_secs = 4",
+        "response_timeout_secs = 5",
+        "stream_timeout_secs = 6",
+        "retry_max_attempts = 1",
+    ]
+    .map(|setting| {
+        std::fs::write(&config, format!("[proxy]\n{setting}\n")).unwrap();
+        let output = run(env!("CARGO_PKG_VERSION"), 0, false, Some(&config));
+        let owned = ended.exists();
+        if owned {
+            std::fs::remove_file(ended).unwrap();
+        }
+        (setting, output, owned)
+    });
+    std::fs::remove_file(&config).unwrap();
     let mut rejected = Vec::new();
     for (key, value) in [
         ("uncompressed_client_usage", serde_json::json!(false)),
@@ -628,11 +654,11 @@ fn launch_reuse_checks(
         let mut incompatible = identity.clone();
         incompatible[key] = value;
         publish(&incompatible);
-        rejected.push(run(env!("CARGO_PKG_VERSION"), addr.port(), false));
+        rejected.push(run(env!("CARGO_PKG_VERSION"), addr.port(), false, None));
     }
     publish(&identity);
     health.lock().unwrap()["instance_id"] = serde_json::json!("different-incarnation");
-    rejected.push(run(env!("CARGO_PKG_VERSION"), addr.port(), false));
+    rejected.push(run(env!("CARGO_PKG_VERSION"), addr.port(), false, None));
     stopping.store(true, Ordering::Relaxed);
     server.join().unwrap();
     drop(lock);
@@ -656,6 +682,14 @@ fn launch_reuse_checks(
     assert_eq!(fresh.status.code(), Some(47), "{fresh:?}");
     assert!(stateless_created);
     assert!(!String::from_utf8_lossy(&fresh.stdout).contains(&expected));
+    for (setting, output, owned) in custom {
+        assert_eq!(output.status.code(), Some(47), "{setting}: {output:?}");
+        assert!(
+            owned,
+            "launcher ignored {setting} by borrowing the default proxy"
+        );
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(&expected));
+    }
     for output in std::iter::once(stale).chain(rejected) {
         assert!(
             !output.status.success() && output.stdout.is_empty(),

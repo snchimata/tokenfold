@@ -767,7 +767,8 @@ Each accepts 1–86400 seconds and the standard proxy env and TOML spellings.
 A timeout before response delivery returns HTTP 504. A timeout after streaming
 has begun ends the stream and records a timed-out attempt without rewriting
 its status. A proxy with custom upstream timeouts is not offered for automatic
-launcher reuse.
+launcher reuse. A launch configured with custom timeouts also won't borrow a
+proxy with the default timeouts.
 
 ### Upstream retries
 
@@ -783,8 +784,9 @@ delay seconds and an HTTP date. The whole-exchange deadline includes the wait
 and all attempts. Invalid or repeated hints, waits over 30 seconds, or waits
 that will not fit the remaining deadline leave the original upstream response
 intact. Without a hint (or after a connection failure), the proxy waits
-100 milliseconds before retrying. Enabling retries opts a proxy out of
-automatic launcher reuse.
+100 milliseconds before retrying. Enabling retries prevents automatic reuse on
+both sides: a retry-enabled proxy isn't offered, and a retry-enabled launch
+won't borrow a default proxy.
 
 Measurement events share the request ID and number each actual attempt
 starting at 1. An intermediate refusal body that the proxy discards cannot
