@@ -193,6 +193,7 @@ fn response_item_units<'a>(
         expired,
         allow_tool_prose,
         allow_tool_logs,
+        allow_tool_diffs,
         ..
     } = *selection;
     if !item["status"].is_null() && item["status"] != "completed" {
@@ -233,6 +234,7 @@ fn response_item_units<'a>(
                     guard_numbers,
                     allow_tool_prose,
                     allow_tool_logs,
+                    allow_tool_diffs,
                 )?
             };
             let wire = match part {

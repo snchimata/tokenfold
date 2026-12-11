@@ -356,12 +356,18 @@ impl CompressionPolicy {
 
     #[doc(hidden)]
     pub fn log_selection_enabled(&self) -> bool {
+        self.reversible_selection_enabled(crate::transforms::log_select::TRANSFORM_ID)
+    }
+
+    #[doc(hidden)]
+    pub fn diff_selection_enabled(&self) -> bool {
+        self.reversible_selection_enabled(crate::transforms::diff::SELECT_ID)
+    }
+
+    fn reversible_selection_enabled(&self, transform: &str) -> bool {
         self.fidelity == Some(Fidelity::Reversible)
             && self.pruning.is_some()
-            && !self
-                .disabled
-                .iter()
-                .any(|id| id == crate::transforms::log_select::TRANSFORM_ID)
+            && !self.disabled.iter().any(|id| id == transform)
     }
 
     fn query_text_enabled(&self, transform: &str) -> bool {
@@ -672,6 +678,7 @@ impl CompressionPolicyBuilder {
                 crate::transforms::record_select::TRANSFORM_ID,
                 crate::transforms::search::SELECT_ID,
                 crate::transforms::log_select::TRANSFORM_ID,
+                crate::transforms::diff::SELECT_ID,
             ]);
         for id in ids {
             if !allowed.iter().any(|value| value == id)

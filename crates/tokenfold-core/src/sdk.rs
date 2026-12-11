@@ -343,17 +343,22 @@ fn prepare_policy(
         .tools
         .values()
         .any(|rule| rule.max_items.is_some() || rule.keep_ratio.is_some());
-    let explicit_log_selection = options.fidelity == Fidelity::Reversible
+    let explicit_structured_selection = options.fidelity == Fidelity::Reversible
         && options.compressors.as_ref().is_some_and(|ids| {
-            ids.iter()
-                .any(|id| id == crate::transforms::log_select::TRANSFORM_ID)
+            ids.iter().any(|id| {
+                matches!(
+                    id.as_str(),
+                    crate::transforms::log_select::TRANSFORM_ID
+                        | crate::transforms::diff::SELECT_ID
+                )
+            })
         });
     if options.fidelity != Fidelity::Lossless
         && (options.target_tokens.is_some()
             || reserve_output_tokens != 0
             || options.policy.keep_ratio.is_some()
             || named_limits
-            || explicit_log_selection
+            || explicit_structured_selection
             || query.is_some())
     {
         builder = builder.pruning(PruningPolicy {
@@ -361,8 +366,9 @@ fn prepare_policy(
                 .policy
                 .keep_ratio
                 .or_else(|| {
-                    ((query.is_some() || explicit_log_selection) && options.target_tokens.is_none())
-                        .then_some(0.3)
+                    ((query.is_some() || explicit_structured_selection)
+                        && options.target_tokens.is_none())
+                    .then_some(0.3)
                 })
                 .or_else(|| {
                     (reserve_output_tokens != 0 && options.target_tokens.is_none()).then_some(0.5)
@@ -585,6 +591,9 @@ fn prepare(
         }
         Format::Auto => match crate::router::detect(text.as_bytes()) {
             ContentKind::Json | ContentKind::JsonMessages => ("json".into(), InputFormat::Json),
+            ContentKind::Diff if policy.diff_selection_enabled() => {
+                ("diff".into(), InputFormat::GitDiff)
+            }
             kind => (kind.to_string(), InputFormat::PlainText),
         },
     };
@@ -720,6 +729,7 @@ fn prepare(
             || working.record_selection_enabled()
             || working.search_selection_enabled()
             || working.log_selection_enabled()
+            || working.diff_selection_enabled()
             || working.large_string_offload_enabled()
         {
             crate::pipeline::plan_sdk_pruning(input, working, start, None, &mut originals)

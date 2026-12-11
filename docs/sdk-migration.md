@@ -112,6 +112,16 @@ is skipped if it cannot keep the diagnostics or beat the lossless output. `resto
 recovers the exact original log. Eligible Chat Completions, Responses, and Messages
 tool logs use the latest user query and require retrieval authorization.
 
+For unified diffs, reversible `diff_select` preserves file and hunk headers and
+keeps changed lines with up to two context lines on each side. It shows at most
+16 substantive hunk bodies, with excess, recognized dependency lockfile, and
+whitespace-only bodies behind retrieval references. Whitespace detection does not
+imply the change is semantically inert. The result is **for review, not for
+patching**: call `restore` before applying it. Malformed and unsupported
+diffs stay inline. Use reversible fidelity with a store and a token budget, a
+keep ratio, or `compressors=["diff_select"]`. Eligible provider tool diffs require
+retrieval authorization.
+
 With reversible JSON pruning enabled, eligible string values of at least 4 KiB
 can be replaced by a retrieval reference. A prose value with a query can instead
 use a nested text frame. Eligible provider tool results use the latest user text

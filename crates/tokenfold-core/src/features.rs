@@ -107,11 +107,13 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
     let record_selection = policy.record_selection_enabled();
     let search_selection = policy.search_selection_enabled();
     let log_selection = policy.log_selection_enabled();
+    let diff_selection = policy.diff_selection_enabled();
     let ranking = policy.pruning_enabled()
         || text_selection
         || record_selection
         || search_selection
-        || log_selection;
+        || log_selection
+        || diff_selection;
     let settings = FeatureSettings {
         preset: mode_label(policy.preset),
         task_scope: task_scope_label(policy.task_scope),
@@ -223,6 +225,16 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
             crate::transforms::log_select::TRANSFORM_VERSION,
             false,
             if log_selection {
+                FeatureReason::Explicit
+            } else {
+                FeatureReason::Disabled
+            },
+        ));
+        features.push(FeatureStatus::new(
+            crate::transforms::diff::SELECT_ID,
+            crate::transforms::diff::SELECT_VERSION,
+            false,
+            if diff_selection {
                 FeatureReason::Explicit
             } else {
                 FeatureReason::Disabled

@@ -727,6 +727,54 @@ fn reversible_log_keeps_diagnostics_and_restores_crlf() {
 }
 
 #[test]
+fn reversible_diff_keeps_headers_and_changes_and_restores_omitted_hunks() {
+    use serde_json::{Value, json};
+
+    let root =
+        std::env::temp_dir().join(format!("tokenfold-sdk-diff-select-{}", std::process::id()));
+    let store = json!({"namespace":"sdk","data_dir":root});
+    let far = " this is ordinary surrounding code far away from the dispatch edit\r\n".repeat(10);
+    let near = " dispatch context adjacent to the edit\r\n";
+    let material = "-retry(old_route);\r\n+retry(new_route);\r\n";
+    let indented = "-                let record = read_legacy_dispatch_manifest_from_local_cache();\r\n+let record = read_legacy_dispatch_manifest_from_local_cache();\r\n".repeat(10);
+    let lock = "-name = \"legacy_dispatch dependency resolver configuration from archive\"\r\n+name = \"current_dispatch dependency resolver configuration from registry\"\r\n".repeat(12);
+    let original = format!(
+        "diff --git a/src/dispatch.rs b/src/dispatch.rs\r\n--- a/src/dispatch.rs\r\n+++ b/src/dispatch.rs\r\n@@ -1,23 +1,23 @@ route\r\n{far}{near}{material}{near}{far}@@ -80,10 +80,10 @@ formatting\r\n{indented}diff --git a/Cargo.lock b/Cargo.lock\r\n--- a/Cargo.lock\r\n+++ b/Cargo.lock\r\n@@ -1,12 +1,12 @@ metadata\r\n{lock}\\ No newline at end of file"
+    );
+    let mut call = json!({"input":{"kind":"text","text":original},"store":store,
+        "options":{"format":"diff","fidelity":"reversible","compressors":["diff_select"]}});
+    let inconsistent = original.replacen("-1,23", "-1,22", 1);
+    call["input"]["text"] = json!(inconsistent);
+    assert_eq!(prepare_wire(&call)["output"], inconsistent);
+    assert!(!root.exists());
+
+    call["input"]["text"] = json!(original);
+    let reply = prepare_wire(&call);
+    assert_eq!(reply["changed"], true, "{}", reply["error"]);
+    let output = reply["output"].as_str().unwrap();
+    let frame: Value = serde_json::from_str(output).unwrap();
+    let parts = frame["$tf_text_v1"].as_array().unwrap();
+    let kept = parts.iter().filter_map(Value::as_str).collect::<String>();
+    for line in original.lines().filter(|line| {
+        ["diff --git", "--- ", "+++ ", "@@ "]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+    }) {
+        assert!(kept.contains(line), "missing header: {line}");
+    }
+    assert!(kept.contains(material) && kept.contains(near));
+    assert_eq!(kept.matches("this is ordinary surrounding code").count(), 2);
+    assert!(!kept.contains("read_legacy_dispatch_manifest"));
+    assert!(!kept.contains("dependency resolver configuration"));
+    assert!(parts.iter().any(|part| part.get("$tf_ref").is_some()));
+    assert_eq!(
+        restore_wire(json!({"text":output,"store":store}))["output"],
+        original
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn reversible_sdk_record_selection_keeps_whole_records_and_one_marker_per_run() {
     use serde_json::{Value, json};
 

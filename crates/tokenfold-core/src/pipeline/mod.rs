@@ -1112,13 +1112,15 @@ fn apply_transforms(
         && (policy.text_selection_enabled()
             || policy.record_selection_enabled()
             || policy.search_selection_enabled()
-            || policy.log_selection_enabled())
-        && matches!(input.format, InputFormat::PlainText | InputFormat::CommandOutput)
+            || policy.log_selection_enabled()
+            || policy.diff_selection_enabled())
+        && matches!(input.format, InputFormat::PlainText | InputFormat::CommandOutput | InputFormat::GitDiff)
         // Originals must reconstruct the byte stream the caller supplied, not an earlier rewrite.
         && !redacted
         && lossy_size_allowed
         && target.is_none_or(|target| current_tokens > target)
-        && protected.is_empty()
+        // The unified-diff planner keeps every protected header in its exact inline spans.
+        && (protected.is_empty() || input.format == InputFormat::GitDiff)
         && policy.preserve_patterns.is_none()
         && !deadline.expired()
         && let Ok(text) = std::str::from_utf8(&input.bytes)
@@ -1143,7 +1145,19 @@ fn apply_transforms(
             (count < current_tokens).then_some((plan, count, strategy))
         };
         let kind = crate::router::detect(&input.bytes);
-        if kind == crate::router::ContentKind::BuildLog && policy.log_selection_enabled() {
+        if input.format == InputFormat::GitDiff && policy.diff_selection_enabled() {
+            transforms::diff::plan_selection(
+                text,
+                structured_budget,
+                &policy.retrieval_namespace,
+                policy.pruning_max_items,
+                || deadline.expired(),
+            )
+            .and_then(admit)
+        } else if input.format != InputFormat::GitDiff
+            && kind == crate::router::ContentKind::BuildLog
+            && policy.log_selection_enabled()
+        {
             transforms::log_select::plan_selection(
                 text,
                 query,

@@ -8,10 +8,17 @@
 //! decision of *when* the header-only form (`keep_line_bodies = false`) is allowed to run
 //! (only for `TaskScope::ChangeSummary`) is made by the caller, not by this module.
 
+use super::json_prune::EvidenceProducer;
+use super::text_select::{ReversibleTextPlan, SelectionSpan, coalesce_spans, plan_with};
+
 /// Stable canonical transform id, for future `TransformReport.id` wiring.
 pub const TRANSFORM_ID: &str = "diff_compaction";
 /// Semantic version of this transform's behavior, for future `TransformReport.version` wiring.
 pub const TRANSFORM_VERSION: &str = "1.0.0";
+pub(crate) const SELECT_ID: &str = "diff_select";
+pub(crate) const SELECT_VERSION: &str = "1.0.0";
+const CONTEXT_LINES: usize = 2;
+const MAX_VISIBLE_HUNKS: usize = 16;
 
 /// How a single line of unified-diff input is classified by [`compact_diff`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +47,222 @@ fn classify_line(line: &str) -> LineKind {
     } else {
         LineKind::Context
     }
+}
+
+/// A diff view, not an applyable patch. Its inline spans keep the exact headers;
+/// each run of omitted bytes must be restored before handing it to patch tools.
+pub(crate) fn plan_selection(
+    text: &str,
+    budget: usize,
+    namespace: &str,
+    max_hunks: Option<usize>,
+    expired: impl Fn() -> bool,
+) -> Option<ReversibleTextPlan> {
+    if text.len() > crate::sdk::MAX_RESTORE_BYTES || text.contains('\0') || expired() {
+        return None;
+    }
+    let limit = max_hunks
+        .unwrap_or(MAX_VISIBLE_HUNKS)
+        .min(MAX_VISIBLE_HUNKS);
+    plan_with(
+        text,
+        "",
+        budget,
+        namespace,
+        EvidenceProducer::DiffSelect,
+        |text, _, budget| {
+            let mut spans = Vec::new();
+            let mut lines = text.split_inclusive('\n').peekable();
+            let mut offset = 0;
+            let mut git_headers = false;
+            let mut have_path = false;
+            let mut lockfile = false;
+            let mut did_parse_hunk = false;
+            let mut available = limit;
+            while let Some(line) = lines.next() {
+                if expired() {
+                    return None;
+                }
+                if line.starts_with("diff --git ") {
+                    git_headers = true;
+                    have_path = false;
+                    lockfile = false;
+                    spans.push(source_span(&mut offset, line, true));
+                } else if let Some(old) = line.strip_prefix("--- ") {
+                    let new_line = lines.next()?;
+                    let new = new_line.strip_prefix("+++ ")?;
+                    lockfile = (lock_path(old) && (lock_path(new) || is_dev_null(new)))
+                        || (is_dev_null(old) && lock_path(new));
+                    have_path = true;
+                    git_headers = false;
+                    spans.push(source_span(&mut offset, line, true));
+                    spans.push(source_span(&mut offset, new_line, true));
+                } else if git_headers
+                    && [
+                        "index ",
+                        "old mode ",
+                        "new mode ",
+                        "new file mode ",
+                        "deleted file mode ",
+                        "similarity index ",
+                        "dissimilarity index ",
+                        "rename from ",
+                        "rename to ",
+                        "copy from ",
+                        "copy to ",
+                    ]
+                    .iter()
+                    .any(|prefix| line.starts_with(prefix))
+                {
+                    spans.push(source_span(&mut offset, line, true));
+                } else if line.starts_with("@@ ") && !git_headers && (have_path || offset == 0) {
+                    let (mut old, mut new) = hunk_counts(line)?;
+                    spans.push(source_span(&mut offset, line, true));
+                    let start = spans.len();
+                    let mut removed = Vec::new();
+                    let mut added = Vec::new();
+                    while old != 0 || new != 0 {
+                        if expired() {
+                            return None;
+                        }
+                        let line = lines.next()?;
+                        match line.as_bytes().first()? {
+                            b' ' => {
+                                old = old.checked_sub(1)?;
+                                new = new.checked_sub(1)?;
+                            }
+                            b'-' => {
+                                old = old.checked_sub(1)?;
+                                removed.push(&line[1..]);
+                            }
+                            b'+' => {
+                                new = new.checked_sub(1)?;
+                                added.push(&line[1..]);
+                            }
+                            _ => return None,
+                        }
+                        // Even a changed line resembling a header remains inline, as the generic
+                        // diff protection policy also recognizes those byte prefixes.
+                        spans.push(source_span(
+                            &mut offset,
+                            line,
+                            classify_line(line) == LineKind::Structural,
+                        ));
+                        if lines.peek().is_some_and(|next| {
+                            next.trim_end_matches(['\r', '\n']) == "\\ No newline at end of file"
+                        }) {
+                            spans.push(source_span(&mut offset, lines.next()?, false));
+                        }
+                    }
+                    let nonblank = |line: &&str| !line.trim_ascii().is_empty();
+                    let removed = removed.into_iter().filter(nonblank);
+                    let added = added.into_iter().filter(nonblank);
+                    let whitespace_only = removed.clone().count() == added.clone().count()
+                        && removed.zip(added).all(|(left, right)| {
+                            left.bytes()
+                                .filter(|byte| !byte.is_ascii_whitespace())
+                                .eq(right.bytes().filter(|byte| !byte.is_ascii_whitespace()))
+                        });
+                    if available > 0 && !lockfile && !whitespace_only {
+                        available -= 1;
+                        let body = &mut spans[start..];
+                        keep_context(text, body.iter_mut());
+                        keep_context(text, body.iter_mut().rev());
+                    }
+                    did_parse_hunk = true;
+                    have_path = true;
+                } else {
+                    return None;
+                }
+            }
+            if !did_parse_hunk
+                || expired()
+                || spans
+                    .iter()
+                    .filter(|span| span.keep)
+                    .map(|span| span.range.len())
+                    .sum::<usize>()
+                    > budget
+            {
+                return None;
+            }
+            coalesce_spans(spans)
+        },
+    )
+}
+
+fn source_span(offset: &mut usize, line: &str, keep: bool) -> SelectionSpan {
+    let start = *offset;
+    *offset += line.len();
+    SelectionSpan {
+        range: start..*offset,
+        keep,
+    }
+}
+
+fn keep_context<'a>(text: &str, spans: impl Iterator<Item = &'a mut SelectionSpan>) {
+    let mut distance = CONTEXT_LINES + 1;
+    for span in spans {
+        match text.as_bytes()[span.range.start] {
+            b'+' | b'-' => distance = 0,
+            b' ' => distance = distance.saturating_add(1),
+            _ => (),
+        }
+        span.keep |= distance <= CONTEXT_LINES;
+    }
+}
+
+fn hunk_counts(line: &str) -> Option<(usize, usize)> {
+    fn number(text: &str) -> Option<usize> {
+        if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok()
+    }
+    fn count(range: &str) -> Option<usize> {
+        if let Some((start, count)) = range.split_once(',') {
+            number(start)?;
+            number(count)
+        } else {
+            number(range)?;
+            Some(1)
+        }
+    }
+    let (old, new) = line.strip_prefix("@@ -")?.split_once(" +")?;
+    let (new, tail) = new.split_once(" @@")?;
+    if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let (old, new) = (count(old)?, count(new)?);
+    (old > 0 || new > 0).then_some((old, new))
+}
+
+fn lock_path(line: &str) -> bool {
+    let path = line
+        .split('\t')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(['\r', '\n']);
+    matches!(
+        path.rsplit('/').next(),
+        Some(
+            "Cargo.lock"
+                | "package-lock.json"
+                | "npm-shrinkwrap.json"
+                | "pnpm-lock.yaml"
+                | "yarn.lock"
+                | "uv.lock"
+                | "poetry.lock"
+                | "Pipfile.lock"
+                | "Gemfile.lock"
+                | "composer.lock"
+                | "go.sum"
+        )
+    )
+}
+
+fn is_dev_null(line: &str) -> bool {
+    line.trim_end_matches(['\r', '\n']) == "/dev/null"
 }
 
 /// Pushes a `[N <noun> dropped]` evidence marker onto `out` if any lines have been dropped
@@ -132,6 +355,37 @@ pub(crate) fn compact_diff_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reviewed_hunk_cap_keeps_all_headings_and_references_the_rest() {
+        let context = " ordinary shared context around the dispatch queue handoff\n".repeat(10);
+        let mut input = String::from("--- a/queue.rs\n+++ b/queue.rs\n");
+        for i in 1..=MAX_VISIBLE_HUNKS + 1 {
+            let start = i * 25;
+            input.push_str(&format!(
+                "@@ -{start},21 +{start},21 @@\n{context}-before({i});\n+after({i});\n{context}"
+            ));
+        }
+        for (cap, expected) in [(None, MAX_VISIBLE_HUNKS), (Some(1), 1)] {
+            let plan = plan_selection(&input, input.len(), "test", cap, || false).unwrap();
+            let frame: serde_json::Value = serde_json::from_slice(&plan.wire).unwrap();
+            let kept = frame["$tf_text_v1"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<String>();
+            assert_eq!(kept.matches("@@ -").count(), MAX_VISIBLE_HUNKS + 1);
+            assert_eq!(kept.matches("+after(").count(), expected);
+            let first_hidden = format!("+after({});", expected + 1);
+            assert!(
+                plan.originals
+                    .iter()
+                    .filter_map(|item| std::str::from_utf8(&item.bytes).ok())
+                    .any(|body| body.contains(&first_hidden))
+            );
+        }
+    }
 
     #[test]
     fn cancelled_scan_never_returns_a_partial_diff() {

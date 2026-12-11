@@ -234,6 +234,7 @@ impl UnitReceipts {
             kind: match (unit.object, unit.format) {
                 (true, _) => "json_object",
                 (_, InputFormat::CommandOutput) => "build_log",
+                (_, InputFormat::GitDiff) => "diff",
                 (_, InputFormat::PlainText) => "prose",
                 _ => "json_text",
             }
@@ -1733,6 +1734,10 @@ fn observe_since(
         .as_ref()
         .and_then(|sdk| sdk.pruning)
         .is_some_and(CompressionPolicy::log_selection_enabled);
+    let allow_tool_diffs = sdk
+        .as_ref()
+        .and_then(|sdk| sdk.pruning)
+        .is_some_and(CompressionPolicy::diff_selection_enabled);
     let selection = roles::Selection {
         compression,
         observation: policy,
@@ -1740,6 +1745,7 @@ fn observe_since(
         expired: &expired,
         allow_tool_prose,
         allow_tool_logs,
+        allow_tool_diffs,
     };
     let Ok(raw_wire) = std::str::from_utf8(payload) else {
         return Ok(keep(Disposition::NotAChatRequest));
@@ -1787,6 +1793,7 @@ fn observe_since(
                         expired: &expired,
                         guard_numbers,
                         allow_tool_prose,
+                        allow_tool_diffs,
                     },
                 )
             };
@@ -2084,6 +2091,7 @@ struct ChatEligibility<'a> {
     expired: &'a dyn Fn() -> bool,
     guard_numbers: bool,
     allow_tool_prose: bool,
+    allow_tool_diffs: bool,
 }
 
 fn is_excluded_tool(tool: Option<&str>, additional: &BTreeSet<String>) -> bool {
@@ -2172,6 +2180,7 @@ fn eligible_results<'a>(
         expired,
         guard_numbers,
         allow_tool_prose,
+        allow_tool_diffs,
     }: ChatEligibility<'_>,
 ) -> Vec<Eligible<'a>> {
     let mut eligible = Vec::new();
@@ -2249,6 +2258,7 @@ fn eligible_results<'a>(
                         guard_numbers,
                         allow_tool_prose,
                         true,
+                        allow_tool_diffs,
                     ) else {
                         continue;
                     };
@@ -2398,6 +2408,7 @@ fn anthropic_group<'a>(
                 guard_numbers,
                 selection.allow_tool_prose,
                 selection.allow_tool_logs,
+                selection.allow_tool_diffs,
             )?;
             let wire = match part {
                 Some(index) => parts.get(index)?.text?,
@@ -2545,13 +2556,14 @@ fn tool_result_format(
     guard_numbers: bool,
     allow_tool_prose: bool,
     allow_tool_logs: bool,
+    allow_tool_diffs: bool,
 ) -> Option<InputFormat> {
     use tokenfold_core::router::{self, ContentKind};
 
     if is_eligible_result(content, policy, expired, guard_numbers) {
         return Some(InputFormat::Json);
     }
-    if !(allow_tool_prose || allow_tool_logs)
+    if !(allow_tool_prose || allow_tool_logs || allow_tool_diffs)
         || content.len() < policy.min_content_tokens
         || expired()
     {
@@ -2560,6 +2572,15 @@ fn tool_result_format(
     // Classify the lead-in; the compressor and exact inverse still see the whole result.
     let sample = &content.as_bytes()[..content.floor_char_boundary(16 * 1024)];
     match router::detect(sample) {
+        ContentKind::Diff
+            if allow_tool_diffs
+                && !matches!(
+                    content.as_bytes().trim_ascii_start().first(),
+                    Some(b'{' | b'[')
+                ) =>
+        {
+            Some(InputFormat::GitDiff)
+        }
         ContentKind::BuildLog
             if allow_tool_logs && !router::json_is_invalid(InputFormat::Auto, sample) =>
         {
@@ -2868,6 +2889,7 @@ fn splice_unit(
             InputFormat::Json => sdk.pruning,
             InputFormat::PlainText => sdk.prose,
             InputFormat::CommandOutput => sdk.pruning.filter(|p| p.log_selection_enabled()),
+            InputFormat::GitDiff => sdk.pruning.filter(|p| p.diff_selection_enabled()),
             _ => None,
         };
         if let Some(pruning) = pruning.filter(|_| after_assistant) {
@@ -3064,6 +3086,7 @@ mod tests {
             observation: &active,
             allow_tool_prose: false,
             allow_tool_logs: false,
+            allow_tool_diffs: false,
             skip: &|_| false,
             expired: &|| {
                 polls.set(polls.get() + 1);
@@ -3099,6 +3122,7 @@ mod tests {
                 observation: &active,
                 allow_tool_prose: false,
                 allow_tool_logs: false,
+                allow_tool_diffs: false,
                 skip: &|_| false,
                 expired: &|| {
                     polls.set(polls.get() + 1);
