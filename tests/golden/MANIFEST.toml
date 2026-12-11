@@ -31,6 +31,30 @@ description = "String value containing \\n, \\\", \\\\, and a unicode escape: pr
 sha256 = "8fa36b145b06ffba204001aafec4f2b641812e4720bd7341fe4263046efbc5c0"
 
 [[golden]]
+transform_id = "json_field_fold"
+version = "1.1.0"
+input = "tests/golden/json_field_fold/dispatch_rows.in.json"
+expected = "tests/golden/json_field_fold/dispatch_rows.out.json"
+description = "Foldable dispatch rows preserve field insertion order and a sparse sibling retains absent versus explicit null"
+sha256 = "6ad1b76dc5c387a7efeb7eb46936c737961a89a560c37d77fda9734f27a68e62"
+
+[[golden]]
+transform_id = "json_value_dict"
+version = "1.0.0"
+input = "tests/golden/json_value_dict/repeated_diagnostics.in.json"
+expected = "tests/golden/json_value_dict/repeated_diagnostics.out.json"
+description = "Repeated nested diagnostic objects recover under their original per-job keys in order"
+sha256 = "007c659e2e343664ba47a35b589e479d0ac2878f1d8d93ef3dfb383c0d18f8cd"
+
+[[golden]]
+transform_id = "log_field_fold"
+version = "1.1.0"
+input = "tests/golden/log_field_fold/dispatch.in.txt"
+expected = "tests/golden/log_field_fold/dispatch.out.txt"
+description = "An ordered dispatch log recovers each varying request, status and duration byte for byte"
+sha256 = "ed844f6a7f7c77ae947f18501dece1f54bd57751bf2cfdd8fe4376dd6ebad7a4"
+
+[[golden]]
 transform_id = "log_compaction"
 version = "1.0.0"
 input = "tests/golden/log_compaction/adjacent_duplicates.in.txt"

@@ -1,0 +1,10 @@
+{"dispatches":[
+{"dispatch_request_identifier":"a-041","final_readiness_status":"ready","request_validation_message":"accepted"},
+{"dispatch_request_identifier":"a-042","final_readiness_status":null,"request_validation_message":"pending"},
+{"dispatch_request_identifier":"a-043","final_readiness_status":"ready","request_validation_message":"accepted"},
+{"dispatch_request_identifier":"a-044","final_readiness_status":"blocked","request_validation_message":"pending"},
+{"dispatch_request_identifier":"a-045","final_readiness_status":"blocked","request_validation_message":"capacity"},
+{"dispatch_request_identifier":"a-046","final_readiness_status":"ready","request_validation_message":"accepted"},
+{"dispatch_request_identifier":"a-047","final_readiness_status":"ready","request_validation_message":"accepted"},
+{"dispatch_request_identifier":"a-048","final_readiness_status":"ready","request_validation_message":"accepted"}
+],"partial":[{"dispatch_request_identifier":"a-049","final_readiness_status":null},{"dispatch_request_identifier":"a-050"}]}

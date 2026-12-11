@@ -34,6 +34,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let input = std::fs::read(root.join(&golden.input))?;
         let output = match golden.transform_id.as_str() {
             "json_minify" => tokenfold_core::transforms::json::minify_json(&input)?,
+            "json_field_fold" => tokenfold_core::transforms::json_fold::fold_json(&input)?,
+            "json_value_dict" => tokenfold_core::transforms::json_dict::dict_json(&input)?,
+            "log_field_fold" => {
+                tokenfold_core::transforms::log_fold::fold_log(std::str::from_utf8(&input)?)
+                    .into_bytes()
+            }
             "log_compaction" => {
                 tokenfold_core::transforms::logs::compact(std::str::from_utf8(&input)?, false)
                     .into_bytes()
