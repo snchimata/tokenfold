@@ -7448,6 +7448,200 @@ fn chat_request(model: &str, stream: bool) -> Vec<u8> {
 }
 
 #[test]
+fn anthropic_context_limits_follow_the_upstream_credential_model_and_beta() {
+    const ERROR: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 145 tokens > 100 maximum"}}"#;
+    const BETA_ERROR: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 1200 tokens > 1000 maximum"}}"#;
+    const OK: &str = r#"{"type":"message","usage":{"input_tokens":33,"output_tokens":3}}"#;
+    const BETA: &str = "context-1m-2025-08-07";
+    let cases = [
+        (
+            "limit-fixture",
+            "fixture-key-1",
+            false,
+            800,
+            ERROR,
+            false,
+            None,
+        ),
+        ("limit-fixture", "fixture-key-1", true, 800, OK, false, None),
+        (
+            "limit-fixture",
+            "fixture-key-2",
+            false,
+            800,
+            OK,
+            false,
+            None,
+        ),
+        (
+            "other-limit-fixture",
+            "fixture-key-1",
+            false,
+            800,
+            OK,
+            false,
+            None,
+        ),
+        ("limit-fixture", "fixture-key-1", false, 5, OK, false, None),
+        (
+            "limit-fixture",
+            "fixture-key-1",
+            false,
+            800,
+            OK,
+            false,
+            Some(100),
+        ),
+        (
+            "limit-fixture",
+            "fixture-key-1",
+            true,
+            4400,
+            BETA_ERROR,
+            true,
+            None,
+        ),
+        ("limit-fixture", "fixture-key-1", true, 800, OK, false, None),
+        (
+            "limit-fixture",
+            "fixture-key-1",
+            true,
+            4400,
+            OK,
+            false,
+            Some(1000),
+        ),
+        (
+            "limit-fixture",
+            "fixture-key-1",
+            false,
+            800,
+            OK,
+            false,
+            Some(100),
+        ),
+    ];
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(
+        &format!("http://{}", upstream.server_addr()),
+        &["--no-compress", "--max-compress-bytes", "512"],
+    );
+    let provider = thread::spawn(move || {
+        for (_, key, beta, _, body, chunked, _) in cases {
+            let mut request = upstream
+                .recv_timeout(Duration::from_secs(6))
+                .unwrap()
+                .unwrap();
+            let value = |name| {
+                request
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv(name))
+                    .map(|h| h.value.as_str())
+            };
+            assert_eq!(value("X-Api-Key"), Some(key));
+            assert_eq!(value("Anthropic-Beta"), beta.then_some(BETA));
+            std::io::copy(request.as_reader(), &mut std::io::sink()).unwrap();
+            let status = if body == OK { 200 } else { 400 };
+            request
+                .respond(Response::new(
+                    StatusCode(status),
+                    vec![Header::from_bytes("Content-Type", "application/json").unwrap()],
+                    std::io::Cursor::new(body.as_bytes()),
+                    (!chunked).then_some(body.len()),
+                    None,
+                ))
+                .unwrap();
+        }
+    });
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    for (model, key, beta, size, raw, _, expected_limit) in cases {
+        let request = serde_json::json!({
+            "model": model, "max_tokens": 50000,
+            "messages": [{"role":"user","content":"x".repeat(size)}]
+        })
+        .to_string();
+        let mut outgoing = client
+            .post(proxy.url("/v1/messages"))
+            .header("Content-Type", "application/json")
+            .header("X-Api-Key", key);
+        if beta {
+            outgoing = outgoing.header("Anthropic-Beta", BETA);
+        }
+        let response = outgoing.send(request.as_bytes()).unwrap();
+        assert_eq!(response.status(), if raw == OK { 200 } else { 400 });
+        let warning = response
+            .headers()
+            .get("x-tokenfold-context-warning")
+            .map(|header| header.to_str().unwrap().to_owned());
+        assert_eq!(body_text(response), raw);
+        if let Some(limit) = expected_limit {
+            let warning = warning.expect("near a learned limit");
+            assert!(warning.starts_with("estimated-input="), "{warning}");
+            assert!(
+                warning.ends_with(&format!("; limit={limit}; source=provider")),
+                "{warning}"
+            );
+        } else {
+            assert!(warning.is_none(), "{warning:?}");
+        }
+    }
+    provider.join().unwrap();
+}
+
+#[test]
+fn anthropic_context_limit_uses_the_registry_above_the_default_compression_cap() {
+    let request = serde_json::json!({
+        "model": "claude-sonnet-4-6", "max_tokens": 128000,
+        "messages": [{"role":"user","content":"x".repeat(3_600_000)}]
+    })
+    .to_string();
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(&format!("http://{}", upstream.server_addr()), &[]);
+    let size = request.len() as u64;
+    let provider = thread::spawn(move || {
+        let mut upstream = upstream
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::io::copy(upstream.as_reader(), &mut std::io::sink()).unwrap(),
+            size
+        );
+        upstream
+            .respond(
+                Response::from_string(
+                    r#"{"type":"message","usage":{"input_tokens":900050,"output_tokens":3}}"#,
+                )
+                .with_header(Header::from_bytes("Content-Type", "application/json").unwrap()),
+            )
+            .unwrap();
+    });
+    let response = ureq::post(proxy.url("/v1/messages"))
+        .header("Content-Type", "application/json")
+        .header("Anthropic-Beta", "context-1m-2025-08-07")
+        .send(request.as_bytes())
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        200,
+        "the proxy must not reject an estimate"
+    );
+    assert!(
+        response.headers()["x-tokenfold-context-warning"]
+            .to_str()
+            .unwrap()
+            .ends_with("; limit=1000000; source=registry")
+    );
+    assert_eq!(response.headers()["x-tokenfold-skip-reason"], "oversized");
+    assert!(body_text(response).contains(r#""input_tokens":900050"#));
+    provider.join().unwrap();
+}
+
+#[test]
 fn anthropic_client_usage_projects_only_opt_in_input_without_changing_measurements() {
     const MESSAGE: &str = r#"{ "type":"message","content":[{"type":"thinking","signature":"sig\/\u0062"}],"usage":{ "input_tokens":12,"output_tokens":3,"cache_creation_input_tokens":5,"cache_read_input_tokens":32 } }"#;
     const START: &str = concat!(

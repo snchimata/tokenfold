@@ -1,5 +1,6 @@
 mod cache_layout;
 mod client_usage;
+mod context_limit;
 mod guard;
 mod routes;
 mod server;
@@ -227,6 +228,7 @@ fn main() {
     });
     let config = server::ProxyConfig {
         identity,
+        context_limits: context_limit::Limits::default(),
         idle_exit: cli.idle_exit_secs.map(Duration::from_secs),
         workers,
         queue_capacity,

@@ -719,7 +719,7 @@ Do not combine it with `--no-compress`, which skips the compression pass entirel
 Observe mode always sends admitted provider request bodies **byte for byte**.
 That also means it **does not redact the forwarded body**; use it only with
 an upstream that is already trusted to receive the original input. It does
-not change local `/v1/compress`, upload limits, or provider responses. It
+not change local `/v1/compress`, upload limits, or provider response bodies. It
 does not retain originals or update observation sessions. Encoded, oversized,
 client-bypassed, malformed, or unmeasurable requests do not get projections.
 
@@ -747,6 +747,24 @@ does not change cache counters, output tokens, provider measurement, or the ledg
 JSON or that it is enabled for an SSE response; it is not a billing figure or
 guarantee that the estimate matches Claude's tokenizer. Observe mode, upstream
 errors, encoded responses, and integrity-protected responses are not rewritten.
+
+### Anthropic context-limit warnings
+
+On a successful Messages request with an estimated forwarded input of at least
+90% of its known context window, the proxy adds
+`X-TokenFold-Context-Warning: estimated-input=N; limit=M; source=provider`
+(or `source=registry`). The input count is a byte-based estimate of the whole
+request, including any cached prefix. The warning never rejects or shrinks a
+request, and it does not add `max_tokens` to the input estimate.
+
+The proxy remembers numeric context-overflow errors for up to 30 minutes,
+scoped to the upstream URL, model, credentials, and protocol/beta headers.
+Otherwise it uses the trusted model table when available. `Anthropic-Beta`
+is forwarded unchanged and uses a separate learned scope; the
+`context-1m-2025-08-07` header alone does not assume a million-token limit.
+Learning is in-memory only and does not log provider error text.
+This advisory inspects admitted JSON requests up to 8 MiB (independent of the
+compression cap) and error responses up to 16 KiB.
 
 ### Trusted upstream routing
 

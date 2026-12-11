@@ -111,6 +111,7 @@ fn recover_compression<T>(_config: &ProxyConfig, work: impl FnOnce() -> T) -> Op
 
 pub struct ProxyConfig {
     pub identity: ProxyIdentity,
+    pub context_limits: crate::context_limit::Limits,
     pub idle_exit: Option<Duration>,
     pub workers: usize,
     pub queue_capacity: usize,
@@ -1313,15 +1314,35 @@ fn lineage_credential_scope(
     ) {
         return None;
     }
-    let mut values = [None; LINEAGE_SCOPE_HEADERS.len()];
-    for (slot, name) in values.iter_mut().zip(LINEAGE_SCOPE_HEADERS) {
-        *slot = single_policy_header(headers, name).ok()?;
-    }
+    let values = provider_scope_headers(headers)?;
     // A bare "Bearer", or an empty key, does not partition credentialed sessions.
     let credential = values[0]
         .and_then(|authorization| authorization.split_ascii_whitespace().nth(1))
         .or_else(|| values[1..4].iter().copied().flatten().next())?;
     (!credential.trim().is_empty()).then_some(values)
+}
+
+fn provider_scope_headers(
+    headers: &[Header],
+) -> Option<[Option<&str>; LINEAGE_SCOPE_HEADERS.len()]> {
+    let mut values = [None; LINEAGE_SCOPE_HEADERS.len()];
+    for (slot, name) in values.iter_mut().zip(LINEAGE_SCOPE_HEADERS) {
+        *slot = single_policy_header(headers, name).ok()?;
+    }
+    Some(values)
+}
+
+fn context_limit_key(headers: &[Header], uri: &Uri, model: &str, loopback: bool) -> Option<String> {
+    let scope = lineage_credential_scope(headers).or_else(|| {
+        if loopback && provider_auth_kind(headers) == AuthKind::None {
+            provider_scope_headers(headers)
+        } else {
+            None
+        }
+    })?;
+    // Includes Anthropic-Beta byte-for-byte; an opted-in window never learns into the base scope.
+    let scope = serde_json::to_vec(&("anthropic-context:1", uri.to_string(), model, scope)).ok()?;
+    Some(hex_sha256(&scope))
 }
 
 fn automatic_lineage(
@@ -1383,7 +1404,8 @@ fn handle_passthrough(
     accounting: &mut Option<ProxyLedgerAttempt>,
 ) -> (u16, Response<BodyReader>) {
     let path = target.path();
-    let Some(uri) = config.routes.upstream(path).request_uri(target) else {
+    let upstream = config.routes.upstream(path);
+    let Some(uri) = upstream.request_uri(target) else {
         return error_response(400, "invalid HTTP request target");
     };
     // Count uses the generation policy, not its upstream URI or its publication rights.
@@ -1915,31 +1937,99 @@ fn handle_passthrough(
     {
         eprintln!("warning: invalid Anthropic cache_control layout: {warning}");
     }
-    let (status, mut response) =
-        match forward_with_retries(config, uri, &method, headers, &forward_body, &mut spec) {
-            Ok(response) => {
-                let applied_report = report.as_ref().filter(|_| !config.observe);
-                build_upstream_response(
-                    response,
-                    applied_report,
-                    &request_id,
-                    spec,
-                    sink,
-                    response_mode,
-                )
+    let upstream_result = forward_with_retries(
+        config,
+        uri.clone(),
+        &method,
+        headers,
+        &forward_body,
+        &mut spec,
+    );
+    let check_context = adapter == Some(AdapterFormat::AnthropicMessages)
+        && !count_only
+        && single_json
+        && !encoded
+        && upstream_result.as_ref().is_ok_and(|response| {
+            response.status().is_success()
+                || (response.status().as_u16() == 400 && context_error_headers(response.headers()))
+        });
+    // Long admitted prompts bypass compression, not this independently bounded advisory check.
+    let long_model = (check_context && oversized)
+        .then(|| crate::context_limit::request_model(&forward_body))
+        .flatten();
+    let context_model = long_model
+        .as_deref()
+        .or_else(|| {
+            (check_context && metadata.has_messages)
+                .then_some(metadata.model.as_deref())
+                .flatten()
+        })
+        .filter(|model| !model.is_empty() && metadata_is_safe(model));
+    let model_is_unambiguous = |model| {
+        long_model.is_some()
+            || crate::context_limit::request_model(&forward_body).as_deref() == Some(model)
+    };
+    let context_key = context_model
+        .and_then(|model| context_limit_key(headers, &uri, model, upstream.is_numeric_loopback()));
+    let (status, mut response) = match upstream_result {
+        Ok(response) => {
+            let applied_report = report.as_ref().filter(|_| !config.observe);
+            let probe = if response.status().as_u16() == 400
+                && let Some((key, model)) = context_key.as_ref().zip(context_model)
+                && model_is_unambiguous(model)
+            {
+                Some(config.context_limits.probe(key.clone()))
+            } else {
+                None
+            };
+            build_upstream_response(
+                response,
+                applied_report,
+                &request_id,
+                spec,
+                sink,
+                response_mode,
+                probe,
+            )
+        }
+        Err(e) => {
+            // An attempt that never reached the provider still gets its terminal event, so the
+            // request is visible in accounting instead of silently missing.
+            if crate::upstream::timed_out(&e) {
+                sink(spec.finish(CompletionState::TimedOut, None, UsageDisposition::Absent));
+                error_response(504, "upstream deadline exceeded")
+            } else {
+                sink(spec.finish(CompletionState::Failed, None, UsageDisposition::Absent));
+                error_response(502, "upstream request failed")
             }
-            Err(e) => {
-                // An attempt that never reached the provider still gets its terminal event, so the
-                // request is visible in accounting instead of silently missing.
-                if crate::upstream::timed_out(&e) {
-                    sink(spec.finish(CompletionState::TimedOut, None, UsageDisposition::Absent));
-                    error_response(504, "upstream deadline exceeded")
-                } else {
-                    sink(spec.finish(CompletionState::Failed, None, UsageDisposition::Absent));
-                    error_response(502, "upstream request failed")
-                }
-            }
-        };
+        }
+    };
+    if (200..300).contains(&status)
+        && let Some(model) = context_model
+    {
+        let learned = context_key
+            .as_deref()
+            .and_then(|key| config.context_limits.get(key));
+        let limit = learned.or_else(|| {
+            tokenfold_core::models::model_for_id(
+                tokenfold_core::models::ModelProvider::Anthropic,
+                model,
+            )
+            .ok()
+            .flatten()
+            .map(|spec| spec.context_tokens)
+        });
+        if let Some(limit) = limit
+            && let Some(warning) = crate::context_limit::warning(
+                ByteHeuristicEstimator.count_bytes(&forward_body),
+                limit,
+                learned.is_some(),
+            )
+            && model_is_unambiguous(model)
+        {
+            response.add_header(warning);
+        }
+    }
     response.add_header(feature_digest_header(&feature_digest));
     if let Some(reason) = skip_reason {
         response.add_header(Header::from_bytes("X-TokenFold-Skip-Reason", reason).unwrap());
@@ -2234,6 +2324,20 @@ enum ResponseMode {
     AnthropicClientUsage { saved: u64, allow_stream: bool },
 }
 
+fn context_error_headers(headers: &ureq::http::HeaderMap) -> bool {
+    let mut types = headers.get_all("content-type").iter();
+    types
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+        && types.next().is_none()
+        && !headers
+            .get_all("content-encoding")
+            .iter()
+            .any(|value| value.to_str().map_or(true, has_content_coding))
+}
+
 fn build_upstream_response(
     response: ureq::http::Response<ureq::Body>,
     report: Option<&CompressionReport>,
@@ -2241,14 +2345,17 @@ fn build_upstream_response(
     spec: MeasurementSpec,
     sink: EventSink,
     mode: ResponseMode,
+    probe: Option<crate::context_limit::Probe>,
 ) -> (u16, Response<BodyReader>) {
     let (parts, body) = response.into_parts();
     let content_length = body
         .content_length()
         .and_then(|len| usize::try_from(len).ok());
+    let body =
+        crate::context_limit::observe(crate::upstream::body_reader(body), content_length, probe);
     build_response_from_reader(
         parts,
-        (crate::upstream::body_reader(body), content_length),
+        (body, content_length),
         report,
         request_id,
         spec,
@@ -2844,6 +2951,34 @@ mod response_tests {
     }
 
     #[test]
+    fn context_limit_learning_isolates_selected_upstream_path_and_rejects_ambiguous_headers() {
+        let original: Uri = "https://one.invalid/a/v1/messages".parse().unwrap();
+        let auth = Header::from_bytes("Authorization", "Bearer fixture-principal").unwrap();
+        let key = context_limit_key(std::slice::from_ref(&auth), &original, "fixture", false);
+        assert!(key.is_some());
+        for other in [
+            "https://two.invalid/a/v1/messages",
+            "https://one.invalid/b/v1/messages",
+            "https://one.invalid/a/v1/messages?backend=other",
+        ] {
+            assert_ne!(
+                key,
+                context_limit_key(
+                    std::slice::from_ref(&auth),
+                    &other.parse().unwrap(),
+                    "fixture",
+                    false
+                ),
+            );
+        }
+        let beta = Header::from_bytes("Anthropic-Beta", "context-1m-2025-08-07").unwrap();
+        assert!(
+            context_limit_key(&[auth, beta.clone(), beta], &original, "fixture", false).is_none()
+        );
+        assert!(context_limit_key(&[], &original, "fixture", false).is_none());
+    }
+
+    #[test]
     fn automatic_lineage_scopes_count_peer_and_rejects_ambiguous_identifiers() {
         let body = br#"{"model":"fixture","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"toolu_0123456789abcdef"}]}]}"#;
         let format = Some(AdapterFormat::AnthropicMessages);
@@ -2965,6 +3100,7 @@ mod response_tests {
                 stream: None,
             };
             let config = ProxyConfig {
+                context_limits: crate::context_limit::Limits::default(),
                 identity: ProxyIdentity::new(
                     env!("CARGO_PKG_VERSION"),
                     Preset::Balanced,
@@ -3157,6 +3293,7 @@ mod response_tests {
             MeasurementSpec::new("tc-large-test"),
             terminal_sink(None),
             ResponseMode::Standard,
+            None,
         );
         assert_eq!(status, 429);
         assert_eq!(response.data_length(), Some(bytes.len()));
