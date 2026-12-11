@@ -184,6 +184,8 @@ jobs:
       matrix:
         os: [macos-15, macos-15-intel, ubuntu-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_TEST_DEBUG: ${{ startsWith(matrix.os, 'macos-') && 'line-tables-only' || 'full' }}
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable

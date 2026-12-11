@@ -104,7 +104,15 @@ test("existing CI jobs exercise the Alpha 1 Rust packages on all three operating
   const macAndLinux = job("golden-cross-platform");
   assert.match(macAndLinux, /strategy:\s+fail-fast: false/);
   assert.match(macAndLinux, /os: \[macos-15, macos-15-intel, ubuntu-latest\]/);
+  assert.match(macAndLinux, /run: cargo test --workspace --locked -- golden/);
+  assert.match(macAndLinux, /run: cargo test -p tokenfold-core --locked --features hf-tokenizer --test model_tokenizers -j 1/);
   assert.ok(macAndLinux.includes(`if: runner.os == 'macOS'\n        run: ${alpha}`));
+});
+
+test("only macOS golden jobs emit line-table-only test debug info", () => {
+  const golden = job("golden-cross-platform");
+  assert.ok(golden.includes("\n    env:\n      CARGO_PROFILE_TEST_DEBUG: ${{ startsWith(matrix.os, 'macos-') && 'line-tables-only' || 'full' }}\n"));
+  assert.equal((workflow.match(/CARGO_PROFILE_TEST_DEBUG:/g) ?? []).length, 1);
 });
 
 test("Linux SDK wheels use pinned manylinux tooling without the release-archive installer", () => {
