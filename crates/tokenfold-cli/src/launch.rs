@@ -131,8 +131,16 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
                 ));
             }
             check_codex_args(&args.forwarded)?;
-            // Keep the inbound /v1 route recognizable to the proxy and the built-in provider ID unchanged.
-            argv.extend(["-c".into(), format!("openai_base_url=\"{local}/v1\"")]);
+            // `exec` resolves its own overrides. Do not rely on the parent parser to inherit them.
+            if let Some(command) = codex_exec_prefix(&args.forwarded) {
+                argv.push(command.into());
+            }
+            argv.extend([
+                "-c".into(),
+                "model_provider=\"openai\"".into(),
+                "-c".into(),
+                format!("openai_base_url=\"{local}/v1\""),
+            ]);
         }
     }
     if !args.dry_run {
@@ -239,15 +247,60 @@ fn claude_model(model: &str, one_million: bool) -> Result<String, TokenFoldError
     })
 }
 
+fn codex_exec_prefix(args: &[OsString]) -> Option<&str> {
+    args.first()?
+        .to_str()
+        .filter(|arg| matches!(*arg, "exec" | "e"))
+}
+
 fn check_codex_args(forwarded: &[OsString]) -> Result<(), TokenFoldError> {
     const WEBSOCKET: &str =
         "this Codex setup requires the WebSocket relay, which is not available yet";
     const OVERRIDE: &str = "Codex routing overrides cannot be combined with launch; the built-in OpenAI route is managed by Tokenfold";
-    let mut args = forwarded.iter();
+    let exec = codex_exec_prefix(forwarded).is_some();
+    let mut args = forwarded.iter().peekable();
     while let Some(arg) = args.next() {
         let Some(arg) = arg.to_str() else { continue };
         if arg == "--" {
             break;
+        }
+        if matches!(
+            arg,
+            "-C" | "--cd" | "-m" | "--model" | "-s" | "--sandbox" | "--add-dir"
+        ) && args
+            .peek()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| !value.starts_with('-'))
+        {
+            args.next();
+            continue;
+        }
+        if !exec && matches!(arg, "exec" | "e") {
+            return Err(invalid("put Codex exec or e first after Tokenfold's --"));
+        }
+        if (!exec
+            && matches!(
+                arg,
+                "remote-control"
+                    | "app-server"
+                    | "exec-server"
+                    | "mcp-server"
+                    | "cloud"
+                    | "cloud-tasks"
+                    | "app"
+            ))
+            || ["--remote", "--remote-auth-token-env", "--psp"]
+                .iter()
+                .any(|flag| {
+                    arg == *flag
+                        || arg
+                            .strip_prefix(flag)
+                            .is_some_and(|tail| tail.starts_with('='))
+                })
+        {
+            return Err(invalid(
+                "Codex remote and server modes are not supported by Tokenfold launch",
+            ));
         }
         if arg == "--oss"
             || ["--profile", "--local-provider"].iter().any(|flag| {
@@ -287,6 +340,7 @@ fn check_codex_args(forwarded: &[OsString]) -> Result<(), TokenFoldError> {
             .parse::<toml::Table>()
             .map_err(|_| invalid("Codex --config has an invalid key"))?;
         if path.contains_key("experimental_realtime_ws_base_url")
+            || path.contains_key("experimental_realtime_webrtc_call_base_url")
             || path
                 .get("features")
                 .and_then(toml::Value::as_table)
@@ -302,6 +356,7 @@ fn check_codex_args(forwarded: &[OsString]) -> Result<(), TokenFoldError> {
             "model_providers",
             "chatgpt_base_url",
             "forced_login_method",
+            "gateway",
             "profile",
             "profiles",
             "features",

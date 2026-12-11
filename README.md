@@ -198,7 +198,10 @@ it counts other arguments without printing them. It writes no files, reads no
 agent credentials, and shows port `0` as the OS-assigned port placeholder unless
 `TOKENFOLD_PORT` is set. Claude's existing `ENABLE_TOOL_SEARCH` wins over the
 launcher flag. The Codex preview shows the built-in OpenAI API route, not a
-custom provider or a ChatGPT sign-in route. Live Codex routing is not available yet.
+custom provider or a ChatGPT sign-in route. Put `exec` or `e` immediately after
+Tokenfold's `--` to preview the matching subcommand overrides. Use Codex's own
+`--` before a literal prompt that resembles a CLI option. Live Codex launcher
+routing is not available yet.
 
 Claude live launch requires the native `claude` executable on `PATH` and
 `tokenfold-proxy` beside `tokenfold` or on `PATH` when starting a new proxy.

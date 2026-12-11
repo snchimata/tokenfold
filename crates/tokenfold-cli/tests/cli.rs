@@ -142,10 +142,60 @@ fn launch_codex_previews_the_builtin_provider_and_refuses_websocket_requirements
     assert_eq!(plan["env"], serde_json::json!({}));
     assert_eq!(
         plan["argv"],
-        serde_json::json!(["-c", "openai_base_url=\"http://127.0.0.1:8123/v1\""])
+        serde_json::json!([
+            "-c",
+            "model_provider=\"openai\"",
+            "-c",
+            "openai_base_url=\"http://127.0.0.1:8123/v1\""
+        ])
     );
     assert_eq!(plan["forwarded_arg_count"], 4);
     assert_eq!(plan["files"], serde_json::json!([]));
+
+    let directory_named_like_a_command = run(
+        &[
+            "launch",
+            "codex",
+            "--dry-run",
+            "--",
+            "--cd",
+            "cloud",
+            "resume",
+            "--last",
+        ],
+        "8123",
+    );
+    assert!(directory_named_like_a_command.status.success());
+
+    for command in ["exec", "e"] {
+        let output = run(
+            &[
+                "launch",
+                "codex",
+                "--dry-run",
+                "--",
+                command,
+                "--json",
+                "--",
+                "private_prompt_canary",
+            ],
+            "8123",
+        );
+        assert!(output.status.success(), "{output:?}");
+        let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            plan["argv"],
+            serde_json::json!([
+                command,
+                "-c",
+                "model_provider=\"openai\"",
+                "-c",
+                "openai_base_url=\"http://127.0.0.1:8123/v1\""
+            ])
+        );
+        assert_eq!(plan["forwarded_arg_count"], 4);
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("private_prompt_canary"));
+    }
 
     for (args, port, message) in [
         (
@@ -182,6 +232,49 @@ fn launch_codex_previews_the_builtin_provider_and_refuses_websocket_requirements
             ][..],
             "8123",
             "override",
+        ),
+        (
+            &[
+                "launch",
+                "codex",
+                "--dry-run",
+                "--",
+                "resume",
+                "--remote=unix://private_canary",
+            ][..],
+            "8123",
+            "remote",
+        ),
+        (
+            &["launch", "codex", "--dry-run", "--", "cloud-tasks"][..],
+            "8123",
+            "remote",
+        ),
+        (
+            &[
+                "launch",
+                "codex",
+                "--dry-run",
+                "--",
+                "exec",
+                "--psp=private_canary",
+            ][..],
+            "8123",
+            "remote",
+        ),
+        (
+            &[
+                "launch",
+                "codex",
+                "--dry-run",
+                "--",
+                "--model",
+                "gpt-5.4",
+                "exec",
+                "--json",
+            ][..],
+            "8123",
+            "first",
         ),
         (
             &["launch", "codex", "--dry-run"][..],

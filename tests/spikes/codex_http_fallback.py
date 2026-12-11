@@ -16,13 +16,14 @@ from claude_compaction_loopback import provider_only
 
 ANSWER = "tokenfold-offline-ok"
 FIXTURE_KEY = "tokenfold-fixture-only"
+PROMPTS = ["Reply to fixture first-note-37; use no tools.", "Reply to fixture resume-note-42; use no tools."]
 
 
-def response_events(model):
+def response_events(model, turn):
     text = {"type": "output_text", "text": ANSWER, "annotations": []}
-    item = {"id": "msg_fixture", "type": "message", "role": "assistant", "status": "completed", "content": [text]}
+    item = {"id": f"msg_fixture_{turn}", "type": "message", "role": "assistant", "status": "completed", "content": [text]}
     response = {
-        "id": "resp_fixture", "object": "response", "created_at": 1, "model": model,
+        "id": f"resp_fixture_{turn}", "object": "response", "created_at": 1, "model": model,
         "status": "completed", "output": [item], "usage": {
             "input_tokens": 10, "output_tokens": 5, "total_tokens": 15,
             "input_tokens_details": {"cached_tokens": 0}, "output_tokens_details": {"reasoning_tokens": 0},
@@ -40,6 +41,8 @@ def response_events(model):
 
 def probe(codex, tokenfold):
     events = []
+    received_prompts = []
+    thread_ids = []
 
     class Fixture(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -76,13 +79,15 @@ def probe(codex, tokenfold):
             if not 0 < size <= 1024 * 1024:
                 self.reply(400)
                 return
-            model = json.loads(self.rfile.read(size))["model"]
+            body = json.loads(self.rfile.read(size))
+            texts = (part.get("text") for item in body["input"] if item.get("role") == "user"
+                     for part in item.get("content", []) if part.get("type") == "input_text")
+            received_prompts.append(tuple(PROMPTS.index(text) for text in texts if text in PROMPTS))
             events.append("responses")
-            self.reply(200, b"".join(response_events(model)), "text/event-stream")
+            self.reply(200, b"".join(response_events(body["model"], len(received_prompts))), "text/event-stream")
 
     with (tempfile.TemporaryDirectory(prefix="tokenfold-codex-") as temp,
-          ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server,
-          tempfile.TemporaryFile(mode="w+", encoding="utf8") as proxy_log):
+          ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server):
         base = f"http://127.0.0.1:{server.server_port}"
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
@@ -94,41 +99,74 @@ def probe(codex, tokenfold):
                 "HOME": temp, "USERPROFILE": temp, "APPDATA": temp, "LOCALAPPDATA": temp,
                 "CODEX_HOME": str(Path(temp) / "codex"), "TOKENFOLD_DATA_DIR": str(Path(temp) / "tokenfold"),
                 "HTTP_PROXY": base, "HTTPS_PROXY": base, "ALL_PROXY": base, "NO_PROXY": "127.0.0.1,localhost",
-                "OPENAI_API_KEY": FIXTURE_KEY, "CODEX_API_KEY": FIXTURE_KEY,
+                "CODEX_API_KEY": FIXTURE_KEY,
                 "TOKENFOLD_PROXY_NO_ENV_PROXY": "true", "TOKENFOLD_ANALYTICS_ENABLED": "false",
             })
-            ingress = provider_only(tokenfold, temp, env, base, stderr=proxy_log) if tokenfold else nullcontext(base)
-            with ingress as endpoint:
-                # Place the routing override on exec itself; the parent-level -c can be discarded.
-                command = [
-                    str(codex), "exec", "-c", f'openai_base_url="{endpoint}/v1"',
-                    "--ignore-user-config", "--skip-git-repo-check", "--ephemeral", "--json",
-                    "--model", "gpt-5.4", "--disable", "apps",
-                    "--sandbox", "read-only", "-c", 'model_provider="openai"',
-                    "-c", "analytics.enabled=false", "-c", "check_for_update_on_startup=false",
-                    "-c", 'web_search="disabled"', "Reply with the fixture answer; use no tools.",
-                ]
-                try:
-                    result = subprocess.run(command, cwd=temp, env=env, stdin=subprocess.DEVNULL,
-                                            timeout=25, capture_output=True, text=True, encoding="utf8")
-                except subprocess.TimeoutExpired as error:
-                    raise AssertionError(f"Codex probe timed out: {events}, {error.stdout!r}, {error.stderr!r}") from None
-            if tokenfold:
-                proxy_log.seek(0)
-                assert any(line.startswith("GET /v1/responses -> 426 ") for line in proxy_log), "Codex did not negotiate a local 426"
+            # Use a conflicting, local-only config to check the managed route wins.
+            (Path(temp) / "codex/config.toml").write_text(
+                f'model_provider = "unused_fixture"\nopenai_base_url = "{base}/must-not-use"\n'
+                '[model_providers.unused_fixture]\n'
+                f'name = "Unused fixture"\nbase_url = "{base}/must-not-use"\nwire_api = "responses"\n',
+                encoding="utf8",
+            )
+            common = [
+                "--skip-git-repo-check", "--json", "--model", "gpt-5.4", "--disable", "apps",
+                "--sandbox", "read-only", "-c", "analytics.enabled=false", "-c", "check_for_update_on_startup=false",
+                "-c", 'web_search="disabled"',
+            ]
+            for i, prompt in enumerate(PROMPTS):
+                before_events, before_prompts = len(events), len(received_prompts)
+                forwarded = ["e" if i else "exec", *common, *(["resume", "--last"] if i else []), prompt]
+                with tempfile.TemporaryFile(mode="w+", encoding="utf8") as proxy_log:
+                    ingress = provider_only(tokenfold, temp, env, base, stderr=proxy_log) if tokenfold else nullcontext(base)
+                    with ingress as endpoint:
+                        if tokenfold:
+                            preview = subprocess.check_output([
+                                str(tokenfold), "launch", "codex", "--dry-run", "--stateless", "--upstream", base,
+                                "--", *forwarded,
+                            ], cwd=temp, env={**env, "TOKENFOLD_PORT": endpoint.rsplit(":", 1)[1]}, text=True, timeout=5)
+                            route = json.loads(preview)["argv"]
+                            assert route[0] == forwarded[0], route
+                        else:
+                            route = [forwarded[0], "-c", 'model_provider="openai"', "-c", f'openai_base_url="{endpoint}/v1"']
+                        try:
+                            result = subprocess.run([str(codex), *route, *forwarded[1:]], cwd=temp, env=env,
+                                                    stdin=subprocess.DEVNULL, timeout=25, capture_output=True,
+                                                    text=True, encoding="utf8")
+                        except subprocess.TimeoutExpired as error:
+                            raise AssertionError(f"Codex probe timed out: {events}, {error.stdout!r}, {error.stderr!r}") from None
+                    if tokenfold:
+                        proxy_log.seek(0)
+                        assert any(line.startswith("GET /v1/responses -> 426 ") for line in proxy_log), "Codex did not negotiate a local 426"
+                assert result.returncode == 0, f"exit {result.returncode}: {result.stdout[-2500:]}\n{result.stderr[-2500:]}\n{events}"
+                assert ANSWER in result.stdout and '"type":"turn.completed"' in result.stdout, result.stdout[-2500:]
+                assert tuple(range(i + 1)) in received_prompts[before_prompts:], received_prompts
+                transport = [event for event in events[before_events:] if event in {"websocket", "responses"}]
+                assert transport and transport[0] == ("responses" if tokenfold else "websocket"), transport
+                assert transport[-1] == "responses", transport
+                rows = [json.loads(line) for line in result.stdout.splitlines()]
+                thread_ids.append(next(row["thread_id"] for row in rows if row["type"] == "thread.started"))
+            for rollout in (Path(temp) / "codex/sessions").rglob("rollout-*.jsonl"):
+                with rollout.open(encoding="utf8") as stream:
+                    record = json.loads(stream.readline())
+                if record.get("type") == "session_meta" and record["payload"].get("id") == thread_ids[0]:
+                    assert record["payload"]["model_provider"] == "openai", "the session changed provider identity"
+                    break
+            else:
+                raise AssertionError("the native Codex session was not recorded")
         finally:
             server.shutdown()
             worker.join()
-    assert result.returncode == 0, f"exit {result.returncode}: {result.stdout[-2500:]}\n{result.stderr[-2500:]}\n{events}"
-    assert ANSWER in result.stdout and '"type":"turn.completed"' in result.stdout, result.stdout[-2500:]
+    assert len(thread_ids) == 2 and thread_ids[0] == thread_ids[1], "did not resume the original thread"
     transport = [event for event in events if event in {"websocket", "responses"}]
     assert transport and transport[-1] == "responses", transport
+    assert "denied_post" not in events, events
     if tokenfold:
         assert "websocket" not in transport, transport
     else:
         assert transport[0] == "websocket", transport
     print(json.dumps({"provider": "openai", "proxy": bool(tokenfold), "upstream": transport,
-                      "blocked_other_connects": events.count("denied_connect"), "completed": True}))
+                      "blocked_other_connects": events.count("denied_connect"), "resumed": True, "completed": True}))
 
 
 if __name__ == "__main__":
