@@ -88,6 +88,13 @@ test("the fixed 2 MB JSON benchmark only adds work to the existing main benchmar
   assert.equal((workflow.match(/--c10 42/g) ?? []).length, 1);
 });
 
+test("the C24 planner latency profile runs only in the main benchmark lane", () => {
+  const bench = job("bench-smoke");
+  assert.match(bench, /^    if: github\.event_name == 'push'$/m);
+  assert.match(bench, /- name: C24 exact 10k prose planner\n +if: \$\{\{ !cancelled\(\) \}\}\n +run: cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c24/);
+  assert.equal((workflow.match(/--c24/g) ?? []).length, 1);
+});
+
 test("required test, platform, binding, safety and fidelity lanes remain", () => {
   for (const id of ["contextdoctor", "lint", "test", "windows-smoke", "sdk-artifacts", "node-api", "coverage", "golden-cross-platform", "security", "bench-smoke", "fidelity-smoke", "eval-harness"]) job(id);
   assert.match(job("lint"), /cargo fmt --all --check/);

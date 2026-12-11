@@ -209,6 +209,7 @@ struct Thresholds {
     thresholds: ThresholdValues,
     seeded_smoke: SmokeConfig,
     c10: C10Config,
+    c24: C24Config,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -217,6 +218,14 @@ struct C10Config {
     samples: usize,
     p95_ms: f64,
     max_peak_live_ratio: usize,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct C24Config {
+    input_chars: usize,
+    samples: usize,
+    selection_p95_ms: f64,
+    with_count_p95_ms: f64,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -474,6 +483,113 @@ fn run_deadline_probe() {
     );
 }
 
+fn run_c24(config: C24Config) {
+    use tokenfold_core::transforms::text_select;
+
+    let estimator = configured_estimator();
+    assert!(
+        estimator.info().is_exact,
+        "C24 requires the pinned tokenizer"
+    );
+    assert!(config.samples > 0, "C24 needs at least one timed sample");
+    let mut passed = true;
+    let mut cases = Vec::new();
+    for (language, intro, filler, answer, ending, query) in [
+        (
+            "english",
+            "Introduction.\r\n",
+            "Warehouse staff sort envelopes by destination. The afternoon shift logs the weather.\r\n",
+            "The escalation port is 4821.\r\n",
+            "Closing notes.\r\n",
+            "What is the escalation port?",
+        ),
+        (
+            "cjk",
+            "導言。\r\n",
+            "港口有許多貨船。下午的工作人員整理文件。物流部門記錄當地天氣。\r\n",
+            "工單的重試延遲為七秒。\r\n",
+            "完結。\r\n",
+            "工單重試延遲多久？",
+        ),
+    ] {
+        let fixed = intro.chars().count() + answer.chars().count() + ending.chars().count();
+        let available = config
+            .input_chars
+            .checked_sub(fixed)
+            .expect("C24 fixture fits");
+        let filler_chars = filler.chars().count();
+        let repeats = available / filler_chars;
+        let input = format!(
+            "{intro}{}{answer}{}{}{ending}",
+            filler.repeat(repeats / 2),
+            filler.repeat(repeats - repeats / 2),
+            " ".repeat(available % filler_chars),
+        );
+        assert_eq!(input.chars().count(), config.input_chars);
+        let budget = input.len() * 3 / 10;
+        let mut select_ms = Vec::with_capacity(config.samples);
+        let mut count_ms = Vec::with_capacity(config.samples);
+        let mut counted = None;
+        for i in 0..(config.samples + 3) {
+            let start = Instant::now();
+            let spans = text_select::select(&input, query, budget).expect("visible selection");
+            let selection = start.elapsed().as_secs_f64() * 1000.0;
+            let visible: String = spans
+                .into_iter()
+                .filter(|span| span.keep)
+                .map(|span| &input[span.range])
+                .collect();
+            let tokens = estimator.count_bytes(visible.as_bytes());
+            let with_count = start.elapsed().as_secs_f64() * 1000.0;
+            assert!(visible.len() <= budget && visible.contains(answer));
+            assert!(visible.starts_with(intro) && visible.ends_with(ending));
+            let output = (tokens, hex_sha256(visible.as_bytes()));
+            if let Some(previous) = &counted {
+                assert_eq!(&output, previous, "C24 selection must not drift");
+            }
+            counted = Some(output);
+            if i >= 3 {
+                select_ms.push(selection);
+                count_ms.push(with_count);
+            }
+        }
+        select_ms.sort_by(f64::total_cmp);
+        count_ms.sort_by(f64::total_cmp);
+        let p95 = (config.samples * 95).div_ceil(100) - 1;
+        passed &=
+            select_ms[p95] < config.selection_p95_ms && count_ms[p95] < config.with_count_p95_ms;
+        let (visible_tokens, visible_sha256) = counted.expect("C24 completed samples");
+        cases.push(json!({
+            "language": language,
+            "input_bytes": input.len(),
+            "input_sha256": hex_sha256(input.as_bytes()),
+            "visible_budget_bytes": budget,
+            "visible_tokens": visible_tokens,
+            "visible_sha256": visible_sha256,
+            "selection_p95_ms": select_ms[p95],
+            "selection_and_count_p95_ms": count_ms[p95],
+        }));
+    }
+    println!(
+        "{}",
+        json!({
+            "schema_version": "1.0",
+            "profile": "c24",
+            "input_chars": config.input_chars,
+            "samples": config.samples,
+            "estimator": estimator.info(),
+            "selection_p95_limit_ms": config.selection_p95_ms,
+            "selection_and_count_p95_limit_ms": config.with_count_p95_ms,
+            "cases": cases,
+            "passed": passed,
+        })
+    );
+    if !passed {
+        eprintln!("C24 did not meet both planner latency targets");
+        std::process::exit(1);
+    }
+}
+
 fn main() {
     let thresholds = load_thresholds();
     let args: Vec<_> = std::env::args()
@@ -483,6 +599,10 @@ fn main() {
     if !args.is_empty() {
         if args.as_slice() == ["--deadline-probe"] {
             run_deadline_probe();
+            return;
+        }
+        if args.as_slice() == ["--c24"] {
+            run_c24(thresholds.c24);
             return;
         }
         if let [flag, seed] = args.as_slice()
@@ -497,7 +617,7 @@ fn main() {
                 return;
             }
         }
-        eprintln!("usage: compression_bench [--seed <n> | --c10 <n> | --deadline-probe]");
+        eprintln!("usage: compression_bench [--seed <n> | --c10 <n> | --c24 | --deadline-probe]");
         std::process::exit(2);
     }
 

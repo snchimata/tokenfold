@@ -76,23 +76,34 @@ fn tokenize(text: &str) -> Vec<String> {
 }
 
 fn tokenize_prose(text: &str) -> Vec<String> {
-    if text.is_ascii() {
-        return tokenize(text);
-    }
     let mut terms = Vec::new();
+    visit_prose_terms(text, |term| terms.push(term.to_owned()));
+    terms
+}
+
+fn visit_prose_terms(text: &str, mut visit: impl FnMut(&str)) {
+    if text.is_ascii() {
+        let lower = text.to_ascii_lowercase();
+        lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|term| !term.is_empty())
+            .for_each(visit);
+        return;
+    }
     let mut word = String::new();
-    let mut previous = None;
+    let mut cjk = [0_u8; 8];
+    let mut previous: Option<char> = None;
     for character in text.chars() {
         if is_cjk(character) {
             if !word.is_empty() {
-                terms.push(std::mem::take(&mut word));
+                visit(&word);
+                word.clear();
             }
-            terms.push(character.to_string());
+            visit(character.encode_utf8(&mut cjk));
             if let Some(prior) = previous {
-                let mut pair = String::with_capacity(8);
-                pair.push(prior);
-                pair.push(character);
-                terms.push(pair);
+                let first = prior.encode_utf8(&mut cjk).len();
+                let second = character.encode_utf8(&mut cjk[first..]).len();
+                visit(std::str::from_utf8(&cjk[..first + second]).expect("encoded UTF-8 pair"));
             }
             previous = Some(character);
         } else {
@@ -100,14 +111,14 @@ fn tokenize_prose(text: &str) -> Vec<String> {
             if character.is_alphanumeric() {
                 word.extend(character.to_lowercase());
             } else if !word.is_empty() {
-                terms.push(std::mem::take(&mut word));
+                visit(&word);
+                word.clear();
             }
         }
     }
     if !word.is_empty() {
-        terms.push(word);
+        visit(&word);
     }
-    terms
 }
 
 fn is_cjk(character: char) -> bool {
@@ -118,6 +129,76 @@ fn is_cjk(character: char) -> bool {
             | 0x20000..=0x2fa1f | 0x30000..=0x323af
             | 0x1100..=0x11ff | 0x3130..=0x318f | 0xac00..=0xd7a3
     )
+}
+
+fn inverse_document_frequency(docs: f64, df: f64) -> f64 {
+    ((docs - df + 0.5) / (df + 0.5) + 1.0).ln()
+}
+
+fn bm25_weight(tf: usize, idf: f64, norm_len: f64) -> f64 {
+    let tf = tf as f64;
+    let denominator = tf + K1 * (1.0 - B + B * norm_len);
+    idf * (tf * (K1 + 1.0)) / denominator
+}
+
+/// Score borrowed spans without indexing unqueried terms or copying retrieval text.
+pub(crate) fn score_prose<'a>(
+    texts: impl ExactSizeIterator<Item = &'a str>,
+    query: &str,
+) -> Vec<f64> {
+    let terms = tokenize_prose(query);
+    if terms.is_empty() || texts.len() == 0 {
+        return Vec::new();
+    }
+    let mut indexes = HashMap::new();
+    let order: Vec<_> = terms
+        .iter()
+        .map(|term| {
+            let next = indexes.len();
+            *indexes.entry(term.as_str()).or_insert(next)
+        })
+        .collect();
+    let mut document_freq = vec![0_usize; indexes.len()];
+    let mut documents = Vec::with_capacity(texts.len());
+    let mut total_len = 0_usize;
+    for text in texts {
+        let mut term_freq = HashMap::<usize, usize>::new();
+        let mut len = 0_usize;
+        visit_prose_terms(text, |term| {
+            len += 1;
+            if let Some(&index) = indexes.get(term) {
+                *term_freq.entry(index).or_default() += 1;
+            }
+        });
+        for &index in term_freq.keys() {
+            document_freq[index] += 1;
+        }
+        total_len += len;
+        documents.push((len, term_freq));
+    }
+    let doc_count = documents.len() as f64;
+    let average = total_len as f64 / doc_count;
+    let idfs: Vec<_> = document_freq
+        .into_iter()
+        .map(|df| inverse_document_frequency(doc_count, df as f64))
+        .collect();
+    documents
+        .into_iter()
+        .map(|(len, term_freq)| {
+            if term_freq.is_empty() {
+                return 0.0;
+            }
+            let norm_len = len as f64 / average;
+            // Keep the original query order and repeated terms for exact ranking parity.
+            order.iter().fold(0.0, |acc, index| {
+                if let Some(&tf) = term_freq.get(index) {
+                    acc + bm25_weight(tf, idfs[*index], norm_len)
+                } else {
+                    acc
+                }
+            })
+        })
+        .collect()
 }
 
 impl Bm25Index {
@@ -223,15 +304,13 @@ impl Bm25Index {
                         Some(&df) if df > 0 => df as f64,
                         _ => return acc,
                     };
-                    let idf = ((doc_count - df + 0.5) / (df + 0.5) + 1.0).ln();
-                    let tf = tf as f64;
+                    let idf = inverse_document_frequency(doc_count, df);
                     let norm_len = if self.avg_doc_length > 0.0 {
                         doc_len / self.avg_doc_length
                     } else {
                         0.0
                     };
-                    let denominator = tf + K1 * (1.0 - B + B * norm_len);
-                    acc + idf * (tf * (K1 + 1.0)) / denominator
+                    acc + bm25_weight(tf, idf, norm_len)
                 })
             })
             .collect()
@@ -241,6 +320,52 @@ impl Bm25Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prose_tokenization_keeps_mixed_words_and_adjacent_cjk_pairs() {
+        assert_eq!(
+            tokenize_prose("AbC 𠀀𠀁漢。ｶﾅ 한국 café Σ"),
+            [
+                "abc", "𠀀", "𠀁", "𠀀𠀁", "漢", "𠀁漢", "ｶ", "ﾅ", "ｶﾅ", "한", "국", "한국",
+                "café", "σ"
+            ],
+        );
+    }
+
+    #[test]
+    fn score_only_prose_matches_indexed_bm25_bit_for_bit() {
+        let texts = [
+            "# Escalation",
+            "歐洲工單的重試延遲為七秒。",
+            "Escalation port 4821. café 𠀀𠀁漢 한국。",
+            "",
+            "eScAlAtIoN port 4821. café 𠀀𠀁漢 한국。",
+            "A paragraph without relevant tokens.",
+        ];
+        let chunks: Vec<_> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| Chunk {
+                id: i.to_string(),
+                text: (*text).into(),
+            })
+            .collect();
+        let index = Bm25Index::build_for_prose(&chunks);
+        for query in [
+            "ESCALATION escalation 4821",
+            "工單重試遲工單",
+            "𠀀𠀁漢 한국 CAFÉ",
+            "absent",
+            "🦀",
+        ] {
+            let bits = |scores: Vec<f64>| scores.into_iter().map(f64::to_bits).collect::<Vec<_>>();
+            assert_eq!(
+                bits(score_prose(texts.into_iter(), query)),
+                bits(index.scores(query)),
+                "{query}"
+            );
+        }
+    }
 
     /// Six chunks, each about a clearly distinct topic, using vocabulary that is
     /// characteristic of that topic and largely disjoint from the others.

@@ -27,3 +27,10 @@ input_bytes = 2000000
 samples = 21
 p95_ms = 300.0
 max_peak_live_ratio = 10
+
+[c24]
+# W3 planner latency, excluding provider wire encoding and store publication.
+input_chars = 10000
+samples = 21
+selection_p95_ms = 1.0
+with_count_p95_ms = 2.0

@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use crate::relevance::{Bm25Index, Chunk};
+use crate::relevance::score_prose;
 use crate::retrieval_store::{
     TEXT_FRAME_KEY, contains_inline_marker_checked, hex_sha256, is_safe_path_component,
 };
@@ -136,15 +136,7 @@ pub(crate) fn select_units(
         .map(|span| span.range.len())
         .sum::<usize>();
     let mut remaining = budget.checked_sub(protected)?;
-    let chunks: Vec<_> = spans
-        .iter()
-        .enumerate()
-        .map(|(index, span)| Chunk {
-            id: index.to_string(),
-            text: text[span.range.clone()].to_owned(),
-        })
-        .collect();
-    let scores = Bm25Index::build_for_prose(&chunks).scores(query);
+    let scores = score_prose(spans.iter().map(|span| &text[span.range.clone()]), query);
     if !scores.iter().any(|&score| score > 0.0) {
         return None;
     }

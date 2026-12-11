@@ -259,6 +259,9 @@ jobs:
       - name: C10 exact 2 MB JSON qualification
         if: ${{ !cancelled() }}
         run: cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c10 42
+      - name: C24 exact 10k prose planner
+        if: ${{ !cancelled() }}
+        run: cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c24
 
   # CI gate policy: advisory on merge; deterministic-bootstrap scorer (no live LLM judge
   # / API key needed yet — see eval/tasks/FIXTURES.md), so this can safely run on every PR too.

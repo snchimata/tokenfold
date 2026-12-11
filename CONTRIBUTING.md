@@ -56,6 +56,14 @@ exact token accounting changes, p95 exceeds 300 ms, or peak live allocation
 seeded smoke and the legacy performance regression check. Run the same profile
 on the designated CI runner before recording release qualification.
 
+For deterministic prose selection (C24), run
+`cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c24`.
+The profile uses fixed 10,000-character English and CJK inputs. It verifies the
+planted answer and retained edges at a 30% visible byte budget, then reports p95
+for selection and selection plus one pinned exact count of the concatenated
+kept text. The limits are under 1 ms and 2 ms, respectively. This checks the
+planner and its count pass, not the full provider request or held-out QA.
+
 ## Cutting a release
 
 Release commits go through a PR like everything else.
