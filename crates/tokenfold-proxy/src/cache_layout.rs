@@ -134,7 +134,7 @@ fn system_has_iso_date(system: &Value, expired: &dyn Fn() -> bool) -> bool {
 
 fn has_iso_date(text: &str, expired: &dyn Fn() -> bool) -> bool {
     let bytes = text.as_bytes();
-    let identifier_byte = |b: &u8| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-');
+    let identifier_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
     let number = |digits: &[u8]| {
         digits.iter().try_fold(0_u16, |n, &b| {
             b.is_ascii_digit().then(|| n * 10 + u16::from(b - b'0'))
@@ -144,14 +144,7 @@ fn has_iso_date(text: &str, expired: &dyn Fn() -> bool) -> bool {
         if start.is_multiple_of(256) && expired() {
             return false;
         }
-        if date[4] != b'-'
-            || date[7] != b'-'
-            || start
-                .checked_sub(1)
-                .and_then(|prev| bytes.get(prev))
-                .is_some_and(identifier_byte)
-            || bytes.get(start + 10).is_some_and(identifier_byte)
-        {
+        if date[4] != b'-' || date[7] != b'-' {
             continue;
         }
         let (Some(year), Some(month), Some(day)) =
@@ -170,7 +163,16 @@ fn has_iso_date(text: &str, expired: &dyn Fn() -> bool) -> bool {
             1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
             _ => continue,
         };
-        if (1..=last).contains(&day) {
+        if (1..=last).contains(&day)
+            && !text
+                .get(..start)
+                .and_then(|prefix| prefix.chars().next_back())
+                .is_some_and(identifier_char)
+            && !text
+                .get(start + 10..)
+                .and_then(|suffix| suffix.chars().next())
+                .is_some_and(identifier_char)
+        {
             return !expired();
         }
     }
@@ -261,7 +263,11 @@ mod tests {
     #[test]
     fn system_date_diagnostic_requires_a_complete_bounded_iso_date() {
         const DRIFT: (&str, &str) = ("Anthropic cache prefix drift", "system_prompt_date");
-        for text in ["Today: 2026-12-11.", "Préface (2024-02-29)"] {
+        for text in [
+            "Today: 2026-12-11.",
+            "Préface (2024-02-29)",
+            "今日：2026-12-11。",
+        ] {
             assert_eq!(diagnostic(&json!({"system":text}), &|| false), Some(DRIFT));
         }
         for text in [
@@ -273,6 +279,8 @@ mod tests {
             "2025-02-29",
             "build2026-12-11x",
             "release-2026-12-11",
+            "é2026-12-11",
+            "2026-12-11年末",
             "2026-12-111",
         ] {
             assert_eq!(
@@ -301,6 +309,17 @@ mod tests {
             None
         );
         assert_eq!(diagnostic(&json!({"system":"2026-12-11"}), &|| true), None);
+    }
+
+    #[test]
+    fn system_date_scan_stops_when_the_deadline_expires_inside_a_text_block() {
+        let text = format!("{}2026-12-11", " ".repeat(1024));
+        let polls = Cell::new(0);
+        assert!(!has_iso_date(&text, &|| {
+            polls.set(polls.get() + 1);
+            polls.get() >= 3
+        }));
+        assert_eq!(polls.get(), 3);
     }
 
     #[test]
