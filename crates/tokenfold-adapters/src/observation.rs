@@ -192,6 +192,8 @@ struct UnitReceipts {
     passthrough: Vec<tokenfold_core::report::PassthroughMedia>,
 }
 
+type RecompressionScope<'a> = Option<(&'a crate::recompression_cache::RecompressionCache, &'a str)>;
+
 enum UnitEdit {
     Lossless(&'static str),
     Pruned(Fidelity),
@@ -1909,6 +1911,11 @@ fn observe_since(
                 .map(str::to_owned),
         );
     }
+    let recompression = session.and_then(|(ledger, id)| {
+        let scope = ledger.recompression_scope(id)?;
+        let domain = recompression_domain(&lossless, &scope, estimator)?;
+        Some((&ledger.recompression_cache, domain))
+    });
     let mut candidate = build_candidate(
         format,
         payload,
@@ -1916,7 +1923,14 @@ fn observe_since(
         (&lossless, role_policy.as_ref()),
         start,
         expired,
-        (estimator, receipts, sdk.as_deref_mut()),
+        (
+            estimator,
+            receipts,
+            sdk.as_deref_mut(),
+            recompression
+                .as_ref()
+                .map(|(cache, domain)| (*cache, domain.as_str())),
+        ),
     );
     // Preserve tool-batch atomicity without suppressing independent, opted-in
     // role text when a tool candidate loses. Reuse the same deadline.
@@ -1940,7 +1954,7 @@ fn observe_since(
             (&lossless, role_policy.as_ref()),
             start,
             expired,
-            (estimator, receipts, None),
+            (estimator, receipts, None, None),
         );
     }
     match candidate {
@@ -2743,10 +2757,11 @@ fn build_candidate(
     policies: (&CompressionPolicy, Option<&CompressionPolicy>),
     start: Instant,
     expired: impl Fn() -> bool,
-    (estimator, receipts, mut sdk): (
+    (estimator, receipts, mut sdk, recompression): (
         &dyn TokenEstimator,
         &mut UnitReceipts,
         Option<&mut SdkTools<'_>>,
+        RecompressionScope<'_>,
     ),
 ) -> Result<VerifiedCandidate, String> {
     let mut candidate = Vec::with_capacity(payload.len());
@@ -2785,7 +2800,7 @@ fn build_candidate(
             &expired,
             &mut candidate,
             &mut role_replacements,
-            estimator,
+            (estimator, recompression),
         );
         if let Some(unit_start) = unit_start
             && !result.as_ref().is_err_and(|reason| reason == "deadline")
@@ -2876,7 +2891,7 @@ fn splice_unit(
     expired: impl Fn() -> bool,
     candidate: &mut Vec<u8>,
     role_replacements: &mut Vec<String>,
-    estimator: &dyn TokenEstimator,
+    (estimator, recompression): (&dyn TokenEstimator, RecompressionScope<'_>),
 ) -> Result<UnitEdit, String> {
     let wire = item.wire.as_bytes();
     if item.role == "tool" && item.tool.is_some_and(is_retrieve_name) {
@@ -3056,16 +3071,53 @@ fn splice_unit(
     let policy = role_policy
         .filter(|_| item.role != "tool")
         .unwrap_or(compression);
-    let replacement =
-        compress_result(item.content, format, policy, start, estimator)?.filter(|replacement| {
-            proves_text_replacement(
+    let proof = |replacement: &str| {
+        replacement.len() < item.content.len()
+            && proves_text_replacement(
                 item.content,
                 replacement,
                 format,
                 policy.representation,
                 policy.deadline_ms.map(|_| &expired as &dyn Fn() -> bool),
             )
+    };
+    let cache = recompression
+        .filter(|_| {
+            item.role == "tool"
+                && item.content.len() <= crate::recompression_cache::MAX_UNIT_BYTES
+                && !expired()
+                && !redaction::contains_secret(item.content.as_bytes())
+        })
+        .map(|(cache, domain)| {
+            let key = hex_sha256(
+                format!(
+                    "{domain}:{}:{}",
+                    pipeline::format_label(format),
+                    hex_sha256(item.content.as_bytes())
+                )
+                .as_bytes(),
+            );
+            (cache, key)
         });
+    let hit = cache
+        .as_ref()
+        .and_then(|(cache, key)| cache.get(key))
+        .filter(|replacement| {
+            !redaction::contains_secret(replacement.as_bytes()) && proof(replacement)
+        });
+    let replacement = if hit.is_some() {
+        hit
+    } else {
+        let replacement = compress_result(item.content, format, policy, start, estimator)?
+            .filter(|replacement| proof(replacement));
+        if let (Some((cache, key)), Some(replacement)) = (cache, &replacement)
+            && !expired()
+            && !redaction::contains_secret(replacement.as_bytes())
+        {
+            cache.insert(key, replacement.clone(), policy.deadline_ms.is_none());
+        }
+        replacement
+    };
     if expired() {
         return Err("deadline".into());
     }
@@ -3088,6 +3140,37 @@ fn splice_unit(
         (InputFormat::Json, _) => "json_roundtrip",
         _ => "text_roundtrip",
     }))
+}
+
+fn recompression_domain(
+    policy: &CompressionPolicy,
+    session_scope: &str,
+    estimator: &dyn TokenEstimator,
+) -> Option<String> {
+    if !matches!(
+        policy.fidelity,
+        Some(Fidelity::Lossless | Fidelity::Reversible)
+    ) || policy.is_preview()
+        || policy.pruning.is_some()
+        || policy.lossy.is_some()
+        || policy.store_originals
+        || policy.target_tokens.is_some()
+    {
+        return None;
+    }
+    let features = tokenfold_core::features::snapshot(policy);
+    if features.settings.protects_matching_rows == Some(true) {
+        return None;
+    }
+    let key = serde_json::to_vec(&(
+        "lossless-unit-cache:1",
+        env!("CARGO_PKG_VERSION"),
+        session_scope,
+        features.feature_digest,
+        estimator.info(),
+    ))
+    .ok()?;
+    Some(hex_sha256(&key))
 }
 
 fn prune_tool_result(
@@ -3344,7 +3427,7 @@ mod tests {
             },
             &mut output,
             &mut Vec::new(),
-            &ByteHeuristicEstimator,
+            (&ByteHeuristicEstimator, None),
         );
         assert_eq!(result.err().as_deref(), Some("deadline"));
         assert!(output.is_empty());
@@ -3395,7 +3478,12 @@ mod tests {
                     checks.set(checks.get() + 1);
                     checks.get() >= cutoff
                 },
-                (&ByteHeuristicEstimator, &mut UnitReceipts::default(), None),
+                (
+                    &ByteHeuristicEstimator,
+                    &mut UnitReceipts::default(),
+                    None,
+                    None,
+                ),
             );
             assert_eq!(result.err().as_deref(), Some("deadline"), "{role}");
             assert!((cutoff..=cutoff + 3).contains(&checks.get()), "{role}");
@@ -4969,6 +5057,56 @@ mod tests {
     }
 
     // --- the trusted session contract ------------------------------------------
+
+    #[test]
+    fn recompression_cache_reuses_only_the_same_sessions_verified_unit() {
+        let payload = serde_json::to_vec(&chat_with_results(vec![shrinkable_result()])).unwrap();
+        let ledger = SessionLedger::new(Duration::from_secs(300), 8);
+        let policy = CompressionPolicy::builder()
+            .fidelity(Fidelity::Lossless)
+            .build()
+            .unwrap();
+        let run = |session| {
+            compress_observations_in_session(
+                AdapterFormat::OpenAiChat,
+                &payload,
+                &enabled(),
+                &policy,
+                Some((&ledger, Some(session))),
+            )
+            .unwrap()
+        };
+        let first = run("session-one");
+        assert!(first.disposition.is_compressed());
+        assert_eq!(ledger.recompression_cache.hits(), 0);
+        let replay = run("session-one");
+        assert_eq!(replay.bytes, first.bytes);
+        assert_eq!(ledger.recompression_cache.hits(), 1);
+        assert_eq!(run("session-two").bytes, first.bytes);
+        assert_eq!(ledger.recompression_cache.hits(), 1);
+        for policy in [
+            CompressionPolicy::builder()
+                .fidelity(Fidelity::Lossless)
+                .preview(true)
+                .build()
+                .unwrap(),
+            CompressionPolicy::builder()
+                .fidelity(Fidelity::Lossless)
+                .disable("json_field_fold")
+                .build()
+                .unwrap(),
+        ] {
+            compress_observations_in_session(
+                AdapterFormat::OpenAiChat,
+                &payload,
+                &enabled(),
+                &policy,
+                Some((&ledger, Some("session-one"))),
+            )
+            .unwrap();
+            assert_eq!(ledger.recompression_cache.hits(), 1);
+        }
+    }
 
     #[test]
     fn a_committed_observation_is_not_folded_a_second_time() {

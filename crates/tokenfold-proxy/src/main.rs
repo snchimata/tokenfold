@@ -150,6 +150,15 @@ fn main() {
         }
         None => SessionLedger::new(session_ttl, cli.observation_max_sessions),
     };
+    let sessions = match cli.observation_cache_dir {
+        Some(directory) => sessions
+            .with_recompression_cache_dir(&directory)
+            .unwrap_or_else(|_| {
+                eprintln!("error: could not open the private observation cache directory");
+                std::process::exit(5)
+            }),
+        None => sessions,
+    };
     let mut analytics =
         AnalyticsSettings::load_host(cli.config.as_deref()).unwrap_or_else(|error| {
             eprintln!("error: invalid trusted [analytics] settings");

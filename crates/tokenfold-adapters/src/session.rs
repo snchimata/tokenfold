@@ -169,6 +169,7 @@ pub struct SessionLedger {
     max_sessions: usize,
     state: Mutex<State>,
     persistence: Option<Persistence>,
+    pub(crate) recompression_cache: crate::recompression_cache::RecompressionCache,
 }
 
 impl SessionLedger {
@@ -183,6 +184,7 @@ impl SessionLedger {
             max_sessions,
             state: Mutex::new(State::default()),
             persistence: None,
+            recompression_cache: crate::recompression_cache::RecompressionCache::new(ttl),
         }
     }
 
@@ -199,7 +201,24 @@ impl SessionLedger {
             max_sessions,
             state: Mutex::new(state),
             persistence: Some(persistence),
+            recompression_cache: crate::recompression_cache::RecompressionCache::new(ttl),
         })
+    }
+
+    /// Opt in to a private on-disk cache of lossless unit results. It is not the ledger.
+    pub fn with_recompression_cache_dir(
+        mut self,
+        directory: &std::path::Path,
+    ) -> std::io::Result<Self> {
+        self.recompression_cache = self.recompression_cache.with_disk(directory)?;
+        Ok(self)
+    }
+
+    pub(crate) fn recompression_scope(&self, id: Option<&str>) -> Option<String> {
+        if self.ttl.is_zero() || self.max_sessions == 0 {
+            return None;
+        }
+        session_key(id)
     }
 
     /// The trust level for `session_id`, sweeping expired sessions first.

@@ -27,6 +27,7 @@ pub mod dedup;
 pub mod fit_request;
 pub mod manifest;
 pub mod observation;
+mod recompression_cache;
 #[doc(hidden)]
 pub mod sdk;
 pub mod select;

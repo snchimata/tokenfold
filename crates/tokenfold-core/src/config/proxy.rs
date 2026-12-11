@@ -152,6 +152,9 @@ pub struct ProxyArgs {
     /// Persist observation fingerprints across restarts. Host-owned, exclusively locked file.
     #[arg(long)]
     pub observation_ledger_path: Option<PathBuf>,
+    /// Opt in to a private directory for bounded lossless result-cache snapshots.
+    #[arg(long)]
+    pub observation_cache_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -289,6 +292,7 @@ impl ResolvedProxyArgs {
                 "observation_ledger_path",
                 a.observation_ledger_path.is_some(),
             ),
+            ("observation_cache_dir", a.observation_cache_dir.is_some()),
         ] {
             view.insert(
                 id.into(),
@@ -482,6 +486,7 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
         (
             args.stateless
                 && (args.observation_ledger_path.is_some()
+                    || args.observation_cache_dir.is_some()
                     || args.retrieval_store_path.is_some()
                     || args
                         .retrieval_backend

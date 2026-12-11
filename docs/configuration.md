@@ -706,7 +706,7 @@ remain even when no process holds it.
 
 `--stateless` skips the run file and analytics ledger and uses in-memory
 retrieval and observation state. It cannot be combined with a persistent
-store, an observation ledger path, or reversible forwarding. Use it when
+store, an observation ledger path, an observation cache directory, or reversible forwarding. Use it when
 there is no writable absolute data root or the proxy must not publish state.
 
 ### Observe mode
@@ -937,6 +937,23 @@ can still compress.
 Set the same options with `cache_mode` and `envelope_minify` in trusted
 `[proxy]` settings, or use `TOKENFOLD_PROXY_CACHE_MODE` and
 `TOKENFOLD_PROXY_ENVELOPE_MINIFY`.
+
+#### Recompression result cache
+
+Stable sessions can reuse a previously verified lossless tool-result edit.
+The cache is scoped to the session, exact input unit, compressor policy and
+versions, and estimator. A hit still has to pass the round-trip check and the
+current envelope budget. It does not replay requests or reuse reversible
+retrieval references. Preview calls do not read or write this cache.
+
+The in-memory cache holds up to 64 results for at most five minutes or the
+configured session TTL, whichever is shorter. The input and result must each
+fit within 16 KiB. For restart reuse, set `--observation-cache-dir` (trusted
+`[proxy].observation_cache_dir`, or `TOKENFOLD_PROXY_OBSERVATION_CACHE_DIR`) to a
+dedicated private directory. The disk snapshot contains compressed tool-result
+text, not entire requests; it can still contain sensitive data. Recognized
+secrets are excluded. Timed requests perform no cache file I/O. Expired entries
+cannot be reused, but expiration is not secure erasure of an old snapshot.
 
 ### Anthropic cache layout diagnostics
 
