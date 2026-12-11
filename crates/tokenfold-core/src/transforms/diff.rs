@@ -212,7 +212,7 @@ fn keep_context<'a>(text: &str, spans: impl Iterator<Item = &'a mut SelectionSpa
     }
 }
 
-fn hunk_counts(line: &str) -> Option<(usize, usize)> {
+pub(crate) fn hunk_counts(line: &str) -> Option<(usize, usize)> {
     fn number(text: &str) -> Option<usize> {
         if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
             return None;
