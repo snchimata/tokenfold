@@ -1448,6 +1448,52 @@ fn reversible_provider_logs_preserve_diagnostics_and_the_user_wire() {
 }
 
 #[test]
+fn reversible_provider_terminal_cleanup_preserves_diagnostics_and_the_envelope() {
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold-provider-terminal-{}",
+        std::process::id()
+    ));
+    let store = json!({"namespace":"sdk","data_dir":root});
+    let noise = (0..24).map(|i| format!(
+        "\x1b]2;building dispatch platform component package number {i}\x07\x1b[?25l\x1b[?25h\r\n"
+    )).collect::<String>();
+    let error = "error: inventory database unavailable\r\n";
+    let original = format!("   Compiling dispatch v1.2.3\r\n{noise}{error}test result: FAILED");
+    for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
+        .into_iter()
+        .zip(&FIXTURES)
+    {
+        let catalog = retrieve_catalog(protocol);
+        let body = |text: &str| {
+            catalog_prefix(
+                &fixture.render("queue-1", "queue-1", &fixture.wire(text)),
+                &catalog,
+            )
+        };
+        let mut call = reversible_wire(protocol, &body(&original), &store);
+        call["options"]["compressors"] = json!(["terminal_cleanup"]);
+        let reply = native_wire(&call);
+        assert_eq!(reply["changed"], true, "{protocol}: {reply}");
+        let response = reply["output"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(response).unwrap();
+        let marked = parsed.pointer(fixture.unit_path).unwrap().as_str().unwrap();
+        assert!(
+            marked.contains("$tf_ref") && marked.contains("inventory database unavailable"),
+            "{protocol}"
+        );
+        assert_eq!(response, body(marked));
+        let restored =
+            tokenfold_core::sdk::restore_json(&json!({"text":marked,"store":store}).to_string())
+                .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&restored).unwrap()["output"],
+            original
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn reversible_provider_diff_preserves_the_envelope_and_exact_patch() {
     let root = std::env::temp_dir().join(format!(
         "tokenfold-provider-diff-select-{}",

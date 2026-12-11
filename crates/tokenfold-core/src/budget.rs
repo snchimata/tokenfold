@@ -362,6 +362,19 @@ impl CompressionPolicy {
     }
 
     #[doc(hidden)]
+    pub fn terminal_cleanup_enabled(&self) -> bool {
+        let id = crate::transforms::terminal::ID;
+        self.enable.iter().any(|value| value == id)
+            && !self.disabled.iter().any(|value| value == id)
+    }
+
+    #[doc(hidden)]
+    pub fn terminal_elision_enabled(&self) -> bool {
+        self.terminal_cleanup_enabled()
+            && self.reversible_selection_enabled(crate::transforms::terminal::ID)
+    }
+
+    #[doc(hidden)]
     pub fn diff_selection_enabled(&self) -> bool {
         self.reversible_selection_enabled(crate::transforms::diff::SELECT_ID)
     }

@@ -3265,6 +3265,30 @@ fn golden_native_stanza_runs_decode_automatically_and_disable_as_a_group() {
 }
 
 #[test]
+fn golden_terminal_cleanup_restores_shell_output() {
+    let row = "\x1b]2;inventory dispatch worker status monitor\x1b\\\x1b[1;38:2:4:8:16mInventory ready\x1b[0m\r\n";
+    let source = row.repeat(16);
+    let options = [
+        "compress",
+        "--format",
+        "command",
+        "--enable",
+        "terminal_cleanup",
+        "--compressors",
+        "terminal_cleanup",
+        "--fidelity",
+        "lossless",
+    ];
+    let folded = run_stdin(&options, source.as_bytes());
+    assert!(folded.status.success());
+    assert!(folded.stdout.starts_with(b"__tf_nativefold1__\n"));
+    assert!(!folded.stdout.contains(&0x1b));
+    let restored = run_stdin(&["decode"], &folded.stdout);
+    assert!(restored.status.success());
+    assert_eq!(restored.stdout, source.as_bytes());
+}
+
+#[test]
 fn golden_reversible_generic_json_cli_offloads_only_admitted_strings() {
     use serde_json::{Value, json};
     use tokenfold_core::retrieval_store::{

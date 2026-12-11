@@ -53,6 +53,14 @@ bytes, including line endings. In the CLI, opt in with `--enable <id>` and
 recover with `tokenfold decode`. SDK `disable=["native_folds"]` or CLI
 `--disable native_folds` disables all four, including `search_fold`.
 
+For shell output, use `format="build_log"` and
+`compressors=["terminal_cleanup"]` (CLI: `--format command --enable terminal_cleanup`).
+Complete color, title, hyperlink, and supported mode controls are stored in an
+escaped dictionary rather than emitted as active terminal controls. Restore
+recovers the exact source. Reversible preparation with an authorized store
+can also replace runs of dense control-only lines with references. Visible
+lines remain inline; unsupported or unfinished controls are not rewritten.
+
 Lossless CLI, MCP and local HTTP calls that explicitly declare
 `openai_json` or `anthropic_json` use the same tool-result rules as SDK
 provider preparation. They still apply mandatory local redaction and report

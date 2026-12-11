@@ -1,6 +1,7 @@
-//! Exact native folds for path listings and runs of whole lines or stanzas.
+//! Shared exact text frame for path listings, runs, and terminal presentation controls.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +39,7 @@ pub(crate) fn fold_checked(
         return Some(input.into());
     }
     match kind {
+        TransformId::TerminalCleanup => fold_controls(input, &expired),
         TransformId::PathFold => fold_paths(input, &expired),
         TransformId::LineRuns => fold_runs(input, input.split_inclusive('\n'), &expired),
         TransformId::StanzaRuns => {
@@ -66,6 +68,46 @@ pub(crate) fn fold_checked(
         }
         _ => unreachable!("not a native text fold"),
     }
+}
+
+fn fold_controls(input: &str, expired: &impl Fn() -> bool) -> Option<String> {
+    if !input.contains('\x1b') {
+        return Some(input.into());
+    }
+    let mut parts = Vec::new();
+    let mut dictionary = Vec::new();
+    let mut indices = HashMap::new();
+    let mut pending: Option<Range<usize>> = None;
+    let mut flush = |range: Range<usize>, to: usize| {
+        let index = intern(&input[range.clone()], &mut dictionary, &mut indices);
+        parts.push(Part::Prefix(index, &input[range.end..to]));
+    };
+    let mut first = None;
+    if super::terminal::visit_controls(input, expired, |span| {
+        first.get_or_insert(span.start);
+        if let Some(previous) = pending.take() {
+            if previous.end == span.start {
+                pending = Some(previous.start..span.end);
+                return;
+            }
+            flush(previous, span.start);
+        }
+        pending = Some(span);
+    })
+    .is_none()
+    {
+        return (!expired()).then(|| input.into());
+    }
+    if let Some(last) = pending {
+        flush(last, input.len());
+    }
+    if dictionary.len() == parts.len() {
+        return Some(input.into());
+    }
+    if let Some(start) = first.filter(|&start| start != 0) {
+        parts.insert(0, Part::Literal(&input[..start]));
+    }
+    encode(input, dictionary, parts, expired)
 }
 
 fn fold_paths(input: &str, expired: &impl Fn() -> bool) -> Option<String> {

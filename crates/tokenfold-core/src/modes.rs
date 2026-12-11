@@ -47,6 +47,7 @@ pub enum TransformId {
     PathFold,
     StanzaRuns,
     LineRuns,
+    TerminalCleanup,
     LogFieldFold,
     LogCompaction,
     DiffCompaction,
@@ -63,6 +64,7 @@ impl TransformId {
             TransformId::PathFold => "path_fold",
             TransformId::StanzaRuns => "stanza_runs",
             TransformId::LineRuns => "line_runs",
+            TransformId::TerminalCleanup => crate::transforms::terminal::ID,
             TransformId::LogFieldFold => "log_field_fold",
             TransformId::LogCompaction => "log_compaction",
             TransformId::DiffCompaction => "diff_compaction",
@@ -284,6 +286,12 @@ pub static ALL_ENTRIES: &[ModeEntry] = &[
     },
     ModeEntry {
         transform_id: TransformId::LineRuns,
+        ..NATIVE_TEXT_FOLD
+    },
+    ModeEntry {
+        transform_id: TransformId::TerminalCleanup,
+        version: crate::transforms::terminal::VERSION,
+        applicable_formats: &[InputFormat::CommandOutput],
         ..NATIVE_TEXT_FOLD
     },
     // log_field_fold (v0.4): reversible columnar fold of TEMPLATED log lines — the log-line

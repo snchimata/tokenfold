@@ -151,6 +151,7 @@ pub enum EvidenceProducer {
     LogSelect,
     RecordSelect,
     SearchSelect,
+    TerminalCleanup,
     TextSelect,
 }
 
@@ -172,6 +173,7 @@ impl EvidenceProducer {
                 super::record_select::TRANSFORM_VERSION,
             ),
             Self::SearchSelect => (super::search::SELECT_ID, super::search::SELECT_VERSION),
+            Self::TerminalCleanup => (super::terminal::ID, super::terminal::VERSION),
             Self::TextSelect => (
                 super::text_select::TRANSFORM_ID,
                 super::text_select::TRANSFORM_VERSION,

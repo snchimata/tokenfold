@@ -821,6 +821,83 @@ fn native_lossless_folds_restore_path_lines_and_stanzas_with_one_disable_switch(
 }
 
 #[test]
+fn terminal_cleanup_folds_complete_controls_and_restores_exact_bytes() {
+    use serde_json::json;
+
+    let title = "\x1b]2;Inventory dispatch monitor and queue identifier\x07";
+    let hyperlink = "\x1b]8;;https://example.invalid/runbooks/inventory-staging\x1b\\";
+    let original = (0..12)
+        .map(|id| format!("{title}\x1b[?25l\x1b[1;38:2:2:4:8m{hyperlink}worker 東京 {id}\x1b]8;;\x1b\\\x1b[0m\x1b[?25h\r\n"))
+        .collect::<String>();
+    let mut call = json!({"input":{"kind":"text","text":original},
+        "options":{"format":"build_log","fidelity":"lossless","compressors":["terminal_cleanup"]}});
+    let decision = prepare_wire(&call);
+    let frame = decision["output"].as_str().unwrap();
+    assert_eq!(decision["changed"], true, "{decision}");
+    assert!(!frame.contains('\x1b'));
+    assert!(frame.contains("worker 東京 11"));
+    assert_eq!(restore_wire(json!({"text":frame}))["output"], original);
+    call["options"]["disable"] = json!(["terminal_cleanup"]);
+    assert_eq!(prepare_wire(&call)["output"], original);
+    call["options"]["disable"] = json!([]);
+    for control in [
+        "\x1b[2J",
+        "\x1b]52;c;YQ==\x07",
+        "\x1b]8;;unfinished",
+        "\x1b]2;ambiguous title\u{009c}visible text\x07",
+        "\x1b[31",
+    ] {
+        let ambiguous = format!("{original}{control}");
+        call["input"]["text"] = json!(ambiguous);
+        assert_eq!(prepare_wire(&call)["output"], ambiguous);
+    }
+}
+
+#[test]
+fn reversible_terminal_cleanup_elides_dense_decoration_not_diagnostics() {
+    use serde_json::{Value, json};
+
+    let root = std::env::temp_dir().join(format!("tokenfold-terminal-{}", std::process::id()));
+    let store = json!({"namespace":"sdk","data_dir":root});
+    let noise = (0..24)
+        .map(|id| format!("\x1b]2;dispatch console progress step {id}, checking a different package\x07\x1b[?25l\x1b[?25h\r\n"))
+        .collect::<String>();
+    let diagnostic = "\x1b[31mERROR: inventory database unreachable\x1b[0m\r\n";
+    let original = format!(
+        "Inventory verification starts\r\n{noise}{diagnostic}Inventory verification failed"
+    );
+    let mut call = json!({"input":{"kind":"text","text":original},"store":store,
+        "options":{"format":"build_log","fidelity":"reversible","compressors":["terminal_cleanup"]}});
+    call["options"]["disable"] = json!(["terminal_cleanup"]);
+    assert_eq!(prepare_wire(&call)["output"], original);
+    assert!(!root.exists());
+    call["options"]["disable"] = json!([]);
+    let decision = prepare_wire(&call);
+    assert_eq!(decision["changed"], true, "{decision}");
+    let frame = decision["output"].as_str().unwrap();
+    let parsed: Value = serde_json::from_str(frame).unwrap();
+    let parts = parsed["$tf_text_v1"].as_array().unwrap();
+    assert_eq!(
+        parts
+            .iter()
+            .filter(|part| part.get("$tf_ref").is_some())
+            .count(),
+        1
+    );
+    assert!(
+        parts
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|part| part.contains(diagnostic))
+    );
+    assert_eq!(
+        restore_wire(json!({"text":frame,"store":store}))["output"],
+        original
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn reversible_sdk_record_selection_keeps_whole_records_and_one_marker_per_run() {
     use serde_json::{Value, json};
 

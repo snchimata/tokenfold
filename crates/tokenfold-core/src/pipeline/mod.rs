@@ -1120,6 +1120,7 @@ fn apply_transforms(
             || policy.record_selection_enabled()
             || policy.search_selection_enabled()
             || policy.log_selection_enabled()
+            || policy.terminal_elision_enabled()
             || policy.diff_selection_enabled())
         && matches!(input.format, InputFormat::PlainText | InputFormat::CommandOutput | InputFormat::GitDiff)
         // Originals must reconstruct the byte stream the caller supplied, not an earlier rewrite.
@@ -1152,7 +1153,22 @@ fn apply_transforms(
             (count < current_tokens).then_some((plan, count, strategy))
         };
         let kind = crate::router::detect(&input.bytes);
-        if input.format == InputFormat::GitDiff && policy.diff_selection_enabled() {
+        let terminal =
+            if input.format == InputFormat::CommandOutput && policy.terminal_elision_enabled() {
+                transforms::terminal::plan_elision(
+                    text,
+                    structured_budget,
+                    &policy.retrieval_namespace,
+                    policy.pruning_max_items,
+                    || deadline.expired(),
+                )
+                .and_then(&admit)
+            } else {
+                None
+            };
+        if terminal.is_some() {
+            terminal
+        } else if input.format == InputFormat::GitDiff && policy.diff_selection_enabled() {
             transforms::diff::plan_selection(
                 text,
                 structured_budget,
@@ -1761,7 +1777,10 @@ fn apply_single_transform(
                 .map(String::into_bytes)
                 .ok_or_else(|| "compression deadline reached".into())
         }
-        id @ (TransformId::PathFold | TransformId::StanzaRuns | TransformId::LineRuns) => {
+        id @ (TransformId::PathFold
+        | TransformId::StanzaRuns
+        | TransformId::LineRuns
+        | TransformId::TerminalCleanup) => {
             let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
             transforms::runs::fold_checked(text, id, || deadline.expired())
                 .map(String::into_bytes)
@@ -2391,7 +2410,8 @@ fn validate_safety(
         TransformId::SearchFold
         | TransformId::PathFold
         | TransformId::StanzaRuns
-        | TransformId::LineRuns => {
+        | TransformId::LineRuns
+        | TransformId::TerminalCleanup => {
             if !std::str::from_utf8(after).is_ok_and(|frame| {
                 crate::codec::text_roundtrip_checked(before, frame, || deadline.expired())
             }) {

@@ -354,6 +354,7 @@ fn prepare_policy(
                     id.as_str(),
                     crate::transforms::log_select::TRANSFORM_ID
                         | crate::transforms::diff::SELECT_ID
+                        | crate::transforms::terminal::ID
                 )
             })
         });
@@ -386,8 +387,9 @@ fn prepare_policy(
     if let Some(allowed) = &options.compressors {
         builder = builder.restrict_compressors(allowed).map_err(bad_option)?;
         for id in allowed.iter().filter(|id| {
-            id.as_str() != crate::transforms::search::TRANSFORM_ID
-                && crate::modes::is_native_fold_id(id)
+            id.as_str() == crate::transforms::terminal::ID
+                || (id.as_str() != crate::transforms::search::TRANSFORM_ID
+                    && crate::modes::is_native_fold_id(id))
         }) {
             builder = builder.enable(id);
         }
@@ -740,6 +742,7 @@ fn prepare(
             || working.record_selection_enabled()
             || working.search_selection_enabled()
             || working.log_selection_enabled()
+            || working.terminal_elision_enabled()
             || working.diff_selection_enabled()
             || working.large_string_offload_enabled()
         {

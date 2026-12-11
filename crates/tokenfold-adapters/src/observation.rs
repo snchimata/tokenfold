@@ -1758,10 +1758,11 @@ fn observe_since(
     let frozen = compression.role_policy.frozen_prefix_messages;
     let guard_numbers = sdk.as_ref().is_some_and(|sdk| sdk.guard_numbers);
     let allow_tool_prose = sdk.as_ref().is_some_and(|sdk| sdk.prose.is_some());
-    let allow_tool_logs = sdk
-        .as_ref()
-        .and_then(|sdk| sdk.pruning)
-        .is_some_and(CompressionPolicy::log_selection_enabled);
+    let allow_tool_logs = sdk.is_some() && compression.terminal_cleanup_enabled()
+        || sdk
+            .as_ref()
+            .and_then(|sdk| sdk.pruning)
+            .is_some_and(CompressionPolicy::log_selection_enabled);
     let allow_tool_diffs = sdk
         .as_ref()
         .and_then(|sdk| sdk.pruning)
@@ -3033,7 +3034,9 @@ fn splice_unit(
         let pruning = match item.format {
             InputFormat::Json => sdk.pruning,
             InputFormat::PlainText => sdk.prose,
-            InputFormat::CommandOutput => sdk.pruning.filter(|p| p.log_selection_enabled()),
+            InputFormat::CommandOutput => sdk
+                .pruning
+                .filter(|p| p.log_selection_enabled() || p.terminal_elision_enabled()),
             InputFormat::GitDiff => sdk.pruning.filter(|p| p.diff_selection_enabled()),
             _ => None,
         };

@@ -17,6 +17,7 @@ pub(crate) mod runs;
 pub mod schema;
 pub mod search;
 mod signals;
+pub(crate) mod terminal;
 pub mod text_select;
 
 pub use crate::modes::TransformId;
