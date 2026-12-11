@@ -1014,7 +1014,9 @@ but does not weaken HTTPS checks.
 ### Forwarding size limits
 
 `--max-body-bytes` is the admission limit (100 MiB by default). The proxy
-rejects requests above it with HTTP 413. `--max-compress-bytes` instead limits
+rejects requests above it with HTTP 413. A custom admission limit disables
+automatic launcher reuse, so a launch cannot silently inherit a different
+limit from a running proxy. `--max-compress-bytes` instead limits
 inspection and compression of bodies admitted for forwarding. It defaults to
 256 KiB (262,144 bytes). Over that cap, the proxy sends the body byte-for-byte
 unchanged, without compression-path parsing, redaction, or local storage.

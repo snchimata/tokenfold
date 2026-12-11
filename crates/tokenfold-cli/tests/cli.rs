@@ -632,6 +632,8 @@ fn launch_reuse_checks(
         "response_timeout_secs = 5",
         "stream_timeout_secs = 6",
         "retry_max_attempts = 1",
+        "max_body_bytes = 67108864",
+        "max_body_bytes = 134217728",
     ]
     .map(|setting| {
         std::fs::write(&config, format!("[proxy]\n{setting}\n")).unwrap();

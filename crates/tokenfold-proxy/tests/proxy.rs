@@ -2699,6 +2699,8 @@ fn custom_transport_or_lifetime_proxies_do_not_offer_launcher_reuse() {
         ["--upstream-pool-max-idle", "0"],
         ["--upstream-pool-max-idle-per-host", "1"],
         ["--retry-max-attempts", "1"],
+        ["--max-body-bytes", "67108864"],
+        ["--max-body-bytes", "134217728"],
         ["--http-proxy", "http://127.0.0.1:1"],
         ["--log-file", attempt_log.to_str().unwrap()],
     ] {

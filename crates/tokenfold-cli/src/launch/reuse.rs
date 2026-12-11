@@ -28,6 +28,7 @@ pub(super) fn find(port: u16, upstream: &str, options: &[OsString]) -> Option<So
         || args.observe
         || args.http_proxy.is_some()
         || args.no_env_proxy
+        || !args.uses_default_body_limit()
         || !args.uses_default_upstream_transport()
         || ureq::Proxy::try_from_env().is_some_and(|proxy| ambient_proxy_applies(upstream, &proxy))
         || args.cache_mode != "stable"

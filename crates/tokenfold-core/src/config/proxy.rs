@@ -12,6 +12,7 @@ use crate::{Preset, Representation};
 
 /// Conservative forwarding limit from the Windows loopback tool-schema pilot.
 pub const DEFAULT_MAX_COMPRESS_BYTES: usize = 256 * 1024;
+const DEFAULT_MAX_BODY_BYTES: usize = 100 * 1024 * 1024;
 pub const DEFAULT_UPSTREAM_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_UPSTREAM_POOL_MAX_IDLE: u16 = 10;
 pub const DEFAULT_UPSTREAM_POOL_MAX_IDLE_PER_HOST: u16 = 3;
@@ -76,7 +77,7 @@ pub struct ProxyArgs {
     #[arg(long)]
     pub allow_unauthenticated_bind: bool,
     /// Reject request bodies larger than this many bytes.
-    #[arg(long, default_value_t = 100 * 1024 * 1024)]
+    #[arg(long, default_value_t = DEFAULT_MAX_BODY_BYTES)]
     pub max_body_bytes: usize,
     /// Forward larger admitted bodies unchanged without attempting compression.
     #[arg(long, default_value_t = DEFAULT_MAX_COMPRESS_BYTES)]
@@ -210,6 +211,11 @@ pub struct ResolvedProxyArgs {
 }
 
 impl ProxyArgs {
+    /// Reuse cannot substitute a different inbound admission limit.
+    pub fn uses_default_body_limit(&self) -> bool {
+        self.max_body_bytes == DEFAULT_MAX_BODY_BYTES
+    }
+
     pub fn worker_count(&self) -> usize {
         self.workers.map(usize::from).unwrap_or_else(|| {
             std::thread::available_parallelism()

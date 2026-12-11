@@ -195,6 +195,7 @@ fn main() {
     }
     let workers = cli.worker_count();
     let queue_capacity = cli.effective_queue_capacity();
+    let default_body_limit = cli.uses_default_body_limit();
     let default_upstream_transport = cli.uses_default_upstream_transport();
     let session_ttl = Duration::from_secs(cli.observation_session_ttl_secs);
     let sessions = match cli.observation_ledger_path {
@@ -284,6 +285,7 @@ fn main() {
         && !ambient_egress
         && cli.cache_mode == "stable"
         && cli.fidelity == "lossless"
+        && default_body_limit
         && default_upstream_transport
         && (default_uses_tls || direct_loopback);
     let tool_policy = host_policy.tool_policy().unwrap_or_else(|error| {
