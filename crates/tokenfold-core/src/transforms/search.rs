@@ -3,19 +3,19 @@
 use std::collections::HashMap;
 
 use crate::TokenFoldError;
-use crate::relevance::{Bm25Index, Chunk};
+use crate::relevance::score_prose;
 use crate::transforms::json_prune::EvidenceProducer;
 use crate::transforms::text_select::{
-    ReversibleTextPlan, SelectionSpan, coalesce_spans, plan_with,
+    ReversibleTextPlan, SelectionSpan, coalesce_spans, plan_with_checked,
 };
 
 pub const TRANSFORM_ID: &str = "search_fold";
 pub const TRANSFORM_VERSION: &str = "1.0.0";
 pub const SELECT_ID: &str = "search_select";
-pub const SELECT_VERSION: &str = "1.0.0";
+pub const SELECT_VERSION: &str = "1.1.0";
 pub(crate) const HEADER: &str = "__tf_searchfold1__\n";
 const MAX_KEPT_PER_PATH: usize = 8;
-const MAX_KEPT: usize = 64;
+const MAX_KEPT: usize = 30;
 
 pub(crate) fn plan_selection(
     text: &str,
@@ -25,16 +25,22 @@ pub(crate) fn plan_selection(
     max_items: Option<usize>,
     expired: impl Fn() -> bool,
 ) -> Option<ReversibleTextPlan> {
-    if text.len() > crate::sdk::MAX_RESTORE_BYTES || text.contains('\0') || expired() {
+    let exact_query = query.trim();
+    if exact_query.is_empty()
+        || text.len() > crate::sdk::MAX_RESTORE_BYTES
+        || text.contains('\0')
+        || expired()
+    {
         return None;
     }
     let limit = max_items.unwrap_or(MAX_KEPT).min(MAX_KEPT);
-    plan_with(
+    plan_with_checked(
         text,
         query,
         budget,
         namespace,
         EvidenceProducer::SearchSelect,
+        &expired,
         |text, query, budget| {
             let mut offset = 0;
             let mut remaining = budget;
@@ -43,6 +49,7 @@ pub(crate) fn plan_selection(
             let mut spans = Vec::new();
             let mut paths = Vec::new();
             let mut chunks = Vec::new();
+            let mut has_literal = false;
             for line in text.split_inclusive('\n') {
                 if expired() {
                     return None;
@@ -55,12 +62,16 @@ pub(crate) fn plan_selection(
                         !column.is_empty() && column.bytes().all(|byte| byte.is_ascii_digit())
                     })
                     .map_or(excerpt, |(_, excerpt)| excerpt);
-                let keep = excerpt
+                let literal = line.contains(exact_query);
+                has_literal |= literal;
+                let error = excerpt
                     .split(|c: char| !c.is_alphanumeric() && c != '_')
                     .any(super::signals::is_error_word);
+                let keep = literal || error;
                 if keep {
-                    let count = by_path.entry(path).or_insert(0);
-                    if *count >= MAX_KEPT_PER_PATH {
+                    let (count, errors) = by_path.entry(path).or_insert((0, 0));
+                    *errors += usize::from(error);
+                    if *errors > MAX_KEPT_PER_PATH {
                         return None;
                     }
                     remaining = remaining.checked_sub(line.len())?;
@@ -72,18 +83,17 @@ pub(crate) fn plan_selection(
                     keep,
                 });
                 paths.push(path);
-                chunks.push(Chunk {
-                    id: spans.len().to_string(),
-                    text: format!("{path} {excerpt}"),
-                });
+                chunks.push(format!("{path} {excerpt}"));
                 offset += line.len();
             }
-            let scores = Bm25Index::build_for_prose(&chunks).scores(query);
-            if expired() || !scores.iter().any(|&score| score > 0.0) {
+            let scores = score_prose(chunks.iter().map(String::as_str), query);
+            if expired() || (!has_literal && !scores.iter().any(|&score| score > 0.0)) {
                 return None;
             }
-            let mut ranked: Vec<_> = (0..spans.len())
-                .filter(|&i| !spans[i].keep && scores[i] > 0.0)
+            let mut ranked: Vec<_> = scores
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &score)| (!spans[i].keep && score > 0.0).then_some(i))
                 .collect();
             ranked.sort_unstable_by(|&left, &right| {
                 scores[right]
@@ -97,7 +107,7 @@ pub(crate) fn plan_selection(
                 if available == 0 {
                     break;
                 }
-                let count = by_path.entry(paths[index]).or_insert(0);
+                let (count, _) = by_path.entry(paths[index]).or_insert((0, 0));
                 let span = &mut spans[index];
                 if *count < MAX_KEPT_PER_PATH
                     && let Some(rest) = remaining.checked_sub(span.range.len())
@@ -108,10 +118,11 @@ pub(crate) fn plan_selection(
                     *count += 1;
                 }
             }
-            if !spans
-                .iter()
-                .zip(scores)
-                .any(|(span, score)| span.keep && score > 0.0)
+            if !has_literal
+                && !spans
+                    .iter()
+                    .zip(scores)
+                    .any(|(span, score)| span.keep && score > 0.0)
             {
                 return None;
             }
@@ -213,6 +224,134 @@ pub(crate) fn unfold_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn thousand_hits(literal_count: usize) -> (String, Vec<String>) {
+        let mut input = String::new();
+        let mut exact = Vec::new();
+        for index in 0..1000 {
+            let hit = if index < literal_count {
+                let line = format!("src/crowded.rs:{index}:needle key at marker {index}\r\n");
+                exact.push(line.clone());
+                line
+            } else {
+                format!(
+                    "src/search/folder_{:03}.rs:{index}:the needle points toward the recorded key\r\n",
+                    index / 7
+                )
+            };
+            input.push_str(&hit);
+        }
+        (input, exact)
+    }
+
+    #[test]
+    fn thousand_search_hits_keep_all_literals_within_thirty_lines_and_restore() {
+        use crate::retrieval_store::{
+            RetrievalOutcome, RetrievalStore, TEXT_FRAME_KEY, resolve_markers,
+        };
+
+        let (input, literals) = thousand_hits(12);
+        let plan = plan_selection(&input, "needle key", input.len() / 4, "mine", None, || {
+            false
+        })
+        .expect("feasible exact matches should compress");
+        let frame: serde_json::Value = serde_json::from_slice(&plan.wire).unwrap();
+        let visible = frame[TEXT_FRAME_KEY]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect::<String>();
+        for literal in literals {
+            assert!(
+                visible.contains(&literal),
+                "missing literal row {literal:?}"
+            );
+        }
+        assert!(visible.lines().count() <= 30);
+        let store = RetrievalStore::memory();
+        for item in plan.originals {
+            assert_eq!(
+                store.store(&item.bytes, "mine", None).unwrap().hash,
+                item.hash
+            );
+        }
+        let RetrievalOutcome::Found(restored) =
+            resolve_markers(&plan.wire, Some(&store), "mine", &["mine".into()], None).unwrap()
+        else {
+            panic!("expected exact search restore");
+        };
+        assert_eq!(restored.bytes, input.as_bytes());
+    }
+
+    #[test]
+    fn exact_search_hits_over_the_global_cap_or_budget_do_not_get_dropped() {
+        let (input, _) = thousand_hits(31);
+        assert!(
+            plan_selection(&input, "needle key", input.len() / 4, "mine", None, || {
+                false
+            })
+            .is_none()
+        );
+        let (input, _) = thousand_hits(12);
+        assert!(
+            plan_selection(&input, "needle key", input.len(), "mine", Some(8), || false).is_none()
+        );
+        assert!(plan_selection(&input, "needle key", 120, "mine", None, || false).is_none());
+    }
+
+    #[test]
+    fn exact_search_matches_include_the_location_prefix() {
+        let input: String = (0..40)
+            .map(|i| format!("src/crowded.rs:{i}:a routine inventory note\r\n"))
+            .collect();
+        let plan = plan_selection(
+            &input,
+            "src/crowded.rs:31:",
+            input.len(),
+            "mine",
+            None,
+            || false,
+        )
+        .expect("exact full-row match should compress");
+        let frame: serde_json::Value = serde_json::from_slice(&plan.wire).unwrap();
+        assert!(
+            frame[crate::retrieval_store::TEXT_FRAME_KEY]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .any(|part| part.contains("src/crowded.rs:31:a routine inventory note\r\n"))
+        );
+    }
+
+    #[test]
+    #[ignore = "wall-clock qualification; run the release test on a quiet runner"]
+    fn search_selection_latency_for_thousand_hits() {
+        use std::time::{Duration, Instant};
+
+        let (input, _) = thousand_hits(12);
+        let run = || {
+            plan_selection(&input, "needle key", input.len() / 4, "mine", None, || {
+                false
+            })
+            .expect("feasible exact matches should compress")
+        };
+        for _ in 0..3 {
+            std::hint::black_box(run());
+        }
+        let mut samples = [Duration::ZERO; 21];
+        for elapsed in &mut samples {
+            let start = Instant::now();
+            let output = run();
+            *elapsed = start.elapsed();
+            std::hint::black_box(output);
+        }
+        samples.sort_unstable();
+        let p95 = samples[(samples.len() * 95).div_ceil(100) - 1];
+        println!("C16: 1,000 hits, 21 samples, planner including reversible frame p95={p95:?}");
+        assert!(p95 < Duration::from_millis(5), "C16 planner exceeded 5 ms");
+    }
 
     #[test]
     fn mixed_lines_and_unshared_paths_stay_inline() {
