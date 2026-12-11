@@ -41,3 +41,24 @@ Use these results to choose where the framework adapter prepares tool messages.
 Do not promise that wrapping a base SDK client covers its structured or beta
 helpers. The mock exercises routing, not native preparation, provider behavior,
 or the Beta 3 lowest/latest dependency matrix.
+
+## Native Claude compaction (P56)
+
+Run against the version pinned in
+[the recorded fixture](../fixtures/agent-replay/claude-compaction.json), from
+the repository root. Use absolute executable paths and keep the built
+Tokenfold CLI and proxy binaries together:
+
+```sh
+python -B tests/spikes/claude_compaction_loopback.py --claude /path/to/claude --tokenfold /path/to/tokenfold
+```
+
+The probe uses disposable homes, a deterministic local MCP tool, and a synthetic
+loopback provider. It compares direct Claude Code with `tokenfold launch claude`
+and a provider-only proxy. Both proxy runs must forward smaller requests and
+receive the same provider input count. The probe checks adjacent inputs:
+one below the trigger where neither client compacts, and one at the trigger
+where the direct and uncompressed clients compact on the same turn at the same
+`pre_tokens`. Provider-only mode must not compact in the latter case. This verifies the client's
+compaction behavior for the recorded fixture, not calibration against a live
+Anthropic tokenizer or billing service.

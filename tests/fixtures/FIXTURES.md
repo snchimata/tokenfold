@@ -37,6 +37,21 @@ This is not a measurement of live cache hits. Claude's default client behavior
 may move cache markers or update billing text between calls; the proxy does
 not try to undo those client edits.
 
+### Claude compaction recording (P56)
+
+`agent-replay/claude-compaction.json` contains normalized observations from
+the P56 loopback check, not the queue-session wire transcript above.
+
+- **Data classification:** public synthetic test data.
+- **License/source:** project-authored deterministic fake provider and MCP
+  result; counts were observed with native Claude Code against loopback.
+- **PII/secret scan result:** fixture fields are version/model labels,
+  byte/token counts, and compact-boundary observations. No transcript, UUIDs,
+  prompts, paths, real headers, or credentials were retained.
+- **Retention owner:** project maintainer.
+- **Approval record:** synthetic evidence for the specified 0.7 P56
+  recorded-client acceptance check.
+
 ## Fixture set: `tests/fixtures/mode_matrix.toml`
 
 One TOML file: the mode/ratio matrix for the four non-mandatory transforms
