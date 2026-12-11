@@ -78,6 +78,16 @@ test("Rust caches follow toolchain setup and only trusted main pushes save them"
   }
 });
 
+test("the fixed 2 MB JSON benchmark only adds work to the existing main benchmark lane", () => {
+  const bench = job("bench-smoke");
+  assert.match(workflow, /^  push:\n    branches: \[main\]$/m);
+  assert.match(bench, /^    if: github\.event_name == 'push'$/m);
+  assert.match(bench, /^    continue-on-error: true$/m);
+  assert.match(bench, /- name: C10 exact 2 MB JSON qualification\n +if: \$\{\{ !cancelled\(\) \}\}\n +run: cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c10 42/);
+  assert.match(bench, /run: cargo bench --workspace --locked/);
+  assert.equal((workflow.match(/--c10 42/g) ?? []).length, 1);
+});
+
 test("required test, platform, binding, safety and fidelity lanes remain", () => {
   for (const id of ["contextdoctor", "lint", "test", "windows-smoke", "sdk-artifacts", "node-api", "coverage", "golden-cross-platform", "security", "bench-smoke", "fidelity-smoke", "eval-harness"]) job(id);
   assert.match(job("lint"), /cargo fmt --all --check/);
