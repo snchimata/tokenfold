@@ -164,7 +164,7 @@ def stage(version: str, dist: Path, output: Path) -> None:
     for arch in ("x86_64", "aarch64"):
         image = f"tokenfold-{version}-anylinux-{arch}.AppImage"
         add(f"tokenfold-anylinux-{arch}", image, checksum=True)
-        add(f"tokenfold-anylinux-{arch}", image + ".zsync")
+        add(f"tokenfold-anylinux-{arch}", image + ".zsync", checksum=True)
         appimages.append(image)
     add("sbom", "tokenfold-sboms.tar.gz")
 

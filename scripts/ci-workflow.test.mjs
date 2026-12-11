@@ -396,6 +396,7 @@ test("each AppImage keeps the CLI default, smokes the proxy and checks its embed
   assert.match(appimage, /- arch: x86_64/);
   assert.match(appimage, /- arch: aarch64/);
   assert.match(appimage, /run: \/bin\/sh \.\/scripts\/make-appimage\.sh/);
+  assert.match(appimage, /for f in \*\.AppImage \*\.AppImage\.zsync; do\s+sha256sum "\$f" > "\$f\.sha256"/);
   assert.match(script, /export MAIN_BIN="\/usr\/bin\/tokenfold"/);
   assert.match(script, /cargo build --release --locked -p tokenfold-cli -p tokenfold-proxy/);
   assert.match(script, /install -Dm755 target\/release\/tokenfold-proxy \/usr\/bin\/tokenfold-proxy/);

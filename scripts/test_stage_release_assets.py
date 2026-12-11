@@ -51,14 +51,21 @@ class StageAssets(unittest.TestCase):
             self.asset(f"tokenfold-anylinux-{arch}", name, checksum=True)
             image = self.dist / f"tokenfold-anylinux-{arch}" / name
             data = image.read_bytes()
-            image.with_suffix(".AppImage.zsync").write_bytes(
+            zsync = image.with_suffix(".AppImage.zsync")
+            zsync.write_bytes(
                 (f"zsync: 0.6.2\nFilename: {name}\nBlocksize: 2048\n"
                  f"Length: {len(data)}\nHash-Lengths: 1,2,3\nURL: {name}\n"
                  f"SHA-1: {hashlib.sha1(data).hexdigest()}\n\n").encode() + b"\x00" * 5
             )
+            self.write_checksum(zsync)
             self.expected.add(name + ".zsync")
         self.asset("sbom", "tokenfold-sboms.tar.gz")
         self.write_bundle()
+
+    @staticmethod
+    def write_checksum(path):
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        path.with_name(path.name + ".sha256").write_text(f"{digest}  {path.name}\n")
 
     def write_cli_archive(self, target, members, *, mode=0o755):
         filename = f"tokenfold-{target}.tar.gz"
@@ -69,8 +76,7 @@ class StageAssets(unittest.TestCase):
                 entry.mode = mode
                 entry.size = len(contents)
                 archive.addfile(entry, io.BytesIO(contents))
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        path.with_name(filename + ".sha256").write_text(f"{digest}  {filename}\n")
+        self.write_checksum(path)
         self.expected.add(filename)
 
     def write_bundle(self, *, version=VERSION, bad_checksum=False):
@@ -99,7 +105,7 @@ class StageAssets(unittest.TestCase):
         if public:
             self.expected.add(name)
         if checksum:
-            path.with_name(name + ".sha256").write_text(f"{hashlib.sha256(data).hexdigest()}  {name}\n")
+            self.write_checksum(path)
 
     def run_stage(self):
         return subprocess.run([sys.executable, SCRIPT, VERSION, self.dist, self.out],
@@ -142,6 +148,12 @@ class StageAssets(unittest.TestCase):
         next(self.dist.glob("*/*.zsync")).unlink()
         self.assert_refused("missing")
 
+    def test_rejects_corrupted_zsync_table_with_unchanged_headers_and_length(self):
+        path = next(self.dist.glob("*/*.zsync"))
+        original = path.read_bytes()
+        path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        self.assert_refused(f"checksum mismatch for {path.name}")
+
     def test_rejects_update_metadata_for_a_different_appimage(self):
         path = next(self.dist.glob("*/*.zsync"))
         original = path.read_bytes()
@@ -165,6 +177,7 @@ class StageAssets(unittest.TestCase):
                 changed = original.replace(field, replacement)
                 self.assertNotEqual(changed, original)
                 path.write_bytes(changed)
+                self.write_checksum(path)  # Exercise the structural checks independently.
                 self.assert_refused("zsync")
 
     def test_rejects_unexpected_files_duplicates_and_directories(self):
