@@ -454,6 +454,34 @@ impl TiktokenEstimator {
             .sum()
     }
 
+    fn count_json_unit<'a>(
+        &self,
+        bytes: &'a [u8],
+        cache: &mut std::collections::HashMap<&'a [u8], usize>,
+    ) -> usize {
+        const PREFIX: &[u8] = br#"{"$tf_ref":{"hash":""#;
+        let hash = bytes.strip_prefix(PREFIX).and_then(|tail| {
+            let hash = tail.get(..64)?;
+            (tail[64..].starts_with(br#"","alg":"sha256","namespace":""#)
+                && hash.iter().all(|&b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            .then_some(hash)
+        });
+        let mut start = 0;
+        let mut count = 0;
+        if let Some(hash) = hash {
+            // Both pinned pre-tokenizers stop at letter/digit transitions. Do not cut
+            // inside a number run, where the position determines its 1–3 digit groups.
+            for (index, pair) in hash.windows(2).enumerate() {
+                if pair[0].is_ascii_digit() != pair[1].is_ascii_digit() {
+                    let end = PREFIX.len() + index + 1;
+                    count += self.count_json_fragments(&bytes[start..end], cache);
+                    start = end;
+                }
+            }
+        }
+        count + self.count_json_fragments(&bytes[start..], cache)
+    }
+
     fn count_cached_part<'a>(
         part: &'a [u8],
         cache: &mut std::collections::HashMap<&'a [u8], usize>,
@@ -593,7 +621,7 @@ impl TokenEstimator for TiktokenEstimator {
         let mut cache = std::collections::HashMap::new();
         units
             .iter()
-            .map(|unit| self.count_json_fragments(unit, &mut cache))
+            .map(|unit| self.count_json_unit(unit, &mut cache))
             .collect()
     }
 
@@ -607,7 +635,7 @@ impl TokenEstimator for TiktokenEstimator {
             .iter()
             .map(|unit| {
                 count_bounded_chunks(unit, expired, |chunk| {
-                    self.count_json_fragments(chunk, &mut cache)
+                    self.count_json_unit(chunk, &mut cache)
                 })
             })
             .collect()
@@ -688,6 +716,55 @@ mod tests {
             }
             assert_eq!(estimator.special_prefix, Some(b'<'));
             assert_eq!(estimator.count_uncached(b"<|endoftext|>"), 1);
+        }
+    }
+
+    #[cfg(feature = "tiktoken")]
+    #[test]
+    fn canonical_sha_markers_reuse_exact_digest_fragments() {
+        use crate::retrieval_store::hex_sha256;
+        use crate::transforms::json_prune::marker_json;
+
+        let first = format!("{}a432", "f123e".repeat(12));
+        let hashes = [
+            first,
+            "a".repeat(64),
+            "0".repeat(64),
+            "01234abcdE".repeat(6),
+        ]
+        .into_iter()
+        .chain((0..550).map(|id: u16| hex_sha256(&id.to_le_bytes())));
+        let wires: Vec<_> = hashes
+            .enumerate()
+            .map(|(i, hash)| {
+                let namespaces = ["default", "雪/\"\\", "<|endoftext|>"];
+                serde_json::to_vec(&marker_json(&hash, namespaces[i % namespaces.len()])).unwrap()
+            })
+            .collect();
+        let units: Vec<_> = wires.iter().map(Vec::as_slice).collect();
+        for encoding in ["o200k_base", "cl100k_base"] {
+            let estimator = bundled_encoding(encoding).unwrap();
+            let exact: Vec<_> = units
+                .iter()
+                .map(|wire| {
+                    estimator
+                        .bpe
+                        .encode_with_special_tokens(std::str::from_utf8(wire).unwrap())
+                        .len()
+                })
+                .collect();
+            assert_eq!(estimator.count_json_units(&units), exact, "{encoding}");
+            assert_eq!(
+                estimator.count_json_units_until(&units, &mut || false),
+                Some(exact.clone()),
+                "{encoding}"
+            );
+            let mut cache = std::collections::HashMap::new();
+            assert_eq!(estimator.count_json_unit(units[0], &mut cache), exact[0]);
+            assert!(
+                cache.contains_key(b"123".as_slice()),
+                "digest chunks should be reusable"
+            );
         }
     }
 
