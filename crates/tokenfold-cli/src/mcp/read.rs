@@ -124,12 +124,18 @@ mod platform {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
 
+    // Darwin rejects a flag mask that combines NOFOLLOW_ANY and NOFOLLOW.
+    #[cfg(target_vendor = "apple")]
+    const NOFOLLOW: OFlags = OFlags::NOFOLLOW_ANY;
+    #[cfg(not(target_vendor = "apple"))]
+    const NOFOLLOW: OFlags = OFlags::NOFOLLOW;
+
     const DIRECTORY: OFlags = OFlags::RDONLY
-        .union(OFlags::NOFOLLOW)
+        .union(NOFOLLOW)
         .union(OFlags::CLOEXEC)
         .union(OFlags::DIRECTORY);
     const LEAF: OFlags = OFlags::RDONLY
-        .union(OFlags::NOFOLLOW)
+        .union(NOFOLLOW)
         .union(OFlags::CLOEXEC)
         .union(OFlags::NONBLOCK);
 
@@ -144,7 +150,7 @@ mod platform {
             ResolveFlags::NO_SYMLINKS,
         )?;
         #[cfg(target_vendor = "apple")]
-        let fd = open(path, DIRECTORY | OFlags::NOFOLLOW_ANY, Mode::empty())?;
+        let fd = open(path, DIRECTORY, Mode::empty())?;
         Ok(fd.into())
     }
 
@@ -164,12 +170,7 @@ mod platform {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let file = open_relative(LEAF)?;
         #[cfg(target_vendor = "apple")]
-        let file = File::from(openat(
-            root,
-            path,
-            LEAF | OFlags::NOFOLLOW_ANY,
-            Mode::empty(),
-        )?);
+        let file = File::from(openat(root, path, LEAF, Mode::empty())?);
         let meta = file.metadata()?;
         if !meta.is_file() || meta.nlink() != 1 || meta.dev() != device {
             return Err(io::ErrorKind::PermissionDenied.into());
