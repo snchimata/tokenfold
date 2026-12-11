@@ -461,7 +461,7 @@ class Reporting(Contracts):
 
     def test_quality_gate_requires_qualifying_evidence_even_when_bounds_pass(self):
         # Fabricated evidence and permissive bounds exercise the gate, not model quality.
-        for blocker in ("not_held_out", "diagnostic_only", "inadequate_sample", "no_applied_treatment",
+        for blocker in ("not_held_out", "diagnostic_only", "inadequate_sample", "duplicate_task_inputs", "no_applied_treatment",
                         "unknown_exposure", "missing_or_mismatched_operation_reference",
                         "unfinished_operations", "missing_category_operations", "incomplete_cost_evidence"):
             with self.subTest(blocker=blocker):
@@ -469,6 +469,13 @@ class Reporting(Contracts):
                 if blocker != "not_held_out":
                     for task in m["tasks"]:
                         task["provenance"]["class"] = "held_out"
+                prompts = {task["id"]: digest(task["id"]) for task in m["tasks"]}
+                if blocker == "duplicate_task_inputs":
+                    prompts["t7"] = prompts["t6"]
+                for task in m["tasks"]:
+                    task["prompt_hash"] = prompts[task["id"]]
+                for e in ep:
+                    e["prompt_hash"] = prompts[e["task_id"]]
                 a = m["analysis"]
                 a.update(mode="diagnostic" if blocker == "diagnostic_only" else "claim",
                          min_tasks=9 if blocker == "inadequate_sample" else 8,
@@ -498,8 +505,11 @@ class Reporting(Contracts):
                 rebind(self.root, m, ep, ev)
                 report = self.report()
                 self.assertIn(blocker, report["claim_blockers"])
-                self.assertIsNotNone(report["quality_bounds"])
-                self.assertNotIn("quality_uncertainty_crosses_boundary", report["claim_blockers"])
+                if blocker == "duplicate_task_inputs":
+                    self.assertIsNone(report["quality_bounds"])
+                else:
+                    self.assertIsNotNone(report["quality_bounds"])
+                    self.assertNotIn("quality_uncertainty_crosses_boundary", report["claim_blockers"])
                 self.assertFalse(report["economics_gate"])
                 self.assertEqual(report["quality_gate"], blocker == "incomplete_cost_evidence")
 

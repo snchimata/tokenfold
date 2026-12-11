@@ -740,6 +740,9 @@ def _build_report(experiment):
         blockers.add("diagnostic_only")
     if evidence_class != "held_out":
         blockers.add("not_held_out")
+    if a["mode"] == "claim" and len({(t["source_hash"], t["prompt_hash"], t["snapshot_hash"])
+                                    for t in tasks.values()}) != len(tasks):
+        blockers.add("duplicate_task_inputs")
     if len(tasks) < a["min_tasks"] or min(len([s for s in m["schedule"] if s["task_id"] == tid]) for tid in tasks) < a["min_trials"]:
         blockers.add("inadequate_sample")
     # Descriptive bootstrap is not an independently reviewed inference policy.
@@ -760,7 +763,7 @@ def _build_report(experiment):
                     review["analysis_hash"] == canonical_digest({k: v for k, v in a.items() if k != "review_hash"}))
         if not reviewed:
             blockers.add("invalid_method_review")
-    if reviewed and paired_count == len(m["schedule"]):
+    if reviewed and "duplicate_task_inputs" not in blockers and paired_count == len(m["schedule"]):
         n = len(tasks)
         alpha = 1 - Decimal(a["confidence"])
         epsilon = ((Decimal(4) / alpha).ln() / (2 * n)).sqrt()

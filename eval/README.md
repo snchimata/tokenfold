@@ -378,7 +378,10 @@ Claim mode requires held-out provenance, sufficient predeclared independent task
 and trials, lawful exposure/selection, complete comparable single-basis economics,
 healthy independent verification, actual changed treatment, no observed losses or
 safety violations, positive nondegenerate task-cluster cost improvement intervals,
-and a supported independently reviewed policy. The only supported conservative
+and a supported independently reviewed policy. Tasks with identical source, prompt,
+and snapshot hashes cannot count as independent by using different IDs; record
+repeats as trials under one task. Distinct hashes do not prove independence.
+The only supported conservative
 quality-bound policy is `task_hoeffding_bonferroni`: task-level success/loss rates,
 Hoeffding bounds with Bonferroni allocation, success-delta lower bound and CFR
 upper bound compared with the frozen noninferiority margin/regression ceiling.
