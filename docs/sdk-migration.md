@@ -182,14 +182,19 @@ Record selection leaves records inline when no relevant record fits.
 
 For grep-style `path:line[:column]:excerpt` hits, `format="search"` enables
 lossless path folding. In reversible mode with a query and a store, `search_select`
-ranks complete hits, keeps error hits, and caps the result at eight hits per path
-and 64 overall. If the error hits cannot all fit, or the complete frame does
-not beat the lossless result, it does not replace that result. Eligible provider
+protects case-sensitive literal matches anywhere in a hit and keeps error hits
+before filling remaining slots by relevance. Selection keeps at most 30 hits
+overall and does not add ranked
+hits to a path with eight or more retained hits. If protected hits cannot fit,
+more than eight error hits come from one path, or the frame does not beat the
+lossless result, that result is kept. Eligible provider
 tool results use the latest user query. `restore` recovers the exact original hits.
 
-For recognized build and test logs, `log_select` keeps diagnostic lines, stack
-traces, and test summaries; a query can keep additional matching lines. Choose
-reversible fidelity with a store and a token budget, keep ratio, query, or
+For recognized build and test logs, `log_select` keeps diagnostic lines, chained
+tracebacks with their separators, and test summaries. Both legacy `npm ERR!` and
+current `npm error` entries count as diagnostics. A query can keep additional
+matching lines. Choose reversible fidelity with a store and a token budget,
+keep ratio, query, or
 `compressors=["log_select"]`. Lossless folding runs first when allowed. Selection
 is skipped if it cannot keep the diagnostics or beat the lossless output. `restore`
 recovers the exact original log. Eligible Chat Completions, Responses, and Messages

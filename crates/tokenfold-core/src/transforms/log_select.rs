@@ -9,7 +9,7 @@ use crate::transforms::text_select::{
 use super::signals::{LogSignal, diagnostic_continuation, log_signal};
 
 pub(crate) const TRANSFORM_ID: &str = "log_select";
-pub(crate) const TRANSFORM_VERSION: &str = "1.0.0";
+pub(crate) const TRANSFORM_VERSION: &str = "1.1.0";
 
 pub(crate) fn plan_selection(
     text: &str,
@@ -59,9 +59,10 @@ pub(crate) fn select_spans(
                 in_diagnostic
                     && (diagnostic_continuation(line)
                         || line.trim().is_empty()
-                            && lines
-                                .peek()
-                                .is_some_and(|next| diagnostic_continuation(next)))
+                            && lines.peek().is_some_and(|next| {
+                                diagnostic_continuation(next)
+                                    || log_signal(next) == LogSignal::TraceStart
+                            }))
             }
         };
         in_diagnostic = keep && signal != LogSignal::Summary;
@@ -117,4 +118,90 @@ pub(crate) fn select_spans(
         }
     }
     coalesce_spans(spans).map(|spans| (spans, limit - available))
+}
+
+#[cfg(all(test, feature = "tiktoken"))]
+mod tests {
+    use super::*;
+    use crate::retrieval_store::{
+        RetrievalOutcome, RetrievalStore, TEXT_FRAME_KEY, resolve_markers,
+    };
+    use std::fmt::Write;
+
+    #[test]
+    fn keeps_the_complete_chained_traceback_on_line_67() {
+        let traceback = concat!(
+            "Traceback (most recent call last):\r\n",
+            "  File \"inventory.py\", line 41, in reserve\r\n",
+            "    ledger.fetch(batch)\r\n",
+            "OSError: inventory ledger unavailable\r\n",
+            "\r\n",
+            "During handling of the above exception, another exception occurred:\r\n",
+            "\r\n",
+            "Traceback (most recent call last):\r\n",
+            "  File \"tests/test_inventory.py\", line 83, in test_reserve_batch\r\n",
+            "    reserve(batch)\r\n",
+            "RuntimeError: failed to reserve batch 4821\r\n",
+        );
+        let mut input = String::from(
+            "============================= test session starts ==============================\r\n",
+        );
+        let append_filler = |input: &mut String, rows: std::ops::Range<usize>| {
+            for row in rows {
+                writeln!(
+                    input,
+                    "tests/test_inventory.py::test_reserve_batch_{row:04} PASSED [worker gw{}] in {} ms\r",
+                    row % 8,
+                    10 + row % 67
+                )
+                .unwrap();
+            }
+        };
+        append_filler(&mut input, 1..66);
+        input.push_str(traceback);
+        append_filler(&mut input, 66 + traceback.lines().count()..999);
+        input.push_str("================== 1 failed, 987 passed in 42.37s ==================\r\n");
+        assert_eq!(input.lines().count(), 1000);
+        assert_eq!(input.lines().nth(66), traceback.lines().next());
+        assert_eq!(
+            crate::router::detect(input.as_bytes()),
+            crate::router::ContentKind::BuildLog
+        );
+
+        let plan = plan_selection(&input, "", input.len() * 3 / 10, "sdk", None, || false)
+            .expect("the build log can be selected");
+        let frame: serde_json::Value = serde_json::from_slice(&plan.wire).unwrap();
+        assert!(
+            frame[TEXT_FRAME_KEY]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .any(|kept| kept.contains(traceback)),
+            "the entire chained traceback, including both blank separators, must stay inline"
+        );
+
+        let estimator = crate::token_estimator::configured_estimator();
+        assert!(estimator.info().is_exact);
+        let original = estimator.count_bytes(input.as_bytes());
+        let compressed = estimator.count_bytes(&plan.wire);
+        assert!(
+            compressed * 100 <= original * 15,
+            "{original} → {compressed} tokens"
+        );
+
+        let store = RetrievalStore::memory();
+        for item in &plan.originals {
+            assert_eq!(
+                store.store(&item.bytes, "sdk", None).unwrap().hash,
+                item.hash
+            );
+        }
+        let RetrievalOutcome::Found(restored) =
+            resolve_markers(&plan.wire, Some(&store), "sdk", &["sdk".into()], None).unwrap()
+        else {
+            panic!("the original log must restore");
+        };
+        assert_eq!(restored.bytes, input.as_bytes());
+    }
 }

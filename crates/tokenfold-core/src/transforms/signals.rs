@@ -52,6 +52,7 @@ pub(crate) fn log_signal(line: &str) -> LogSignal {
         || first.eq_ignore_ascii_case("warning")
         || first.eq_ignore_ascii_case("critical")
         || line.starts_with("npm ERR! ")
+        || line.starts_with("npm error ")
         || line.starts_with("--- FAIL: ")
         || line.starts_with("FAILURE: ")
         || first.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
@@ -73,4 +74,17 @@ pub(crate) fn log_signal(line: &str) -> LogSignal {
 
 pub(crate) fn diagnostic_continuation(line: &str) -> bool {
     !line.trim().is_empty() && (line.starts_with([' ', '\t']) || line.starts_with("assertion "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modern_and_legacy_npm_errors_are_diagnostics() {
+        for line in ["npm ERR! code ERESOLVE", "npm error code ERESOLVE"] {
+            assert!(log_signal(line) == LogSignal::Diagnostic, "{line}");
+        }
+        assert!(log_signal("npm notice catalog loaded") == LogSignal::Other);
+    }
 }
