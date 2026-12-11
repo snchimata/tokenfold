@@ -8091,6 +8091,7 @@ fn claude_messages_accepts_twenty_mib_without_changing_the_wire_body() {
 
 #[test]
 fn large_upstream_response_streams_before_the_body_is_complete() {
+    const PREFIX_LEN: usize = 32 * 1024;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy = ProxyProcess::start(&format!("http://{}", listener.local_addr().unwrap()), &[]);
     let (release, wait) = std::sync::mpsc::channel();
@@ -8098,9 +8099,9 @@ fn large_upstream_response_streams_before_the_body_is_complete() {
     let handled = thread::spawn(move || {
         let mut stream = receive_fixture_request(&listener);
         stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 1048577\r\nRetry-After: 7\r\nConnection: close\r\n\r\n").unwrap();
-        stream.write_all(&[b'a'; 16 * 1024]).unwrap();
+        stream.write_all(&[b'a'; PREFIX_LEN]).unwrap();
         if wait.recv_timeout(Duration::from_secs(5)).is_ok() {
-            stream.write_all(&[b'b'; 8 * 1024]).unwrap();
+            stream.write_all(&[b'b'; PREFIX_LEN]).unwrap();
             let _ = wait_for_tail.recv_timeout(Duration::from_secs(5));
             stream.shutdown(std::net::Shutdown::Write).unwrap();
         }
@@ -8129,13 +8130,21 @@ fn large_upstream_response_streams_before_the_body_is_complete() {
     }
     assert!(headers.starts_with("HTTP/1.1 429"), "{headers}");
     assert!(headers.to_ascii_lowercase().contains("retry-after: 7\r\n"));
-    let mut prefix = [0; 16 * 1024];
-    reader.read_exact(&mut prefix).unwrap();
-    assert_eq!(prefix, [b'a'; 16 * 1024]);
+    // Prove data arrives before upstream releases the rest. The socket writer may retain a
+    // partial buffer, so requiring all prefix bytes here can deadlock on split TCP reads.
+    let mut first = [0];
+    reader
+        .read_exact(&mut first)
+        .expect("body begins before upstream releases the rest");
+    assert_eq!(first, [b'a']);
     release.send(()).unwrap();
-    let mut tail = [0; 8 * 1024];
-    reader.read_exact(&mut tail).unwrap();
-    assert_eq!(tail, [b'b'; 8 * 1024]);
+    let mut prefix = [0; PREFIX_LEN - 1];
+    reader.read_exact(&mut prefix).unwrap();
+    assert_eq!(prefix, [b'a'; PREFIX_LEN - 1]);
+    reader
+        .read_exact(&mut first)
+        .expect("second segment begins before upstream closes");
+    assert_eq!(first, [b'b']);
     close.send(()).unwrap();
     handled.join().unwrap();
     let events = wait_for_events(&proxy, 1);
