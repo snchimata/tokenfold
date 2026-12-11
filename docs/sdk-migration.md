@@ -68,6 +68,14 @@ inline. Recognized JSON and build-log spans can be compacted in place while
 layout is changed only when the original spelling and whitespace can be
 recovered exactly. `representation="json"` leaves JSON containers in their
 original shape; column folding requires a folded representation.
+With an authorized store and reversible fidelity, `mixed_sections` can also
+reference omitted bytes from individual log and unified-diff sections. It keeps
+diagnostics and patch headers visible and leaves other sections intact. References
+are emitted only after the whole candidate clears admission and the originals are
+committed. For the CLI, provide a keep ratio or target and a retrieval store;
+each emitted reference can be read with `tokenfold retrieve`. Use SDK `restore`
+with the same store to reconstruct the whole response. A pruned diff view is not
+an applyable patch.
 
 Lossless CLI, MCP and local HTTP calls that explicitly declare
 `openai_json` or `anthropic_json` use the same tool-result rules as SDK

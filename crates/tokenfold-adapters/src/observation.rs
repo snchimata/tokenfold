@@ -2302,6 +2302,7 @@ fn eligible_results<'a>(
                         allow_tool_prose,
                         true,
                         allow_tool_diffs,
+                        compression.mixed_sections_enabled(),
                     ) else {
                         continue;
                     };
@@ -2452,6 +2453,7 @@ fn anthropic_group<'a>(
                 selection.allow_tool_prose,
                 selection.allow_tool_logs,
                 selection.allow_tool_diffs,
+                selection.compression.mixed_sections_enabled(),
             )?;
             let wire = match part {
                 Some(index) => parts.get(index)?.text?,
@@ -2694,6 +2696,7 @@ fn is_eligible_result(
             ) == Some(true))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tool_result_format(
     content: &str,
     policy: &ObservationPolicy,
@@ -2702,13 +2705,14 @@ fn tool_result_format(
     allow_tool_prose: bool,
     allow_tool_logs: bool,
     allow_tool_diffs: bool,
+    allow_mixed: bool,
 ) -> Option<InputFormat> {
     use tokenfold_core::router::{self, ContentKind};
 
     if is_eligible_result(content, policy, expired, guard_numbers) {
         return Some(InputFormat::Json);
     }
-    if !(allow_tool_prose || allow_tool_logs || allow_tool_diffs)
+    if !(allow_tool_prose || allow_tool_logs || allow_tool_diffs || allow_mixed)
         || content.len() < policy.min_content_tokens
         || expired()
     {
@@ -2716,7 +2720,17 @@ fn tool_result_format(
     }
     // Classify the lead-in; the compressor and exact inverse still see the whole result.
     let sample = &content.as_bytes()[..content.floor_char_boundary(16 * 1024)];
-    match router::detect(sample) {
+    let kind = router::detect(sample);
+    if allow_mixed
+        && !matches!(
+            kind,
+            ContentKind::Prose | ContentKind::Search | ContentKind::BuildLog
+        )
+        && router::has_mixed_sections_checked(content, expired) == Some(true)
+    {
+        return Some(InputFormat::PlainText);
+    }
+    match kind {
         ContentKind::Diff
             if allow_tool_diffs
                 && !matches!(
@@ -3035,10 +3049,14 @@ fn splice_unit(
             .is_none_or(|index| item_index.is_some_and(|item| item > index));
         let pruning = match item.format {
             InputFormat::Json => sdk.pruning,
-            InputFormat::PlainText => sdk.prose,
-            InputFormat::CommandOutput => sdk
-                .pruning
-                .filter(|p| p.log_selection_enabled() || p.terminal_elision_enabled()),
+            InputFormat::PlainText => sdk
+                .prose
+                .or_else(|| sdk.pruning.filter(|p| p.mixed_selection_enabled())),
+            InputFormat::CommandOutput => sdk.pruning.filter(|p| {
+                p.log_selection_enabled()
+                    || p.terminal_elision_enabled()
+                    || p.mixed_selection_enabled()
+            }),
             InputFormat::GitDiff => sdk.pruning.filter(|p| p.diff_selection_enabled()),
             _ => None,
         };

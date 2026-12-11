@@ -4,7 +4,7 @@ use serde::de::{MapAccess, SeqAccess, Visitor};
 use crate::{CompressionInput, InputFormat};
 
 mod sections;
-pub use sections::{Section, SectionKind, split_sections_checked};
+pub use sections::{Section, SectionKind, has_mixed_sections_checked, split_sections_checked};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContentKind {

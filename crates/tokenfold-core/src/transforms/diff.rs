@@ -61,134 +61,141 @@ pub(crate) fn plan_selection(
     if text.len() > crate::sdk::MAX_RESTORE_BYTES || text.contains('\0') || expired() {
         return None;
     }
-    let limit = max_hunks
-        .unwrap_or(MAX_VISIBLE_HUNKS)
-        .min(MAX_VISIBLE_HUNKS);
     plan_with(
         text,
         "",
         budget,
         namespace,
         EvidenceProducer::DiffSelect,
-        |text, _, budget| {
-            let mut spans = Vec::new();
-            let mut lines = text.split_inclusive('\n').peekable();
-            let mut offset = 0;
-            let mut git_headers = false;
-            let mut have_path = false;
-            let mut lockfile = false;
-            let mut did_parse_hunk = false;
-            let mut available = limit;
-            while let Some(line) = lines.next() {
+        |text, _, budget| select_spans(text, budget, max_hunks, &expired).map(|(spans, _)| spans),
+    )
+}
+
+pub(crate) fn select_spans(
+    text: &str,
+    budget: usize,
+    max_hunks: Option<usize>,
+    expired: &impl Fn() -> bool,
+) -> Option<(Vec<SelectionSpan>, usize)> {
+    let limit = max_hunks
+        .unwrap_or(MAX_VISIBLE_HUNKS)
+        .min(MAX_VISIBLE_HUNKS);
+    let mut spans = Vec::new();
+    let mut lines = text.split_inclusive('\n').peekable();
+    let mut offset = 0;
+    let mut git_headers = false;
+    let mut have_path = false;
+    let mut lockfile = false;
+    let mut did_parse_hunk = false;
+    let mut available = limit;
+    while let Some(line) = lines.next() {
+        if expired() {
+            return None;
+        }
+        if line.starts_with("diff --git ") {
+            git_headers = true;
+            have_path = false;
+            lockfile = false;
+            spans.push(source_span(&mut offset, line, true));
+        } else if let Some(old) = line.strip_prefix("--- ") {
+            let new_line = lines.next()?;
+            let new = new_line.strip_prefix("+++ ")?;
+            lockfile = (lock_path(old) && (lock_path(new) || is_dev_null(new)))
+                || (is_dev_null(old) && lock_path(new));
+            have_path = true;
+            git_headers = false;
+            spans.push(source_span(&mut offset, line, true));
+            spans.push(source_span(&mut offset, new_line, true));
+        } else if git_headers
+            && [
+                "index ",
+                "old mode ",
+                "new mode ",
+                "new file mode ",
+                "deleted file mode ",
+                "similarity index ",
+                "dissimilarity index ",
+                "rename from ",
+                "rename to ",
+                "copy from ",
+                "copy to ",
+            ]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+        {
+            spans.push(source_span(&mut offset, line, true));
+        } else if line.starts_with("@@ ") && !git_headers && (have_path || offset == 0) {
+            let (mut old, mut new) = hunk_counts(line)?;
+            spans.push(source_span(&mut offset, line, true));
+            let start = spans.len();
+            let mut removed = Vec::new();
+            let mut added = Vec::new();
+            while old != 0 || new != 0 {
                 if expired() {
                     return None;
                 }
-                if line.starts_with("diff --git ") {
-                    git_headers = true;
-                    have_path = false;
-                    lockfile = false;
-                    spans.push(source_span(&mut offset, line, true));
-                } else if let Some(old) = line.strip_prefix("--- ") {
-                    let new_line = lines.next()?;
-                    let new = new_line.strip_prefix("+++ ")?;
-                    lockfile = (lock_path(old) && (lock_path(new) || is_dev_null(new)))
-                        || (is_dev_null(old) && lock_path(new));
-                    have_path = true;
-                    git_headers = false;
-                    spans.push(source_span(&mut offset, line, true));
-                    spans.push(source_span(&mut offset, new_line, true));
-                } else if git_headers
-                    && [
-                        "index ",
-                        "old mode ",
-                        "new mode ",
-                        "new file mode ",
-                        "deleted file mode ",
-                        "similarity index ",
-                        "dissimilarity index ",
-                        "rename from ",
-                        "rename to ",
-                        "copy from ",
-                        "copy to ",
-                    ]
-                    .iter()
-                    .any(|prefix| line.starts_with(prefix))
-                {
-                    spans.push(source_span(&mut offset, line, true));
-                } else if line.starts_with("@@ ") && !git_headers && (have_path || offset == 0) {
-                    let (mut old, mut new) = hunk_counts(line)?;
-                    spans.push(source_span(&mut offset, line, true));
-                    let start = spans.len();
-                    let mut removed = Vec::new();
-                    let mut added = Vec::new();
-                    while old != 0 || new != 0 {
-                        if expired() {
-                            return None;
-                        }
-                        let line = lines.next()?;
-                        match line.as_bytes().first()? {
-                            b' ' => {
-                                old = old.checked_sub(1)?;
-                                new = new.checked_sub(1)?;
-                            }
-                            b'-' => {
-                                old = old.checked_sub(1)?;
-                                removed.push(&line[1..]);
-                            }
-                            b'+' => {
-                                new = new.checked_sub(1)?;
-                                added.push(&line[1..]);
-                            }
-                            _ => return None,
-                        }
-                        // Even a changed line resembling a header remains inline, as the generic
-                        // diff protection policy also recognizes those byte prefixes.
-                        spans.push(source_span(
-                            &mut offset,
-                            line,
-                            classify_line(line) == LineKind::Structural,
-                        ));
-                        if lines.peek().is_some_and(|next| {
-                            next.trim_end_matches(['\r', '\n']) == "\\ No newline at end of file"
-                        }) {
-                            spans.push(source_span(&mut offset, lines.next()?, false));
-                        }
+                let line = lines.next()?;
+                match line.as_bytes().first()? {
+                    b' ' => {
+                        old = old.checked_sub(1)?;
+                        new = new.checked_sub(1)?;
                     }
-                    let nonblank = |line: &&str| !line.trim_ascii().is_empty();
-                    let removed = removed.into_iter().filter(nonblank);
-                    let added = added.into_iter().filter(nonblank);
-                    let whitespace_only = removed.clone().count() == added.clone().count()
-                        && removed.zip(added).all(|(left, right)| {
-                            left.bytes()
-                                .filter(|byte| !byte.is_ascii_whitespace())
-                                .eq(right.bytes().filter(|byte| !byte.is_ascii_whitespace()))
-                        });
-                    if available > 0 && !lockfile && !whitespace_only {
-                        available -= 1;
-                        let body = &mut spans[start..];
-                        keep_context(text, body.iter_mut());
-                        keep_context(text, body.iter_mut().rev());
+                    b'-' => {
+                        old = old.checked_sub(1)?;
+                        removed.push(&line[1..]);
                     }
-                    did_parse_hunk = true;
-                    have_path = true;
-                } else {
-                    return None;
+                    b'+' => {
+                        new = new.checked_sub(1)?;
+                        added.push(&line[1..]);
+                    }
+                    _ => return None,
+                }
+                // Even a changed line resembling a header remains inline, as the generic
+                // diff protection policy also recognizes those byte prefixes.
+                spans.push(source_span(
+                    &mut offset,
+                    line,
+                    classify_line(line) == LineKind::Structural,
+                ));
+                if lines.peek().is_some_and(|next| {
+                    next.trim_end_matches(['\r', '\n']) == "\\ No newline at end of file"
+                }) {
+                    spans.push(source_span(&mut offset, lines.next()?, false));
                 }
             }
-            if !did_parse_hunk
-                || expired()
-                || spans
-                    .iter()
-                    .filter(|span| span.keep)
-                    .map(|span| span.range.len())
-                    .sum::<usize>()
-                    > budget
-            {
-                return None;
+            let nonblank = |line: &&str| !line.trim_ascii().is_empty();
+            let removed = removed.into_iter().filter(nonblank);
+            let added = added.into_iter().filter(nonblank);
+            let whitespace_only = removed.clone().count() == added.clone().count()
+                && removed.zip(added).all(|(left, right)| {
+                    left.bytes()
+                        .filter(|byte| !byte.is_ascii_whitespace())
+                        .eq(right.bytes().filter(|byte| !byte.is_ascii_whitespace()))
+                });
+            if available > 0 && !lockfile && !whitespace_only {
+                available -= 1;
+                let body = &mut spans[start..];
+                keep_context(text, body.iter_mut());
+                keep_context(text, body.iter_mut().rev());
             }
-            coalesce_spans(spans)
-        },
-    )
+            did_parse_hunk = true;
+            have_path = true;
+        } else {
+            return None;
+        }
+    }
+    if !did_parse_hunk
+        || expired()
+        || spans
+            .iter()
+            .filter(|span| span.keep)
+            .map(|span| span.range.len())
+            .sum::<usize>()
+            > budget
+    {
+        return None;
+    }
+    coalesce_spans(spans).map(|spans| (spans, limit - available))
 }
 
 fn source_span(offset: &mut usize, line: &str, keep: bool) -> SelectionSpan {

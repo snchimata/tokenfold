@@ -23,6 +23,19 @@ pub struct Section {
     pub bytes: Range<usize>,
 }
 
+/// Detect structure in text that whole-input sniffing would route as code or a diff.
+pub fn has_mixed_sections_checked(text: &str, expired: impl Fn() -> bool) -> Option<bool> {
+    split_sections_checked(text, expired).map(|sections| {
+        sections.len() > 1
+            && sections.iter().any(|section| {
+                matches!(
+                    section.kind,
+                    SectionKind::Json | SectionKind::Log | SectionKind::Diff
+                )
+            })
+    })
+}
+
 /// Partition tool text into ordered, nonoverlapping UTF-8 byte ranges.
 /// `None` means the deadline or a resource bound stopped classification.
 pub fn split_sections_checked(text: &str, expired: impl Fn() -> bool) -> Option<Vec<Section>> {
@@ -289,11 +302,33 @@ fn log_runs(
     expired: &impl Fn() -> bool,
     sections: &mut Vec<Section>,
 ) -> Option<()> {
-    for line in text.split_inclusive('\n') {
+    use crate::transforms::signals::{LogSignal, diagnostic_continuation, log_signal};
+
+    let mut in_diagnostic = false;
+    let mut lines = text.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next() {
         if expired() {
             return None;
         }
-        let kind = if super::build_log_line(line.trim_ascii()) {
+        let trimmed = line.trim_ascii();
+        let signal = log_signal(line);
+        let continuation = in_diagnostic
+            && (diagnostic_continuation(line)
+                || (trimmed.is_empty()
+                    && lines
+                        .peek()
+                        .is_some_and(|line| diagnostic_continuation(line))));
+        in_diagnostic =
+            matches!(signal, LogSignal::Diagnostic | LogSignal::TraceStart) || continuation;
+        let kind = if continuation
+            || signal != LogSignal::Other
+            || super::build_log_line(trimmed)
+            || [
+                "INFO:", "DEBUG:", "TRACE:", "[INFO] ", "[DEBUG] ", "[TRACE] ",
+            ]
+            .iter()
+            .any(|prefix| trimmed.starts_with(prefix))
+        {
             SectionKind::Log
         } else {
             SectionKind::Text
@@ -380,7 +415,7 @@ mod tests {
         assert_eq!(
             parts(&input),
             vec![
-                (SectionKind::Text, before),
+                (SectionKind::Log, before),
                 (SectionKind::Json, valid),
                 (SectionKind::Text, "\n"),
                 (SectionKind::Fence, fence),

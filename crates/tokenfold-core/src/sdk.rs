@@ -355,6 +355,7 @@ fn prepare_policy(
                     crate::transforms::log_select::TRANSFORM_ID
                         | crate::transforms::diff::SELECT_ID
                         | crate::transforms::terminal::ID
+                        | crate::transforms::mixed::ID
                 )
             })
         });
@@ -606,7 +607,12 @@ fn prepare(
         }
         Format::Auto => match crate::router::detect(text.as_bytes()) {
             ContentKind::Json | ContentKind::JsonMessages => ("json".into(), InputFormat::Json),
-            ContentKind::Diff if policy.diff_selection_enabled() => {
+            ContentKind::Diff
+                if policy.diff_selection_enabled()
+                    && !(policy.mixed_sections_enabled()
+                        && crate::router::has_mixed_sections_checked(&text, expired)
+                            == Some(true)) =>
+            {
                 ("diff".into(), InputFormat::GitDiff)
             }
             kind => (kind.to_string(), InputFormat::PlainText),
@@ -745,6 +751,7 @@ fn prepare(
             || working.search_selection_enabled()
             || working.log_selection_enabled()
             || working.terminal_elision_enabled()
+            || working.mixed_selection_enabled()
             || working.diff_selection_enabled()
             || working.large_string_offload_enabled()
         {

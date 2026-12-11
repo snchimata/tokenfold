@@ -149,6 +149,7 @@ pub enum EvidenceProducer {
     JsonPrune,
     JsonStringOffload,
     LogSelect,
+    MixedSections,
     RecordSelect,
     SearchSelect,
     TerminalCleanup,
@@ -168,6 +169,7 @@ impl EvidenceProducer {
                 super::log_select::TRANSFORM_ID,
                 super::log_select::TRANSFORM_VERSION,
             ),
+            Self::MixedSections => (super::mixed::ID, super::mixed::VERSION),
             Self::RecordSelect => (
                 super::record_select::TRANSFORM_ID,
                 super::record_select::TRANSFORM_VERSION,

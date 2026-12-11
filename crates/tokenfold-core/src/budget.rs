@@ -382,6 +382,12 @@ impl CompressionPolicy {
     }
 
     #[doc(hidden)]
+    pub fn mixed_selection_enabled(&self) -> bool {
+        self.mixed_sections_enabled()
+            && self.reversible_selection_enabled(crate::transforms::mixed::ID)
+    }
+
+    #[doc(hidden)]
     pub fn diff_selection_enabled(&self) -> bool {
         self.reversible_selection_enabled(crate::transforms::diff::SELECT_ID)
     }
@@ -422,7 +428,8 @@ impl CompressionPolicy {
         (scoped.text_selection_enabled()
             || scoped.record_selection_enabled()
             || scoped.search_selection_enabled()
-            || scoped.log_selection_enabled())
+            || scoped.log_selection_enabled()
+            || scoped.mixed_selection_enabled())
         .then_some(scoped)
     }
 

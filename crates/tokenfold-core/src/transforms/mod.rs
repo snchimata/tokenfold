@@ -17,7 +17,7 @@ pub mod redaction;
 pub(crate) mod runs;
 pub mod schema;
 pub mod search;
-mod signals;
+pub(crate) mod signals;
 pub(crate) mod terminal;
 pub mod text_select;
 

@@ -6,6 +6,8 @@ use crate::TokenFoldError;
 use crate::router::{SectionKind, split_sections_checked};
 use crate::safety::parse_unambiguous_json_checked;
 
+use super::json_prune::EvidenceProducer;
+use super::text_select::{ReversibleTextPlan, SelectionSpan, coalesce_spans, plan_with_checked};
 use super::{json, json_fold, log_fold};
 
 pub(crate) const ID: &str = "mixed_sections";
@@ -28,6 +30,77 @@ enum Encoding {
 
 #[derive(Serialize, Deserialize)]
 struct Patch(usize, usize, Encoding);
+
+pub(crate) fn plan_selection(
+    text: &str,
+    query: &str,
+    budget: usize,
+    namespace: &str,
+    max_items: Option<usize>,
+    expired: impl Fn() -> bool,
+) -> Option<ReversibleTextPlan> {
+    if text.starts_with("__tf_") || text.contains('\0') || budget >= text.len() {
+        return None;
+    }
+    plan_with_checked(
+        text,
+        query,
+        budget,
+        namespace,
+        EvidenceProducer::MixedSections,
+        &expired,
+        |text, query, budget| {
+            let sections = split_sections_checked(text, &expired)?;
+            if sections.len() < 2 {
+                return None; // Pure logs and patches retain their dedicated selectors.
+            }
+            let mut spans = Vec::new();
+            let mut available = max_items;
+            for section in sections {
+                if expired() {
+                    return None;
+                }
+                let exact = &text[section.bytes.clone()];
+                // Preserved prose/JSON/fences aren't eligible; give each candidate its share of
+                // the visible budget, then let the caller admit the entire wire result.
+                let local_budget =
+                    (budget as u64 * exact.len() as u64 / text.len() as u64) as usize;
+                let selected = match section.kind {
+                    SectionKind::Log => super::log_select::select_spans(
+                        exact,
+                        query,
+                        local_budget,
+                        available,
+                        &expired,
+                    ),
+                    SectionKind::Diff => {
+                        super::diff::select_spans(exact, local_budget, available, &expired)
+                    }
+                    _ => None,
+                };
+                if let Some((local, used)) = selected {
+                    if let Some(remaining) = &mut available {
+                        *remaining = remaining.checked_sub(used)?;
+                    }
+                    spans.extend(local.into_iter().map(|span| SelectionSpan {
+                        range: section.bytes.start + span.range.start
+                            ..section.bytes.start + span.range.end,
+                        keep: span.keep,
+                    }));
+                } else {
+                    spans.push(SelectionSpan {
+                        range: section.bytes,
+                        keep: true,
+                    });
+                }
+            }
+            if expired() {
+                return None;
+            }
+            coalesce_spans(spans)
+        },
+    )
+}
 
 pub(crate) fn fold_checked(
     text: &str,

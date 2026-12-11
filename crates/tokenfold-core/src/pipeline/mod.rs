@@ -353,7 +353,14 @@ fn compress_configured(
     policy: &CompressionPolicy,
     path: CompressionPath,
 ) -> Result<CompressionOutput, TokenFoldError> {
-    compress_inner(input, policy, None, path, None)
+    compress_inner(
+        input,
+        policy,
+        None,
+        path,
+        None,
+        matches!(path, CompressionPath::Detect(..)),
+    )
 }
 
 /// Run the SDK's reversible proposal entirely as a preview. Originals remain in memory
@@ -374,6 +381,7 @@ pub fn plan_sdk_pruning(
         estimator,
         CompressionPath::Detect(InputFormat::PlainText, Some(start)),
         Some(originals),
+        false,
     )
 }
 
@@ -390,6 +398,7 @@ pub fn compress_since_with_estimator(
         Some(estimator),
         CompressionPath::Detect(InputFormat::PlainText, Some(start)),
         None,
+        false,
     )
 }
 
@@ -404,6 +413,7 @@ pub fn compress_with_estimator(
         Some(estimator),
         CompressionPath::Detect(InputFormat::PlainText, None),
         None,
+        false,
     )
 }
 
@@ -413,6 +423,7 @@ fn compress_inner(
     estimator: Option<&dyn TokenEstimator>,
     path: CompressionPath,
     planned_originals: Option<&mut Vec<transforms::json_prune::DroppedItem>>,
+    publish_text_originals: bool,
 ) -> Result<CompressionOutput, TokenFoldError> {
     // Every `CompressionPolicy` field is `pub`, so a caller can build or mutate one without
     // ever going through `CompressionPolicyBuilder::build` -- re-validate here so a hand-built
@@ -445,7 +456,18 @@ fn compress_inner(
             InputFormat::Json
         }
         CompressionPath::Detect(fallback, _) => {
-            crate::router::resolve_format(input.format, &input.bytes, fallback)
+            let format = crate::router::resolve_format(input.format, &input.bytes, fallback);
+            if input.format == InputFormat::Auto
+                && format == InputFormat::GitDiff
+                && policy.mixed_sections_enabled()
+                && let Ok(text) = std::str::from_utf8(&input.bytes)
+                && crate::router::has_mixed_sections_checked(text, || deadline.expired())
+                    == Some(true)
+            {
+                InputFormat::PlainText
+            } else {
+                format
+            }
         }
         CompressionPath::RedactOnly { .. } if input.format != InputFormat::CommandOutput => {
             InputFormat::PlainText
@@ -605,6 +627,7 @@ fn compress_inner(
         reserved_target == Some(0),
         protect_workflow || preserve_audio,
         planned_originals,
+        publish_text_originals,
     )?;
     if !redact_only && !preserve_audio {
         apply_output_encoding(
@@ -864,6 +887,7 @@ fn apply_transforms(
     reserve_exhausts_context: bool,
     protect_workflow: bool,
     mut planned_originals: Option<&mut Vec<transforms::json_prune::DroppedItem>>,
+    publish_text_originals: bool,
 ) -> Result<CompressionOutput, TokenFoldError> {
     let target = policy.target_tokens;
     let mut warnings = Vec::new();
@@ -1115,12 +1139,19 @@ fn apply_transforms(
     let mut retrieval = retrieval;
     let mut lossy_applied = false;
     let mut committed_pruning = None;
-    let text_plan = if planned_originals.is_some()
+    // Direct local commands can commit their own evidence. Provider unit callers using the
+    // owning request estimator must propose through plan_sdk_pruning instead.
+    let direct_mixed = publish_text_originals
+        && policy.mixed_selection_enabled()
+        && !policy.preview
+        && policy.encoding == crate::codec::OutputEncoding::Json;
+    let text_plan = if (planned_originals.is_some() || direct_mixed)
         && (policy.text_selection_enabled()
             || policy.record_selection_enabled()
             || policy.search_selection_enabled()
             || policy.log_selection_enabled()
             || policy.terminal_elision_enabled()
+            || policy.mixed_selection_enabled()
             || policy.diff_selection_enabled())
         && matches!(input.format, InputFormat::PlainText | InputFormat::CommandOutput | InputFormat::GitDiff)
         // Originals must reconstruct the byte stream the caller supplied, not an earlier rewrite.
@@ -1153,21 +1184,35 @@ fn apply_transforms(
             (count < current_tokens).then_some((plan, count, strategy))
         };
         let kind = crate::router::detect(&input.bytes);
-        let terminal =
-            if input.format == InputFormat::CommandOutput && policy.terminal_elision_enabled() {
-                transforms::terminal::plan_elision(
-                    text,
-                    structured_budget,
-                    &policy.retrieval_namespace,
-                    policy.pruning_max_items,
-                    || deadline.expired(),
-                )
-                .and_then(&admit)
-            } else {
-                None
-            };
-        if terminal.is_some() {
-            terminal
+        let mixed = if input.format != InputFormat::GitDiff
+            && policy.mixed_selection_enabled()
+            && (!(shell || kind == crate::router::ContentKind::BuildLog)
+                || *shell_size_allowed
+                    .get_or_insert_with(|| policy.thresholds.shell_size_allowed(&input.bytes)))
+        {
+            transforms::mixed::plan_selection(
+                text,
+                query,
+                structured_budget,
+                &policy.retrieval_namespace,
+                policy.pruning_max_items,
+                || deadline.expired(),
+            )
+            .and_then(&admit)
+        } else {
+            None
+        };
+        if mixed.is_some() || planned_originals.is_none() {
+            mixed
+        } else if input.format == InputFormat::CommandOutput && policy.terminal_elision_enabled() {
+            transforms::terminal::plan_elision(
+                text,
+                structured_budget,
+                &policy.retrieval_namespace,
+                policy.pruning_max_items,
+                || deadline.expired(),
+            )
+            .and_then(&admit)
         } else if input.format == InputFormat::GitDiff && policy.diff_selection_enabled() {
             transforms::diff::plan_selection(
                 text,
@@ -1238,6 +1283,21 @@ fn apply_transforms(
     } else {
         None
     };
+    let text_plan = text_plan.filter(|(plan, count, _)| {
+        if planned_originals.is_some() {
+            true
+        } else if direct_mixed
+            && (!policy.require_target
+                || budget_report(*count, estimator_info.is_exact).status == BudgetStatus::Met)
+        {
+            publish_originals(&plan.originals, policy, deadline).is_some_and(|published| {
+                merge_retrieval_report(&mut retrieval, published);
+                true
+            })
+        } else {
+            false
+        }
+    });
     let text_selected = text_plan.is_some();
     if !text_selected && policy.pruning_enabled() && !lossy_size_allowed && !deadline.expired() {
         transform_reports.push(skipped_at(
@@ -1247,9 +1307,7 @@ fn apply_transforms(
             SkippedReason::DisabledByUser,
         ));
     }
-    if let (Some((plan, count, strategy)), Some(originals)) =
-        (text_plan, planned_originals.as_deref_mut())
-    {
+    if let Some((plan, count, strategy)) = text_plan {
         transform_reports.push(TransformReport {
             id: strategy.id,
             version: strategy.version,
@@ -1262,7 +1320,9 @@ fn apply_transforms(
             skipped_reason: None,
             warnings: Vec::new(),
         });
-        originals.extend(plan.originals);
+        if let Some(originals) = planned_originals.as_deref_mut() {
+            originals.extend(plan.originals);
+        }
         bytes = plan.wire;
         current_tokens = count;
         lossy_applied = true;
@@ -1397,7 +1457,7 @@ fn apply_transforms(
             None if !policy.require_target
                 || budget_report(count, estimator_info.is_exact).status == BudgetStatus::Met =>
             {
-                publish_leaf_offload(&dropped, policy, deadline).is_some_and(|published| {
+                publish_originals(&dropped, policy, deadline).is_some_and(|published| {
                     merge_retrieval_report(&mut retrieval, published);
                     true
                 })
@@ -1478,7 +1538,7 @@ fn count_array_slots(value: &Value) -> usize {
     }
 }
 
-fn publish_leaf_offload(
+fn publish_originals(
     dropped: &[transforms::json_prune::DroppedItem],
     policy: &CompressionPolicy,
     deadline: &Deadline,

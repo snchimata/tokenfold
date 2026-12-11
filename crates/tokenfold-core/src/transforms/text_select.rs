@@ -50,36 +50,63 @@ pub(crate) fn plan_with(
     producer: EvidenceProducer,
     select: impl FnOnce(&str, &str, usize) -> Option<Vec<SelectionSpan>>,
 ) -> Option<ReversibleTextPlan> {
-    if !is_safe_path_component(namespace)
+    plan_with_checked(
+        text,
+        query,
+        visible_budget,
+        namespace,
+        producer,
+        &|| false,
+        select,
+    )
+}
+
+pub(crate) fn plan_with_checked(
+    text: &str,
+    query: &str,
+    visible_budget: usize,
+    namespace: &str,
+    producer: EvidenceProducer,
+    expired: &impl Fn() -> bool,
+    select: impl FnOnce(&str, &str, usize) -> Option<Vec<SelectionSpan>>,
+) -> Option<ReversibleTextPlan> {
+    if expired()
+        || !is_safe_path_component(namespace)
         || crate::transforms::redaction::contains_secret(text.as_bytes())
-        || contains_inline_marker_checked(text.as_bytes(), || false) != Some(false)
+        || contains_inline_marker_checked(text.as_bytes(), expired) != Some(false)
     {
         return None;
     }
     let spans = select(text, query, visible_budget)?;
     let mut originals = Vec::new();
-    let parts: Vec<_> = spans
-        .into_iter()
-        .enumerate()
-        .map(|(index, span)| {
-            let exact = &text[span.range];
-            if span.keep {
-                serde_json::Value::String(exact.to_owned())
-            } else {
-                let hash = hex_sha256(exact.as_bytes());
-                let marker = marker_json(&hash, namespace);
-                originals.push(DroppedItem {
-                    hash,
-                    bytes: exact.as_bytes().to_vec(),
-                    pointer: format!("/{TEXT_FRAME_KEY}/{index}"),
-                    producer,
-                });
-                marker
-            }
-        })
-        .collect();
-    let wire = serde_json::to_vec(&serde_json::json!({ (TEXT_FRAME_KEY): parts })).ok()?;
-    (wire.len() < text.len()).then_some(ReversibleTextPlan { wire, originals })
+    let mut parts = Vec::with_capacity(spans.len());
+    for (index, span) in spans.into_iter().enumerate() {
+        if expired() {
+            return None;
+        }
+        let exact = &text[span.range];
+        let part = if span.keep {
+            serde_json::Value::String(exact.to_owned())
+        } else {
+            let hash = hex_sha256(exact.as_bytes());
+            let marker = marker_json(&hash, namespace);
+            originals.push(DroppedItem {
+                hash,
+                bytes: exact.as_bytes().to_vec(),
+                pointer: format!("/{TEXT_FRAME_KEY}/{index}"),
+                producer,
+            });
+            marker
+        };
+        parts.push(part);
+    }
+    let wire = super::json::write_json_limited_checked(
+        &serde_json::json!({ (TEXT_FRAME_KEY): parts }),
+        text.len().checked_sub(1)?,
+        expired,
+    )
+    .ok()??;
+    Some(ReversibleTextPlan { wire, originals })
 }
 
 /// Rank intact text spans by BM25 against the caller's query. Preserve headings,

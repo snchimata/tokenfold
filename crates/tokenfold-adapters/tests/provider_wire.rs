@@ -1482,6 +1482,71 @@ fn opted_in_mixed_tool_sections_keep_the_provider_envelope_exact() {
 }
 
 #[test]
+fn reversible_mixed_tool_sections_require_the_store_and_keep_provider_wire() {
+    let root =
+        std::env::temp_dir().join(format!("tokenfold-provider-mixed-{}", std::process::id()));
+    let store = json!({"namespace":"sdk","data_dir":root});
+    let fence = "```rust\r\nfn example() {}\r\n```\r\n";
+    let diagnostic = "ERROR: reconciliation failed in staging\r\n    caller remains visible\r\n";
+    let log =
+        "INFO: ordinary queue work fetched inventory from its dispatch worker staging area\r\n"
+            .repeat(22);
+    let scope =
+        " old context outside the failure handler and its surrounding relevant source lines\r\n"
+            .repeat(10);
+    let patch = format!(
+        "--- a/worker.rs\r\n+++ b/worker.rs\r\n@@ -1,21 +1,21 @@\r\n{scope}-old handler\r\n+new handler\r\n{scope}"
+    );
+    let original = format!(
+        "{fence}Compiling queue v0.6.7\r\n{log}{diagnostic}test result: FAILED. 1 failed\r\n{patch}end"
+    );
+    for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
+        .into_iter()
+        .zip(&FIXTURES)
+    {
+        let bare = fixture.render("mixed-1", "mixed-1", &fixture.wire(&original));
+        let mut refused = reversible_wire(protocol, &bare, &store);
+        refused["options"]["compressors"] = json!(["mixed_sections"]);
+        let no_retrieve = native_wire(&refused);
+        assert!(!no_retrieve["output"].as_str().unwrap().contains("$tf_ref"));
+        if protocol == "openai_chat" {
+            assert!(!root.exists());
+        }
+
+        let catalog = retrieve_catalog(protocol);
+        let body = |text: &str| {
+            catalog_prefix(
+                &fixture.render("mixed-1", "mixed-1", &fixture.wire(text)),
+                &catalog,
+            )
+        };
+        refused["request"] = json!(body(&original));
+        let reply = native_wire(&refused);
+        assert_eq!(reply["changed"], true, "{protocol}: {}", reply["reason"]);
+        let wire = reply["output"].as_str().unwrap();
+        let response: Value = serde_json::from_str(wire).unwrap();
+        let marked = response
+            .pointer(fixture.unit_path)
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert!(
+            marked.contains("$tf_ref"),
+            "{protocol}: expected committed references"
+        );
+        assert_eq!(wire, body(marked));
+        let restored =
+            tokenfold_core::sdk::restore_json(&json!({"text":marked,"store":store}).to_string())
+                .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&restored).unwrap()["output"],
+            original
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn reversible_provider_terminal_cleanup_preserves_diagnostics_and_the_envelope() {
     let root = std::env::temp_dir().join(format!(
         "tokenfold-provider-terminal-{}",

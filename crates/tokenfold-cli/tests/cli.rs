@@ -3304,6 +3304,68 @@ fn golden_mixed_sections_restore_json_then_log_with_exact_boundaries() {
 }
 
 #[test]
+fn golden_cli_reversible_mixed_sections_publish_before_emitting_references() {
+    let root = unique_temp_dir("cli-mixed-reversible");
+    let info =
+        "INFO: ordinary queue background inventory dispatcher update completed\r\n".repeat(20);
+    let context =
+        " distant unchanged handler context of the latest deployment inventory\r\n".repeat(10);
+    let source = format!(
+        "Report\r\nCompiling inventory v1.2.3\r\n{info}ERROR: staging failed\r\ntest result: FAILED. 1 failed\r\n--- a/x.rs\r\n+++ b/x.rs\r\n@@ -1,21 +1,21 @@\r\n{context}-old handler\r\n+new handler\r\n{context}End"
+    );
+    let path = root.to_str().unwrap();
+    let options = [
+        "compress",
+        "--enable",
+        "mixed_sections",
+        "--compressors",
+        "mixed_sections",
+        "--fidelity",
+        "reversible",
+        "--keep-ratio",
+        "0.55",
+        "--retrieval-store",
+        path,
+    ];
+    let mut strict = options.to_vec();
+    strict.extend(["--target-tokens", "1", "--require-target"]);
+    let refused = run_stdin(&strict, source.as_bytes());
+    assert_eq!(refused.status.code(), Some(7));
+    assert!(refused.stdout.is_empty());
+    assert!(!root.exists());
+
+    let result = run_stdin(&options, source.as_bytes());
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let frame: serde_json::Value =
+        serde_json::from_slice(&result.stdout).expect("mixed text frame");
+    let parts = frame["$tf_text_v1"].as_array().expect("mixed references");
+    let mut restored = Vec::new();
+    let mut markers = 0;
+    for part in parts {
+        if let Some(text) = part.as_str() {
+            restored.extend_from_slice(text.as_bytes());
+        } else {
+            markers += 1;
+            let reference = part.to_string();
+            let retrieved = run_stdin(&["retrieve", &reference, "--retrieval-store", path], b"");
+            assert!(
+                retrieved.status.success(),
+                "{}",
+                String::from_utf8_lossy(&retrieved.stderr)
+            );
+            restored.extend_from_slice(&retrieved.stdout);
+        }
+    }
+    assert!(markers >= 2);
+    assert_eq!(restored, source.as_bytes());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn golden_terminal_cleanup_restores_shell_output() {
     let row = "\x1b]2;inventory dispatch worker status monitor\x1b\\\x1b[1;38:2:4:8:16mInventory ready\x1b[0m\r\n";
     let source = row.repeat(16);

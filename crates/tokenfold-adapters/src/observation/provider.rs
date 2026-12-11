@@ -235,6 +235,7 @@ fn response_item_units<'a>(
                     allow_tool_prose,
                     allow_tool_logs,
                     allow_tool_diffs,
+                    selection.compression.mixed_sections_enabled(),
                 )?
             };
             let wire = match part {

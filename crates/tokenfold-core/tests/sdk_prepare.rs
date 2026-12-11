@@ -861,6 +861,124 @@ fn mixed_sections_splice_json_and_restore_exact_crlf_and_unicode() {
 }
 
 #[test]
+fn reversible_mixed_sections_commit_log_and_diff_originals_without_editing_other_text() {
+    use serde_json::{Value, json};
+
+    let root = std::env::temp_dir().join(format!("tokenfold-mixed-select-{}", std::process::id()));
+    let store = json!({"namespace":"sdk","data_dir":root});
+    let lead = "dispatch 東: preserve this explanatory preface\r\n";
+    let json_span = "payload = {\"original\": 18446744073709551615}\r\n";
+    let fence = "```rust\r\n    not a removable diagnostic or diff context\r\n```\r\n";
+    let noise = "INFO: ordinary inventory sweep collected a different staging worker batch\r\n";
+    let diagnostic =
+        "ERROR: inventory ledger unavailable\r\n    retry exhausted at dispatch.rs:12\r\n";
+    let summary = "test result: FAILED. 1 failed\r\n";
+    let context =
+        " unchanged context containing the dispatch inventory cache synchronization details\r\n";
+    let patch_header = "diff --git a/dispatch.rs b/dispatch.rs\r\n--- a/dispatch.rs\r\n+++ b/dispatch.rs\r\n@@ -1,21 +1,21 @@ inventory\r\n";
+    let changes = "-old failure handler\r\n+new exact failure handler\r\n";
+    let original = format!(
+        "{lead}{json_span}{fence}Compiling dispatch v1.2.3\r\n{}{diagnostic}{}{summary}{patch_header}{}{changes}{}trailing notes",
+        noise.repeat(22),
+        noise.repeat(18),
+        context.repeat(10),
+        context.repeat(10)
+    );
+    let mut call = json!({"input":{"kind":"text","text":original},"store":store,
+        "options":{"format":"text","fidelity":"reversible","representation":"json",
+                   "compressors":["mixed_sections"],"policy":{"keep_ratio":0.55}}});
+    let mut preview = call.clone();
+    preview["options"]["mode"] = json!("observe");
+    assert_eq!(prepare_wire(&preview)["output"], original);
+    assert!(!root.exists());
+    let mut target = call.clone();
+    target["options"]["require_target"] = json!(true);
+    target["options"]["target_tokens"] = json!(1);
+    assert!(prepare_wire(&target)["output"].is_null());
+    assert!(!root.exists());
+
+    let decision = prepare_wire(&call);
+    let output = decision["output"]
+        .as_str()
+        .expect("ordinary request is admissible");
+    let value: Value = serde_json::from_str(output).expect("expected a reversible mixed frame");
+    let parts = value["$tf_text_v1"]
+        .as_array()
+        .expect("expected mixed references");
+    let retained = parts.iter().filter_map(Value::as_str).collect::<String>();
+    for exact in [
+        lead,
+        json_span,
+        fence,
+        diagnostic,
+        summary,
+        patch_header,
+        changes,
+        "trailing notes",
+    ] {
+        assert!(retained.contains(exact), "must keep {exact:?}");
+    }
+    assert!(!retained.contains(noise));
+    assert!(retained.matches(context).count() < 20);
+    assert!(
+        parts
+            .iter()
+            .filter(|part| part.get("$tf_ref").is_some())
+            .count()
+            >= 2
+    );
+    assert_eq!(
+        restore_wire(json!({"text":output,"store":store}))["output"],
+        original
+    );
+    assert!(
+        decision["receipt"]["transforms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|step| step["id"] == "mixed_sections" && step["status"] == "applied")
+    );
+
+    call["options"]["disable"] = json!(["mixed_sections"]);
+    assert_eq!(prepare_wire(&call)["output"], original);
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::write(&root, "not a retrieval directory").unwrap();
+    call["options"]["disable"] = json!([]);
+    let refused = prepare_wire(&call);
+    assert!(
+        !refused["output"]
+            .as_str()
+            .is_some_and(|output| output.contains("\"$tf_ref\""))
+    );
+    std::fs::remove_file(root).unwrap();
+}
+
+#[test]
+fn reversible_mixed_shell_sections_respect_the_configured_character_floor() {
+    use serde_json::json;
+
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold-mixed-shell-floor-{}",
+        std::process::id()
+    ));
+    let noise = ('a'..='z').map(|letter| format!("INFO: inventory worker {letter} processed a different phase of the dispatch ledger\r\n")).collect::<String>();
+    let original = format!(
+        "Run output follows\r\nCompiling queue v1.2.3\r\n{noise}ERROR: inventory ledger unavailable\r\ntest result: FAILED. 1 failed\r\nEnd of run."
+    );
+    let call = json!({"input":{"kind":"text","text":original},
+        "store":{"namespace":"sdk","data_dir":root},
+        "options":{"format":"build_log","fidelity":"reversible","compressors":["mixed_sections"],
+                   "policy":{"keep_ratio":0.6,"shell_lossy_min_chars":original.chars().count() + 1}}});
+    let result = prepare_wire(&call);
+    let output = result["output"]
+        .as_str()
+        .expect("shell text stays admissible");
+    assert!(!output.contains("$tf_ref"));
+    assert_eq!(restore_wire(json!({"text":output}))["output"], original);
+    assert!(!root.exists());
+}
+
+#[test]
 fn terminal_cleanup_folds_complete_controls_and_restores_exact_bytes() {
     use serde_json::json;
 

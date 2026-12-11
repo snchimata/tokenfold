@@ -7,14 +7,14 @@ pub(super) fn is_error_word(word: &str) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum LogSignal {
+pub(crate) enum LogSignal {
     Diagnostic,
     TraceStart,
     Summary,
     Other,
 }
 
-pub(super) fn log_signal(line: &str) -> LogSignal {
+pub(crate) fn log_signal(line: &str) -> LogSignal {
     let line = super::logs::strip_timestamp(line.trim());
     if line.starts_with("Traceback (most recent call last):")
         || line.starts_with("stack backtrace:")
@@ -71,6 +71,6 @@ pub(super) fn log_signal(line: &str) -> LogSignal {
     LogSignal::Other
 }
 
-pub(super) fn diagnostic_continuation(line: &str) -> bool {
+pub(crate) fn diagnostic_continuation(line: &str) -> bool {
     !line.trim().is_empty() && (line.starts_with([' ', '\t']) || line.starts_with("assertion "))
 }
