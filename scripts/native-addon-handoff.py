@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import tarfile
 
 
 PLATFORMS = {
@@ -76,6 +77,31 @@ def select(receipt: str, repo: str, version: str, sha: str, run_path: str, artif
     return validate_artifacts(selected)
 
 
+def verify_package(path: Path, platform: str, version: str) -> None:
+    host, cpu, *libc = platform.split("-")
+    expected = {"name": f"@tokenfold/native-{platform}", "version": version, "main": "tokenfold.node",
+                "os": [host], "cpu": [cpu], "libc": (libc or ["glibc"]) if host == "linux" else None}
+    manifest = "package/package.json"
+    missing = {manifest, "package/LICENSE", "package/tokenfold.node"}
+    error = f"invalid npm package metadata or members in {path.name}"
+    package = None
+    try:
+        with tarfile.open(path, "r|gz") as archive:
+            for member in archive:
+                if member.name not in missing or not member.isfile() or member.size <= 0:
+                    raise ValueError(error)
+                missing.remove(member.name)
+                if member.name == manifest:
+                    if member.size > 64 * 1024:
+                        raise ValueError(error)
+                    with archive.extractfile(member) as source:
+                        package = json.load(source)
+    except (tarfile.TarError, OSError, EOFError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(error) from exc
+    if missing or not isinstance(package, dict) or any(package.get(key) != value for key, value in expected.items()):
+        raise ValueError(error)
+
+
 def stage(version: str, source_dir: str, output_dir: str) -> None:
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?", version):
         raise ValueError("invalid npm addon version")
@@ -96,6 +122,7 @@ def stage(version: str, source_dir: str, output_dir: str) -> None:
         with tarball.open("rb") as data:
             if hashlib.file_digest(data, "sha256").hexdigest() != fields[0]:
                 raise ValueError(f"checksum mismatch for {tarball.name}")
+        verify_package(tarball, platform, version)
         tarballs.append(tarball)
 
     output.mkdir(parents=True)

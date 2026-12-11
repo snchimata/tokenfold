@@ -118,7 +118,8 @@ gh pr create --fill && gh pr merge --squash --delete-branch
 git switch main && git pull
 git tag -a "v$VERSION" -m "v$VERSION" && git push origin "v$VERSION"   # fires release.yml
 # Wait for the GitHub Release and the successful Release run. Copy the npm
-# addon handoff receipt (RUN_ID:ID,ID,ID,ID,ID) from that run's summary.
+# addon handoff receipt (RUN_ID followed by seven artifact IDs) from that run's summary.
+# Staging also verifies each addon's embedded version, platform and libc.
 read -r NATIVE_ARTIFACTS
 gh workflow run publish-packages.yml --ref "v$VERSION" -f version="$VERSION" \
   -f native_artifacts="$NATIVE_ARTIFACTS"  # qualification only by default

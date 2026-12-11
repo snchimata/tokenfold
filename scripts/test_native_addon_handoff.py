@@ -1,10 +1,12 @@
 """Exercise the native-addon release handoff without GitHub or npm access."""
 import hashlib
+import io
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -96,18 +98,36 @@ class NativeHandoff(unittest.TestCase):
         self.receipt = self.receipt.replace("105", "104")
         self.assert_refused(self.command("select"), "unique artifact IDs")
 
-    def test_copies_only_verified_tarballs_unchanged(self):
+    def archive(self, path, platform, **overrides):
+        host, cpu, *variant = platform.split("-")
+        package = {"name": f"@tokenfold/native-{platform}", "version": VERSION,
+                   "main": "tokenfold.node", "os": [host], "cpu": [cpu]}
+        if host == "linux":
+            package["libc"] = variant or ["glibc"]
+        package.update(overrides)
+        with tarfile.open(path, "w:gz") as archive:
+            for name, data in (("package.json", json.dumps(package).encode()),
+                               ("LICENSE", b"synthetic license"), ("tokenfold.node", b"synthetic addon")):
+                member = tarfile.TarInfo(f"package/{name}")
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        path.with_name(path.name + ".sha256").write_text(f"{digest}  {path.name}\n")
+
+    def make_downloads(self):
         source = self.temp / "downloaded"
-        output = self.temp / "npm-tarballs"
         names = []
         for folder, platform in ADDONS.items():
             directory = source / folder
             directory.mkdir(parents=True)
             name = f"tokenfold-native-{platform}-{VERSION}.tgz"
             names.append(name)
-            data = f"immutable:{name}".encode()
-            (directory / name).write_bytes(data)
-            (directory / (name + ".sha256")).write_text(f"{hashlib.sha256(data).hexdigest()}  {name}\n")
+            self.archive(directory / name, platform)
+        return source, set(names)
+
+    def test_copies_only_verified_tarballs_unchanged(self):
+        source, names = self.make_downloads()
+        output = self.temp / "npm-tarballs"
         victim = next(source.glob("*/*.tgz"))
         original = victim.read_bytes()
         victim.write_bytes(b"different artifact bytes")
@@ -121,8 +141,19 @@ class NativeHandoff(unittest.TestCase):
         extra.unlink()
         result = self.command("stage", VERSION, source, output)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual({file.name for file in output.iterdir()}, set(names))
+        self.assertEqual({file.name for file in output.iterdir()}, names)
         self.assertEqual((output / victim.name).read_bytes(), original)
+
+    def test_rejects_wrong_embedded_npm_identity_even_with_a_matching_checksum(self):
+        source, _ = self.make_downloads()
+        platform = "linux-arm64-musl"
+        path = source / "sdk-native-aarch64-unknown-linux-musl" / f"tokenfold-native-{platform}-{VERSION}.tgz"
+        for number, override in enumerate(({"version": "0.6.2"}, {"libc": ["glibc"]}, {"cpu": ["x64"]})):
+            with self.subTest(override=override):
+                output = self.temp / f"npm-tarballs-{number}"
+                self.archive(path, platform, **override)
+                self.assert_refused(self.command("stage", VERSION, source, output), "npm package metadata")
+                self.assertFalse(output.exists())
 
     def assert_refused(self, result, reason):
         self.assertNotEqual(result.returncode, 0)
