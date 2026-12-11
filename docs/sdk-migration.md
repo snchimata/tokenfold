@@ -47,6 +47,9 @@ In `prepare`, use `format="auto"`, `"text"`, or a detector label such as
 it cannot rewrite embedded message content. Other detector hints are for
 string inputs.
 
+Git porcelain v2 output with a stash count remains protected when branch headers
+or structured status records identify it. A stash-like heading alone is not a Git status.
+
 `format="search"` opts in to a lossless fold for repeated paths in
 `path:line:excerpt` search output. It preserves line numbers, excerpt bytes, and
 line endings. Pass the folded text to `restore` to recover the original.

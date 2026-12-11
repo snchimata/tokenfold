@@ -93,6 +93,36 @@ fn labelled_corpus_has_at_least_95_percent_accuracy() {
 }
 
 #[test]
+fn porcelain_v2_stash_counts_need_corroborating_status_lines() {
+    for name in ["porcelain-v2-changed", "porcelain-v2-stash-no-branch"] {
+        let (_, _, Payload::Text(status)) = corpus().find(|(_, key, _)| *key == name).unwrap()
+        else {
+            panic!("fixture must be text");
+        };
+        assert_eq!(
+            detect(status.as_bytes()).to_string(),
+            "git_status",
+            "{name}"
+        );
+        let bad_count = status.replace("# stash 2", "# stash +2");
+        assert_ne!(
+            detect(bad_count.as_bytes()).to_string(),
+            "git_status",
+            "{name}"
+        );
+    }
+    assert_ne!(detect(b"# stash 2\n").to_string(), "git_status");
+    assert_ne!(
+        detect(b"# stash 2\n\nNotes about work.\n").to_string(),
+        "git_status"
+    );
+    assert_ne!(
+        detect(b"# stash 2\n\n? How do I recover this stash?\n").to_string(),
+        "git_status"
+    );
+}
+
+#[test]
 fn labelled_code_and_git_status_never_enter_the_lossy_text_compressor() {
     let policy = CompressionPolicy::builder()
         .preset(Preset::Aggressive)

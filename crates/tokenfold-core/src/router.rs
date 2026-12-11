@@ -544,6 +544,10 @@ fn legacy_diff_start<'a>(first: &str, mut rest: impl Iterator<Item = &'a str>) -
 }
 
 fn git_status<'a>(first: &str, mut rest: impl Iterator<Item = &'a str> + Clone) -> bool {
+    let stash_header = |line: &str| {
+        line.strip_prefix("# stash ")
+            .is_some_and(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
+    };
     if let Some(oid) = first.strip_prefix("# branch.oid ") {
         return (oid == "(initial)" || is_git_oid(oid))
             && rest.next().is_some_and(|line| {
@@ -553,8 +557,16 @@ fn git_status<'a>(first: &str, mut rest: impl Iterator<Item = &'a str> + Clone) 
             && rest.all(|line| {
                 line.starts_with("# branch.upstream ")
                     || line.starts_with("# branch.ab ")
+                    || stash_header(line)
                     || status_v2_entry(line)
             });
+    }
+    if stash_header(first) {
+        // A stash-like heading and free-form question or ignored paths are ambiguous.
+        return rest
+            .clone()
+            .any(|line| matches!(line.split_ascii_whitespace().next(), Some("1" | "2" | "u")))
+            && rest.all(status_v2_entry);
     }
     if first.starts_with("On branch ") || first.starts_with("HEAD detached ") {
         return rest.any(|line| {
