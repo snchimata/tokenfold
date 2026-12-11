@@ -90,7 +90,10 @@ def validate_approval(m, a):
         cd.require(m["arms"][arm]["transformation"] in ("identity", "tokenfold"), "unsupported execution transformation")
         if m["arms"][arm]["transformation"] == "tokenfold":
             cd.require(m["arms"][arm]["config_hash"] == cd.canonical_digest(m["execution"]["tokenfold_argv"]), "Tokenfold config pin mismatch")
-            validate_tokenfold_argv(m["execution"]["tokenfold_argv"])
+            compressor = validate_tokenfold_argv(m["execution"]["tokenfold_argv"])
+            if compressor is not None:
+                cd.require(arm == "candidate" and m["arms"]["baseline"]["transformation"] == "identity",
+                           "isolated compressor qualification requires an identity baseline")
 
 
 def minimal_environment(extra=None):
@@ -233,25 +236,78 @@ class Container:
 
 def validate_tokenfold_argv(argv):
     cd.require(len(argv) >= 3 and argv[1:3] == ["compress", "-"], "only stdin tokenfold compress is supported")
-    pairs = {"--format", "--target-tokens", "--preset", "--encoding"}
-    index = 3
-    while index < len(argv):
-        cd.require(argv[index] in pairs and index + 1 < len(argv) and not argv[index + 1].startswith("-"), "unsupported Tokenfold flag/recovery scope")
-        index += 2
+    pairs = {"--format", "--target-tokens", "--preset", "--encoding", "--compressors", "--representation"}
+    options = {}
+    for index in range(3, len(argv), 2):
+        name = argv[index]
+        cd.require(name in pairs and name not in options and index + 1 < len(argv) and not argv[index + 1].startswith("-"),
+                   "unsupported Tokenfold flag/recovery scope")
+        options[name] = argv[index + 1]
+    compressor = options.get("--compressors")
+    representation = options.get("--representation")
+    if compressor is None:
+        cd.require(representation is None, "representation requires an isolated compressor")
+        return None
+    # The legacy dictionary codec is covered by core goldens, not selectable on this 0.7 path.
+    cd.require(compressor in ("json_minify", "json_field_fold", "log_field_fold"),
+               "qualification requires one supported lossless compressor")
+    formats = ("text", "command", "command_output") if compressor == "log_field_fold" else ("json",)
+    cd.require(options.get("--format") in formats, "isolated compressor requires its explicit generic JSON or log format")
+    cd.require(representation == "folded" if compressor == "json_field_fold" else representation in (None, "json"),
+               "representation does not match the isolated compressor")
+    cd.require(options.get("--encoding", "json") == "json", "isolated compressor qualification excludes alternate encodings")
+    return compressor
+
+
+def has_column_frame(raw):
+    """Check treatment exposure; native Rust still owns validation and the inverse."""
+    try:
+        pending = [json.loads(raw, object_pairs_hook=cd._pairs, parse_constant=cd._not_integer)]
+    except (ValueError, RecursionError) as exc:
+        raise cd.ContractError("unverifiable column frame JSON") from exc
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            cols, rows = value.get("__tf_cols__"), value.get("__tf_rows__")
+            if (isinstance(cols, list) and cols and all(isinstance(c, str) for c in cols)
+                    and isinstance(rows, list) and rows and all(isinstance(r, list) for r in rows)):
+                return True
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+    return False
 
 
 def tokenfold_transform(container, argv, source, seconds, limit):
-    validate_tokenfold_argv(argv)
+    compressor = validate_tokenfold_argv(argv)
     payload, receipt_bytes = container.invoke(argv, source, seconds, limit, capture_stderr=True)
     try:
         receipt = json.loads(receipt_bytes, object_pairs_hook=cd._pairs, parse_float=str, parse_constant=cd._not_integer)
     except (json.JSONDecodeError, UnicodeError) as exc:
         raise cd.ContractError("missing Tokenfold receipt") from exc
-    cd.require(isinstance(receipt, dict) and receipt.get("schema_version") in ("1.0", "2.0") and
-               receipt.get("status") in ("compressed", "passthrough"), "unsupported Tokenfold receipt")
+    cd.require(isinstance(receipt, dict), "unsupported Tokenfold receipt")
+    version = receipt.get("schema_version")
+    cd.require(isinstance(version, str) and (version == "1.0" or re.fullmatch(r"2\.[0-9]+", version))
+               and receipt.get("status") in ("compressed", "passthrough"), "unsupported Tokenfold receipt")
+    cd.require(receipt.get("fidelity") in (None, "lossless"), "non-lossless Tokenfold evidence is not supported")
     cd.require(b'"$tf_ref"' not in payload and not receipt.get("pruning") and not receipt.get("retrieval"), "retrieval-capable execution needs a separately admitted adapter")
     disposition = "fallback" if receipt.get("bypass") else "no_op" if payload == source else "applied"
     cd.require(disposition != "fallback" or payload == source, "fallback did not preserve source")
+    if compressor is not None:
+        steps = receipt.get("transforms")
+        cd.require(version.startswith("2.") and receipt.get("fidelity") == "lossless" and isinstance(steps, list)
+                   and all(isinstance(step, dict) and isinstance(step.get("id"), str) and isinstance(step.get("status"), str)
+                           for step in steps), "missing isolated lossless transform evidence")
+        cd.require(receipt.get("encoding") is None and receipt.get("output_encoding") in (None, "json", "native"),
+                   "unexpected encoding in isolated compressor receipt")
+        applied = {step["id"] for step in steps if step["status"] == "applied"}
+        changed = payload != source
+        cd.require(len(payload) <= len(source) and (receipt["status"] == "compressed") == changed
+                   and applied == ({compressor} if changed else set()),
+                   "Tokenfold reply does not match the isolated compressor treatment")
+        if changed and compressor == "json_field_fold":
+            cd.require(has_column_frame(payload) and not has_column_frame(source),
+                       "isolated column folding did not expose a new column frame")
     return {"payload": payload, "receipt_bytes": receipt_bytes, "disposition": disposition}
 
 

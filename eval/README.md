@@ -224,8 +224,18 @@ The current local executor is deliberately narrow:
 - Identity or the existing Tokenfold CLI only. `tokenfold_argv` starts with an
   absolute executable, `compress`, `-`; supported option/value pairs are
   `--format`, `--target-tokens`, `--preset`, `--encoding`. Its canonical digest
-  must equal the arm config hash. The real stderr compression receipt (supported
-  versions 1.0/2.0) is preserved; bypass is fallback, not successful compression.
+  must equal the arm config hash. The real stderr compression receipt (version
+  1.0 or additive 2.x) is preserved; bypass is fallback, not successful compression.
+  For per-compressor qualification, use an identity baseline and exactly one
+  candidate `--compressors` value: `json_minify`, `json_field_fold`, or
+  `log_field_fold`. Set an explicit `--format json` for the JSON compressors
+  or `--format command` or `--format text` for log folding. Column folding
+  requires `--representation folded` and must emit a new column frame;
+  whitespace-only minification does not count as column-fold exposure.
+  The runner checks that a changed payload identifies only that compressor
+  as applied in a lossless receipt. A no-op stays a no-op; redaction is never
+  attributed to the compressor. This does not enable an experimental transform,
+  attempt the legacy dictionary path, or replace held-out task evidence.
   Pruning/retrieval, required-group/Select execution and arbitrary transforms need
   separately admitted adapters; they are refused rather than silently losing
   recovery semantics. Recorded external evidence is still supported.
