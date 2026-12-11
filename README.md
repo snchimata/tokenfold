@@ -184,13 +184,15 @@ resolvable). See
 override. Trusted filters for Git, build, and test output
 are available through `tokenfold filters list`.
 
-Launch native Claude Code through a local proxy, or preview an agent route:
+Launch native Claude Code or a supported Codex exec session through a local proxy:
 
 ```bash
 tokenfold launch --list
 tokenfold launch claude --dry-run --1m --tool-search auto:5
 tokenfold launch claude -- --continue
-tokenfold launch codex --dry-run -- resume --last
+tokenfold launch codex --dry-run -- exec --json
+tokenfold launch codex -- exec --json "Summarize the working tree"
+tokenfold launch codex -- e resume --last "List the open questions"
 ```
 
 The JSON preview lists only Tokenfold-managed environment and argument values;
@@ -200,8 +202,22 @@ agent credentials, and shows port `0` as the OS-assigned port placeholder unless
 launcher flag. The Codex preview shows the built-in OpenAI API route, not a
 custom provider or a ChatGPT sign-in route. Put `exec` or `e` immediately after
 Tokenfold's `--` to preview the matching subcommand overrides. Use Codex's own
-`--` before a literal prompt that resembles a CLI option. Live Codex launcher
-routing is not available yet.
+`--` before a literal prompt that resembles a CLI option.
+
+Codex live launch currently requires the native Codex CLI **0.147.0** on `PATH`
+and an explicit `CODEX_API_KEY` with no `CODEX_ACCESS_TOKEN`. It supports `exec`
+(or `e`), `resume --last`, one prompt, `--json`, `--ephemeral`,
+`--skip-git-repo-check`, `--model`, and `--sandbox read-only|workspace-write`
+(put `--sandbox` before `resume`, if used). Use Codex's `--` for a literal
+`review` or `help` prompt.
+Tokenfold starts a stateless loopback proxy for that command, checks the
+launch bearer before forwarding requests, and closes the proxy when Codex exits.
+The launcher does not rewrite saved Codex credentials or session history. It
+uses the built-in OpenAI route over HTTP/SSE; interactive mode, ChatGPT sign-in,
+managed auth, custom routes, operator route headers, and WebSocket relay are
+not supported by this launcher path. The only alternate upstream accepted by
+live Codex launch is numeric loopback HTTP for local testing; use a synthetic
+key there. The launcher is not a network sandbox.
 
 Claude live launch requires the native `claude` executable on `PATH` and
 `tokenfold-proxy` beside `tokenfold` or on `PATH` when starting a new proxy.

@@ -411,6 +411,14 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
         let _ = request.respond(response);
         return status;
     }
+    if !is_control && !config.admission.matches_codex_key(&headers) {
+        let (_, response) = error_response(
+            401,
+            "the owned Codex proxy requires the launch API key without alternate credentials",
+        );
+        let _ = request.respond(response);
+        return 401;
+    }
     let retain_body =
         !is_control || (method == Method::Post && matches!(path, "/v1/compress" | "/v1/retrieve"));
     let body = match read_body_or_refuse(&mut request, config.max_body_bytes, retain_body) {

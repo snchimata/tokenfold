@@ -79,5 +79,7 @@ request reaches the fixture. This mode uses the real launcher preview to build
 the managed argv, overrides a conflicting scratch provider and base URL, and
 checks a local 426 on each owned proxy. Both modes resume the same stored thread
 with ordered user messages intact and retain the `openai` provider on disk.
-Neither mode qualifies live `tokenfold launch codex`, a WebSocket relay, or a
-commercial provider.
+Add `--launcher` with `--tokenfold` to exercise the real API-key `exec` launcher
+and its default stateless proxy. The probe checks unchanged scratch auth/config,
+no registered run, and closed ports. None of these modes qualifies interactive
+launch, a WebSocket relay, or a commercial provider.

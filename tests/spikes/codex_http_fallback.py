@@ -6,7 +6,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import socket
 import subprocess
 import tempfile
 from threading import Thread
@@ -39,7 +41,8 @@ def response_events(model, turn):
         yield b"data: " + json.dumps(event).encode() + b"\n\n"
 
 
-def probe(codex, tokenfold):
+def probe(codex, tokenfold, launcher=False):
+    prompts = ["review", PROMPTS[1]] if launcher else PROMPTS
     events = []
     received_prompts = []
     thread_ids = []
@@ -82,7 +85,7 @@ def probe(codex, tokenfold):
             body = json.loads(self.rfile.read(size))
             texts = (part.get("text") for item in body["input"] if item.get("role") == "user"
                      for part in item.get("content", []) if part.get("type") == "input_text")
-            received_prompts.append(tuple(PROMPTS.index(text) for text in texts if text in PROMPTS))
+            received_prompts.append(tuple(prompts.index(text) for text in texts if text in prompts))
             events.append("responses")
             self.reply(200, b"".join(response_events(body["model"], len(received_prompts))), "text/event-stream")
 
@@ -103,39 +106,57 @@ def probe(codex, tokenfold):
                 "TOKENFOLD_PROXY_NO_ENV_PROXY": "true", "TOKENFOLD_ANALYTICS_ENABLED": "false",
             })
             # Use a conflicting, local-only config to check the managed route wins.
-            (Path(temp) / "codex/config.toml").write_text(
+            config_path = Path(temp) / "codex/config.toml"
+            config_path.write_text(
                 f'model_provider = "unused_fixture"\nopenai_base_url = "{base}/must-not-use"\n'
+                'web_search = "disabled"\ncheck_for_update_on_startup = false\n'
+                '[analytics]\nenabled = false\n[features]\napps = false\n'
                 '[model_providers.unused_fixture]\n'
                 f'name = "Unused fixture"\nbase_url = "{base}/must-not-use"\nwire_api = "responses"\n',
                 encoding="utf8",
             )
+            auth_path = Path(temp) / "codex/auth.json"
+            auth_before = b'{"auth_mode":"apikey","OPENAI_API_KEY":"unused-stored-fixture"}\n'
+            auth_path.write_bytes(auth_before)
+            config_before = config_path.read_bytes()
             common = [
-                "--skip-git-repo-check", "--json", "--model", "gpt-5.4", "--disable", "apps",
-                "--sandbox", "read-only", "-c", "analytics.enabled=false", "-c", "check_for_update_on_startup=false",
-                "-c", 'web_search="disabled"',
+                "--skip-git-repo-check", "--json", "--model", "gpt-5.4", "--sandbox", "read-only",
             ]
-            for i, prompt in enumerate(PROMPTS):
+            for i, prompt in enumerate(prompts):
                 before_events, before_prompts = len(events), len(received_prompts)
-                forwarded = ["e" if i else "exec", *common, *(["resume", "--last"] if i else []), prompt]
+                forwarded = ["e" if i else "exec", *common, *(["resume", "--last"] if i else []),
+                             *(["--"] if launcher and not i else []), prompt]
                 with tempfile.TemporaryFile(mode="w+", encoding="utf8") as proxy_log:
-                    ingress = provider_only(tokenfold, temp, env, base, stderr=proxy_log) if tokenfold else nullcontext(base)
+                    ingress = provider_only(tokenfold, temp, env, base, stderr=proxy_log) if tokenfold and not launcher else nullcontext(base)
                     with ingress as endpoint:
-                        if tokenfold:
+                        if launcher:
+                            command = [str(tokenfold), "launch", "codex", "--upstream", base, "--", *forwarded]
+                        elif tokenfold:
                             preview = subprocess.check_output([
                                 str(tokenfold), "launch", "codex", "--dry-run", "--stateless", "--upstream", base,
                                 "--", *forwarded,
                             ], cwd=temp, env={**env, "TOKENFOLD_PORT": endpoint.rsplit(":", 1)[1]}, text=True, timeout=5)
                             route = json.loads(preview)["argv"]
                             assert route[0] == forwarded[0], route
+                            command = [str(codex), *route, *forwarded[1:]]
                         else:
                             route = [forwarded[0], "-c", 'model_provider="openai"', "-c", f'openai_base_url="{endpoint}/v1"']
+                            command = [str(codex), *route, *forwarded[1:]]
                         try:
-                            result = subprocess.run([str(codex), *route, *forwarded[1:]], cwd=temp, env=env,
+                            result = subprocess.run(command, cwd=temp, env=env,
                                                     stdin=subprocess.DEVNULL, timeout=25, capture_output=True,
                                                     text=True, encoding="utf8")
                         except subprocess.TimeoutExpired as error:
                             raise AssertionError(f"Codex probe timed out: {events}, {error.stdout!r}, {error.stderr!r}") from None
-                    if tokenfold:
+                    if launcher:
+                        assert "GET /v1/responses -> 426 " in result.stderr, result.stderr
+                        bound = re.search(r"tokenfold-proxy listening on 127\.0\.0\.1:(\d+)", result.stderr)
+                        assert bound, result.stderr
+                        with socket.socket() as check:
+                            check.settimeout(1)
+                            assert check.connect_ex(("127.0.0.1", int(bound[1]))) != 0, "owned proxy outlived launcher"
+                        assert not (Path(temp) / "tokenfold/run").exists(), "stateless launcher wrote a run registry"
+                    elif tokenfold:
                         proxy_log.seek(0)
                         assert any(line.startswith("GET /v1/responses -> 426 ") for line in proxy_log), "Codex did not negotiate a local 426"
                 assert result.returncode == 0, f"exit {result.returncode}: {result.stdout[-2500:]}\n{result.stderr[-2500:]}\n{events}"
@@ -154,6 +175,7 @@ def probe(codex, tokenfold):
                     break
             else:
                 raise AssertionError("the native Codex session was not recorded")
+            assert auth_path.read_bytes() == auth_before and config_path.read_bytes() == config_before
         finally:
             server.shutdown()
             worker.join()
@@ -165,7 +187,7 @@ def probe(codex, tokenfold):
         assert "websocket" not in transport, transport
     else:
         assert transport[0] == "websocket", transport
-    print(json.dumps({"provider": "openai", "proxy": bool(tokenfold), "upstream": transport,
+    print(json.dumps({"provider": "openai", "proxy": bool(tokenfold), "launcher": launcher, "upstream": transport,
                       "blocked_other_connects": events.count("denied_connect"), "resumed": True, "completed": True}))
 
 
@@ -173,9 +195,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--codex", type=Path, default=shutil.which("codex"))
     parser.add_argument("--tokenfold", type=Path, help="Use the tokenfold-proxy binary beside this CLI")
+    parser.add_argument("--launcher", action="store_true", help="Run the real Tokenfold launcher rather than its preview")
     args = parser.parse_args()
     if not args.codex:
         parser.error("Codex executable not found")
+    if args.launcher and not args.tokenfold:
+        parser.error("--launcher requires --tokenfold")
     codex = args.codex.resolve()
     print(subprocess.check_output([str(codex), "--version"], text=True).strip(), flush=True)
-    probe(codex, args.tokenfold.resolve() if args.tokenfold else None)
+    probe(codex, args.tokenfold.resolve() if args.tokenfold else None, args.launcher)

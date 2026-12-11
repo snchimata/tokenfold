@@ -1734,6 +1734,97 @@ fn responses_upgrade_signals_http_fallback_without_waiting_for_a_body() {
 // ---- startup validation ----
 
 #[test]
+fn owned_codex_proxy_requires_the_launch_bearer_for_upstream_requests() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", upstream.server_addr());
+    let provider = thread::spawn(move || {
+        let request = upstream
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let _ = request.respond(Response::from_string("provider reached"));
+    });
+    let mut command = Command::new(bin());
+    command
+        .args([
+            "--launch-stdio",
+            "--stateless",
+            "--bind",
+            "127.0.0.1:0",
+            "--upstream",
+            &base,
+            "--insecure-upstream",
+            "--no-env-proxy",
+        ])
+        .env("TOKENFOLD_LAUNCH_CODEX_API", "1")
+        .env("CODEX_API_KEY", "fixture-launch-api-key")
+        .env_remove("TOKENFOLD_PROXY_TOKEN")
+        .env_remove("TOKENFOLD_CONFIG")
+        .stdin(Stdio::piped());
+    let proxy = ProxyProcess::spawn_configured(command);
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    const AUTH: (&str, &str) = ("Authorization", "Bearer fixture-launch-api-key");
+    for headers in [
+        &[][..],
+        &[("Authorization", "Bearer unexpected-fixture-auth")],
+        &[AUTH, AUTH],
+        &[AUTH, ("X-Api-Key", "another-fixture")],
+        &[AUTH, ("Cookie", "account=another-fixture")],
+    ] {
+        let mut request = client.post(proxy.url("/v1/responses"));
+        for &(name, value) in headers {
+            request = request.header(name, value);
+        }
+        let rejected = request.send(b"{}".as_slice()).unwrap();
+        assert_eq!(rejected.status(), 401, "{headers:?}");
+    }
+    let authorized = client
+        .post(proxy.url("/v1/responses"))
+        .header("Authorization", "Bearer fixture-launch-api-key")
+        .send(b"{}".as_slice())
+        .unwrap();
+    assert_eq!(body_text(authorized), "provider reached");
+    provider.join().unwrap();
+}
+
+#[test]
+fn owned_codex_proxy_refuses_operator_header_overrides() {
+    let result = Command::new(bin())
+        .args([
+            "--launch-stdio",
+            "--stateless",
+            "--bind",
+            "127.0.0.1:0",
+            "--upstream",
+            "http://127.0.0.1:9",
+            "--insecure-upstream",
+            "--no-env-proxy",
+            "--route-header",
+            "Authorization=ENV:FIXTURE_ROUTE_AUTH",
+        ])
+        .env("TOKENFOLD_LAUNCH_CODEX_API", "1")
+        .env("CODEX_API_KEY", "fixture-launch-api-key")
+        .env("FIXTURE_ROUTE_AUTH", "Bearer fixture-alternate-key")
+        .env_remove("TOKENFOLD_CONFIG")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(5), "{result:?}");
+    assert!(
+        result.stdout.is_empty(),
+        "the proxy reported readiness: {result:?}"
+    );
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains("route headers") && !stderr.contains("fixture-alternate-key"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn local_openai_compatible_routes_are_direct_and_label_actual_provider_attempts() {
     const REQUEST: &str =
         r#"{"model":"fixture-model","messages":[{"role":"user","content":"say hello"}]}"#;

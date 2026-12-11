@@ -9,6 +9,7 @@ use tokenfold_core::TokenFoldError;
 use tokenfold_core::transforms::redaction::contains_secret;
 
 const CLAUDE_CLIENT_USAGE: &str = "uncompressed";
+const CODEX_VERSION: &str = "0.147.0";
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -43,7 +44,7 @@ const TARGETS: [Target<'static>; 2] = [
         agent: Agent::Codex,
         routing: Routing::Argv,
         upstream: "https://api.openai.com",
-        recorded_version: "0.147.0",
+        recorded_version: CODEX_VERSION,
     },
 ];
 
@@ -98,6 +99,8 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
     let mut env = BTreeMap::new();
     let mut argv = Vec::new();
     let port = port()?;
+    let stateless =
+        args.stateless || (agent == Agent::Codex && codex_exec_prefix(&args.forwarded).is_some());
     let local = format!("http://127.0.0.1:{port}");
     match agent {
         Agent::Claude => {
@@ -131,27 +134,50 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
                 ));
             }
             check_codex_args(&args.forwarded)?;
-            // `exec` resolves its own overrides. Do not rely on the parent parser to inherit them.
-            if let Some(command) = codex_exec_prefix(&args.forwarded) {
-                argv.push(command.into());
-            }
-            argv.extend([
-                "-c".into(),
-                "model_provider=\"openai\"".into(),
-                "-c".into(),
-                format!("openai_base_url=\"{local}/v1\""),
-            ]);
+            argv = codex_route(codex_exec_prefix(&args.forwarded), &local);
         }
     }
     if !args.dry_run {
         if agent == Agent::Codex {
-            return Err(invalid(
-                "stock Codex live routing is not qualified without the WebSocket relay; use --dry-run",
-            ));
+            let command = codex_exec_prefix(&args.forwarded).ok_or_else(|| invalid(
+                "Codex launch currently supports API-key exec and e; use --dry-run for interactive or other modes",
+            ))?;
+            check_live_codex_exec(&args.forwarded[1..])?;
+            // runtime::upstream only admits plaintext HTTP on numeric loopback.
+            if upstream != target.upstream && !upstream.starts_with("http://") {
+                return Err(invalid(
+                    "Codex exec launch requires the OpenAI API or a numeric loopback HTTP upstream",
+                ));
+            }
+            let mut child = runtime::codex_command()?;
+            return runtime::run(agent, config, &upstream, port, stateless, |address| {
+                let local = format!("http://{address}");
+                child
+                    .args(codex_route(Some(command), &local))
+                    .args(["-c", "cli_auth_credentials_store=\"ephemeral\""])
+                    .args(&args.forwarded[1..]);
+                for key in [
+                    "HTTP_PROXY",
+                    "HTTPS_PROXY",
+                    "ALL_PROXY",
+                    "http_proxy",
+                    "https_proxy",
+                    "all_proxy",
+                ] {
+                    child.env(key, &local);
+                }
+                child
+                    .env("NO_PROXY", "127.0.0.1")
+                    .env("no_proxy", "127.0.0.1");
+                child
+            });
         }
         let mut child = runtime::claude_command()?;
         child.args(&argv).args(&args.forwarded).envs(env);
-        return runtime::run(child, config, &upstream, port, args.stateless);
+        return runtime::run(agent, config, &upstream, port, stateless, |address| {
+            child.env("ANTHROPIC_BASE_URL", format!("http://{address}"));
+            child
+        });
     }
     println!(
         "{}",
@@ -164,7 +190,7 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
             argv,
             files: [],
             forwarded_arg_count: args.forwarded.len(),
-            stateless: args.stateless,
+            stateless,
             client_usage: if agent == Agent::Claude {
                 CLAUDE_CLIENT_USAGE
             } else {
@@ -251,6 +277,67 @@ fn codex_exec_prefix(args: &[OsString]) -> Option<&str> {
     args.first()?
         .to_str()
         .filter(|arg| matches!(*arg, "exec" | "e"))
+}
+
+fn codex_route(command: Option<&str>, local: &str) -> Vec<String> {
+    // `exec` resolves its own overrides; this prefix is also used in the non-executing preview.
+    command
+        .into_iter()
+        .map(str::to_owned)
+        .chain([
+            "-c".into(),
+            "model_provider=\"openai\"".into(),
+            "-c".into(),
+            format!("openai_base_url=\"{local}/v1\""),
+        ])
+        .collect()
+}
+
+fn check_live_codex_exec(forwarded: &[OsString]) -> Result<(), TokenFoldError> {
+    let invalid_args = || {
+        invalid(
+            "unsupported Codex exec arguments; launch accepts --json, --ephemeral, --skip-git-repo-check, --model, --sandbox, resume --last and one prompt",
+        )
+    };
+    let mut args = forwarded.iter();
+    let mut resumed = false;
+    while let Some(arg) = args.next() {
+        match arg.to_str().ok_or_else(invalid_args)? {
+            "--json" | "--ephemeral" | "--skip-git-repo-check" => {}
+            "--model" | "-m" => {
+                if !args
+                    .next()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(|value| !value.is_empty() && !value.starts_with('-'))
+                {
+                    return Err(invalid_args());
+                }
+            }
+            "--sandbox" | "-s" if !resumed => {
+                if !args
+                    .next()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(|value| matches!(value, "read-only" | "workspace-write"))
+                {
+                    return Err(invalid_args());
+                }
+            }
+            "resume" if !resumed => {
+                if args.next().is_none_or(|value| value != "--last") {
+                    return Err(invalid_args());
+                }
+                resumed = true;
+            }
+            "--" if args.len() <= 1 => return Ok(()),
+            // Native exec treats these as subcommands unless disambiguated by "--".
+            "review" | "help" if !resumed => return Err(invalid_args()),
+            prompt if (!prompt.starts_with('-') || prompt == "-") && args.len() == 0 => {
+                return Ok(());
+            }
+            _ => return Err(invalid_args()),
+        }
+    }
+    Ok(())
 }
 
 fn check_codex_args(forwarded: &[OsString]) -> Result<(), TokenFoldError> {

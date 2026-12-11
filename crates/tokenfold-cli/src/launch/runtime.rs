@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use std::{env, thread};
 
 use tokenfold_core::TokenFoldError;
-use tokenfold_core::proxy_registry::{MAX_RECORD_BYTES, ProxyRun};
+use tokenfold_core::proxy_registry::{LAUNCH_CODEX_API_ENV, MAX_RECORD_BYTES, ProxyRun};
 use tokenfold_core::retrieval_store::hex_sha256;
 use tokenfold_core::transforms::redaction::contains_secret;
 
@@ -83,13 +83,71 @@ pub(super) fn claude_command() -> Result<Command, TokenFoldError> {
     Ok(command)
 }
 
+pub(super) fn codex_command() -> Result<Command, TokenFoldError> {
+    if !env::var("CODEX_API_KEY").is_ok_and(|key| !key.trim().is_empty())
+        || env::var_os("CODEX_ACCESS_TOKEN").is_some_and(|token| !token.is_empty())
+    {
+        return Err(super::invalid(
+            "Codex exec launch requires CODEX_API_KEY and no CODEX_ACCESS_TOKEN",
+        ));
+    }
+    let exe = format!("codex{}", env::consts::EXE_SUFFIX);
+    let path = crate::find_on_path(&exe).ok_or_else(|| {
+        TokenFoldError::ConfigError("native Codex executable not found on PATH".into())
+    })?;
+    let unsupported =
+        || super::invalid("Codex exec launch requires the verified Codex CLI version 0.147.0");
+    let mut version = Command::new(&path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let stdout = version.stdout.take().expect("version stdout is piped");
+    let (send, recv) = mpsc::channel();
+    thread::spawn(move || {
+        let mut output = Vec::new();
+        if stdout.take(65).read_to_end(&mut output).is_ok() {
+            let _ = send.send(output);
+        }
+    });
+    let status = loop {
+        match version.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => thread::sleep(POLL),
+            _ => {
+                kill_and_wait(&mut version);
+                return Err(unsupported());
+            }
+        }
+    };
+    let output = recv
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| unsupported())?;
+    if !status.success()
+        || output.len() == 65
+        || String::from_utf8_lossy(&output).trim() != format!("codex-cli {}", super::CODEX_VERSION)
+    {
+        return Err(unsupported());
+    }
+    Ok(Command::new(path))
+}
+
 pub(super) fn run(
-    mut agent: Command,
+    agent: super::Agent,
     config: Option<&Path>,
     upstream: &str,
     port: u16,
     stateless: bool,
+    prepare_agent: impl FnOnce(SocketAddr) -> Command,
 ) -> Result<i32, TokenFoldError> {
+    let codex = agent == super::Agent::Codex;
+    let client_usage = if codex {
+        "provider"
+    } else {
+        super::CLAUDE_CLIENT_USAGE
+    };
     let interrupted = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&interrupted);
     ctrlc::set_handler(move || signal.store(true, Ordering::SeqCst))
@@ -103,7 +161,7 @@ pub(super) fn run(
         "--upstream",
         upstream,
         "--client-usage",
-        super::CLAUDE_CLIENT_USAGE,
+        client_usage,
         "--shutdown-timeout-secs",
         &shutdown,
     ]
@@ -132,8 +190,8 @@ pub(super) fn run(
         eprintln!("Reusing Tokenfold proxy at {address}");
         address
     } else {
-        let mut proxy = OwnedProxy(start_proxy(&options)?);
-        let Some(address) = proxy.ready(upstream, port, stateless, &interrupted)? else {
+        let mut proxy = OwnedProxy(start_proxy(&options, codex)?);
+        let Some(address) = proxy.ready(upstream, port, stateless, codex, &interrupted)? else {
             return Ok(130);
         };
         owned = Some(proxy);
@@ -142,9 +200,7 @@ pub(super) fn run(
     if interrupted.load(Ordering::SeqCst) {
         return Ok(130);
     }
-    let mut agent = agent
-        .env("ANTHROPIC_BASE_URL", format!("http://{address}"))
-        .spawn()?;
+    let mut agent = prepare_agent(address).spawn()?;
     let result = supervise(
         &mut agent,
         owned.as_mut().map(|proxy| &mut proxy.0),
@@ -156,7 +212,7 @@ pub(super) fn run(
     result
 }
 
-fn start_proxy(options: &[OsString]) -> Result<Child, TokenFoldError> {
+fn start_proxy(options: &[OsString], codex: bool) -> Result<Child, TokenFoldError> {
     let exe = format!("tokenfold-proxy{}", env::consts::EXE_SUFFIX);
     let path = env::current_exe()
         .ok()
@@ -168,7 +224,13 @@ fn start_proxy(options: &[OsString]) -> Result<Child, TokenFoldError> {
                 "native tokenfold-proxy executable not found beside tokenfold or on PATH".into(),
             )
         })?;
-    Ok(Command::new(path)
+    let mut command = Command::new(path);
+    if codex {
+        command.env(LAUNCH_CODEX_API_ENV, "1");
+    } else {
+        command.env_remove(LAUNCH_CODEX_API_ENV);
+    }
+    Ok(command
         .args(options)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -219,6 +281,7 @@ impl OwnedProxy {
         upstream: &str,
         port: u16,
         stateless: bool,
+        codex: bool,
         interrupted: &AtomicBool,
     ) -> Result<Option<std::net::SocketAddr>, TokenFoldError> {
         let stdout = self.0.stdout.take().expect("launcher owns a stdout pipe");
@@ -254,7 +317,8 @@ impl OwnedProxy {
             || run.identity.instance_id.is_empty()
             || run.identity.upstream_sha256 != hex_sha256(upstream.as_bytes())
             || run.identity.reusable
-            || !run.identity.uncompressed_client_usage
+            || run.identity.uncompressed_client_usage == codex
+            || run.identity.codex_api_key_only != codex
             || (stateless && run.identity.registered)
             || self.0.try_wait()?.is_some()
         {

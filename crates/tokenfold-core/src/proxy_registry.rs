@@ -13,6 +13,9 @@ use crate::{Preset, paths};
 /// Maximum size of local registry records and identity responses.
 pub const MAX_RECORD_BYTES: u64 = 4096;
 
+/// Internal marker for an owned proxy restricted to the launcher's Codex bearer.
+pub const LAUNCH_CODEX_API_ENV: &str = "TOKENFOLD_LAUNCH_CODEX_API";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyIdentity {
     pub service: String,
@@ -28,6 +31,9 @@ pub struct ProxyIdentity {
     /// A launcher must not borrow a proxy with different client compaction accounting.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub uncompressed_client_usage: bool,
+    /// A Codex launcher requires explicit confirmation that bearer pinning is active.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub codex_api_key_only: bool,
 }
 
 impl ProxyIdentity {
@@ -48,6 +54,7 @@ impl ProxyIdentity {
             registered,
             reusable: false,
             uncompressed_client_usage: false,
+            codex_api_key_only: false,
         }
     }
 }

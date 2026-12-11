@@ -25,7 +25,9 @@ use tokenfold_core::config::proxy::{
     proxy_bind_address, proxy_preset, resolve_proxy_args,
 };
 use tokenfold_core::config::{AnalyticsSettings, CompressorControls, RetrievalRetention};
-use tokenfold_core::proxy_registry::{ProxyIdentity, ProxyRegistration, ProxyRun};
+use tokenfold_core::proxy_registry::{
+    LAUNCH_CODEX_API_ENV, ProxyIdentity, ProxyRegistration, ProxyRun,
+};
 use tokenfold_core::retrieval_store::RetrievalStore;
 
 fn invalid_proxy_args(error: ProxyArgsError) -> ! {
@@ -92,6 +94,12 @@ fn main() {
         eprintln!("error: configure --upstream, TOKENFOLD_PROXY_UPSTREAM or [proxy].upstream");
         std::process::exit(2);
     };
+    let codex_api_key_only = cli.launch_stdio
+        && std::env::var_os(LAUNCH_CODEX_API_ENV).is_some_and(|value| value == "1");
+    if codex_api_key_only && !cli.route_headers.is_empty() {
+        eprintln!("error: Codex launcher-owned proxy does not accept operator route headers");
+        std::process::exit(5);
+    }
     let mut routes = routes::Routes::parse(
         upstream,
         &cli.routes,
@@ -149,7 +157,7 @@ fn main() {
         );
         std::process::exit(5);
     }
-    let admission = guard::Admission::load(
+    let mut admission = guard::Admission::load(
         &cli.allowed_hosts,
         cli.token_file.as_deref(),
         cli.allow_unauthenticated_bind,
@@ -158,6 +166,19 @@ fn main() {
         eprintln!("error: {message}");
         std::process::exit(5);
     });
+    if codex_api_key_only {
+        if !cli.stateless {
+            eprintln!("error: Codex launcher-owned proxy must be stateless");
+            std::process::exit(5);
+        }
+        std::env::var("CODEX_API_KEY")
+            .map_err(|_| "missing or invalid CODEX_API_KEY")
+            .and_then(|key| admission.require_codex_key(&key))
+            .unwrap_or_else(|message| {
+                eprintln!("error: {message}");
+                std::process::exit(5);
+            });
+    }
     if remote_bind && !admission.permits_remote_bind() {
         eprintln!(
             "error: non-loopback bind requires --token-file or TOKENFOLD_PROXY_TOKEN (or explicit --allow-unauthenticated-bind)"
@@ -246,6 +267,7 @@ fn main() {
             .map_or(true, |origin| !proxy.is_no_proxy(&origin))
     });
     identity.uncompressed_client_usage = cli.client_usage == "uncompressed";
+    identity.codex_api_key_only = codex_api_key_only;
     identity.reusable = identity.registered
         && !cli.launch_stdio
         && !remote_bind

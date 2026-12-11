@@ -299,6 +299,120 @@ fn launch_codex_previews_the_builtin_provider_and_refuses_websocket_requirements
 }
 
 #[test]
+fn launch_codex_refuses_unqualified_arguments_and_auth_without_side_effects() {
+    let root = unique_temp_dir("launch_codex_refusals");
+    for (args, api_key, access_token, diagnostic) in [
+        (
+            &["exec", "review"][..],
+            None,
+            None,
+            "unsupported Codex exec arguments",
+        ),
+        (
+            &["e", "help"][..],
+            None,
+            None,
+            "unsupported Codex exec arguments",
+        ),
+        (
+            &["exec", "resume", "--last", "--sandbox", "read-only"][..],
+            None,
+            None,
+            "unsupported Codex exec arguments",
+        ),
+        (
+            &["exec", "--sandbox", "danger-full-access"][..],
+            None,
+            None,
+            "unsupported Codex exec arguments",
+        ),
+        (
+            &["e", "resume", "other-thread"][..],
+            None,
+            None,
+            "unsupported Codex exec arguments",
+        ),
+        (
+            &["exec", "--", "one", "two"][..],
+            None,
+            None,
+            "unsupported Codex exec arguments",
+        ),
+        (
+            &["exec", "say hello"][..],
+            None,
+            None,
+            "requires CODEX_API_KEY",
+        ),
+        (
+            &["exec", "say hello"][..],
+            Some("fixture-api-canary"),
+            Some("fixture-access-canary"),
+            "no CODEX_ACCESS_TOKEN",
+        ),
+        (
+            &["e", "resume", "--last", "say hello"][..],
+            Some("fixture-api-canary"),
+            None,
+            "native Codex executable not found",
+        ),
+    ] {
+        let mut command = Command::new(bin());
+        command
+            .args(["launch", "codex", "--"])
+            .args(args)
+            .env("PATH", root.join("no-binaries"))
+            .env("CODEX_HOME", root.join("home"))
+            .env("TOKENFOLD_DATA_DIR", root.join("data"))
+            .env_remove("TOKENFOLD_PORT");
+        for (name, value) in [
+            ("CODEX_API_KEY", api_key),
+            ("CODEX_ACCESS_TOKEN", access_token),
+        ] {
+            if let Some(value) = value {
+                command.env(name, value);
+            } else {
+                command.env_remove(name);
+            }
+        }
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{output:?}"
+        );
+        assert!(
+            stderr.contains(diagnostic) && !stderr.contains("-canary"),
+            "{stderr}"
+        );
+    }
+    let blocked_origin = Command::new(bin())
+        .args([
+            "launch",
+            "codex",
+            "--upstream",
+            "https://not-openai.invalid",
+            "--",
+            "exec",
+            "one prompt",
+        ])
+        .env("PATH", root.join("no-binaries"))
+        .env("TOKENFOLD_DATA_DIR", root.join("data"))
+        .env_remove("TOKENFOLD_PORT")
+        .env_remove("CODEX_API_KEY")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&blocked_origin.stderr);
+    assert_eq!(blocked_origin.status.code(), Some(2), "{blocked_origin:?}");
+    assert!(
+        stderr.contains("OpenAI API or a numeric loopback HTTP upstream")
+            && !stderr.contains("not-openai.invalid"),
+        "{stderr}"
+    );
+    assert!(!root.exists());
+}
+
+#[test]
 fn launch_never_prints_a_credential_mistaken_for_a_claude_model() {
     let canary = "sk-proj-synthetic_example-preview-only";
     let output = Command::new(bin())

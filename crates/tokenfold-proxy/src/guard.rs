@@ -13,6 +13,7 @@ const MAX_TOKEN_BYTES: usize = 1024;
 pub struct Admission {
     allowed_hosts: Vec<Authority>,
     token: Option<ProxyToken>,
+    codex_key: Option<ProxyToken>,
     allow_unauthenticated: bool,
 }
 
@@ -33,6 +34,7 @@ impl Admission {
         Ok(Self {
             allowed_hosts,
             token: load_token(token_file)?,
+            codex_key: None,
             allow_unauthenticated,
         })
     }
@@ -43,6 +45,34 @@ impl Admission {
 
     pub fn authenticate_remote(&self) -> bool {
         self.token.is_some()
+    }
+
+    pub fn require_codex_key(&mut self, key: &str) -> Result<(), &'static str> {
+        self.codex_key =
+            Some(ProxyToken::new(key.trim().as_bytes()).map_err(|_| "invalid CODEX_API_KEY")?);
+        Ok(())
+    }
+
+    pub fn matches_codex_key(&self, headers: &[Header]) -> bool {
+        self.codex_key.as_ref().is_none_or(|key| {
+            !headers.iter().any(|header| {
+                [
+                    "X-Api-Key",
+                    "Api-Key",
+                    "X-Goog-Api-Key",
+                    "Cookie",
+                    "ChatGPT-Account-Id",
+                ]
+                .iter()
+                .any(|name| header.field.equiv(name))
+            }) && single_header(headers, "Authorization")
+                .ok()
+                .flatten()
+                .and_then(|header| header.split_once(' '))
+                .is_some_and(|(scheme, value)| {
+                    scheme.eq_ignore_ascii_case("Bearer") && key.matches(value.as_bytes())
+                })
+        })
     }
 
     pub fn check(
@@ -270,6 +300,7 @@ mod tests {
         let guard = Admission {
             allowed_hosts: vec![authority("proxy.invalid").unwrap()],
             token: Some(ProxyToken::new(b"unit-test-token").unwrap()),
+            codex_key: None,
             allow_unauthenticated: true,
         };
         let remote = Some("192.0.2.1:3100".parse().unwrap());
@@ -303,6 +334,7 @@ mod tests {
         let guard = Admission {
             allowed_hosts: vec![authority("proxy.invalid:8787").unwrap()],
             token: None,
+            codex_key: None,
             allow_unauthenticated: false,
         };
         let local = Some("[::ffff:127.0.0.1]:3100".parse().unwrap());
