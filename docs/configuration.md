@@ -1149,6 +1149,11 @@ its text blocks is minified. Timing, framing, non-text blocks, and other
 fields stay intact. The proxy does not fold these frames or publish retrieval
 references inside them.
 
+Tokenfold does not relay WebSockets yet. After admission, a Responses WebSocket
+handshake receives a local `426`, the signal compatible Codex clients use to
+retry over HTTP/SSE. This is a client compatibility signal, not an advertisement
+of a supported upgrade. No upgrade is forwarded to the provider.
+
 `--cache-mode token` uses the current unit policy without reading or writing
 stable forwarding commitments. For the previous whole-envelope minifier on
 Chat Completions and Messages, use `--cache-mode token --envelope-minify`.

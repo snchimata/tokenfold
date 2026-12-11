@@ -73,5 +73,7 @@ The probe uses the built-in `openai` provider, a disposable Codex home, and a
 loopback fixture. It requires a WebSocket handshake followed by a completed
 HTTP/SSE Responses turn after the fixture returns 426. The `exec` routing
 override is passed to the subcommand, not only to the parent command. Verified
-with Codex CLI 0.147.0 on Windows. This qualifies the client's fallback against
-the fixture, not Tokenfold launcher routing, a WebSocket relay, or a live provider.
+with Codex CLI 0.147.0 on Windows. Add `--tokenfold /path/to/tokenfold` to run
+through the sibling `tokenfold-proxy` binary and verify that only the HTTP
+request reaches the fixture. Neither mode qualifies `tokenfold launch codex`,
+a WebSocket relay, or a live provider.

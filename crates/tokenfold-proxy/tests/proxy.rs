@@ -1674,6 +1674,63 @@ fn raw_request(addr: &str, raw: &str) -> String {
     String::new()
 }
 
+#[test]
+fn responses_upgrade_signals_http_fallback_without_waiting_for_a_body() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", upstream.server_addr());
+    let proxy = ProxyProcess::start(&base, &["--stateless"]);
+
+    let upgrade = |path: &str, host: &str, connection: &str| {
+        let mut stream = TcpStream::connect(&proxy.addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        write!(stream, "GET {path} HTTP/1.1\r\nHost: {host}\r\n{connection}\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").unwrap();
+        // A real client waits for the response before sending any upgraded bytes.
+        let mut response = String::new();
+        BufReader::new(stream)
+            .read_line(&mut response)
+            .expect("upgrade must be answered without a body");
+        response
+    };
+    let combined = "Connection: keep-alive, Upgrade";
+    assert!(upgrade("/v1/responses", "bad.invalid", combined).starts_with("HTTP/1.1 421"));
+    assert!(upgrade("/v1/responses#fragment", &proxy.addr, combined).starts_with("HTTP/1.1 400"));
+    for path in [
+        "/v1/responses",
+        "/tenant/backend-api/codex/responses?fixture=1",
+    ] {
+        let status = upgrade(path, &proxy.addr, combined);
+        assert!(status.starts_with("HTTP/1.1 426"), "{status}");
+    }
+    let split = "Connection: keep-alive\r\nConnection: Upgrade";
+    assert!(upgrade("/v1/responses", &proxy.addr, split).starts_with("HTTP/1.1 426"));
+    for path in ["/v1/other", "/admin/v1/responses"] {
+        assert!(upgrade(path, &proxy.addr, combined).starts_with("HTTP/1.1 501"));
+    }
+    assert!(
+        upstream.try_recv().unwrap().is_none(),
+        "an upgrade reached the upstream"
+    );
+
+    let provider = thread::spawn(move || {
+        let request = upstream
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.method(), &tiny_http::Method::Post);
+        assert_eq!(request.url(), "/v1/responses");
+        request
+            .respond(Response::from_string("upstream HTTP result"))
+            .unwrap();
+    });
+    let response = ureq::post(proxy.url("/v1/responses"))
+        .send(b"{}".as_slice())
+        .unwrap();
+    assert_eq!(body_text(response), "upstream HTTP result");
+    provider.join().unwrap();
+}
+
 // ---- startup validation ----
 
 #[test]

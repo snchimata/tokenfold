@@ -347,6 +347,15 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
     let method = request.method().clone();
     let url = request.url().to_string();
     let headers = request.headers().to_vec();
+    let upgrade_requested = headers
+        .iter()
+        .filter(|header| header.field.equiv("connection"))
+        .flat_map(|header| header.value.as_str().split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
+    // tiny_http also treats any substring match in the first field as a raw socket reader.
+    let upgrading = upgrade_requested
+        || header_value(&headers, "connection")
+            .is_some_and(|value| value.to_ascii_lowercase().contains("upgrade"));
 
     let target = check_framing(&headers).and_then(|()| {
         guard::request_target(&url).ok_or_else(|| "invalid HTTP request target".to_string())
@@ -356,8 +365,9 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
         Err(message) => {
             // Drain already-sent bodies to avoid a connection reset, but never send 100 Continue
             // for a rejected request merely to obtain a body we don't need.
-            if !header_value(&headers, "expect")
-                .is_some_and(|value| value.eq_ignore_ascii_case("100-continue"))
+            if !upgrading
+                && !header_value(&headers, "expect")
+                    .is_some_and(|value| value.eq_ignore_ascii_case("100-continue"))
             {
                 discard_body(&mut request, config.max_body_bytes);
             }
@@ -380,6 +390,27 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
     }
     let path = target.path();
     let is_control = guard::control_route(path).is_some();
+    if upgrading {
+        let (status, response) = if !is_control
+            && method == Method::Get
+            && upgrade_requested
+            && header_value(&headers, "upgrade")
+                .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+            && provider_adapter(&Method::Post, path) == Some(AdapterFormat::OpenAiResponses)
+            && header_value(&headers, "content-length").is_none_or(|length| length == "0")
+            && header_value(&headers, "transfer-encoding").is_none()
+        {
+            // The stock Responses client treats this status as an explicit HTTP/SSE fallback.
+            error_response(
+                426,
+                "WebSocket relay is unavailable; use Responses HTTP streaming",
+            )
+        } else {
+            error_response(501, "protocol upgrades are not supported")
+        };
+        let _ = request.respond(response);
+        return status;
+    }
     let retain_body =
         !is_control || (method == Method::Post && matches!(path, "/v1/compress" | "/v1/retrieve"));
     let body = match read_body_or_refuse(&mut request, config.max_body_bytes, retain_body) {
