@@ -1,4 +1,4 @@
-//! `json_field_fold` transform (canonical id `"json_field_fold"`, v1.0.0).
+//! `json_field_fold` transform.
 //!
 //! Content-aware, **losslessly reversible** structural compression for generic JSON data
 //! (`InputFormat::Json`). Where `json_minify` only removes whitespace, this transform removes
@@ -23,11 +23,14 @@ use std::collections::{HashMap, HashSet};
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Map, Value};
 
+mod sparse;
+pub(crate) use sparse::{contains_sparse_frames, contains_sparse_frames_checked, is_sparse_frame};
+
 /// Canonical transform id, as registered with the pipeline.
 pub const TRANSFORM_ID: &str = "json_field_fold";
 
 /// Semantic version of this transform's output behavior.
-pub const TRANSFORM_VERSION: &str = "1.0.0";
+pub const TRANSFORM_VERSION: &str = "1.1.0";
 
 /// Reserved keys marking a folded array. Chosen to be collision-unlikely in real data; any
 /// actual collision is caught by the pipeline's round-trip safety gate, never corrupts data.
@@ -53,22 +56,33 @@ pub fn fold_json(input: &[u8]) -> Result<Vec<u8>, JsonFoldError> {
         return Ok(Vec::new());
     }
     let value: Value = serde_json::from_slice(input)?;
-    let folded = fold_value(value, &mut || false).expect("unbounded fold cannot expire");
+    let folded = fold_value(value, false, &mut || false).expect("unbounded fold cannot expire");
     Ok(serde_json::to_vec(&folded)?)
 }
 
 /// Cancel at the parse, rewrite or serialization stage instead of returning a partial frame.
 pub(crate) fn fold_json_checked(
     input: &[u8],
+    expired: impl FnMut() -> bool,
+) -> Result<Option<Vec<u8>>, JsonFoldError> {
+    fold_columns_checked(input, false, expired)
+}
+
+pub(crate) fn fold_columns_checked(
+    input: &[u8],
+    sparse: bool,
     mut expired: impl FnMut() -> bool,
 ) -> Result<Option<Vec<u8>>, JsonFoldError> {
     if input.is_empty() {
         return Ok((!expired()).then(Vec::new));
     }
+    if sparse && input.len() > crate::sdk::MAX_RESTORE_BYTES {
+        return Ok((!expired()).then(|| input.to_vec()));
+    }
     let Some(value) = super::json::parse_json_checked(input, &mut expired)? else {
         return Ok(None);
     };
-    let Some(folded) = fold_value(value, &mut expired) else {
+    let Some(folded) = fold_value(value, sparse, &mut expired) else {
         return Ok(None);
     };
     Ok(super::json::write_json_checked(&folded, expired)?)
@@ -81,6 +95,19 @@ pub fn unfold_json(input: &[u8]) -> Result<Vec<u8>, JsonFoldError> {
         return Ok(Vec::new());
     }
     let value: Value = serde_json::from_slice(input)?;
+    if contains_sparse_frames(&value) {
+        let value = crate::safety::parse_unambiguous_json(input)?;
+        return super::json::write_json_limited(
+            &Unfolded(&value, &|| false),
+            crate::sdk::MAX_RESTORE_BYTES,
+        )?
+        .ok_or_else(|| {
+            <serde_json::Error as serde::ser::Error>::custom(
+                "restored sparse JSON exceeds the byte limit",
+            )
+            .into()
+        });
+    }
     let unfolded = unfold_value(&value);
     Ok(serde_json::to_vec(&unfolded)?)
 }
@@ -103,7 +130,9 @@ pub(crate) fn unfold_json_limited_checked(
     };
     let clock = std::cell::RefCell::new(expired);
     let check = || (clock.borrow_mut())();
-    super::json::write_json_limited_checked(&Unfolded(&value, &check), max_bytes, &check)
+    let result =
+        super::json::write_json_limited_checked(&Unfolded(&value, &check), max_bytes, &check);
+    if check() { Ok(None) } else { result }
 }
 
 struct Unfolded<'a>(&'a Value, &'a dyn Fn() -> bool);
@@ -118,6 +147,20 @@ impl Serialize for Unfolded<'_> {
         }
         match self.0 {
             Value::Object(fields) => {
+                if is_sparse_frame(fields) {
+                    let frame = sparse::Frame::read(fields, &mut || expired())
+                        .ok_or_else(|| S::Error::custom("invalid sparse JSON column frame"))?;
+                    let mut seq = serializer.serialize_seq(Some(frame.rows.len()))?;
+                    for row in frame.rows {
+                        let (columns, row) = frame.row(row).expect("sparse row validated");
+                        seq.serialize_element(&UnfoldedRow {
+                            columns,
+                            row,
+                            expired,
+                        })?;
+                    }
+                    return seq.end();
+                }
                 if let Some((cols, rows)) = frame_parts(fields)
                     && rows.iter().all(|row| {
                         !expired() && row.as_array().is_some_and(|v| v.len() == cols.len())
@@ -202,7 +245,11 @@ pub fn round_trips(before: &[u8], after: &[u8]) -> bool {
     ) else {
         return false;
     };
-    unfold_value(&after_v) == before_v
+    if contains_sparse_frames(&after_v) {
+        matches_unfolded(&before_v, &after_v, false, &mut || false)
+    } else {
+        unfold_value(&after_v) == before_v
+    }
 }
 
 /// Verify the inverse without building a third (expanded) JSON tree.
@@ -265,6 +312,38 @@ fn matches_unfolded(
 ) -> bool {
     if expired() {
         return false;
+    }
+    if let Some(fields) = candidate
+        .as_object()
+        .filter(|fields| is_sparse_frame(fields))
+    {
+        let Some(frame) = sparse::Frame::read(fields, expired) else {
+            return false;
+        };
+        let Some(source_rows) = original
+            .as_array()
+            .filter(|rows| rows.len() == frame.rows.len())
+        else {
+            return false;
+        };
+        return source_rows.iter().zip(frame.rows).all(|(source, row)| {
+            let (columns, cells) = frame.row(row).expect("sparse row validated");
+            let Some(fields) = source.as_object().filter(|o| o.len() == columns.len()) else {
+                return false;
+            };
+            let mut ordered = fields.iter();
+            columns.iter().zip(cells).all(|((name, _), cell)| {
+                let value = if literal {
+                    ordered
+                        .next()
+                        .filter(|(key, _)| key.as_str() == *name)
+                        .map(|(_, v)| v)
+                } else {
+                    fields.get(*name)
+                };
+                value.is_some_and(|value| matches_unfolded(value, cell, literal, expired))
+            })
+        });
     }
     if let Some((cols, rows)) = candidate.as_object().and_then(frame_parts)
         && cols.iter().all(|col| !expired() && col.is_string())
@@ -348,16 +427,19 @@ fn matches_unfolded(
     }
 }
 
-fn fold_value(value: Value, expired: &mut impl FnMut() -> bool) -> Option<Value> {
+fn fold_value(value: Value, sparse: bool, expired: &mut impl FnMut() -> bool) -> Option<Value> {
     if expired() {
         return None;
     }
     Some(match value {
         Value::Array(mut items) => {
             for item in &mut items {
-                *item = fold_value(item.take(), expired)?;
+                *item = fold_value(item.take(), sparse, expired)?;
             }
-            let Some(cols) = array_columns(&items, expired) else {
+            let Some(cols) = array_columns(&items, sparse, expired) else {
+                if sparse && let Some(layout) = sparse::Layout::plan(&items, expired) {
+                    return layout.encode(items, expired);
+                }
                 return (!expired()).then_some(Value::Array(items));
             };
             let mut rows = Vec::with_capacity(items.len());
@@ -384,7 +466,7 @@ fn fold_value(value: Value, expired: &mut impl FnMut() -> bool) -> Option<Value>
         }
         Value::Object(mut map) => {
             for val in map.values_mut() {
-                *val = fold_value(val.take(), expired)?;
+                *val = fold_value(val.take(), sparse, expired)?;
             }
             Value::Object(map)
         }
@@ -394,7 +476,11 @@ fn fold_value(value: Value, expired: &mut impl FnMut() -> bool) -> Option<Value>
 
 /// Returns the column names if `items` is a foldable array (>= MIN_ROWS objects sharing the
 /// same key set, none empty, none already using the reserved markers), else `None`.
-fn array_columns(items: &[Value], expired: &mut impl FnMut() -> bool) -> Option<Vec<String>> {
+fn array_columns(
+    items: &[Value],
+    ordered: bool,
+    expired: &mut impl FnMut() -> bool,
+) -> Option<Vec<String>> {
     if items.len() < MIN_ROWS {
         return None;
     }
@@ -414,7 +500,17 @@ fn array_columns(items: &[Value], expired: &mut impl FnMut() -> bool) -> Option<
     }
     for item in items {
         let obj = item.as_object()?;
-        if obj.len() != cols.len() || !cols.iter().all(|k| !expired() && obj.contains_key(k)) {
+        if obj.len() != cols.len() {
+            return None;
+        }
+        let compatible = if ordered {
+            obj.keys()
+                .zip(&cols)
+                .all(|(actual, col)| !expired() && actual == col)
+        } else {
+            cols.iter().all(|k| !expired() && obj.contains_key(k))
+        };
+        if !compatible {
             return None;
         }
     }
@@ -463,7 +559,12 @@ pub(crate) fn checked_column_frames(
         }
         match value {
             Value::Object(fields) => {
-                if fields.len() == 2 {
+                if is_sparse_frame(fields) {
+                    if sparse::Frame::read(fields, expired).is_none() {
+                        return false;
+                    }
+                    *found = true;
+                } else if fields.len() == 2 {
                     if fields.contains_key("__tf_dict__") && fields.contains_key("__tf_data__") {
                         return false;
                     }
@@ -522,6 +623,59 @@ mod tests {
 
     fn parse(b: &[u8]) -> Value {
         serde_json::from_slice(b).unwrap()
+    }
+
+    #[test]
+    fn new_sparse_frames_refuse_invalid_order_sentinels_and_ragged_rows() {
+        for bytes in [
+            br#"{"__tf_cols__":["a","b"],"__tf_shapes__":[[0,0]],"__tf_rows__":[[0,1,2],[0,3,4]]}"#
+                .as_slice(),
+            br#"{"__tf_cols__":["a","b"],"__tf_shapes__":[[0,-2]],"__tf_rows__":[[0,1],[0,2]]}"#,
+            br#"{"__tf_cols__":["a","b"],"__tf_shapes__":[[1,-1]],"__tf_rows__":[[0,1],[0,2]]}"#,
+            br#"{"__tf_cols__":["a","b"],"__tf_shapes__":[[0,-1]],"__tf_rows__":[[0],[0,2]]}"#,
+            br#"{"__tf_cols__":["a","b"],"__tf_shapes__":[[0,-1]],"__tf_rows__":[[99,1],[0,2]]}"#,
+            br#"{"__tf_cols__":["a","b"],"__tf_shapes__":[[0,1]],"__tf_shapes__":[[0,-1]],"__tf_rows__":[[0,1],[0,2]]}"#,
+        ] {
+            assert!(
+                unfold_json(bytes).is_err(),
+                "{}",
+                String::from_utf8_lossy(bytes)
+            );
+            assert!(crate::decode(bytes, crate::DecodeFormat::Json).is_err());
+        }
+    }
+
+    #[test]
+    fn sparse_expansion_respects_size_and_time_limits() {
+        let columns = "repeated-column-name".repeat(256);
+        let rows = vec![serde_json::json!([0, 42]); 20];
+        let frame = serde_json::json!({
+            (COLS):[columns], (sparse::SHAPES):[[0]], (ROWS):rows
+        })
+        .to_string();
+        assert_eq!(
+            unfold_json_limited_checked(frame.as_bytes(), frame.len(), || false).unwrap(),
+            None
+        );
+        assert_eq!(
+            unfold_json_limited_checked(frame.as_bytes(), 1024 * 1024, || true).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn timed_toon_proof_obeys_the_public_sparse_inverse_limit() {
+        let frame = serde_json::json!({
+            (COLS): ["a".repeat(4096)],
+            (sparse::SHAPES): [[0]],
+            (ROWS): vec![[0, 0]; 2048],
+        });
+        assert!(crate::decode(frame.to_string().as_bytes(), crate::DecodeFormat::Json).is_err());
+        assert!(crate::codec::toon_literal_json(&frame, Some(&mut || false)).is_err());
+        assert_eq!(
+            crate::codec::toon_literal_json(&frame, Some(&mut || true)).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -643,6 +797,10 @@ mod tests {
         assert_eq!(s.matches("role").count(), 1);
         // and it round-trips
         assert!(round_trips(input, &out));
+        assert_eq!(
+            fold_columns_checked(input, true, || false).unwrap(),
+            Some(out)
+        );
     }
 
     #[test]

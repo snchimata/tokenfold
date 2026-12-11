@@ -313,6 +313,48 @@ fn private_restore_bounds_plain_utf8_in_bytes() {
 }
 
 #[test]
+fn folded_json_uses_key_set_buckets_and_restores_absent_null_and_row_order() {
+    use serde_json::json;
+    let common = "warehouse_manifest_long_primary_identifier";
+    let status = "warehouse_manifest_optional_callback_status";
+    let count = "warehouse_manifest_long_signed_inventory_total";
+    let rows = (0..24)
+        .map(|i| match i % 4 {
+            0 => json!({(common): i, (status): null, (count): u64::MAX}),
+            1 => json!({(count): i, (common): i}),
+            2 => json!({(common): i, (status): {"absent": -1}, (count): u64::MAX}),
+            _ => json!({(status): "present", (common): i, (count): -77}),
+        })
+        .collect::<Vec<_>>();
+    let source = serde_json::to_string(&json!({"rows":rows})).unwrap();
+    let mut call = json!({"input":{"kind":"text","text":source},
+        "options":{"format":"json","fidelity":"lossless","representation":"folded"}});
+    let decision = prepare_wire(&call);
+    let output = decision["output"].as_str().unwrap();
+    assert!(decision["changed"] == true && output.contains("__tf_shapes__"));
+    let wire: serde_json::Value = serde_json::from_str(output).unwrap();
+    assert_eq!(
+        wire["rows"]["__tf_shapes__"],
+        json!([[0, 1, 2], [1, -1, 0], [1, 0, 2]])
+    );
+    assert!(!output.contains("__tf_dict__"));
+    assert_eq!(restore_wire(json!({"text":output}))["output"], source);
+    call["options"]["policy"]["deadline_ms"] = json!(10_000);
+    assert_eq!(prepare_wire(&call)["output"], output);
+    call["options"]["representation"] = json!("json");
+    assert_eq!(prepare_wire(&call)["output"], source);
+    let mixed = format!("Results below:\r\n{source}\r\nEnd of report.");
+    call["input"]["text"] = json!(mixed);
+    call["options"]["format"] = json!("text");
+    call["options"]["representation"] = json!("folded");
+    call["options"]["compressors"] = json!(["mixed_sections"]);
+    let decision = prepare_wire(&call);
+    let output = decision["output"].as_str().unwrap();
+    assert!(output.starts_with("__tf_mixed1__\n") && output.contains("__tf_shapes__"));
+    assert_eq!(restore_wire(json!({"text":output}))["output"], mixed);
+}
+
+#[test]
 fn private_restore_bounds_folded_log_expansion() {
     let template = "a".repeat(1024);
     let frame = format!("__tf_logfold1__\n[\"{template}\"]{}", "\n0".repeat(8193));

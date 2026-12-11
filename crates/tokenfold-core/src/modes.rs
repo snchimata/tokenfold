@@ -227,7 +227,7 @@ pub static ALL_ENTRIES: &[ModeEntry] = &[
     // message bodies (whose API shape must not change).
     ModeEntry {
         transform_id: TransformId::JsonFieldFold,
-        version: "1.0.0",
+        version: crate::transforms::json_fold::TRANSFORM_VERSION,
         conservative_enabled: false,
         balanced_enabled: true,
         aggressive_enabled: true,

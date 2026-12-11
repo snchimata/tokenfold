@@ -125,7 +125,10 @@ A caller-supplied counter still counts the whole request; it cannot resolve
 an unknown model's limit. Use an explicit target with `require_target` for
 hard admission. Standalone `prepare` and `wrap` do not take output reserves.
 
-Lossless is the default. `representation="folded"` is opt-in. For exact recovery
+Lossless is the default. `representation="folded"` is opt-in. Records with
+different fields can share a column list; the layout distinguishes absent keys
+from explicit `null` and preserves row order and each row's key order. Values
+remain inline, not in a value dictionary. For exact recovery
 of stored rows, choose `fidelity="reversible"` on a client configured with a store;
 provider requests must already declare the Tokenfold retrieval tool. For
 irreversible pruning, caller consent requires both `fidelity="lossy"` and

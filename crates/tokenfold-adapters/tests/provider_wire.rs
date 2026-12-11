@@ -1482,6 +1482,40 @@ fn opted_in_mixed_tool_sections_keep_the_provider_envelope_exact() {
 }
 
 #[test]
+fn opted_in_sparse_fold_preserves_provider_wire_and_exact_rows() {
+    let rows = (0..24).map(|index| {
+        if index % 2 == 0 {
+            json!({"inventory_required_queue_record_identifier": index, "inventory_consumer_callback_stage_optional": null})
+        } else {
+            json!({"warehouse_alternate_pipeline_last_manifest_sequence": u64::MAX, "inventory_required_queue_record_identifier": index})
+        }
+    }).collect::<Vec<_>>();
+    let original = json!({"rows":rows}).to_string();
+    for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
+        .into_iter()
+        .zip(&FIXTURES)
+    {
+        let body = |text: &str| fixture.render("sparse-1", "sparse-1", &fixture.wire(text));
+        let reply = native_request(
+            protocol,
+            &body(&original),
+            json!({"fidelity":"lossless","representation":"folded"}),
+        );
+        assert_eq!(reply["changed"], true, "{protocol}: {}", reply["reason"]);
+        let output = reply["output"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(output).unwrap();
+        let folded = parsed.pointer(fixture.unit_path).unwrap().as_str().unwrap();
+        assert!(folded.contains("__tf_shapes__"));
+        assert!(!folded.contains("__tf_dict__"));
+        assert_eq!(output, body(folded));
+        assert_eq!(
+            tokenfold_core::decode(folded.as_bytes(), tokenfold_core::DecodeFormat::Json).unwrap(),
+            original.as_bytes()
+        );
+    }
+}
+
+#[test]
 fn reversible_mixed_tool_sections_require_the_store_and_keep_provider_wire() {
     let root =
         std::env::temp_dir().join(format!("tokenfold-provider-mixed-{}", std::process::id()));

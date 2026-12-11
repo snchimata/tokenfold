@@ -1802,7 +1802,15 @@ fn apply_single_transform(
         }
         TransformId::JsonMinify => transforms::json::minify_json(bytes).map_err(|e| e.to_string()),
         TransformId::JsonFieldFold => {
-            if deadline.clock.is_some() {
+            if policy.representation == Some(Representation::Folded) {
+                transforms::json_fold::fold_columns_checked(
+                    bytes,
+                    true,
+                    deadline.json_tree_expired(),
+                )
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "compression deadline reached".into())
+            } else if deadline.clock.is_some() {
                 transforms::json_fold::fold_json_checked(bytes, deadline.json_tree_expired())
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| "compression deadline reached".into())

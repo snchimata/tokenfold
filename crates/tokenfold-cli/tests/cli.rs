@@ -3265,6 +3265,27 @@ fn golden_native_stanza_runs_decode_automatically_and_disable_as_a_group() {
 }
 
 #[test]
+fn golden_sparse_fold_cli_restores_order_and_absent_keys() {
+    let rows = (0..18).map(|id| {
+        if id % 2 == 0 {
+            serde_json::json!({"long_identifier_of_inventory_batch": id, "optional_inventory_queue_label": null})
+        } else {
+            serde_json::json!({"new_long_manifest_schema_field": id, "long_identifier_of_inventory_batch": id})
+        }
+    }).collect::<Vec<_>>();
+    let source = serde_json::to_vec(&rows).unwrap();
+    let folded = run_stdin(
+        &["compress", "--format", "json", "--representation", "folded"],
+        &source,
+    );
+    assert!(folded.status.success());
+    assert!(String::from_utf8_lossy(&folded.stdout).contains("__tf_shapes__"));
+    let restored = run_stdin(&["decode", "--from", "json"], &folded.stdout);
+    assert!(restored.status.success());
+    assert_eq!(restored.stdout, source);
+}
+
+#[test]
 fn golden_mixed_sections_restore_json_then_log_with_exact_boundaries() {
     let json = serde_json::to_string_pretty(&(0..30).collect::<Vec<_>>())
         .unwrap()
