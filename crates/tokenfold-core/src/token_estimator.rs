@@ -462,23 +462,27 @@ impl TiktokenEstimator {
         let mut cached =
             |slice: &'a [u8]| Self::count_cached_part(slice, cache, || self.count_uncached(slice));
         const PREFIX: &[u8] = b"\":\"";
-        let hash = part.strip_prefix(PREFIX).filter(|bytes| {
+        let Some(hash) = part.strip_prefix(PREFIX).filter(|bytes| {
             bytes.len() == 64 && bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        });
-        let mut start = 0;
-        let mut count = 0;
-        if let Some(hash) = hash {
-            // The punctuation split already isolated this value. Both pinned
-            // pre-tokenizers stop at its letter/digit transitions, not inside a run.
-            for (index, pair) in hash.windows(2).enumerate() {
-                if pair[0].is_ascii_digit() != pair[1].is_ascii_digit() {
-                    let end = PREFIX.len() + index + 1;
-                    count += cached(&part[start..end]);
-                    start = end;
+        }) else {
+            return cached(part);
+        };
+        // Both pinned pre-tokenizers separate letters and group consecutive digits
+        // left to right in threes. Their vocabularies cover every 1–3 digit group.
+        hash.chunk_by(|a, b| a.is_ascii_digit() == b.is_ascii_digit())
+            .enumerate()
+            .map(|(index, run)| {
+                if run[0].is_ascii_digit() {
+                    let prefix = if index == 0 { cached(PREFIX) } else { 0 };
+                    prefix + run.len().div_ceil(3)
+                } else if index == 0 {
+                    // The opening punctuation can join the first letter run.
+                    cached(&part[..PREFIX.len() + run.len()])
+                } else {
+                    cached(run)
                 }
-            }
-        }
-        count + cached(&part[start..])
+            })
+            .sum()
     }
 
     fn count_cached_part<'a>(
@@ -782,9 +786,30 @@ mod tests {
                 estimator.count_json_fragments(units[0], &mut cache),
                 exact[0]
             );
+            let punctuation = estimator.count_uncached(b"\":\"");
+            for (width, limit) in [(1, 10), (2, 100), (3, 1000)] {
+                for value in 0..limit {
+                    let digits = format!("{value:0width$}");
+                    assert_eq!(
+                        estimator.count_uncached(digits.as_bytes()),
+                        1,
+                        "{encoding}: {digits}"
+                    );
+                    let prefixed = format!("\":\"{digits}");
+                    assert_eq!(
+                        estimator.count_uncached(prefixed.as_bytes()),
+                        punctuation + 1,
+                        "{encoding}: {prefixed}",
+                    );
+                }
+            }
             assert!(
-                cache.contains_key(b"123".as_slice()),
-                "digest chunks should be reusable"
+                cache.contains_key(b"ef".as_slice()),
+                "letter runs should still be reusable"
+            );
+            assert!(
+                !cache.contains_key(b"123".as_slice()),
+                "complete numeric groups should not need a cache entry"
             );
         }
     }
