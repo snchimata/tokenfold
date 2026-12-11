@@ -1148,6 +1148,8 @@ local byte-based estimate, not an exact provider token count. Unrelated routes
 and look-alike paths do not enable optional compression. Mandatory masking
 remains separate from route selection.
 
+For recurring agent tasks, see [how to keep the prompt layout stable](cache-layout.md).
+
 On Responses routes, eligible text in function and custom tool outputs can be
 compressed. The adapter preserves call IDs, tool inputs, item order, non-text
 parts and `previous_response_id`. Incomplete or mismatched visible call batches
