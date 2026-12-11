@@ -4944,7 +4944,8 @@ fn recorded_agent_history_stays_byte_identical_across_proxy_restart() {
 
 #[test]
 fn anthropic_cache_layout_warnings_never_change_forwarding() {
-    const WARNING: &str = "warning: invalid Anthropic cache_control layout: ";
+    const LAYOUT: &str = "warning: invalid Anthropic cache_control layout: ";
+    const DRIFT: &str = "warning: Anthropic cache prefix drift: ";
     let good = r#"{
         "tools": [{"name":"lookup","input_schema":{"type":"object","cache_control":{"type":"test data"}},"cache_control":{"type":"ephemeral","ttl":"1h"}}],
         "system": [{"type":"text","text":"keep \/ intact","cache_control":{"type":"ephemeral","ttl":"5m"}}],
@@ -4959,16 +4960,36 @@ fn anthropic_cache_layout_warnings_never_change_forwarding() {
         "\"ttl\":\"1h\"",
         "\"ttl\":\"1h\",\"ttl\":\"private-layout-check-canary\"",
     );
+    let dated_system = good.replace("keep \\/ intact", "private-system-canary: 2026-12-11");
+    let dated_user = good.replace("hello", "private-system-canary: 2026-12-11");
+    let dated_tool = good.replace(
+        r#""content":"hello""#,
+        r#""content":[{"type":"tool_result","tool_use_id":"fixture","content":"private-system-canary: 2026-12-11"}]"#,
+    );
+    let ambiguous_date = dated_system.replace(r#""type":"text""#, r#""type":"text","type":"text""#);
     let cases = [
         ("/v1/messages", good, None),
-        ("/v1/messages", invalid_order.as_str(), Some("ttl_order")),
+        (
+            "/v1/messages",
+            invalid_order.as_str(),
+            Some((LAYOUT, "ttl_order")),
+        ),
         (
             "/mounted/v1/messages/count_tokens",
             invalid_marker.as_str(),
-            Some("invalid_marker"),
+            Some((LAYOUT, "invalid_marker")),
         ),
         ("/custom", invalid_order.as_str(), None),
         ("/v1/messages", ambiguous_marker.as_str(), None),
+        (
+            "/v1/messages",
+            dated_system.as_str(),
+            Some((DRIFT, "system_prompt_date")),
+        ),
+        ("/v1/messages", dated_user.as_str(), None),
+        ("/v1/messages", dated_tool.as_str(), None),
+        ("/v1/messages", ambiguous_date.as_str(), None),
+        ("/custom", dated_system.as_str(), None),
     ];
     let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let proxy = ProxyProcess::start_with_env(
@@ -5018,12 +5039,17 @@ fn anthropic_cache_layout_warnings_never_change_forwarding() {
         assert_eq!(
             stderr
                 .lines()
-                .filter_map(|line| line.strip_prefix(WARNING))
+                .filter_map(|line| {
+                    [LAYOUT, DRIFT]
+                        .into_iter()
+                        .find_map(|label| line.strip_prefix(label).map(|reason| (label, reason)))
+                })
                 .collect::<Vec<_>>(),
             warnings,
             "{path} should only report its own invalid layout"
         );
         assert!(!stderr.contains("private-layout-check-canary"));
+        assert!(!stderr.contains("private-system-canary"));
     }
     let expected = cases.map(|(path, request, _)| (path.to_owned(), request.to_owned()));
     assert_eq!(upstream_task.join().unwrap(), expected);

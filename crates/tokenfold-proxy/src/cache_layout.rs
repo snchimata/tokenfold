@@ -1,4 +1,4 @@
-//! Report-only Claude Messages cache layout checks. Never infer a target in an opaque block.
+//! Report-only Claude Messages cache diagnostics. Never infer a target in an opaque block.
 
 use serde_json::Value;
 
@@ -93,7 +93,91 @@ impl Layout {
     }
 }
 
-pub(crate) fn warning(request: &Value, expired: &dyn Fn() -> bool) -> Option<&'static str> {
+pub(crate) fn diagnostic(
+    request: &Value,
+    expired: &dyn Fn() -> bool,
+) -> Option<(&'static str, &'static str)> {
+    warning(request, expired)
+        .map(|reason| ("invalid Anthropic cache_control layout", reason))
+        .or_else(|| {
+            system_has_iso_date(&request["system"], expired)
+                .then_some(("Anthropic cache prefix drift", "system_prompt_date"))
+        })
+}
+
+fn system_has_iso_date(system: &Value, expired: &dyn Fn() -> bool) -> bool {
+    const MAX_SYSTEM_TEXT_BYTES: usize = 64 * 1024;
+    // Scan complete text blocks so a truncated token cannot look like a date.
+    if let Some(text) = system.as_str() {
+        return text.len() <= MAX_SYSTEM_TEXT_BYTES && has_iso_date(text, expired);
+    }
+    let mut remaining = MAX_SYSTEM_TEXT_BYTES;
+    for block in system.as_array().into_iter().flatten() {
+        if expired() {
+            return false;
+        }
+        if block["type"] != "text" {
+            continue;
+        }
+        if let Some(text) = block["text"].as_str() {
+            let Some(budget) = remaining.checked_sub(text.len()) else {
+                return false;
+            };
+            remaining = budget;
+            if has_iso_date(text, expired) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_iso_date(text: &str, expired: &dyn Fn() -> bool) -> bool {
+    let bytes = text.as_bytes();
+    let identifier_byte = |b: &u8| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-');
+    let number = |digits: &[u8]| {
+        digits.iter().try_fold(0_u16, |n, &b| {
+            b.is_ascii_digit().then(|| n * 10 + u16::from(b - b'0'))
+        })
+    };
+    for (start, date) in bytes.windows(10).enumerate() {
+        if start.is_multiple_of(256) && expired() {
+            return false;
+        }
+        if date[4] != b'-'
+            || date[7] != b'-'
+            || start
+                .checked_sub(1)
+                .and_then(|prev| bytes.get(prev))
+                .is_some_and(identifier_byte)
+            || bytes.get(start + 10).is_some_and(identifier_byte)
+        {
+            continue;
+        }
+        let (Some(year), Some(month), Some(day)) =
+            (number(&date[..4]), number(&date[5..7]), number(&date[8..]))
+        else {
+            continue;
+        };
+        let last = match month {
+            2 if year.is_multiple_of(4)
+                && (!year.is_multiple_of(100) || year.is_multiple_of(400)) =>
+            {
+                29
+            }
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            _ => continue,
+        };
+        if (1..=last).contains(&day) {
+            return !expired();
+        }
+    }
+    false
+}
+
+fn warning(request: &Value, expired: &dyn Fn() -> bool) -> Option<&'static str> {
     check(request, expired).err()
 }
 
@@ -173,6 +257,51 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::cell::Cell;
+
+    #[test]
+    fn system_date_diagnostic_requires_a_complete_bounded_iso_date() {
+        const DRIFT: (&str, &str) = ("Anthropic cache prefix drift", "system_prompt_date");
+        for text in ["Today: 2026-12-11.", "Préface (2024-02-29)"] {
+            assert_eq!(diagnostic(&json!({"system":text}), &|| false), Some(DRIFT));
+        }
+        for text in [
+            "",
+            "2026-12",
+            "2026/12/11",
+            "2026-2-03",
+            "2026-13-11",
+            "2025-02-29",
+            "build2026-12-11x",
+            "release-2026-12-11",
+            "2026-12-111",
+        ] {
+            assert_eq!(
+                diagnostic(&json!({"system":text}), &|| false),
+                None,
+                "{text}"
+            );
+        }
+        let at_limit = format!("{}2026-12-11", " ".repeat(64 * 1024 - 10));
+        assert_eq!(
+            diagnostic(&json!({"system":at_limit}), &|| false),
+            Some(DRIFT)
+        );
+        assert_eq!(
+            diagnostic(&json!({"system":format!("{at_limit}1")}), &|| false),
+            None
+        );
+        assert_eq!(
+            diagnostic(
+                &json!({"system":[
+                    {"type":"text","text":" ".repeat(64 * 1024)},
+                    {"type":"text","text":"2026-12-11"}
+                ]}),
+                &|| false
+            ),
+            None
+        );
+        assert_eq!(diagnostic(&json!({"system":"2026-12-11"}), &|| true), None);
+    }
 
     #[test]
     fn explicit_and_automatic_breakpoints_share_four_slots() {

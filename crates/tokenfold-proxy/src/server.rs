@@ -2123,7 +2123,7 @@ fn handle_passthrough(
     };
     // Diagnostics only use spare inspection time, once forwarding is already decided.
     if let Some((value, unambiguous)) = cache_document
-        && let Some(warning) = cache_layout::warning(&value, &inspection_expired)
+        && let Some((label, reason)) = cache_layout::diagnostic(&value, &inspection_expired)
         && (unambiguous
             || matches!(
                 tokenfold_core::safety::parse_unambiguous_json_checked(
@@ -2133,7 +2133,7 @@ fn handle_passthrough(
                 Ok(Some(_))
             ))
     {
-        eprintln!("warning: invalid Anthropic cache_control layout: {warning}");
+        eprintln!("warning: {label}: {reason}");
     }
     let direct = upstream.direct_http
         || (config.direct_default_request && config.routes.is_default(upstream));

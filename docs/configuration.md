@@ -1218,6 +1218,11 @@ and skips ambiguous JSON or uncertain automatic targets. It never moves or
 inserts a marker, retries a provider call, or rejects the request. No warning
 does not prove provider acceptance or a cache hit.
 
+As a separate advisory, a standalone ISO date in Anthropic system text may
+produce `system_prompt_date`, since changing early prompt text can reduce cache
+reuse. The diagnostic does not log the prompt or change forwarded bytes. It
+only inspects bounded text within the available inspection time.
+
 ### Freeze the provider prefix
 
 Set `frozen_prefix_messages` under `[policy]` to leave the first N entries in
