@@ -125,11 +125,15 @@ test('queue timeout and close wake waiters and reap the owned child', async t =>
   const {root,select}=fixture;
   const client=new tf.Tokenfold({select,scoreWaitTimeoutMs:30});t.after(()=>client.close());
   const active=client.fit(context('hold'),{targetTokens:8,allowSelection:true});
-  const rejected=assert.rejects(active,e=>e instanceof tf.CancelledError||e instanceof tf.ClosedError);
+  const completion=active.then(result=>({result}),error=>({error}));
   await waitFor(()=>existsSync(join(root,'active')));
   const timeout=await client.fit(context(),{targetTokens:8,allowSelection:true});
   assert.equal(timeout.reason,'scorer_queue_timeout');assert.equal(timeout.receipt.scorerAttempted,false);
-  await client.close();await rejected;
+  assert.equal(readFileSync(join(root,'active'),'utf8'),'hold','a queued timeout must not replace the active score');
+  await client.close();
+  const {error,result}=await completion;
+  assert.ok(error instanceof tf.CancelledError||error instanceof tf.ClosedError,
+    `active score must reject on close; received ${error?.name??result?.reason??'a completed fit'}`);
 });
 test('shared provider fixtures retain order, unknown fields and original scorer projections', async t => {
   const f=runtimeFixture(t);if(!f)return;
