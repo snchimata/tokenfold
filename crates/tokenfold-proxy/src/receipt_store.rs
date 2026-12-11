@@ -8,6 +8,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use tokenfold_core::Fidelity;
+use tokenfold_core::features::is_digest;
 use tokenfold_core::report::{BudgetStatus, CompressionReport};
 use tokenfold_core::status::Status;
 use tokenfold_core::transforms::redaction::contains_secret;
@@ -150,12 +151,8 @@ fn managed_id(path: &Path) -> Option<&str> {
 }
 
 fn valid_id(id: &str) -> bool {
-    valid_hex(id, 16)
-}
-
-fn valid_hex(value: &str, len: usize) -> bool {
-    value.len() == len
-        && value
+    id.len() == 16
+        && id
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
@@ -167,10 +164,7 @@ fn read_verified(file: File) -> io::Result<Receipt> {
         && let Ok(receipt) = serde_json::from_slice::<Receipt>(&bytes)
         && receipt.schema_version == 1
         && valid_id(&receipt.request_id)
-        && receipt
-            .feature_digest
-            .as_deref()
-            .is_none_or(|digest| valid_hex(digest, 64))
+        && receipt.feature_digest.as_deref().is_none_or(is_digest)
         && serde_json::to_vec(&receipt)? == bytes
     {
         return Ok(receipt);
@@ -244,10 +238,7 @@ impl ReceiptStore {
     fn publish(&self, files: &mut VecDeque<PathBuf>, receipt: &Receipt) -> io::Result<()> {
         let target = self.root.join(format!("{}{SUFFIX}", receipt.request_id));
         if managed_id(&target) != Some(receipt.request_id.as_str())
-            || !receipt
-                .feature_digest
-                .as_deref()
-                .is_some_and(|digest| valid_hex(digest, 64))
+            || !receipt.feature_digest.as_deref().is_some_and(is_digest)
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }

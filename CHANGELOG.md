@@ -146,7 +146,7 @@
   remote proxy clients independently of provider authorization.
 - Forward content-encoded proxy requests unchanged and explain why compression was skipped.
 - Add provider credential-kind labels to proxy measurement events without logging credential values.
-- Read additive 2.x compression receipts and 1.x measurement events across Rust, Python, and Node without changing the writer schemas.
+- Read additive 2.x compression receipts and 1.x measurement events across Rust, Python, and Node without changing the writer schemas. If recorded, the feature digest must be a lowercase SHA-256; older records without it still load.
 - Keep protected chat roles and escaped content intact during JSON minification, accept explicit `json` at `/v1/compress`, and resolve GPT-4.5 telemetry to `o200k_base`.
 - Keep both ends of capped wrap logs and truncate only when the original can be retrieved. Preserve Git status output apart from mandatory redaction.
 - Label local Claude and Gemini token counts as estimates without changing provider-reported usage.

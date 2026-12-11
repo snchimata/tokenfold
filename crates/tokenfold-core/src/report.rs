@@ -108,7 +108,16 @@ impl CompressionReport {
         if version == "1.0" {
             value = upgrade_v1_receipt(value);
         }
-        serde_json::from_value(value).map_err(|_| ReportParseError::Malformed)
+        let report: Self =
+            serde_json::from_value(value).map_err(|_| ReportParseError::Malformed)?;
+        if !report
+            .feature_digest
+            .as_deref()
+            .is_none_or(crate::features::is_digest)
+        {
+            return Err(ReportParseError::Malformed);
+        }
+        Ok(report)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -737,6 +746,19 @@ mod tests {
             for name in unit_schema["required"].as_array().unwrap() {
                 assert!(unit.get(name.as_str().unwrap()).is_some(), "{name}");
             }
+        }
+    }
+
+    #[test]
+    fn versioned_report_rejects_noncanonical_feature_digests() {
+        let bytes = include_bytes!("../../../tests/fixtures/compression_report_v2_2_writer.json");
+        let mut wire: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        for invalid in ["a".repeat(63), "A".repeat(64), "g".repeat(64)] {
+            wire["feature_digest"] = invalid.into();
+            assert!(matches!(
+                CompressionReport::parse_versioned(&serde_json::to_vec(&wire).unwrap()),
+                Err(ReportParseError::Malformed)
+            ));
         }
     }
 

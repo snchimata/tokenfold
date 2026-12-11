@@ -359,6 +359,15 @@ pub fn parse_event(json: &str) -> Result<MeasurementEvent, TokenFoldError> {
             event.schema_version
         )));
     }
+    if !event
+        .feature_digest
+        .as_deref()
+        .is_none_or(crate::features::is_digest)
+    {
+        return Err(TokenFoldError::InvalidInput(
+            "invalid measurement feature digest".into(),
+        ));
+    }
     Ok(event)
 }
 
@@ -792,6 +801,18 @@ mod tests {
 
         for version in ["1.", "1.9.0", "2.0"] {
             assert!(parse_event(&legacy.replace("1.0", version)).is_err());
+        }
+    }
+
+    #[test]
+    fn measurement_reader_rejects_noncanonical_feature_digests_without_echoing_them() {
+        let fixture = include_str!("../../../tests/fixtures/measurement_event_v1_1.json");
+        let mut wire: Value = serde_json::from_str(fixture).unwrap();
+        for invalid in ["a".repeat(63), "A".repeat(64), "g".repeat(64)] {
+            wire["feature_digest"] = invalid.clone().into();
+            let error = parse_event(&wire.to_string()).unwrap_err().to_string();
+            assert!(error.contains("feature digest"));
+            assert!(!error.contains(&invalid));
         }
     }
 
