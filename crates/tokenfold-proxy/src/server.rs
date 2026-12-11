@@ -3201,6 +3201,7 @@ mod response_tests {
                     ureq::tls::RootCerts::WebPki,
                     None,
                     false,
+                    crate::upstream::PoolLimits::default(),
                 ),
                 direct_default_request: false,
                 retry_max_attempts: 0,
@@ -3246,8 +3247,13 @@ mod response_tests {
                 panic_next_compression: AtomicBool::new(true),
             };
             let stopping = AtomicBool::new(false);
-            let client =
-                crate::upstream::agent(timeouts, ureq::tls::RootCerts::WebPki, None, false);
+            let client = crate::upstream::agent(
+                timeouts,
+                ureq::tls::RootCerts::WebPki,
+                None,
+                false,
+                crate::upstream::PoolLimits::default(),
+            );
             let url = format!("http://{}", server.server_addr());
             let (first, second, with_secret, local, blocked_provider, blocked_local, seen) =
                 std::thread::scope(|scope| {

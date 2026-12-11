@@ -131,6 +131,8 @@ impl ProxyProcess {
             .env_remove("TOKENFOLD_PROXY_CONNECT_TIMEOUT_SECS")
             .env_remove("TOKENFOLD_PROXY_RESPONSE_TIMEOUT_SECS")
             .env_remove("TOKENFOLD_PROXY_STREAM_TIMEOUT_SECS")
+            .env_remove("TOKENFOLD_PROXY_UPSTREAM_POOL_MAX_IDLE")
+            .env_remove("TOKENFOLD_PROXY_UPSTREAM_POOL_MAX_IDLE_PER_HOST")
             .env_remove("TOKENFOLD_PROXY_RETRY_MAX_ATTEMPTS")
             .env_remove("TOKENFOLD_PROXY_STATELESS")
             .env_remove("TOKENFOLD_PROXY_IDLE_EXIT_SECS")
@@ -2122,6 +2124,52 @@ fn registers_the_actual_bound_proxy_and_client_usage_under_the_explicit_data_roo
 }
 
 #[test]
+fn upstream_idle_pool_can_be_disabled_by_either_operator_limit() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", upstream.server_addr());
+    let client: ureq::Agent = ureq::Agent::config_builder().proxy(None).build().into();
+    let fixture = thread::spawn(move || {
+        (0..6)
+            .map(|_| {
+                let request = upstream
+                    .recv_timeout(Duration::from_secs(8))
+                    .unwrap()
+                    .unwrap();
+                let peer = *request.remote_addr().unwrap();
+                request
+                    .respond(Response::from_string("pool fixture"))
+                    .unwrap();
+                peer
+            })
+            .collect::<Vec<_>>()
+    });
+    for option in [
+        None,
+        Some("--upstream-pool-max-idle"),
+        Some("--upstream-pool-max-idle-per-host"),
+    ] {
+        let mut args = vec!["--workers", "1", "--no-env-proxy"];
+        if let Some(option) = option {
+            args.extend([option, "0"]);
+        }
+        let proxy = ProxyProcess::start(&base, &args);
+        for _ in 0..2 {
+            assert_eq!(
+                body_text(client.get(proxy.url("/v1/models")).call().unwrap()),
+                "pool fixture"
+            );
+        }
+    }
+    let peers = fixture.join().unwrap();
+    assert_eq!(peers[0], peers[1], "default pool must reuse the connection");
+    assert_ne!(peers[2], peers[3], "zero total capacity must disable reuse");
+    assert_ne!(
+        peers[4], peers[5],
+        "zero per-host capacity must disable reuse"
+    );
+}
+
+#[test]
 fn custom_transport_or_lifetime_proxies_do_not_offer_launcher_reuse() {
     for args in [
         ["--route", "/v1=https://other.invalid"],
@@ -2132,6 +2180,8 @@ fn custom_transport_or_lifetime_proxies_do_not_offer_launcher_reuse() {
         ["--connect-timeout-secs", "3"],
         ["--response-timeout-secs", "3"],
         ["--stream-timeout-secs", "3"],
+        ["--upstream-pool-max-idle", "0"],
+        ["--upstream-pool-max-idle-per-host", "1"],
         ["--retry-max-attempts", "1"],
         ["--http-proxy", "http://127.0.0.1:1"],
     ] {

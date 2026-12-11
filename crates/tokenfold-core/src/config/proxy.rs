@@ -13,6 +13,8 @@ use crate::{Preset, Representation};
 /// Conservative forwarding limit from the Windows loopback tool-schema pilot.
 pub const DEFAULT_MAX_COMPRESS_BYTES: usize = 256 * 1024;
 pub const DEFAULT_UPSTREAM_TIMEOUT_SECS: u64 = 300;
+pub const DEFAULT_UPSTREAM_POOL_MAX_IDLE: u16 = 10;
+pub const DEFAULT_UPSTREAM_POOL_MAX_IDLE_PER_HOST: u16 = 3;
 
 /// HTTP proxy that compresses provider-shaped JSON requests before forwarding them upstream.
 /// Deliberately a separate binary rather than a `tokenfold` subcommand, so the HTTP server and
@@ -74,12 +76,18 @@ pub struct ProxyArgs {
     /// Forward larger admitted bodies unchanged without attempting compression.
     #[arg(long, default_value_t = DEFAULT_MAX_COMPRESS_BYTES)]
     pub max_compress_bytes: usize,
-    /// Worker count (default: CPU count clamped to 2-16).
+    /// Worker count (default: twice the available CPU count, clamped to 4-16).
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=256))]
     pub workers: Option<u16>,
     /// Pending application requests (default: twice the worker count).
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=1024))]
     pub queue_capacity: Option<u16>,
+    /// Maximum idle upstream connections in total (0 disables idle reuse).
+    #[arg(long, default_value_t = DEFAULT_UPSTREAM_POOL_MAX_IDLE, value_parser = clap::value_parser!(u16).range(0..=256))]
+    pub upstream_pool_max_idle: u16,
+    /// Maximum idle upstream connections per endpoint (0 disables idle reuse).
+    #[arg(long, default_value_t = DEFAULT_UPSTREAM_POOL_MAX_IDLE_PER_HOST, value_parser = clap::value_parser!(u16).range(0..=256))]
+    pub upstream_pool_max_idle_per_host: u16,
     /// Whole upstream exchange deadline, including SSE body (not an idle timeout).
     #[arg(long, default_value_t = DEFAULT_UPSTREAM_TIMEOUT_SECS, value_parser = clap::value_parser!(u64).range(1..=86400))]
     pub upstream_timeout_secs: u64,
@@ -194,9 +202,8 @@ impl ProxyArgs {
     pub fn worker_count(&self) -> usize {
         self.workers.map(usize::from).unwrap_or_else(|| {
             std::thread::available_parallelism()
-                .map(usize::from)
-                .unwrap_or(2)
-                .clamp(2, 16)
+                .map_or(4, |cpus| usize::from(cpus).saturating_mul(2))
+                .clamp(4, 16)
         })
     }
 
@@ -204,6 +211,11 @@ impl ProxyArgs {
         self.queue_capacity
             .map(usize::from)
             .unwrap_or_else(|| self.worker_count() * 2)
+    }
+
+    pub fn uses_default_upstream_pool(&self) -> bool {
+        self.upstream_pool_max_idle == DEFAULT_UPSTREAM_POOL_MAX_IDLE
+            && self.upstream_pool_max_idle_per_host == DEFAULT_UPSTREAM_POOL_MAX_IDLE_PER_HOST
     }
 }
 
@@ -237,6 +249,11 @@ impl ResolvedProxyArgs {
             ("max_compress_bytes", json!(a.max_compress_bytes)),
             ("workers", json!(a.worker_count())),
             ("queue_capacity", json!(a.effective_queue_capacity())),
+            ("upstream_pool_max_idle", json!(a.upstream_pool_max_idle)),
+            (
+                "upstream_pool_max_idle_per_host",
+                json!(a.upstream_pool_max_idle_per_host),
+            ),
             ("upstream_timeout_secs", json!(a.upstream_timeout_secs)),
             ("connect_timeout_secs", json!(a.connect_timeout_secs)),
             ("response_timeout_secs", json!(a.response_timeout_secs)),
@@ -589,6 +606,8 @@ fn numeric_setting(id: &str) -> bool {
             | "max_compress_bytes"
             | "workers"
             | "queue_capacity"
+            | "upstream_pool_max_idle"
+            | "upstream_pool_max_idle_per_host"
             | "upstream_timeout_secs"
             | "connect_timeout_secs"
             | "response_timeout_secs"
@@ -662,6 +681,50 @@ fn extend(args: &mut Vec<OsString>, long: &str, values: Values) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_defaults_bound_worker_and_idle_connection_counts() {
+        let defaults = ProxyArgs::try_parse_from(["tokenfold-proxy"]).unwrap();
+        let cpus = std::thread::available_parallelism().map_or(2, usize::from);
+        assert_eq!(defaults.worker_count(), cpus.saturating_mul(2).clamp(4, 16));
+        assert_eq!(
+            defaults.effective_queue_capacity(),
+            defaults.worker_count() * 2
+        );
+        assert_eq!(
+            (
+                defaults.upstream_pool_max_idle,
+                defaults.upstream_pool_max_idle_per_host
+            ),
+            (10, 3)
+        );
+        assert!(defaults.uses_default_upstream_pool());
+
+        let overridden = ProxyArgs::try_parse_from([
+            "tokenfold-proxy",
+            "--workers",
+            "1",
+            "--queue-capacity",
+            "5",
+            "--upstream-pool-max-idle",
+            "0",
+        ])
+        .unwrap();
+        assert_eq!(
+            (
+                overridden.worker_count(),
+                overridden.effective_queue_capacity()
+            ),
+            (1, 5)
+        );
+        assert!(!overridden.uses_default_upstream_pool());
+        for limit in [
+            "--upstream-pool-max-idle",
+            "--upstream-pool-max-idle-per-host",
+        ] {
+            assert!(ProxyArgs::try_parse_from(["tokenfold-proxy", limit, "257"]).is_err());
+        }
+    }
 
     #[test]
     fn upstream_retries_default_off_and_accept_one_extra_attempt() {

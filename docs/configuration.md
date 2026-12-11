@@ -647,6 +647,24 @@ another early skip reason applies, such as an encoded forwarding body.
 The control headers are never sent upstream; invalid or repeated mode
 headers on these routes return HTTP 400.
 
+### Proxy workers and upstream connection pool
+
+The proxy defaults to twice the available CPU count, with 4–16 workers, to
+allow for requests that spend most of their time waiting for upstream I/O.
+Set `--workers` to override it, including `--workers 1` for constrained hosts.
+The pending queue defaults to twice the effective worker count; set
+`--queue-capacity` to override it.
+
+The upstream pool retains at most 10 idle connections in total and 3 per
+endpoint by default. `--upstream-pool-max-idle` and
+`--upstream-pool-max-idle-per-host` accept 0–256; a zero for either disables
+idle reuse without limiting active exchanges. The same settings are available
+under `[proxy]` as `upstream_pool_max_idle` and `upstream_pool_max_idle_per_host`,
+or via `TOKENFOLD_PROXY_UPSTREAM_POOL_MAX_IDLE` and
+`TOKENFOLD_PROXY_UPSTREAM_POOL_MAX_IDLE_PER_HOST`. `config show` reports the
+effective values and their sources. Proxies with a nondefault pool are not
+eligible for launcher reuse.
+
 ### Upstream timeouts
 
 `--upstream-timeout-secs` caps the whole upstream exchange, including response

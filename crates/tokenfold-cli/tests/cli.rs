@@ -280,6 +280,8 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
             .env_remove("TOKENFOLD_PROXY_NO_ENV_PROXY")
             .env_remove("TOKENFOLD_PROXY_ALLOW_CLIENT_UPSTREAM")
             .env_remove("TOKENFOLD_PROXY_ROUTE_HEADER")
+            .env_remove("TOKENFOLD_PROXY_UPSTREAM_POOL_MAX_IDLE")
+            .env_remove("TOKENFOLD_PROXY_UPSTREAM_POOL_MAX_IDLE_PER_HOST")
             .env_remove("ALL_PROXY")
             .env_remove("all_proxy")
             .env_remove("HTTPS_PROXY")
@@ -3915,13 +3917,15 @@ fn config_show_reports_proxy_value_sources_without_exposing_paths_or_credentials
     let token_file = "E:/fixture-private/token.path";
     std::fs::write(
         &config,
-        format!("[proxy]\nupstream = {upstream:?}\nhttp_proxy = {egress:?}\ntoken_file = {token_file:?}\nmax_body_bytes = 50\nmax_compress_bytes = 40\nretrieval_ttl_secs = 120\nno_compress = true\nretrieval_store_path = \"--allow-non-loopback-bind\"\nconnect_timeout_secs = 7\nresponse_timeout_secs = 13\n"),
+        format!("[proxy]\nupstream = {upstream:?}\nhttp_proxy = {egress:?}\ntoken_file = {token_file:?}\nmax_body_bytes = 50\nmax_compress_bytes = 40\nretrieval_ttl_secs = 120\nno_compress = true\nretrieval_store_path = \"--allow-non-loopback-bind\"\nconnect_timeout_secs = 7\nresponse_timeout_secs = 13\nupstream_pool_max_idle = 5\nupstream_pool_max_idle_per_host = 2\n"),
     ).unwrap();
     let result = Command::new(bin())
         .arg("--config")
         .arg(&config)
         .args(["config", "show"])
         .env("TOKENFOLD_PROXY_WORKERS", "3")
+        .env("TOKENFOLD_PROXY_UPSTREAM_POOL_MAX_IDLE", " 0 ")
+        .env_remove("TOKENFOLD_PROXY_UPSTREAM_POOL_MAX_IDLE_PER_HOST")
         .env("TOKENFOLD_PROXY_NO_COMPRESS", "false")
         .env("TOKENFOLD_PROXY_NO_ENV_PROXY", "true")
         .env(
@@ -3971,6 +3975,14 @@ fn config_show_reports_proxy_value_sources_without_exposing_paths_or_credentials
     assert_eq!(
         report["proxy"]["workers"],
         serde_json::json!({"value":3,"source":"environment"})
+    );
+    assert_eq!(
+        report["proxy"]["upstream_pool_max_idle"],
+        serde_json::json!({"value":0,"source":"environment"})
+    );
+    assert_eq!(
+        report["proxy"]["upstream_pool_max_idle_per_host"],
+        serde_json::json!({"value":2,"source":"config_file"})
     );
     assert_eq!(
         report["proxy"]["max_body_bytes"],

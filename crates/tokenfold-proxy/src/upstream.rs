@@ -37,11 +37,30 @@ pub(crate) struct Timeouts {
     pub(crate) stream: Option<Duration>,
 }
 
+pub(crate) struct PoolLimits {
+    pub(crate) total: u16,
+    pub(crate) per_host: u16,
+}
+
+#[cfg(test)]
+impl Default for PoolLimits {
+    fn default() -> Self {
+        use tokenfold_core::config::proxy::{
+            DEFAULT_UPSTREAM_POOL_MAX_IDLE, DEFAULT_UPSTREAM_POOL_MAX_IDLE_PER_HOST,
+        };
+        Self {
+            total: DEFAULT_UPSTREAM_POOL_MAX_IDLE,
+            per_host: DEFAULT_UPSTREAM_POOL_MAX_IDLE_PER_HOST,
+        }
+    }
+}
+
 pub(crate) fn agent(
     timeouts: Timeouts,
     roots: RootCerts,
     proxy: Option<ureq::Proxy>,
     retry_connect: bool,
+    pool: PoolLimits,
 ) -> ureq::Agent {
     let connect_proxy = proxy.as_ref().is_some_and(|proxy| {
         matches!(
@@ -54,6 +73,8 @@ pub(crate) fn agent(
         .timeout_connect(timeouts.connect)
         .timeout_recv_response(timeouts.response)
         .timeout_recv_body(timeouts.stream)
+        .max_idle_connections(usize::from(pool.total))
+        .max_idle_connections_per_host(usize::from(pool.per_host))
         .http_status_as_error(false)
         .max_redirects(0)
         .accept_encoding(ureq::config::AutoHeaderValue::None)

@@ -170,6 +170,7 @@ fn main() {
     }
     let workers = cli.worker_count();
     let queue_capacity = cli.effective_queue_capacity();
+    let default_upstream_pool = cli.uses_default_upstream_pool();
     let session_ttl = Duration::from_secs(cli.observation_session_ttl_secs);
     let sessions = match cli.observation_ledger_path {
         Some(path) => {
@@ -258,6 +259,7 @@ fn main() {
         && cli.connect_timeout_secs.is_none()
         && cli.response_timeout_secs.is_none()
         && cli.stream_timeout_secs.is_none()
+        && default_upstream_pool
         && cli.retry_max_attempts == 0
         && (default_uses_tls || direct_loopback);
     let tool_policy = host_policy.tool_policy().unwrap_or_else(|error| {
@@ -280,6 +282,10 @@ fn main() {
             tls_roots,
             outbound_proxy,
             cli.retry_max_attempts > 0,
+            upstream::PoolLimits {
+                total: cli.upstream_pool_max_idle,
+                per_host: cli.upstream_pool_max_idle_per_host,
+            },
         ),
         direct_default_request,
         retry_max_attempts: cli.retry_max_attempts,
