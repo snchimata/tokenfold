@@ -6,6 +6,7 @@ pub mod diff;
 pub mod json;
 pub mod json_dict;
 pub mod json_fold;
+pub(crate) mod json_numeric_summary;
 pub mod json_prune;
 pub mod json_string_offload;
 pub mod log_fold;

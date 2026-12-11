@@ -1348,6 +1348,125 @@ fn reversible_sdk_offloads_large_nested_json_strings() {
 }
 
 #[test]
+fn numeric_summary_keeps_precise_extrema_and_recovers_the_exact_array() {
+    use serde_json::{Value, json};
+
+    let root = std::env::temp_dir().join(format!("tokenfold-sdk-numeric-{}", std::process::id()));
+    let mut samples = Vec::with_capacity(192);
+    for _ in 0..96 {
+        samples.extend([
+            json!(9_007_199_254_740_993u64),
+            json!(9_007_199_254_740_992.0),
+        ]);
+    }
+    let source = json!({"metrics":{"samples":samples},"unchanged":u64::MAX}).to_string();
+    let store = json!({"namespace":"sdk","data_dir":root});
+    let call = json!({"input":{"kind":"text","text":source},"store":store,
+        "options":{"format":"json","fidelity":"reversible","compressors":["json_numeric_summary"]}});
+    let reply = prepare_wire(&call);
+    assert_eq!(reply["changed"], true, "{reply}");
+    let wire = reply["output"].as_str().unwrap();
+    let mut output: Value = serde_json::from_str(wire).unwrap();
+    let summary = &mut output["metrics"]["samples"]["$tf_numeric_summary_v1"];
+    assert_eq!(summary["count"], samples.len());
+    assert_eq!(summary["min"], json!(9_007_199_254_740_992.0));
+    assert_eq!(summary["max"], json!(9_007_199_254_740_993u64));
+    assert!(summary["source"]["$tf_ref"]["hash"].is_string());
+    assert_eq!(
+        restore_wire(json!({"text":wire,"store":store}))["output"],
+        source
+    );
+    let mut other_store = store.clone();
+    other_store["namespace"] = json!("other");
+    assert_eq!(
+        restore_wire(json!({"text":wire,"store":other_store}))["error"]["code"],
+        "namespace_denied"
+    );
+    summary["count"] = json!(samples.len() - 1);
+    let malformed = restore_wire(json!({"text":output.to_string(),"store":store}));
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(malformed["error"]["code"], "bad_option");
+}
+
+#[test]
+fn numeric_summary_preview_makes_no_store_writes() {
+    use serde_json::json;
+
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold-sdk-numeric-preview-{}",
+        std::process::id()
+    ));
+    let source = json!((1..=256).map(|n| n * -1_000_003).collect::<Vec<_>>()).to_string();
+    let mut call = json!({"input":{"kind":"text","text":source},
+        "store":{"namespace":"sdk","data_dir":root},
+        "options":{"format":"json","fidelity":"reversible","compressors":["json_numeric_summary"],"mode":"observe"}});
+    let preview = prepare_wire(&call);
+    assert_eq!(preview["output"], source, "{preview}");
+    assert!(preview["would_save"].as_u64().unwrap_or_default() > 0);
+    assert!(!root.exists());
+    call["options"]["mode"] = json!("optimize");
+    call["options"]["target_tokens"] = json!(1);
+    call["options"]["require_target"] = json!(true);
+    let refused = prepare_wire(&call);
+    assert_eq!(refused["error"]["code"], "unmet");
+    assert!(!root.exists());
+    call["options"]
+        .as_object_mut()
+        .unwrap()
+        .remove("target_tokens");
+    call["options"]["require_target"] = json!(false);
+    let noncanonical = source.replacen("-1000003,", "-1.000003e6,", 1);
+    call["input"]["text"] = json!(noncanonical);
+    assert_eq!(prepare_wire(&call)["output"], noncanonical);
+    call["options"]["fidelity"] = json!("lossless");
+    call["input"]["text"] = json!(source);
+    assert_eq!(prepare_wire(&call)["output"], source);
+    assert!(!root.exists());
+    call["options"]["fidelity"] = json!("reversible");
+    call.as_object_mut().unwrap().remove("store");
+    assert_eq!(prepare_wire(&call)["error"]["code"], "needs_store");
+}
+
+#[test]
+fn numeric_summary_never_publishes_a_frame_beyond_restore_depth() {
+    use serde_json::{Value, json};
+
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold-sdk-numeric-depth-{}",
+        std::process::id()
+    ));
+    let rows = json!(vec![123_456_789; 240]);
+    let source = format!("{}{rows}{}", r#"{"x":"#.repeat(125), "}".repeat(125));
+    assert!(serde_json::from_str::<Value>(&source).is_ok());
+    let reply = prepare_wire(&json!({"input":{"kind":"text","text":source},
+        "store":{"namespace":"sdk","data_dir":root},
+        "options":{"format":"json","fidelity":"reversible","compressors":["json_numeric_summary"]}}));
+    let wrote = root.exists();
+    if wrote {
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    assert_eq!(reply["changed"], false);
+    assert_eq!(reply["output"], source);
+    assert!(!wrote);
+}
+
+#[test]
+fn numeric_summary_restore_rejects_incomplete_or_ambiguous_envelopes() {
+    use serde_json::json;
+    for wire in [
+        r#"{"$tf_numeric_summary_v1":{"count":2,"min":1,"max":2}}"#,
+        r#"{"$tf_numeric_summary_v1":null,"$tf_numeric_summary_v1":null}"#,
+        r#"{"\u0024tf_numeric_summary_v1":{"count":0,"count":2}}"#,
+    ] {
+        assert_eq!(
+            restore_wire(json!({"text":wire}))["error"]["code"],
+            "bad_option",
+            "{wire}"
+        );
+    }
+}
+
+#[test]
 fn sdk_keeps_exact_bytes_already_in_the_clients_store() {
     use serde_json::json;
     use tokenfold_core::retrieval_store::RetrievalStore;

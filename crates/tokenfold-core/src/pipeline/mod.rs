@@ -1424,64 +1424,116 @@ fn apply_transforms(
     }
 
     let mut offloaded = false;
-    if policy.large_string_offload_enabled()
-        && input.format == InputFormat::Json
+    if input.format == InputFormat::Json
         && policy.encoding == crate::codec::OutputEncoding::Json
         && policy.representation != Some(Representation::Folded)
-        && bytes.len() >= transforms::json_string_offload::MIN_LEAF_BYTES
         && lossy_size_allowed
         && target.is_none_or(|target| current_tokens > target)
         && protected.is_empty()
         && policy.lossy_preserve.is_empty()
         && policy.preserve_patterns.is_none()
-        && !deadline.expired()
-        && let Ok(Some(value)) = crate::safety::parse_unambiguous_json_checked(&bytes, || deadline.expired())
-        // A prior row-pruning proposal already proved the input and supplied its markers.
-        && (committed_pruning.is_some() || safe_to_prune_typed_json(&input.bytes, &value))
-        && let Some((candidate, dropped)) = transforms::json_string_offload::plan(
-            value,
-            policy.prose_query().filter(|_| policy.text_selection_enabled()).map(|query| query.as_str()),
-            policy.lossy_ratio,
-            &policy.retrieval_namespace,
-            &|| deadline.expired(),
-        )
-        && candidate.len() < bytes.len()
-        && let Some(count) = deadline.count_candidate(estimator, &candidate)
-        && count < current_tokens
     {
-        let admitted = match planned_originals {
-            Some(originals) => {
-                originals.extend(dropped);
-                true
+        for numeric_summary in [true, false] {
+            let enabled = if numeric_summary {
+                policy.numeric_summary_enabled()
+                    && committed_pruning.is_none()
+                    && input.bytes.len() <= crate::sdk::MAX_RESTORE_BYTES
+            } else {
+                policy.large_string_offload_enabled()
+                    && bytes.len() >= transforms::json_string_offload::MIN_LEAF_BYTES
+            };
+            if !enabled || deadline.expired() {
+                continue;
             }
-            None if policy.preview => true,
-            None if !policy.require_target
-                || budget_report(count, estimator_info.is_exact).status == BudgetStatus::Met =>
+            let expired = || deadline.expired();
+            let Ok(Some(value)) = crate::safety::parse_unambiguous_json_checked(&bytes, expired)
+            else {
+                break;
+            };
+            // A prior row-pruning proposal already proved the input and supplied its markers.
+            if committed_pruning.is_none()
+                && !safe_to_prune_typed_json(&input.bytes, &value, expired)
             {
-                publish_originals(&dropped, policy, deadline).is_some_and(|published| {
-                    merge_retrieval_report(&mut retrieval, published);
-                    true
-                })
+                break;
             }
-            None => false,
-        };
-        if admitted {
-            transform_reports.push(TransformReport {
-                id: transforms::json_string_offload::TRANSFORM_ID.into(),
-                version: transforms::json_string_offload::TRANSFORM_VERSION.into(),
-                tokens_before: current_tokens,
-                tokens_after: count,
-                saved_tokens: current_tokens - count,
-                savings_ratio: ratio(current_tokens, count),
-                elapsed_micros: None,
-                status: TransformStatus::Applied,
-                skipped_reason: None,
-                warnings: Vec::new(),
-            });
-            bytes = candidate;
-            current_tokens = count;
-            lossy_applied = true;
-            offloaded = true;
+            let proposal = if numeric_summary {
+                transforms::json_numeric_summary::plan(
+                    value,
+                    policy.thresholds.min_items,
+                    bytes.len(),
+                    &policy.retrieval_namespace,
+                    &expired,
+                )
+            } else {
+                transforms::json_string_offload::plan(
+                    value,
+                    policy
+                        .prose_query()
+                        .filter(|_| policy.text_selection_enabled())
+                        .map(|query| query.as_str()),
+                    policy.lossy_ratio,
+                    &policy.retrieval_namespace,
+                    &expired,
+                )
+            };
+            let Some((candidate, dropped)) =
+                proposal.filter(|(candidate, _)| candidate.len() < bytes.len())
+            else {
+                continue;
+            };
+            let Some(count) = deadline
+                .count_candidate(estimator, &candidate)
+                .filter(|&n| n < current_tokens)
+            else {
+                continue;
+            };
+            let (id, version) = if numeric_summary {
+                (
+                    transforms::json_numeric_summary::ID,
+                    transforms::json_numeric_summary::VERSION,
+                )
+            } else {
+                (
+                    transforms::json_string_offload::TRANSFORM_ID,
+                    transforms::json_string_offload::TRANSFORM_VERSION,
+                )
+            };
+            let admitted = match planned_originals.as_deref_mut() {
+                Some(originals) => {
+                    originals.extend(dropped);
+                    true
+                }
+                None if policy.preview => true,
+                None if !policy.require_target
+                    || budget_report(count, estimator_info.is_exact).status
+                        == BudgetStatus::Met =>
+                {
+                    publish_originals(&dropped, policy, deadline).is_some_and(|published| {
+                        merge_retrieval_report(&mut retrieval, published);
+                        true
+                    })
+                }
+                None => false,
+            };
+            if admitted {
+                transform_reports.push(TransformReport {
+                    id: id.into(),
+                    version: version.into(),
+                    tokens_before: current_tokens,
+                    tokens_after: count,
+                    saved_tokens: current_tokens - count,
+                    savings_ratio: ratio(current_tokens, count),
+                    elapsed_micros: None,
+                    status: TransformStatus::Applied,
+                    skipped_reason: None,
+                    warnings: Vec::new(),
+                });
+                bytes = candidate;
+                current_tokens = count;
+                lossy_applied = true;
+                offloaded = true;
+                break;
+            }
         }
     }
 
@@ -1608,18 +1660,26 @@ fn pruning_report(
 }
 
 /// Explicit generic JSON cannot grant permission to prune provider turns or existing frames.
-fn safe_to_prune_typed_json(bytes: &[u8], value: &Value) -> bool {
-    if value["messages"].is_array()
+fn safe_to_prune_typed_json(
+    bytes: &[u8],
+    value: &Value,
+    mut expired: impl FnMut() -> bool,
+) -> bool {
+    if expired()
+        || value["messages"].is_array()
         || ((value["input"].is_string() || value["input"].is_array())
             && (value["model"].is_string()
                 || value.get("previous_response_id").is_some()
                 || value.get("conversation").is_some()))
-        || value["contents"]
-            .as_array()
-            .is_some_and(|turns| turns.iter().any(|turn| turn["parts"].is_array()))
+        || value["contents"].as_array().is_some_and(|turns| {
+            turns
+                .iter()
+                .any(|turn| expired() || turn["parts"].is_array())
+        })
         || value["input"].as_array().is_some_and(|items| {
             items.iter().any(|item| {
-                item["role"].is_string()
+                expired()
+                    || item["role"].is_string()
                     || matches!(
                         item["type"].as_str(),
                         Some(
@@ -1632,14 +1692,17 @@ fn safe_to_prune_typed_json(bytes: &[u8], value: &Value) -> bool {
                     )
             })
         })
-        || crate::codec::contains_folded_frame(value)
-        || retrieval_store::contains_json_marker(value)
+        || crate::codec::contains_folded_frame_checked(value, &mut expired) != Some(false)
+        || retrieval_store::contains_inline_marker_checked(bytes, &mut expired) != Some(false)
     {
         return false;
     }
-    matches!(
-        (serde_json::to_vec(value), transforms::json::minify_json(bytes)),
-        (Ok(parsed), Ok(literal)) if parsed == literal
+    transforms::json::write_json_limited_checked(value, bytes.len(), &mut expired).is_ok_and(
+        |parsed| {
+            parsed.is_some_and(|parsed| {
+                safety::validated_json_matches_minified(bytes, &parsed, expired)
+            })
+        },
     )
 }
 
@@ -1994,8 +2057,13 @@ fn apply_lossy_reduction(
         ));
     }
     if policy.fidelity.is_some()
-        && !safety::parse_unambiguous_json(bytes)
-            .is_ok_and(|value| safe_to_prune_typed_json(bytes, &value))
+        && !safety::parse_unambiguous_json_checked(bytes, || deadline.expired()).is_ok_and(
+            |value| {
+                value.is_some_and(|value| {
+                    safe_to_prune_typed_json(bytes, &value, || deadline.expired())
+                })
+            },
+        )
     {
         // Do not prune a document if parsing alone changes number spellings or drops keys.
         return Ok((

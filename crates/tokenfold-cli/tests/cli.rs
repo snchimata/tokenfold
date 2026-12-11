@@ -3480,6 +3480,12 @@ fn golden_reversible_generic_json_cli_offloads_only_admitted_strings() {
     assert!(report["saved_tokens"].as_u64().unwrap_or_default() > 0);
     assert!(!root.exists());
 
+    let with_numeric = run("inspect", &["--enable", "json_numeric_summary"]);
+    assert!(with_numeric.status.success());
+    let with_numeric: Value = serde_json::from_slice(&with_numeric.stdout).unwrap();
+    assert_eq!(with_numeric["saved_tokens"], report["saved_tokens"]);
+    assert!(!root.exists());
+
     let refused = run("compress", &["--require-target", "--target-tokens", "1"]);
     assert_eq!(refused.status.code(), Some(7));
     assert!(refused.stdout.is_empty());
@@ -3514,6 +3520,84 @@ fn golden_reversible_generic_json_cli_offloads_only_admitted_strings() {
     let report: Value = serde_json::from_slice(&admitted.stderr).unwrap();
     assert_eq!(report["budget"]["status"], "met");
     assert_eq!(report["retrieval"]["marker_count"], 1);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn golden_reversible_numeric_summary_cli_requires_durable_evidence() {
+    use serde_json::{Value, json};
+    use tokenfold_core::retrieval_store::{RetrievalOutcome, RetrievalStore, resolve_markers};
+
+    let root = unique_temp_dir("cli-numeric-summary");
+    let mut samples = (1..=140)
+        .map(|n| json!(n as f64 / -8.0))
+        .collect::<Vec<_>>();
+    samples.extend([json!(i64::MIN), json!(u64::MAX)]);
+    let source = json!(samples).to_string();
+    let args = [
+        "compress",
+        "--format",
+        "json",
+        "--fidelity",
+        "reversible",
+        "--keep-ratio",
+        "1",
+        "--enable",
+        "json_numeric_summary",
+        "--compressors",
+        "json_numeric_summary",
+        "--retrieval-store",
+        root.to_str().unwrap(),
+    ];
+    let config = unique_temp_dir("cli-numeric-memory-store").with_extension("toml");
+    std::fs::write(&config, "[retrieval]\nbackend = \"memory\"\n").unwrap();
+    let memory_args = ["--config", config.to_str().unwrap()]
+        .into_iter()
+        .chain(args)
+        .collect::<Vec<_>>();
+    let memory = run_stdin(&memory_args, source.as_bytes());
+    std::fs::remove_file(config).unwrap();
+    assert!(
+        memory.status.success(),
+        "{}",
+        String::from_utf8_lossy(&memory.stderr)
+    );
+    assert_eq!(memory.stdout, source.as_bytes());
+    assert!(!root.exists());
+
+    let expiring_args = ["--retrieval-ttl-secs", "0"]
+        .into_iter()
+        .chain(args)
+        .collect::<Vec<_>>();
+    let expiring = run_stdin(&expiring_args, source.as_bytes());
+    let wrote_expiring = root.exists();
+    if wrote_expiring {
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    assert!(!expiring.status.success());
+    assert!(!wrote_expiring);
+
+    std::fs::write(&root, b"not a retrieval directory").unwrap();
+    let blocked = run_stdin(&args, source.as_bytes());
+    std::fs::remove_file(&root).unwrap();
+    assert!(blocked.status.success());
+    assert_eq!(blocked.stdout, source.as_bytes());
+    let admitted = run_stdin(&args, source.as_bytes());
+    assert!(
+        admitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&admitted.stderr)
+    );
+    let wire: Value = serde_json::from_slice(&admitted.stdout).unwrap();
+    assert_eq!(wire["$tf_numeric_summary_v1"]["min"], i64::MIN);
+    assert_eq!(wire["$tf_numeric_summary_v1"]["max"], u64::MAX);
+    let store = RetrievalStore::filesystem(&root);
+    let RetrievalOutcome::Found(restored) =
+        resolve_markers(&admitted.stdout, Some(&store), "default", &[], None).unwrap()
+    else {
+        panic!("CLI returned a summary without recoverable evidence");
+    };
+    assert_eq!(restored.bytes, source.as_bytes());
     std::fs::remove_dir_all(root).unwrap();
 }
 

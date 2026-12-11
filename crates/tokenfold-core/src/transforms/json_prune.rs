@@ -146,6 +146,7 @@ pub struct DroppedItem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvidenceProducer {
     DiffSelect,
+    JsonNumericSummary,
     JsonPrune,
     JsonStringOffload,
     LogSelect,
@@ -160,6 +161,10 @@ impl EvidenceProducer {
     pub fn strategy(self) -> crate::retrieval_store::RetrievalStrategy {
         let (id, version) = match self {
             Self::DiffSelect => (super::diff::SELECT_ID, super::diff::SELECT_VERSION),
+            Self::JsonNumericSummary => (
+                super::json_numeric_summary::ID,
+                super::json_numeric_summary::VERSION,
+            ),
             Self::JsonPrune => (TRANSFORM_ID, TRANSFORM_VERSION),
             Self::JsonStringOffload => (
                 super::json_string_offload::TRANSFORM_ID,

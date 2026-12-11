@@ -212,6 +212,22 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
         false,
         pruning,
     ));
+    if policy
+        .enable
+        .iter()
+        .any(|id| id == crate::transforms::json_numeric_summary::ID)
+    {
+        features.push(FeatureStatus::new(
+            crate::transforms::json_numeric_summary::ID,
+            crate::transforms::json_numeric_summary::VERSION,
+            false,
+            if policy.numeric_summary_enabled() {
+                FeatureReason::Explicit
+            } else {
+                FeatureReason::Disabled
+            },
+        ));
+    }
     if policy.fidelity == Some(Fidelity::Reversible) && policy.pruning.is_some() {
         features.push(FeatureStatus::new(
             crate::transforms::json_string_offload::TRANSFORM_ID,

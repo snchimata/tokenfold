@@ -420,6 +420,18 @@ impl CompressionPolicy {
                 .any(|id| id == crate::transforms::json_string_offload::TRANSFORM_ID)
     }
 
+    pub(crate) fn numeric_summary_enabled(&self) -> bool {
+        let id = crate::transforms::json_numeric_summary::ID;
+        self.enable.iter().any(|value| value == id)
+            && self.reversible_selection_enabled(id)
+            && self
+                .retrieval_store_handle
+                .as_ref()
+                .map_or(self.retrieval_backend == "filesystem", |store| {
+                    matches!(store.0.as_ref(), RetrievalStore::Filesystem { .. })
+                })
+    }
+
     /// Scope the latest user query to provider text results without changing JSON row ranking.
     #[doc(hidden)]
     pub fn for_prose_query(&self, query: &str) -> Option<Self> {
@@ -507,7 +519,15 @@ impl CompressionPolicy {
                 self.lossy_ratio
             )));
         }
-        if self.pruning_enabled() && self.fidelity != Some(Fidelity::Lossy) {
+        let durable_operation = if self.pruning_enabled() && self.fidelity != Some(Fidelity::Lossy)
+        {
+            Some("lossy pruning")
+        } else if self.numeric_summary_enabled() {
+            Some("numeric summaries")
+        } else {
+            None
+        };
+        if let Some(operation) = durable_operation {
             // Design doc §4/§8: "must refuse to run when retrieval_backend == Memory or the TTL
             // is below a floor" -- a lossy run with no durable receipt is real data loss, not
             // "lossy but recoverable".
@@ -522,7 +542,7 @@ impl CompressionPolicy {
             };
             if backend != "filesystem" {
                 return Err(TokenFoldError::ConfigError(format!(
-                    "lossy pruning requires a durable retrieval backend (\"filesystem\"); \
+                    "{operation} requires a durable retrieval backend (\"filesystem\"); \
                      {:?} would make dropped items unrecoverable",
                     backend
                 )));
@@ -532,7 +552,7 @@ impl CompressionPolicy {
                 .unwrap_or(crate::retrieval_store::DEFAULT_TTL_SECONDS);
             if effective_ttl < MIN_LOSSY_TTL_SECONDS {
                 return Err(TokenFoldError::ConfigError(format!(
-                    "lossy pruning requires retrieval_ttl_seconds >= {MIN_LOSSY_TTL_SECONDS} \
+                    "{operation} requires retrieval_ttl_seconds >= {MIN_LOSSY_TTL_SECONDS} \
                      (got {effective_ttl}); a near-immediate expiry has no real recoverability"
                 )));
             }
@@ -709,6 +729,7 @@ impl CompressionPolicyBuilder {
             .chain([
                 crate::transforms::json_prune::TRANSFORM_ID,
                 crate::transforms::json_string_offload::TRANSFORM_ID,
+                crate::transforms::json_numeric_summary::ID,
                 crate::transforms::text_select::TRANSFORM_ID,
                 crate::transforms::record_select::TRANSFORM_ID,
                 crate::transforms::search::SELECT_ID,

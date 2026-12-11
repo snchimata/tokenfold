@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{Number, Value};
 
 use super::{
     RetrievalOutcome, RetrievalReference, RetrievalStore, TEXT_FRAME_KEY, hex_sha256,
@@ -7,6 +7,7 @@ use super::{
 use crate::errors::TokenFoldError;
 use crate::safety::parse_unambiguous_json;
 use crate::transforms::json::minify_json;
+use crate::transforms::json_numeric_summary::{KEY as NUMERIC_KEY, extrema};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -109,11 +110,12 @@ pub fn resolve_markers(
     Ok(literal())
 }
 
-pub(crate) fn contains_json_marker(value: &Value) -> bool {
+fn contains_json_marker(value: &Value) -> bool {
     match value {
         Value::Object(fields) => {
             fields.contains_key("$tf_ref")
                 || fields.contains_key(TEXT_FRAME_KEY)
+                || fields.contains_key(NUMERIC_KEY)
                 || fields.values().any(contains_json_marker)
         }
         Value::Array(items) => items.iter().any(contains_json_marker),
@@ -161,13 +163,14 @@ fn contains_marker_key(input: &[u8], mut expired: impl FnMut() -> bool) -> Optio
             } else if byte == b'"' {
                 start = None;
                 // A quoted key contains at most six bytes per escaped ASCII character.
-                if end - open <= 6 * TEXT_FRAME_KEY.len() + 1 {
+                if end - open <= 6 * NUMERIC_KEY.len() + 1 {
                     let key = &input[open..=end];
                     if (key == br#""$tf_ref""#
                         || key == br#""$tf_text_v1""#
+                        || key == br#""$tf_numeric_summary_v1""#
                         || (key.contains(&b'\\')
                             && serde_json::from_slice::<String>(key).is_ok_and(|key| {
-                                matches!(key.as_str(), "$tf_ref" | TEXT_FRAME_KEY)
+                                matches!(key.as_str(), "$tf_ref" | TEXT_FRAME_KEY | NUMERIC_KEY)
                             })))
                         && input[end + 1..].trim_ascii_start().starts_with(b":")
                     {
@@ -318,7 +321,7 @@ impl Resolver<'_> {
         let mut count = 0;
         for (node, marker) in pending {
             match marker {
-                NestedMarker::Reference(reference) => {
+                NestedMarker::Reference(reference, summary) => {
                     let result = self.read(&reference)?;
                     let RetrievalOutcome::Found(bytes) = result else {
                         return Ok(result.map(|_| unreachable!("found handled above")));
@@ -329,6 +332,13 @@ impl Resolver<'_> {
                         )
                     })?;
                     require_exact_literals(&bytes, &original)?;
+                    if let Some((count, min, max)) = summary
+                        && !original.as_array().is_some_and(|items| {
+                            items.len() == count && extrema(items, &|| false) == Some((&min, &max))
+                        })
+                    {
+                        return Err(invalid_marker());
+                    }
                     *node = original;
                     count += 1;
                 }
@@ -358,7 +368,7 @@ impl Resolver<'_> {
 }
 
 enum NestedMarker {
-    Reference(RetrievalReference),
+    Reference(RetrievalReference, Option<(usize, Number, Number)>),
     Text,
 }
 
@@ -367,7 +377,37 @@ fn collect_markers<'a>(
     refs: &mut Vec<(&'a mut Value, NestedMarker)>,
 ) -> Result<(), TokenFoldError> {
     if let Some(reference) = wrapped_json_reference(value)? {
-        refs.push((value, NestedMarker::Reference(reference)));
+        refs.push((value, NestedMarker::Reference(reference, None)));
+    } else if let Some(summary) = value.get(NUMERIC_KEY) {
+        let fields = summary
+            .as_object()
+            .filter(|fields| fields.len() == 4)
+            .ok_or_else(invalid_marker)?;
+        if value.as_object().is_none_or(|fields| fields.len() != 1) {
+            return Err(invalid_marker());
+        }
+        let count = fields
+            .get("count")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n >= 2)
+            .ok_or_else(invalid_marker)?;
+        let min = fields
+            .get("min")
+            .and_then(Value::as_number)
+            .cloned()
+            .ok_or_else(invalid_marker)?;
+        let max = fields
+            .get("max")
+            .and_then(Value::as_number)
+            .cloned()
+            .ok_or_else(invalid_marker)?;
+        let source = fields.get("source").ok_or_else(invalid_marker)?;
+        let reference = wrapped_json_reference(source)?.ok_or_else(invalid_marker)?;
+        refs.push((
+            value,
+            NestedMarker::Reference(reference, Some((count, min, max))),
+        ));
     } else if let Some(parts) = value.get(TEXT_FRAME_KEY) {
         if !parts.is_array() || value.as_object().is_none_or(|fields| fields.len() != 1) {
             return Err(invalid_marker());

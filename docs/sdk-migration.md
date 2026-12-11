@@ -141,6 +141,17 @@ array order. Select this compressor on its own for array-heavy data; it does
 not rewrite documents already column-folded. Tokenfold keeps the original when
 the fold cannot save tokens or cannot restore the exact JSON values and spelling.
 
+For large numeric arrays, select `compressors: ["json_numeric_summary"]` with
+`fidelity="reversible"` and a configured filesystem retrieval store. Tokenfold
+can replace an array with its count, minimum, maximum, and a reference to the
+original values in order. The summary is opt-in, uses ordinary JSON rather
+than the folded representation, and is emitted only if the original is stored
+and the request actually shrinks. Provider requests must already declare the
+retrieval tool. Pass the summary to `restore` with the same store and namespace.
+The CLI equivalent is `tokenfold compress --format json --fidelity reversible
+--keep-ratio 1 --enable json_numeric_summary --compressors json_numeric_summary
+--retrieval-store <directory>`.
+
 For standalone prose, pass a `query` with reversible fidelity and an authorized
 store. `text_select` ranks intact English and CJK spans and keeps headings,
 fences, and the opening and closing spans. The returned text may be a reversible

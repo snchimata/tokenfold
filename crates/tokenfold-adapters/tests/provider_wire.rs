@@ -1546,6 +1546,50 @@ fn opted_in_scalar_array_fold_preserves_three_provider_envelopes() {
 }
 
 #[test]
+fn reversible_provider_numeric_summary_requires_retrieval_and_keeps_exact_wire() {
+    let root =
+        std::env::temp_dir().join(format!("tokenfold-provider-numeric-{}", std::process::id()));
+    let store = json!({"namespace":"sdk","data_dir":root});
+    let samples = (1..=180).map(|n| n * 1_000_003).collect::<Vec<_>>();
+    let original = json!({"latency":samples,"unit":"ns"}).to_string();
+    for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
+        .into_iter()
+        .zip(&FIXTURES)
+    {
+        let body = |text: &str| fixture.render("numeric-1", "numeric-1", &fixture.wire(text));
+        let catalog = retrieve_catalog(protocol);
+        let authorized = |text: &str| catalog_prefix(&body(text), &catalog);
+        let bare = body(&original);
+        let mut call = reversible_wire(protocol, &bare, &store);
+        call["options"]["compressors"] = json!(["json_numeric_summary"]);
+        let no_tool = native_wire(&call);
+        assert_eq!(no_tool["output"], bare, "{protocol}: {no_tool}");
+        assert!(no_tool["receipt"]["retrieval"].is_null());
+        if protocol == "openai_chat" {
+            assert!(!root.exists());
+        }
+
+        call["request"] = json!(authorized(&original));
+        let reply = native_wire(&call);
+        assert_eq!(reply["changed"], true, "{protocol}: {reply}");
+        let output = reply["output"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(output).unwrap();
+        let summary = parsed.pointer(fixture.unit_path).unwrap().as_str().unwrap();
+        assert!(summary.contains("$tf_numeric_summary_v1"));
+        assert_eq!(output, authorized(summary));
+        assert_eq!(reply["receipt"]["retrieval"]["marker_count"], 1);
+        let restored =
+            tokenfold_core::sdk::restore_json(&json!({"text":summary,"store":store}).to_string())
+                .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&restored).unwrap()["output"],
+            original
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn reversible_mixed_tool_sections_require_the_store_and_keep_provider_wire() {
     let root =
         std::env::temp_dir().join(format!("tokenfold-provider-mixed-{}", std::process::id()));

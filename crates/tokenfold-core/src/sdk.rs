@@ -356,6 +356,7 @@ fn prepare_policy(
                         | crate::transforms::diff::SELECT_ID
                         | crate::transforms::terminal::ID
                         | crate::transforms::mixed::ID
+                        | crate::transforms::json_numeric_summary::ID
                 )
             })
         });
@@ -393,6 +394,7 @@ fn prepare_policy(
                 crate::transforms::terminal::ID
                     | crate::transforms::mixed::ID
                     | crate::transforms::scalar_array::ID
+                    | crate::transforms::json_numeric_summary::ID
             ) || (id.as_str() != crate::transforms::search::TRANSFORM_ID
                 && crate::modes::is_native_fold_id(id))
         }) {
@@ -756,6 +758,7 @@ fn prepare(
             || working.mixed_selection_enabled()
             || working.diff_selection_enabled()
             || working.large_string_offload_enabled()
+            || working.numeric_summary_enabled()
         {
             crate::pipeline::plan_sdk_pruning(input, working, start, None, &mut originals)
         } else {
