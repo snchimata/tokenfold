@@ -22,16 +22,17 @@ class TestSdkWrapperWire(unittest.TestCase):
             "anthropic_messages": "/messages/1/content/0/content/0/text",
             "openai_responses": "/input/2/output/0/text",
         }
-        for case in json.loads(fixture.read_bytes()):
+        cases = json.loads(fixture.read_bytes())
+        for case in cases:
             call = dict(case["call"], options=options)
-            with self.subTest(protocol=call["protocol"]):
+            with self.subTest(case=case["name"]):
                 reply = json.loads(client.prepare_wrapper_json(json.dumps(call)))
                 self.assertNotIn("output", reply)
                 self.assertEqual(reply["patches"], [
                     {"path": path_by_protocol[call["protocol"]], "text": '{"rows":[1,2,3,4,5]}'},
                 ])
                 self.assertEqual(reply["receipt"]["sdk_accounting"]["counter_id"], "tokenfold:wrapper-skeleton")
-        self.assertEqual(json.loads(client.stats_json())["changed"], len(path_by_protocol))
+        self.assertEqual(json.loads(client.stats_json())["changed"], len(cases))
 
     def test_wrapper_binding_rejects_hard_budget_and_closed_client(self):
         client = _native._SdkClient("{}")

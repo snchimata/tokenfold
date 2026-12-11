@@ -1146,7 +1146,12 @@ local byte-based estimate, not an exact provider token count. Unrelated routes
 and look-alike paths do not enable optional compression. Mandatory masking
 remains separate from route selection.
 
-On Responses routes, a wrapped Codex MCP result can be minified when it
+On Responses routes, eligible text in function and custom tool outputs can be
+compressed. The adapter preserves call IDs, tool inputs, item order, non-text
+parts and `previous_response_id`. Incomplete or mismatched visible call batches
+are kept unchanged.
+
+A wrapped Codex MCP result can be minified when it
 matches an MCP function call visible in the request. Only the JSON inside
 its text blocks is minified. Timing, framing, non-text blocks, and other
 fields stay intact. The proxy does not fold these frames or publish retrieval

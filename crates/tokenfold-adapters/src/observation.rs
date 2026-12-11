@@ -81,7 +81,10 @@ pub const OBSERVATION_POLICY_REVISION: &str = "1.5";
 
 /// The revision of the adapter's unit eligibility and verification rules.
 pub fn observation_policy_revision(format: AdapterFormat) -> &'static str {
-    if format == AdapterFormat::OpenAiChat {
+    if matches!(
+        format,
+        AdapterFormat::OpenAiChat | AdapterFormat::OpenAiResponses
+    ) {
         "1.6"
     } else {
         OBSERVATION_POLICY_REVISION
@@ -4279,6 +4282,59 @@ mod tests {
         let replay = run(&output.bytes);
         assert_eq!(replay.disposition, Disposition::NoEligibleResult);
         assert_eq!(replay.bytes, output.bytes);
+    }
+
+    #[test]
+    fn responses_observation_splices_mixed_tool_output_text() {
+        let content = r#"{ "custom" : [ 1, 2, 3, 4, 5, 6 ] }"#;
+        let compact = r#"{"custom":[1,2,3,4,5,6]}"#;
+        let function = r#"{ "function" : [ 1, 2, 3, 4, 5, 6 ] }"#;
+        let compact_function = r#"{"function":[1,2,3,4,5,6]}"#;
+        let value = json!({"previous_response_id":"resp_keep","input":[
+            {"type":"custom_tool_call","call_id":"custom_0123456789abcdef","id":"ctc_keep",
+             "name":"query","input":"keep/opaque"},
+            {"type":"function_call","call_id":"call_other","name":"queue","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call_other","output":function},
+            {"type":"custom_tool_call_output","call_id":"custom_0123456789abcdef","id":"ctco_keep",
+             "output":[{"type":"input_text","text":content},{"type":"input_file","file_id":"file_keep"}]}
+        ]});
+        let run = |payload: &str| {
+            compress_observations(
+                AdapterFormat::OpenAiResponses,
+                payload.as_bytes(),
+                &enabled(),
+                &compression_policy(),
+            )
+            .unwrap()
+        };
+        let payload = serde_json::to_string_pretty(&value)
+            .unwrap()
+            .replace("keep/opaque", r"keep\/opaque");
+        let expected = payload
+            .replacen(
+                &serde_json::to_string(&function).unwrap(),
+                &serde_json::to_string(&compact_function).unwrap(),
+                1,
+            )
+            .replacen(
+                &serde_json::to_string(&content).unwrap(),
+                &serde_json::to_string(&compact).unwrap(),
+                1,
+            );
+        let result = run(&payload);
+        assert_eq!(result.compressed_results, 2);
+        assert_eq!(String::from_utf8(result.bytes).unwrap(), expected);
+
+        for (field, bad_value) in [("type", "function_call_output"), ("call_id", "call_other")] {
+            let mut invalid = value.clone();
+            invalid["input"][3][field] = json!(bad_value);
+            let baseline = invalid.to_string();
+            assert_eq!(run(&baseline).bytes, baseline.as_bytes());
+        }
+        let mut incomplete = value;
+        incomplete["input"].as_array_mut().unwrap().pop();
+        let baseline = incomplete.to_string();
+        assert_eq!(run(&baseline).bytes, baseline.as_bytes());
     }
 
     #[test]

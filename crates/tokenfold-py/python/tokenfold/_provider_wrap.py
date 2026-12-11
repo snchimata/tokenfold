@@ -111,8 +111,12 @@ class _Projection:
 
     def response(self, item):
         out = self.fields(item, "type", "role", "call_id", "name", "namespace", "status")
-        if out.get("type") == "function_call_output":
+        kind = out.get("type")
+        if kind in ("function_call_output", "custom_tool_call_output"):
             out["output"] = self.text_parts(item.get("output"), "input_text")
+        elif kind == "custom_tool_call" and type(item.get("input")) is str:
+            # Prove the input shape without passing private grammar or file paths to native.
+            out["input"] = ""
         if out.get("role") == "user":
             out["content"] = self.text_parts(item.get("content"), "input_text", user=True)
         return out

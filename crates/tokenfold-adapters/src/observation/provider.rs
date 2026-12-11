@@ -4,6 +4,7 @@ use super::{
     Eligible, ObservationPolicy, RawBlock, is_eligible, protects_file_read, result_text_parts,
     roles::Selection, tool_result_format, wire,
 };
+use crate::{is_responses_tool_output, responses_output_type_for_call};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use tokenfold_core::InputFormat;
@@ -41,7 +42,7 @@ struct RawResponseItem<'a> {
 impl<'a> RawResponseItem<'a> {
     fn read_array(input: &'a str, expired: &dyn Fn() -> bool) -> Option<Vec<Self>> {
         wire::array(input, expired, |item| {
-            let [_, _, _, _, _, _, _, output, content] = wire::object(
+            let [_, _, _, _, _, _, _, _, output, content] = wire::object(
                 item,
                 [
                     "type",
@@ -51,6 +52,7 @@ impl<'a> RawResponseItem<'a> {
                     "name",
                     "namespace",
                     "arguments",
+                    "input",
                     "output",
                     "content",
                 ],
@@ -59,10 +61,6 @@ impl<'a> RawResponseItem<'a> {
             Some(Self { output, content })
         })
     }
-}
-
-fn is_output(item: &Value) -> bool {
-    item["type"] == "function_call_output"
 }
 
 pub(super) fn responses_units<'a>(
@@ -113,14 +111,14 @@ pub(super) fn responses_units<'a>(
         if expired() {
             return Vec::new();
         }
-        if !is_output(item) {
+        if !is_responses_tool_output(item) {
             if eligible_group && complete(&group_counts, &batch_sizes) {
                 selected.append(&mut group);
             }
             group.clear();
             group_counts.clear();
             eligible_group = true;
-            if item["type"] == "function_call" {
+            if responses_output_type_for_call(item).is_some() {
                 if !in_call_batch {
                     batch_sizes.push(0);
                     in_call_batch = true;
@@ -148,12 +146,20 @@ pub(super) fn responses_units<'a>(
             return Vec::new();
         }
         let (tool, mcp, arguments) = if let Some(&(batch, call)) = calls.get(id) {
+            if responses_output_type_for_call(call) != item["type"].as_str() {
+                return Vec::new();
+            }
             *group_counts.entry(batch).or_default() += 1;
-            let mcp = call["namespace"]
-                .as_str()
-                .and_then(|ns| ns.strip_prefix("mcp__"))
-                .is_some_and(|server| !server.is_empty());
-            (call["name"].as_str(), mcp, &call["arguments"])
+            if call["type"] == "custom_tool_call" {
+                eligible_group &= call["input"].is_string();
+                (call["name"].as_str(), false, &call["input"])
+            } else {
+                let mcp = call["namespace"]
+                    .as_str()
+                    .and_then(|ns| ns.strip_prefix("mcp__"))
+                    .is_some_and(|server| !server.is_empty());
+                (call["name"].as_str(), mcp, &call["arguments"])
+            }
         } else if server_context {
             // A continuation can omit its initiating call. Do not infer its tool from caller text.
             eligible_group &= !protect_unresolved;
@@ -417,7 +423,7 @@ pub(super) fn responses_result_contents(baseline: &Value) -> Vec<String> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|item| is_output(item))
+        .filter(|item| is_responses_tool_output(item))
         .flat_map(|item| result_text_parts(&item["output"], "input_text"))
         .filter_map(|(_, text)| text.map(str::to_owned))
         .collect()

@@ -454,25 +454,31 @@ fn exchange_ids(
                 if expired() {
                     return None;
                 }
-                if item["type"] == "function_call" {
+                if let Some(output_kind) = crate::responses_output_type_for_call(item) {
                     let id = key(item, "call_id")?;
                     let start = *batch.get_or_insert(index);
-                    if answered.contains(id) || calls.insert(id, start).is_some() {
+                    if answered.contains(id) || calls.insert(id, (start, output_kind)).is_some() {
                         return None;
                     }
                     pending[start] += 1;
                 } else {
                     batch = None;
-                    if item["type"] == "function_call_output" {
+                    if crate::is_responses_tool_output(item) {
                         let id = key(item, "call_id")?;
                         if !answered.insert(id) {
                             return None;
                         }
-                        if (item["status"].is_null() || item["status"] == "completed")
-                            && let Some(start) = calls.remove(id)
-                        {
-                            pending[start] -= 1;
-                            exchanges[index] = Some(start);
+                        if let Some((start, output_kind)) = calls.remove(id) {
+                            if item["type"] != output_kind {
+                                return None;
+                            }
+                            if item["status"].is_null() || item["status"] == "completed" {
+                                pending[start] -= 1;
+                                // Custom results count toward batch completion, not dedup leaves.
+                                if output_kind == "function_call_output" {
+                                    exchanges[index] = Some(start);
+                                }
+                            }
                         }
                     }
                 }
@@ -548,6 +554,32 @@ mod tests {
                 None,
                 None
             ]
+        );
+    }
+
+    #[test]
+    fn responses_dedup_treats_mixed_calls_as_one_exchange() {
+        let items = [
+            json!({"type":"function_call","call_id":"a"}),
+            json!({"type":"custom_tool_call","call_id":"b"}),
+            json!({"type":"function_call","call_id":"c"}),
+            json!({"type":"function_call_output","call_id":"a"}),
+            json!({"type":"custom_tool_call_output","call_id":"b"}),
+            json!({"type":"function_call_output","call_id":"c"}),
+            json!({"type":"function_call","call_id":"d"}),
+            json!({"type":"function_call_output","call_id":"d"}),
+        ];
+        assert_eq!(
+            exchange_ids(AdapterFormat::OpenAiResponses, &items, &|| false).unwrap(),
+            [None, None, None, Some(0), None, Some(0), None, Some(6)]
+        );
+        let mut mismatched = items;
+        mismatched[4]["type"] = json!("function_call_output");
+        assert!(exchange_ids(AdapterFormat::OpenAiResponses, &mismatched, &|| false).is_none());
+        mismatched[4] = json!({"type":"message","role":"user"});
+        assert_eq!(
+            exchange_ids(AdapterFormat::OpenAiResponses, &mismatched, &|| false).unwrap(),
+            [None, None, None, None, None, None, None, Some(6)]
         );
     }
 }

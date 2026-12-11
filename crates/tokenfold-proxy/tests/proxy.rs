@@ -4610,6 +4610,7 @@ fn owned_provider_routes_forward_the_exact_unit_goldens() {
         ("/v1/messages", 1, true),
         ("/v1/responses", 2, true),
         ("/backend-api/codex/responses", 2, true),
+        ("/v1/responses", 3, true),
         ("/v1/mail/messages", 1, false),
         ("/v1/messages/count_tokens/extra", 1, false),
         ("/v1/responses/retrieve", 2, false),
@@ -4641,7 +4642,11 @@ fn owned_provider_routes_forward_the_exact_unit_goldens() {
             .unwrap();
         let digest = response.headers()["x-tokenfold-feature-digest"].clone();
         if owned {
-            assert_eq!(digests[idx].get_or_insert_with(|| digest.clone()), &digest);
+            let adapter = if idx == 3 { 2 } else { idx };
+            assert_eq!(
+                digests[adapter].get_or_insert_with(|| digest.clone()),
+                &digest
+            );
         }
         assert_eq!(body_text(response), r#"{"echo":true}"#);
         let sent = received.lock().unwrap();

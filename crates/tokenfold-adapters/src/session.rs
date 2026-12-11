@@ -90,7 +90,7 @@ pub fn provider_lineage_anchor<'a>(
             return None;
         }
         if format == AdapterFormat::OpenAiResponses {
-            if item["type"] == "function_call" {
+            if crate::responses_output_type_for_call(item).is_some() {
                 return usable(&item["call_id"]).map(|id| ("call", id));
             }
         } else if item["role"] == "assistant" {
@@ -842,6 +842,11 @@ mod tests {
                 AdapterFormat::OpenAiResponses,
                 json!({"previous_response_id":later,"input":[
                 {"type":"function_call","call_id":anchor},{"type":"function_call","call_id":later}]}),
+            ),
+            (
+                AdapterFormat::OpenAiResponses,
+                json!({"previous_response_id":later,"input":[
+                {"type":"custom_tool_call","call_id":anchor},{"type":"function_call","call_id":later}]}),
             ),
         ] {
             assert_eq!(

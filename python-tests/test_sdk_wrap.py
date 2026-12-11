@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import unittest
 
 from tokenfold import _native
+from tokenfold._provider_wrap import _Projection
 from tokenfold._sdk import InputError, Tokenfold, UnavailableError
 
 
@@ -40,6 +41,32 @@ class SyncChat:
 class AsyncChat(SyncChat):
     async def send(self, **kwargs):
         return super().send(**kwargs)
+
+
+class SyncResponses(SyncChat):
+    def __init__(self, sent=None):
+        super().__init__(sent)
+        self.responses = SimpleNamespace(create=self.send)
+
+
+class TestResponsesProjection(unittest.TestCase):
+    def test_custom_call_keeps_only_builtin_string_shape_and_output_text(self):
+        class StringLike(str):
+            pass
+
+        call, result, malformed = _Projection(1024).request("openai_responses", {"input": [
+            {"type": "custom_tool_call", "call_id": "one", "input": "private command"},
+            {"type": "custom_tool_call_output", "call_id": "one", "output": [
+                {"type": "input_text", "text": ORIGINAL},
+                {"type": "input_file", "file_data": object()},
+            ]},
+            {"type": "custom_tool_call", "input": StringLike("not a builtin string")},
+        ]})["input"]
+        self.assertEqual(call, {"type": "custom_tool_call", "call_id": "one", "input": ""})
+        self.assertEqual(result["output"], [
+            {"type": "input_text", "text": ORIGINAL}, {"type": "input_file"},
+        ])
+        self.assertNotIn("input", malformed)
 
 
 class TestProviderWrappers(unittest.TestCase):
@@ -126,6 +153,40 @@ class TestProviderWrappers(unittest.TestCase):
         self.assertIs(edited["extra_headers"], args["extra_headers"])
         self.assertEqual(source.chat.completions.create(**args)["messages"][2]["content"], ORIGINAL)
         self.assertEqual(tf.stats().calls, 1)
+
+    def test_responses_custom_tool_output_patches_only_text(self):
+        source = SyncResponses()
+        custom = {"type": "custom_tool_call", "id": "ctc_keep", "call_id": "custom-one",
+                  "name": "lookup", "input": "opaque grammar"}
+        function = {"type": "function_call", "call_id": "function-two",
+                    "name": "lookup", "arguments": "{}"}
+        file = {"type": "input_file", "file_data": object()}
+        args = {"model": "gpt-4o", "previous_response_id": "resp_keep", "extra_headers": object(),
+                "input": [custom, function,
+                          {"type": "function_call_output", "call_id": "function-two", "output": ORIGINAL},
+                          {"type": "custom_tool_call_output", "id": "ctco_keep", "call_id": "custom-one",
+                           "output": [{"type": "input_text", "text": ORIGINAL}, file]}]}
+        with Tokenfold() as tf:
+            wrapped = tf.wrap(source, protocol="openai_responses")
+            sent = wrapped.responses.create(**args)
+            self.assertEqual(len(source.sent), 1)
+            self.assertIs(source.sent[0], sent)
+            self.assertIs(sent["input"][0], custom)
+            self.assertIs(sent["input"][1], function)
+            self.assertEqual(sent["input"][2]["output"], PATCHED)
+            self.assertEqual(sent["input"][3]["output"][0]["text"], PATCHED)
+            self.assertIs(sent["input"][3]["output"][1], file)
+            self.assertEqual(sent["input"][3]["id"], "ctco_keep")
+            self.assertEqual(sent["input"][3]["call_id"], "custom-one")
+            self.assertEqual(sent["previous_response_id"], "resp_keep")
+            self.assertIs(sent["extra_headers"], args["extra_headers"])
+            self.assertEqual(args["input"][2]["output"], ORIGINAL)
+            self.assertEqual(args["input"][3]["output"][0]["text"], ORIGINAL)
+
+            malformed = [{**custom, "input": 123}, *args["input"][1:]]
+            kept = wrapped.responses.create(**{**args, "input": malformed})
+            self.assertIs(kept["input"], malformed)
+            self.assertEqual(len(source.sent), 2)
 
     def test_fifty_parallel_wrapper_calls_prepare_once_without_busy_skips(self):
         source = SyncChat()

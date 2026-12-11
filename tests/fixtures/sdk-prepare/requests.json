@@ -40,5 +40,19 @@
       "fidelity": "lossless",
       "changed": true
     }
+  },
+  {
+    "name": "openai-responses-only-custom-tool-output",
+    "call": {
+      "protocol": "openai_responses",
+      "request": "{ \"model\":\"gpt-4o\",\"previous_response_id\":\"resp_keep\",\"input\":[{\"type\":\"reasoning\",\"id\":\"rs_opaque\",\"encrypted_content\":\"keep\\/\\u0061\"},{\"type\":\"custom_tool_call\",\"id\":\"ctc_keep\",\"call_id\":\"custom_0123456789abcdef\",\"name\":\"lookup\",\"input\":\"keep\\/opaque\"},{\"type\":\"custom_tool_call_output\",\"id\":\"ctco_keep\",\"call_id\":\"custom_0123456789abcdef\",\"output\":[{\"type\":\"input_text\",\"text\":\"{ \\\"rows\\\" : [ 1, 2, 3, 4, 5 ] }\"},{\"type\":\"input_file\",\"file_id\":\"file_opaque\"}]}] }"
+    },
+    "expected": {
+      "output": "{ \"model\":\"gpt-4o\",\"previous_response_id\":\"resp_keep\",\"input\":[{\"type\":\"reasoning\",\"id\":\"rs_opaque\",\"encrypted_content\":\"keep\\/\\u0061\"},{\"type\":\"custom_tool_call\",\"id\":\"ctc_keep\",\"call_id\":\"custom_0123456789abcdef\",\"name\":\"lookup\",\"input\":\"keep\\/opaque\"},{\"type\":\"custom_tool_call_output\",\"id\":\"ctco_keep\",\"call_id\":\"custom_0123456789abcdef\",\"output\":[{\"type\":\"input_text\",\"text\":\"{\\\"rows\\\":[1,2,3,4,5]}\"},{\"type\":\"input_file\",\"file_id\":\"file_opaque\"}]}] }",
+      "kind": "json_messages",
+      "mode": "optimize",
+      "fidelity": "lossless",
+      "changed": true
+    }
   }
 ]

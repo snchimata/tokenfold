@@ -108,7 +108,7 @@ pub fn compress_for(
 /// - if `original` has a top-level `model` field, `compressed` must have the identical value for
 ///   it.
 ///
-/// Responses allows only string and input-text changes to typed function outputs.
+/// Responses allows only string and input-text changes to typed tool outputs.
 /// Gemini GenerateContent permits only lexical changes with identical JSON values.
 ///
 /// Returns `Err(String)` describing exactly what mismatched on failure, `Ok(())` on success.
@@ -148,7 +148,7 @@ pub(crate) fn verify_shape_parity_until(
             mask_responses_output_text(&mut compressed, expired)?;
             shape_equal(&original, &compressed, expired)
                 .then_some(())
-                .ok_or_else(|| "Responses envelope changed outside function output text".into())
+                .ok_or_else(|| "Responses envelope changed outside tool output text".into())
         }
         AdapterFormat::GeminiGenerateContent => (original
             .get("contents")
@@ -181,6 +181,21 @@ fn shape_equal(
     }
 }
 
+fn responses_output_type_for_call(item: &serde_json::Value) -> Option<&'static str> {
+    match item["type"].as_str()? {
+        "function_call" => Some("function_call_output"),
+        "custom_tool_call" => Some("custom_tool_call_output"),
+        _ => None,
+    }
+}
+
+fn is_responses_tool_output(item: &serde_json::Value) -> bool {
+    matches!(
+        item["type"].as_str(),
+        Some("function_call_output" | "custom_tool_call_output")
+    )
+}
+
 fn mask_responses_output_text(
     value: &mut serde_json::Value,
     expired: Option<&dyn Fn() -> bool>,
@@ -191,7 +206,7 @@ fn mask_responses_output_text(
         .ok_or("Responses payload is missing an input array")?;
     for item in items {
         check_shape_deadline(expired)?;
-        if item["type"] != "function_call_output" {
+        if !is_responses_tool_output(item) {
             continue;
         }
         match item.get_mut("output") {
