@@ -278,6 +278,7 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
             .env_remove("TOKENFOLD_PROXY_STATELESS")
             .env_remove("TOKENFOLD_PROXY_HTTP_PROXY")
             .env_remove("TOKENFOLD_PROXY_NO_ENV_PROXY")
+            .env_remove("TOKENFOLD_PROXY_ALLOW_CLIENT_UPSTREAM")
             .env_remove("ALL_PROXY")
             .env_remove("all_proxy")
             .env_remove("HTTPS_PROXY")
@@ -3922,6 +3923,10 @@ fn config_show_reports_proxy_value_sources_without_exposing_paths_or_credentials
         .env("TOKENFOLD_PROXY_WORKERS", "3")
         .env("TOKENFOLD_PROXY_NO_COMPRESS", "false")
         .env("TOKENFOLD_PROXY_NO_ENV_PROXY", "true")
+        .env(
+            "TOKENFOLD_PROXY_ALLOW_CLIENT_UPSTREAM",
+            "https://private-selection.invalid",
+        )
         .env_remove("TOKENFOLD_PROXY_HTTP_PROXY")
         .env("TOKENFOLD_PROXY_OBSERVE", "true")
         .env("TOKENFOLD_PROXY_MAX_COMPRESS_BYTES", " 43 ")
@@ -3943,6 +3948,7 @@ fn config_show_reports_proxy_value_sources_without_exposing_paths_or_credentials
     assert!(
         !text.contains("keep-this-out-of-output")
             && !text.contains("private-egress")
+            && !text.contains("private-selection.invalid")
             && !text.contains("fixture-private")
             && !text.contains("effective_proxy_config")
     );
@@ -3990,6 +3996,10 @@ fn config_show_reports_proxy_value_sources_without_exposing_paths_or_credentials
     assert_eq!(
         report["proxy"]["no_env_proxy"],
         serde_json::json!({"value":true,"source":"environment"})
+    );
+    assert_eq!(
+        report["proxy"]["allow_client_upstream"],
+        serde_json::json!({"count":1,"source":"environment"})
     );
     assert_eq!(
         report["proxy"]["no_compress"],

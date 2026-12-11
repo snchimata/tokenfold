@@ -122,6 +122,7 @@ impl ProxyProcess {
         cmd.args(extra_args)
             .env_remove("TOKENFOLD_PROXY_TOKEN")
             .env_remove("TOKENFOLD_PROXY_ROUTE")
+            .env_remove("TOKENFOLD_PROXY_ALLOW_CLIENT_UPSTREAM")
             .env_remove("TOKENFOLD_PROXY_CA_BUNDLE")
             .env_remove("TOKENFOLD_PROXY_CACHE_MODE")
             .env_remove("TOKENFOLD_PROXY_ENVELOPE_MINIFY")
@@ -772,6 +773,9 @@ fn trusted_routes_choose_longest_literal_segment_without_rewriting_the_target() 
             &broad_route,
             "--route",
             &specific_route,
+            "--upstream-timeout-secs",
+            "2",
+            "--no-env-proxy",
         ],
     );
     let serve = |server: tiny_http::Server, paths: &'static [&str], status| {
@@ -804,35 +808,46 @@ fn trusted_routes_choose_longest_literal_segment_without_rewriting_the_target() 
     let broad_worker = serve(broad, &["/broad/gateway", "/broad/gateway/chatty"], 200);
     let specific_worker = serve(
         specific,
-        &["/private-base/gateway/chat/models?q=a%2Fb"],
+        &[
+            "/private-base/gateway/chat/models?q=a%2Fb",
+            "/private-base/elsewhere?q=/gateway/chat",
+        ],
         429,
     );
     let client: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .build()
         .into();
-    for (path, expected_body, status) in [
+    for (path, expected_body, status, selector) in [
         (
             "/gateway/chat/models?q=a%2Fb",
             "/private-base/gateway/chat/models?q=a%2Fb",
             429,
+            None,
         ),
-        ("/gateway", "/broad/gateway", 200),
-        ("/gateway/chatty", "/broad/gateway/chatty", 200),
-        ("/gatewayish", "/default/gatewayish", 200),
-        ("/gateway%2Fchat", "/default/gateway%2Fchat", 200),
+        ("/gateway", "/broad/gateway", 200, None),
+        ("/gateway/chatty", "/broad/gateway/chatty", 200, None),
+        ("/gatewayish", "/default/gatewayish", 200, None),
+        ("/gateway%2Fchat", "/default/gateway%2Fchat", 200, None),
         (
             "/elsewhere?q=/gateway/chat",
             "/default/elsewhere?q=/gateway/chat",
             200,
+            None,
         ),
-        ("/livez", "ok", 200),
+        (
+            "/elsewhere?q=/gateway/chat",
+            "/private-base/elsewhere?q=/gateway/chat",
+            429,
+            Some("private-route"),
+        ),
+        ("/livez", "ok", 200, Some("unknown-route")),
     ] {
-        let response = client
-            .get(proxy.url(path))
-            .header("X-TokenFold-Upstream", "private-route")
-            .call()
-            .unwrap();
+        let mut request = client.get(proxy.url(path));
+        if let Some(selector) = selector {
+            request = request.header("X-TokenFold-Upstream", selector);
+        }
+        let response = request.call().unwrap();
         assert_eq!(response.status(), status);
         assert_eq!(body_text(response), expected_body);
     }
@@ -843,6 +858,244 @@ fn trusted_routes_choose_longest_literal_segment_without_rewriting_the_target() 
     for private in ["private-route", "private-base", "/gateway"] {
         assert!(!stderr.contains(private));
     }
+}
+
+#[test]
+fn trusted_client_origins_are_exact_and_never_use_client_uri_for_forwarding() {
+    let default = TcpListener::bind("127.0.0.1:0").unwrap();
+    let denied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let selected = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let allowed = format!("http://{}", selected.server_addr());
+    let unlisted = format!("http://{}", denied.local_addr().unwrap());
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{}", default.local_addr().unwrap()),
+        &[
+            "--allow-client-upstream",
+            &allowed,
+            "--no-env-proxy",
+            "--observations",
+        ],
+        &[("TOKENFOLD_POLICY_DEADLINE_MS", "1000")],
+    );
+    let unlisted_path = format!("{allowed}/forbidden-mount");
+    let unlisted_scheme = allowed.replacen("http://", "https://", 1);
+    let credential_selector = allowed.replace("http://", "http://private-selector@");
+    let ambiguous = format!("{allowed}, {unlisted}");
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .build()
+        .into();
+    for selector in [
+        &unlisted,
+        &unlisted_path,
+        &unlisted_scheme,
+        &credential_selector,
+        &ambiguous,
+    ] {
+        let response = client
+            .get(proxy.url("/v1/models"))
+            .header("X-TokenFold-Upstream", selector)
+            .call()
+            .unwrap();
+        assert_eq!(response.status(), 400, "{selector}");
+        assert!(!body_text(response).contains(selector.as_str()));
+    }
+    let invalid = client
+        .get(proxy.url("/v1/models"))
+        .header("X-TokenFold-Upstream", &allowed)
+        .header("X-TokenFold-Upstream", &allowed)
+        .call()
+        .unwrap();
+    assert_eq!(invalid.status(), 400);
+    assert!(!body_text(invalid).contains(&allowed));
+    for listener in [&default, &denied] {
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+    assert!(
+        selected
+            .recv_timeout(Duration::from_millis(30))
+            .unwrap()
+            .is_none()
+    );
+
+    let fixtures: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/sdk-prepare/requests.json"
+    ))
+    .unwrap();
+    let fixture = fixtures
+        .iter()
+        .find(|item| item["call"]["protocol"] == "anthropic_messages")
+        .unwrap();
+    let raw = fixture["call"]["request"].as_str().unwrap();
+    let golden = fixture["expected"]["output"].as_str().unwrap().to_owned();
+    let count_body = |body: &str| body.replace(r#""max_tokens":256,"#, "");
+    let provider = thread::spawn(move || {
+        for (path, expected) in [
+            ("/v1/messages?beta=a%2Fb", golden.clone()),
+            ("/v1/messages/count_tokens?beta=a%2Fb", count_body(&golden)),
+        ] {
+            let mut request = selected
+                .recv_timeout(Duration::from_secs(4))
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.url(), path);
+            assert!(
+                !request
+                    .headers()
+                    .iter()
+                    .any(|h| h.field.equiv("X-TokenFold-Upstream"))
+            );
+            let mut actual = String::new();
+            request.as_reader().read_to_string(&mut actual).unwrap();
+            assert_eq!(actual, expected);
+            request.respond(Response::from_string("ok")).unwrap();
+        }
+    });
+    for (path, request) in [
+        ("/v1/messages?beta=a%2Fb", raw.to_owned()),
+        ("/v1/messages/count_tokens?beta=a%2Fb", count_body(raw)),
+    ] {
+        let response = client
+            .post(proxy.url(path))
+            .header("X-TokenFold-Upstream", format!("{allowed}/"))
+            .header("Content-Type", "application/json")
+            .header("X-TokenFold-Session-Id", "routed-count-pair")
+            .send(request.as_bytes())
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(body_text(response), "ok");
+    }
+    provider.join().unwrap();
+}
+
+#[test]
+fn trusted_allowlist_keeps_default_loopback_direct_under_an_ambient_proxy() {
+    let local = spawn_json_upstream(r#"{"egress":"direct"}"#, "application/json");
+    let gateway = TcpListener::bind("127.0.0.1:0").unwrap();
+    gateway.set_nonblocking(true).unwrap();
+    let ambient = format!("http://{}", gateway.local_addr().unwrap());
+    let alternate = TcpListener::bind("127.0.0.1:0").unwrap();
+    alternate.set_nonblocking(true).unwrap();
+    let origin = format!("http://{}", alternate.local_addr().unwrap());
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{local}"),
+        &[
+            "--allow-client-upstream",
+            &origin,
+            "--upstream-timeout-secs",
+            "1",
+        ],
+        &[("ALL_PROXY", &ambient), ("NO_PROXY", ""), ("no_proxy", "")],
+    );
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let direct = client.get(proxy.url("/v1/models")).call().unwrap();
+    assert_eq!(direct.status(), 200);
+    assert_eq!(body_text(direct), r#"{"egress":"direct"}"#);
+    assert_eq!(
+        gateway.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    // A selected alternate still opts into ambient egress. It never reaches the origin directly.
+    let forwarded = client
+        .get(proxy.url("/v1/models"))
+        .header("X-TokenFold-Upstream", origin)
+        .call()
+        .unwrap();
+    assert!(
+        !forwarded.status().is_success(),
+        "test gateway intentionally does not respond"
+    );
+    let (socket, _) = gateway
+        .accept()
+        .expect("expected a CONNECT request at the ambient gateway");
+    socket.set_nonblocking(false).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut request_line = String::new();
+    BufReader::new(socket).read_line(&mut request_line).unwrap();
+    assert_eq!(
+        request_line,
+        format!("CONNECT {} HTTP/1.1\r\n", alternate.local_addr().unwrap())
+    );
+    assert_eq!(
+        alternate.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn trusted_upstream_selection_isolates_pins_without_changing_the_measurement_session_id() {
+    use serde_json::Value;
+
+    let root = unique_temp_path("selected-upstream-sessions");
+    let snapshot = root.join("ledger.json");
+    let (first, _) = spawn_echo_upstream_for(2);
+    let (second, _) = spawn_echo_upstream();
+    let same = format!("/one=http://{first},name=one");
+    let other = format!("/two=http://{second},name=two");
+    let proxy = ProxyProcess::start(
+        &format!("http://{first}"),
+        &[
+            "--route",
+            &same,
+            "--route",
+            &other,
+            "--no-env-proxy",
+            "--observation-ledger-path",
+            snapshot.to_str().unwrap(),
+        ],
+    );
+    let mut request = chat_with_one_tool_result();
+    request["model"] = "gpt-4o".into();
+    let results: Value =
+        serde_json::from_str(request["messages"][2]["content"].as_str().unwrap()).unwrap();
+    request["messages"][2]["content"] = serde_json::to_string_pretty(&results).unwrap().into();
+    let wire = request.to_string();
+    let client: ureq::Agent = ureq::Agent::config_builder().proxy(None).build().into();
+    let session = "same-caller-session";
+    for (selector, expected) in [(None, 1), (Some("one"), 1), (Some("two"), 2)] {
+        let mut outgoing = client
+            .post(proxy.url("/v1/chat/completions"))
+            .header("Content-Type", "application/json")
+            .header("X-TokenFold-Session-Id", session);
+        if let Some(selector) = selector {
+            outgoing = outgoing.header("X-TokenFold-Upstream", selector);
+        }
+        assert_eq!(
+            body_text(outgoing.send(wire.as_bytes()).unwrap()),
+            r#"{"echo":true}"#
+        );
+        let recorded = std::fs::read_to_string(&snapshot).unwrap();
+        let doc: Value = serde_json::from_str(&recorded).unwrap();
+        assert_eq!(doc["sessions"].as_object().unwrap().len(), expected);
+        assert!(
+            !recorded.contains(session)
+                && !recorded.contains(&first)
+                && !recorded.contains(&second)
+        );
+    }
+    let events = wait_for_events(&proxy, 3);
+    let expected = opaque_id(session);
+    assert!(
+        events
+            .iter()
+            .all(|event| event.session_id.as_deref() == Some(expected.as_str()))
+    );
+    drop(proxy);
+    std::fs::remove_file(&snapshot).unwrap();
+    std::fs::remove_file(snapshot.with_extension("ledger-lock")).unwrap();
+    std::fs::remove_dir(root).unwrap();
 }
 
 #[test]
@@ -869,10 +1122,20 @@ fn trusted_routes_from_host_config_keep_control_endpoints_local() {
             .unwrap()
             .unwrap();
         assert_eq!(req.url(), "/v1/models");
+        assert!(
+            !req.headers()
+                .iter()
+                .any(|h| h.field.equiv("X-TokenFold-Upstream"))
+        );
         req.respond(Response::from_string("provider")).unwrap();
     });
     assert_eq!(
-        body_text(ureq::get(proxy.url("/v1/models")).call().unwrap()),
+        body_text(
+            ureq::get(proxy.url("/v1/models"))
+                .header("X-TokenFold-Upstream", "https://unused.invalid")
+                .call()
+                .unwrap()
+        ),
         "provider"
     );
     provider.join().unwrap();

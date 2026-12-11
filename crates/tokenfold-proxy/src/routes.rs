@@ -24,13 +24,22 @@ pub(crate) fn count_generation_path<'a>(method: &Method, path: &'a str) -> Optio
 
 pub struct Routes {
     default: Upstream,
-    by_prefix: Vec<(String, Upstream)>,
+    by_prefix: Vec<PathRoute>,
+    allowed_origins: Vec<Upstream>,
+    selection_enabled: bool,
+}
+
+struct PathRoute {
+    prefix: String,
+    name: Option<String>,
+    upstream: Upstream,
 }
 
 impl Routes {
     pub fn parse(
         default: &str,
         entries: &[String],
+        origins: &[String],
         allow_http: bool,
     ) -> Result<Self, &'static str> {
         const SYNTAX: &str = "--route requires PREFIX=URL[,name=N]";
@@ -49,7 +58,7 @@ impl Routes {
             if !prefixes.insert(prefix) {
                 return Err("duplicate --route path prefix");
             }
-            let url = if let Some((url, label)) = destination.split_once(',') {
+            let (url, name) = if let Some((url, label)) = destination.split_once(',') {
                 let name = label.strip_prefix("name=").ok_or(SYNTAX)?;
                 if name.is_empty()
                     || !name
@@ -63,17 +72,37 @@ impl Routes {
                 if !names.insert(name) {
                     return Err("duplicate --route name");
                 }
-                url
+                (url, Some(name.to_owned()))
             } else {
-                destination
+                (destination, None)
             };
             let upstream = Upstream::parse(url, allow_http).map_err(|_| {
                 "--route requires an HTTP(S) base URL without credentials, a query, or a fragment (HTTP requires --insecure-upstream)"
             })?;
-            by_prefix.push((prefix.to_owned(), upstream));
+            by_prefix.push(PathRoute {
+                prefix: prefix.to_owned(),
+                name,
+                upstream,
+            });
         }
-        by_prefix.sort_unstable_by_key(|(prefix, _)| Reverse(prefix.len()));
-        Ok(Self { default, by_prefix })
+        by_prefix.sort_unstable_by_key(|route| Reverse(route.prefix.len()));
+        let mut allowed_origins: Vec<Upstream> = Vec::with_capacity(origins.len());
+        for origin in origins {
+            let origin = Upstream::parse_origin(origin, allow_http).ok_or(
+                "--allow-client-upstream requires an exact HTTP(S) origin without credentials or a path (HTTP requires --insecure-upstream)",
+            )?;
+            if allowed_origins.iter().any(|old| old.same_origin(&origin)) {
+                return Err("duplicate --allow-client-upstream origin");
+            }
+            allowed_origins.push(origin);
+        }
+        let selection_enabled = !names.is_empty() || !allowed_origins.is_empty();
+        Ok(Self {
+            default,
+            by_prefix,
+            allowed_origins,
+            selection_enabled,
+        })
     }
 
     pub fn default_host(&self) -> &str {
@@ -87,14 +116,82 @@ impl Routes {
     pub fn upstream(&self, path: &str) -> &Upstream {
         self.by_prefix
             .iter()
-            .find(|(prefix, _)| path_has_prefix(path, prefix))
-            .map_or(&self.default, |(_, upstream)| upstream)
+            .find(|route| path_has_prefix(path, &route.prefix))
+            .map_or(&self.default, |route| &route.upstream)
+    }
+
+    pub(crate) fn selection_enabled(&self) -> bool {
+        self.selection_enabled
+    }
+
+    pub(crate) fn is_default(&self, upstream: &Upstream) -> bool {
+        std::ptr::eq(upstream, &self.default)
+    }
+
+    pub(crate) fn selected_upstream(&self, selector: &str) -> Option<&Upstream> {
+        if let Some(route) = self
+            .by_prefix
+            .iter()
+            .find(|route| route.name.as_deref() == Some(selector))
+        {
+            return Some(&route.upstream);
+        }
+        if self.allowed_origins.is_empty() {
+            return None;
+        }
+        let origin = Upstream::parse_origin(selector, true)?;
+        // The submitted URI is used only as a key, never as the destination.
+        self.allowed_origins
+            .iter()
+            .find(|allowed| allowed.same_origin(&origin))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allowlisted_origins_compare_scheme_host_and_effective_port_only() {
+        let routes = Routes::parse(
+            "https://default.invalid",
+            &[],
+            &[
+                "https://Allowed.Invalid:443".into(),
+                "https://[::1]:8443".into(),
+            ],
+            false,
+        )
+        .unwrap();
+        assert!(
+            routes
+                .selected_upstream("https://allowed.invalid/")
+                .is_some()
+        );
+        assert!(routes.selected_upstream("https://[::1]:8443").is_some());
+        for denied in [
+            "http://allowed.invalid:443",
+            "https://allowed.invalid:444",
+            "https://allowed.invalid.evil",
+            "https://allowed.invalid//",
+            "https://allowed.invalid/?extra=true",
+            "https://allowed.invalid/#fragment",
+            "https://user@allowed.invalid",
+        ] {
+            assert!(routes.selected_upstream(denied).is_none(), "{denied}");
+        }
+        for malformed in [
+            "https://allowed.invalid/path",
+            "https://allowed.invalid:0",
+            "http://allowed.invalid",
+            "https://[not-an-ip]",
+            "https://*.example.invalid",
+        ] {
+            assert!(
+                Routes::parse("https://default.invalid", &[], &[malformed.into()], false).is_err()
+            );
+        }
+    }
 
     #[test]
     fn observation_adapters_only_own_post_requests() {

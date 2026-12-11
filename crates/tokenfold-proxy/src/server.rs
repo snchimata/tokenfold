@@ -116,6 +116,7 @@ pub struct ProxyConfig {
     pub workers: usize,
     pub queue_capacity: usize,
     pub upstream_agent: ureq::Agent,
+    pub direct_default_request: bool,
     pub retry_max_attempts: u8,
     pub routes: Routes,
     pub admission: guard::Admission,
@@ -1404,7 +1405,21 @@ fn handle_passthrough(
     accounting: &mut Option<ProxyLedgerAttempt>,
 ) -> (u16, Response<BodyReader>) {
     let path = target.path();
-    let upstream = config.routes.upstream(path);
+    let selection_enabled = config.routes.selection_enabled();
+    let upstream = if selection_enabled {
+        match single_policy_header(headers, "X-TokenFold-Upstream") {
+            Ok(Some(selector)) => {
+                let Some(upstream) = config.routes.selected_upstream(selector) else {
+                    return error_response(400, "unrecognized X-TokenFold-Upstream selector");
+                };
+                upstream
+            }
+            Ok(None) => config.routes.upstream(path),
+            Err(error) => return error_response(400, &error),
+        }
+    } else {
+        config.routes.upstream(path)
+    };
     let Some(uri) = upstream.request_uri(target) else {
         return error_response(400, "invalid HTTP request target");
     };
@@ -1473,8 +1488,18 @@ fn handle_passthrough(
             credentials,
         )
     });
-    let session_id = explicit_session
-        .filter(|id| !id.chars().any(char::is_control))
+    let explicit_session = explicit_session.filter(|id| !id.chars().any(char::is_control));
+    let scoped_session = explicit_session
+        .filter(|_| config.stable_cache && selection_enabled)
+        .map(|id| {
+            format!(
+                "\0upstream-session:{}",
+                hex_sha256(format!("{}\0{id}", upstream.fingerprint()).as_bytes())
+            )
+        });
+    let session_id = scoped_session
+        .as_deref()
+        .or(explicit_session)
         .or(inferred_session.as_deref())
         .filter(|_| config.stable_cache);
     let has_provider_body = original_metadata
@@ -1937,6 +1962,7 @@ fn handle_passthrough(
     {
         eprintln!("warning: invalid Anthropic cache_control layout: {warning}");
     }
+    let direct = config.direct_default_request && config.routes.is_default(upstream);
     let upstream_result = forward_with_retries(
         config,
         uri.clone(),
@@ -1944,6 +1970,7 @@ fn handle_passthrough(
         headers,
         &forward_body,
         &mut spec,
+        direct,
     );
     let check_context = adapter == Some(AdapterFormat::AnthropicMessages)
         && !count_only
@@ -2210,13 +2237,14 @@ fn forward_with_retries(
     headers: &[Header],
     body: &[u8],
     spec: &mut MeasurementSpec,
+    direct: bool,
 ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
     const MAX_RETRY_WAIT: Duration = Duration::from_secs(30);
     // The native connector may round a TCP attempt up to 10 ms.
     const MIN_RETRY_BUDGET: Duration = Duration::from_millis(10);
     let agent = &config.upstream_agent;
     if config.retry_max_attempts == 0 {
-        return send_upstream(agent, uri, method, headers, body, None);
+        return send_upstream(agent, uri, method, headers, body, None, direct);
     }
     let deadline = agent
         .config()
@@ -2224,7 +2252,7 @@ fn forward_with_retries(
         .global
         .and_then(|cap| Instant::now().checked_add(cap));
     let remaining = || deadline?.checked_duration_since(Instant::now());
-    let mut result = send_upstream(agent, uri.clone(), method, headers, body, deadline);
+    let mut result = send_upstream(agent, uri.clone(), method, headers, body, deadline, direct);
 
     for _ in 0..config.retry_max_attempts {
         let (delay, previous_status, completion) = match &result {
@@ -2269,7 +2297,7 @@ fn forward_with_retries(
         drop(result);
         spec.attempt += 1;
         spec.local_transform_micros = None; // reuse the admitted bytes without re-compressing
-        result = send_upstream(agent, uri.clone(), method, headers, body, deadline);
+        result = send_upstream(agent, uri.clone(), method, headers, body, deadline, direct);
         log_event(&event);
     }
     result
@@ -2282,15 +2310,16 @@ fn send_upstream(
     headers: &[Header],
     body: &[u8],
     deadline: Option<Instant>,
+    direct: bool,
 ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
     match method {
-        Method::Post => upstream_request(agent.post(url), headers, deadline).send(body),
-        Method::Put => upstream_request(agent.put(url), headers, deadline).send(body),
-        Method::Patch => upstream_request(agent.patch(url), headers, deadline).send(body),
-        Method::Delete => upstream_request(agent.delete(url), headers, deadline).call(),
-        Method::Head => upstream_request(agent.head(url), headers, deadline).call(),
-        Method::Options => upstream_request(agent.options(url), headers, deadline).call(),
-        _ => upstream_request(agent.get(url), headers, deadline).call(),
+        Method::Post => upstream_request(agent.post(url), headers, deadline, direct).send(body),
+        Method::Put => upstream_request(agent.put(url), headers, deadline, direct).send(body),
+        Method::Patch => upstream_request(agent.patch(url), headers, deadline, direct).send(body),
+        Method::Delete => upstream_request(agent.delete(url), headers, deadline, direct).call(),
+        Method::Head => upstream_request(agent.head(url), headers, deadline, direct).call(),
+        Method::Options => upstream_request(agent.options(url), headers, deadline, direct).call(),
+        _ => upstream_request(agent.get(url), headers, deadline, direct).call(),
     }
 }
 
@@ -2298,6 +2327,7 @@ fn upstream_request<B>(
     mut builder: ureq::RequestBuilder<B>,
     headers: &[Header],
     deadline: Option<Instant>,
+    direct: bool,
 ) -> ureq::RequestBuilder<B> {
     for header in headers {
         let name = header.field.as_str().as_str();
@@ -2309,9 +2339,16 @@ fn upstream_request<B>(
             builder = builder.header(name, header.value.as_str());
         }
     }
-    if let Some(deadline) = deadline {
-        let budget = deadline.saturating_duration_since(Instant::now());
-        builder = builder.config().timeout_global(Some(budget)).build();
+    if direct || deadline.is_some() {
+        let mut request = builder.config();
+        if direct {
+            request = request.proxy(None);
+        }
+        if let Some(deadline) = deadline {
+            request =
+                request.timeout_global(Some(deadline.saturating_duration_since(Instant::now())));
+        }
+        builder = request.build();
     }
     builder
 }
@@ -3116,9 +3153,15 @@ mod response_tests {
                     None,
                     false,
                 ),
+                direct_default_request: false,
                 retry_max_attempts: 0,
-                routes: Routes::parse(&format!("http://{}", upstream.server_addr()), &[], true)
-                    .unwrap(),
+                routes: Routes::parse(
+                    &format!("http://{}", upstream.server_addr()),
+                    &[],
+                    &[],
+                    true,
+                )
+                .unwrap(),
                 admission: guard::Admission::load(&[], None, false).unwrap(),
                 analytics: AnalyticsSettings {
                     enabled: false,

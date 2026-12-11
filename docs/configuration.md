@@ -783,16 +783,31 @@ does not decode escaped separators, and ignores the query. Trailing slashes in
 configured prefixes do not change the match. `/` matches every forwarding path.
 The proxy appends the **entire incoming path and query** to the selected base URL.
 Local control endpoints always stay local, and provider errors do not fall back
-to the default. Client-supplied `X-TokenFold-Upstream` is ignored and stripped.
+to the default.
 
 Every destination follows the same validation as `--upstream` (no credentials,
 query, or fragment; HTTP requires `--insecure-upstream`). A literal comma in a
 base URL path must be encoded as `%2C`. Prefixes and optional names must be
-unique; names use ASCII letters, digits, hyphens, or underscores and are
-reserved for future named selection. Only route count and source appear in
+unique; names use ASCII letters, digits, hyphens, or underscores.
+Only route count and source appear in
 `config show`. The other trusted sources are newline-separated
 `TOKENFOLD_PROXY_ROUTE` and the `routes` array under the `[proxy]` TOML table.
 Each higher-priority source replaces the entire route list.
+
+Clients can select a named route with `X-TokenFold-Upstream: anthropic`.
+To also allow origin selectors, configure repeatable
+`--allow-client-upstream https://api.example.com`. The trusted TOML setting is
+`[proxy].allow_client_upstream` (an array of origins); the corresponding
+`TOKENFOLD_PROXY_ALLOW_CLIENT_UPSTREAM` is comma-separated.
+
+An allowed origin matches by scheme, literal host (case-insensitive), and
+effective port. It cannot include credentials, a path beyond `/`, a query,
+or a fragment. The proxy always connects to the configured destination;
+the client's selector is never forwarded, used as a connection URL, or
+echoed. With client selection configured, unknown or repeated selectors give
+HTTP 400 before forwarding. Without any named routes or allowlisted origins,
+the header is ignored and stripped as before. Explicit forwarding-session
+pins are isolated by the selected base URL when this feature is enabled.
 
 ### Outbound corporate proxy
 
@@ -805,8 +820,9 @@ than putting them on the command line. Use HTTPS to protect proxy credentials
 in transit; Tokenfold does not include the proxy URL in `config show` or errors.
 
 With no explicit proxy, the default honors `ALL_PROXY`, `HTTPS_PROXY`,
-`HTTP_PROXY` and their lowercase variants, plus `NO_PROXY`. A standalone
-numeric-loopback upstream with no extra routes stays direct by default. Use
+`HTTP_PROXY` and their lowercase variants, plus `NO_PROXY`. A numeric-loopback
+default without path routes stays direct when no explicit proxy is configured,
+even if other origins are allowlisted. Use
 `--no-env-proxy`, `TOKENFOLD_PROXY_NO_ENV_PROXY=true`, or `no_env_proxy = true`
 under `[proxy]` to ignore ambient settings. This does not disable a proxy
 configured explicitly. Launcher-owned plaintext upstreams must be direct

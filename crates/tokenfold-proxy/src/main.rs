@@ -89,11 +89,16 @@ fn main() {
         eprintln!("error: configure --upstream, TOKENFOLD_PROXY_UPSTREAM or [proxy].upstream");
         std::process::exit(2);
     };
-    let routes = routes::Routes::parse(upstream, &cli.routes, cli.insecure_upstream)
-        .unwrap_or_else(|message| {
-            eprintln!("error: {message}");
-            std::process::exit(5);
-        });
+    let routes = routes::Routes::parse(
+        upstream,
+        &cli.routes,
+        &cli.allow_client_upstream,
+        cli.insecure_upstream,
+    )
+    .unwrap_or_else(|message| {
+        eprintln!("error: {message}");
+        std::process::exit(5);
+    });
     let tls_roots = upstream::tls_roots(cli.ca_bundle.as_deref()).unwrap_or_else(|message| {
         eprintln!("error: {message}");
         std::process::exit(5);
@@ -101,11 +106,14 @@ fn main() {
     let bind_addr = proxy_bind_address(&cli.bind, sources["bind"])
         .unwrap_or_else(|error| invalid_proxy_args(error));
     let remote_bind = !bind_addr.ip().to_canonical().is_loopback();
-    if cli.launch_stdio && (remote_bind || !cli.routes.is_empty()) {
+    let single_upstream = cli.routes.is_empty() && cli.allow_client_upstream.is_empty();
+    if cli.launch_stdio && (remote_bind || !single_upstream) {
         eprintln!("error: launcher-owned proxy requires a loopback bind and one upstream");
         std::process::exit(5);
     }
-    let direct_loopback = cli.routes.is_empty() && routes.upstream("/").is_numeric_loopback();
+    let numeric_loopback_default =
+        cli.routes.is_empty() && routes.upstream("/").is_numeric_loopback();
+    let direct_loopback = single_upstream && numeric_loopback_default;
     let default_uses_tls = routes.upstream("/").uses_tls();
     let outbound_proxy = upstream::provider_proxy(
         cli.http_proxy.as_deref(),
@@ -115,6 +123,10 @@ fn main() {
         eprintln!("error: {message}");
         std::process::exit(5);
     });
+    // Exact-origin selections may use an ambient gateway without changing egress for the
+    // preexisting standalone numeric-loopback default.
+    let direct_default_request =
+        numeric_loopback_default && cli.http_proxy.is_none() && outbound_proxy.is_some();
     if cli.launch_stdio && !default_uses_tls && (!direct_loopback || outbound_proxy.is_some()) {
         eprintln!(
             "error: launcher-owned proxy requires direct numeric loopback for a plaintext upstream"
@@ -226,7 +238,7 @@ fn main() {
     identity.reusable = identity.registered
         && !cli.launch_stdio
         && !remote_bind
-        && cli.routes.is_empty()
+        && single_upstream
         && cli.idle_exit_secs.is_none()
         && !cli.no_compress
         && !cli.observe
@@ -262,6 +274,7 @@ fn main() {
             outbound_proxy,
             cli.retry_max_attempts > 0,
         ),
+        direct_default_request,
         retry_max_attempts: cli.retry_max_attempts,
         routes,
         admission,

@@ -474,6 +474,39 @@ impl Upstream {
         }
     }
 
+    pub(crate) fn parse_origin(raw: &str, allow_http: bool) -> Option<Self> {
+        if raw.len() > MAX_URI_BYTES || raw.parse::<Uri>().ok()?.path() != "/" {
+            return None;
+        }
+        let origin = Self::parse(raw, allow_http).ok()?;
+        let host = origin.authority.host();
+        if host.contains('*')
+            || (host.starts_with('[')
+                && !host
+                    .strip_prefix('[')
+                    .and_then(|ip| ip.strip_suffix(']'))
+                    .is_some_and(|ip| ip.parse::<std::net::Ipv6Addr>().is_ok()))
+        {
+            return None;
+        }
+        (origin.authority.port_u16() != Some(0)).then_some(origin)
+    }
+
+    pub(crate) fn same_origin(&self, other: &Self) -> bool {
+        let port = |upstream: &Self| {
+            upstream
+                .authority
+                .port_u16()
+                .unwrap_or(if upstream.uses_tls() { 443 } else { 80 })
+        };
+        self.scheme == other.scheme
+            && self
+                .authority
+                .host()
+                .eq_ignore_ascii_case(other.authority.host())
+            && port(self) == port(other)
+    }
+
     pub fn parse(raw: &str, allow_http: bool) -> Result<Self, &'static str> {
         const INVALID: &str =
             "--upstream must be an HTTP(S) base URL without credentials, a query, or a fragment";
