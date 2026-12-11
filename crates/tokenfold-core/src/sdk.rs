@@ -343,18 +343,27 @@ fn prepare_policy(
         .tools
         .values()
         .any(|rule| rule.max_items.is_some() || rule.keep_ratio.is_some());
+    let explicit_log_selection = options.fidelity == Fidelity::Reversible
+        && options.compressors.as_ref().is_some_and(|ids| {
+            ids.iter()
+                .any(|id| id == crate::transforms::log_select::TRANSFORM_ID)
+        });
     if options.fidelity != Fidelity::Lossless
         && (options.target_tokens.is_some()
             || reserve_output_tokens != 0
             || options.policy.keep_ratio.is_some()
             || named_limits
+            || explicit_log_selection
             || query.is_some())
     {
         builder = builder.pruning(PruningPolicy {
             keep_ratio: options
                 .policy
                 .keep_ratio
-                .or_else(|| (query.is_some() && options.target_tokens.is_none()).then_some(0.3))
+                .or_else(|| {
+                    ((query.is_some() || explicit_log_selection) && options.target_tokens.is_none())
+                        .then_some(0.3)
+                })
                 .or_else(|| {
                     (reserve_output_tokens != 0 && options.target_tokens.is_none()).then_some(0.5)
                 })
@@ -582,8 +591,8 @@ fn prepare(
     if format != InputFormat::Json
         && match hint {
             Format::Auto | Format::Text | Format::Kind(ContentKind::Prose) => false,
-            Format::Kind(ContentKind::Search) => {
-                crate::router::detect(text.as_bytes()) != ContentKind::Search
+            Format::Kind(kind @ (ContentKind::Search | ContentKind::BuildLog)) => {
+                crate::router::detect(text.as_bytes()) != kind
             }
             _ => true,
         }
@@ -710,6 +719,7 @@ fn prepare(
             || working.text_selection_enabled()
             || working.record_selection_enabled()
             || working.search_selection_enabled()
+            || working.log_selection_enabled()
             || working.large_string_offload_enabled()
         {
             crate::pipeline::plan_sdk_pruning(input, working, start, None, &mut originals)

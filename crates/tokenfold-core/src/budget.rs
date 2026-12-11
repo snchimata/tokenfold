@@ -354,6 +354,16 @@ impl CompressionPolicy {
         self.query_text_enabled(crate::transforms::search::SELECT_ID)
     }
 
+    #[doc(hidden)]
+    pub fn log_selection_enabled(&self) -> bool {
+        self.fidelity == Some(Fidelity::Reversible)
+            && self.pruning.is_some()
+            && !self
+                .disabled
+                .iter()
+                .any(|id| id == crate::transforms::log_select::TRANSFORM_ID)
+    }
+
     fn query_text_enabled(&self, transform: &str) -> bool {
         self.fidelity == Some(Fidelity::Reversible)
             && self.prose_query().is_some()
@@ -383,7 +393,8 @@ impl CompressionPolicy {
         scoped.provider_prose_query = Some(crate::relevance::PruningQuery::new(query)?);
         (scoped.text_selection_enabled()
             || scoped.record_selection_enabled()
-            || scoped.search_selection_enabled())
+            || scoped.search_selection_enabled()
+            || scoped.log_selection_enabled())
         .then_some(scoped)
     }
 
@@ -660,6 +671,7 @@ impl CompressionPolicyBuilder {
                 crate::transforms::text_select::TRANSFORM_ID,
                 crate::transforms::record_select::TRANSFORM_ID,
                 crate::transforms::search::SELECT_ID,
+                crate::transforms::log_select::TRANSFORM_ID,
             ]);
         for id in ids {
             if !allowed.iter().any(|value| value == id)

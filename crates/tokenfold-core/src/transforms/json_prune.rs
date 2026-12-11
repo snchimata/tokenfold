@@ -147,6 +147,7 @@ pub struct DroppedItem {
 pub enum EvidenceProducer {
     JsonPrune,
     JsonStringOffload,
+    LogSelect,
     RecordSelect,
     SearchSelect,
     TextSelect,
@@ -159,6 +160,10 @@ impl EvidenceProducer {
             Self::JsonStringOffload => (
                 super::json_string_offload::TRANSFORM_ID,
                 super::json_string_offload::TRANSFORM_VERSION,
+            ),
+            Self::LogSelect => (
+                super::log_select::TRANSFORM_ID,
+                super::log_select::TRANSFORM_VERSION,
             ),
             Self::RecordSelect => (
                 super::record_select::TRANSFORM_ID,

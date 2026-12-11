@@ -1209,6 +1209,66 @@ fn reversible_provider_search_keeps_exact_hits_and_preserves_the_envelope() {
 }
 
 #[test]
+fn reversible_provider_logs_preserve_diagnostics_and_the_user_wire() {
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold-provider-log-select-{}",
+        std::process::id()
+    ));
+    let store = json!({"namespace":"sdk","data_dir":root});
+    let filler = "INFO: counted inventory at an ordinary station\r\n".repeat(30);
+    let summary = "test result: FAILED. 1 passed; 1 failed; 0 ignored";
+    let stack = "Traceback (most recent call last):\r\n  File \"dispatch.py\", line 12, in reconcile\r\n    reconcile_stock()\r\nValueError: missing ledger\r\n";
+    let relevant = "INFO: printed the reconciliation ledger\r\n";
+    let original =
+        format!("Compiling dispatch v1.2.3\r\n{filler}{relevant}{filler}{stack}{summary}");
+    for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
+        .into_iter()
+        .zip(&FIXTURES)
+    {
+        let catalog = retrieve_catalog(protocol);
+        let bare = fixture.render("queue-1", "queue-1", &fixture.wire(&original));
+        let mut without_tool = reversible_wire(protocol, &bare, &store);
+        without_tool["options"]["compressors"] = json!(["log_select"]);
+        assert_eq!(native_wire(&without_tool)["output"], bare);
+        let body = |text: &str| {
+            catalog_prefix(
+                &fixture.render("queue-1", "queue-1", &fixture.wire(text)),
+                &catalog,
+            )
+            .replace("Keep  this", "reconciliation ledger")
+        };
+        let mut call = reversible_wire(protocol, &body(&original), &store);
+        call["options"]["compressors"] = json!(["log_select"]);
+        let reply = native_wire(&call);
+        assert_eq!(reply["changed"], true, "{protocol}: {}", reply["error"]);
+        let response = reply["output"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(response).unwrap();
+        let marked = parsed.pointer(fixture.unit_path).unwrap().as_str().unwrap();
+        let frame: Value = serde_json::from_str(marked).unwrap();
+        let kept = frame["$tf_text_v1"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<String>();
+        assert!(
+            kept.contains(stack) && kept.contains(summary) && kept.contains(relevant),
+            "{protocol}"
+        );
+        assert_eq!(response, body(marked));
+        assert_eq!(reply["receipt"]["units"][0]["kind"], "build_log");
+        let restored =
+            tokenfold_core::sdk::restore_json(&json!({"text":marked,"store":store}).to_string())
+                .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&restored).unwrap()["output"],
+            original
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn mixed_reversible_tool_result_publishes_each_marker_with_its_actual_producer() {
     use tokenfold_core::retrieval_store::{RetrievalOutcome, RetrievalStore};
 

@@ -1111,8 +1111,9 @@ fn apply_transforms(
     let text_plan = if planned_originals.is_some()
         && (policy.text_selection_enabled()
             || policy.record_selection_enabled()
-            || policy.search_selection_enabled())
-        && input.format == InputFormat::PlainText
+            || policy.search_selection_enabled()
+            || policy.log_selection_enabled())
+        && matches!(input.format, InputFormat::PlainText | InputFormat::CommandOutput)
         // Originals must reconstruct the byte stream the caller supplied, not an earlier rewrite.
         && !redacted
         && lossy_size_allowed
@@ -1120,42 +1121,61 @@ fn apply_transforms(
         && protected.is_empty()
         && policy.preserve_patterns.is_none()
         && !deadline.expired()
-        && let (Ok(text), Some(query)) = (std::str::from_utf8(&input.bytes), policy.prose_query())
+        && let Ok(text) = std::str::from_utf8(&input.bytes)
     {
+        let query = policy
+            .prose_query()
+            .map_or("", crate::relevance::PruningQuery::as_str);
         let budget = (text.len() as f64 * policy.lossy_ratio) as usize;
+        // Target-driven JSON pruning has no fixed ratio; structured text still needs a visible budget.
+        let structured_budget = if policy
+            .pruning
+            .as_ref()
+            .is_some_and(|p| p.keep_ratio.is_none())
+        {
+            (text.len() as f64 * 0.3) as usize
+        } else {
+            budget
+        };
         let admit = |plan: transforms::text_select::ReversibleTextPlan| {
             let count = deadline.count_candidate(estimator, &plan.wire)?;
             let strategy = plan.originals.first()?.producer.strategy();
             (count < current_tokens).then_some((plan, count, strategy))
         };
         let kind = crate::router::detect(&input.bytes);
-        if kind == crate::router::ContentKind::Search && policy.search_selection_enabled() {
-            // Target-driven JSON pruning has no fixed ratio; search still needs a visible-hit budget.
-            let budget = if policy
-                .pruning
-                .as_ref()
-                .is_some_and(|p| p.keep_ratio.is_none())
-            {
-                (text.len() as f64 * 0.3) as usize
-            } else {
-                budget
-            };
-            transforms::search::plan_selection(
+        if kind == crate::router::ContentKind::BuildLog && policy.log_selection_enabled() {
+            transforms::log_select::plan_selection(
                 text,
-                query.as_str(),
-                budget,
+                query,
+                structured_budget,
                 &policy.retrieval_namespace,
                 policy.pruning_max_items,
                 || deadline.expired(),
             )
             .and_then(admit)
-        } else if bytes == input.bytes && kind == crate::router::ContentKind::Prose {
+        } else if input.format == InputFormat::PlainText
+            && kind == crate::router::ContentKind::Search
+            && policy.search_selection_enabled()
+        {
+            transforms::search::plan_selection(
+                text,
+                query,
+                structured_budget,
+                &policy.retrieval_namespace,
+                policy.pruning_max_items,
+                || deadline.expired(),
+            )
+            .and_then(admit)
+        } else if input.format == InputFormat::PlainText
+            && bytes == input.bytes
+            && kind == crate::router::ContentKind::Prose
+        {
             policy
                 .text_selection_enabled()
                 .then(|| {
                     transforms::text_select::plan_reversible(
                         text,
-                        query.as_str(),
+                        query,
                         budget,
                         &policy.retrieval_namespace,
                     )
@@ -1167,7 +1187,7 @@ fn apply_transforms(
                         .then(|| {
                             transforms::record_select::plan_reversible(
                                 text,
-                                query.as_str(),
+                                query,
                                 budget,
                                 &policy.retrieval_namespace,
                             )

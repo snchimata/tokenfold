@@ -104,6 +104,14 @@ and 64 overall. If the error hits cannot all fit, or the complete frame does
 not beat the lossless result, it does not replace that result. Eligible provider
 tool results use the latest user query. `restore` recovers the exact original hits.
 
+For recognized build and test logs, `log_select` keeps diagnostic lines, stack
+traces, and test summaries; a query can keep additional matching lines. Choose
+reversible fidelity with a store and a token budget, keep ratio, query, or
+`compressors=["log_select"]`. Lossless folding runs first when allowed. Selection
+is skipped if it cannot keep the diagnostics or beat the lossless output. `restore`
+recovers the exact original log. Eligible Chat Completions, Responses, and Messages
+tool logs use the latest user query and require retrieval authorization.
+
 With reversible JSON pruning enabled, eligible string values of at least 4 KiB
 can be replaced by a retrieval reference. A prose value with a query can instead
 use a nested text frame. Eligible provider tool results use the latest user text

@@ -1729,12 +1729,17 @@ fn observe_since(
     let frozen = compression.role_policy.frozen_prefix_messages;
     let guard_numbers = sdk.as_ref().is_some_and(|sdk| sdk.guard_numbers);
     let allow_tool_prose = sdk.as_ref().is_some_and(|sdk| sdk.prose.is_some());
+    let allow_tool_logs = sdk
+        .as_ref()
+        .and_then(|sdk| sdk.pruning)
+        .is_some_and(CompressionPolicy::log_selection_enabled);
     let selection = roles::Selection {
         compression,
         observation: policy,
         skip: &skip,
         expired: &expired,
         allow_tool_prose,
+        allow_tool_logs,
     };
     let Ok(raw_wire) = std::str::from_utf8(payload) else {
         return Ok(keep(Disposition::NotAChatRequest));
@@ -2237,9 +2242,14 @@ fn eligible_results<'a>(
                     if expired() {
                         return None;
                     }
-                    let Some(format) =
-                        chat_result_format(text, policy, expired, guard_numbers, allow_tool_prose)
-                    else {
+                    let Some(format) = tool_result_format(
+                        text,
+                        policy,
+                        expired,
+                        guard_numbers,
+                        allow_tool_prose,
+                        true,
+                    ) else {
                         continue;
                     };
                     if below_minimum(text) {
@@ -2282,30 +2292,6 @@ fn eligible_results<'a>(
     }
 
     eligible
-}
-
-fn chat_result_format(
-    content: &str,
-    policy: &ObservationPolicy,
-    expired: &dyn Fn() -> bool,
-    guard_numbers: bool,
-    allow_tool_prose: bool,
-) -> Option<InputFormat> {
-    use tokenfold_core::router::{self, ContentKind};
-
-    if let Some(format) =
-        tool_result_format(content, policy, expired, guard_numbers, allow_tool_prose)
-    {
-        return Some(format);
-    }
-    if expired() || content.len() < policy.min_content_tokens {
-        return None;
-    }
-    // Classify only the lead-in; the compressor and exact inverse still see the complete text.
-    let sample = &content.as_bytes()[..content.floor_char_boundary(16 * 1024)];
-    (router::detect(sample) == ContentKind::BuildLog
-        && !router::json_is_invalid(InputFormat::Auto, sample))
-    .then_some(InputFormat::CommandOutput)
 }
 
 fn anthropic_eligible_results<'a>(
@@ -2411,6 +2397,7 @@ fn anthropic_group<'a>(
                 expired,
                 guard_numbers,
                 selection.allow_tool_prose,
+                selection.allow_tool_logs,
             )?;
             let wire = match part {
                 Some(index) => parts.get(index)?.text?,
@@ -2557,21 +2544,38 @@ fn tool_result_format(
     expired: &dyn Fn() -> bool,
     guard_numbers: bool,
     allow_tool_prose: bool,
+    allow_tool_logs: bool,
 ) -> Option<InputFormat> {
+    use tokenfold_core::router::{self, ContentKind};
+
     if is_eligible_result(content, policy, expired, guard_numbers) {
         return Some(InputFormat::Json);
     }
-    let bytes = content.as_bytes();
-    (allow_tool_prose
-        && content.len() >= policy.min_content_tokens
-        && !expired()
-        && !matches!(bytes.trim_ascii_start().first(), Some(b'{' | b'['))
-        && matches!(
-            tokenfold_core::router::detect(&bytes[..content.floor_char_boundary(16 * 1024)]),
-            tokenfold_core::router::ContentKind::Prose
-                | tokenfold_core::router::ContentKind::Search
-        ))
-    .then_some(InputFormat::PlainText)
+    if !(allow_tool_prose || allow_tool_logs)
+        || content.len() < policy.min_content_tokens
+        || expired()
+    {
+        return None;
+    }
+    // Classify the lead-in; the compressor and exact inverse still see the whole result.
+    let sample = &content.as_bytes()[..content.floor_char_boundary(16 * 1024)];
+    match router::detect(sample) {
+        ContentKind::BuildLog
+            if allow_tool_logs && !router::json_is_invalid(InputFormat::Auto, sample) =>
+        {
+            Some(InputFormat::CommandOutput)
+        }
+        ContentKind::Prose | ContentKind::Search
+            if allow_tool_prose
+                && !matches!(
+                    content.as_bytes().trim_ascii_start().first(),
+                    Some(b'{' | b'[')
+                ) =>
+        {
+            Some(InputFormat::PlainText)
+        }
+        _ => None,
+    }
 }
 
 struct VerifiedCandidate {
@@ -2863,6 +2867,7 @@ fn splice_unit(
         let pruning = match item.format {
             InputFormat::Json => sdk.pruning,
             InputFormat::PlainText => sdk.prose,
+            InputFormat::CommandOutput => sdk.pruning.filter(|p| p.log_selection_enabled()),
             _ => None,
         };
         if let Some(pruning) = pruning.filter(|_| after_assistant) {
@@ -3058,6 +3063,7 @@ mod tests {
                 .unwrap(),
             observation: &active,
             allow_tool_prose: false,
+            allow_tool_logs: false,
             skip: &|_| false,
             expired: &|| {
                 polls.set(polls.get() + 1);
@@ -3092,6 +3098,7 @@ mod tests {
                 compression: &compression_policy(),
                 observation: &active,
                 allow_tool_prose: false,
+                allow_tool_logs: false,
                 skip: &|_| false,
                 expired: &|| {
                     polls.set(polls.get() + 1);

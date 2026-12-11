@@ -57,11 +57,7 @@ pub(crate) fn plan_selection(
                     .map_or(excerpt, |(_, excerpt)| excerpt);
                 let keep = excerpt
                     .split(|c: char| !c.is_alphanumeric() && c != '_')
-                    .any(|word| {
-                        ["error", "fatal", "panic"]
-                            .iter()
-                            .any(|level| word.eq_ignore_ascii_case(level))
-                    });
+                    .any(super::signals::is_error_word);
                 if keep {
                     let count = by_path.entry(path).or_insert(0);
                     if *count >= MAX_KEPT_PER_PATH {

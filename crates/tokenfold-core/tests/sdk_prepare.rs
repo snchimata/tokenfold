@@ -661,6 +661,72 @@ fn reversible_search_keeps_ranked_hits_and_errors_within_the_path_cap() {
 }
 
 #[test]
+fn reversible_log_keeps_diagnostics_and_restores_crlf() {
+    use serde_json::{Value, json};
+
+    let root =
+        std::env::temp_dir().join(format!("tokenfold-sdk-log-select-{}", std::process::id()));
+    let store = json!({"namespace":"sdk","data_dir":root});
+    let failure = "2026-12-10T20:00:02Z WARNING: slow ledger check\r\nthread 'inventory' panicked at check.rs:18:\r\nassertion left == right failed\r\nstack backtrace:\r\n   0: inventory::reconcile\r\n\r\n             at ./src/check.rs:18:3\r\n";
+    let summary = "test result: FAILED. 8 passed; 1 failed; 0 ignored";
+    let relevant = "INFO: inventory reconciliation matched the staging ledger\r\n";
+    let filler =
+        "INFO: workers fetched generic reserves and staged an ordinary queue entry\r\n".repeat(24);
+    let original = format!(
+        "Compiling dispatch v1.2.3\r\n{filler}{relevant}{filler}{failure}{filler}{summary}"
+    );
+    let mut call = json!({"input":{"kind":"text","text":original},"store":store,
+        "options":{"format":"build_log","fidelity":"reversible","compressors":["log_select"],"query":"staging ledger"}});
+    let mut too_small = call.clone();
+    too_small["options"]["policy"]["keep_ratio"] = json!(0.01);
+    assert_eq!(prepare_wire(&too_small)["output"], original);
+    assert!(!root.exists());
+
+    let mut both = call.clone();
+    both["options"]["compressors"] = json!(["log_field_fold", "log_select"]);
+    let mut lossless = both.clone();
+    lossless["options"]["fidelity"] = json!("lossless");
+    let folded = prepare_wire(&lossless);
+    assert_eq!(folded["changed"], true);
+    both["options"]["target_tokens"] = folded["tokens_after"].clone();
+    both["options"]["require_target"] = json!(true);
+    assert_eq!(prepare_wire(&both)["output"], folded["output"]);
+    assert!(!root.exists());
+
+    let decision = prepare_wire(&call);
+    assert_eq!(decision["changed"], true, "{}", decision["error"]);
+    let marked = decision["output"].as_str().unwrap();
+    let frame: Value = serde_json::from_str(marked).unwrap();
+    let kept = frame["$tf_text_v1"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<String>();
+    assert!(kept.contains(failure));
+    assert!(kept.contains(relevant));
+    assert!(kept.contains(summary));
+    assert!(!kept.contains(&filler));
+    assert_eq!(
+        restore_wire(json!({"text":marked,"store":store}))["output"],
+        original
+    );
+    assert!(
+        decision["receipt"]["transforms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|step| step["id"] == "log_select" && step["status"] == "applied")
+    );
+
+    call["options"].as_object_mut().unwrap().remove("query");
+    assert_eq!(prepare_wire(&call)["changed"], true);
+    call["options"]["fidelity"] = json!("lossless");
+    assert_eq!(prepare_wire(&call)["output"], original);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn reversible_sdk_record_selection_keeps_whole_records_and_one_marker_per_run() {
     use serde_json::{Value, json};
 

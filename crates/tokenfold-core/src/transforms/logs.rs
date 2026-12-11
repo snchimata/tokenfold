@@ -67,7 +67,7 @@ fn syslog_timestamp_pattern() -> &'static Regex {
 
 /// Strips a recognized leading timestamp from a single line, if present. Lines that don't
 /// match any recognized pattern are returned untouched.
-fn strip_timestamp(line: &str) -> &str {
+pub(super) fn strip_timestamp(line: &str) -> &str {
     if let Some(m) = iso8601_timestamp_pattern().find(line) {
         return &line[m.end()..];
     }

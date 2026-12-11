@@ -106,8 +106,12 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
     let text_selection = policy.text_selection_enabled();
     let record_selection = policy.record_selection_enabled();
     let search_selection = policy.search_selection_enabled();
-    let ranking =
-        policy.pruning_enabled() || text_selection || record_selection || search_selection;
+    let log_selection = policy.log_selection_enabled();
+    let ranking = policy.pruning_enabled()
+        || text_selection
+        || record_selection
+        || search_selection
+        || log_selection;
     let settings = FeatureSettings {
         preset: mode_label(policy.preset),
         task_scope: task_scope_label(policy.task_scope),
@@ -141,6 +145,7 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
         query_ranked: (text_selection
             || record_selection
             || search_selection
+            || (log_selection && policy.prose_query().is_some())
             || (policy.pruning_enabled() && policy.pruning_query.is_some()))
         .then_some(true),
         protects_matching_rows: policy.preserve_patterns.is_some().then_some(true),
@@ -208,6 +213,16 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
             crate::transforms::json_string_offload::TRANSFORM_VERSION,
             false,
             if policy.large_string_offload_enabled() {
+                FeatureReason::Explicit
+            } else {
+                FeatureReason::Disabled
+            },
+        ));
+        features.push(FeatureStatus::new(
+            crate::transforms::log_select::TRANSFORM_ID,
+            crate::transforms::log_select::TRANSFORM_VERSION,
+            false,
+            if log_selection {
                 FeatureReason::Explicit
             } else {
                 FeatureReason::Disabled

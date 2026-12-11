@@ -15,6 +15,7 @@ pub(super) struct Selection<'a> {
     pub skip: &'a dyn Fn(&str) -> bool,
     pub expired: &'a dyn Fn() -> bool,
     pub allow_tool_prose: bool,
+    pub allow_tool_logs: bool,
 }
 
 impl Selection<'_> {

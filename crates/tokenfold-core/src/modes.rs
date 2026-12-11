@@ -324,6 +324,7 @@ pub fn validate_compressor_id(id: &str, disable: bool) -> Result<(), String> {
             | crate::transforms::json_string_offload::TRANSFORM_ID
             | crate::transforms::record_select::TRANSFORM_ID
             | crate::transforms::search::SELECT_ID
+            | crate::transforms::log_select::TRANSFORM_ID
             | crate::transforms::text_select::TRANSFORM_ID
     ) && !ALL_ENTRIES
         .iter()

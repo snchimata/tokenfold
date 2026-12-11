@@ -1,0 +1,76 @@
+//! Diagnostic signals shared by text compressors.
+
+pub(super) fn is_error_word(word: &str) -> bool {
+    ["error", "fatal", "panic"]
+        .iter()
+        .any(|level| word.eq_ignore_ascii_case(level))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LogSignal {
+    Diagnostic,
+    TraceStart,
+    Summary,
+    Other,
+}
+
+pub(super) fn log_signal(line: &str) -> LogSignal {
+    let line = super::logs::strip_timestamp(line.trim());
+    if line.starts_with("Traceback (most recent call last):")
+        || line.starts_with("stack backtrace:")
+        || line.starts_with("thread '") && line.contains("' panicked at ")
+        || line.starts_with("panic:")
+        || line.starts_with("Exception in thread ")
+        || line.starts_with("Caused by:")
+        || line.starts_with("During handling of the above exception,")
+        || line.starts_with("The above exception was the direct cause")
+    {
+        return LogSignal::TraceStart;
+    }
+    if line.starts_with("test result:")
+        || line.starts_with("Test Suites:")
+        || line.starts_with("Tests:")
+        || line.starts_with("BUILD SUCCESS")
+        || line.starts_with("BUILD FAILURE")
+        || line.starts_with("Build succeeded.")
+        || line.starts_with("Build FAILED.")
+        || (line.starts_with('=')
+            && line.ends_with('=')
+            && [" passed", " failed", " skipped", " error"]
+                .iter()
+                .any(|text| line.contains(text)))
+    {
+        return LogSignal::Summary;
+    }
+    let first = line
+        .trim_start_matches('[')
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or_default();
+    if is_error_word(first)
+        || first.eq_ignore_ascii_case("warn")
+        || first.eq_ignore_ascii_case("warning")
+        || first.eq_ignore_ascii_case("critical")
+        || line.starts_with("npm ERR! ")
+        || line.starts_with("--- FAIL: ")
+        || line.starts_with("FAILURE: ")
+        || first.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+            && matches!(line.as_bytes().get(first.len()), Some(b':'))
+            && (first.ends_with("Error") || first.ends_with("Exception"))
+        || line.split_once(": ").is_some_and(|(prefix, rest)| {
+            prefix
+                .rsplit_once(':')
+                .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|byte| byte.is_ascii_digit()))
+                && ["error ", "error:", "warning:"]
+                    .iter()
+                    .any(|word| rest.starts_with(word))
+        })
+    {
+        return LogSignal::Diagnostic;
+    }
+    LogSignal::Other
+}
+
+pub(super) fn diagnostic_continuation(line: &str) -> bool {
+    !line.trim().is_empty() && (line.starts_with([' ', '\t']) || line.starts_with("assertion "))
+}

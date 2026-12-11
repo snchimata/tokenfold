@@ -9,11 +9,13 @@ pub mod json_fold;
 pub mod json_prune;
 pub mod json_string_offload;
 pub mod log_fold;
+pub(crate) mod log_select;
 pub mod logs;
 pub mod record_select;
 pub mod redaction;
 pub mod schema;
 pub mod search;
+mod signals;
 pub mod text_select;
 
 pub use crate::modes::TransformId;

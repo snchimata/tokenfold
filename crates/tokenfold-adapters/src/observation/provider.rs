@@ -192,6 +192,7 @@ fn response_item_units<'a>(
         skip,
         expired,
         allow_tool_prose,
+        allow_tool_logs,
         ..
     } = *selection;
     if !item["status"].is_null() && item["status"] != "completed" {
@@ -225,7 +226,14 @@ fn response_item_units<'a>(
             let format = if framed {
                 InputFormat::Json
             } else {
-                tool_result_format(content, policy, expired, guard_numbers, allow_tool_prose)?
+                tool_result_format(
+                    content,
+                    policy,
+                    expired,
+                    guard_numbers,
+                    allow_tool_prose,
+                    allow_tool_logs,
+                )?
             };
             let wire = match part {
                 Some(index) => parts.get(index)?.text?,
