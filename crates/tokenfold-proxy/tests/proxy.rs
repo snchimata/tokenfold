@@ -2610,14 +2610,7 @@ fn opt_in_receipts_keep_only_metadata_for_local_and_provider_compression() {
     ] {
         assert!(id.len() == 16 && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
         let path = root.join(format!("{id}.receipt.json"));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let raw = loop {
-            if let Ok(raw) = std::fs::read_to_string(&path) {
-                break raw;
-            }
-            assert!(Instant::now() < deadline, "receipt publication timed out");
-            thread::sleep(Duration::from_millis(25));
-        };
+        let raw = wait_for_receipt(&path);
         assert!(!raw.contains("canary") && !raw.contains("queue_status"));
         let receipt: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(receipt["request_id"], id);
@@ -3966,19 +3959,23 @@ fn local_provider_session_replays_verified_output_after_restart() {
 }
 
 #[test]
-fn reversible_forwarding_stores_exact_rows_before_sending_markers_and_tool() {
+fn golden_reversible_forwarding_stores_exact_rows_and_binds_receipt_to_attempt() {
     use tokenfold_core::retrieval_store::{
         RetrievalOutcome, RetrievalStore, RetrievalStrategy, RetrievedOriginal,
     };
     use tokenfold_core::transforms::json_prune;
 
     let root = unique_temp_path("reversible-provider-forwarding");
+    let originals_dir = root.join("originals");
+    let receipts_dir = root.join("receipts");
+    let attempt_log = root.join("attempts.jsonl");
+    std::fs::create_dir_all(&receipts_dir).unwrap();
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let upstream = server.server_addr().to_string();
     let rows = reversible_tool_rows();
     let inputs = reversible_provider_inputs(&rows);
     let expected = inputs.clone();
-    let store = RetrievalStore::filesystem(&root);
+    let store = RetrievalStore::filesystem(&originals_dir);
     let upstream_task = thread::spawn(move || {
         for (i, (route, content_path, name_path, input)) in expected.into_iter().enumerate() {
             let namespace = format!("mine-{i}");
@@ -4052,15 +4049,21 @@ fn reversible_forwarding_stores_exact_rows_before_sending_markers_and_tool() {
             "--representation",
             "json",
             "--retrieval-store-path",
-            root.to_str().unwrap(),
+            originals_dir.to_str().unwrap(),
             "--retrieval-max-store-bytes",
             "100000",
+            "--receipts-dir",
+            receipts_dir.to_str().unwrap(),
+            "--log-file",
+            attempt_log.to_str().unwrap(),
         ],
         &[(
             "TOKENFOLD_RETRIEVAL_AUTHORIZED_NAMESPACES",
             "mine-0,mine-1,mine-2",
         )],
     );
+    let attempts = inputs.len() * 3;
+    let mut receipts = Vec::new();
     for (i, (route, _, _, input)) in inputs.into_iter().enumerate() {
         let send = |input: &str| {
             ureq::post(proxy.url(route))
@@ -4076,6 +4079,18 @@ fn reversible_forwarding_stores_exact_rows_before_sending_markers_and_tool() {
             "compressed",
             "{route}"
         );
+        let headers = response.headers();
+        let id = headers["x-tokenfold-receipt-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(id.len() == 16 && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let digest = headers["x-tokenfold-feature-digest"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(digest.len(), 64, "{route}");
+        receipts.push((id, digest));
         let sent = body_text(response);
         for wire in [&sent, &with_client_retrieve_alias(route, &sent)] {
             assert!(
@@ -4085,6 +4100,22 @@ fn reversible_forwarding_stores_exact_rows_before_sending_markers_and_tool() {
         }
     }
     upstream_task.join().unwrap();
+    let lines = wait_for_attempt_log(&attempt_log, attempts);
+    let events = lines
+        .lines()
+        .map(tokenfold_core::measurement::parse_event)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(events.len(), attempts);
+    for (id, digest) in receipts {
+        let event = events.iter().find(|event| event.request_id == id).unwrap();
+        assert_eq!(event.feature_digest.as_deref(), Some(digest.as_str()));
+        let raw = wait_for_receipt(&receipts_dir.join(format!("{id}.receipt.json")));
+        let receipt: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(receipt["request_id"], id);
+        assert_eq!(receipt["surface"], "provider");
+        assert_eq!(receipt["feature_digest"], digest);
+    }
     drop(proxy);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -8223,6 +8254,19 @@ fn wait_for_attempt_log(path: &std::path::Path, expected: usize) -> String {
             "expected {expected} persisted attempt lines"
         );
         thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn wait_for_receipt(path: &std::path::Path) -> String {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match std::fs::read_to_string(path) {
+            Ok(raw) => return raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => panic!("receipt publication failed: {err}"),
+        }
     }
 }
 
