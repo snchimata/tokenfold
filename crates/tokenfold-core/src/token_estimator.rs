@@ -413,7 +413,26 @@ impl TiktokenEstimator {
         // Both pinned pre-tokenizers stop at LF before these nonblank lines. In
         // particular, don't split before a slash (o200k can consume it after LF).
         // Neither supported encoder has special tokens that span a newline.
-        Some(self.count_repeated_parts(lines))
+        let pretty_json = lines
+            .clone()
+            .next()
+            .is_some_and(|line| matches!(line.trim_ascii(), b"{" | b"["));
+        let mut whole_lines = std::collections::HashMap::new();
+        let mut fragments = std::collections::HashMap::new();
+        Some(
+            lines
+                .map(|line| {
+                    Self::count_cached_part(line, &mut whole_lines, || {
+                        // Unique JSON rows can still share exact counts for repeated fragments.
+                        if pretty_json {
+                            self.count_json_fragments(line, &mut fragments)
+                        } else {
+                            self.count_uncached(line)
+                        }
+                    })
+                })
+                .sum(),
+        )
     }
 
     fn count_json_parts(&self, bytes: &[u8]) -> Option<usize> {
@@ -422,29 +441,32 @@ impl TiktokenEstimator {
         }
         // The proven punctuation cuts also work in pretty envelopes with a long
         // escaped tool result, where the independent-line fast path cannot help.
-        Some(self.count_repeated_parts(json_parts(bytes)))
+        Some(self.count_json_fragments(bytes, &mut std::collections::HashMap::new()))
     }
 
-    fn count_repeated_parts<'a>(&self, parts: impl Iterator<Item = &'a [u8]>) -> usize {
-        let mut cache = std::collections::HashMap::new();
-        parts
-            .map(|part| self.count_cached_part(part, &mut cache))
+    fn count_json_fragments<'a>(
+        &self,
+        bytes: &'a [u8],
+        cache: &mut std::collections::HashMap<&'a [u8], usize>,
+    ) -> usize {
+        json_parts(bytes)
+            .map(|part| Self::count_cached_part(part, cache, || self.count_uncached(part)))
             .sum()
     }
 
     fn count_cached_part<'a>(
-        &self,
         part: &'a [u8],
         cache: &mut std::collections::HashMap<&'a [u8], usize>,
+        count: impl FnOnce() -> usize,
     ) -> usize {
         const CACHE_ENTRIES: usize = 512;
         if part.len() > 512 {
-            return self.count_uncached(part);
+            return count();
         }
         if let Some(&count) = cache.get(part) {
             return count;
         }
-        let count = self.count_uncached(part);
+        let count = count();
         if cache.len() < CACHE_ENTRIES {
             cache.insert(part, count);
         }
@@ -571,11 +593,7 @@ impl TokenEstimator for TiktokenEstimator {
         let mut cache = std::collections::HashMap::new();
         units
             .iter()
-            .map(|unit| {
-                json_parts(unit)
-                    .map(|part| self.count_cached_part(part, &mut cache))
-                    .sum()
-            })
+            .map(|unit| self.count_json_fragments(unit, &mut cache))
             .collect()
     }
 
@@ -589,9 +607,7 @@ impl TokenEstimator for TiktokenEstimator {
             .iter()
             .map(|unit| {
                 count_bounded_chunks(unit, expired, |chunk| {
-                    json_parts(chunk)
-                        .map(|part| self.count_cached_part(part, &mut cache))
-                        .sum()
+                    self.count_json_fragments(chunk, &mut cache)
                 })
             })
             .collect()
@@ -877,6 +893,43 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[cfg(feature = "tiktoken")]
+    #[test]
+    fn unique_pretty_json_rows_match_the_pinned_encoders() {
+        let mut pretty = String::from("[\r\n");
+        for id in 0..700_u64 {
+            if id != 0 {
+                pretty.push_str(",\r\n");
+            }
+            pretty.push_str(&format!(
+                r#"  {{"event_id": {}, "status": "ready", "note": "café 日本語 ১২৩ <|endoftext|> \"quote\" \u2764"}}"#,
+                419_907_773_903_u64.wrapping_mul(id)
+            ));
+        }
+        pretty.push_str("\r\n]");
+        let parsed: serde_json::Value = serde_json::from_str(&pretty).unwrap();
+        let compact = serde_json::to_vec(&parsed).unwrap();
+        for encoding in ["o200k_base", "cl100k_base"] {
+            let estimator = bundled_encoding(encoding).unwrap();
+            let exact = |bytes: &[u8]| {
+                estimator
+                    .bpe
+                    .encode_with_special_tokens(&String::from_utf8_lossy(bytes))
+                    .len()
+            };
+            assert_eq!(
+                estimator.count_independent_lines(pretty.as_bytes()),
+                Some(exact(pretty.as_bytes())),
+                "{encoding}"
+            );
+            assert_eq!(
+                estimator.count_bytes(&compact),
+                exact(&compact),
+                "{encoding}"
+            );
         }
     }
 
