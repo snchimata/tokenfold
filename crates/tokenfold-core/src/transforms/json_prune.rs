@@ -64,15 +64,37 @@ impl PreservePatterns {
             .map_err(|_| invalid())
     }
 
-    fn matches(&self, value: &Value) -> bool {
-        match value {
-            Value::String(text) => self.0.is_match(text),
-            Value::Array(items) => items.iter().any(|item| self.matches(item)),
-            Value::Object(fields) => fields
-                .iter()
-                .any(|(key, item)| self.0.is_match(key) || self.matches(item)),
-            value => self.0.is_match(&value.to_string()),
+    fn matches(&self, value: &Value, expired: &mut impl FnMut() -> bool) -> Option<bool> {
+        if expired() {
+            return None;
         }
+        let matched = match value {
+            Value::String(text) => self.0.is_match(text),
+            Value::Array(items) => {
+                for item in items {
+                    if self.matches(item, expired)? {
+                        return Some(true);
+                    }
+                }
+                false
+            }
+            Value::Object(fields) => {
+                for (key, item) in fields {
+                    if expired() {
+                        return None;
+                    }
+                    if self.0.is_match(key) {
+                        return (!expired()).then_some(true);
+                    }
+                    if self.matches(item, expired)? {
+                        return Some(true);
+                    }
+                }
+                false
+            }
+            value => self.0.is_match(&value.to_string()),
+        };
+        (!expired()).then_some(matched)
     }
 }
 
@@ -248,6 +270,13 @@ pub(crate) enum PruneCounter<'a> {
 }
 
 impl PruneCounter<'_> {
+    fn expired(&mut self) -> bool {
+        match self {
+            Self::Unbounded(_) => false,
+            Self::Bounded(_, expired) => expired(),
+        }
+    }
+
     fn count(&mut self, bytes: &[u8], baseline: Option<(&[u8], usize)>) -> Option<usize> {
         match self {
             Self::Unbounded(estimator) => Some(match baseline {
@@ -620,15 +649,25 @@ pub(crate) fn prune_with_counts(
     let mut protected_rows = false;
     if let Some(patterns) = patterns {
         for ((array, kept), preserved) in arrays.iter().zip(&kept_mask).zip(&mut preserved_array) {
-            if !*preserved
-                && array
-                    .items
-                    .iter()
-                    .zip(kept)
-                    .any(|(row, kept)| !kept && patterns.matches(row))
-            {
-                *preserved = true;
-                protected_rows = true;
+            if *preserved {
+                continue;
+            }
+            for (row, &kept) in array.items.iter().zip(kept) {
+                if counter.expired() {
+                    return Ok(PruneAttempt::Uncounted);
+                }
+                if kept {
+                    continue;
+                }
+                let Some(matched) = patterns.matches(row, &mut || counter.expired()) else {
+                    // An unfinished protection proof cannot authorize any drop.
+                    return Ok(PruneAttempt::Uncounted);
+                };
+                if matched {
+                    *preserved = true;
+                    protected_rows = true;
+                    break;
+                }
             }
         }
     }
@@ -1872,6 +1911,53 @@ mod tests {
         let outcome = prune(&input, &opts(0.0), &estimator).unwrap().unwrap();
         assert_eq!(outcome.dropped.len(), 6);
         assert_eq!(estimator.0.get(), 6);
+    }
+
+    #[test]
+    fn preserve_pattern_audit_discards_the_proposal_on_mid_row_expiry() {
+        use std::cell::Cell;
+
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "items": [
+                {"id":1,"details":[{"note":"routine"}, {"key":"KEEP","pad":padding()}]},
+                {"id":2,"details":[{"note":"routine"}, {"key":"ordinary","pad":padding()}]}
+            ]
+        }))
+        .unwrap();
+        let patterns = PreservePatterns::compile(&["^KEEP$".into()])
+            .unwrap()
+            .unwrap();
+        let run = |patterns: Option<&PreservePatterns>, stop: Option<usize>| {
+            let checks = Cell::new(0);
+            let mut expired = || {
+                checks.set(checks.get() + 1);
+                stop.is_some_and(|limit| checks.get() >= limit)
+            };
+            let proposal = prune_with_counts(
+                PruneInput::Raw(&bytes),
+                &opts(0.0),
+                (0, Some(0)),
+                false,
+                None,
+                patterns,
+                PruneCounter::Bounded(&ByteHeuristicEstimator, &mut expired),
+            )
+            .unwrap();
+            (proposal, checks.get())
+        };
+        let (baseline, before_audit) = run(None, None);
+        let PruneAttempt::Selected(baseline, false) = baseline else {
+            panic!("control must select both optional rows");
+        };
+        assert_eq!(baseline.dropped.len(), 2);
+        assert!(matches!(
+            run(Some(&patterns), None).0,
+            PruneAttempt::ProtectedRows
+        ));
+
+        let (interrupted, checks) = run(Some(&patterns), Some(before_audit + 4));
+        assert!(matches!(interrupted, PruneAttempt::Uncounted));
+        assert_eq!(checks, before_audit + 4);
     }
 
     #[test]
