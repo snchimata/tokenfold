@@ -373,6 +373,8 @@ why a favorable point estimate is insufficient. A `quality_gate` pass requires
 qualifying held-out pairs, verified changed treatment, complete declared operation
 records, and reviewed bounds within the frozen thresholds. Missing prices or
 billing evidence can block an economics claim without invalidating quality evidence.
+An identity arm cannot report an applied transformation or changed context bytes;
+contradictory recorded episodes are invalid, regardless of verifier status.
 
 Claim mode requires held-out provenance, sufficient predeclared independent tasks
 and trials, lawful exposure/selection, complete comparable single-basis economics,

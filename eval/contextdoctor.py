@@ -461,8 +461,9 @@ def operation_amount(op, m):
 
 def episode_outcome(e, m, tasks, artifacts):
     reasons = []
+    arm = m["arms"][e["arm"]]
     expected = {"experiment_id": m["experiment_id"], "manifest_hash": m["content_hash"],
-                "pins_hash": canonical_digest(m["pins"]), "transform_hash": canonical_digest(m["arms"][e["arm"]])}
+                "pins_hash": canonical_digest(m["pins"]), "transform_hash": canonical_digest(arm)}
     if e["task_id"] in tasks:
         expected.update({k: tasks[e["task_id"]][k] for k in ("source_hash", "prompt_hash", "snapshot_hash")})
     else:
@@ -473,6 +474,9 @@ def episode_outcome(e, m, tasks, artifacts):
     if e["status"] != "unexecuted" and (t["input_hash"] != e["source_hash"] or
             t["output_hash"] is None or (t["disposition"] in ("no_op", "fallback") and t["input_hash"] != t["output_hash"])):
         reasons.append("treatment_hash_mismatch")
+    if e["status"] != "unexecuted" and arm["transformation"] == "identity" and (
+            t["disposition"] == "applied" or (t["output_hash"] is not None and t["output_hash"] != t["input_hash"])):
+        reasons.append("identity_treatment_mismatch")
     if e["arm"] == "candidate" and not t["enabled"]:
         reasons.append("candidate_not_enabled")
     if reasons or e["status"] == "invalid":

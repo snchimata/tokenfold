@@ -423,6 +423,22 @@ class Reporting(Contracts):
         self.assertIn("not_held_out", r["claim_blockers"])
         self.assertFalse(r["quality_gate"])
 
+    def test_identity_arm_cannot_be_reported_as_applied_or_changed(self):
+        changed = digest("changed control")
+        for arm, disposition, output in (("baseline", "applied", changed), ("baseline", "refused", changed),
+                                         ("candidate", "applied", H)):
+            with self.subTest(arm=arm, disposition=disposition):
+                m, ep, ev = save_case(self.root, [(True, True)] * 2)
+                m["arms"][arm]["transformation"] = "identity"
+                for item in ep:
+                    if item["arm"] == arm:
+                        item["treatment"].update(disposition=disposition, output_hash=output)
+                rebind(self.root, m, ep, ev)
+                report = self.report()
+                self.assertEqual(report["verdict"], "invalid")
+                self.assertEqual(report["paired"]["count"], 0)
+                self.assertIn("identity_treatment_mismatch", report["claim_blockers"])
+
     def test_supplied_output_and_verifier_evidence_artifacts_are_integrity_checked(self):
         m, ep, ev = save_case(self.root, [(True, True)] * 2)
         m["bindings"]["artifacts"][H] = "output.txt"
