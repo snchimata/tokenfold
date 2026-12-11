@@ -103,8 +103,13 @@ impl Planner<'_> {
         let ascii_blob = text.is_ascii() && !text.bytes().any(|byte| byte.is_ascii_whitespace());
         if kind == ContentKind::Prose && !ascii_blob {
             let budget = (text.len() as f64 * self.ratio) as usize;
-            let plan =
-                super::text_select::plan_reversible(text, self.query?, budget, self.namespace)?;
+            let plan = super::text_select::plan_reversible_checked(
+                text,
+                self.query?,
+                budget,
+                self.namespace,
+                self.expired,
+            )?;
             let frame = serde_json::from_slice(&plan.wire).ok()?;
             self.originals
                 .extend(plan.originals.into_iter().map(|mut original| {

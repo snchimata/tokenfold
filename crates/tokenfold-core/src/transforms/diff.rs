@@ -9,7 +9,7 @@
 //! (only for `TaskScope::ChangeSummary`) is made by the caller, not by this module.
 
 use super::json_prune::EvidenceProducer;
-use super::text_select::{ReversibleTextPlan, SelectionSpan, coalesce_spans, plan_with};
+use super::text_select::{ReversibleTextPlan, SelectionSpan, coalesce_spans, plan_with_checked};
 
 /// Stable canonical transform id, for future `TransformReport.id` wiring.
 pub const TRANSFORM_ID: &str = "diff_compaction";
@@ -61,12 +61,13 @@ pub(crate) fn plan_selection(
     if text.len() > crate::sdk::MAX_RESTORE_BYTES || text.contains('\0') || expired() {
         return None;
     }
-    plan_with(
+    plan_with_checked(
         text,
         "",
         budget,
         namespace,
         EvidenceProducer::DiffSelect,
+        &expired,
         |text, _, budget| select_spans(text, budget, max_hunks, &expired).map(|(spans, _)| spans),
     )
 }

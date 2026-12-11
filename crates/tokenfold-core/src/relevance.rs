@@ -142,13 +142,17 @@ fn bm25_weight(tf: usize, idf: f64, norm_len: f64) -> f64 {
 }
 
 /// Score borrowed spans without indexing unqueried terms or copying retrieval text.
-pub(crate) fn score_prose<'a>(
+pub(crate) fn score_prose_checked<'a>(
     texts: impl ExactSizeIterator<Item = &'a str>,
     query: &str,
-) -> Vec<f64> {
+    expired: &(impl Fn() -> bool + ?Sized),
+) -> Option<Vec<f64>> {
+    if expired() {
+        return None;
+    }
     let terms = tokenize_prose(query);
     if terms.is_empty() || texts.len() == 0 {
-        return Vec::new();
+        return (!expired()).then(Vec::new);
     }
     let mut indexes = HashMap::new();
     let order: Vec<_> = terms
@@ -162,6 +166,9 @@ pub(crate) fn score_prose<'a>(
     let mut documents = Vec::with_capacity(texts.len());
     let mut total_len = 0_usize;
     for text in texts {
+        if expired() {
+            return None;
+        }
         let mut term_freq = HashMap::<usize, usize>::new();
         let mut len = 0_usize;
         visit_prose_terms(text, |term| {
@@ -185,18 +192,21 @@ pub(crate) fn score_prose<'a>(
     documents
         .into_iter()
         .map(|(len, term_freq)| {
+            if expired() {
+                return None;
+            }
             if term_freq.is_empty() {
-                return 0.0;
+                return Some(0.0);
             }
             let norm_len = len as f64 / average;
             // Keep the original query order and repeated terms for exact ranking parity.
-            order.iter().fold(0.0, |acc, index| {
+            Some(order.iter().fold(0.0, |acc, index| {
                 if let Some(&tf) = term_freq.get(index) {
                     acc + bm25_weight(tf, idfs[*index], norm_len)
                 } else {
                     acc
                 }
-            })
+            }))
         })
         .collect()
 }
@@ -360,7 +370,7 @@ mod tests {
         ] {
             let bits = |scores: Vec<f64>| scores.into_iter().map(f64::to_bits).collect::<Vec<_>>();
             assert_eq!(
-                bits(score_prose(texts.into_iter(), query)),
+                bits(score_prose_checked(texts.into_iter(), query, &|| false).unwrap()),
                 bits(index.scores(query)),
                 "{query}"
             );

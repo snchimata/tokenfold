@@ -3,7 +3,7 @@
 use crate::relevance::{Bm25Index, Chunk};
 use crate::transforms::json_prune::EvidenceProducer;
 use crate::transforms::text_select::{
-    ReversibleTextPlan, SelectionSpan, coalesce_spans, plan_with,
+    ReversibleTextPlan, SelectionSpan, coalesce_spans, plan_with_checked,
 };
 
 use super::signals::{
@@ -47,12 +47,13 @@ pub(crate) fn plan_selection(
     if text.len() > crate::sdk::MAX_RESTORE_BYTES || text.contains('\0') || expired() {
         return None;
     }
-    plan_with(
+    plan_with_checked(
         text,
         query,
         budget,
         namespace,
         EvidenceProducer::LogSelect,
+        &expired,
         |text, query, budget| {
             select_spans(text, query, budget, max_items, true, &expired).map(|(spans, _)| spans)
         },

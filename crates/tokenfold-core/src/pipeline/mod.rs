@@ -1256,11 +1256,12 @@ fn apply_transforms(
             policy
                 .text_selection_enabled()
                 .then(|| {
-                    transforms::text_select::plan_reversible(
+                    transforms::text_select::plan_reversible_checked(
                         text,
                         query,
                         budget,
                         &policy.retrieval_namespace,
+                        &|| deadline.expired(),
                     )
                 })
                 .flatten()
@@ -1273,6 +1274,7 @@ fn apply_transforms(
                                 query,
                                 budget,
                                 &policy.retrieval_namespace,
+                                &|| deadline.expired(),
                             )
                         })
                         .flatten()

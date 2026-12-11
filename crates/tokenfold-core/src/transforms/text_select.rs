@@ -2,9 +2,9 @@
 
 use std::ops::Range;
 
-use crate::relevance::score_prose;
+use crate::relevance::score_prose_checked;
 use crate::retrieval_store::{
-    TEXT_FRAME_KEY, contains_inline_marker_checked, hex_sha256, is_safe_path_component,
+    TEXT_FRAME_KEY, contains_inline_marker_checked, hex_sha256_checked, is_safe_path_component,
 };
 use crate::transforms::json_prune::{DroppedItem, EvidenceProducer, marker_json};
 
@@ -32,32 +32,24 @@ pub fn plan_reversible(
     visible_budget: usize,
     namespace: &str,
 ) -> Option<ReversibleTextPlan> {
-    plan_with(
-        text,
-        query,
-        visible_budget,
-        namespace,
-        EvidenceProducer::TextSelect,
-        select,
-    )
+    plan_reversible_checked(text, query, visible_budget, namespace, &|| false)
 }
 
-pub(crate) fn plan_with(
+pub(crate) fn plan_reversible_checked(
     text: &str,
     query: &str,
     visible_budget: usize,
     namespace: &str,
-    producer: EvidenceProducer,
-    select: impl FnOnce(&str, &str, usize) -> Option<Vec<SelectionSpan>>,
+    expired: &(impl Fn() -> bool + ?Sized),
 ) -> Option<ReversibleTextPlan> {
     plan_with_checked(
         text,
         query,
         visible_budget,
         namespace,
-        producer,
-        &|| false,
-        select,
+        EvidenceProducer::TextSelect,
+        expired,
+        |text, query, budget| select_units(text, query, budget, true, expired),
     )
 }
 
@@ -67,7 +59,7 @@ pub(crate) fn plan_with_checked(
     visible_budget: usize,
     namespace: &str,
     producer: EvidenceProducer,
-    expired: &impl Fn() -> bool,
+    expired: &(impl Fn() -> bool + ?Sized),
     select: impl FnOnce(&str, &str, usize) -> Option<Vec<SelectionSpan>>,
 ) -> Option<ReversibleTextPlan> {
     if expired()
@@ -88,7 +80,7 @@ pub(crate) fn plan_with_checked(
         let part = if span.keep {
             serde_json::Value::String(exact.to_owned())
         } else {
-            let hash = hex_sha256(exact.as_bytes());
+            let hash = hex_sha256_checked(exact.as_bytes(), expired)?;
             let marker = marker_json(&hash, namespace);
             originals.push(DroppedItem {
                 hash,
@@ -115,7 +107,7 @@ pub(crate) fn plan_with_checked(
 /// visible UTF-8 bytes, not token or marker overhead. With no query signal, no
 /// possible savings, or a budget below the protected floor, leave the input intact.
 pub fn select(text: &str, query: &str, budget: usize) -> Option<Vec<SelectionSpan>> {
-    select_units(text, query, budget, true)
+    select_units(text, query, budget, true, &|| false)
 }
 
 pub(crate) fn select_units(
@@ -123,11 +115,12 @@ pub(crate) fn select_units(
     query: &str,
     budget: usize,
     split_sentences: bool,
+    expired: &(impl Fn() -> bool + ?Sized),
 ) -> Option<Vec<SelectionSpan>> {
     if budget >= text.len() || !query.chars().any(char::is_alphanumeric) {
         return None;
     }
-    let mut spans = segments(text, split_sentences);
+    let mut spans = segments(text, split_sentences, expired)?;
     spans.first_mut()?.keep = true;
     spans.last_mut()?.keep = true;
     let protected = spans
@@ -136,7 +129,11 @@ pub(crate) fn select_units(
         .map(|span| span.range.len())
         .sum::<usize>();
     let mut remaining = budget.checked_sub(protected)?;
-    let scores = score_prose(spans.iter().map(|span| &text[span.range.clone()]), query);
+    let scores = score_prose_checked(
+        spans.iter().map(|span| &text[span.range.clone()]),
+        query,
+        expired,
+    )?;
     if !scores.iter().any(|&score| score > 0.0) {
         return None;
     }
@@ -149,6 +146,9 @@ pub(crate) fn select_units(
             .then_with(|| left.cmp(&right))
     });
     for index in ranked {
+        if expired() {
+            return None;
+        }
         let span = &mut spans[index];
         if let Some(rest) = remaining.checked_sub(span.range.len()) {
             span.keep = true;
@@ -163,7 +163,8 @@ pub(crate) fn select_units(
     {
         return None;
     }
-    coalesce_spans(spans)
+    let merged = coalesce_spans(spans)?;
+    (!expired()).then_some(merged)
 }
 
 pub(crate) fn coalesce_spans(spans: Vec<SelectionSpan>) -> Option<Vec<SelectionSpan>> {
@@ -178,12 +179,19 @@ pub(crate) fn coalesce_spans(spans: Vec<SelectionSpan>) -> Option<Vec<SelectionS
     merged.iter().any(|span| !span.keep).then_some(merged)
 }
 
-fn segments(text: &str, split_sentences: bool) -> Vec<SelectionSpan> {
+fn segments(
+    text: &str,
+    split_sentences: bool,
+    expired: &(impl Fn() -> bool + ?Sized),
+) -> Option<Vec<SelectionSpan>> {
     let mut spans: Vec<SelectionSpan> = Vec::new();
     let mut offset = 0;
     let mut fence: Option<(u8, usize)> = None;
     let mut lines = text.split_inclusive('\n').peekable();
     while let Some(line) = lines.next() {
+        if expired() {
+            return None;
+        }
         let end = offset + line.len();
         let trimmed = line.trim();
         if trimmed.is_empty() && fence.is_none() {
@@ -214,7 +222,14 @@ fn segments(text: &str, split_sentences: bool) -> Vec<SelectionSpan> {
                 is_heading(trimmed) || lines.peek().is_some_and(|line| is_underline(line.trim()));
             let mut start = spans.last().map_or(0, |previous| previous.range.end);
             if split_sentences && !in_block && !heading {
+                let mut next_check = 4096;
                 for (index, character) in line.char_indices() {
+                    if index >= next_check {
+                        if expired() {
+                            return None;
+                        }
+                        next_check = index.saturating_add(4096);
+                    }
                     if offset + index < start
                         || !matches!(character, '.' | '!' | '?' | '。' | '！' | '？')
                     {
@@ -249,7 +264,7 @@ fn segments(text: &str, split_sentences: bool) -> Vec<SelectionSpan> {
         }
         offset = end;
     }
-    spans
+    Some(spans)
 }
 
 fn is_heading(line: &str) -> bool {

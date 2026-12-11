@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use super::json_prune::EvidenceProducer;
-use super::text_select::{ReversibleTextPlan, SelectionSpan, coalesce_spans, plan_with};
+use super::text_select::{ReversibleTextPlan, SelectionSpan, coalesce_spans, plan_with_checked};
 
 pub(crate) const ID: &str = "terminal_cleanup";
 pub(crate) const VERSION: &str = "1.0.0";
@@ -18,12 +18,13 @@ pub(crate) fn plan_elision(
     if text.len() > crate::sdk::MAX_RESTORE_BYTES || !text.contains('\x1b') || expired() {
         return None;
     }
-    plan_with(
+    plan_with_checked(
         text,
         "",
         budget,
         namespace,
         EvidenceProducer::TerminalCleanup,
+        &expired,
         |text, _, budget| {
             let mut spans = Vec::new();
             let mut offset = 0;

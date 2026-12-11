@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crate::TokenFoldError;
-use crate::relevance::score_prose;
+use crate::relevance::score_prose_checked;
 use crate::transforms::json_prune::EvidenceProducer;
 use crate::transforms::text_select::{
     ReversibleTextPlan, SelectionSpan, coalesce_spans, plan_with_checked,
@@ -86,7 +86,7 @@ pub(crate) fn plan_selection(
                 chunks.push(format!("{path} {excerpt}"));
                 offset += line.len();
             }
-            let scores = score_prose(chunks.iter().map(String::as_str), query);
+            let scores = score_prose_checked(chunks.iter().map(String::as_str), query, &expired)?;
             if expired() || (!has_literal && !scores.iter().any(|&score| score > 0.0)) {
                 return None;
             }
