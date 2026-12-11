@@ -23,6 +23,15 @@ use tokenfold_core::{
     CompressionInput, CompressionPolicy, Fidelity, Preset, Representation, compress_with_estimator,
 };
 
+#[cfg(feature = "tiktoken")]
+mod c13 {
+    use tokenfold_core as core_under_test;
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/c13.rs"
+    ));
+}
+
 struct CountingAllocator;
 
 static BYTES_ALLOCATED: AtomicUsize = AtomicUsize::new(0);
@@ -605,6 +614,18 @@ fn main() {
             run_c24(thresholds.c24);
             return;
         }
+        if args.as_slice() == ["--c13-preview"] {
+            #[cfg(feature = "tiktoken")]
+            {
+                c13::assert_preview_gate();
+                return;
+            }
+            #[cfg(not(feature = "tiktoken"))]
+            {
+                eprintln!("C13 preview requires the pinned tiktoken estimator");
+                std::process::exit(2);
+            }
+        }
         if let [flag, seed] = args.as_slice()
             && let Ok(seed) = seed.parse()
         {
@@ -617,7 +638,9 @@ fn main() {
                 return;
             }
         }
-        eprintln!("usage: compression_bench [--seed <n> | --c10 <n> | --c24 | --deadline-probe]");
+        eprintln!(
+            "usage: compression_bench [--seed <n> | --c10 <n> | --c13-preview | --c24 | --deadline-probe]"
+        );
         std::process::exit(2);
     }
 

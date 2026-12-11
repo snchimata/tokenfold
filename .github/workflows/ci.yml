@@ -240,8 +240,7 @@ jobs:
           GITLEAKS_ENABLE_UPLOAD_ARTIFACT: false
           GITLEAKS_ENABLE_SUMMARY: true
 
-  # CI gate policy: advisory on merge (gross-regression check only; bench-regression on a
-  # dedicated runner is the release-blocking gate — see release.yml).
+  # Shared-runner timings are advisory and collected only on pushes to main.
   bench-smoke:
     name: bench-smoke
     timeout-minutes: 10
@@ -262,6 +261,9 @@ jobs:
       - name: C24 exact 10k prose planner
         if: ${{ !cancelled() }}
         run: cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c24
+      - name: C13 exact 1,000-row JSON preview
+        if: ${{ !cancelled() }}
+        run: cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c13-preview
 
   # CI gate policy: advisory on merge; deterministic-bootstrap scorer (no live LLM judge
   # / API key needed yet — see eval/tasks/FIXTURES.md), so this can safely run on every PR too.
