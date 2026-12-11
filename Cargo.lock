@@ -1984,6 +1984,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "http",
+ "rustix",
  "serde",
  "serde_json",
  "tiny_http",
@@ -1994,6 +1995,7 @@ dependencies = [
  "tokenfold-rag",
  "toml",
  "ureq",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

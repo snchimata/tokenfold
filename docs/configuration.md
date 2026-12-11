@@ -69,6 +69,28 @@ and returns only its detected kind without storing the input. `tokenfold_retriev
 `tokenfold_stats` intentionally read only their listed
 environment overrides; MCP compression arguments do not load a project config file.
 
+### Opt-in workspace reads
+
+To expose `tokenfold_read`, set both variables in the MCP server's trusted host environment:
+
+| Variable | Value |
+| --- | --- |
+| `TOKENFOLD_MCP_READ` | Exactly `1`. Otherwise the tool is hidden and cannot be called. |
+| `TOKENFOLD_MCP_READ_ROOTS` | One to 16 existing absolute workspace directories, separated like `PATH` (`:` on macOS/Linux, `;` on Windows). Invalid roots prevent startup. Choose trusted paths and ancestors; do not authorize home directories, system directories, or directories writable by untrusted users. |
+
+Call with `{"path":"src/notes.txt"}`. The path is relative to the first configured
+root, with `/` separators on all platforms; pass `"root":1` to select the second root.
+No client argument can add roots. The tool rejects absolute paths, traversal, symlinks,
+Windows reparse points, alternate file streams, hard links, and other non-regular files. It reads a whole
+UTF-8 text file up to 256 KiB without truncation. `structuredContent` contains `content`
+and the standard `report` receipt. Text is unchanged except for mandatory secret redaction;
+the tool does not write files, store originals, or contact a provider. Redaction is not a
+substitute for restricting roots to files you are willing to share with the MCP client.
+On Linux, the opt-in feature requires a kernel that allows `openat2` (5.6 or newer);
+on macOS, use macOS 11 or newer. The rest of the MCP server does not require this opt-in.
+
+### Recoverable pruning
+
 For recoverable MCP pruning, configure `TOKENFOLD_RETRIEVAL_STORE_PATH` in the host's
 MCP server environment. Compression and retrieval use this same trusted root, including
 after restart. A tool argument cannot select another root. Without an override, both use

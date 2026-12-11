@@ -4,8 +4,8 @@
 //! and `tokenfold_stats` tools. The backing stores for the latter two now exist
 //! (`tokenfold_core::retrieval_store`/`tokenfold_core::stats`), so they're wired
 //! here rather than omitted as before. `tokenfold_retrieve`'s `source` is always `"local_mcp"`
-//! (this is the local retrieval store, not a proxy-side one). `tokenfold_read` is still optional
-//! and off-by-default per spec, so it remains deferred.
+//! (this is the local retrieval store, not a proxy-side one). `tokenfold_read` is opt-in
+//! and limited to host-configured workspace directories.
 //!
 //! Analytics and compressor controls use host config and environment overrides,
 //! never discovered project config.
@@ -39,6 +39,8 @@ use crate::args::PresetArg;
 use crate::config::{CliOverrides, FeatureSelection};
 use crate::format::FormatArg;
 
+mod read;
+
 const PROTOCOL_VERSION: &str = "2025-11-25";
 
 struct CompressionSettings {
@@ -60,6 +62,7 @@ pub fn serve(
     overrides: &CliOverrides,
     representation: Representation,
 ) -> Result<i32, TokenFoldError> {
+    let read = read::WorkspaceRead::load()?;
     let analytics = AnalyticsSettings::load_host(config)?;
     let host_policy = PolicySection::load_host(config)?;
     let profile = host_policy.savings_defaults()?;
@@ -101,7 +104,13 @@ pub fn serve(
                 continue;
             }
         };
-        if let Some(response) = handle_request(&request, &analytics, &compression, &retrieval) {
+        if let Some(response) = handle_request(
+            &request,
+            &analytics,
+            &compression,
+            &retrieval,
+            read.as_ref(),
+        ) {
             write_message(&mut stdout, &response)?;
         }
     }
@@ -120,6 +129,7 @@ fn handle_request(
     analytics: &AnalyticsSettings,
     compression: &CompressionSettings,
     retrieval: &RetrievalActivity,
+    read: Option<&read::WorkspaceRead>,
 ) -> Option<Value> {
     let id = request.get("id").cloned()?;
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
@@ -128,8 +138,8 @@ fn handle_request(
     let result = match method {
         "initialize" => Ok(handle_initialize(&params)),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(handle_tools_list()),
-        "tools/call" => handle_tools_call(&params, analytics, compression, retrieval),
+        "tools/list" => Ok(handle_tools_list(read.is_some())),
+        "tools/call" => handle_tools_call(&params, analytics, compression, retrieval, read),
         _ => Err((-32601, format!("method not found: {method}"))),
     };
 
@@ -239,41 +249,43 @@ fn stats_input_schema() -> Value {
     })
 }
 
-fn handle_tools_list() -> Value {
-    json!({
-        "tools": [
-            {
-                "name": "tokenfold_compress",
-                "description": "Compress a text payload or chat-message array to reduce LLM token usage.",
-                "inputSchema": tool_input_schema(),
+fn handle_tools_list(read_enabled: bool) -> Value {
+    let mut tools = vec![
+        json!({
+            "name": "tokenfold_compress",
+            "description": "Compress a text payload or chat-message array to reduce LLM token usage.",
+            "inputSchema": tool_input_schema(),
+        }),
+        json!({
+            "name": "tokenfold_inspect",
+            "description": "Dry-run preview of achievable token savings; never returns a modified payload.",
+            "inputSchema": tool_input_schema(),
+        }),
+        json!({
+            "name": "tokenfold_detect",
+            "description": "Classify text without compressing, storing, or returning its contents.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"content": {"type": "string"}},
+                "required": ["content"],
             },
-            {
-                "name": "tokenfold_inspect",
-                "description": "Dry-run preview of achievable token savings; never returns a modified payload.",
-                "inputSchema": tool_input_schema(),
-            },
-            {
-                "name": "tokenfold_detect",
-                "description": "Classify text without compressing, storing, or returning its contents.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {"content": {"type": "string"}},
-                    "required": ["content"],
-                },
-                "annotations": {"readOnlyHint": true},
-            },
-            {
-                "name": "tokenfold_retrieve",
-                "description": "Restore an original payload previously persisted to the local retrieval store, by hash or marker. Missing/expired retrieval is explicit, never partial; report references are reserved but not yet resolvable.",
-                "inputSchema": retrieve_input_schema(),
-            },
-            {
-                "name": "tokenfold_stats",
-                "description": "Aggregate token-savings statistics from the local ledger. Never returns raw payloads or originals.",
-                "inputSchema": stats_input_schema(),
-            },
-        ]
-    })
+            "annotations": {"readOnlyHint": true},
+        }),
+        json!({
+            "name": "tokenfold_retrieve",
+            "description": "Restore an original payload previously persisted to the local retrieval store, by hash or marker. Missing/expired retrieval is explicit, never partial; report references are reserved but not yet resolvable.",
+            "inputSchema": retrieve_input_schema(),
+        }),
+        json!({
+            "name": "tokenfold_stats",
+            "description": "Aggregate token-savings statistics from the local ledger. Never returns raw payloads or originals.",
+            "inputSchema": stats_input_schema(),
+        }),
+    ];
+    if read_enabled {
+        tools.push(read::descriptor());
+    }
+    json!({"tools": tools})
 }
 
 fn handle_tools_call(
@@ -281,6 +293,7 @@ fn handle_tools_call(
     analytics: &AnalyticsSettings,
     compression: &CompressionSettings,
     retrieval: &RetrievalActivity,
+    read: Option<&read::WorkspaceRead>,
 ) -> Result<Value, (i32, String)> {
     let name = params
         .get("name")
@@ -303,6 +316,10 @@ fn handle_tools_call(
         "tokenfold_stats" => Ok(match run_stats(&arguments, analytics, retrieval) {
             Ok(value) => tool_success(value),
             Err(message) => tool_error(message),
+        }),
+        "tokenfold_read" if let Some(read) = read => Ok(match read.run(arguments) {
+            Ok(value) => tool_success(value),
+            Err(message) => tool_error(message.into()),
         }),
         other => Err((-32602, format!("unknown tool: {other}"))),
     }

@@ -316,6 +316,8 @@ fn run_mcp_in_dir(
         .args(args)
         .env_remove("TOKENFOLD_CONFIG")
         .env_remove("TOKENFOLD_ANALYTICS_LEDGER_DB")
+        .env_remove("TOKENFOLD_MCP_READ")
+        .env_remove("TOKENFOLD_MCP_READ_ROOTS")
         .env("XDG_DATA_HOME", unique_temp_path("isolated_data"))
         .env("TOKENFOLD_ANALYTICS_RETENTION_DAYS", "36500")
         .env("TOKENFOLD_ANALYTICS_ENABLED", "false");
@@ -350,6 +352,197 @@ fn run_mcp_in_dir(
 
 fn run_mcp(requests: &str) -> Vec<serde_json::Value> {
     run_mcp_with_env(requests, &[])
+}
+
+fn read_calls(arguments: &[serde_json::Value]) -> String {
+    let mut requests = json!({"jsonrpc":"2.0", "id":0, "method":"tools/list"}).to_string();
+    for (i, arguments) in arguments.iter().enumerate() {
+        requests.push('\n');
+        requests.push_str(
+            &json!({"jsonrpc":"2.0", "id":i+1, "method":"tools/call",
+            "params":{"name":"tokenfold_read", "arguments":arguments}})
+            .to_string(),
+        );
+    }
+    requests.push('\n');
+    requests
+}
+
+#[test]
+fn mcp_read_is_hidden_and_cannot_be_called_without_exact_opt_in() {
+    let requests = read_calls(&[json!({"path":"any.txt"})]);
+    for enabled in ["", "true", "0"] {
+        let replies = run_mcp_with_env(&requests, &[("TOKENFOLD_MCP_READ", enabled)]);
+        assert!(
+            replies[0]["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|tool| tool["name"] != "tokenfold_read")
+        );
+        assert_eq!(replies[1]["error"]["code"], -32602);
+    }
+}
+
+#[test]
+fn mcp_read_preserves_workspace_text_and_returns_a_redacted_receipt() {
+    let temp = unique_temp_path("workspace_read");
+    let first = temp.join("first");
+    let second = temp.join("second");
+    std::fs::create_dir_all(first.join("nested")).unwrap();
+    std::fs::create_dir_all(second.join("nested")).unwrap();
+    let text = "  café\r\nsecond line  \n\n";
+    let marker = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789abcd";
+    std::fs::write(first.join("nested/notes.txt"), text).unwrap();
+    std::fs::write(
+        second.join("nested/notes.txt"),
+        format!("start\n{marker}\nend\n"),
+    )
+    .unwrap();
+    let roots = std::env::join_paths([first, second]).unwrap();
+    let replies = run_mcp_with_env(
+        &read_calls(&[
+            json!({"path":"nested/notes.txt"}),
+            json!({"path":"nested/notes.txt", "root":1}),
+        ]),
+        &[
+            ("TOKENFOLD_MCP_READ", "1"),
+            ("TOKENFOLD_MCP_READ_ROOTS", roots.to_str().unwrap()),
+        ],
+    );
+    std::fs::remove_dir_all(temp).unwrap();
+
+    let read_tool = replies[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "tokenfold_read")
+        .expect("missing read tool");
+    assert_eq!(read_tool["annotations"]["readOnlyHint"], true);
+    let plain = &replies[1]["result"]["structuredContent"];
+    assert_eq!(plain["content"], text, "{}", replies[1]);
+    let report = &plain["report"];
+    assert!(report["original_tokens"].as_u64().unwrap() > 0);
+    assert_eq!(report["original_tokens"], report["compressed_tokens"]);
+    assert!(!report.to_string().contains("notes.txt"));
+    let redacted = &replies[2]["result"]["structuredContent"];
+    let output = redacted["content"].as_str().unwrap();
+    assert!(output.starts_with("start\n") && output.ends_with("\nend\n"));
+    assert!(!replies[2].to_string().contains(marker));
+    let receipt: tokenfold_core::report::CompressionReport =
+        serde_json::from_value(redacted["report"].clone()).unwrap();
+    assert!(receipt.redaction_applied());
+}
+
+#[test]
+fn mcp_read_refuses_paths_links_binary_and_oversized_files_without_echo() {
+    let temp = unique_temp_path("workspace_refusal");
+    let root = temp.join("root");
+    std::fs::create_dir_all(root.join("directory")).unwrap();
+    let outside = temp.join("outside.txt");
+    std::fs::write(&outside, "unapproved-canary").unwrap();
+    std::fs::hard_link(&outside, root.join("hard.txt")).unwrap();
+    std::fs::write(root.join("binary.txt"), [b'a', 0, b'b']).unwrap();
+    std::fs::write(root.join("invalid-utf8.txt"), [0xff]).unwrap();
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        std::fs::create_dir(root.join("directory/..namedfork")).unwrap();
+        std::fs::write(
+            root.join("directory/..namedfork/stream"),
+            "not a plain path",
+        )
+        .unwrap();
+    }
+    std::fs::File::create(root.join("large.txt"))
+        .unwrap()
+        .set_len(256 * 1024 + 1)
+        .unwrap();
+    let mut arguments = vec![
+        json!({"path":"../outside.txt"}),
+        json!({"path":"directory/../../outside.txt"}),
+        json!({"path":"directory/./outside.txt"}),
+        json!({"path":"directory//outside.txt"}),
+        json!({"path":outside}),
+        json!({"path":"C:outside.txt"}),
+        json!({"path":"hard.txt:stream"}),
+        json!({"path":"directory/..namedfork/stream"}),
+        json!({"path":"directory\\..\\outside.txt"}),
+        json!({"path":"directory"}),
+        json!({"path":"hard.txt"}),
+        json!({"path":"binary.txt"}),
+        json!({"path":"invalid-utf8.txt"}),
+        json!({"path":"large.txt"}),
+        json!({"path":"outside.txt", "root":1}),
+        json!({"path":"outside.txt", "root":null}),
+        json!({"path":"outside.txt", "root_path":temp}),
+    ];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, root.join("symlink.txt")).unwrap();
+        std::os::unix::fs::symlink(&temp, root.join("linked-dir")).unwrap();
+        arguments.push(json!({"path":"symlink.txt"}));
+        arguments.push(json!({"path":"linked-dir/outside.txt"}));
+    }
+    #[cfg(windows)]
+    {
+        // Unlike a Windows symlink, a local junction does not require elevation.
+        let out = Command::new("powershell.exe")
+            .args([
+                "-NoProfile", "-NonInteractive", "-Command",
+                "$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path $env:TF_TEST_LINK -Target $env:TF_TEST_TARGET | Out-Null",
+            ])
+            .env("TF_TEST_LINK", root.join("linked-dir"))
+            .env("TF_TEST_TARGET", &temp)
+            .output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        arguments.push(json!({"path":"linked-dir/outside.txt"}));
+    }
+    let replies = run_mcp_with_env(
+        &read_calls(&arguments),
+        &[
+            ("TOKENFOLD_MCP_READ", "1"),
+            ("TOKENFOLD_MCP_READ_ROOTS", root.to_str().unwrap()),
+        ],
+    );
+    #[cfg(windows)]
+    std::fs::remove_dir(root.join("linked-dir")).unwrap();
+    std::fs::remove_dir_all(&temp).unwrap();
+    assert_eq!(replies.len(), arguments.len() + 1);
+    for (args, reply) in arguments.iter().zip(&replies[1..]) {
+        assert_eq!(reply["result"]["isError"], true, "{args}: {reply}");
+        assert!(reply["result"].get("structuredContent").is_none());
+        let reply = reply.to_string();
+        assert!(!reply.contains("outside.txt") && !reply.contains("unapproved-canary"));
+        if args["path"] == "directory/..namedfork/stream" {
+            assert!(reply.contains("path must be relative to a configured workspace root"));
+        }
+    }
+}
+
+#[test]
+fn mcp_read_rejects_invalid_root_configuration_without_echo() {
+    let missing = unique_temp_path("absent_root");
+    for roots in ["", "untrusted-relative-root", missing.to_str().unwrap()] {
+        let out = Command::new(bin())
+            .args(["mcp", "serve"])
+            .env_remove("TOKENFOLD_CONFIG")
+            .env("TOKENFOLD_MCP_READ", "1")
+            .env("TOKENFOLD_MCP_READ_ROOTS", roots)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains("TOKENFOLD_MCP_READ_ROOTS"), "{error}");
+        if !roots.is_empty() {
+            assert!(!error.contains(roots));
+        }
+    }
 }
 
 #[test]
