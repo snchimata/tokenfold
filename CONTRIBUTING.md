@@ -125,6 +125,8 @@ gh workflow run publish-packages.yml --ref "v$VERSION" -f version="$VERSION" \
   -f native_artifacts="$NATIVE_ARTIFACTS"  # qualification only by default
 # After qualification passes and publication is approved, dispatch the same
 # command with the original receipt and add -f qualification_only=false.
+# The publish run installs the exact proxy crate from crates.io into a fresh
+# directory and checks its version. Qualification alone cannot run that check.
 
 # After the workflow succeeds, verify the Cargo registry chain.
 for crate in tokenfold-core tokenfold-adapters tokenfold-rag tokenfold-output tokenfold-learn tokenfold-cli tokenfold-proxy; do

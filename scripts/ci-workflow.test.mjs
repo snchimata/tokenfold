@@ -368,13 +368,18 @@ test("the five release targets build and archive the CLI and proxy together", ()
   assert.match(build, /if-no-files-found: error/);
 });
 
-test("registry publishing validates the proxy after its dependencies and smokes the npm command", () => {
+test("registry publishing verifies the exact proxy installation and smokes the npm command", () => {
   const publish = readFileSync(new URL("../.github/workflows/publish-packages.yml", import.meta.url), "utf8");
   assert.match(publish, /For versions before 0\.7, dispatch the workflow from the version tag/);
   assert.doesNotMatch(publish, /^\s+default: 0\.6\.2/m);
   assert.match(publish, /cargo package .* -p tokenfold-proxy --locked/);
   assert.match(publish, /cargo publish -p "\$1" --dry-run --locked/);
   assert.match(publish, /publish tokenfold-core\s+publish tokenfold-adapters[\s\S]*?publish tokenfold-proxy/);
+  const crates = publish.slice(publish.indexOf("\n  publish-crates:"), publish.indexOf("\n  python-wheels:"));
+  assert.match(crates, /if: \$\{\{ !inputs\.qualification_only \}\}/);
+  assert.match(crates, /publish tokenfold-proxy\s+- name: Smoke the proxy from crates\.io\s+timeout-minutes: 15\s+working-directory: \$\{\{ runner\.temp \}\}/);
+  assert.match(crates, /cargo install --locked --registry crates-io --version "=\$VERSION" --root "\$install_root" tokenfold-proxy/);
+  assert.match(crates, /test "\$\("\$install_root\/bin\/tokenfold-proxy" --version\)" = "tokenfold-proxy \$VERSION"/);
   const smoke = publish.slice(publish.indexOf("      - name: Smoke CLI and TypeScript API"), publish.indexOf("        name: Prove Linux executables are static"));
   assert.match(smoke, /cli_version=\$\(\.\/node_modules\/\.bin\/tokenfold --version\)\s+test "\$cli_version" = "tokenfold \$VERSION"/);
   assert.match(smoke, /proxy_version=\$\(\.\/node_modules\/\.bin\/tokenfold-proxy --version\)\s+test "\$proxy_version" = "tokenfold-proxy \$VERSION"/);

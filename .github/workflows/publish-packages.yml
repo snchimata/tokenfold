@@ -110,6 +110,15 @@ jobs:
           publish tokenfold-learn
           publish tokenfold-cli
           publish tokenfold-proxy
+      - name: Smoke the proxy from crates.io
+        timeout-minutes: 15
+        working-directory: ${{ runner.temp }}
+        env:
+          CARGO_BUILD_JOBS: 2
+        run: |
+          install_root=$(mktemp -d)
+          cargo install --locked --registry crates-io --version "=$VERSION" --root "$install_root" tokenfold-proxy
+          test "$("$install_root/bin/tokenfold-proxy" --version)" = "tokenfold-proxy $VERSION"
 
   python-wheels:
     needs: validate
