@@ -658,6 +658,17 @@ fn handle_compress(
         Ok(v) => v,
         Err(e) => return error_response(400, &format!("invalid JSON body: {e}")),
     };
+    let value = if value.get("shape").is_some() {
+        drop(value);
+        match tokenfold_core::safety::parse_unambiguous_json(body) {
+            Ok(value) => value,
+            Err(_) => {
+                return error_response(422, "provider `shape` requires unambiguous request JSON");
+            }
+        }
+    } else {
+        value
+    };
     match run_compress(config, headers, &value) {
         Ok((response_value, report)) => {
             let (status, mut resp) = json_response(200, &response_value);
@@ -685,23 +696,38 @@ fn run_compress(
     value: &Value,
 ) -> Result<(Value, CompressionReport), (u16, String)> {
     let invalid_request = |message| (422, message);
+    let started = Instant::now();
     let bypassed = client_bypass(headers).map_err(|message| (400, message))?;
     let session = local_session_id(headers, value)?;
-    let (input, from_messages) = build_input(value).map_err(invalid_request)?;
+    let shape = parse_local_shape(value).map_err(invalid_request)?;
+    let (input, from_messages) = build_input(value, shape).map_err(invalid_request)?;
+    if shape == Some(AdapterFormat::AnthropicMessages) {
+        if from_messages && thinking::has_protected_blocks(&input.bytes) {
+            return Err((
+                422,
+                "signed Anthropic thinking requires the full JSON string in `content`".into(),
+            ));
+        }
+        if thinking::local_redaction_conflict(&input.bytes) {
+            return Err((thinking::CONFLICT.0, thinking::CONFLICT.1.into()));
+        }
+    }
     let policy = build_policy(config, headers, value).map_err(invalid_request)?;
     let attempt = recover_compression(config, || {
         if bypassed {
             tokenfold_core::pipeline::compress_client_bypass(input, &policy, "proxy_compress")
-        } else if !from_messages
+        } else if shape.is_none()
+            && !from_messages
             && tokenfold_core::router::json_is_invalid(input.format, &input.bytes)
         {
             tokenfold_core::pipeline::compress_invalid_json(input, &policy, "proxy_compress")
         } else {
-            tokenfold_adapters::observation::compress_local_in_session(
+            tokenfold_adapters::observation::compress_local_in_session_with_shape(
                 input,
                 &policy,
                 "/v1/compress",
                 session.map(|id| (&config.sessions, id)),
+                shape.map(|shape| (shape, started)),
             )
         }
     });
@@ -711,7 +737,7 @@ fn run_compress(
             error => invalid_request(error.to_string()),
         })?,
         None => {
-            let (baseline, _) = build_input(value).map_err(invalid_request)?;
+            let (baseline, _) = build_input(value, shape).map_err(invalid_request)?;
             let fallback = recover_private(|| {
                 tokenfold_core::pipeline::compress_panic_fallback(
                     baseline,
@@ -780,12 +806,33 @@ fn local_session_id<'a>(
     Ok(id)
 }
 
-/// Same `content`/`messages` shape as the MCP `tokenfold_compress` tool — exactly one of the two
-/// is required — so callers get identical semantics across both surfaces.
-fn build_input(value: &Value) -> Result<(CompressionInput, bool), String> {
+fn parse_local_shape(value: &Value) -> Result<Option<AdapterFormat>, String> {
+    let Some(shape) = value.get("shape") else {
+        return Ok(None);
+    };
+    if value.get("format").is_some() {
+        return Err("specify `shape` or `format`, not both".into());
+    }
+    match shape.as_str() {
+        Some("openai_chat") => Ok(Some(AdapterFormat::OpenAiChat)),
+        Some("openai_responses") => Ok(Some(AdapterFormat::OpenAiResponses)),
+        Some("anthropic_messages") => Ok(Some(AdapterFormat::AnthropicMessages)),
+        _ => Err("unsupported provider `shape`".into()),
+    }
+}
+
+/// As with the MCP tool, exactly one of `content` or `messages` is required.
+fn build_input(
+    value: &Value,
+    shape: Option<AdapterFormat>,
+) -> Result<(CompressionInput, bool), String> {
     let content_present = value.get("content").is_some_and(|v| !v.is_null());
     let messages_present = value.get("messages").is_some_and(|v| !v.is_null());
-    let format = parse_format(value.get("format").and_then(Value::as_str))?;
+    let format = match shape {
+        Some(AdapterFormat::OpenAiResponses) => InputFormat::OpenAiJson,
+        Some(format) => legacy_input_format(Some(format)).ok_or("unsupported provider `shape`")?,
+        None => parse_format(value.get("format").and_then(Value::as_str))?,
+    };
 
     match (content_present, messages_present) {
         (true, true) => {
@@ -796,10 +843,25 @@ fn build_input(value: &Value) -> Result<(CompressionInput, bool), String> {
             let text = value["content"]
                 .as_str()
                 .ok_or("`content` must be a string")?;
+            if let Some(shape) = shape {
+                let wire = tokenfold_core::safety::parse_unambiguous_json(text.as_bytes())
+                    .map_err(|_| "`content` must be unambiguous provider JSON")?;
+                let valid = if shape == AdapterFormat::OpenAiResponses {
+                    wire["input"].is_array() || wire["input"].is_string()
+                } else {
+                    wire["messages"].is_array()
+                };
+                if !valid {
+                    return Err("`content` does not match the requested provider `shape`".into());
+                }
+            }
             let bytes = text.as_bytes().to_vec();
             Ok((CompressionInput { format, bytes }, false))
         }
         (false, true) => {
+            if shape == Some(AdapterFormat::OpenAiResponses) {
+                return Err("shape `openai_responses` requires `content`".into());
+            }
             // Generic folds may replace the messages array with a folded document.
             if format == InputFormat::Json {
                 return Err("format `json` requires `content`, not `messages`".into());

@@ -2614,6 +2614,102 @@ fn compress_route_explicit_provider_formats_match_sdk_unit_goldens() {
 }
 
 #[test]
+fn compress_route_explicit_shape_selects_each_provider_without_forwarding() {
+    let fixtures: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/sdk-prepare/requests.json"
+    ))
+    .unwrap();
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(
+        &format!("http://{}", upstream.server_addr()),
+        &["--workers", "1"],
+    );
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let submit = |body: serde_json::Value| {
+        let response = client
+            .post(proxy.url("/v1/compress"))
+            .header("Content-Type", "application/json")
+            .send(body.to_string().as_bytes())
+            .unwrap();
+        let status = response.status().as_u16();
+        (
+            status,
+            serde_json::from_str::<serde_json::Value>(&body_text(response)).unwrap(),
+        )
+    };
+    for fixture in &fixtures {
+        let (status, result) = submit(serde_json::json!({
+            "shape": fixture["call"]["protocol"], "content": fixture["call"]["request"]
+        }));
+        assert_eq!(status, 200, "{}: {result}", fixture["name"]);
+        assert_eq!(
+            result["content"], fixture["expected"]["output"],
+            "{}",
+            fixture["name"]
+        );
+    }
+    let (status, result) = submit(serde_json::json!({
+        "shape": "openai_chat", "messages": [{"role":"user","content":"keep this"}]
+    }));
+    assert_eq!(status, 200);
+    assert_eq!(result["messages"][0]["content"], "keep this");
+    let thinking =
+        r#"{ "type":"thinking", "thinking":"fixture\/\u0061", "signature":"sig\/\u0062" }"#;
+    let signed = format!(r#"{{"messages":[{{"role":"assistant","content":[{thinking}]}}]}}"#);
+    for fidelity in ["lossless", "reversible"] {
+        let (status, result) = submit(serde_json::json!({
+            "shape":"anthropic_messages", "content":signed, "fidelity":fidelity
+        }));
+        assert_eq!(status, 200, "{fidelity}: {result}");
+        assert!(result["content"].as_str().unwrap().contains(thinking));
+    }
+    let parsed: serde_json::Value = serde_json::from_str(&signed).unwrap();
+    assert_eq!(
+        submit(serde_json::json!({"shape":"anthropic_messages", "messages":parsed["messages"]})).0,
+        422
+    );
+    for protected in [
+        "sk-FIXTURE1234509876abcdefghijklmnopqrstuvwxyz",
+        r"s\u006b-FIXTURE1234509876abcdefghijklmnopqrstuvwxyz",
+    ] {
+        let (status, result) = submit(serde_json::json!({
+            "shape":"anthropic_messages", "content":signed.replace(r"fixture\/\u0061", protected)
+        }));
+        assert_eq!(status, 422);
+        assert!(!result.to_string().contains("FIXTURE1234509876"));
+    }
+    let duplicate = client
+        .post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .send(br#"{"shape":"openai_chat","shape":"anthropic_messages","messages":[]}"#.as_slice())
+        .unwrap();
+    assert_eq!(duplicate.status(), 422);
+    for invalid in [
+        serde_json::json!({"shape":"private-shape-canary", "content":"{}"}),
+        serde_json::json!({"shape":false, "content":"{}"}),
+        serde_json::json!({"shape":"openai_chat", "content":"{}", "format":"json"}),
+        serde_json::json!({"shape":"openai_responses", "messages":[]}),
+        serde_json::json!({"shape":"openai_chat", "content":r#"{"input":"private-shape-canary"}"#}),
+        serde_json::json!({"shape":"anthropic_messages", "content":r#"{"messages":[],"messages":[]}"#}),
+    ] {
+        let (status, result) = submit(invalid);
+        assert_eq!(status, 422, "{result}");
+        assert!(!result.to_string().contains("private-shape-canary"));
+    }
+    assert!(
+        upstream
+            .recv_timeout(Duration::from_millis(25))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn compress_route_shrinks_repetitive_content_and_reports_savings() {
     let proxy = ProxyProcess::start("https://example.invalid", &[]);
     let long_text = "the quick brown fox jumps over the lazy dog. ".repeat(200);

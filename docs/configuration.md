@@ -409,6 +409,24 @@ serving engine's prompt count. Default builds use an approximate fallback with
 an adjustment for ASCII digits. It cannot pass a required target. Token
 counting never downloads model assets.
 
+## Explicit provider shape on `/v1/compress`
+
+Set `shape` in the JSON request body to `openai_chat`, `anthropic_messages`, or
+`openai_responses` to select the provider adapter without auto-detection. Pass
+the complete provider envelope as a JSON **string** in `content`; the response
+contains the prepared `content` and its `report`. For example:
+
+```json
+{"shape":"openai_responses","content":"{\"model\":\"gpt-4o\",\"input\":\"Hello\"}"}
+```
+
+Chat and Anthropic also accept the existing `messages` array instead of
+`content`. For signed Anthropic thinking, use the full `content` string so the
+transmitted block can be kept byte-for-byte. Do not combine `shape` and `format`.
+The endpoint rejects invalid JSON, duplicate keys in the provider envelope, and
+envelopes that do not match the selected shape. It never sends the request
+upstream; local redaction, budgets, retrieval consent and session rules still apply.
+
 ## Compressor controls
 
 ```toml

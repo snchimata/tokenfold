@@ -16,6 +16,33 @@ pub(crate) fn conflict(body: &[u8]) -> bool {
     })
 }
 
+pub(crate) fn has_protected_blocks(body: &[u8]) -> bool {
+    blocks(body).map_or(true, |blocks| !blocks.is_empty())
+}
+
+pub(crate) fn local_redaction_conflict(body: &[u8]) -> bool {
+    use serde_json::Value;
+
+    fn decoded_secret(value: &Value) -> bool {
+        match value {
+            Value::String(text) => contains_secret(text.as_bytes()),
+            Value::Array(values) => values.iter().any(decoded_secret),
+            Value::Object(fields) => fields
+                .iter()
+                .any(|(key, value)| contains_secret(key.as_bytes()) || decoded_secret(value)),
+            _ => false,
+        }
+    }
+
+    blocks(body).map_or(true, |blocks| {
+        blocks.into_iter().any(|(_, _, raw)| {
+            contains_secret(raw.as_bytes())
+                || (raw.contains('\\')
+                    && serde_json::from_str(raw).map_or(true, |value| decoded_secret(&value)))
+        })
+    })
+}
+
 pub(crate) fn unchanged(before: &[u8], after: &[u8]) -> bool {
     before == after
         || matches!((blocks(before), blocks(after)), (Ok(before), Ok(after)) if before == after)

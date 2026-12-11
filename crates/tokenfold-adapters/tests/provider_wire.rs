@@ -2820,6 +2820,39 @@ fn shared_provider_goldens_match_the_direct_adapter_and_native_receipt_units() {
 }
 
 #[test]
+fn explicit_provider_preflight_time_counts_against_optional_compression() {
+    use std::time::{Duration, Instant};
+    use tokenfold_adapters::observation::compress_local_in_session_with_shape;
+    use tokenfold_core::{CompressionInput, Fidelity, InputFormat};
+
+    let fixture = serde_json::from_str::<Vec<Value>>(include_str!(
+        "../../../tests/fixtures/sdk-prepare/requests.json"
+    ))
+    .unwrap()
+    .remove(0);
+    let original = fixture["call"]["request"].as_str().unwrap().as_bytes();
+    let policy = CompressionPolicy::builder()
+        .fidelity(Fidelity::Lossless)
+        .deadline_ms(250)
+        .build()
+        .unwrap();
+    let started = Instant::now() - Duration::from_secs(1);
+    let output = compress_local_in_session_with_shape(
+        CompressionInput {
+            format: InputFormat::OpenAiJson,
+            bytes: original.to_vec(),
+        },
+        &policy,
+        "/v1/compress",
+        None,
+        Some((AdapterFormat::OpenAiChat, started)),
+    )
+    .unwrap();
+    assert_eq!(output.bytes, original);
+    assert_eq!(output.report.bypass.unwrap().reason, "deadline");
+}
+
+#[test]
 fn explicit_lossless_local_provider_keeps_mandatory_masking_and_unsafe_number_bytes() {
     let fixtures: Vec<Value> = serde_json::from_str(include_str!(
         "../../../tests/fixtures/sdk-prepare/requests.json"

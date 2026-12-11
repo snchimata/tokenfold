@@ -301,23 +301,41 @@ pub fn compress_local(
 
 /// Apply the local provider adapter, optionally recording verified output for explicit replay.
 pub fn compress_local_in_session(
-    mut input: CompressionInput,
+    input: CompressionInput,
     compression: &CompressionPolicy,
     route: &'static str,
     session: Option<(&SessionLedger, &str)>,
 ) -> Result<CompressionOutput, TokenFoldError> {
-    let roles = compression.role_policy;
-    let explicit_provider = matches!(
-        input.format,
-        InputFormat::OpenAiJson | InputFormat::AnthropicJson
+    compress_local_in_session_with_shape(input, compression, route, session, None)
+}
+
+/// Use a caller-validated provider shape and count its preflight time against optional work.
+#[doc(hidden)]
+pub fn compress_local_in_session_with_shape(
+    mut input: CompressionInput,
+    compression: &CompressionPolicy,
+    route: &'static str,
+    session: Option<(&SessionLedger, &str)>,
+    declared: Option<(AdapterFormat, Instant)>,
+) -> Result<CompressionOutput, TokenFoldError> {
+    let (shape, start) = declared.map_or_else(
+        || (None, Instant::now()),
+        |(shape, started)| (Some(shape), started),
     );
-    let explicit_lossless_provider =
-        explicit_provider && compression.fidelity == Some(Fidelity::Lossless);
+    let roles = compression.role_policy;
+    let explicit_provider = shape.is_some()
+        || matches!(
+            input.format,
+            InputFormat::OpenAiJson | InputFormat::AnthropicJson
+        );
     let explicit_reversible_provider = explicit_provider
         && compression.fidelity == Some(Fidelity::Reversible)
         && compression.pruning.is_some();
-    if session.is_none()
-        && !explicit_lossless_provider
+    let guarded_provider = (explicit_provider && compression.fidelity == Some(Fidelity::Lossless))
+        || (shape.is_some() && !explicit_reversible_provider);
+    if shape.is_none()
+        && session.is_none()
+        && !guarded_provider
         && !explicit_reversible_provider
         && !roles.compress_system
         && !roles.compress_user_messages
@@ -325,14 +343,24 @@ pub fn compress_local_in_session(
     {
         return tokenfold_core::compress(input, compression);
     }
-    let start = Instant::now();
-    let input_format = if input.format == InputFormat::Auto {
-        tokenfold_core::router::detect_format(&input.bytes)
-    } else {
-        input.format
+    let input_format = match shape {
+        Some(AdapterFormat::OpenAiChat | AdapterFormat::OpenAiResponses) => InputFormat::OpenAiJson,
+        Some(AdapterFormat::AnthropicMessages) => InputFormat::AnthropicJson,
+        Some(_) => {
+            return Err(TokenFoldError::InvalidInput(
+                "unsupported local provider shape".into(),
+            ));
+        }
+        None if input.format == InputFormat::Auto => {
+            tokenfold_core::router::detect_format(&input.bytes)
+        }
+        None => input.format,
     };
-    let (format, protocol) = match input_format {
-        InputFormat::OpenAiJson
+    let (format, protocol) = match (shape, input_format) {
+        (Some(AdapterFormat::OpenAiResponses), _) => {
+            (AdapterFormat::OpenAiResponses, "openai_responses")
+        }
+        (None, InputFormat::OpenAiJson)
             if std::str::from_utf8(&input.bytes)
                 .ok()
                 .and_then(|text| {
@@ -344,8 +372,8 @@ pub fn compress_local_in_session(
         {
             (AdapterFormat::OpenAiResponses, "openai_responses")
         }
-        InputFormat::OpenAiJson => (AdapterFormat::OpenAiChat, "openai_chat"),
-        InputFormat::AnthropicJson => (AdapterFormat::AnthropicMessages, "anthropic_messages"),
+        (_, InputFormat::OpenAiJson) => (AdapterFormat::OpenAiChat, "openai_chat"),
+        (_, InputFormat::AnthropicJson) => (AdapterFormat::AnthropicMessages, "anthropic_messages"),
         _ => return tokenfold_core::compress(input, compression),
     };
     input.format = input_format;
@@ -366,7 +394,7 @@ pub fn compress_local_in_session(
         redacted_baseline.as_ref().unwrap_or(compression),
         start,
     )?;
-    if explicit_lossless_provider || explicit_reversible_provider {
+    if guarded_provider || explicit_reversible_provider {
         tokenfold_core::sdk::stamp_provider_digest(&mut output.report, protocol);
     }
     if output.report.bypass.is_some()
@@ -403,7 +431,7 @@ pub fn compress_local_in_session(
     // publication gate must not record an observation that gate could still refuse.
     let session = session.filter(|_| !compression.require_target);
     let commits_session = session.is_some() && !unit_policy.is_preview();
-    let mut sdk_guards = explicit_lossless_provider.then_some(SdkTools {
+    let mut sdk_guards = guarded_provider.then_some(SdkTools {
         guard_numbers: true,
         ..Default::default()
     });
