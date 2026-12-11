@@ -1,9 +1,38 @@
 """Fail before publication if an active registry package has version drift."""
+import argparse
 import ast
 import json
 from pathlib import Path
 import re
 import tomllib
+
+RELEASE_VERSION = re.compile(r"([0-9]+\.[0-9]+\.[0-9]+)(?:-(alpha|beta|rc)\.(0|[1-9][0-9]*))?")
+
+
+def sync_npm_platform_lock(root: Path) -> None:
+    package_dir = root / "packages/tokenfold"
+    manifest = json.loads((package_dir / "package.json").read_bytes())
+    path = package_dir / "package-lock.json"
+    lock = json.loads(path.read_bytes())
+    packages = lock["packages"]
+    locked_root = packages[""]
+    version, optional = manifest["version"], manifest["optionalDependencies"]
+    old_version = lock["version"]
+    old_optional = locked_root["optionalDependencies"]
+    if (not RELEASE_VERSION.fullmatch(version) or not optional or set(optional.values()) != {version}
+            or optional.keys() != old_optional.keys() or set(old_optional.values()) != {old_version}
+            or locked_root["version"] != old_version or lock["lockfileVersion"] != 3):
+        raise ValueError("expected a version-only bump of the existing npm platform dependencies")
+    for name in optional:
+        entry = packages.get(f"node_modules/{name}", {})
+        if (not name.startswith(("@tokenfold/cli-", "@tokenfold/native-")) or entry.get("version") != old_version
+                or entry.get("optional") is not True or not entry.get("cpu") or not entry.get("os")
+                or {"resolved", "integrity", "link"}.intersection(entry)):
+            raise ValueError(f"expected an unresolved platform placeholder for {name}")
+        entry["version"] = version
+    lock["version"] = locked_root["version"] = version
+    locked_root["optionalDependencies"] = optional
+    path.write_text(json.dumps(lock, indent=2, ensure_ascii=False) + "\n", encoding="utf8", newline="\n")
 
 
 def check(root: Path) -> str:
@@ -12,7 +41,7 @@ def check(root: Path) -> str:
     def js(path):
         return json.loads((root / path).read_bytes())
     version = toml("Cargo.toml")["workspace"]["package"]["version"]
-    release = re.fullmatch(r"([0-9]+\.[0-9]+\.[0-9]+)(?:-(alpha|beta|rc)\.(0|[1-9][0-9]*))?", version)
+    release = RELEASE_VERSION.fullmatch(version)
     assert release, f"unsupported release version: {version}"
     base, phase, number = release.groups()
     python_version = base
@@ -79,4 +108,10 @@ def check(root: Path) -> str:
 
 
 if __name__ == "__main__":
-    print(f"All active registry package versions agree: {check(Path(__file__).resolve().parents[1])}")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sync-npm-lock", action="store_true", help="update unresolved platform lock entries before checking")
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parents[1]
+    if args.sync_npm_lock:
+        sync_npm_platform_lock(root)
+    print(f"All active registry package versions agree: {check(root)}")

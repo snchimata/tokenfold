@@ -86,8 +86,8 @@ The raw CLI binaries and individual checksum sidecars are used for validation
 but are not uploaded. `tokenfold-sboms.tar.gz` contains indexed CLI and proxy
 CycloneDX inventories for all five release targets; it does not describe the
 AppImages or SDKs.
-Each paired archive must contain the CLI and proxy executables, and the archived
-CLI must match the internal reference binary byte for byte.
+Each paired archive must contain the CLI and proxy executables, and both must
+match their internal build references byte for byte.
 Each AppImage build checks its embedded updater selector. Staging checks that
 the corresponding `.zsync` file points to the same release asset and has the
 right size, digest, and block-table length. Verify the actual download URLs on
@@ -107,8 +107,11 @@ VERSION=0.7.0  # example; substitute the version being released
 git switch main && git pull
 git switch -c "release/v$VERSION"
 # bump: Cargo.toml [workspace.package], inter-crate dep pins, cargo update -w,
-#       packages/tokenfold/package.json + optionalDependencies, both versions in server.json,
-#       npm install --package-lock-only, test version assertions, CHANGELOG.md
+#       packages/tokenfold/package.json + optionalDependencies, all native npm manifests,
+#       both versions in server.json, Python Select runtime and its extra, CHANGELOG.md
+# Platform packages for this version aren't published yet. Keep their lock entries
+# as unresolved placeholders instead of asking npm to resolve them from the registry.
+python scripts/check-release-versions.py --sync-npm-lock
 git push -u origin "release/v$VERSION"
 gh pr create --fill && gh pr merge --squash --delete-branch
 
@@ -131,7 +134,8 @@ done
 curl -sS https://pypi.org/pypi/tokenfold/json | jq -e --arg v "${PYPI_VERSION:-$VERSION}" '.releases[$v] | length > 0' >/dev/null
 npm_tag=latest
 case "${VERSION%%+*}" in *-*) npm_tag=next ;; esac
-for package in tokenfold @tokenfold/cli-darwin-x64 @tokenfold/cli-darwin-arm64 @tokenfold/cli-linux-x64 @tokenfold/cli-linux-arm64 @tokenfold/cli-win32-x64; do
+mapfile -t npm_packages < <(node -p 'const p = require("./packages/tokenfold/package.json"); [p.name, ...Object.keys(p.optionalDependencies)].join("\n")')
+for package in "${npm_packages[@]}"; do
   encoded=${package/\//%2f}
   test "$(curl -sS "https://registry.npmjs.org/$encoded" | jq -r --arg tag "$npm_tag" '.["dist-tags"][$tag]')" = "$VERSION"
 done

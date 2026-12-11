@@ -67,6 +67,32 @@ class ReleaseVersions(unittest.TestCase):
                 obj[key] = original
                 path.write_text(json.dumps(document), encoding="utf8")
 
+    def test_syncs_unpublished_npm_versions_without_reinstalling_dependencies(self):
+        manifest_path = self.root / "packages/tokenfold/package.json"
+        lock_path = manifest_path.with_name("package-lock.json")
+        manifest = json.loads(manifest_path.read_bytes())
+        expected = json.loads(lock_path.read_bytes())
+        version = "0.7.0-beta.1"
+        manifest["version"] = expected["version"] = expected["packages"][""]["version"] = version
+        for name in manifest["optionalDependencies"]:
+            manifest["optionalDependencies"][name] = version
+            expected["packages"][""]["optionalDependencies"][name] = version
+            expected["packages"]["node_modules/" + name]["version"] = version
+        manifest_path.write_text(json.dumps(manifest), encoding="utf8")
+        self.module.sync_npm_platform_lock(self.root)
+        self.assertEqual(json.loads(lock_path.read_bytes()), expected)
+
+    def test_sync_refuses_to_relabel_a_resolved_npm_binary(self):
+        path = self.root / "packages/tokenfold/package-lock.json"
+        lock = json.loads(path.read_bytes())
+        name = next(iter(lock["packages"][""]["optionalDependencies"]))
+        lock["packages"]["node_modules/" + name]["resolved"] = "https://example.invalid/old-package.tgz"
+        original = json.dumps(lock).encode()
+        path.write_bytes(original)
+        with self.assertRaisesRegex(ValueError, "placeholder"):
+            self.module.sync_npm_platform_lock(self.root)
+        self.assertEqual(path.read_bytes(), original)
+
     def test_prerelease_uses_normalized_python_version_and_exact_runtime_extra(self):
         python = self.root / "crates/tokenfold-py/pyproject.toml"
         for semver, pep440 in (("0.7.0-alpha.0", "0.7.0a0"), ("0.7.0-alpha.1", "0.7.0a1"),
