@@ -385,6 +385,12 @@ fn prepare_policy(
     }
     if let Some(allowed) = &options.compressors {
         builder = builder.restrict_compressors(allowed).map_err(bad_option)?;
+        for id in allowed.iter().filter(|id| {
+            id.as_str() != crate::transforms::search::TRANSFORM_ID
+                && crate::modes::is_native_fold_id(id)
+        }) {
+            builder = builder.enable(id);
+        }
     }
     if matches!(options.format, Some(Format::Kind(ContentKind::Search))) {
         builder = builder.enable(crate::transforms::search::TRANSFORM_ID);

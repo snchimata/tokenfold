@@ -3234,6 +3234,37 @@ fn golden_lossless_search_fold_cli_preserves_grep_hits() {
 }
 
 #[test]
+fn golden_native_stanza_runs_decode_automatically_and_disable_as_a_group() {
+    let stanza = "The dispatcher records the old path before cutting over.\r\nThe alternate queue remains ready for retry.\r\n\r\n";
+    let source = format!("{}final line without newline", stanza.repeat(12));
+    let opts = [
+        "compress",
+        "--enable",
+        "stanza_runs",
+        "--compressors",
+        "stanza_runs",
+        "--fidelity",
+        "lossless",
+    ];
+    let folded = run_stdin(&opts, source.as_bytes());
+    assert!(
+        folded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&folded.stderr)
+    );
+    assert!(folded.stdout.starts_with(b"__tf_nativefold1__\n"));
+    assert_eq!(
+        run_stdin(&["decode"], &folded.stdout).stdout,
+        source.as_bytes()
+    );
+    let mut disabled = opts.to_vec();
+    disabled.extend(["--disable", "native_folds"]);
+    let passthrough = run_stdin(&disabled, source.as_bytes());
+    assert!(passthrough.status.success());
+    assert_eq!(passthrough.stdout, source.as_bytes());
+}
+
+#[test]
 fn golden_reversible_generic_json_cli_offloads_only_admitted_strings() {
     use serde_json::{Value, json};
     use tokenfold_core::retrieval_store::{

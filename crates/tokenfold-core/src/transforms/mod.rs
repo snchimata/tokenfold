@@ -13,6 +13,7 @@ pub(crate) mod log_select;
 pub mod logs;
 pub mod record_select;
 pub mod redaction;
+pub(crate) mod runs;
 pub mod schema;
 pub mod search;
 mod signals;

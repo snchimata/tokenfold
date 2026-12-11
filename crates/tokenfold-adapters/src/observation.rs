@@ -3267,11 +3267,7 @@ fn proves_text_replacement(
                 .zip(minify_json(original.as_bytes()).ok())
                 .is_some_and(|(decoded, expected)| decoded == expected)
     } else if let Some(check) = expired {
-        tokenfold_core::transforms::log_fold::round_trips_text_checked(
-            original.as_bytes(),
-            replacement,
-            check,
-        )
+        tokenfold_core::codec::text_roundtrip_checked(original.as_bytes(), replacement, check)
     } else {
         tokenfold_core::decode(replacement.as_bytes(), DecodeFormat::Text)
             .is_ok_and(|decoded| decoded == original.as_bytes())
@@ -3391,6 +3387,28 @@ mod tests {
             }),
         ));
         assert!(checks.get() >= 6);
+    }
+
+    #[test]
+    fn provider_native_fold_proof_checks_the_inverse_and_deadline() {
+        let line = "the dispatch log reports the worker is ready\r\n";
+        let original = line.repeat(10);
+        let replacement = format!(
+            "__tf_nativefold1__\n[[{}],[[0,10]]]",
+            serde_json::to_string(line).unwrap()
+        );
+        let proves = |expected, expired: &dyn Fn() -> bool| {
+            proves_text_replacement(
+                expected,
+                &replacement,
+                InputFormat::CommandOutput,
+                Some(Representation::Json),
+                Some(expired),
+            )
+        };
+        assert!(proves(&original, &|| false));
+        assert!(!proves(&original, &|| true));
+        assert!(!proves(&original[..original.len() - 1], &|| false));
     }
 
     #[test]

@@ -775,6 +775,52 @@ fn reversible_diff_keeps_headers_and_changes_and_restores_omitted_hunks() {
 }
 
 #[test]
+fn native_lossless_folds_restore_path_lines_and_stanzas_with_one_disable_switch() {
+    use serde_json::json;
+
+    let path =
+        r"C:\fixture workspace\dispatch runbooks\incident backup\deployment references\2026-12-10\";
+    let paths = (0..10)
+        .map(|id| format!("{path}report {id}.md"))
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    let line = "repeated diagnostic from the dispatch worker preserves the trailing space \r\n";
+    let lines = format!("{}{line}tail without a newline", line.repeat(15));
+    let stanza = "inventory stage finished; counters remain stable\r\nnext handoff still waits for the dispatcher\r\n \r\n\r\n";
+    let stanzas = format!("{}final stanza stays inline", stanza.repeat(12));
+    for (id, original) in [
+        ("path_fold", paths),
+        ("line_runs", lines),
+        ("stanza_runs", stanzas),
+    ] {
+        let mut call = json!({"input":{"kind":"text","text":original},
+            "options":{"format":"text","fidelity":"lossless","compressors":[id]}});
+        let reply = prepare_wire(&call);
+        assert_eq!(reply["changed"], true, "{id}: {}", reply["error"]);
+        assert_eq!(
+            restore_wire(json!({"text":reply["output"]}))["output"],
+            original
+        );
+        assert!(
+            reply["receipt"]["transforms"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|step| step["id"] == id && step["status"] == "applied")
+        );
+        call["options"]["disable"] = json!(["native_folds"]);
+        assert_eq!(prepare_wire(&call)["output"], original);
+    }
+    let hits = (0..8)
+        .map(|id| format!("{path}report.md:{id}:hit"))
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    let guarded = json!({"input":{"kind":"text","text":hits},
+        "options":{"format":"search","fidelity":"lossless","compressors":["search_fold"],"disable":["native_folds"]}});
+    assert_eq!(prepare_wire(&guarded)["output"], hits);
+}
+
+#[test]
 fn reversible_sdk_record_selection_keeps_whole_records_and_one_marker_per_run() {
     use serde_json::{Value, json};
 

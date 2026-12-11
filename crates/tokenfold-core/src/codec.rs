@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::TokenFoldError;
-use crate::transforms::{json_dict, json_fold, log_fold, search};
+use crate::transforms::{json_dict, json_fold, log_fold, runs, search};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -136,18 +136,49 @@ pub fn decode(input: &[u8], from: DecodeFormat) -> Result<Vec<u8>, TokenFoldErro
             let text = std::str::from_utf8(input).map_err(|e| {
                 TokenFoldError::InvalidInput(format!("text is not valid UTF-8: {e}"))
             })?;
-            if text.starts_with(search::HEADER) {
-                return search::unfold_checked(text, crate::sdk::MAX_RESTORE_BYTES, || false)?
+            if is_native_text_frame(input) {
+                return unfold_native_text_checked(text, crate::sdk::MAX_RESTORE_BYTES, || false)?
                     .ok_or_else(|| {
-                        TokenFoldError::InvalidInput(
-                            "search frame exceeds the restore limit".into(),
-                        )
+                        TokenFoldError::InvalidInput(if text.starts_with(search::HEADER) {
+                            "search frame exceeds the restore limit".into()
+                        } else {
+                            "native text frame exceeds the restore limit".into()
+                        })
                     });
             }
             Ok(log_fold::unfold_log(text).into_bytes())
         }
         DecodeFormat::Auto => unreachable!("auto is resolved above"),
     }
+}
+
+pub(crate) fn is_native_text_frame(input: &[u8]) -> bool {
+    input.starts_with(runs::HEADER.as_bytes()) || input.starts_with(search::HEADER.as_bytes())
+}
+
+pub(crate) fn unfold_native_text_checked(
+    text: &str,
+    limit: usize,
+    expired: impl FnMut() -> bool,
+) -> Result<Option<Vec<u8>>, TokenFoldError> {
+    if text.starts_with(runs::HEADER) {
+        runs::unfold_checked(text, limit, expired)
+    } else {
+        search::unfold_checked(text, limit, expired)
+    }
+}
+
+#[doc(hidden)]
+pub fn text_roundtrip_checked(
+    original: &[u8],
+    replacement: &str,
+    expired: impl Fn() -> bool,
+) -> bool {
+    if is_native_text_frame(replacement.as_bytes()) {
+        return unfold_native_text_checked(replacement, original.len(), expired)
+            .is_ok_and(|result| result.as_deref() == Some(original));
+    }
+    log_fold::round_trips_text_checked(original, replacement, expired)
 }
 
 fn decode_json(input: &[u8]) -> Result<Vec<u8>, TokenFoldError> {
@@ -254,7 +285,7 @@ fn detect_decode_format(input: &[u8]) -> Result<DecodeFormat, TokenFoldError> {
     let text = std::str::from_utf8(input).map_err(|e| {
         TokenFoldError::InvalidInput(format!("encoded input is not valid UTF-8: {e}"))
     })?;
-    if text.starts_with("__tf_logfold1__\n") || text.starts_with(search::HEADER) {
+    if text.starts_with("__tf_logfold1__\n") || is_native_text_frame(input) {
         return Ok(DecodeFormat::Text);
     }
     let json = serde_json::from_slice::<Value>(input).is_ok();

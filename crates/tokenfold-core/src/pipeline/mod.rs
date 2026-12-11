@@ -1712,6 +1712,10 @@ fn apply_single_transform(
     policy: &CompressionPolicy,
     deadline: &Deadline,
 ) -> Result<Vec<u8>, String> {
+    // The text decoder restores one frame; do not rewrite or wrap an existing native frame.
+    if bytes.starts_with(transforms::runs::HEADER.as_bytes()) {
+        return Ok(bytes.to_vec());
+    }
     match transform_id {
         TransformId::JsonMinify if deadline.clock.is_some() => {
             transforms::json::minify_json_checked(bytes, || deadline.expired())
@@ -1754,6 +1758,12 @@ fn apply_single_transform(
             }
             let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
             transforms::search::fold_checked(text, || deadline.expired())
+                .map(String::into_bytes)
+                .ok_or_else(|| "compression deadline reached".into())
+        }
+        id @ (TransformId::PathFold | TransformId::StanzaRuns | TransformId::LineRuns) => {
+            let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+            transforms::runs::fold_checked(text, id, || deadline.expired())
                 .map(String::into_bytes)
                 .ok_or_else(|| "compression deadline reached".into())
         }
@@ -2378,16 +2388,13 @@ fn validate_safety(
                 return false;
             }
         }
-        TransformId::SearchFold => {
-            if !std::str::from_utf8(after)
-                .ok()
-                .and_then(|frame| {
-                    transforms::search::unfold_checked(frame, before.len(), || deadline.expired())
-                        .ok()
-                        .flatten()
-                })
-                .is_some_and(|decoded| decoded == before)
-            {
+        TransformId::SearchFold
+        | TransformId::PathFold
+        | TransformId::StanzaRuns
+        | TransformId::LineRuns => {
+            if !std::str::from_utf8(after).is_ok_and(|frame| {
+                crate::codec::text_roundtrip_checked(before, frame, || deadline.expired())
+            }) {
                 return false;
             }
         }

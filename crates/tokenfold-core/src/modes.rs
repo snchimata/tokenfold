@@ -44,6 +44,9 @@ pub enum TransformId {
     JsonValueDict,
     SchemaCompaction,
     SearchFold,
+    PathFold,
+    StanzaRuns,
+    LineRuns,
     LogFieldFold,
     LogCompaction,
     DiffCompaction,
@@ -57,11 +60,29 @@ impl TransformId {
             TransformId::JsonValueDict => "json_value_dict",
             TransformId::SchemaCompaction => "schema_compaction",
             TransformId::SearchFold => crate::transforms::search::TRANSFORM_ID,
+            TransformId::PathFold => "path_fold",
+            TransformId::StanzaRuns => "stanza_runs",
+            TransformId::LineRuns => "line_runs",
             TransformId::LogFieldFold => "log_field_fold",
             TransformId::LogCompaction => "log_compaction",
             TransformId::DiffCompaction => "diff_compaction",
         }
     }
+
+    fn is_native_fold(self) -> bool {
+        matches!(
+            self,
+            Self::SearchFold | Self::PathFold | Self::StanzaRuns | Self::LineRuns
+        )
+    }
+}
+
+const NATIVE_FOLDS_DISABLE: &str = "native_folds";
+
+pub(crate) fn is_native_fold_id(id: &str) -> bool {
+    ALL_ENTRIES
+        .iter()
+        .any(|entry| entry.transform_id.is_native_fold() && entry.transform_id.as_str() == id)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -88,10 +109,10 @@ impl ModeEntry {
         enabled_ids: &[String],
         disabled_ids: &[String],
     ) -> FeatureReason {
-        if disabled_ids
-            .iter()
-            .any(|id| id == self.transform_id.as_str())
-        {
+        if disabled_ids.iter().any(|id| {
+            id == self.transform_id.as_str()
+                || (id == NATIVE_FOLDS_DISABLE && self.transform_id.is_native_fold())
+        }) {
             FeatureReason::Disabled
         } else if self.experimental && !experimental {
             FeatureReason::ExperimentalRequired
@@ -155,6 +176,21 @@ impl ModeEntry {
         self.applicable_formats.contains(&format)
     }
 }
+
+// Keep native text folds opt-in until their default-level fidelity is qualified.
+const NATIVE_TEXT_FOLD: ModeEntry = ModeEntry {
+    transform_id: TransformId::PathFold,
+    version: crate::transforms::runs::VERSION,
+    conservative_enabled: false,
+    balanced_enabled: false,
+    aggressive_enabled: false,
+    experimental: false,
+    max_ratio_conservative: 1.0,
+    max_ratio_balanced: 1.0,
+    max_ratio_aggressive: 1.0,
+    task_scopes: &[TaskScope::All],
+    applicable_formats: &[InputFormat::PlainText, InputFormat::CommandOutput],
+};
 
 // Canonical ordered table — order here IS the pipeline execution order (lossless before lossy,
 // higher-savings before lower-savings, within each preset).
@@ -241,6 +277,15 @@ pub static ALL_ENTRIES: &[ModeEntry] = &[
         task_scopes: &[TaskScope::All],
         applicable_formats: &[InputFormat::PlainText, InputFormat::CommandOutput],
     },
+    NATIVE_TEXT_FOLD,
+    ModeEntry {
+        transform_id: TransformId::StanzaRuns,
+        ..NATIVE_TEXT_FOLD
+    },
+    ModeEntry {
+        transform_id: TransformId::LineRuns,
+        ..NATIVE_TEXT_FOLD
+    },
     // log_field_fold (v0.4): reversible columnar fold of TEMPLATED log lines — the log-line
     // analogue of json_field_fold (emit each shared line skeleton once + per-line captured fields).
     // Lossless (round-trip gated in the pipeline), so max_ratio is unrestricted (1.0), but like
@@ -314,6 +359,9 @@ pub static ALL_ENTRIES: &[ModeEntry] = &[
 /// Validate the stable ID accepted by compressor-control inputs. Safety redaction
 /// may be listed but can never be killed.
 pub fn validate_compressor_id(id: &str, disable: bool) -> Result<(), String> {
+    if disable && id == NATIVE_FOLDS_DISABLE {
+        return Ok(());
+    }
     if id == REDACTION_ID {
         if disable {
             return Err("secret_redaction cannot be disabled".to_string());

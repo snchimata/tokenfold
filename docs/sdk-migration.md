@@ -45,6 +45,14 @@ string inputs.
 `path:line:excerpt` search output. It preserves line numbers, excerpt bytes, and
 line endings. Pass the folded text to `restore` to recover the original.
 
+For other plain-text output, opt in with `compressors=["path_fold"]` for path
+listings, `["line_runs"]` for adjacent identical lines, or `["stanza_runs"]`
+for adjacent identical blocks including their blank-line separators. These lossless folds
+only replace the input when they save tokens; `restore` reproduces the original
+bytes, including line endings. In the CLI, opt in with `--enable <id>` and
+recover with `tokenfold decode`. SDK `disable=["native_folds"]` or CLI
+`--disable native_folds` disables all four, including `search_fold`.
+
 Lossless CLI, MCP and local HTTP calls that explicitly declare
 `openai_json` or `anthropic_json` use the same tool-result rules as SDK
 provider preparation. They still apply mandatory local redaction and report

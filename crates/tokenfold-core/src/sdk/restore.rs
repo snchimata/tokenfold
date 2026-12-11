@@ -3,11 +3,11 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::{ClientStore, Code, ErrorData, effective_mode, resolve_store, serialize_reply};
-use crate::codec::contains_folded_frame;
+use crate::codec::{contains_folded_frame, is_native_text_frame, unfold_native_text_checked};
 use crate::report::SupportMode;
 use crate::retrieval_store::{RetrievalOutcome, RetrievalQuery, RetrievalStore, resolve_markers};
 use crate::stats::{RetrievalActivity, RetrievalEvent};
-use crate::transforms::{json_dict, json_fold, log_fold, search};
+use crate::transforms::{json_dict, json_fold, log_fold};
 
 // Bound compressed input, cumulative store reads, and each representation on restore.
 pub const MAX_RESTORE_BYTES: usize = 8 * 1024 * 1024;
@@ -176,9 +176,9 @@ fn restore(
 }
 
 fn restore_inline(bytes: Vec<u8>) -> Result<Vec<u8>, Code> {
-    if bytes.starts_with(search::HEADER.as_bytes()) {
+    if is_native_text_frame(&bytes) {
         let text = std::str::from_utf8(&bytes).map_err(|_| Code::BadOption)?;
-        return search::unfold_checked(text, MAX_RESTORE_BYTES, || false)
+        return unfold_native_text_checked(text, MAX_RESTORE_BYTES, || false)
             .map_err(|_| Code::BadOption)?
             .ok_or(Code::TooLarge);
     }
