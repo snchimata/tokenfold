@@ -34,6 +34,25 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
+      - name: Pull pinned Alpine images
+        timeout-minutes: 8
+        env:
+          BUILD_ADDONS: ${{ inputs.build_addons }}
+        run: |
+          pull_image() {
+            for attempt in 1 2 3; do
+              if timeout --kill-after=5s 90s docker pull "$1"; then return 0; fi
+              if [ "$attempt" -lt 3 ]; then sleep "$((attempt * 5))"; fi
+            done
+            return 1
+          }
+          pull_image "$RUST_ALPINE"
+          pull_image "$PYTHON_FLOOR_ALPINE"
+          pull_image "$PYTHON_NEWER_ALPINE"
+          if [ "$BUILD_ADDONS" = true ]; then
+            pull_image "$NODE_FLOOR_ALPINE"
+            pull_image "$NODE_NEWER_ALPINE"
+          fi
       - name: Build the audited wheel and optional Node addon on native musl
         env:
           MUSL_TARGET: ${{ matrix.target }}
@@ -42,14 +61,14 @@ jobs:
           mkdir -p target/sdk-musl
           kind=wheel-only
           if [ "$BUILD_ADDONS" = true ]; then kind=all; fi
-          docker run --rm --volume "$GITHUB_WORKSPACE:/io" -w /io \
+          docker run --rm --pull=never --volume "$GITHUB_WORKSPACE:/io" -w /io \
             -e "RUSTUP_TOOLCHAIN=1.98.1-$MUSL_TARGET" "$RUST_ALPINE" \
             sh -ec 'apk add --no-cache python3 py3-pip patchelf && sh scripts/build-musl-sdk.sh "$@"' \
             builder "$MUSL_TARGET" target/sdk-musl "$kind"
       - name: Install the exact wheel offline on Alpine
         run: |
           for image in "$PYTHON_FLOOR_ALPINE" "$PYTHON_NEWER_ALPINE"; do
-            docker run --rm --network none --volume "$GITHUB_WORKSPACE:/io:ro" "$image" sh -ec '
+            docker run --rm --network none --pull=never --volume "$GITHUB_WORKSPACE:/io:ro" "$image" sh -ec '
                 python -m pip install --no-index --no-deps /io/target/sdk-musl/*.whl
                 python -I /io/scripts/smoke-sdk-musl.py
               '
@@ -79,7 +98,7 @@ jobs:
           npm pack ./packages/tokenfold --pack-destination target/sdk-musl-tarballs
           version=$(node -p "require('./packages/tokenfold/package.json').version")
           for image in "$NODE_FLOOR_ALPINE" "$NODE_NEWER_ALPINE"; do
-            docker run --rm --network none --volume "$GITHUB_WORKSPACE:/io:ro" "$image" \
+            docker run --rm --network none --pull=never --volume "$GITHUB_WORKSPACE:/io:ro" "$image" \
               sh /io/scripts/smoke-sdk-musl-node.sh /io/target/sdk-musl-tarballs "$version"
           done
           addon="tokenfold-native-$NATIVE_PLATFORM-$version.tgz"

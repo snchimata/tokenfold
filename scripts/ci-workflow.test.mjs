@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
@@ -296,6 +296,41 @@ test("musl SDK packages are built and installed separately from the GNU addons",
   assert.match(workflow, /python-musl-wheels:[\s\S]*?build_addons: false/);
   assert.match(workflow, /Install the pinned musl addon and CLI packages on Alpine/);
   assert.match(workflow, /for platform in [^\r\n]*linux-arm64-musl[^\r\n]*linux-x64-musl/);
+});
+
+test("musl prefetch retries pinned pulls without retrying builds or enabling install networking", () => {
+  const musl = readFileSync(new URL("../.github/workflows/sdk-musl.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const pull = musl.match(/^      - name: Pull pinned Alpine images\n[\s\S]*?^        run: \|\n([\s\S]*?)(?=^      - )/m);
+  assert.ok(pull, "expected a separate image prefetch step");
+  assert.ok(pull.index < musl.indexOf("      - name: Build the audited wheel"));
+  const bash = process.platform === "win32"
+    ? resolve(execFileSync("git", ["--exec-path"], { encoding: "utf8" }).trim(), "../../../bin/bash.exe")
+    : "bash";
+  const stub = `
+    RUST_ALPINE=rust PYTHON_FLOOR_ALPINE=py311 PYTHON_NEWER_ALPINE=py313 NODE_FLOOR_ALPINE=node22 NODE_NEWER_ALPINE=node24
+    BUILD_ADDONS=$1 FAIL_PULLS=$2 rust_attempts=0
+    timeout() {
+      test "$1 $2 $3 $4" = '--kill-after=5s 90s docker pull' || exit 99
+      printf '%s\\n' "$5"
+      if [ "$5" != rust ]; then return 0; fi
+      rust_attempts=$((rust_attempts + 1))
+      [ "$rust_attempts" -gt "$FAIL_PULLS" ]
+    }
+    sleep() { printf 'sleep %s\\n' "$1"; }
+  `;
+  for (const [addons, failPulls, expectedStatus, expected] of [
+    ["false", "2", 0, "rust\nsleep 5\nrust\nsleep 10\nrust\npy311\npy313"],
+    ["true", "0", 0, "rust\npy311\npy313\nnode22\nnode24"],
+    ["true", "3", 1, "rust\nsleep 5\nrust\nsleep 10\nrust"],
+  ]) {
+    const check = spawnSync(bash, ["-ec", stub + pull[1], "test", addons, failPulls], { encoding: "utf8", timeout: 5_000 });
+    assert.equal(check.error, undefined);
+    assert.equal(check.status, expectedStatus, check.stderr);
+    assert.equal(check.stdout.trim(), expected);
+  }
+  assert.equal((musl.match(/^  \w+_ALPINE: .*@sha256:[a-f0-9]{64}$/gm) ?? []).length, 5);
+  assert.equal((musl.match(/docker run --rm (?:--network none )?--pull=never\b/g) ?? []).length, 3);
+  assert.equal((musl.match(/docker run --rm --network none --pull=never\b/g) ?? []).length, 2);
 });
 
 test("registry publishing is opt-in, and qualification still runs the full release-ready gate", () => {
