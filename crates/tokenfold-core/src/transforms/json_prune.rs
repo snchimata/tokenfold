@@ -1504,7 +1504,7 @@ mod tests {
 
     #[test]
     fn pruning_keeps_every_error_row_before_allocating_the_optional_pool() {
-        use crate::retrieval_store::{RetrievalOutcome, RetrievalStore};
+        use crate::retrieval_store::{RetrievalOutcome, RetrievalStore, resolve_markers};
 
         let items = thousand_pruning_rows();
         let input = serde_json::to_vec(&serde_json::json!({"items":items})).unwrap();
@@ -1563,6 +1563,18 @@ mod tests {
                     );
                 }
                 assert!(dropped.next().is_none());
+                let wire = serde_json::to_vec(&outcome.json).unwrap();
+                let RetrievalOutcome::Found(restored) = resolve_markers(
+                    &wire,
+                    Some(&store),
+                    &options.namespace,
+                    std::slice::from_ref(&options.namespace),
+                    None,
+                )
+                .unwrap() else {
+                    panic!("the complete JSON envelope must restore");
+                };
+                assert_eq!(restored.bytes, input);
             }
         }
     }
