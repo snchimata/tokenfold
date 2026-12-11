@@ -112,6 +112,14 @@ impl RecompressionCache {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
             Err(error) => return Err(error),
         }
+        // Only the completed snapshot is authoritative. Clean a torn stage under the owner lock.
+        let pending = disk.path.with_extension("pending");
+        match fs::symlink_metadata(&pending) {
+            Ok(metadata) if metadata.file_type().is_file() => fs::remove_file(pending)?,
+            Ok(_) => return Err(std::io::Error::other("invalid recompression cache stage")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
         self.disk = Some(disk);
         Ok(self)
     }
@@ -283,6 +291,64 @@ mod tests {
         fs::write(&file, snapshot).unwrap();
         assert!(open().is_err(), "a corrupt entry must not survive startup");
         fs::remove_file(file).unwrap();
+        fs::remove_file(directory.join("recompression-v1.lock")).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn recompression_cache_recovers_from_interrupted_snapshot_write() {
+        let directory = std::env::temp_dir().join(format!(
+            "tokenfold-unit-cache-interrupted-{}-{}",
+            std::process::id(),
+            now_ms().unwrap()
+        ));
+        let open = || RecompressionCache::new(Duration::from_secs(300)).with_disk(&directory);
+        let cache = open().unwrap();
+        cache.insert(key(1), "previous snapshot".into(), true);
+        drop(cache);
+        let published = directory.join("recompression-v1.json");
+        let previous = fs::read(&published).unwrap();
+        fs::write(directory.join("recompression-v1.pending"), b"{interrupted").unwrap();
+
+        let cache = open().unwrap();
+        assert_eq!(fs::read(&published).unwrap(), previous);
+        assert_eq!(cache.get(&key(1)).as_deref(), Some("previous snapshot"));
+        cache.insert(key(2), "new snapshot entry".into(), true);
+        drop(cache);
+
+        let cache = open().unwrap();
+        assert_eq!(cache.get(&key(1)).as_deref(), Some("previous snapshot"));
+        assert_eq!(cache.get(&key(2)).as_deref(), Some("new snapshot entry"));
+        drop(cache);
+        fs::remove_file(published).unwrap();
+        fs::remove_file(directory.join("recompression-v1.lock")).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn recompression_cache_refuses_a_directory_at_the_staging_path() {
+        let directory = std::env::temp_dir().join(format!(
+            "tokenfold-unit-cache-staging-directory-{}-{}",
+            std::process::id(),
+            now_ms().unwrap()
+        ));
+        let open = || RecompressionCache::new(Duration::from_secs(300)).with_disk(&directory);
+        let cache = open().unwrap();
+        cache.insert(key(1), "previous snapshot".into(), true);
+        drop(cache);
+        let published = directory.join("recompression-v1.json");
+        let previous = fs::read(&published).unwrap();
+        let pending = directory.join("recompression-v1.pending");
+        fs::create_dir(&pending).unwrap();
+        let unrelated = pending.join("unrelated");
+        fs::write(&unrelated, b"unrelated bytes").unwrap();
+
+        assert!(open().is_err());
+        assert_eq!(fs::read(&published).unwrap(), previous);
+        assert_eq!(fs::read(&unrelated).unwrap(), b"unrelated bytes");
+        fs::remove_file(unrelated).unwrap();
+        fs::remove_dir(pending).unwrap();
+        fs::remove_file(published).unwrap();
         fs::remove_file(directory.join("recompression-v1.lock")).unwrap();
         fs::remove_dir(directory).unwrap();
     }
