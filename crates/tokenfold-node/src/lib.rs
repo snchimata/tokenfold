@@ -179,7 +179,7 @@ impl NativeSdkClient {
         AsyncTask::new(SdkClientTask(
             Arc::clone(&self.0),
             wire,
-            |client, wire, _| client.restore_json(wire),
+            |client, wire, _| tokenfold_adapters::sdk::client_restore_json(client, wire),
             None,
         ))
     }

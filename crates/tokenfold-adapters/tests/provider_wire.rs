@@ -1546,6 +1546,237 @@ fn opted_in_scalar_array_fold_preserves_three_provider_envelopes() {
 }
 
 #[test]
+fn cross_turn_line_dedup_splices_only_live_tool_results_and_restores_the_request() {
+    let shared = (0..20)
+        .map(|n| format!("Queue worker {n} recorded the inventory manifest after reconciling today’s scheduled dispatch.\r\n"))
+        .collect::<String>();
+    let source = format!("First report\n{shared}First footer.");
+    let target = format!("Second report\n{shared}Second footer.");
+    for (protocol, key, fixture) in [
+        ("openai_chat", "messages", &FIXTURES[0]),
+        ("anthropic_messages", "messages", &FIXTURES[1]),
+        ("openai_responses", "input", &FIXTURES[2]),
+    ] {
+        let mut first: Value =
+            serde_json::from_str(&fixture.render("first", "first", &fixture.wire(&source)))
+                .unwrap();
+        let second: Value =
+            serde_json::from_str(&fixture.render("second", "second", &fixture.wire(&target)))
+                .unwrap();
+        let items = first[key].as_array_mut().unwrap();
+        let target_path = fixture
+            .unit_path
+            .replacen("/2/", &format!("/{}/", items.len() + 1), 1);
+        items.extend(second[key].as_array().unwrap()[1..3].iter().cloned());
+        let original = serde_json::to_string_pretty(&first).unwrap();
+        let explicit = |frozen| {
+            json!({"fidelity":"lossless","compressors":["cross_turn_dedup"],
+            "policy":{"frozen_prefix_messages":frozen}})
+        };
+        let open = native_request(protocol, &original, explicit(1));
+        assert_eq!(open["changed"], true, "{protocol}: {open}");
+        let output = open["output"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(output).unwrap();
+        assert_eq!(
+            parsed.pointer(fixture.unit_path).and_then(Value::as_str),
+            Some(source.as_str())
+        );
+        let frame = parsed
+            .pointer(&target_path)
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(frame.contains("[tf-dedup:v=2:ref="));
+        assert!(frame.contains("Second report\n") && frame.ends_with("Second footer."));
+        assert_eq!(
+            tokenfold_adapters::dedup::expand_line_blocks(fixture.format, output.as_bytes())
+                .unwrap(),
+            original.as_bytes()
+        );
+        let restore_as = |protocol| {
+            serde_json::from_str::<Value>(
+                &tokenfold_adapters::sdk::restore_json(
+                    &json!({"text":output,"protocol":protocol}).to_string(),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let restored = restore_as(protocol);
+        assert!(
+            restored["output"].as_str() == Some(original.as_str()),
+            "{protocol}: {}",
+            restored["error"]
+        );
+        let wrong = if protocol == "openai_chat" {
+            "anthropic_messages"
+        } else {
+            "openai_chat"
+        };
+        let mismatched = restore_as(wrong);
+        assert_eq!(
+            mismatched["error"]["code"], "bad_option",
+            "{protocol} decoded as {wrong}"
+        );
+        assert!(mismatched.get("output").is_none());
+        assert!(open["receipt"]["retrieval"].is_null());
+        assert_eq!(
+            native_request(protocol, &original, explicit(3))["output"],
+            original
+        );
+        assert_eq!(
+            native_request(protocol, &original, json!({}))["output"],
+            original
+        );
+    }
+}
+
+#[test]
+fn provider_restore_dispatch_is_explicit_and_does_not_inherit_query_or_store_authority() {
+    use tokenfold_adapters::sdk::{SdkClient, client_restore_json, restore_json};
+
+    let input = r#"{ "messages": [] }"#;
+    let client = SdkClient::open(r#"{"defaults":{"query":"missing"}}"#).unwrap();
+    let explicit = json!({"text":input,"protocol":"openai_chat"}).to_string();
+    let parse = |wire: String| serde_json::from_str::<Value>(&wire).unwrap();
+    assert_eq!(
+        parse(client_restore_json(&client, &explicit).unwrap())["output"],
+        input
+    );
+    assert_eq!(
+        parse(client.restore_json(&explicit).unwrap())["error"]["code"],
+        "bad_option"
+    );
+    for invalid in [
+        json!({"text":input,"protocol":"unknown"}),
+        json!({"text":input,"protocol":null}),
+        json!({"text":input,"protocol":"openai_chat","query":"messages"}),
+        json!({"text":input,"protocol":"openai_chat","store":{}}),
+        json!({"text":"not a provider request","protocol":"openai_chat"}),
+    ] {
+        assert_eq!(
+            parse(restore_json(&invalid.to_string()).unwrap())["error"]["code"],
+            "bad_option"
+        );
+    }
+    for plain in [r#"{ "input":"hello" }"#, r#"{ "instructions":"hello" }"#] {
+        let explicit = json!({"text":plain,"protocol":"openai_responses"});
+        assert_eq!(
+            parse(restore_json(&explicit.to_string()).unwrap())["output"],
+            plain
+        );
+    }
+    client.close();
+    assert_eq!(
+        parse(client_restore_json(&client, &explicit).unwrap())["error"]["code"],
+        "closed"
+    );
+}
+
+#[test]
+fn cross_turn_line_dedup_fallback_does_not_disable_ordinary_json_compression() {
+    use tokenfold_adapters::observation::compress_observations;
+    let plain = "Unique inventory dispatch notice.\nThere are no matching prior tool records.";
+    let data = json!({"rows":(0..60).collect::<Vec<_>>()});
+    let body = dedup_chat(plain, &serde_json::to_string_pretty(&data).unwrap());
+    let policy = |enable| {
+        let mut builder = CompressionPolicy::builder().representation(Representation::Json);
+        if enable {
+            builder = builder.enable("cross_turn_dedup");
+        }
+        builder.build().unwrap()
+    };
+    let compact = |policy| {
+        compress_observations(
+            AdapterFormat::OpenAiChat,
+            body.as_bytes(),
+            &enabled(),
+            &policy,
+        )
+        .unwrap()
+    };
+    let ordinary = compact(policy(false));
+    assert!(ordinary.bytes.len() < body.len());
+    assert_eq!(compact(policy(true)).bytes, ordinary.bytes);
+}
+
+#[test]
+fn cross_turn_line_dedup_reprepare_keeps_inline_sources_verbatim() {
+    let shared =
+        "Inventory worker recorded the complete outstanding dispatch count.\r\n".repeat(24);
+    let body = dedup_chat(
+        &format!("first report\n{shared}ending A"),
+        &format!("second report\n{shared}ending B"),
+    );
+    let initial = native_request(
+        "openai_chat",
+        &body,
+        json!({"compressors":["cross_turn_dedup"]}),
+    );
+    let framed = initial["output"].as_str().unwrap();
+    assert!(framed.contains("[tf-dedup:v=2:ref="));
+    let again = native_request(
+        "openai_chat",
+        framed,
+        json!({"compressors":["cross_turn_dedup","line_runs"]}),
+    );
+    assert_eq!(again["output"], framed);
+    assert_eq!(
+        tokenfold_adapters::dedup::expand_line_blocks(AdapterFormat::OpenAiChat, framed.as_bytes())
+            .unwrap(),
+        body.as_bytes()
+    );
+}
+
+#[test]
+fn cross_turn_line_dedup_never_rewrites_git_status_even_with_mixed_sections() {
+    let shared = (0..30)
+        .map(|n| format!("\tmodified:   tests/inventory_manifest_dispatch_record_{n}.rs\n"))
+        .collect::<String>();
+    let status =
+        |n| format!("On branch main\nChanges to be committed:\n{shared}{{\"summary\":{n}}}\n");
+    let original = dedup_chat(&status(1), &status(2));
+    let enabled = native_request(
+        "openai_chat",
+        &original,
+        json!({"compressors":["cross_turn_dedup","mixed_sections"]}),
+    );
+    assert_eq!(enabled["output"], original);
+}
+
+#[test]
+fn cross_turn_line_dedup_does_not_trust_unlinked_responses_output_names() {
+    let shared =
+        "Queue reconciled the latest delivery manifest in the dispatch interval.\r\n".repeat(24);
+    let orphan = json!({"type":"function_call_output","call_id":"server-side","name":"queue","output":format!("orphan\n{shared}")});
+    let call = json!({"type":"function_call","call_id":"local","name":"queue","arguments":"{}"});
+    let result = json!({"type":"function_call_output","call_id":"local","output":format!("local\n{shared}")});
+    let user = json!({"type":"message","role":"user","content":"Check the current deliveries."});
+    for input in [
+        vec![&orphan, &user, &call, &result],
+        vec![&call, &result, &user, &orphan],
+    ] {
+        let wire =
+            json!({"model":"fixture","previous_response_id":"previous","input":input}).to_string();
+        let prepared = native_request(
+            "openai_responses",
+            &wire,
+            json!({"compressors":["cross_turn_dedup"]}),
+        );
+        assert_eq!(prepared["output"], wire);
+    }
+}
+
+fn dedup_chat(first: &str, second: &str) -> String {
+    json!({"model":"fixture","messages":[
+        {"role":"user","content":"Check the inventory."},
+        {"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"queue","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"a","content":first},
+        {"role":"assistant","tool_calls":[{"id":"b","type":"function","function":{"name":"queue","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"b","content":second}
+    ]}).to_string()
+}
+
+#[test]
 fn reversible_provider_numeric_summary_requires_retrieval_and_keeps_exact_wire() {
     let root =
         std::env::temp_dir().join(format!("tokenfold-provider-numeric-{}", std::process::id()));

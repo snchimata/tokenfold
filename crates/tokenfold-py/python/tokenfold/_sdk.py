@@ -88,6 +88,7 @@ class PrepareOptions(RequestOptions, total=False):
 
 class RestoreOptions(TypedDict, total=False):
     query: str | None
+    protocol: Protocol
 
 
 class WrapOptions(_ReceiptOptions, total=False):
@@ -328,7 +329,7 @@ class Tokenfold:
         return result
 
     def restore(self, text_or_ref: str, **options: Unpack[RestoreOptions]) -> str:
-        if options.keys() - {"query"}:
+        if options.keys() - {"query", "protocol"}:
             raise InputError("bad_option", "invalid restore options")
         wire = _wire({"text": text_or_ref, **options})
         return cast(str, _reply(self._client.restore_json(wire))["output"])

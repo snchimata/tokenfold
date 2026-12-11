@@ -11,6 +11,8 @@ use crate::input::InputFormat;
 
 pub(crate) const REDACTION_ID: &str = "secret_redaction";
 pub(crate) const REDACTION_VERSION: &str = "1.0.0";
+#[doc(hidden)]
+pub const CROSS_TURN_DEDUP_ID: &str = "cross_turn_dedup";
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -395,6 +397,7 @@ pub fn validate_compressor_id(id: &str, disable: bool) -> Result<(), String> {
     } else if !matches!(
         id,
         crate::transforms::json_prune::TRANSFORM_ID
+            | CROSS_TURN_DEDUP_ID
             | crate::transforms::json_string_offload::TRANSFORM_ID
             | crate::transforms::json_numeric_summary::ID
             | crate::transforms::record_select::TRANSFORM_ID

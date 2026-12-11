@@ -649,7 +649,7 @@ impl SdkClient {
     }
 
     fn restore_json(&self, py: Python<'_>, wire: String) -> PyResult<String> {
-        py.detach(|| self.0.restore_json(&wire))
+        py.detach(|| tokenfold_adapters::sdk::client_restore_json(&self.0, &wire))
             .map_err(|_| InternalError::new_err("native restore failed"))
     }
 

@@ -432,6 +432,14 @@ impl CompressionPolicy {
                 })
     }
 
+    #[doc(hidden)]
+    pub fn cross_turn_dedup_enabled(&self) -> bool {
+        let id = crate::modes::CROSS_TURN_DEDUP_ID;
+        self.encoding == OutputEncoding::Json
+            && self.enable.iter().any(|value| value == id)
+            && !self.disabled.iter().any(|value| value == id)
+    }
+
     /// Scope the latest user query to provider text results without changing JSON row ranking.
     #[doc(hidden)]
     pub fn for_prose_query(&self, query: &str) -> Option<Self> {
@@ -730,6 +738,7 @@ impl CompressionPolicyBuilder {
                 crate::transforms::json_prune::TRANSFORM_ID,
                 crate::transforms::json_string_offload::TRANSFORM_ID,
                 crate::transforms::json_numeric_summary::ID,
+                crate::modes::CROSS_TURN_DEDUP_ID,
                 crate::transforms::text_select::TRANSFORM_ID,
                 crate::transforms::record_select::TRANSFORM_ID,
                 crate::transforms::search::SELECT_ID,

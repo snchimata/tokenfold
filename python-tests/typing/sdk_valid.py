@@ -8,6 +8,7 @@ assert_type(prepare({"x": 1}).output, str)
 hint: FormatHint = "code:rust"
 assert_type(prepare("fn main() {}", format=hint).output, str)
 assert_type(restore("text"), str)
+assert_type(restore('{"input":[]}', protocol="openai_responses"), str)
 assert_type(detect(b"{}"), str)
 assert_type(count("text", encoding="cl100k_base"), TokenCount)
 

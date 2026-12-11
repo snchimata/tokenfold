@@ -62,7 +62,11 @@ export interface PrepareOptions {
   signal?: AbortSignal;
 }
 export interface RequestOptions extends Omit<PrepareOptions, 'format' | 'query'> { protocol: Protocol }
-export interface RestoreOptions { query?: string | null }
+export interface RestoreOptions {
+  query?: string | null;
+  /** Expand line-block references in a complete serialized provider request. */
+  protocol?: Protocol;
+}
 export interface ClientOptions extends Omit<PrepareOptions, 'signal'> {
   store?: boolean;
   namespace?: string;
@@ -378,11 +382,11 @@ export class Tokenfold {
   }
 
   async restore(textOrRef: string, options: RestoreOptions = {}): Promise<string> {
-    const query = optionObject(options);
-    if (Object.keys(query).some(key => key !== 'query')) {
+    const params = optionObject(options);
+    if (Object.keys(params).some(key => key !== 'query' && key !== 'protocol')) {
       throw new InputError('bad_option', 'invalid restore options');
     }
-    const result = await this.#client.restoreJson(wire({ text: textOrRef, ...query }));
+    const result = await this.#client.restoreJson(wire({ text: textOrRef, ...params }));
     return reply<{ output: string }>(result).output;
   }
 

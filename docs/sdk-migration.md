@@ -152,6 +152,19 @@ The CLI equivalent is `tokenfold compress --format json --fidelity reversible
 --keep-ratio 1 --enable json_numeric_summary --compressors json_numeric_summary
 --retrieval-store <directory>`.
 
+Provider preparation can opt into `compressors: ["cross_turn_dedup"]` to
+reference verbatim line blocks in earlier live tool results in the same request.
+It does not edit the frozen prefix or use a retrieval store. The whole request
+must shrink and expand byte-for-byte before this representation is emitted.
+Restore the complete serialized request with `await client.restore(text, { protocol: "openai_chat" })`
+in Node, `client.restore(text, protocol="openai_chat")` in Python, or
+`tokenfold decode --from openai_chat` in the CLI. Use `openai_responses` or
+`anthropic_messages` for those request formats. An isolated result does not
+contain its referenced source. This explicit provider mode does not use a store
+or a restore query. Re-preparing a request that already contains the references
+leaves its inline sources untouched.
+`TOKENFOLD_SDK_OFF=1` bypasses SDK restore too and returns the supplied text unchanged.
+
 For standalone prose, pass a `query` with reversible fidelity and an authorized
 store. `text_select` ranks intact English and CJK spans and keeps headings,
 fences, and the opening and closing spans. The returned text may be a reversible

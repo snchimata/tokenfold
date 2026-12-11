@@ -15,6 +15,26 @@ from tokenfold.lowlevel import detect
 
 
 class TestSdkFacade(unittest.TestCase):
+    def test_explicit_provider_restore_expands_line_blocks_without_retrieval(self):
+        repeated = "".join(f"Dispatch {i} reconciled the latest inventory manifest.\r\n" for i in range(24))
+        protocol = "openai_chat"
+        body = {"model": "gpt-4o", "messages": []}
+        for key in ("first", "later"):
+            body["messages"].extend([
+                {"role": "assistant", "tool_calls": [{"id": key, "type": "function",
+                    "function": {"name": "inventory", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": key, "content": f"{key}\n{repeated}end {key}"},
+            ])
+        with Tokenfold(query="never matches an ordinary restore") as tf:
+            result = tf.prepare_request(body, protocol=protocol, compressors=["cross_turn_dedup"])
+            framed = json.dumps(result.output, separators=(",", ":"), ensure_ascii=False)
+            self.assertIn("[tf-dedup:v=2:ref=", framed)
+            self.assertEqual(tf.restore(framed, protocol=protocol), json.dumps(body, separators=(",", ":")))
+            self.assertEqual(tokenfold.restore(framed), framed)
+            with self.assertRaises(InputError) as incompatible:
+                tf.restore(framed, protocol=protocol, query="inventory")
+            self.assertEqual(incompatible.exception.code, "bad_option")
+
     def test_protected_unit_skip_is_counted_once_per_request_in_optimize_and_observe(self):
         canary = "ghp_" + "Ab3" * 12
         private = json.dumps({"value": canary})

@@ -173,7 +173,7 @@ enum Command {
         #[arg(long, default_value = "json")]
         receipt_format: ReceiptFormatArg,
     },
-    /// Reverse TOON and self-describing Tokenfold frames.
+    /// Reverse TOON, Tokenfold frames, and line-block references in provider requests.
     Decode {
         #[arg(default_value = "-")]
         input: Input,
@@ -1120,8 +1120,24 @@ fn cmd_decode(
     output: Option<PathBuf>,
     from: DecodeFormatArg,
 ) -> Result<i32, TokenFoldError> {
+    use tokenfold_adapters::AdapterFormat;
+    use tokenfold_core::DecodeFormat;
+
     let bytes = read_input(&input, "encoded input")?;
-    let decoded = tokenfold_core::decode(&bytes, from.to_core())?;
+    let provider = |format| {
+        tokenfold_adapters::dedup::expand_line_blocks(format, &bytes).map_err(|error| {
+            TokenFoldError::InvalidInput(format!("cannot expand provider line blocks: {error:?}"))
+        })
+    };
+    let decoded = match from {
+        DecodeFormatArg::Auto => tokenfold_core::decode(&bytes, DecodeFormat::Auto),
+        DecodeFormatArg::Json => tokenfold_core::decode(&bytes, DecodeFormat::Json),
+        DecodeFormatArg::Toon => tokenfold_core::decode(&bytes, DecodeFormat::Toon),
+        DecodeFormatArg::Text => tokenfold_core::decode(&bytes, DecodeFormat::Text),
+        DecodeFormatArg::OpenAiChat => provider(AdapterFormat::OpenAiChat),
+        DecodeFormatArg::OpenAiResponses => provider(AdapterFormat::OpenAiResponses),
+        DecodeFormatArg::AnthropicMessages => provider(AdapterFormat::AnthropicMessages),
+    }?;
     write_payload(output.as_deref(), &decoded)?;
     Ok(0)
 }

@@ -215,6 +215,22 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
     if policy
         .enable
         .iter()
+        .any(|id| id == crate::modes::CROSS_TURN_DEDUP_ID)
+    {
+        features.push(FeatureStatus::new(
+            crate::modes::CROSS_TURN_DEDUP_ID,
+            "1.0.0",
+            false,
+            if policy.cross_turn_dedup_enabled() {
+                FeatureReason::Explicit
+            } else {
+                FeatureReason::Disabled
+            },
+        ));
+    }
+    if policy
+        .enable
+        .iter()
         .any(|id| id == crate::transforms::json_numeric_summary::ID)
     {
         features.push(FeatureStatus::new(

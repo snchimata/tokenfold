@@ -3265,6 +3265,52 @@ fn golden_native_stanza_runs_decode_automatically_and_disable_as_a_group() {
 }
 
 #[test]
+fn golden_cross_turn_line_dedup_cli_restores_the_provider_wire() {
+    use serde_json::json;
+
+    let repeated = (0..20)
+        .map(|n| {
+            format!("Inventory callback {n} reports dispatch reconciliation has completed.\r\n")
+        })
+        .collect::<String>();
+    let body = json!({"model":"fixture","messages":[
+        {"role":"user","content":"Keep the cache prefix byte-identical."},
+        {"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"queue","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"a","content":format!("first\r\n{repeated}")},
+        {"role":"assistant","tool_calls":[{"id":"b","type":"function","function":{"name":"queue","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"b","content":format!("second\n{repeated}tail")}
+    ]});
+    let original = serde_json::to_vec_pretty(&body).unwrap();
+    let folded = run_stdin(
+        &[
+            "compress",
+            "--format",
+            "openai_json",
+            "--fidelity",
+            "lossless",
+            "--enable",
+            "cross_turn_dedup",
+            "--compressors",
+            "cross_turn_dedup",
+        ],
+        &original,
+    );
+    assert!(
+        folded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&folded.stderr)
+    );
+    assert!(String::from_utf8_lossy(&folded.stdout).contains("[tf-dedup:v=2:ref="));
+    let restored = run_stdin(&["decode", "--from", "openai_chat"], &folded.stdout);
+    assert!(
+        restored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    assert_eq!(restored.stdout, original);
+}
+
+#[test]
 fn golden_sparse_fold_cli_restores_order_and_absent_keys() {
     let rows = (0..18).map(|id| {
         if id % 2 == 0 {

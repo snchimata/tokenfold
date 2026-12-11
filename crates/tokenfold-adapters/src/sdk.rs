@@ -1,15 +1,41 @@
 //! Private entry points shared by both binding crates.
 
 use std::time::Instant;
-use tokenfold_core::fit::{CancellationToken, FitAction};
+use tokenfold_core::{
+    fit::{CancellationToken, FitAction},
+    sdk::{ProviderRestoreError, RestoreProtocol},
+};
 
 use crate::select_runtime::{
     OriginalScoringGroup, OriginalScoringRequest, RuntimeError, ScoreTicket, ScorerDispatcher,
 };
 
-pub use tokenfold_core::sdk::{
-    PrepareSession, SdkCancellation, SdkClient, prepare_json, restore_json,
-};
+pub use tokenfold_core::sdk::{PrepareSession, SdkCancellation, SdkClient, prepare_json};
+
+pub fn restore_json(wire: &str) -> serde_json::Result<String> {
+    tokenfold_core::sdk::restore_json_with_provider(wire, restore_provider)
+}
+
+pub fn client_restore_json(client: &SdkClient, wire: &str) -> serde_json::Result<String> {
+    client.restore_json_with_provider(wire, restore_provider)
+}
+
+fn restore_provider(protocol: RestoreProtocol, text: &str) -> Result<String, ProviderRestoreError> {
+    use crate::{
+        AdapterFormat,
+        dedup::{BlockError, expand_line_blocks},
+    };
+    let format = match protocol {
+        RestoreProtocol::OpenAiChat => AdapterFormat::OpenAiChat,
+        RestoreProtocol::OpenAiResponses => AdapterFormat::OpenAiResponses,
+        RestoreProtocol::AnthropicMessages => AdapterFormat::AnthropicMessages,
+    };
+    let expanded = expand_line_blocks(format, text.as_bytes()).map_err(|error| match error {
+        BlockError::OverLimit => ProviderRestoreError::TooLarge,
+        BlockError::InvalidFrame | BlockError::Deadline => ProviderRestoreError::BadOption,
+    })?;
+    String::from_utf8(expanded).map_err(|_| ProviderRestoreError::BadOption)
+}
 
 pub fn prepare_request_json(wire: &str) -> serde_json::Result<String> {
     tokenfold_core::sdk::prepare_provider_json(wire, crate::observation::prepare_sdk_request)

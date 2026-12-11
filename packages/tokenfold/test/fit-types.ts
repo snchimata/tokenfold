@@ -15,6 +15,7 @@ const precise: Promise<Decision<typeof request>> = client.prepareRequest(request
   policy: { compressSystem: true, minUnitTokens: 20, reserveOutputTokens: 4096 },
 });
 const restored: Promise<string> = restore('text');
+const providerRestored: Promise<string> = restore('{"input":[]}', { protocol: 'openai_responses' });
 const label: string = detect(Uint8Array.of(0, 255));
 const tokens: Promise<TokenCount> = count('text', { encoding: 'cl100k_base' });
 declare const receipt: CompressionReport;

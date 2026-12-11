@@ -26,6 +26,10 @@ mod wrapper;
 pub use client::{SdkCancellation, SdkClient};
 #[doc(hidden)]
 pub use restore::MAX_RESTORE_BYTES;
+#[doc(hidden)]
+pub use restore::{
+    ProviderRestore, ProviderRestoreError, RestoreProtocol, restore_json_with_provider,
+};
 pub use restore::{RestoreClient, restore_json};
 pub use stepped::PrepareSession;
 
@@ -395,6 +399,7 @@ fn prepare_policy(
                     | crate::transforms::mixed::ID
                     | crate::transforms::scalar_array::ID
                     | crate::transforms::json_numeric_summary::ID
+                    | crate::modes::CROSS_TURN_DEDUP_ID
             ) || (id.as_str() != crate::transforms::search::TRANSFORM_ID
                 && crate::modes::is_native_fold_id(id))
         }) {

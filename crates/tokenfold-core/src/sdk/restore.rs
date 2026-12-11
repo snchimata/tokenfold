@@ -12,12 +12,34 @@ use crate::transforms::{json_dict, json_fold, log_fold};
 // Bound compressed input, cumulative store reads, and each representation on restore.
 pub const MAX_RESTORE_BYTES: usize = 8 * 1024 * 1024;
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[doc(hidden)]
+pub enum RestoreProtocol {
+    #[serde(rename = "openai_chat")]
+    OpenAiChat,
+    #[serde(rename = "openai_responses")]
+    OpenAiResponses,
+    AnthropicMessages,
+}
+
+#[doc(hidden)]
+pub enum ProviderRestoreError {
+    BadOption,
+    TooLarge,
+}
+
+#[doc(hidden)]
+pub type ProviderRestore = fn(RestoreProtocol, &str) -> Result<String, ProviderRestoreError>;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Call {
     text: String,
     store: Option<StoreOptions>,
     query: Option<String>,
+    #[serde(default, deserialize_with = "super::present")]
+    protocol: Option<RestoreProtocol>,
 }
 
 #[derive(Deserialize)]
@@ -52,7 +74,16 @@ pub(super) struct Restored {
 
 /// Restore native SDK text or resolve a marker in an explicitly enabled local store.
 pub fn restore_json(wire: &str) -> serde_json::Result<String> {
-    restore_with_activity(wire, None)
+    restore_with_activity(wire, None, None)
+}
+
+/// Decode an explicitly selected provider transcript without using retrieval state.
+#[doc(hidden)]
+pub fn restore_json_with_provider(
+    wire: &str,
+    provider: ProviderRestore,
+) -> serde_json::Result<String> {
+    restore_with_activity(wire, None, Some(provider))
 }
 
 /// Independent retrieval accounting for a native SDK client.
@@ -68,7 +99,7 @@ pub(super) struct RetrievalSnapshot {
 
 impl RestoreClient {
     pub fn restore_json(&self, wire: &str) -> serde_json::Result<String> {
-        restore_with_activity(wire, Some(&self.0))
+        restore_with_activity(wire, Some(&self.0), None)
     }
 
     pub fn stats_json(&self) -> serde_json::Result<String> {
@@ -88,37 +119,58 @@ impl RestoreClient {
         &self,
         call: Call,
         store: Option<&ClientStore>,
+        provider: Option<ProviderRestore>,
     ) -> Result<Restored, Code> {
-        restore(call, Some(&self.0), store)
+        restore(call, Some(&self.0), store, provider)
     }
 }
 
 fn restore_with_activity(
     wire: &str,
     activity: Option<&RetrievalActivity>,
+    provider: Option<ProviderRestore>,
 ) -> serde_json::Result<String> {
     serialize_reply(
         serde_json::from_str(wire)
             .map_err(|_| ErrorData::new(Code::BadOption))
-            .and_then(|call| restore(call, activity, None).map_err(ErrorData::new)),
+            .and_then(|call| restore(call, activity, None, provider).map_err(ErrorData::new)),
     )
 }
 
 fn restore(
-    Call { text, store, query }: Call,
+    Call {
+        text,
+        store,
+        query,
+        protocol,
+    }: Call,
     activity: Option<&RetrievalActivity>,
     bound: Option<&ClientStore>,
+    provider: Option<ProviderRestore>,
 ) -> Result<Restored, Code> {
     let record = |event| {
         if let Some(activity) = activity {
             activity.record(event);
         }
     };
+    if protocol.is_some() && (provider.is_none() || query.is_some() || store.is_some()) {
+        return Err(Code::BadOption);
+    }
     if effective_mode(SupportMode::Optimize).1 {
         return Ok(Restored { output: text });
     }
     if text.len() > MAX_RESTORE_BYTES {
         return Err(Code::TooLarge);
+    }
+    if let (Some(protocol), Some(provider)) = (protocol, provider) {
+        let output = provider(protocol, &text).map_err(|error| match error {
+            ProviderRestoreError::BadOption => Code::BadOption,
+            ProviderRestoreError::TooLarge => Code::TooLarge,
+        })?;
+        if output.len() > MAX_RESTORE_BYTES {
+            return Err(Code::TooLarge);
+        }
+        return Ok(Restored { output });
     }
     let query = query
         .as_deref()

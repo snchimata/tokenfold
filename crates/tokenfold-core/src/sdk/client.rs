@@ -398,9 +398,26 @@ impl SdkClient {
     }
 
     pub fn restore_json(&self, wire: &str) -> serde_json::Result<String> {
+        self.restore_json_inner(wire, None)
+    }
+
+    #[doc(hidden)]
+    pub fn restore_json_with_provider(
+        &self,
+        wire: &str,
+        provider: restore::ProviderRestore,
+    ) -> serde_json::Result<String> {
+        self.restore_json_inner(wire, Some(provider))
+    }
+
+    fn restore_json_inner(
+        &self,
+        wire: &str,
+        provider: Option<restore::ProviderRestore>,
+    ) -> serde_json::Result<String> {
         serialize_reply(self.decode(wire, CallKind::Restore).and_then(|call| {
             self.restore
-                .restore_scoped(call, self.store.as_ref())
+                .restore_scoped(call, self.store.as_ref(), provider)
                 .map_err(ErrorData::new)
         }))
     }
@@ -438,7 +455,9 @@ impl SdkClient {
             return Err(bad());
         }
         if matches!(kind, CallKind::Restore) {
-            if let Some(query) = self.defaults.get("query") {
+            if !root.contains_key("protocol")
+                && let Some(query) = self.defaults.get("query")
+            {
                 root.entry("query").or_insert_with(|| query.clone());
             }
         } else {

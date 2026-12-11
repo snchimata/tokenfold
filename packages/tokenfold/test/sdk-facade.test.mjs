@@ -10,6 +10,34 @@ import * as sdk from '../dist/sdk.js';
 import { native } from '../dist/native.js';
 import { InputError, Tokenfold, UnavailableError, prepare } from '../dist/sdk.js';
 
+test('explicit provider restore expands line blocks without using the retrieval store', async () => {
+  const repeated = Array.from({length: 24}, (_, i) => `Dispatch ${i} reconciled the latest inventory manifest.\r\n`).join('');
+  const protocol = 'openai_chat';
+  const body = {model:'gpt-4o', messages: ['first', 'later'].flatMap(id => [
+    {role:'assistant', tool_calls:[{id, type:'function', function:{name:'inventory', arguments:'{}'}}]},
+    {role:'tool', tool_call_id:id, content:`${id}\n${repeated}end ${id}`},
+  ])};
+  const tf = new Tokenfold({query:'never matches an ordinary restore'});
+  try {
+    const d = await tf.prepareRequest(body, {protocol, compressors:['cross_turn_dedup']});
+    const framed = JSON.stringify(d.output);
+    assert.ok(framed.includes('[tf-dedup:v=2:ref='));
+    assert.equal(await tf.restore(framed, {protocol}), JSON.stringify(body));
+    assert.equal(await sdk.restore(framed), framed);
+    assert.deepEqual(tf.stats().retrieval, {hit:0, miss:0, expired:0});
+    await assert.rejects(tf.restore(framed, {protocol, query:'inventory'}), {code:'bad_option'});
+    await assert.rejects(tf.restore(framed, {protocol:'unsupported'}), {code:'bad_option'});
+    const priorOff = process.env.TOKENFOLD_SDK_OFF;
+    try {
+      process.env.TOKENFOLD_SDK_OFF = '1';
+      assert.equal(await tf.restore(framed, {protocol}), framed);
+    } finally {
+      if (priorOff === undefined) delete process.env.TOKENFOLD_SDK_OFF;
+      else process.env.TOKENFOLD_SDK_OFF = priorOff;
+    }
+  } finally { tf.close(); }
+});
+
 test('SDK counts a protected tool skip even when an independent result compresses', async () => {
   const canary = 'ghp_' + 'Ab3'.repeat(12);
   const store = mkdtempSync(join(tmpdir(), 'tokenfold-sdk-protected-stats-'));
@@ -898,6 +926,8 @@ test('retrieval is opt-in and counts parallel lookup outcomes', async () => {
     const index = marked.findIndex(row => '$tf_ref' in row);
     assert.notEqual(index, -1);
     const reference = JSON.stringify(marked[index].$tf_ref);
+    await assert.rejects(tf.restore(reference, { protocol: null }), { code: 'bad_option' });
+    assert.deepEqual(tf.stats().retrieval, { hit: 0, miss: 0, expired: 0 });
     assert.deepEqual(JSON.parse(await tf.restore(reference, { query: 'record' })), rows[index]);
     await assert.rejects(tf.restore(reference, { query: 'nonmatching' }), { name: 'MissingError', code: 'not_found' });
     assert.deepEqual(tf.stats().retrieval, { hit: 1, miss: 1, expired: 0 });

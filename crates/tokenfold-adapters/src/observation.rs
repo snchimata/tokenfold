@@ -70,6 +70,7 @@ use crate::tools::{
 };
 use crate::{AdapterFormat, verify_shape_parity_until};
 
+pub(crate) mod block_dedup;
 mod provider;
 mod roles;
 mod wire;
@@ -1769,8 +1770,22 @@ fn observe_since(
         .as_ref()
         .and_then(|sdk| sdk.pruning)
         .is_some_and(CompressionPolicy::diff_selection_enabled);
+    let allow_block_dedup = compression.cross_turn_dedup_enabled()
+        && matches!(
+            format,
+            AdapterFormat::OpenAiChat
+                | AdapterFormat::OpenAiResponses
+                | AdapterFormat::AnthropicMessages
+        );
+    let ordinary = allow_block_dedup.then(|| {
+        let mut ordinary = compression.clone();
+        ordinary
+            .disabled
+            .push(tokenfold_core::modes::CROSS_TURN_DEDUP_ID.into());
+        ordinary
+    });
     let selection = roles::Selection {
-        compression,
+        compression: ordinary.as_ref().unwrap_or(compression),
         observation: policy,
         skip: &skip,
         expired: &expired,
@@ -1781,8 +1796,17 @@ fn observe_since(
     let Ok(raw_wire) = std::str::from_utf8(payload) else {
         return Ok(keep(Disposition::NotAChatRequest));
     };
-    let mut chat_raw = None;
-    let mut eligible = match format {
+    // A frame depends on verbatim earlier units even if the next request uses different options.
+    if block_dedup::has_frames(format, raw_wire, &baseline, &expired) {
+        return Ok(keep(if expired() {
+            Disposition::Deadline
+        } else {
+            Disposition::KeptBaseline {
+                reason: "existing line-block references require inline sources".into(),
+            }
+        }));
+    }
+    let chat_raw = match format {
         AdapterFormat::OpenAiResponses => {
             if !baseline["input"].is_array()
                 && !(role_units
@@ -1791,15 +1815,13 @@ fn observe_since(
             {
                 return Ok(keep(Disposition::NotAChatRequest));
             }
-            provider::responses_units(&baseline, raw_wire, &selection, guard_numbers)
+            None
         }
-        AdapterFormat::GeminiGenerateContent => {
-            provider::gemini_units(&baseline, raw_wire, &selection)
-        }
+        AdapterFormat::GeminiGenerateContent => None,
         _ => {
-            let Some(messages) = baseline.get("messages").and_then(Value::as_array) else {
+            if !baseline["messages"].is_array() {
                 return Ok(keep(Disposition::NotAChatRequest));
-            };
+            }
             let Some(raw) = RawChat::read(raw_wire, &expired) else {
                 return Ok(keep(if expired() {
                     Disposition::Deadline
@@ -1809,16 +1831,31 @@ fn observe_since(
                     }
                 }));
             };
-            let units = if format == AdapterFormat::AnthropicMessages {
-                anthropic_eligible_results(messages, &raw, &selection, guard_numbers)
+            Some(raw)
+        }
+    };
+    let select_tools = |selection: &roles::Selection<'_>| match format {
+        AdapterFormat::OpenAiResponses => {
+            provider::responses_units(&baseline, raw_wire, selection, guard_numbers)
+        }
+        AdapterFormat::GeminiGenerateContent => {
+            provider::gemini_units(&baseline, raw_wire, selection)
+        }
+        _ => {
+            let messages = baseline["messages"]
+                .as_array()
+                .expect("validated message array");
+            let raw = chat_raw.as_ref().expect("validated message wire");
+            if format == AdapterFormat::AnthropicMessages {
+                anthropic_eligible_results(messages, raw, selection, guard_numbers)
             } else {
                 eligible_results(
                     messages,
-                    &raw,
+                    raw,
                     frozen,
                     ChatEligibility {
                         policy,
-                        compression,
+                        compression: selection.compression,
                         committed: &committed,
                         below_minimum: &below_minimum,
                         expired: &expired,
@@ -1827,11 +1864,10 @@ fn observe_since(
                         allow_tool_diffs,
                     },
                 )
-            };
-            chat_raw = Some(raw);
-            units
+            }
         }
     };
+    let mut eligible = select_tools(&selection);
     let mut tool_count = eligible.len();
     if role_units {
         match format {
@@ -1849,13 +1885,22 @@ fn observe_since(
         }
         eligible.sort_unstable_by_key(|unit| unit.wire.as_ptr() as usize);
     }
+    // Extra plain-text units are eligible only for C29, never for ordinary fallback.
+    let dedup_eligible = if allow_block_dedup && !expired() {
+        select_tools(&roles::Selection {
+            compression,
+            ..selection
+        })
+    } else {
+        Vec::new()
+    };
     if expired() {
         return Ok(keep(Disposition::Deadline));
     }
     if ledger_unavailable.get() {
         return Ok(unverified_session());
     }
-    if eligible.is_empty() {
+    if eligible.is_empty() && dedup_eligible.is_empty() {
         return Ok(keep(Disposition::NoEligibleResult));
     }
     if target_already_met && let (Some(pin), Some((ledger, Some(id)))) = (pin, session) {
@@ -1863,6 +1908,7 @@ fn observe_since(
         // must not make them eligible to change.
         let unchanged: Vec<_> = eligible
             .iter()
+            .chain(&dedup_eligible)
             .map(|unit| unit.content.to_owned())
             .collect();
         let headroom = |margin| deadline_elapsed_with_headroom(compression, start, margin);
@@ -1919,22 +1965,56 @@ fn observe_since(
         let domain = recompression_domain(&lossless, &scope, estimator)?;
         Some((&ledger.recompression_cache, domain))
     });
-    let mut candidate = build_candidate(
+    let mut dedup_counts = None;
+    let mut candidate = if let Some(plan) = block_dedup::compact_selected(
         format,
         payload,
-        &eligible,
-        (&lossless, role_policy.as_ref()),
-        start,
-        expired,
-        (
-            estimator,
-            receipts,
-            sdk.as_deref_mut(),
-            recompression
-                .as_ref()
-                .map(|(cache, domain)| (*cache, domain.as_str())),
-        ),
-    );
+        &baseline,
+        &dedup_eligible,
+        compression,
+        &expired,
+    ) && let Some(before) = before_with_target
+        .or(known_baseline.map(|(_, tokens)| tokens))
+        .or_else(|| count(payload))
+        && let Some(after) = count(&plan.candidate.bytes)
+        && after < before
+        && (!compression.require_target || envelope_target.is_none_or(|target| after <= target))
+    {
+        for (unit, span, elapsed) in &plan.edits {
+            if receipts
+                .record(
+                    &dedup_eligible[*unit],
+                    &plan.candidate.bytes[span.clone()],
+                    &Ok(UnitEdit::Lossless("line_block_roundtrip")),
+                    *elapsed,
+                    count,
+                )
+                .is_none()
+            {
+                return Ok(uncounted());
+            }
+        }
+        tool_count = plan.edits.len();
+        dedup_counts = Some((before, after));
+        Ok(plan.candidate)
+    } else {
+        build_candidate(
+            format,
+            payload,
+            &eligible,
+            (&lossless, role_policy.as_ref()),
+            start,
+            expired,
+            (
+                estimator,
+                receipts,
+                sdk.as_deref_mut(),
+                recompression
+                    .as_ref()
+                    .map(|(cache, domain)| (*cache, domain.as_str())),
+            ),
+        )
+    };
     // Preserve tool-batch atomicity without suppressing independent, opted-in
     // role text when a tool candidate loses. Reuse the same deadline.
     if role_policy.is_some()
@@ -1976,13 +2056,18 @@ fn observe_since(
                     ),
                 }));
             }
-            let Some(before) = before_with_target
+            let Some(before) = dedup_counts
+                .map(|(before, _)| before)
+                .or(before_with_target)
                 .or(known_baseline.map(|(_, tokens)| tokens))
                 .or_else(|| count(payload))
             else {
                 return Ok(uncounted());
             };
-            let Some(after) = count(&candidate_bytes) else {
+            let Some(after) = dedup_counts
+                .map(|(_, after)| after)
+                .or_else(|| count(&candidate_bytes))
+            else {
                 return Ok(uncounted());
             };
             let require_savings = model.is_some() || known_baseline.is_some();
@@ -2152,7 +2237,9 @@ fn protects_file_read(
     compression: &CompressionPolicy,
     expired: &dyn Fn() -> bool,
 ) -> bool {
-    if !compression.protect_reads || compression.pruning.is_none() {
+    if !compression.protect_reads
+        || (compression.pruning.is_none() && !compression.cross_turn_dedup_enabled())
+    {
         return false;
     }
     let Some(name) = tool else { return false };
@@ -2303,6 +2390,7 @@ fn eligible_results<'a>(
                         true,
                         allow_tool_diffs,
                         compression.mixed_sections_enabled(),
+                        compression.cross_turn_dedup_enabled(),
                     ) else {
                         continue;
                     };
@@ -2454,6 +2542,7 @@ fn anthropic_group<'a>(
                 selection.allow_tool_logs,
                 selection.allow_tool_diffs,
                 selection.compression.mixed_sections_enabled(),
+                selection.compression.cross_turn_dedup_enabled(),
             )?;
             let wire = match part {
                 Some(index) => parts.get(index)?.text?,
@@ -2706,13 +2795,18 @@ fn tool_result_format(
     allow_tool_logs: bool,
     allow_tool_diffs: bool,
     allow_mixed: bool,
+    allow_block_dedup: bool,
 ) -> Option<InputFormat> {
     use tokenfold_core::router::{self, ContentKind};
 
     if is_eligible_result(content, policy, expired, guard_numbers) {
         return Some(InputFormat::Json);
     }
-    if !(allow_tool_prose || allow_tool_logs || allow_tool_diffs || allow_mixed)
+    if !(allow_tool_prose
+        || allow_tool_logs
+        || allow_tool_diffs
+        || allow_mixed
+        || allow_block_dedup)
         || content.len() < policy.min_content_tokens
         || expired()
     {
@@ -2751,6 +2845,16 @@ fn tool_result_format(
                     content.as_bytes().trim_ascii_start().first(),
                     Some(b'{' | b'[')
                 ) =>
+        {
+            Some(InputFormat::PlainText)
+        }
+        _ if allow_block_dedup
+            && content.as_bytes().contains(&b'\n')
+            && !matches!(kind, ContentKind::GitStatus)
+            && !matches!(
+                content.as_bytes().trim_ascii_start().first(),
+                Some(b'{' | b'[')
+            ) =>
         {
             Some(InputFormat::PlainText)
         }
