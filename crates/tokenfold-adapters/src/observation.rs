@@ -50,7 +50,8 @@ use std::time::{Duration, Instant};
 use tokenfold_core::codec::{DecodeFormat, OutputEncoding};
 use tokenfold_core::models::{self, ModelProvider};
 use tokenfold_core::pipeline;
-use tokenfold_core::report::{BypassReport, CompressionReport, UnitReport};
+use tokenfold_core::provider_media;
+use tokenfold_core::report::{BypassReport, CompressionReport, PassthroughMedia, UnitReport};
 use tokenfold_core::retrieval_store::hex_sha256;
 use tokenfold_core::safety::{parse_unambiguous_json, parse_unambiguous_json_checked};
 use tokenfold_core::token_estimator::{self, ByteHeuristicEstimator, TokenEstimator};
@@ -1099,6 +1100,18 @@ enum ProviderPreparationKind<'a> {
     Forwarding(ForwardingScope<'a>),
 }
 
+fn provider_audio_passthrough(
+    wire: &Value,
+    format: AdapterFormat,
+    model_format: InputFormat,
+) -> Vec<PassthroughMedia> {
+    match format {
+        AdapterFormat::OpenAiChat => provider_media::openai_audio_passthrough(wire, false),
+        AdapterFormat::OpenAiResponses => provider_media::openai_audio_passthrough(wire, true),
+        _ => provider_media::audio_passthrough(wire, model_format),
+    }
+}
+
 fn prepare_provider_request(
     protocol: &str,
     payload: &[u8],
@@ -1191,7 +1204,7 @@ fn prepare_provider_request(
     if !valid {
         return Err(ProviderError::NotJson);
     }
-    let passthrough = tokenfold_core::provider_media::audio_passthrough(&wire, model_format);
+    let passthrough = provider_audio_passthrough(&wire, format, model_format);
     let unavailable = |reason, reserve_target| ProviderPreparation {
         passthrough: passthrough.clone(),
         ..unavailable(reason, reserve_target)
@@ -1662,8 +1675,7 @@ fn observe_since(
         _ => InputFormat::Json,
     };
     if known_baseline.is_none() && receipts.route.is_some() {
-        receipts.passthrough =
-            tokenfold_core::provider_media::audio_passthrough(&baseline, model_format);
+        receipts.passthrough = provider_audio_passthrough(&baseline, format, model_format);
     }
     let model = if let Some(name) = gemini_model {
         models::model_for_id(ModelProvider::Gemini, name)?

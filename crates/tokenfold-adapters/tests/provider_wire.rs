@@ -1038,6 +1038,51 @@ fn audio_passthrough_is_reported_without_claiming_exact_provider_tokens() {
 }
 
 #[test]
+fn responses_audio_uses_the_selected_route_instead_of_an_unrelated_messages_array() {
+    let wire = r#"{"model":"gpt-4o","messages":[],"input":[
+        {"type":"message","role":"user","content":[
+            { "type":"input_audio", "input_audio":{"data":"QQ\u003d\u003d","format":"wav"} }
+        ]}
+    ]}"#;
+    let passthrough = json!([{
+        "kind":"audio",
+        "path":"/input/0/content/0",
+        "token_count":{"basis":"unavailable","tokens":null}
+    }]);
+    let reply = native_request("openai_responses", wire, json!({}));
+    assert_eq!(reply["output"], wire);
+    assert_eq!(reply["receipt"]["passthrough"], passthrough);
+    assert_eq!(reply["exact"], false);
+
+    let hard = native_request(
+        "openai_responses",
+        wire,
+        json!({"target_tokens":4000,"require_target":true}),
+    );
+    assert_eq!(hard["error"]["code"], "unknown");
+    assert_eq!(hard["error"]["receipt"]["passthrough"], passthrough);
+    assert!(hard.get("output").is_none());
+
+    let forwarded = compress_observations_with_receipts(
+        AdapterFormat::OpenAiResponses,
+        wire.as_bytes(),
+        &enabled(),
+        &lossless(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(forwarded.outcome.bytes, wire.as_bytes());
+    assert_eq!(
+        serde_json::to_value(forwarded.passthrough).unwrap(),
+        passthrough
+    );
+
+    let chat = native_request("openai_chat", wire, json!({}));
+    assert_eq!(chat["output"], wire);
+    assert!(chat["receipt"].get("passthrough").is_none());
+}
+
+#[test]
 fn gemini_receipt_lists_audio_parts_but_not_images_or_tool_payloads() {
     let wire = r#"{"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"audio/wav","data":"AQID"}},{"fileData":{"mimeType":"audio/mpeg","fileUri":"gs://fixture/opaque"}},{"inlineData":{"mimeType":"image/png","data":"ignored"}},{"functionResponse":{"name":"fake","response":{"type":"audio"}}}]}]}"#;
     let reply = native_request("gemini_generate", wire, json!({}));

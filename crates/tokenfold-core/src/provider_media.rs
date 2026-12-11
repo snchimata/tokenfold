@@ -5,6 +5,23 @@ use serde_json::Value;
 use crate::{InputFormat, fit::TokenCount, report::PassthroughMedia};
 
 pub fn audio_passthrough(body: &Value, format: InputFormat) -> Vec<PassthroughMedia> {
+    let key = match format {
+        InputFormat::Json => "contents",
+        InputFormat::AnthropicJson => "messages",
+        InputFormat::OpenAiJson if body["messages"].is_array() => "messages",
+        InputFormat::OpenAiJson => "input",
+        _ => return Vec::new(),
+    };
+    audio_passthrough_in(body, format, key)
+}
+
+/// Use the known OpenAI protocol rather than inferring it from other envelope fields.
+pub fn openai_audio_passthrough(body: &Value, responses: bool) -> Vec<PassthroughMedia> {
+    let key = if responses { "input" } else { "messages" };
+    audio_passthrough_in(body, InputFormat::OpenAiJson, key)
+}
+
+fn audio_passthrough_in(body: &Value, format: InputFormat, key: &str) -> Vec<PassthroughMedia> {
     let mut audio = Vec::new();
     let mut record = |path| {
         audio.push(PassthroughMedia {
@@ -15,7 +32,7 @@ pub fn audio_passthrough(body: &Value, format: InputFormat) -> Vec<PassthroughMe
     };
     if format == InputFormat::Json {
         // Gemini REST supports both inline audio and file references. Do not read either.
-        for (index, turn) in array(&body["contents"]).iter().enumerate() {
+        for (index, turn) in array(&body[key]).iter().enumerate() {
             for (part_index, part) in array(&turn["parts"]).iter().enumerate() {
                 if ["inlineData", "fileData", "inline_data", "file_data"]
                     .iter()
@@ -35,12 +52,6 @@ pub fn audio_passthrough(body: &Value, format: InputFormat) -> Vec<PassthroughMe
         }
         return audio;
     }
-    let key = match format {
-        InputFormat::AnthropicJson => "messages",
-        InputFormat::OpenAiJson if body["messages"].is_array() => "messages",
-        InputFormat::OpenAiJson => "input",
-        _ => return audio,
-    };
     for (index, item) in array(&body[key]).iter().enumerate() {
         if format == InputFormat::OpenAiJson
             && key == "messages"
