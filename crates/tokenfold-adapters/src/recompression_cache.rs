@@ -33,7 +33,14 @@ struct Snapshot {
 #[derive(Debug)]
 struct Disk {
     path: PathBuf,
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for Disk {
+    fn drop(&mut self) {
+        // Closing alone may keep the lock live while a forked child has a descriptor.
+        let _ = self.lock.unlock();
+    }
 }
 
 #[derive(Debug)]
@@ -71,8 +78,11 @@ impl RecompressionCache {
             .write(true)
             .open(directory.join("recompression-v1.lock"))?;
         lock.try_lock().map_err(std::io::Error::other)?;
-        let path = directory.join("recompression-v1.json");
-        match File::open(&path) {
+        let disk = Disk {
+            path: directory.join("recompression-v1.json"),
+            lock,
+        };
+        match File::open(&disk.path) {
             Ok(file) => {
                 let mut bytes = Vec::new();
                 file.take(MAX_SNAPSHOT_BYTES + 1).read_to_end(&mut bytes)?;
@@ -102,7 +112,7 @@ impl RecompressionCache {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
             Err(error) => return Err(error),
         }
-        self.disk = Some(Disk { path, _lock: lock });
+        self.disk = Some(disk);
         Ok(self)
     }
 
@@ -256,8 +266,13 @@ mod tests {
             false,
         );
         assert!(cache.get(&key(2)).is_some());
+        // Model the open-file description still being held between fork and exec.
+        #[cfg(unix)]
+        let inherited = cache.disk.as_ref().unwrap().lock.try_clone().unwrap();
         drop(cache);
         let cache = open().unwrap();
+        #[cfg(unix)]
+        drop(inherited);
         assert_eq!(cache.get(&key(1)).as_deref(), Some("retained"));
         assert!(cache.get(&key(2)).is_none());
         drop(cache);
