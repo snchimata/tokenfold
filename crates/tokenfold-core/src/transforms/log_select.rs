@@ -7,11 +7,12 @@ use crate::transforms::text_select::{
 };
 
 use super::signals::{
-    LogSignal, diagnostic_continuation, framework_diagnostic, log_signal, pytest_detail,
+    LogSignal, PYTHON_TRACEBACK_HEADER, diagnostic_continuation, framework_diagnostic, log_signal,
+    pytest_detail, python_trace_tail,
 };
 
 pub(crate) const TRANSFORM_ID: &str = "log_select";
-pub(crate) const TRANSFORM_VERSION: &str = "1.2.0";
+pub(crate) const TRANSFORM_VERSION: &str = "1.3.0";
 
 fn log_identity(line: &str) -> bool {
     line.strip_prefix("Cargo build session: cb-")
@@ -74,6 +75,7 @@ pub(crate) fn select_spans(
     let limit = max_items.unwrap_or(usize::MAX);
     let mut available = limit;
     let mut in_diagnostic = false;
+    let mut in_python_trace = false;
     let mut lines = text.split_inclusive('\n').peekable();
     while let Some(line) = lines.next() {
         if expired() {
@@ -82,27 +84,33 @@ pub(crate) fn select_spans(
         let signal = log_signal(line);
         let trimmed = line.trim();
         let identity = whole_build_log && log_identity(trimmed);
-        let keep = match signal {
-            LogSignal::Diagnostic | LogSignal::TraceStart | LogSignal::Summary => true,
-            LogSignal::Other => {
-                identity
-                    || whole_build_log
-                        && (framework_diagnostic(trimmed)
-                            || trimmed.starts_with(">  ")
-                                && lines
-                                    .peek()
-                                    .is_some_and(|next| pytest_detail(next).is_some()))
-                    || in_diagnostic
-                        && (whole_build_log && pytest_detail(line).is_some()
-                            || diagnostic_continuation(line)
-                                && !(whole_build_log && cargo_progress(trimmed))
-                            || trimmed.is_empty()
-                                && lines.peek().is_some_and(|next| {
-                                    diagnostic_continuation(next)
-                                        || log_signal(next) == LogSignal::TraceStart
-                                }))
-            }
-        };
+        let continuation = (in_diagnostic || in_python_trace) && diagnostic_continuation(line);
+        let trace_tail = in_python_trace && !continuation && python_trace_tail(trimmed);
+        let keep = trace_tail
+            || match signal {
+                LogSignal::Diagnostic | LogSignal::TraceStart | LogSignal::Summary => true,
+                LogSignal::Other => {
+                    identity
+                        || whole_build_log
+                            && (framework_diagnostic(trimmed)
+                                || trimmed.starts_with(">  ")
+                                    && lines
+                                        .peek()
+                                        .is_some_and(|next| pytest_detail(next).is_some()))
+                        || in_diagnostic
+                            && (whole_build_log && pytest_detail(line).is_some()
+                                || continuation && !(whole_build_log && cargo_progress(trimmed))
+                                || trimmed.is_empty()
+                                    && lines.peek().is_some_and(|next| {
+                                        diagnostic_continuation(next)
+                                            || log_signal(next) == LogSignal::TraceStart
+                                    }))
+                }
+            };
+        in_python_trace = whole_build_log
+            && (signal == LogSignal::TraceStart
+                && super::logs::strip_timestamp(trimmed).starts_with(PYTHON_TRACEBACK_HEADER)
+                || in_python_trace && !trace_tail && (continuation || trimmed.is_empty()));
         in_diagnostic = keep && !identity && signal != LogSignal::Summary;
         if keep {
             remaining = remaining.checked_sub(line.len())?;
@@ -335,14 +343,14 @@ mod tests {
             "  File \"inventory.py\", line 41, in reserve\r\n",
             "    Compiling = ledger.fetch(batch)\r\n",
             "                ^^^^^^^^^^^^^^^^^^^\r\n",
-            "OSError: inventory ledger unavailable\r\n",
+            "app.errors.ConfigurationError: inventory ledger unavailable\r\n",
             "\r\n",
             "During handling of the above exception, another exception occurred:\r\n",
             "\r\n",
             "Traceback (most recent call last):\r\n",
             "  File \"tests/test_inventory.py\", line 83, in test_reserve_batch\r\n",
             "    reserve(batch)\r\n",
-            "RuntimeError: failed to reserve batch 4821\r\n",
+            "KeyboardInterrupt\r\n",
         );
         let mut input = String::from(
             "============================= test session starts ==============================\r\n",
@@ -360,7 +368,9 @@ mod tests {
         };
         append_filler(&mut input, 1..66);
         input.push_str(traceback);
-        append_filler(&mut input, 66 + traceback.lines().count()..999);
+        let progress = "worker.progress.ConfigurationError: archived test metadata";
+        writeln!(input, "{progress}\r").unwrap();
+        append_filler(&mut input, 67 + traceback.lines().count()..999);
         input.push_str("================== 1 failed, 987 passed in 42.37s ==================\r\n");
         assert_eq!(input.lines().count(), 1000);
         assert_eq!(input.lines().nth(66), traceback.lines().next());
@@ -380,6 +390,15 @@ mod tests {
                 .filter_map(serde_json::Value::as_str)
                 .any(|kept| kept.contains(traceback)),
             "the entire chained traceback, including both blank separators, must stay inline"
+        );
+        assert!(
+            frame[TEXT_FRAME_KEY]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .all(|kept| !kept.contains(progress)),
+            "dotted progress after a traceback is not part of the traceback"
         );
 
         assert_wire_savings_and_restore(&input, &plan);

@@ -1,5 +1,7 @@
 //! Diagnostic signals shared by text compressors.
 
+pub(super) const PYTHON_TRACEBACK_HEADER: &str = "Traceback (most recent call last):";
+
 pub(super) fn is_error_word(word: &str) -> bool {
     ["error", "fatal", "panic"]
         .iter()
@@ -37,6 +39,30 @@ fn exception_kind(kind: &str) -> bool {
         && (kind.ends_with("Error") || kind.ends_with("Exception"))
 }
 
+pub(super) fn python_trace_tail(line: &str) -> bool {
+    let kind = line.split_once(':').map_or(line, |(kind, _)| kind);
+    exception_kind(kind)
+        || matches!(
+            kind,
+            "KeyboardInterrupt"
+                | "SystemExit"
+                | "GeneratorExit"
+                | "StopIteration"
+                | "StopAsyncIteration"
+        )
+        || kind.rsplit_once('.').is_some_and(|(module, name)| {
+            exception_kind(name)
+                && module.split('.').all(|part| {
+                    part.as_bytes()
+                        .first()
+                        .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+                        && part
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                })
+        })
+}
+
 pub(super) fn framework_diagnostic(line: &str) -> bool {
     jest_suite(line, "FAIL ")
         || line
@@ -64,7 +90,7 @@ pub(super) fn framework_diagnostic(line: &str) -> bool {
 
 pub(crate) fn log_signal(line: &str) -> LogSignal {
     let line = super::logs::strip_timestamp(line.trim());
-    if line.starts_with("Traceback (most recent call last):")
+    if line.starts_with(PYTHON_TRACEBACK_HEADER)
         || line.starts_with("stack backtrace:")
         || line.starts_with("thread '") && line.contains("' panicked at ")
         || line.starts_with("panic:")
