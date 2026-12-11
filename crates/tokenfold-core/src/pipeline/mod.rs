@@ -1971,6 +1971,16 @@ fn apply_single_transform(
     }
 }
 
+fn serialize_prune_candidate(
+    value: &Value,
+    expired: Option<impl FnMut() -> bool>,
+) -> serde_json::Result<Option<Vec<u8>>> {
+    match expired {
+        Some(expired) => transforms::json::write_json_checked(value, expired),
+        None => serde_json::to_vec(value).map(Some),
+    }
+}
+
 /// Design doc §4: the terminal, opt-in lossy stage. Fail-closed — an item `transforms::json_prune`
 /// proposed dropping is only actually removed if `RetrievalStore::store` returns `Ok` for it; a
 /// store failure (including the secret-shaped-content refusal every call goes through
@@ -2041,6 +2051,15 @@ fn apply_lossy_reduction(
         (bytes.to_vec(), tokens_before, report)
     };
     let count = |bytes: &[u8]| deadline.count_candidate(estimator, bytes);
+    let serialize = |value: &Value| {
+        serialize_prune_candidate(
+            value,
+            deadline.clock.is_some().then_some(|| deadline.expired()),
+        )
+        .map_err(|e| TokenFoldError::InternalError(format!("failed to serialize pruned json: {e}")))
+    };
+    let price =
+        |value: &Value| Ok::<_, TokenFoldError>(serialize(value)?.and_then(|bytes| count(&bytes)));
 
     // json_prune has no concept of message roles: it treats a `messages`/`system` array the
     // same as any other JSON array, so on OpenAI/Anthropic payloads it can nominate a protected
@@ -2113,8 +2132,7 @@ fn apply_lossy_reduction(
         return Ok(deadline_hit());
     }
     if let (Some(target), Ok(PruneAttempt::Selected(minimum, _))) = (target, &selected) {
-        let Some(minimum_tokens) = count(&serde_json::to_vec(&minimum.json).unwrap_or_default())
-        else {
+        let Some(minimum_tokens) = price(&minimum.json)? else {
             return Ok(uncounted());
         };
         if minimum_tokens <= target {
@@ -2129,9 +2147,7 @@ fn apply_lossy_reduction(
                 let candidate = select(&options);
                 let meets = match &candidate {
                     Ok(PruneAttempt::Selected(outcome, _)) => {
-                        let Some(tokens) =
-                            count(&serde_json::to_vec(&outcome.json).unwrap_or_default())
-                        else {
+                        let Some(tokens) = price(&outcome.json)? else {
                             return Ok(uncounted());
                         };
                         tokens <= target
@@ -2189,9 +2205,9 @@ fn apply_lossy_reduction(
     // no field of the report counted. Storage the caller can neither see nor reach is not a
     // harmless leftover -- it is their data, written to disk as a side effect of an operation that
     // was reported as having been rolled back.
-    let best_case_bytes = serde_json::to_vec(&outcome.json).map_err(|e| {
-        TokenFoldError::InternalError(format!("failed to serialize pruned json: {e}"))
-    })?;
+    let Some(best_case_bytes) = serialize(&outcome.json)? else {
+        return Ok(deadline_hit());
+    };
     if best_case_bytes.len() > bytes.len() {
         return Ok(byte_regression());
     }
@@ -2343,9 +2359,9 @@ fn apply_lossy_reduction(
         (best_case_bytes, best_case_tokens, false)
     } else {
         let final_json = transforms::json_prune::revert_markers(&outcome.json, &restore);
-        let final_bytes = serde_json::to_vec(&final_json).map_err(|e| {
-            TokenFoldError::InternalError(format!("failed to serialize pruned json: {e}"))
-        })?;
+        let Some(final_bytes) = serialize(&final_json)? else {
+            return Ok(deadline_hit());
+        };
         if final_bytes.len() > bytes.len() {
             return Ok(byte_regression());
         }

@@ -549,6 +549,35 @@ fn optional_prune_cannot_publish_a_byte_growing_marker_candidate() {
 }
 
 #[test]
+fn prune_candidate_serialization_polls_the_deadline_and_preserves_live_bytes() {
+    let candidate = serde_json::json!({
+        "rows": [{"detail": "Tokyo \"inventory\" \\ note. ".repeat(512)}],
+        "ok": true,
+    });
+    let expected = serde_json::to_vec(&candidate).unwrap();
+    for clock in [None, Some((|| false) as fn() -> bool)] {
+        assert_eq!(
+            serialize_prune_candidate(&candidate, clock)
+                .unwrap()
+                .as_deref(),
+            Some(expected.as_slice())
+        );
+    }
+
+    let mut polls = 0;
+    let interrupted = serialize_prune_candidate(
+        &candidate,
+        Some(|| {
+            polls += 1;
+            polls >= 2
+        }),
+    )
+    .unwrap();
+    assert!(interrupted.is_none(), "a partial candidate must not escape");
+    assert_eq!(polls, 2, "the deadline expired after the first chunk");
+}
+
+#[test]
 fn unchanged_reversible_preview_reuses_the_verified_candidate_count() {
     struct CountMarkerDocuments(Cell<usize>);
     impl TokenEstimator for CountMarkerDocuments {
