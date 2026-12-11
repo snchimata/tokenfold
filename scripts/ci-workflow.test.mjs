@@ -328,6 +328,7 @@ test("the five release targets build and archive the CLI and proxy together", ()
   assert.equal([...build.matchAll(/^\s+- target: (\S+)$/gm)].length, 5);
   for (const cmd of ["cargo", "cross"]) assert.ok(build.includes(`${cmd} build --release --locked --target \${{ matrix.target }} -p tokenfold-cli -p tokenfold-proxy`));
   assert.match(build, /cp "\$build\/tokenfold\$ext" "release-assets\/tokenfold-\$target\$ext"/);
+  assert.match(build, /\(cd "\$build" && checksum "tokenfold-proxy\$ext"\) > "release-assets\/tokenfold-proxy-\$target\$ext\.sha256"/);
   assert.match(build, /tar -czf "release-assets\/tokenfold-\$target\.tar\.gz" -C "\$build" "tokenfold\$ext" "tokenfold-proxy\$ext"/);
   assert.match(build, /if-no-files-found: error/);
 });

@@ -12,6 +12,7 @@ import unittest
 
 SCRIPT = Path(__file__).with_name("stage-release-assets.py")
 VERSION = "0.7.0-beta.1"
+PROXY = b"fixture:proxy"
 TARGETS = (
     ("x86_64-apple-darwin", "darwin-x64"),
     ("aarch64-apple-darwin", "darwin-arm64"),
@@ -33,9 +34,12 @@ class StageAssets(unittest.TestCase):
             extension = ".exe" if platform.startswith("win32") else ""
             cli_name = folder + extension
             self.asset(folder, cli_name, checksum=True, public=False)
+            (self.dist / folder / f"tokenfold-proxy-{target}{extension}.sha256").write_text(
+                f"{hashlib.sha256(PROXY).hexdigest()}  tokenfold-proxy{extension}\n"
+            )
             self.write_cli_archive(target, [
                 ("tokenfold" + extension, (self.dist / folder / cli_name).read_bytes()),
-                ("tokenfold-proxy" + extension, b"fixture:proxy"),
+                ("tokenfold-proxy" + extension, PROXY),
             ])
             addon = f"tokenfold-native-{platform}-{VERSION}.tgz"
             self.asset(f"sdk-native-{target.replace('-musl', '-gnu')}", addon, checksum=True, public=False)
@@ -201,8 +205,14 @@ class StageAssets(unittest.TestCase):
         target = "x86_64-pc-windows-msvc"
         raw_cli = self.dist / f"tokenfold-{target}" / f"tokenfold-{target}.exe"
         self.write_cli_archive(target, [("tokenfold.exe", b"x" * raw_cli.stat().st_size),
-                                        ("tokenfold-proxy.exe", b"proxy")])
+                                        ("tokenfold-proxy.exe", PROXY)])
         self.assert_refused("archived CLI does not match")
+
+    def test_rejects_an_archived_proxy_that_differs_from_the_build(self):
+        target = "x86_64-apple-darwin"
+        cli = (self.dist / f"tokenfold-{target}" / f"tokenfold-{target}").read_bytes()
+        self.write_cli_archive(target, [("tokenfold", cli), ("tokenfold-proxy", b"fixture:other")])
+        self.assert_refused("archived proxy does not match")
 
     def test_rejects_a_corrupt_gzip_trailer_even_with_a_matching_outer_checksum(self):
         folder = "tokenfold-x86_64-apple-darwin"
@@ -222,7 +232,7 @@ class StageAssets(unittest.TestCase):
     def test_rejects_duplicate_and_nonexecutable_archive_members(self):
         target = "aarch64-unknown-linux-musl"
         cli = (self.dist / f"tokenfold-{target}" / f"tokenfold-{target}").read_bytes()
-        members = [("tokenfold", cli), ("tokenfold-proxy", b"proxy")]
+        members = [("tokenfold", cli), ("tokenfold-proxy", PROXY)]
         self.write_cli_archive(target, [*members, members[1]])
         self.assert_refused("unexpected archive member")
         self.write_cli_archive(target, members, mode=0o644)

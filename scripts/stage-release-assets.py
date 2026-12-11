@@ -21,9 +21,19 @@ PLATFORMS = {
 }
 
 
-def verify_cli_archive(path: Path, extension: str, standalone_digest: str) -> None:
+def read_sha256_sidecar(path: Path, name: str) -> str:
+    # GNU sha256sum prefixes the filename with '*' in binary mode (Git Bash on Windows).
+    match = re.fullmatch(r"([0-9a-f]{64}) [ *]" + re.escape(name) + r"(?:\r?\n)?",
+                         path.read_bytes().decode("ascii"))
+    if match is None:
+        raise ValueError(f"invalid SHA-256 sidecar for {name}")
+    return match[1]
+
+
+def verify_cli_archive(path: Path, extension: str, standalone_digest: str, proxy_digest: str) -> None:
     cli = "tokenfold" + extension
-    missing = {cli, "tokenfold-proxy" + extension}
+    digests = {cli: standalone_digest, "tokenfold-proxy" + extension: proxy_digest}
+    missing = set(digests)
     try:
         with gzip.open(path, "rb") as stream, tarfile.open(fileobj=stream, mode="r|") as archive:
             for member in archive:
@@ -34,10 +44,10 @@ def verify_cli_archive(path: Path, extension: str, standalone_digest: str) -> No
                 if not extension and not member.mode & 0o100:
                     raise ValueError(f"archive member not executable in {path.name}: {member.name}")
                 missing.remove(member.name)
-                if member.name == cli:
-                    with archive.extractfile(member) as binary:
-                        if hashlib.file_digest(binary, "sha256").hexdigest() != standalone_digest:
-                            raise ValueError(f"archived CLI does not match the standalone CLI in {path.name}")
+                with archive.extractfile(member) as binary:
+                    if hashlib.file_digest(binary, "sha256").hexdigest() != digests[member.name]:
+                        label = "CLI" if member.name == cli else "proxy"
+                        raise ValueError(f"archived {label} does not match the build in {path.name}")
             # Tar iteration can stop before gzip has checked its integrity trailer.
             while stream.read(64 * 1024):
                 pass
@@ -138,8 +148,10 @@ def stage(version: str, dist: Path, output: Path) -> None:
         extension = ".exe" if platform == "win32-x64" else ""
         add(cli, cli + extension, checksum=True)
         add(cli, cli + ".tar.gz", checksum=True)
-        private.add(cli + extension)
-        cli_archives.append((cli + extension, cli + ".tar.gz", extension))
+        proxy_checksum = f"tokenfold-proxy-{target}{extension}.sha256"
+        add(cli, proxy_checksum)
+        private.update((cli + extension, proxy_checksum))
+        cli_archives.append((cli + extension, cli + ".tar.gz", extension, proxy_checksum))
         addon = f"sdk-native-{target.replace('-musl', '-gnu')}"
         name = f"tokenfold-native-{platform}-{version}.tgz"
         add(addon, name, checksum=True)
@@ -177,18 +189,14 @@ def stage(version: str, dist: Path, output: Path) -> None:
 
     digests = {}
     for name in sorted(checksummed):
-        # GNU sha256sum prefixes the filename with '*' in binary mode (Git Bash on Windows).
-        sidecar = assets[name + ".sha256"].read_bytes().decode("ascii")
-        match = re.fullmatch(r"([0-9a-f]{64}) [ *]" + re.escape(name) + r"(?:\r?\n)?", sidecar)
-        if match is None:
-            raise ValueError(f"invalid SHA-256 sidecar for {name}")
-        digest = match[1]
+        digest = read_sha256_sidecar(assets[name + ".sha256"], name)
         with assets[name].open("rb") as asset:
             if hashlib.file_digest(asset, "sha256").hexdigest() != digest:
                 raise ValueError(f"checksum mismatch for {name}")
         digests[name] = digest
-    for cli, archive, extension in cli_archives:
-        verify_cli_archive(assets[archive], extension, digests[cli])
+    for cli, archive, extension, proxy_checksum in cli_archives:
+        proxy_digest = read_sha256_sidecar(assets[proxy_checksum], "tokenfold-proxy" + extension)
+        verify_cli_archive(assets[archive], extension, digests[cli], proxy_digest)
     for image in appimages:
         verify_zsync(assets[image], assets[image + ".zsync"])
     verify_sboms(assets["tokenfold-sboms.tar.gz"], version)
