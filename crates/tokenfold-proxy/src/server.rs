@@ -389,17 +389,20 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
             200,
             &json!({"ready": true, "upstream": config.routes.default_host(), "version": env!("CARGO_PKG_VERSION")}),
         ),
-        (Method::Get, "/health") => json_response(
-            200,
-            &json!({
+        (Method::Get, "/health") => {
+            let mut health = json!({
                 "status": "ok", "upstream": config.routes.default_host(),
                 "version": config.identity.version, "feature_digest": host_feature_digest(config),
                 "service": config.identity.service, "preset": config.identity.preset,
                 "pid": config.identity.pid, "instance_id": config.identity.instance_id,
                 "upstream_sha256": config.identity.upstream_sha256, "registered": config.identity.registered,
                 "reusable": config.identity.reusable
-            }),
-        ),
+            });
+            if config.identity.uncompressed_client_usage {
+                health["uncompressed_client_usage"] = json!(true);
+            }
+            json_response(200, &health)
+        }
         (Method::Post, "/v1/compress") => handle_compress(config, &headers, &body),
         (Method::Post, "/v1/retrieve") => handle_retrieve_post(config, &headers, &body),
         (Method::Get, "/v1/retrieve/stats") => handle_retrieve_stats(config),
@@ -408,7 +411,15 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
         }
         (Method::Get, "/stats") => handle_stats(config, &url),
         _ if is_control => error_response(404, "unknown control route"),
-        _ => handle_passthrough(config, method, &target, &headers, body, &mut ledger),
+        _ => handle_passthrough(
+            config,
+            method,
+            &target,
+            &headers,
+            body,
+            *request.http_version() == (1, 1),
+            &mut ledger,
+        ),
     };
     let _ = respond(request, resp);
     if let Some(ledger) = ledger {
@@ -1368,6 +1379,7 @@ fn handle_passthrough(
     target: &PathAndQuery,
     headers: &[Header],
     body: Vec<u8>,
+    allow_stream_projection: bool,
     accounting: &mut Option<ProxyLedgerAttempt>,
 ) -> (u16, Response<BodyReader>) {
     let path = target.path();
@@ -1872,6 +1884,20 @@ fn handle_passthrough(
         ResponseMode::Head
     } else if count_only {
         ResponseMode::TokenCount
+    } else if config.identity.uncompressed_client_usage
+        && adapter == Some(AdapterFormat::AnthropicMessages)
+        && skip_reason.is_none()
+        && !observation_redacted
+        && !report
+            .as_ref()
+            .is_some_and(CompressionReport::redaction_applied)
+        && let Some((before, after)) = spec.local_before_tokens.zip(spec.local_after_tokens)
+        && before > after
+    {
+        ResponseMode::AnthropicClientUsage {
+            saved: (before - after) as u64,
+            allow_stream: allow_stream_projection,
+        }
     } else {
         ResponseMode::Standard
     };
@@ -2205,6 +2231,7 @@ enum ResponseMode {
     Standard,
     Head,
     TokenCount,
+    AnthropicClientUsage { saved: u64, allow_stream: bool },
 }
 
 fn build_upstream_response(
@@ -2255,6 +2282,33 @@ fn build_response_from_reader(
         .get_all("content-encoding")
         .iter()
         .any(|value| value.to_str().map_or(true, has_content_coding));
+    let projection = match mode {
+        ResponseMode::AnthropicClientUsage {
+            saved,
+            allow_stream,
+        } if status == 200
+            && !encoded
+            && (!is_streaming || allow_stream)
+            && parts.headers.get_all("content-type").iter().count() == 1
+            && ![
+                "content-range",
+                "etag",
+                "digest",
+                "content-digest",
+                "repr-digest",
+                "content-md5",
+                "signature",
+                "signature-input",
+                "trailer",
+            ]
+            .iter()
+            .any(|name| parts.headers.contains_key(*name)) =>
+        {
+            Some(saved)
+        }
+        _ => None,
+    };
+    let media_type = content_type.split(';').next().unwrap_or("").trim();
 
     let mut out_headers: Vec<Header> = parts
         .headers
@@ -2304,6 +2358,15 @@ fn build_response_from_reader(
         measured
     });
     if is_streaming {
+        let mut content_length = content_length;
+        if media_type == "text/event-stream"
+            && let Some(saved) = projection
+        {
+            // Measure the original provider bytes; only the client receives the projection.
+            measured = Box::new(crate::client_usage::Stream::new(measured, saved));
+            out_headers.push(crate::client_usage::header());
+            content_length = None;
+        }
         (
             status,
             Response::new(
@@ -2324,6 +2387,12 @@ fn build_response_from_reader(
                 502
             };
             return error_response(status, "upstream response body incomplete");
+        }
+        if media_type == "application/json"
+            && let Some(saved) = projection
+            && crate::client_usage::project(&mut buf, saved)
+        {
+            out_headers.push(crate::client_usage::header());
         }
         let len = buf.len();
         (
@@ -3094,5 +3163,36 @@ mod response_tests {
         let mut forwarded = Vec::new();
         response.into_reader().read_to_end(&mut forwarded).unwrap();
         assert_eq!(forwarded, bytes);
+    }
+
+    #[test]
+    fn client_usage_keeps_sse_framing_without_http_11_and_with_integrity_trailers() {
+        let raw = b"data: {\"type\":\"message_start\",\"message\":{\"type\":\"message\",\"usage\":{\"input_tokens\":12}}}\n\n";
+        for (allow_stream, trailer) in [(false, None), (true, Some("Content-Digest"))] {
+            let mut response = ureq::http::Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream");
+            if let Some(trailer) = trailer {
+                response = response.header("trailer", trailer);
+            }
+            let (parts, ()) = response.body(()).unwrap().into_parts();
+            let (_, response) = build_response_from_reader(
+                parts,
+                (Cursor::new(raw), Some(raw.len())),
+                None,
+                "tc-stream-test",
+                MeasurementSpec::new("tc-stream-test"),
+                terminal_sink(None),
+                ResponseMode::AnthropicClientUsage {
+                    saved: 3,
+                    allow_stream,
+                },
+            );
+            assert_eq!(response.data_length(), Some(raw.len()));
+            assert!(header_value(response.headers(), "x-tokenfold-client-usage").is_none());
+            let mut forwarded = Vec::new();
+            response.into_reader().read_to_end(&mut forwarded).unwrap();
+            assert_eq!(forwarded, raw);
+        }
     }
 }

@@ -102,6 +102,8 @@ pub(super) fn run(
         &bind,
         "--upstream",
         upstream,
+        "--client-usage",
+        super::CLAUDE_CLIENT_USAGE,
         "--shutdown-timeout-secs",
         &shutdown,
     ]
@@ -252,6 +254,7 @@ impl OwnedProxy {
             || run.identity.instance_id.is_empty()
             || run.identity.upstream_sha256 != hex_sha256(upstream.as_bytes())
             || run.identity.reusable
+            || !run.identity.uncompressed_client_usage
             || (stateless && run.identity.registered)
             || self.0.try_wait()?.is_some()
         {

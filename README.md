@@ -204,9 +204,11 @@ Claude live launch requires the native `claude` executable on `PATH` and
 `tokenfold-proxy` beside `tokenfold` or on `PATH` when starting a new proxy.
 The launcher closes its own proxy when the agent exits, without editing Claude
 settings. It can instead reuse an independently running proxy when its locked
-run record and live `/health` agree on identity, version, preset, and exact
-upstream. A reused proxy keeps its own settings and stays running. Without a
-match, the launcher asks the OS for a port unless `TOKENFOLD_PORT` pins one.
+run record and live `/health` agree on identity, version, preset, exact upstream,
+and client usage mode. Claude launch selects `uncompressed` in the proxy to help
+its compaction loop, without changing recorded provider billing. A reused proxy
+keeps its own settings and stays running. Without a match, the launcher asks the
+OS for a port unless `TOKENFOLD_PORT` pins one.
 `--stateless` skips reuse and keeps proxy state in memory. `--upstream` selects
 an alternate origin; plain HTTP is accepted only for numeric loopback addresses.
 Only select an upstream you trust with your provider credentials.

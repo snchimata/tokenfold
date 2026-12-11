@@ -25,6 +25,9 @@ pub struct ProxyIdentity {
     /// Old records and parent-owned or otherwise incompatible proxies cannot be borrowed.
     #[serde(default)]
     pub reusable: bool,
+    /// A launcher must not borrow a proxy with different client compaction accounting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncompressed_client_usage: bool,
 }
 
 impl ProxyIdentity {
@@ -44,6 +47,7 @@ impl ProxyIdentity {
             upstream_sha256,
             registered,
             reusable: false,
+            uncompressed_client_usage: false,
         }
     }
 }

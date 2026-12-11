@@ -101,6 +101,9 @@ pub struct ProxyArgs {
     /// Project compression savings but send admitted provider request bytes unchanged.
     #[arg(long)]
     pub observe: bool,
+    /// Anthropic response usage seen by the client; provider billing always stays untouched.
+    #[arg(long, default_value = "provider", value_parser = ["provider", "uncompressed"])]
+    pub client_usage: String,
     /// Stable pins per-session unit policy; token applies the current policy without a pin.
     #[arg(long, default_value = "stable", value_parser = ["stable", "token"])]
     pub cache_mode: String,
@@ -265,6 +268,7 @@ impl ResolvedProxyArgs {
             ),
             ("observations", json!(a.observations)),
             ("cache_mode", json!(a.cache_mode)),
+            ("client_usage", json!(a.client_usage)),
             ("envelope_minify", json!(a.envelope_minify)),
             ("fidelity", json!(a.fidelity)),
             (

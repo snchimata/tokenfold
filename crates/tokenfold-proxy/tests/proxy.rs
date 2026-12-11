@@ -1142,13 +1142,20 @@ fn launcher_stdio_refuses_an_alternate_provider_route_before_binding() {
 }
 
 #[test]
-fn registers_the_actual_bound_proxy_under_the_explicit_data_root() {
+fn registers_the_actual_bound_proxy_and_client_usage_under_the_explicit_data_root() {
     const CANARY: &str = "sk-proj-synthetic-path-canary-not-a-key";
     let root = unique_temp_path("proxy_run_root");
     let xdg = unique_temp_path("proxy_alternate_root");
     let proxy = ProxyProcess::start_with_env(
         &format!("https://example.invalid/{CANARY}/"),
-        &["--preset", "conservative", "--retrieval-backend", "memory"],
+        &[
+            "--preset",
+            "conservative",
+            "--retrieval-backend",
+            "memory",
+            "--client-usage",
+            "uncompressed",
+        ],
         &[
             ("TOKENFOLD_DATA_DIR", root.to_str().unwrap()),
             ("XDG_DATA_HOME", xdg.to_str().unwrap()),
@@ -1171,6 +1178,7 @@ fn registers_the_actual_bound_proxy_under_the_explicit_data_root() {
     assert_eq!(record["service"], "tokenfold-proxy");
     assert_eq!(record["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(record["reusable"], true);
+    assert_eq!(record["uncompressed_client_usage"], true);
     assert_eq!(
         record["upstream_sha256"],
         tokenfold_core::retrieval_store::hex_sha256(
@@ -1188,6 +1196,7 @@ fn registers_the_actual_bound_proxy_under_the_explicit_data_root() {
         "instance_id",
         "upstream_sha256",
         "reusable",
+        "uncompressed_client_usage",
     ] {
         assert_eq!(health[key], record[key], "{key}");
     }
@@ -7436,6 +7445,87 @@ fn chat_request(model: &str, stream: bool) -> Vec<u8> {
         "stream": stream
     }))
     .unwrap()
+}
+
+#[test]
+fn anthropic_client_usage_projects_only_opt_in_input_without_changing_measurements() {
+    const MESSAGE: &str = r#"{ "type":"message","content":[{"type":"thinking","signature":"sig\/\u0062"}],"usage":{ "input_tokens":12,"output_tokens":3,"cache_creation_input_tokens":5,"cache_read_input_tokens":32 } }"#;
+    const START: &str = concat!(
+        "event: ping\r\ndata: {\"type\":\"ping\"}\r\n\r\n",
+        "event: message_start\r\ndata: ",
+        r#"{ "type":"message_start","message":{"type":"message","usage":{ "input_tokens":12,"output_tokens":3,"cache_creation_input_tokens":5,"cache_read_input_tokens":32 } } }"#,
+        "\r\n\r\n",
+        "event: message_delta\r\ndata: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":12,\"output_tokens\":4}}\r\n\r\n",
+        "event: message_delta\r\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\r\n\r\n",
+        "event: message_stop\r\ndata: {\"type\":\"message_stop\"}\r\n\r\n"
+    );
+    let rows = vec![serde_json::json!({"name": "fixture", "status": "complete", "value": 17}); 100];
+    let text = serde_json::to_string_pretty(&rows).unwrap();
+    for (stream, options, adjust) in [
+        (false, &[][..], false),
+        (false, &["--client-usage", "uncompressed"], true),
+        (
+            false,
+            &["--client-usage", "uncompressed", "--observe"],
+            false,
+        ),
+        (true, &["--client-usage", "uncompressed"], true),
+    ] {
+        let wire = serde_json::json!({
+            "model": "claude-sonnet-4-6", "max_tokens": 32, "stream": stream,
+            "messages": [
+                {"role": "user", "content": "Read the local fixture."},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_fixture", "name": "read", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_fixture", "content": [
+                        {"type": "text", "text": text}
+                    ]}
+                ]}
+            ]
+        })
+        .to_string();
+        let raw = if stream { START } else { MESSAGE };
+        let upstream = if stream {
+            spawn_sse_upstream(vec![START])
+        } else {
+            spawn_json_upstream(MESSAGE, "application/json")
+        };
+        let proxy = ProxyProcess::start_with_env(
+            &format!("http://{upstream}"),
+            options,
+            &[("TOKENFOLD_POLICY_DEADLINE_MS", "1000")],
+        );
+        let response = ureq::post(proxy.url("/v1/messages"))
+            .header("Content-Type", "application/json")
+            .send(wire.as_bytes())
+            .unwrap();
+        let projected = response.headers().get("x-tokenfold-client-usage").cloned();
+        let received = body_text(response);
+        let events = wait_for_events(&proxy, 1);
+        let event = &events[0];
+        assert_eq!(event.usage_disposition, UsageDisposition::Reported);
+        let provider = event.provider_usage.unwrap();
+        assert_eq!(provider.prompt_tokens, Some(12));
+        assert_eq!(provider.cache_read_tokens, Some(32));
+        assert_eq!(provider.completion_tokens, Some(if stream { 5 } else { 3 }));
+        let saved = event.local_before_tokens.unwrap() - event.local_after_tokens.unwrap();
+        if adjust {
+            assert!(saved > 0, "fixture must compress");
+            assert_eq!(projected.unwrap(), "uncompressed-estimate");
+            assert_eq!(
+                received,
+                raw.replace(
+                    r#""input_tokens":12"#,
+                    &format!(r#""input_tokens":{}"#, 12 + saved)
+                )
+            );
+        } else {
+            assert!(projected.is_none());
+            assert_eq!(received, raw);
+        }
+    }
 }
 
 #[test]

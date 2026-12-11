@@ -730,6 +730,24 @@ not a reduction in billed or transmitted tokens. The run records zero actual
 savings in the ledger and does not alter provider usage. The provider unit
 adapter projects a byte-based estimate without using session history.
 
+### Claude client usage
+
+`tokenfold-proxy --client-usage provider` (the default) leaves the provider's
+response usage unchanged. Opt into `--client-usage uncompressed` to help
+Claude Code compact when it would have without the proxy. The equivalent trusted
+settings are `TOKENFOLD_PROXY_CLIENT_USAGE=uncompressed` and
+`client_usage = "uncompressed"` in `[proxy]`.
+`tokenfold launch claude` selects this mode and reports it in `--dry-run`.
+
+After compressing an Anthropic Messages request, Tokenfold adds its estimated
+savings to client-facing `input_tokens` in buffered JSON or in eligible
+`message_start` and cumulative `message_delta` events over HTTP/1.1. Tokenfold
+does not change cache counters, output tokens, provider measurement, or the ledger.
+`X-TokenFold-Client-Usage: uncompressed-estimate` indicates the projection for
+JSON or that it is enabled for an SSE response; it is not a billing figure or
+guarantee that the estimate matches Claude's tokenizer. Observe mode, upstream
+errors, encoded responses, and integrity-protected responses are not rewritten.
+
 ### Trusted upstream routing
 
 `--upstream` remains required and handles forwarding requests with no matching

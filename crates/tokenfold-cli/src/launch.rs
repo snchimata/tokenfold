@@ -8,6 +8,8 @@ use serde::Serialize;
 use tokenfold_core::TokenFoldError;
 use tokenfold_core::transforms::redaction::contains_secret;
 
+const CLAUDE_CLIENT_USAGE: &str = "uncompressed";
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 enum Agent {
@@ -83,6 +85,7 @@ struct Preview<'a> {
     files: [&'static str; 0],
     forwarded_arg_count: usize,
     stateless: bool,
+    client_usage: &'static str,
 }
 
 pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, TokenFoldError> {
@@ -154,6 +157,11 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
             files: [],
             forwarded_arg_count: args.forwarded.len(),
             stateless: args.stateless,
+            client_usage: if agent == Agent::Claude {
+                CLAUDE_CLIENT_USAGE
+            } else {
+                "provider"
+            },
         })?
     );
     Ok(0)

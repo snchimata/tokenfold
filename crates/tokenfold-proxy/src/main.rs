@@ -1,4 +1,5 @@
 mod cache_layout;
+mod client_usage;
 mod guard;
 mod routes;
 mod server;
@@ -204,6 +205,7 @@ fn main() {
         routes.default_fingerprint(),
         !cli.stateless,
     );
+    identity.uncompressed_client_usage = cli.client_usage == "uncompressed";
     identity.reusable = identity.registered
         && !cli.launch_stdio
         && !remote_bind

@@ -86,6 +86,7 @@ fn launch_claude_previews_managed_args_without_echoing_child_args_or_secrets() {
     assert!(output.status.success(), "{:?}", output);
     let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(plan["routing"], "env");
+    assert_eq!(plan["client_usage"], "uncompressed");
     assert_eq!(
         plan["env"],
         serde_json::json!({"ANTHROPIC_BASE_URL": "http://127.0.0.1:0", "ENABLE_TOOL_SEARCH": "auto:0"})
@@ -330,7 +331,7 @@ fn launch_reuse_checks(
         "service": "tokenfold-proxy", "version": env!("CARGO_PKG_VERSION"),
         "preset": "balanced", "pid": std::process::id(), "instance_id": "independent-fixture",
         "upstream_sha256": tokenfold_core::retrieval_store::hex_sha256(b"https://api.anthropic.com"),
-        "registered": true, "reusable": true,
+        "registered": true, "reusable": true, "uncompressed_client_usage": true,
     });
     let health = Arc::new(Mutex::new(identity.clone()));
     let stopping = Arc::new(AtomicBool::new(false));
@@ -382,6 +383,7 @@ fn launch_reuse_checks(
     }
     let mut rejected = Vec::new();
     for (key, value) in [
+        ("uncompressed_client_usage", serde_json::json!(false)),
         ("reusable", serde_json::json!(false)),
         ("registered", serde_json::json!(false)),
         ("preset", serde_json::json!("aggressive")),

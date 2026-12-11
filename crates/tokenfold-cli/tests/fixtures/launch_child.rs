@@ -7,6 +7,7 @@ fn main() {
     let args: Vec<_> = env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--launch-stdio") {
         let arg = |key| args.iter().position(|arg| arg == key).unwrap() + 1;
+        assert_eq!(args[arg("--client-usage")], "uncompressed");
         let listener = TcpListener::bind(&args[arg("--bind")]).unwrap();
         let addr = listener.local_addr().unwrap();
         let state = env::var("TOKENFOLD_TEST_PROXY_EXITED").unwrap();
@@ -14,7 +15,7 @@ fn main() {
         let fingerprint = env::var("TOKENFOLD_TEST_PROXY_FINGERPRINT").unwrap();
         let registered = !args.iter().any(|a| a == "--stateless");
         println!(
-            r#"{{"bind":"{addr}","service":"tokenfold-proxy","version":"{version}","preset":"balanced","pid":{},"instance_id":"test-owned","upstream_sha256":"{fingerprint}","registered":{registered}}}"#,
+            r#"{{"bind":"{addr}","service":"tokenfold-proxy","version":"{version}","preset":"balanced","pid":{},"instance_id":"test-owned","upstream_sha256":"{fingerprint}","registered":{registered},"uncompressed_client_usage":true}}"#,
             std::process::id()
         );
         io::stdout().flush().unwrap();

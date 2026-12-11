@@ -27,6 +27,7 @@ pub(super) fn find(port: u16, upstream: &str, options: &[OsString]) -> Option<So
         return None;
     }
     let preset = proxy_preset(&args.preset, resolved.sources["preset"]).ok()?;
+    let uncompressed_client_usage = args.client_usage == super::CLAUDE_CLIENT_USAGE;
     let upstream_sha256 = hex_sha256(upstream.as_bytes());
     let ports = if port == 0 {
         registered_ports()
@@ -51,6 +52,7 @@ pub(super) fn find(port: u16, upstream: &str, options: &[OsString]) -> Option<So
                 && id.service == "tokenfold-proxy"
                 && id.version == env!("CARGO_PKG_VERSION")
                 && id.preset == preset
+                && id.uncompressed_client_usage == uncompressed_client_usage
                 && id.pid != 0
                 && !id.instance_id.is_empty()
                 && id.upstream_sha256 == upstream_sha256
