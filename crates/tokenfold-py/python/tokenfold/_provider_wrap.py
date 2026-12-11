@@ -5,7 +5,7 @@ from functools import wraps
 from inspect import getattr_static, iscoroutinefunction, unwrap
 import json
 
-from ._sdk import InputError, _reply, _wire
+from ._sdk import InputError, _reply, _wire, retrieve_tool
 
 
 _INLINE_BYTES = 32 * 1024
@@ -32,11 +32,24 @@ class _InlineCap(Exception):
     pass
 
 
+def _same_schema(value, expected):
+    # Follow only the bounded public schema, without invoking equality on custom objects.
+    if type(value) is not type(expected):
+        return False
+    if type(expected) is dict:
+        return (len(value) == len(expected) and all(type(key) is str for key in value)
+                and all(key in value and _same_schema(value[key], item) for key, item in expected.items()))
+    if type(expected) is list:
+        return len(value) == len(expected) and all(_same_schema(a, b) for a, b in zip(value, expected))
+    return value == expected
+
+
 class _Projection:
     """Only keep Rust selector fields. Keep positional placeholders for opaque values."""
 
-    def __init__(self, cap):
+    def __init__(self, cap, retrieve_schema=None):
         self.remaining = cap
+        self.retrieve_schema = retrieve_schema
 
     def spend(self, size):
         if self.remaining is not None:
@@ -127,15 +140,20 @@ class _Projection:
             value = tool["function"]
             out["function"] = self.fields(value, "name")
             if type(value) is dict and "parameters" in value:
-                out["function"]["parameters"] = self.schema(value["parameters"])
+                out["function"]["parameters"] = self.schema(out["function"].get("name"), value["parameters"])
         for key in ("parameters", "input_schema"):
             if key in tool:
-                out[key] = self.schema(tool[key])
+                out[key] = self.schema(out.get("name"), tool[key])
         if not nested and out.get("type") == "namespace" and "tools" in tool:
             out["tools"] = self.sequence(tool["tools"], lambda item: self.tool(item, True))
         return out
 
-    def schema(self, value):
+    def schema(self, name, value):
+        if name == "tokenfold_retrieve" and self.retrieve_schema is not None:
+            schema, schema_bytes = self.retrieve_schema
+            if _same_schema(value, schema):
+                self.spend(schema_bytes)
+                return schema
         out = self.fields(value, "type")
         props = value.get("properties") if type(value) is dict else None
         if type(props) is dict and "ref" in props:
@@ -202,6 +220,11 @@ def _apply(original, baseline, patches):
 
 
 def _method(method, protocol, options, native, skip, notify, template):
+    tool = retrieve_tool(protocol)
+    spec = tool.get("function", tool)
+    schema = spec["input_schema" if protocol == "anthropic_messages" else "parameters"]
+    retrieve_schema = (schema, len(_wire(schema).encode("utf-8")))
+
     def bypass(kwargs, reason):
         skip(reason)
         return kwargs, reason
@@ -214,7 +237,7 @@ def _method(method, protocol, options, native, skip, notify, template):
 
     def prepare(kwargs, cap):
         try:
-            baseline = _Projection(cap).request(protocol, kwargs)
+            baseline = _Projection(cap, retrieve_schema).request(protocol, kwargs)
             source = _wire(baseline)
             if cap is not None and len(source.encode("utf-8")) > cap:
                 raise _InlineCap

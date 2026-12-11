@@ -730,6 +730,39 @@ fn reversible_request_requires_an_available_app_tool() {
 }
 
 #[test]
+fn reversible_sdk_refuses_a_retrieval_schema_that_excludes_its_markers() {
+    use tokenfold_adapters::tools::retrieve_tool;
+
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold-sdk-constrained-retrieve-tool-{}",
+        std::process::id()
+    ));
+    let store = json!({"data_dir":root});
+    for (protocol, fixture, schema) in [
+        ("openai_chat", &FIXTURES[0], "/function/parameters"),
+        ("anthropic_messages", &FIXTURES[1], "/input_schema"),
+        ("openai_responses", &FIXTURES[2], "/parameters"),
+    ] {
+        let mut tool = retrieve_tool(fixture.format).unwrap();
+        tool.pointer_mut(schema).unwrap()["properties"]["ref"]["enum"] =
+            json!(["unrelated-reference"]);
+        let body = catalog_prefix(
+            &fixture.render(
+                "queue-1",
+                "queue-1",
+                &fixture.wire(&reversible_rows().to_string()),
+            ),
+            &json!([tool]).to_string(),
+        );
+        let reply = native_wire(&reversible_wire(protocol, &body, &store));
+        assert_eq!(reply["reason"], "no_retrieve_tool", "{protocol}");
+        assert_eq!(reply["output"], body, "{protocol}");
+        assert!(reply["receipt"]["retrieval"].is_null(), "{protocol}");
+        assert!(!root.exists(), "{protocol}");
+    }
+}
+
+#[test]
 fn native_per_tool_caps_and_ratios_override_defaults_without_dropping_protected_rows() {
     let fixture = &FIXTURES[0];
     let mut rows = reversible_rows();

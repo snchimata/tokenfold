@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 
 from tokenfold import _native
-from tokenfold._provider_wrap import _Projection
+from tokenfold._provider_wrap import _InlineCap, _Projection
 from tokenfold._sdk import InputError, Tokenfold, UnavailableError
 
 
@@ -50,6 +50,19 @@ class SyncResponses(SyncChat):
 
 
 class TestResponsesProjection(unittest.TestCase):
+    def test_retrieval_schema_projection_is_typed_and_budgeted(self):
+        tool = Tokenfold.retrieve_tool("openai_responses")
+        schema = tool["parameters"]
+        size = len(json.dumps(schema, separators=(",", ":")).encode("utf-8"))
+        with self.assertRaises(_InlineCap):
+            _Projection(64, (schema, size)).request("openai_responses", {"tools": [tool]})
+
+        malformed = Tokenfold.retrieve_tool("openai_responses")
+        malformed["parameters"]["additionalProperties"] = 0
+        projection = _Projection(1024, (schema, size)).request("openai_responses", {"tools": [malformed]})
+        self.assertEqual(projection["tools"][0]["parameters"],
+                         {"type": "object", "properties": {"ref": {"type": "string"}}})
+
     def test_custom_call_keeps_only_builtin_string_shape_and_output_text(self):
         class StringLike(str):
             pass
@@ -215,6 +228,30 @@ class TestProviderWrappers(unittest.TestCase):
             self.assertEqual(len(source.sent), 1)
             self.assertFalse(receipts[0]["estimator"]["is_exact"])
             self.assertEqual(receipts[0]["sdk_accounting"]["output"]["basis"], "estimated")
+
+    def test_wrapper_rejects_retrieval_constraints_but_accepts_the_canonical_tool(self):
+        source, receipts = SyncChat(), []
+        rows = [{"id": i, "note": "fixture tool detail, " * 35} for i in range(20)]
+        text = json.dumps({"rows": rows}, separators=(",", ":"))
+        with TemporaryDirectory() as path, Tokenfold(store=True, data_dir=path) as tf:
+            wrapped = tf.wrap(source, fidelity="reversible",
+                              policy={"keep_ratio": 0.1, "deadline_ms": 3000},
+                              on_receipt=receipts.append)
+            invalid_tool = tf.retrieve_tool("openai_chat")
+            invalid_tool["function"]["parameters"]["properties"]["ref"]["enum"] = ["unrelated-reference"]
+            invalid_tools = [invalid_tool]
+            sent = wrapped.chat.completions.create(**chat_args(text), tools=invalid_tools)
+            self.assertEqual(sent["messages"][2]["content"], text)
+            self.assertIs(sent["tools"], invalid_tools)
+            self.assertIsNone(receipts[-1].get("retrieval"))
+            self.assertFalse(list(Path(path).rglob("*.bin")))
+
+            tools = [tf.retrieve_tool("openai_chat")]
+            sent = wrapped.chat.completions.create(**chat_args(text), tools=tools)
+            marked = sent["messages"][2]["content"]
+            self.assertIn("$tf_ref", marked)
+            self.assertEqual(tf.restore(marked), text)
+            self.assertIs(sent["tools"], tools)
 
     def test_wrapper_preserve_patterns_keep_the_original_tool_text_and_reason(self):
         source = SyncChat()

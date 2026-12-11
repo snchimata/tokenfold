@@ -138,8 +138,10 @@ Lossless is the default. `representation="folded"` is opt-in. Records with
 different fields can share a column list; the layout distinguishes absent keys
 from explicit `null` and preserves row order and each row's key order. Values
 remain inline, not in a value dictionary. For exact recovery
-of stored rows, choose `fidelity="reversible"` on a client configured with a store;
-provider requests must already declare the Tokenfold retrieval tool. For
+of stored rows, choose `fidelity="reversible"` on a client configured with a store.
+Provider requests must declare the standard schema returned by `retrieve_tool(protocol)`
+in Python or `retrieveTool(protocol)` in Node; a narrowed schema cannot receive new
+references. For
 irreversible pruning, caller consent requires both `fidelity="lossy"` and
 `allow_unrecoverable=True` (`allowUnrecoverable: true` in Node).
 A generic JSON hint does not authorize pruning of recognized Responses tool calls

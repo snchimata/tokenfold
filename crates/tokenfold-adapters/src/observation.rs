@@ -1205,8 +1205,7 @@ fn prepare_provider_request(
         && wire.get("tools").is_none_or(Value::is_array)
         && !catalog_declares_retrieve(&wire)
         && retrieve_choice_allows(format, &wire);
-    let retrieve =
-        reversible && (inject_tool || sdk_retrieve_tool(format, &wire, forwarding.is_some()));
+    let retrieve = reversible && (inject_tool || has_retrieve_tool(format, &wire));
     let sdk_surface = forwarding.is_none();
     let sdk_reserve = sdk_surface && !wrapper && policy.reserve_output_tokens != 0;
     let last_assistant =
@@ -1493,7 +1492,7 @@ fn append_retrieve_tool(
     (!expired()).then_some(())
 }
 
-fn sdk_retrieve_tool(format: AdapterFormat, wire: &Value, proxy: bool) -> bool {
+fn has_retrieve_tool(format: AdapterFormat, wire: &Value) -> bool {
     let Some(tools) = wire["tools"].as_array() else {
         return false;
     };
@@ -1518,26 +1517,19 @@ fn sdk_retrieve_tool(format: AdapterFormat, wire: &Value, proxy: bool) -> bool {
     } else {
         "parameters"
     };
-    if found.next().is_some()
-        || tool[schema]["type"] != "object"
-        || tool[schema]["properties"]["ref"]["type"] != "string"
-    {
+    if found.next().is_some() {
         return false;
     }
-    if proxy {
-        let Some(expected) = retrieve_tool(format) else {
-            return false;
-        };
-        let expected = if format == AdapterFormat::OpenAiChat {
-            &expected["function"]
-        } else {
-            &expected
-        };
-        if tool[schema] != expected[schema] {
-            return false;
-        }
-    }
-    retrieve_choice_allows(format, wire)
+    let Some(expected) = retrieve_tool(format) else {
+        return false;
+    };
+    let expected = if format == AdapterFormat::OpenAiChat {
+        &expected["function"]
+    } else {
+        &expected
+    };
+    // A string-typed ref alone may still be narrowed by a client constraint.
+    tool[schema] == expected[schema] && retrieve_choice_allows(format, wire)
 }
 
 fn retrieve_choice_allows(format: AdapterFormat, wire: &Value) -> bool {
