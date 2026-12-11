@@ -4403,9 +4403,11 @@ fn stable_chat_preserves_text_part_layout_and_replays_its_lossless_edits() {
 #[test]
 fn enabling_observations_shrinks_only_the_tool_result() {
     let (upstream_addr, received) = spawn_echo_upstream();
-    let proxy = ProxyProcess::start(
+    let config = unique_temp_path("portable_observation_digest_config");
+    let proxy = ProxyProcess::start_with_env(
         &format!("http://{upstream_addr}"),
         &["--observations", "--representation", "folded"],
+        &[("TOKENFOLD_CONFIG_DIR", config.to_str().unwrap())],
     );
     let baseline = chat_with_one_tool_result();
     let raw_body = serde_json::to_vec(&baseline).unwrap();
@@ -4415,6 +4417,10 @@ fn enabling_observations_shrinks_only_the_tool_result() {
         .send(&raw_body[..])
         .unwrap();
     let expected = host_feature_digest(&proxy);
+    assert_eq!(
+        expected,
+        "438d588f46b634c2c61b49f26b425d20028657c7bc879e4cbb894cc7f7befd8d"
+    );
     assert_eq!(
         response.headers()["x-tokenfold-feature-digest"]
             .to_str()
