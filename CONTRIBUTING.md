@@ -61,7 +61,8 @@ on the designated CI runner before recording release qualification.
 Release commits go through a PR like everything else.
 
 Align all active Cargo versions/path pins/lockfile, npm root/CLI/native platform
-packages and lockfile, maintained runtime version, and exact Python select extra.
+packages and lockfile, the root MCP descriptor and its referenced npm package
+version, maintained runtime version, and exact Python select extra.
 `python scripts/check-release-versions.py` checks this active set dynamically.
 Historical archives/model snapshots are not version-synchronized release packages.
 The optional lightweight `tokenfold-select-runtime` wheel/sdist is published with
@@ -106,7 +107,7 @@ VERSION=0.7.0  # example; substitute the version being released
 git switch main && git pull
 git switch -c "release/v$VERSION"
 # bump: Cargo.toml [workspace.package], inter-crate dep pins, cargo update -w,
-#       packages/tokenfold/package.json + optionalDependencies,
+#       packages/tokenfold/package.json + optionalDependencies, both versions in server.json,
 #       npm install --package-lock-only, test version assertions, CHANGELOG.md
 git push -u origin "release/v$VERSION"
 gh pr create --fill && gh pr merge --squash --delete-branch

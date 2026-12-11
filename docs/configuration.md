@@ -35,6 +35,9 @@ tokenfold mcp serve
 ```
 
 The server targets the [MCP 2025-11-25 protocol](https://modelcontextprotocol.io/specification/2025-11-25/schema).
+The [MCP registry descriptor](../server.json) specifies the same `mcp serve`
+command through the versioned `tokenfold` npm binary. A descriptor in the
+repository does not mean that version has been published to the MCP Registry.
 
 Claude Code project configuration (`.mcp.json`), also installed by
 `tokenfold init --agent claude-code`:

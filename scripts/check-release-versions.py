@@ -31,6 +31,26 @@ def check(root: Path) -> str:
         if package["name"].startswith("tokenfold-") and "source" not in package:
             assert package["version"] == version, package["name"]
     npm = js("packages/tokenfold/package.json")
+    server = js("server.json")
+    assert server.get("name") == npm.get("mcpName") == "io.github.snchimata/tokenfold", "MCP registry name drift"
+    assert server.get("version") == version, "MCP server version drift"
+    packages = server.get("packages")
+    assert isinstance(packages, list) and len(packages) == 1, "MCP descriptor must list one package"
+    package = packages[0]
+    assert package.get("version") == version, "MCP npm package version drift"
+    assert package.get("identifier") == npm["name"], "MCP npm package name drift"
+    assert package.get("registryType") == "npm" and package.get("registryBaseUrl") == "https://registry.npmjs.org", (
+        "MCP descriptor must point to the public npm registry"
+    )
+    assert package.get("runtimeHint") == "npx" and package.get("transport") == {"type": "stdio"}, (
+        "MCP npm package must launch npx over stdio"
+    )
+    assert package.get("packageArguments") == [{"type": "positional", "value": v} for v in ("mcp", "serve")], (
+        "MCP npm package must launch mcp serve"
+    )
+    assert not package.get("runtimeArguments") and not package.get("environmentVariables"), (
+        "MCP npm package must leave runtime arguments and environment to the host"
+    )
     lock = js("packages/tokenfold/package-lock.json")
     assert npm["version"] == lock["version"] == lock["packages"][""]["version"] == version
     optional = npm["optionalDependencies"]

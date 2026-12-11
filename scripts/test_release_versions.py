@@ -18,7 +18,7 @@ class ReleaseVersions(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        paths = [ROOT / "Cargo.toml", ROOT / "Cargo.lock", *ROOT.glob("crates/*/Cargo.toml"),
+        paths = [ROOT / "Cargo.toml", ROOT / "Cargo.lock", ROOT / "server.json", *ROOT.glob("crates/*/Cargo.toml"),
                  *ROOT.glob("crates/tokenfold-node/npm/*/package.json"),
                  ROOT / "packages/tokenfold/package.json", ROOT / "packages/tokenfold/package-lock.json",
                  ROOT / "crates/tokenfold-py/pyproject.toml",
@@ -46,6 +46,26 @@ class ReleaseVersions(unittest.TestCase):
         manifest.write_text(json.dumps(value))
         with self.assertRaises(AssertionError):
             self.module.check(self.root)
+
+    def test_mcp_registry_metadata_detects_drift(self):
+        descriptor = self.root / "server.json"
+        npm = self.root / "packages/tokenfold/package.json"
+        manifest = json.loads(npm.read_bytes())
+        value = json.loads(descriptor.read_bytes())
+        package = value["packages"][0]
+        for obj, key, bad in ((manifest, "mcpName", None), (value, "name", "io.github.other/tokenfold"),
+                              (value, "version", "0.0.0"), (package, "version", "0.0.0"),
+                              (package, "identifier", "other"), (package, "transport", {"type": "sse"}),
+                              (package, "runtimeHint", "node"), (package, "packageArguments", [])):
+            with self.subTest(field=key, value=bad):
+                original = obj[key]
+                obj[key] = bad
+                path, document = (npm, manifest) if obj is manifest else (descriptor, value)
+                path.write_text(json.dumps(document), encoding="utf8")
+                with self.assertRaisesRegex(AssertionError, "MCP"):
+                    self.module.check(self.root)
+                obj[key] = original
+                path.write_text(json.dumps(document), encoding="utf8")
 
     def test_prerelease_uses_normalized_python_version_and_exact_runtime_extra(self):
         python = self.root / "crates/tokenfold-py/pyproject.toml"

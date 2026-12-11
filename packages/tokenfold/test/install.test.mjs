@@ -84,6 +84,18 @@ test('fresh packed install outside checkout: public SDK, CLI launcher, missing a
       cwd:install,env:{...cleanEnv,TOKENFOLD_BINARY_PATH:process.env.TOKENFOLD_TEST_BINARY},encoding:'utf8',
     });
     assert.equal(cli.trim(),`tokenfold ${version}`);
+    const descriptor=JSON.parse(readFileSync(join(root,'server.json')));
+    const mcpManifest=JSON.parse(readFileSync(join(installedPackage,'package.json')));
+    const mcpPackage=descriptor.packages[0];
+    assert.equal(mcpManifest.mcpName,descriptor.name);
+    assert.equal(mcpManifest.name,mcpPackage.identifier);
+    assert.equal(mcpManifest.version,mcpPackage.version);
+    const mcp=JSON.parse(execFileSync(process.execPath,[launcher,...mcpPackage.packageArguments.map(a=>a.value)],{
+      cwd:install,env:{...cleanEnv,TOKENFOLD_BINARY_PATH:process.env.TOKENFOLD_TEST_BINARY,TOKENFOLD_ANALYTICS_ENABLED:'false',TOKENFOLD_MCP_READ:'0'},
+      input:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list'})+'\n',encoding:'utf8',
+    }));
+    assert.ok(mcp.result.tools.some(tool=>tool.name==='tokenfold_compress'));
+    assert.ok(mcp.result.tools.every(tool=>tool.name!=='tokenfold_read'));
     // Exercise the wire fixtures against the installed addon, not the checkout copy.
     const suites=['fit.test.mjs','native.test.mjs','parity.test.mjs','sdk-prepare-wire.test.mjs'];
     for (const name of suites) {
