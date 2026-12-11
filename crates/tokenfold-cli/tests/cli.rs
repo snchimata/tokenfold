@@ -279,6 +279,7 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
             .env_remove("TOKENFOLD_PROXY_HTTP_PROXY")
             .env_remove("TOKENFOLD_PROXY_NO_ENV_PROXY")
             .env_remove("TOKENFOLD_PROXY_ALLOW_CLIENT_UPSTREAM")
+            .env_remove("TOKENFOLD_PROXY_ROUTE_HEADER")
             .env_remove("ALL_PROXY")
             .env_remove("all_proxy")
             .env_remove("HTTPS_PROXY")
@@ -3928,6 +3929,14 @@ fn config_show_reports_proxy_value_sources_without_exposing_paths_or_credentials
             "https://private-selection.invalid",
         )
         .env_remove("TOKENFOLD_PROXY_HTTP_PROXY")
+        .env(
+            "TOKENFOLD_PROXY_ROUTE_HEADER",
+            "Authorization=ENV:TF_FIXTURE_CONFIG_ROUTE_HEADER",
+        )
+        .env(
+            "TF_FIXTURE_CONFIG_ROUTE_HEADER",
+            "keep-fixture-header-private",
+        )
         .env("TOKENFOLD_PROXY_OBSERVE", "true")
         .env("TOKENFOLD_PROXY_MAX_COMPRESS_BYTES", " 43 ")
         .env("TOKENFOLD_PROXY_RESPONSE_TIMEOUT_SECS", "11")
@@ -3949,10 +3958,16 @@ fn config_show_reports_proxy_value_sources_without_exposing_paths_or_credentials
         !text.contains("keep-this-out-of-output")
             && !text.contains("private-egress")
             && !text.contains("private-selection.invalid")
+            && !text.contains("TF_FIXTURE_CONFIG_ROUTE_HEADER")
+            && !text.contains("keep-fixture-header-private")
             && !text.contains("fixture-private")
             && !text.contains("effective_proxy_config")
     );
     let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        report["proxy"]["route_headers"],
+        serde_json::json!({"count":1,"source":"environment"})
+    );
     assert_eq!(
         report["proxy"]["workers"],
         serde_json::json!({"value":3,"source":"environment"})

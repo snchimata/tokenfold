@@ -89,7 +89,7 @@ fn main() {
         eprintln!("error: configure --upstream, TOKENFOLD_PROXY_UPSTREAM or [proxy].upstream");
         std::process::exit(2);
     };
-    let routes = routes::Routes::parse(
+    let mut routes = routes::Routes::parse(
         upstream,
         &cli.routes,
         &cli.allow_client_upstream,
@@ -99,6 +99,12 @@ fn main() {
         eprintln!("error: {message}");
         std::process::exit(5);
     });
+    routes
+        .bind_headers(&cli.route_headers)
+        .unwrap_or_else(|message| {
+            eprintln!("error: {message}");
+            std::process::exit(5);
+        });
     let tls_roots = upstream::tls_roots(cli.ca_bundle.as_deref()).unwrap_or_else(|message| {
         eprintln!("error: {message}");
         std::process::exit(5);
@@ -242,6 +248,7 @@ fn main() {
         && cli.idle_exit_secs.is_none()
         && !cli.no_compress
         && !cli.observe
+        && cli.route_headers.is_empty()
         && !cli.no_env_proxy
         && cli.http_proxy.is_none()
         && !ambient_egress

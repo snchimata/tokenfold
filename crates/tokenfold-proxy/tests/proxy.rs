@@ -123,6 +123,7 @@ impl ProxyProcess {
             .env_remove("TOKENFOLD_PROXY_TOKEN")
             .env_remove("TOKENFOLD_PROXY_ROUTE")
             .env_remove("TOKENFOLD_PROXY_ALLOW_CLIENT_UPSTREAM")
+            .env_remove("TOKENFOLD_PROXY_ROUTE_HEADER")
             .env_remove("TOKENFOLD_PROXY_CA_BUNDLE")
             .env_remove("TOKENFOLD_PROXY_CACHE_MODE")
             .env_remove("TOKENFOLD_PROXY_ENVELOPE_MINIFY")
@@ -1099,6 +1100,249 @@ fn trusted_upstream_selection_isolates_pins_without_changing_the_measurement_ses
 }
 
 #[test]
+fn operator_route_headers_scope_pins_across_custom_credential_rotation() {
+    let root = unique_temp_path("operator-route-credential-rotation");
+    let snapshot = root.join("ledger.json");
+    let (upstream, _) = spawn_echo_upstream_for(6);
+    let mut request = chat_with_one_tool_result();
+    request["model"] = "gpt-4o".into();
+    let anchor = "call_0123456789abcdef012345";
+    request["messages"][1]["tool_calls"][0]["id"] = anchor.into();
+    request["messages"][2]["tool_call_id"] = anchor.into();
+    let results: serde_json::Value =
+        serde_json::from_str(request["messages"][2]["content"].as_str().unwrap()).unwrap();
+    request["messages"][2]["content"] = serde_json::to_string_pretty(&results).unwrap().into();
+    let wire = request.to_string();
+    let client: ureq::Agent = ureq::Agent::config_builder().proxy(None).build().into();
+    let session = "caller-session-over-rotation";
+    let measured_session = opaque_id(session);
+
+    for (credential, expected_pins) in [("fixture-old", 2), ("fixture-old", 2), ("fixture-new", 4)]
+    {
+        let proxy = ProxyProcess::start_with_env(
+            &format!("http://{upstream}"),
+            &[
+                "--route-header",
+                "Authorization=ENV:TF_FIXTURE_AUTH",
+                "--route-header",
+                "X-Custom-Tenant-Key=ENV:TF_FIXTURE_ROTATING_AUTH",
+                "--no-env-proxy",
+                "--observation-ledger-path",
+                snapshot.to_str().unwrap(),
+            ],
+            &[
+                ("TF_FIXTURE_AUTH", "Bearer fixed-fixture-principal"),
+                ("TF_FIXTURE_ROTATING_AUTH", credential),
+            ],
+        );
+        for explicit in [true, false] {
+            let mut outgoing = client
+                .post(proxy.url("/v1/chat/completions"))
+                .header("Content-Type", "application/json");
+            if explicit {
+                outgoing = outgoing.header("X-TokenFold-Session-Id", session);
+            }
+            assert_eq!(
+                body_text(outgoing.send(wire.as_bytes()).unwrap()),
+                r#"{"echo":true}"#
+            );
+        }
+        let recorded = std::fs::read_to_string(&snapshot).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&recorded).unwrap();
+        assert_eq!(doc["sessions"].as_object().unwrap().len(), expected_pins);
+        assert!(
+            !recorded.contains(session)
+                && !recorded.contains("fixture-old")
+                && !recorded.contains("fixture-new")
+        );
+        assert_eq!(
+            wait_for_events(&proxy, 2)[0].session_id.as_deref(),
+            Some(measured_session.as_str())
+        );
+    }
+    std::fs::remove_file(&snapshot).unwrap();
+    std::fs::remove_file(snapshot.with_extension("ledger-lock")).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn operator_route_headers_replace_client_copies_without_crossing_routes_or_retries() {
+    let default = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let named = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let default_base = format!("http://{}", default.server_addr());
+    let named_base = format!("http://{}", named.server_addr());
+    let named_route = format!("/special={named_base},name=lane");
+    let proxy = ProxyProcess::start_with_env(
+        &default_base,
+        &[
+            "--route",
+            &named_route,
+            "--allow-client-upstream",
+            &named_base,
+            "--no-env-proxy",
+            "--route-header",
+            "Authorization=ENV:TF_FIXTURE_DEFAULT_AUTH",
+            "--route-header",
+            "lane:X-Api-Key=ENV:TF_FIXTURE_LANE_AUTH",
+            "--retry-max-attempts",
+            "1",
+            "--upstream-timeout-secs",
+            "3",
+        ],
+        &[
+            ("TF_FIXTURE_DEFAULT_AUTH", "Bearer fixture-default-auth"),
+            ("TF_FIXTURE_LANE_AUTH", "fixture-lane-auth"),
+        ],
+    );
+    let client: ureq::Agent = ureq::Agent::config_builder().proxy(None).build().into();
+    assert_eq!(
+        client.get(proxy.url("/readyz")).call().unwrap().status(),
+        200
+    );
+    assert!(
+        default
+            .recv_timeout(Duration::from_millis(25))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        named
+            .recv_timeout(Duration::from_millis(25))
+            .unwrap()
+            .is_none()
+    );
+
+    let first = thread::spawn(move || {
+        for status in [429, 200] {
+            let request = default
+                .recv_timeout(Duration::from_secs(4))
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.url(), "/v1/models");
+            let auth = request
+                .headers()
+                .iter()
+                .filter(|h| h.field.equiv("Authorization"))
+                .map(|h| h.value.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(auth, ["Bearer fixture-default-auth"]);
+            assert!(!request.headers().iter().any(|h| h.field.equiv("X-Api-Key")));
+            request
+                .respond(
+                    Response::from_string("default")
+                        .with_status_code(StatusCode(status))
+                        .with_header(Header::from_bytes("Retry-After", "0").unwrap()),
+                )
+                .unwrap();
+        }
+    });
+    let second =
+        thread::spawn(move || {
+            for (path, expected) in [
+                ("/v1/models", Some("fixture-lane-auth")),
+                ("/special/v1/models", Some("fixture-lane-auth")),
+                ("/v1/models", None),
+            ] {
+                let request = named.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
+                assert_eq!(request.url(), path);
+                let keys = request
+                    .headers()
+                    .iter()
+                    .filter(|h| h.field.equiv("X-Api-Key"))
+                    .map(|h| h.value.as_str())
+                    .collect::<Vec<_>>();
+                assert_eq!(keys, expected.into_iter().collect::<Vec<_>>());
+                assert!(!request.headers().iter().any(
+                    |h| h.field.equiv("Authorization") || h.field.equiv("X-TokenFold-Upstream")
+                ));
+                request.respond(Response::from_string("named")).unwrap();
+            }
+        });
+
+    let response = client
+        .get(proxy.url("/v1/models"))
+        .header("Authorization", "Basic caller-one")
+        .header("authorization", "Bearer caller-two")
+        .call()
+        .unwrap();
+    assert_eq!(body_text(response), "default");
+    let response = client
+        .get(proxy.url("/v1/models"))
+        .header("X-TokenFold-Upstream", "lane")
+        .header("X-Api-Key", "caller-one")
+        .header("x-api-key", "caller-two")
+        .call()
+        .unwrap();
+    assert_eq!(body_text(response), "named");
+    assert_eq!(
+        body_text(client.get(proxy.url("/special/v1/models")).call().unwrap()),
+        "named"
+    );
+    let response = client
+        .get(proxy.url("/v1/models"))
+        .header("X-TokenFold-Upstream", named_base)
+        .call()
+        .unwrap();
+    assert_eq!(body_text(response), "named");
+    first.join().unwrap();
+    second.join().unwrap();
+    let log = proxy.stderr_snapshot();
+    assert!(
+        !log.contains("fixture-default-auth") && !log.contains("fixture-lane-auth"),
+        "{log}"
+    );
+    let events = wait_for_events(&proxy, 5);
+    use tokenfold_core::measurement::AuthKind::{ApiKey, Bearer, None as NoAuth};
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.auth_kind.unwrap())
+            .collect::<Vec<_>>(),
+        [Bearer, Bearer, ApiKey, ApiKey, NoAuth]
+    );
+}
+
+#[test]
+fn operator_route_headers_reject_unsafe_or_missing_settings_without_echoing_values() {
+    for args in [
+        &["--route-header", "Authorization=ENV:TF_FIXTURE_MISSING"][..],
+        &["--route-header", "Authorization=ENV:TF_FIXTURE_BAD_AUTH"][..],
+        &["--route-header", "Host=ENV:TF_FIXTURE_AUTH"][..],
+        &["--route-header", "HTTP2-Settings=ENV:TF_FIXTURE_AUTH"][..],
+        &["--route-header", "X-TokenFold-Upstream=ENV:TF_FIXTURE_AUTH"][..],
+        &["--route-header", "Content-Encoding=ENV:TF_FIXTURE_AUTH"][..],
+        &[
+            "--route-header",
+            "private-route:Authorization=ENV:TF_FIXTURE_AUTH",
+        ][..],
+        &[
+            "--route-header",
+            "Authorization=ENV:TF_FIXTURE_AUTH",
+            "--route-header",
+            "authorization=ENV:TF_FIXTURE_AUTH",
+        ][..],
+    ] {
+        let output = Command::new(bin())
+            .args(["--upstream", "https://example.invalid"])
+            .args(args)
+            .env_remove("TF_FIXTURE_MISSING")
+            .env("TF_FIXTURE_BAD_AUTH", "secret-canary\r\nnot-a-header")
+            .env("TF_FIXTURE_AUTH", "secret-canary")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(5), "{stderr}");
+        assert!(stderr.contains("--route-header"), "{stderr}");
+        assert!(
+            !stderr.contains("secret-canary")
+                && !stderr.contains("private-route")
+                && !stderr.contains("TF_FIXTURE"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
 fn trusted_routes_from_host_config_keep_control_endpoints_local() {
     let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let addr = upstream.server_addr();
@@ -1878,9 +2122,10 @@ fn registers_the_actual_bound_proxy_and_client_usage_under_the_explicit_data_roo
 }
 
 #[test]
-fn redirected_or_idling_proxies_do_not_offer_launcher_reuse() {
+fn custom_transport_or_lifetime_proxies_do_not_offer_launcher_reuse() {
     for args in [
         ["--route", "/v1=https://other.invalid"],
+        ["--route-header", "Authorization=ENV:TF_FIXTURE_REUSE_AUTH"],
         ["--idle-exit-secs", "60"],
         ["--cache-mode", "token"],
         ["--upstream-timeout-secs", "60"],
@@ -1890,7 +2135,11 @@ fn redirected_or_idling_proxies_do_not_offer_launcher_reuse() {
         ["--retry-max-attempts", "1"],
         ["--http-proxy", "http://127.0.0.1:1"],
     ] {
-        let proxy = ProxyProcess::start("https://example.invalid", &args);
+        let proxy = ProxyProcess::start_with_env(
+            "https://example.invalid",
+            &args,
+            &[("TF_FIXTURE_REUSE_AUTH", "Bearer fixture-reuse-auth")],
+        );
         let health: tokenfold_core::proxy_registry::ProxyIdentity =
             serde_json::from_str(&body_text(ureq::get(proxy.url("/health")).call().unwrap()))
                 .unwrap();

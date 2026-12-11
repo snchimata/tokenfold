@@ -809,6 +809,32 @@ HTTP 400 before forwarding. Without any named routes or allowlisted origins,
 the header is ignored and stripped as before. Explicit forwarding-session
 pins are isolated by the selected base URL when this feature is enabled.
 
+### Operator-supplied route headers
+
+Set `--route-header Authorization=ENV:PROVIDER_AUTH` for the default upstream.
+For a route configured with `name=anthropic`, set
+`--route-header anthropic:X-Api-Key=ENV:ANTHROPIC_API_KEY` instead. Repeat the
+flag for additional fields. Trusted configuration can also use a
+`[proxy].route_headers` array or comma-separated `TOKENFOLD_PROXY_ROUTE_HEADER`.
+As with routes, a higher-priority source replaces the whole list.
+
+The proxy reads the values from its own environment at startup and replaces all
+client copies of the configured fields, ignoring header-name case. A named
+route gets its own headers whether selected by path or by name. An allowlisted
+origin selected by URL does not inherit those headers, even at the same origin.
+Missing or invalid values, duplicate fields on one route, and transport,
+framing, or proxy-control fields are rejected at startup. `config show` lists
+only the count and source. Restart the proxy to rotate a value; the route will
+not reuse replay state or learned limits from its previous headers.
+
+Use HTTPS for credential-bearing upstreams. Admitted forwarding clients can
+use the configured credentials on routes they can select or reach by path;
+do not expose those routes to clients you do not trust.
+The proxy forwards upstream responses rather than screening them for credentials,
+so use only trusted upstreams that do not echo secret request headers.
+`tokenfold launch` shares its environment with the launched client; run the
+proxy separately if that client process must not have access to the variables.
+
 ### Outbound corporate proxy
 
 Set `--http-proxy https://proxy.example.com:8443`,

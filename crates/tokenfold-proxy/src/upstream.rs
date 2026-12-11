@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::{
@@ -10,6 +11,7 @@ use rustls::pki_types::{
     CertificateDer,
     pem::{PemObject, SectionKind},
 };
+use tiny_http::Header;
 use tokenfold_core::transforms::redaction::contains_secret;
 use ureq::http::{
     HeaderMap, Uri,
@@ -443,6 +445,8 @@ pub struct Upstream {
     scheme: Scheme,
     authority: Authority,
     path_prefix: String,
+    route_headers: Vec<Header>,
+    route_header_scope: Option<String>,
 }
 
 impl Upstream {
@@ -462,6 +466,63 @@ impl Upstream {
         // Hash the exact parsed base used to forward, including its mount path.
         tokenfold_core::retrieval_store::hex_sha256(
             format!("{}://{}{}", self.scheme, self.authority, self.path_prefix).as_bytes(),
+        )
+    }
+
+    pub(crate) fn route_header_scope(&self) -> Option<&str> {
+        self.route_header_scope.as_deref()
+    }
+
+    pub(crate) fn add_route_header(&mut self, header: Header) -> Result<(), &'static str> {
+        if self
+            .route_headers
+            .iter()
+            .any(|existing| existing.field == header.field)
+        {
+            return Err("duplicate --route-header field on one route");
+        }
+        if self.route_headers.len() >= 32
+            || self
+                .route_headers
+                .iter()
+                .chain(std::iter::once(&header))
+                .map(|item| item.field.as_str().len() + item.value.len())
+                .sum::<usize>()
+                > 16 * 1024
+        {
+            return Err("--route-header settings exceed the per-route limit");
+        }
+        self.route_headers.push(header);
+        self.route_headers
+            .sort_unstable_by(|a, b| a.field.as_str().cmp(b.field.as_str()));
+        let mut scope = self.fingerprint().into_bytes();
+        for header in &self.route_headers {
+            scope.push(0);
+            scope.extend_from_slice(header.field.as_str().as_bytes());
+            scope.push(0);
+            scope.extend_from_slice(header.value.as_bytes());
+        }
+        // Scope replay and provider limits even for custom credential or tenant fields.
+        self.route_header_scope = Some(tokenfold_core::retrieval_store::hex_sha256(&scope));
+        Ok(())
+    }
+
+    pub(crate) fn effective_headers<'a>(&self, inbound: &'a [Header]) -> Cow<'a, [Header]> {
+        if self.route_headers.is_empty() {
+            return Cow::Borrowed(inbound);
+        }
+        Cow::Owned(
+            inbound
+                .iter()
+                .filter(|header| {
+                    !self
+                        .route_headers
+                        .iter()
+                        .any(|trusted| header.field == trusted.field)
+                })
+                .chain(&self.route_headers)
+                .cloned()
+                .collect(),
         )
     }
 
@@ -538,6 +599,8 @@ impl Upstream {
             scheme,
             authority: authority.clone(),
             path_prefix: uri.path().trim_end_matches('/').to_owned(),
+            route_headers: Vec::new(),
+            route_header_scope: None,
         })
     }
 
@@ -558,6 +621,25 @@ impl Upstream {
             .build()
             .ok()
     }
+}
+
+pub(crate) fn should_forward_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    !matches!(
+        name.as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "trailers"
+            | "transfer-encoding"
+            | "upgrade"
+            | "host"
+            | "content-length"
+    ) && !name.starts_with("x-tokenfold-")
 }
 
 #[cfg(test)]

@@ -35,6 +35,9 @@ pub struct ProxyArgs {
     /// Trusted path route, PREFIX=URL[,name=N] (repeatable, longest whole prefix wins).
     #[arg(long = "route")]
     pub routes: Vec<String>,
+    /// Trusted provider header: [ROUTE:]NAME=ENV:VARIABLE (repeatable).
+    #[arg(long = "route-header")]
+    pub route_headers: Vec<String>,
     /// Exact HTTP(S) origin clients may select; repeat to allow additional origins.
     #[arg(long)]
     pub allow_client_upstream: Vec<String>,
@@ -317,6 +320,7 @@ impl ResolvedProxyArgs {
         for (id, count) in [
             ("allowed_hosts", a.allowed_hosts.len()),
             ("routes", a.routes.len()),
+            ("route_headers", a.route_headers.len()),
             ("allow_client_upstream", a.allow_client_upstream.len()),
             ("compressors", a.compressors.len()),
             ("disable", a.disable.len()),

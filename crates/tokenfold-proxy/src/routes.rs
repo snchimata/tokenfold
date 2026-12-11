@@ -1,11 +1,12 @@
 use std::{cmp::Reverse, collections::HashSet};
 
-use tiny_http::Method;
+use tiny_http::{Header, Method};
 use tokenfold_adapters::{AdapterFormat, observation::format_for_route};
+use ureq::http::header::{HeaderName, HeaderValue};
 
 use crate::{
     guard::{control_route, path_has_prefix, request_target},
-    upstream::Upstream,
+    upstream::{Upstream, should_forward_header},
 };
 
 pub(crate) fn provider_adapter(method: &Method, path: &str) -> Option<AdapterFormat> {
@@ -107,6 +108,65 @@ impl Routes {
 
     pub fn default_host(&self) -> &str {
         self.default.display_host()
+    }
+
+    pub(crate) fn bind_headers(&mut self, specs: &[String]) -> Result<(), &'static str> {
+        const INVALID: &str = "invalid --route-header; expected [ROUTE:]NAME=ENV:VARIABLE";
+        const VALUE: &str = "--route-header requires a valid, nonempty upstream header value";
+        for spec in specs {
+            let (target, source) = spec.split_once('=').ok_or(INVALID)?;
+            let variable = source.strip_prefix("ENV:").ok_or(INVALID)?;
+            let (route, name) = target
+                .split_once(':')
+                .map_or((None, target), |(route, name)| (Some(route), name));
+            if !variable
+                .as_bytes()
+                .first()
+                .is_some_and(|first| first.is_ascii_alphabetic() || *first == b'_')
+                || !variable
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return Err(INVALID);
+            }
+            let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| INVALID)?;
+            let name = name.as_str();
+            if !should_forward_header(name)
+                || name.starts_with("content-")
+                || name.starts_with("x-forwarded-")
+                || matches!(
+                    name,
+                    "accept-encoding" | "expect" | "forwarded" | "http2-settings" | "x-real-ip"
+                )
+            {
+                return Err(
+                    "--route-header may not set a transport, framing, or proxy-control header",
+                );
+            }
+            let upstream = match route {
+                None => &mut self.default,
+                Some(name) => {
+                    &mut self
+                        .by_prefix
+                        .iter_mut()
+                        .find(|route| route.name.as_deref() == Some(name))
+                        .ok_or("--route-header requires a configured route name")?
+                        .upstream
+                }
+            };
+            let value = std::env::var(variable).map_err(|_| VALUE)?;
+            if value.is_empty()
+                || value.trim() != value
+                || value.len() > 8 * 1024
+                || value.bytes().any(|b| b.is_ascii_control())
+            {
+                return Err(VALUE);
+            }
+            HeaderValue::from_str(&value).map_err(|_| VALUE)?;
+            let header = Header::from_bytes(name, value).map_err(|()| VALUE)?;
+            upstream.add_route_header(header)?;
+        }
+        Ok(())
     }
 
     pub fn default_fingerprint(&self) -> String {

@@ -60,6 +60,7 @@ use crate::{
     cache_layout, guard,
     routes::{Routes, count_generation_path, provider_adapter},
     thinking,
+    upstream::should_forward_header,
 };
 
 type BodyReader = Box<dyn Read>;
@@ -1333,7 +1334,13 @@ fn provider_scope_headers(
     Some(values)
 }
 
-fn context_limit_key(headers: &[Header], uri: &Uri, model: &str, loopback: bool) -> Option<String> {
+fn context_limit_key(
+    headers: &[Header],
+    uri: &Uri,
+    model: &str,
+    loopback: bool,
+    route_header_scope: Option<&str>,
+) -> Option<String> {
     let scope = lineage_credential_scope(headers).or_else(|| {
         if loopback && provider_auth_kind(headers) == AuthKind::None {
             provider_scope_headers(headers)
@@ -1343,7 +1350,15 @@ fn context_limit_key(headers: &[Header], uri: &Uri, model: &str, loopback: bool)
     })?;
     // Includes Anthropic-Beta byte-for-byte; an opted-in window never learns into the base scope.
     let scope = serde_json::to_vec(&("anthropic-context:1", uri.to_string(), model, scope)).ok()?;
-    Some(hex_sha256(&scope))
+    Some(scoped_provider_hash(scope, route_header_scope))
+}
+
+fn scoped_provider_hash(mut scope: Vec<u8>, route_header_scope: Option<&str>) -> String {
+    if let Some(headers) = route_header_scope {
+        scope.push(0);
+        scope.extend_from_slice(headers.as_bytes());
+    }
+    hex_sha256(&scope)
 }
 
 fn automatic_lineage(
@@ -1351,6 +1366,7 @@ fn automatic_lineage(
     uri: &Uri,
     count_only: bool,
     credentials: [Option<&str>; LINEAGE_SCOPE_HEADERS.len()],
+    route_header_scope: Option<&str>,
 ) -> Option<String> {
     let model = metadata
         .model
@@ -1374,7 +1390,10 @@ fn automatic_lineage(
     ))
     .ok()?;
     // Internal domain separator cannot be supplied as an explicit session ID.
-    Some(format!("\0lineage:{}", hex_sha256(&scope)))
+    Some(format!(
+        "\0lineage:{}",
+        scoped_provider_hash(scope, route_header_scope)
+    ))
 }
 
 // ---- provider passthrough ----
@@ -1423,6 +1442,9 @@ fn handle_passthrough(
     let Some(uri) = upstream.request_uri(target) else {
         return error_response(400, "invalid HTTP request target");
     };
+    let effective_headers = upstream.effective_headers(headers);
+    let headers = effective_headers.as_ref();
+    let route_header_scope = upstream.route_header_scope();
     // Count uses the generation policy, not its upstream URI or its publication rights.
     let generation = count_generation_path(&method, path);
     let count_only = generation.is_some();
@@ -1486,15 +1508,23 @@ fn handle_passthrough(
             &uri,
             count_only,
             credentials,
+            route_header_scope,
         )
     });
     let explicit_session = explicit_session.filter(|id| !id.chars().any(char::is_control));
     let scoped_session = explicit_session
-        .filter(|_| config.stable_cache && selection_enabled)
+        .filter(|_| config.stable_cache && (selection_enabled || route_header_scope.is_some()))
         .map(|id| {
+            let fallback;
+            let scope = if let Some(scope) = route_header_scope {
+                scope
+            } else {
+                fallback = upstream.fingerprint();
+                &fallback
+            };
             format!(
                 "\0upstream-session:{}",
-                hex_sha256(format!("{}\0{id}", upstream.fingerprint()).as_bytes())
+                hex_sha256(format!("{scope}\0{id}").as_bytes())
             )
         });
     let session_id = scoped_session
@@ -1996,8 +2026,15 @@ fn handle_passthrough(
         long_model.is_some()
             || crate::context_limit::request_model(&forward_body).as_deref() == Some(model)
     };
-    let context_key = context_model
-        .and_then(|model| context_limit_key(headers, &uri, model, upstream.is_numeric_loopback()));
+    let context_key = context_model.and_then(|model| {
+        context_limit_key(
+            headers,
+            &uri,
+            model,
+            upstream.is_numeric_loopback(),
+            route_header_scope,
+        )
+    });
     let (status, mut response) = match upstream_result {
         Ok(response) => {
             let applied_report = report.as_ref().filter(|_| !config.observe);
@@ -2211,23 +2248,6 @@ fn terminal_sink(ledger: Option<&ProxyLedgerAttempt>) -> EventSink {
         }
         None => Box::new(|event| log_event(&event)),
     }
-}
-
-fn should_forward_header(name: &str) -> bool {
-    !matches!(
-        name.to_ascii_lowercase().as_str(),
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailer"
-            | "trailers"
-            | "transfer-encoding"
-            | "upgrade"
-            | "host"
-            | "content-length"
-    ) && !name.to_ascii_lowercase().starts_with("x-tokenfold-")
 }
 
 fn forward_with_retries(
@@ -2991,8 +3011,28 @@ mod response_tests {
     fn context_limit_learning_isolates_selected_upstream_path_and_rejects_ambiguous_headers() {
         let original: Uri = "https://one.invalid/a/v1/messages".parse().unwrap();
         let auth = Header::from_bytes("Authorization", "Bearer fixture-principal").unwrap();
-        let key = context_limit_key(std::slice::from_ref(&auth), &original, "fixture", false);
+        let key = context_limit_key(
+            std::slice::from_ref(&auth),
+            &original,
+            "fixture",
+            false,
+            None,
+        );
         assert!(key.is_some());
+        let operator = |scope| {
+            context_limit_key(
+                std::slice::from_ref(&auth),
+                &original,
+                "fixture",
+                false,
+                scope,
+            )
+        };
+        assert_ne!(operator(None), operator(Some("first-route-hash")));
+        assert_ne!(
+            operator(Some("first-route-hash")),
+            operator(Some("second-route-hash"))
+        );
         for other in [
             "https://two.invalid/a/v1/messages",
             "https://one.invalid/b/v1/messages",
@@ -3004,15 +3044,23 @@ mod response_tests {
                     std::slice::from_ref(&auth),
                     &other.parse().unwrap(),
                     "fixture",
-                    false
+                    false,
+                    None,
                 ),
             );
         }
         let beta = Header::from_bytes("Anthropic-Beta", "context-1m-2025-08-07").unwrap();
         assert!(
-            context_limit_key(&[auth, beta.clone(), beta], &original, "fixture", false).is_none()
+            context_limit_key(
+                &[auth, beta.clone(), beta],
+                &original,
+                "fixture",
+                false,
+                None
+            )
+            .is_none()
         );
-        assert!(context_limit_key(&[], &original, "fixture", false).is_none());
+        assert!(context_limit_key(&[], &original, "fixture", false, None).is_none());
     }
 
     #[test]
@@ -3053,13 +3101,13 @@ mod response_tests {
             auth.clone(),
             Header::from_bytes("ChatGPT-Account-Id", "fixture-account").unwrap(),
         ];
-        let lineage = automatic_lineage(&metadata, &generation, false, scope).unwrap();
+        let lineage = automatic_lineage(&metadata, &generation, false, scope, None).unwrap();
         assert_eq!(
-            automatic_lineage(&metadata, &count, true, scope).as_deref(),
+            automatic_lineage(&metadata, &count, true, scope, None).as_deref(),
             Some(lineage.as_str())
         );
         assert_ne!(
-            automatic_lineage(&metadata, &route, false, scope).as_deref(),
+            automatic_lineage(&metadata, &route, false, scope, None).as_deref(),
             Some(lineage.as_str())
         );
         assert_ne!(
@@ -3067,7 +3115,8 @@ mod response_tests {
                 &metadata,
                 &generation,
                 false,
-                lineage_credential_scope(&project).unwrap()
+                lineage_credential_scope(&project).unwrap(),
+                None,
             )
             .as_deref(),
             Some(lineage.as_str())

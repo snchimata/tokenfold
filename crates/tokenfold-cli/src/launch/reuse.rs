@@ -18,6 +18,7 @@ pub(super) fn find(port: u16, upstream: &str, options: &[OsString]) -> Option<So
     let args = resolved.args;
     if args.stateless
         || !args.routes.is_empty()
+        || !args.route_headers.is_empty()
         || !args.allow_client_upstream.is_empty()
         || args.idle_exit_secs.is_some()
         || args.no_compress
