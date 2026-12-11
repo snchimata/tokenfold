@@ -390,7 +390,9 @@ fn prepare_policy(
         for id in allowed.iter().filter(|id| {
             matches!(
                 id.as_str(),
-                crate::transforms::terminal::ID | crate::transforms::mixed::ID
+                crate::transforms::terminal::ID
+                    | crate::transforms::mixed::ID
+                    | crate::transforms::scalar_array::ID
             ) || (id.as_str() != crate::transforms::search::TRANSFORM_ID
                 && crate::modes::is_native_fold_id(id))
         }) {

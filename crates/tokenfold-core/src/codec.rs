@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::TokenFoldError;
-use crate::transforms::{json_dict, json_fold, log_fold, mixed, runs, search};
+use crate::transforms::{json_dict, json_fold, log_fold, mixed, runs, scalar_array, search};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -92,10 +92,10 @@ pub(crate) fn toon_literal_json(
         // Match the public decoder's order without restarting verification on an unchecked clock.
         let invalid_frame =
             |e| TokenFoldError::InvalidInput(format!("invalid Tokenfold JSON frame: {e}"));
-        let Some(sparse) = json_fold::contains_sparse_frames_checked(value, &mut **check) else {
+        let Some(bounded) = json_fold::contains_bounded_frames_checked(value, &mut **check) else {
             return Ok(None);
         };
-        let limit = if sparse {
+        let limit = if bounded {
             crate::sdk::MAX_RESTORE_BYTES
         } else {
             usize::MAX
@@ -103,8 +103,8 @@ pub(crate) fn toon_literal_json(
         let Some(undicted) = json_dict::undict_json_limited_checked(value, limit, &mut **check)
             .map_err(invalid_frame)?
         else {
-            return if sparse && !check() {
-                Err(sparse_too_large())
+            return if bounded && !check() {
+                Err(bounded_json_too_large())
             } else {
                 Ok(None)
             };
@@ -114,8 +114,8 @@ pub(crate) fn toon_literal_json(
             return Ok(None);
         }
         let result = result.map_err(invalid_frame)?;
-        return if sparse && result.is_none() {
-            Err(sparse_too_large())
+        return if bounded && result.is_none() {
+            Err(bounded_json_too_large())
         } else {
             Ok(result)
         };
@@ -212,7 +212,7 @@ fn decode_json(input: &[u8]) -> Result<Vec<u8>, TokenFoldError> {
         return crate::transforms::json::minify_json(input)
             .map_err(|e| TokenFoldError::InvalidInput(format!("invalid JSON: {e}")));
     }
-    if json_fold::contains_sparse_frames(&value) {
+    if json_fold::contains_bounded_frames(&value) {
         let value = crate::safety::parse_unambiguous_json(input).map_err(|e| {
             TokenFoldError::InvalidInput(format!("invalid Tokenfold JSON frame: {e}"))
         })?;
@@ -221,12 +221,12 @@ fn decode_json(input: &[u8]) -> Result<Vec<u8>, TokenFoldError> {
             .map_err(|e| {
                 TokenFoldError::InvalidInput(format!("invalid Tokenfold JSON frame: {e}"))
             })?
-            .ok_or_else(sparse_too_large)?;
+            .ok_or_else(bounded_json_too_large)?;
         return json_fold::unfold_json_limited(&undicted, limit)
             .map_err(|e| {
                 TokenFoldError::InvalidInput(format!("invalid Tokenfold JSON frame: {e}"))
             })?
-            .ok_or_else(sparse_too_large);
+            .ok_or_else(bounded_json_too_large);
     }
     drop(value);
     let undicted = json_dict::undict_json(input)
@@ -235,8 +235,8 @@ fn decode_json(input: &[u8]) -> Result<Vec<u8>, TokenFoldError> {
         .map_err(|e| TokenFoldError::InvalidInput(format!("invalid Tokenfold JSON frame: {e}")))
 }
 
-fn sparse_too_large() -> TokenFoldError {
-    TokenFoldError::InvalidInput("sparse JSON exceeds the restore limit".into())
+fn bounded_json_too_large() -> TokenFoldError {
+    TokenFoldError::InvalidInput("folded JSON exceeds the restore limit".into())
 }
 
 /// Prove the JSON wire inverse without expanding past the supplied original or deadline.
@@ -257,11 +257,11 @@ pub fn json_roundtrip_checked(
         Some(false) => crate::transforms::json::strip_whitespace(replacement, &mut expired),
         Some(true) => {
             // The public decoder removes dictionary framing before unfolding columns.
-            let Some(sparse) = json_fold::contains_sparse_frames_checked(&value, &mut expired)
+            let Some(bounded) = json_fold::contains_bounded_frames_checked(&value, &mut expired)
             else {
                 return false;
             };
-            let limit = if sparse {
+            let limit = if bounded {
                 original.len().min(crate::sdk::MAX_RESTORE_BYTES)
             } else {
                 original.len()
@@ -309,7 +309,11 @@ pub(crate) fn contains_folded_frame_checked(
                         cols.iter().all(|col| !expired() && col.is_string())
                             && map.get("__tf_rows__").is_some_and(Value::is_array)
                     });
-            if dictionary || columns || json_fold::is_sparse_frame(map) {
+            if dictionary
+                || columns
+                || json_fold::is_sparse_frame(map)
+                || scalar_array::is_frame(map)
+            {
                 return Some(true);
             }
             for child in map.values() {
@@ -403,6 +407,28 @@ mod tests {
                 || false
             ));
         }
+    }
+
+    #[test]
+    fn scalar_array_inverse_polls_during_a_single_long_run() {
+        let frame =
+            br#"{"__tf_scalar_groups__":{"string":[[4096,"x"]]},"__tf_scalar_order__":[[3,4096]]}"#;
+        let mut polls = 0;
+        let limit = 32 * 1024;
+        assert!(
+            json_fold::unfold_json_limited(frame, limit)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            json_fold::unfold_json_limited_checked(frame, limit, || {
+                polls += 1;
+                polls >= 1000
+            })
+            .unwrap()
+            .is_none()
+        );
+        assert!(polls >= 1000);
     }
 
     #[test]

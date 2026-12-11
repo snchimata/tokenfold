@@ -15,11 +15,11 @@ pub(crate) fn is_sparse_frame(map: &Map<String, Value>) -> bool {
     map.len() == 3 && map.contains_key(COLS) && map.contains_key(ROWS) && map.contains_key(SHAPES)
 }
 
-pub(crate) fn contains_sparse_frames(value: &Value) -> bool {
-    contains_sparse_frames_checked(value, &mut || false).expect("unbounded scan cannot expire")
+pub(crate) fn contains_bounded_frames(value: &Value) -> bool {
+    contains_bounded_frames_checked(value, &mut || false).expect("unbounded scan cannot expire")
 }
 
-pub(crate) fn contains_sparse_frames_checked(
+pub(crate) fn contains_bounded_frames_checked(
     value: &Value,
     expired: &mut (impl FnMut() -> bool + ?Sized),
 ) -> Option<bool> {
@@ -27,7 +27,11 @@ pub(crate) fn contains_sparse_frames_checked(
         return None;
     }
     match value {
-        Value::Object(map) if is_sparse_frame(map) => Some(true),
+        Value::Object(map)
+            if is_sparse_frame(map) || crate::transforms::scalar_array::is_frame(map) =>
+        {
+            Some(true)
+        }
         Value::Object(map) => contains_in_children(map.values(), expired),
         Value::Array(items) => contains_in_children(items.iter(), expired),
         _ => Some(false),
@@ -39,7 +43,7 @@ fn contains_in_children<'a>(
     expired: &mut (impl FnMut() -> bool + ?Sized),
 ) -> Option<bool> {
     for value in values {
-        if contains_sparse_frames_checked(value, expired)? {
+        if contains_bounded_frames_checked(value, expired)? {
             return Some(true);
         }
     }

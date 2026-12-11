@@ -41,6 +41,7 @@ impl FeatureReason {
 pub enum TransformId {
     JsonMinify,
     JsonFieldFold,
+    ScalarArrayFold,
     JsonValueDict,
     SchemaCompaction,
     SearchFold,
@@ -59,6 +60,7 @@ impl TransformId {
         match self {
             TransformId::JsonMinify => "json_minify",
             TransformId::JsonFieldFold => "json_field_fold",
+            TransformId::ScalarArrayFold => crate::transforms::scalar_array::ID,
             TransformId::JsonValueDict => "json_value_dict",
             TransformId::SchemaCompaction => "schema_compaction",
             TransformId::SearchFold => crate::transforms::search::TRANSFORM_ID,
@@ -139,6 +141,9 @@ impl ModeEntry {
     }
 
     pub(crate) fn allows_representation(&self, representation: Option<Representation>) -> bool {
+        if self.transform_id == TransformId::ScalarArrayFold {
+            return representation == Some(Representation::Folded);
+        }
         !matches!(
             (representation, self.transform_id),
             (
@@ -237,6 +242,12 @@ pub static ALL_ENTRIES: &[ModeEntry] = &[
         max_ratio_aggressive: 1.0,
         task_scopes: &[TaskScope::All],
         applicable_formats: &[InputFormat::Json],
+    },
+    ModeEntry {
+        transform_id: TransformId::ScalarArrayFold,
+        version: crate::transforms::scalar_array::VERSION,
+        applicable_formats: &[InputFormat::Json],
+        ..NATIVE_TEXT_FOLD
     },
     // json_value_dict (v0.2): reversible value deduplication. Runs AFTER json_field_fold so it
     // also collapses the repeated nested values folding surfaces across rows. Lossless

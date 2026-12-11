@@ -188,10 +188,17 @@ fn restore_inline(bytes: Vec<u8>) -> Result<Vec<u8>, Code> {
             .map(String::into_bytes)
             .ok_or(Code::TooLarge);
     }
-    if matches!(bytes.trim_ascii_start().first(), Some(b'{' | b'['))
-        && let Ok(value) = crate::safety::parse_unambiguous_json(&bytes)
-        && contains_folded_frame(&value)
-    {
+    if matches!(bytes.trim_ascii_start().first(), Some(b'{' | b'[')) {
+        let value = match crate::safety::parse_unambiguous_json(&bytes) {
+            Ok(value) if contains_folded_frame(&value) => value,
+            Err(_)
+                if serde_json::from_slice(&bytes)
+                    .is_ok_and(|value| json_fold::contains_bounded_frames(&value)) =>
+            {
+                return Err(Code::BadOption);
+            }
+            _ => return Ok(bytes),
+        };
         let undicted = json_dict::undict_json_limited(&value, MAX_RESTORE_BYTES)
             .map_err(|_| Code::BadOption)?
             .ok_or(Code::TooLarge)?;

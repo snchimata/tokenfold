@@ -1516,6 +1516,36 @@ fn opted_in_sparse_fold_preserves_provider_wire_and_exact_rows() {
 }
 
 #[test]
+fn opted_in_scalar_array_fold_preserves_three_provider_envelopes() {
+    let label = "warehouse inventory batch status awaits dispatch queue receipt and maintenance worker confirmation";
+    let items = (0..28)
+        .flat_map(|id| [json!(label), json!(id)])
+        .collect::<Vec<_>>();
+    let original = json!({"items":items}).to_string();
+    for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
+        .into_iter()
+        .zip(&FIXTURES)
+    {
+        let body = |text: &str| fixture.render("scalar-1", "scalar-1", &fixture.wire(text));
+        let reply = native_request(
+            protocol,
+            &body(&original),
+            json!({"fidelity":"lossless","representation":"folded","compressors":["scalar_array_fold"]}),
+        );
+        assert_eq!(reply["changed"], true, "{protocol}: {}", reply["reason"]);
+        let output = reply["output"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(output).unwrap();
+        let folded = parsed.pointer(fixture.unit_path).unwrap().as_str().unwrap();
+        assert!(folded.contains("__tf_scalar_groups__"));
+        assert_eq!(output, body(folded));
+        assert_eq!(
+            tokenfold_core::decode(folded.as_bytes(), tokenfold_core::DecodeFormat::Json).unwrap(),
+            original.as_bytes()
+        );
+    }
+}
+
+#[test]
 fn reversible_mixed_tool_sections_require_the_store_and_keep_provider_wire() {
     let root =
         std::env::temp_dir().join(format!("tokenfold-provider-mixed-{}", std::process::id()));

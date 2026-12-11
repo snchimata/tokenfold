@@ -355,6 +355,124 @@ fn folded_json_uses_key_set_buckets_and_restores_absent_null_and_row_order() {
 }
 
 #[test]
+fn scalar_array_fold_restores_nonadjacent_duplicates_and_mixed_types_exactly() {
+    use serde_json::json;
+    let label = "warehouse inventory callback completed with duplicate labels 東京, status pending reconciliation after the dispatch queue acknowledged the last manifest";
+    let mut rows = Vec::new();
+    for i in 0..32 {
+        rows.extend([
+            json!(label),
+            json!(-0.0),
+            json!(u64::MAX),
+            json!(label),
+            serde_json::Value::Null,
+            json!(true),
+            json!([i]),
+            json!({"ordinal":i}),
+        ]);
+    }
+    let source = json!({"records":rows}).to_string();
+    let mut call = json!({"input":{"kind":"text","text":source},
+        "options":{"format":"json","fidelity":"lossless","representation":"folded",
+                   "compressors":["scalar_array_fold"]}});
+    let reply = prepare_wire(&call);
+    assert_eq!(reply["changed"], true, "{}", reply["report"]);
+    let output = reply["output"].as_str().unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(output).unwrap();
+    assert_eq!(
+        parsed["records"]["__tf_scalar_groups__"]["string"],
+        json!([[64, label]])
+    );
+    assert!(parsed["records"]["__tf_scalar_groups__"]["object"].is_array());
+    assert!(!output.contains("__tf_dict__"));
+    assert_eq!(restore_wire(json!({"text":output}))["output"], source);
+    call["options"]["policy"]["deadline_ms"] = json!(10_000);
+    assert_eq!(prepare_wire(&call)["output"], output);
+    let noncanonical = source.replace("-0.0", "-0e+00");
+    assert_ne!(source, noncanonical);
+    call["input"]["text"] = json!(noncanonical);
+    assert_eq!(prepare_wire(&call)["output"], noncanonical);
+    call["input"]["text"] = json!(source);
+    call["options"]["representation"] = json!("json");
+    assert_eq!(prepare_wire(&call)["output"], source);
+}
+
+#[test]
+fn scalar_array_codec_rejects_wrong_type_invalid_slot_and_wrong_count() {
+    use tokenfold_core::{DecodeFormat, decode};
+    for bytes in [
+        br#"{"__tf_scalar_groups__":{"number":[[2,"x"]]},"__tf_scalar_order__":[[2,2]]}"#
+            .as_slice(),
+        br#"{"__tf_scalar_groups__":{"string":[[2,"x"]]},"__tf_scalar_order__":[[27,2]]}"#,
+        br#"{"__tf_scalar_groups__":{"string":[[2,"x"]]},"__tf_scalar_order__":[[3,1]]}"#,
+        br#"{"__tf_scalar_groups__":{"object":[[2,{"k":1}]]},"__tf_scalar_order__":[[5,2]]}"#,
+        br#"{"__tf_scalar_groups__":{"string":[[4194305,"x"]]},"__tf_scalar_order__":[[3,4194305]]}"#,
+    ] {
+        assert!(
+            decode(bytes, DecodeFormat::Json).is_err(),
+            "{}",
+            String::from_utf8_lossy(bytes)
+        );
+    }
+}
+
+#[test]
+fn scalar_array_restore_rejects_duplicate_frame_keys_but_preserves_plain_json() {
+    use serde_json::json;
+    let duplicate = r#"{"__tf_scalar_groups__":{"string":[[2,"x"]],"string":[[2,"y"]]},"__tf_scalar_order__":[[3,2]]}"#;
+    let plain = r#"{"key":1,"key":2}"#;
+    assert!(
+        tokenfold_core::decode(duplicate.as_bytes(), tokenfold_core::DecodeFormat::Json).is_err()
+    );
+    assert_eq!(
+        restore_wire(json!({"text":duplicate}))["error"]["code"],
+        "bad_option"
+    );
+    assert_eq!(restore_wire(json!({"text":plain}))["output"], plain);
+}
+
+#[test]
+fn scalar_array_fold_keeps_the_original_shape_available_for_explicit_pruning() {
+    use serde_json::json;
+    let label = "inventory queue acknowledged the latest warehouse manifest and returned updated dispatch status";
+    let rows = (0..80)
+        .map(|i| json!({"id":i,"event":format!("Scheduled batch {i}: {label}")}))
+        .collect::<Vec<_>>();
+    let source = json!({"tags":vec![label;20],"items":rows}).to_string();
+    let mut call = json!({"input":{"kind":"text","text":source},
+        "options":{"format":"json","fidelity":"lossless","representation":"folded",
+                   "compressors":["scalar_array_fold","json_prune"]}});
+    assert!(
+        prepare_wire(&call)["output"]
+            .as_str()
+            .unwrap()
+            .contains("__tf_scalar_groups__")
+    );
+    call["options"]["fidelity"] = json!("lossy");
+    call["options"]["allow_unrecoverable"] = json!(true);
+    call["options"]["policy"]["keep_ratio"] = json!(0.25);
+    let reply = prepare_wire(&call);
+    let pruned: serde_json::Value =
+        serde_json::from_str(reply["output"].as_str().unwrap()).unwrap();
+    assert!(pruned["items"].as_array().unwrap().len() < rows.len());
+    assert!(pruned["tags"].is_array());
+}
+
+#[test]
+fn scalar_array_restore_stops_at_the_public_byte_limit() {
+    use serde_json::json;
+    let expanded = json!({
+        "__tf_scalar_groups__":{"string":[[8192,"x".repeat(1024)]]},
+        "__tf_scalar_order__":[[3,8192]],
+    })
+    .to_string();
+    assert_restore_too_large(restore_wire(json!({"text":expanded})));
+    assert!(
+        tokenfold_core::decode(expanded.as_bytes(), tokenfold_core::DecodeFormat::Json).is_err()
+    );
+}
+
+#[test]
 fn private_restore_bounds_folded_log_expansion() {
     let template = "a".repeat(1024);
     let frame = format!("__tf_logfold1__\n[\"{template}\"]{}", "\n0".repeat(8193));

@@ -134,6 +134,13 @@ provider requests must already declare the Tokenfold retrieval tool. For
 irreversible pruning, caller consent requires both `fidelity="lossy"` and
 `allow_unrecoverable=True` (`allowUnrecoverable: true` in Node).
 
+For JSON arrays, explicitly select `compressors: ["scalar_array_fold"]` with
+the folded representation to group values by JSON type and store duplicate
+scalars with counts. The order list lets `restore` reproduce the original
+array order. Select this compressor on its own for array-heavy data; it does
+not rewrite documents already column-folded. Tokenfold keeps the original when
+the fold cannot save tokens or cannot restore the exact JSON values and spelling.
+
 For standalone prose, pass a `query` with reversible fidelity and an authorized
 store. `text_select` ranks intact English and CJK spans and keeps headings,
 fences, and the opening and closing spans. The returned text may be a reversible

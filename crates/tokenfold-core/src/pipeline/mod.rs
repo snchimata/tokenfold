@@ -1023,9 +1023,8 @@ fn apply_transforms(
     // Step 2: preset-matrix-selected transforms, in canonical order, stopping early once the
     // target is met (the pipeline's "early exit" rule).
     //
-    // When `--lossy` is set, `json_field_fold`/`json_value_dict` are DEFERRED past the lossy
-    // stage rather than run in place -- both restructure an eligible array (columnar folding /
-    // value dictionary references), which can silently move a user's `--lossy-preserve` path to
+    // Defer JSON folds and dictionaries until pruning sees the original shape. Each can
+    // restructure an eligible array, which can silently move a user's `--lossy-preserve` path to
     // a different array path than the one they named (a real, reproduced gap: preserving
     // `"items"` did nothing once `json_field_fold` had already turned it into per-field
     // sub-arrays), and can just as easily confuse json_prune's own per-item structural scoring on
@@ -1044,7 +1043,9 @@ fn apply_transforms(
         prune
             && matches!(
                 entry.transform_id,
-                TransformId::JsonFieldFold | TransformId::JsonValueDict
+                TransformId::JsonFieldFold
+                    | TransformId::JsonValueDict
+                    | TransformId::ScalarArrayFold
             )
     };
     let entries = modes::pipeline_for(
@@ -1818,6 +1819,11 @@ fn apply_single_transform(
                 transforms::json_fold::fold_json(bytes).map_err(|e| e.to_string())
             }
         }
+        TransformId::ScalarArrayFold => {
+            transforms::scalar_array::fold_checked(bytes, deadline.json_tree_expired())
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "compression deadline reached".into())
+        }
         TransformId::JsonValueDict if deadline.clock.is_some() => {
             transforms::json_dict::dict_json_checked(bytes, deadline.json_tree_expired())
                 .map_err(|e| e.to_string())?
@@ -2431,6 +2437,11 @@ fn validate_safety(
                 transforms::json_fold::round_trips(before, after)
             };
             if !round_trips {
+                return false;
+            }
+        }
+        TransformId::ScalarArrayFold => {
+            if !crate::codec::json_roundtrip_checked(before, after, deadline.json_tree_expired()) {
                 return false;
             }
         }

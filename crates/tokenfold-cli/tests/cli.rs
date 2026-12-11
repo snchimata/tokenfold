@@ -3286,6 +3286,39 @@ fn golden_sparse_fold_cli_restores_order_and_absent_keys() {
 }
 
 #[test]
+fn golden_scalar_array_fold_cli_restores_nested_and_mixed_types() {
+    let label = "complete maintenance records for the reconciled inventory batch await warehouse worker confirmation";
+    let repeated = vec![label; 18];
+    let mixed = (0..24)
+        .flat_map(|index| [serde_json::json!(label), serde_json::json!(index)])
+        .collect::<Vec<_>>();
+    let source = serde_json::to_vec(&serde_json::json!([repeated, mixed])).unwrap();
+    let folded = run_stdin(
+        &[
+            "compress",
+            "--format",
+            "json",
+            "--representation",
+            "folded",
+            "--enable",
+            "scalar_array_fold",
+            "--compressors",
+            "scalar_array_fold",
+        ],
+        &source,
+    );
+    assert!(
+        folded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&folded.stderr)
+    );
+    assert!(String::from_utf8_lossy(&folded.stdout).contains("__tf_scalar_groups__"));
+    let restored = run_stdin(&["decode", "--from", "json"], &folded.stdout);
+    assert!(restored.status.success());
+    assert_eq!(restored.stdout, source);
+}
+
+#[test]
 fn golden_mixed_sections_restore_json_then_log_with_exact_boundaries() {
     let json = serde_json::to_string_pretty(&(0..30).collect::<Vec<_>>())
         .unwrap()

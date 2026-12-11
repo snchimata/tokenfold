@@ -15,6 +15,7 @@ pub(crate) mod mixed;
 pub mod record_select;
 pub mod redaction;
 pub(crate) mod runs;
+pub(crate) mod scalar_array;
 pub mod schema;
 pub mod search;
 pub(crate) mod signals;

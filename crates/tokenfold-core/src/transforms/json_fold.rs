@@ -23,8 +23,12 @@ use std::collections::{HashMap, HashSet};
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Map, Value};
 
+use super::scalar_array;
+
 mod sparse;
-pub(crate) use sparse::{contains_sparse_frames, contains_sparse_frames_checked, is_sparse_frame};
+pub(crate) use sparse::{
+    contains_bounded_frames, contains_bounded_frames_checked, is_sparse_frame,
+};
 
 /// Canonical transform id, as registered with the pipeline.
 pub const TRANSFORM_ID: &str = "json_field_fold";
@@ -95,7 +99,7 @@ pub fn unfold_json(input: &[u8]) -> Result<Vec<u8>, JsonFoldError> {
         return Ok(Vec::new());
     }
     let value: Value = serde_json::from_slice(input)?;
-    if contains_sparse_frames(&value) {
+    if contains_bounded_frames(&value) {
         let value = crate::safety::parse_unambiguous_json(input)?;
         return super::json::write_json_limited(
             &Unfolded(&value, &|| false),
@@ -103,7 +107,7 @@ pub fn unfold_json(input: &[u8]) -> Result<Vec<u8>, JsonFoldError> {
         )?
         .ok_or_else(|| {
             <serde_json::Error as serde::ser::Error>::custom(
-                "restored sparse JSON exceeds the byte limit",
+                "restored folded JSON exceeds the byte limit",
             )
             .into()
         });
@@ -143,10 +147,21 @@ impl Serialize for Unfolded<'_> {
 
         let expired = self.1;
         if expired() {
-            return Err(S::Error::custom("column decode deadline"));
+            return Err(S::Error::custom("folded JSON decode deadline"));
         }
         match self.0 {
             Value::Object(fields) => {
+                if scalar_array::is_frame(fields) {
+                    let frame = scalar_array::Frame::read(fields, &mut || expired())
+                        .ok_or_else(|| S::Error::custom("invalid scalar array frame"))?;
+                    let mut seq = serializer.serialize_seq(Some(frame.items))?;
+                    for (value, count) in frame.runs {
+                        for _ in 0..count {
+                            seq.serialize_element(&Unfolded(value, expired))?;
+                        }
+                    }
+                    return seq.end();
+                }
                 if is_sparse_frame(fields) {
                     let frame = sparse::Frame::read(fields, &mut || expired())
                         .ok_or_else(|| S::Error::custom("invalid sparse JSON column frame"))?;
@@ -245,7 +260,7 @@ pub fn round_trips(before: &[u8], after: &[u8]) -> bool {
     ) else {
         return false;
     };
-    if contains_sparse_frames(&after_v) {
+    if contains_bounded_frames(&after_v) {
         matches_unfolded(&before_v, &after_v, false, &mut || false)
     } else {
         unfold_value(&after_v) == before_v
@@ -312,6 +327,29 @@ fn matches_unfolded(
 ) -> bool {
     if expired() {
         return false;
+    }
+    if let Some(fields) = candidate
+        .as_object()
+        .filter(|fields| scalar_array::is_frame(fields))
+    {
+        let Some(frame) = scalar_array::Frame::read(fields, expired) else {
+            return false;
+        };
+        let Some(items) = original
+            .as_array()
+            .filter(|items| items.len() == frame.items)
+        else {
+            return false;
+        };
+        return items
+            .iter()
+            .zip(
+                frame
+                    .runs
+                    .into_iter()
+                    .flat_map(|(value, count)| std::iter::repeat_n(value, count)),
+            )
+            .all(|(original, value)| matches_unfolded(original, value, literal, expired));
     }
     if let Some(fields) = candidate
         .as_object()
