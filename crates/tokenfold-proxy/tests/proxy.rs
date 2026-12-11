@@ -9406,10 +9406,18 @@ fn anthropic_client_usage_projects_only_opt_in_input_without_changing_measuremen
         } else {
             spawn_json_upstream(MESSAGE, "application/json")
         };
+        let ledger = unique_temp_path("anthropic_client_usage").with_extension("db");
         let proxy = ProxyProcess::start_with_env(
             &format!("http://{upstream}"),
             options,
-            &[("TOKENFOLD_POLICY_DEADLINE_MS", "1000")],
+            &[
+                ("TOKENFOLD_POLICY_DEADLINE_MS", "1000"),
+                (
+                    "TOKENFOLD_ANALYTICS_ENABLED",
+                    if adjust { "true" } else { "false" },
+                ),
+                ("TOKENFOLD_ANALYTICS_LEDGER_DB", ledger.to_str().unwrap()),
+            ],
         );
         let response = ureq::post(proxy.url("/v1/messages"))
             .header("Content-Type", "application/json")
@@ -9423,6 +9431,7 @@ fn anthropic_client_usage_projects_only_opt_in_input_without_changing_measuremen
         let provider = event.provider_usage.unwrap();
         assert_eq!(provider.prompt_tokens, Some(12));
         assert_eq!(provider.cache_read_tokens, Some(32));
+        assert_eq!(provider.cache_write_tokens, Some(5));
         assert_eq!(provider.completion_tokens, Some(if stream { 5 } else { 3 }));
         let saved = event.local_before_tokens.unwrap() - event.local_after_tokens.unwrap();
         if adjust {
@@ -9435,6 +9444,15 @@ fn anthropic_client_usage_projects_only_opt_in_input_without_changing_measuremen
                     &format!(r#""input_tokens":{}"#, 12 + saved)
                 )
             );
+            // The terminal event is logged after its single ledger row is appended.
+            let persisted = std::fs::read(&ledger).unwrap();
+            drop(proxy);
+            std::fs::remove_file(ledger.with_extension("db.lock")).unwrap();
+            std::fs::remove_file(&ledger).unwrap();
+            let record: tokenfold_core::stats::LedgerRecord =
+                serde_json::from_slice(&persisted).unwrap();
+            assert_eq!(record.route.as_deref(), Some("/v1/messages"));
+            assert_eq!(record.provider_usage, Some(provider));
         } else {
             assert!(projected.is_none());
             assert_eq!(received, raw);
