@@ -964,6 +964,7 @@ fn finish_until(
         }
         // A refused write changes the outcome, not the policy or provider that was evaluated.
         fallback.feature_digest = report.feature_digest;
+        fallback.passthrough = report.passthrough;
         fallback.sdk_accounting = report.sdk_accounting.map(|mut counts| {
             counts.output = counts.original;
             counts
@@ -1035,6 +1036,7 @@ pub struct ProviderPreparation {
     pub candidate: Option<(Vec<u8>, usize)>,
     pub reason: Option<&'static str>,
     pub units: Vec<UnitReport>,
+    pub passthrough: Vec<crate::report::PassthroughMedia>,
     pub reverted_units: usize,
     pub originals: Vec<json_prune::DroppedItem>,
     pub protected_rows_preserved: bool,
@@ -1150,6 +1152,7 @@ fn plan_provider_call(
     if preparation.original_tokens.is_none() {
         mark_native_count_unavailable(&mut report, &policy);
     }
+    report.passthrough = preparation.passthrough;
     if preparation.protected_rows_preserved {
         report.warnings.push(Warning::row_preservation());
     }

@@ -1142,6 +1142,7 @@ fn prepare_reversible_forwarding(
     report.schema_version = FIDELITY_SCHEMA_VERSION.into();
     report.fidelity = Some(Fidelity::Reversible);
     report.units = prepared.units;
+    report.passthrough = prepared.passthrough;
     report.quality = prepared.quality;
     let expired = || {
         policy

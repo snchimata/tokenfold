@@ -86,6 +86,34 @@ class TestProviderWrappers(unittest.TestCase):
             self.assertTrue(all(row in rows for row in kept))
             self.assertNotIn("tools", sent)
 
+    def test_wrapper_reports_audio_without_serializing_it_and_respects_analysis_intent(self):
+        source, receipts = SyncChat(), []
+        rows = {"rows": [{"id": i, "text": "ordinary queue detail " * 5} for i in range(12)]}
+        args = chat_args(json.dumps(rows, indent=2))
+        opaque = object()
+        args["messages"][0]["content"] = [
+            {"type": "text", "text": "Please analyze the original details."},
+            {"type": "input_audio", "input_audio": opaque},
+        ]
+        with Tokenfold() as tf:
+            wrapped = tf.wrap(source, fidelity="lossy", allow_unrecoverable=True,
+                              policy={"keep_ratio": 0.2, "deadline_ms": 3000},
+                              on_receipt=receipts.append)
+            sent = wrapped.chat.completions.create(**args)
+            control = chat_args(args["messages"][2]["content"])
+            control["messages"][0]["content"] = [
+                {"type": "text", "text": "Run the usual queue check."},
+                args["messages"][0]["content"][1],
+            ]
+            reduced = wrapped.chat.completions.create(**control)
+        self.assertIs(sent["messages"][0]["content"][1]["input_audio"], opaque)
+        self.assertEqual(json.loads(sent["messages"][2]["content"]), rows)
+        self.assertLess(len(sent["messages"][2]["content"]), len(args["messages"][2]["content"]))
+        self.assertLess(len(json.loads(reduced["messages"][2]["content"])["rows"]), len(rows["rows"]))
+        audio, = receipts[0]["passthrough"]
+        self.assertEqual(audio, {"kind": "audio", "path": "/messages/0/content/1",
+                                 "token_count": {"basis": "unavailable", "tokens": None}})
+
     def test_sync_wrap_shares_unchanged_objects_and_does_not_patch_source(self):
         source, tf = SyncChat(), Tokenfold(policy={"compress_user_messages": True, "compress_system": True})
         wrapped = tf.wrap(source)

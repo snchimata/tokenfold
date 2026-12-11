@@ -529,12 +529,18 @@ fn compress_inner(
             &selected
         }
     };
-    let estimator_info = match &json {
+    let mut estimator_info = match &json {
         Some(json) if policy.sdk_model.is_none() => {
             crate::token_estimator::for_json_request(estimator.info(), input.format, json)
         }
         _ => estimator.info(),
     };
+    let passthrough = json.as_ref().map_or_else(Vec::new, |body| {
+        crate::provider_media::audio_passthrough(body, input.format)
+    });
+    let preserve_audio = !passthrough.is_empty();
+    // A text counter can size the envelope but cannot certify the provider's audio tokens.
+    estimator_info.is_exact &= !preserve_audio;
     let reserved_target = model.and_then(|model| model.reserved_input_target(policy));
     let adjusted = reserved_target
         .filter(|target| Some(*target) != policy.target_tokens)
@@ -597,10 +603,10 @@ fn compress_inner(
         path,
         &deadline,
         reserved_target == Some(0),
-        protect_workflow,
+        protect_workflow || preserve_audio,
         planned_originals,
     )?;
-    if !redact_only {
+    if !redact_only && !preserve_audio {
         apply_output_encoding(
             &mut output,
             format,
@@ -610,6 +616,7 @@ fn compress_inner(
             &deadline,
         )?;
     }
+    output.report.passthrough = passthrough;
     if let Some(original) = deferred_original
         && (!policy.require_target || output.report.meets_exact_target())
         && let Some(whole) = maybe_store_originals(&original, implicit_store, policy, &deadline)

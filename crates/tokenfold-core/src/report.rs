@@ -52,6 +52,9 @@ pub struct CompressionReport {
     pub units: Vec<UnitReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverted_units: Option<usize>,
+    /// Opaque provider media kept inline; these are not edited units.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passthrough: Vec<PassthroughMedia>,
     pub transforms: Vec<TransformReport>,
     pub warnings: Vec<Warning>,
 }
@@ -157,6 +160,7 @@ impl CompressionReport {
             mode: None,
             would_save: None,
             sdk_accounting: None,
+            passthrough: Vec::new(),
             units: Vec::new(),
             reverted_units: None,
             transforms,
@@ -183,6 +187,13 @@ pub struct SdkAccounting {
     pub require_target: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub would_save: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PassthroughMedia {
+    pub kind: String,
+    pub path: String,
+    pub token_count: crate::fit::TokenCount,
 }
 
 /// A selected provider JSON span. Counts and hashes describe its encoded wire value.
@@ -749,7 +760,10 @@ mod tests {
         assert_eq!(
             props
                 .keys()
-                .filter(|key| !matches!(key.as_str(), "mode" | "would_save" | "sdk_accounting"))
+                .filter(|key| !matches!(
+                    key.as_str(),
+                    "mode" | "would_save" | "sdk_accounting" | "passthrough"
+                ))
                 .collect::<Vec<_>>(),
             expected.as_object().unwrap().keys().collect::<Vec<_>>(),
         );
@@ -770,6 +784,19 @@ mod tests {
         assert_eq!(observed.mode, Some(SupportMode::Observe));
         assert_eq!(observed.would_save, Some(0));
         assert_eq!(serde_json::to_value(observed).unwrap(), mode_fixture);
+        let mut audio_fixture = expected.clone();
+        audio_fixture["estimator"]["is_exact"] = false.into();
+        audio_fixture["passthrough"] = serde_json::json!([{
+            "kind":"audio", "path":"/messages/1/content/0", "token_count":{"tokens":null,"basis":"unavailable"}
+        }]);
+        let audio =
+            CompressionReport::parse_versioned(&serde_json::to_vec(&audio_fixture).unwrap())
+                .unwrap();
+        assert_eq!(
+            audio.passthrough[0].token_count,
+            crate::fit::TokenCount::unavailable()
+        );
+        assert_eq!(serde_json::to_value(audio).unwrap(), audio_fixture);
         for field in ["units", "reverted_units"] {
             expected.as_object_mut().unwrap().shift_remove(field);
         }

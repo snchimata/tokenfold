@@ -170,6 +170,7 @@ pub struct ReportedObservation {
     pub feature_digest: String,
     pub units: Vec<UnitReport>,
     pub reverted_units: usize,
+    pub passthrough: Vec<tokenfold_core::report::PassthroughMedia>,
 }
 
 /// A selected provider value. Objects keep their wire type and data, without folding.
@@ -188,6 +189,7 @@ struct Eligible<'a> {
 struct UnitReceipts {
     route: Option<&'static str>,
     units: Vec<UnitReport>,
+    passthrough: Vec<tokenfold_core::report::PassthroughMedia>,
 }
 
 enum UnitEdit {
@@ -946,6 +948,7 @@ fn observe_with_receipts(
         feature_digest: hex_sha256(&fingerprint),
         reverted_units: receipts.reverted_count(),
         units: receipts.units,
+        passthrough: receipts.passthrough,
     })
 }
 
@@ -1121,6 +1124,7 @@ fn prepare_provider_request(
         candidate: None,
         reason: Some(reason),
         units: Vec::new(),
+        passthrough: Vec::new(),
         reverted_units: 0,
         originals: Vec::new(),
         protected_rows_preserved: false,
@@ -1153,6 +1157,11 @@ fn prepare_provider_request(
     if !valid {
         return Err(ProviderError::NotJson);
     }
+    let passthrough = tokenfold_core::provider_media::audio_passthrough(&wire, model_format);
+    let unavailable = |reason, reserve_target| ProviderPreparation {
+        passthrough: passthrough.clone(),
+        ..unavailable(reason, reserve_target)
+    };
     if wrapper && policy.deadline_ms == Some(0) {
         return Ok(unavailable("deadline", None));
     }
@@ -1256,7 +1265,7 @@ fn prepare_provider_request(
     };
     let mut info = estimator.info();
     // Without an identified provider model, a local count cannot certify its tokenizer basis.
-    info.is_exact &= model.is_some_and(|m| m.is_exact);
+    info.is_exact &= model.is_some_and(|m| m.is_exact) && passthrough.is_empty();
     let mut prepared = ProviderPreparation {
         format: model_format,
         reserve_target,
@@ -1265,6 +1274,7 @@ fn prepare_provider_request(
         candidate: None,
         reason: None,
         units: Vec::new(),
+        passthrough,
         reverted_units: 0,
         originals: Vec::new(),
         protected_rows_preserved: false,
@@ -1625,6 +1635,10 @@ fn observe_since(
         AdapterFormat::AnthropicMessages => InputFormat::AnthropicJson,
         _ => InputFormat::Json,
     };
+    if known_baseline.is_none() && receipts.route.is_some() {
+        receipts.passthrough =
+            tokenfold_core::provider_media::audio_passthrough(&baseline, model_format);
+    }
     let model = if let Some(name) = gemini_model {
         models::model_for_id(ModelProvider::Gemini, name)?
     } else if known_baseline.is_none() {

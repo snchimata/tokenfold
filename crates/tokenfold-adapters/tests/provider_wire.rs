@@ -972,6 +972,56 @@ fn irreversible_request_prunes_only_the_proven_tool_span_without_retrieval() {
 }
 
 #[test]
+fn audio_passthrough_is_reported_without_claiming_exact_provider_tokens() {
+    let fixture = &FIXTURES[0];
+    let original = r#"{ "items" : [ 1, 2, 3, 4, 5 ] }"#;
+    let body = |text: &str| {
+        fixture.render("queue-1", "queue-1", &fixture.wire(text))
+            .replace(r#""content":"Keep  this""#, r#""content":[{"type":"text","text":"Run the queue check"},{ "type":"input_audio", "input_audio":{"data":"QQ\u003d\u003d","format":"wav"}}]"#)
+            .replace(r#""role":"assistant","content":null"#, r#""role":"assistant","content":null,"audio":{ "id":"audio\/untouched" }"#)
+            .replace(r#""model":"fixture""#, r#""model":"gpt-4o""#)
+    };
+    let wire = body(original);
+    let reply = native_request("openai_chat", &wire, json!({"fidelity":"lossless"}));
+    assert_eq!(reply["output"], body(r#"{"items":[1,2,3,4,5]}"#));
+    assert_eq!(reply["exact"], false);
+    let parts = &reply["receipt"]["passthrough"];
+    assert_eq!(parts.as_array().unwrap().len(), 2);
+    assert_eq!(
+        parts[0],
+        json!({"kind":"audio","path":"/messages/0/content/1","token_count":{"basis":"unavailable","tokens":null}})
+    );
+    assert_eq!(parts[1]["path"], "/messages/1/audio");
+    let observed = native_request("openai_chat", &wire, json!({"mode":"observe"}));
+    assert_eq!(observed["output"], wire);
+    assert_eq!(observed["receipt"]["passthrough"], *parts);
+    let hard = native_request(
+        "openai_chat",
+        &wire,
+        json!({"target_tokens":4000,"require_target":true}),
+    );
+    assert_eq!(hard["error"]["code"], "unknown");
+    assert_eq!(hard["error"]["receipt"]["passthrough"], *parts);
+}
+
+#[test]
+fn gemini_receipt_lists_audio_parts_but_not_images_or_tool_payloads() {
+    let wire = r#"{"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"audio/wav","data":"AQID"}},{"fileData":{"mimeType":"audio/mpeg","fileUri":"gs://fixture/opaque"}},{"inlineData":{"mimeType":"image/png","data":"ignored"}},{"functionResponse":{"name":"fake","response":{"type":"audio"}}}]}]}"#;
+    let reply = native_request("gemini_generate", wire, json!({}));
+    assert_eq!(reply["output"], wire);
+    assert_eq!(reply["exact"], false);
+    let passthrough = reply["receipt"]["passthrough"].as_array().unwrap();
+    assert_eq!(passthrough.len(), 2);
+    assert_eq!(passthrough[0]["path"], "/contents/0/parts/0");
+    assert_eq!(passthrough[1]["path"], "/contents/0/parts/1");
+    assert!(
+        passthrough
+            .iter()
+            .all(|part| part["token_count"]["tokens"].is_null())
+    );
+}
+
+#[test]
 fn recent_user_turns_allow_lossless_edits_but_never_omit_tool_rows() {
     let rows = reversible_rows();
     let pretty = serde_json::to_string_pretty(&rows).unwrap();

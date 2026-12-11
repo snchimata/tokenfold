@@ -15,6 +15,8 @@ pub mod modes;
 pub mod paths;
 pub mod pipeline;
 pub mod profiles;
+#[doc(hidden)]
+pub mod provider_media;
 pub mod proxy_registry;
 pub mod relevance;
 pub mod report;

@@ -60,14 +60,18 @@ class _Projection:
         self.spend(len(obj) + 2)
         return [project(item) if type(item) is dict else None for item in obj]
 
-    def text_parts(self, value, kind):
+    def text_parts(self, value, kind, user=False):
+        def text(value):
+            # Intent gates need only a bounded text prefix, never an audio/file payload.
+            return self.scalar(value[:4096] if user and type(value) is str else value)
+
         if type(value) is str:
-            return self.scalar(value)
+            return text(value)
 
         def project(part):
             out = self.fields(part, "type")
             if out.get("type") == kind and "text" in part:
-                out["text"] = self.scalar(part["text"])
+                out["text"] = text(part["text"])
             return out
 
         return self.sequence(value, project)
@@ -76,6 +80,10 @@ class _Projection:
         out = self.fields(message, "role", "tool_call_id")
         if out.get("role") == "tool":
             out["content"] = self.scalar(message.get("content"))
+        if out.get("role") == "user":
+            out["content"] = self.text_parts(message.get("content"), "text", user=True)
+        if out.get("role") == "assistant" and type(message.get("audio")) is dict:
+            out["audio"] = {}
         if out.get("role") == "assistant" and "tool_calls" in message:
             out["tool_calls"] = self.sequence(message["tool_calls"], lambda call: {
                 **self.fields(call, "id"), "function": self.fields(call.get("function"), "name"),
@@ -89,18 +97,24 @@ class _Projection:
             fields = self.fields(item, "type", "id", "name", "tool_use_id", "is_error")
             if out.get("role") == "user" and fields.get("type") == "tool_result":
                 fields["content"] = self.text_parts(item.get("content"), "text")
+            if out.get("role") == "user" and fields.get("type") == "text" and type(item.get("text")) is str:
+                fields["text"] = self.scalar(item["text"][:4096])
             if "cache_control" in item:
                 fields["cache_control"] = self.fields(item["cache_control"], "type")
             return fields
 
         if "content" in message:
-            out["content"] = self.sequence(message["content"], block)
+            content = message["content"]
+            out["content"] = (self.scalar(content[:4096]) if out.get("role") == "user" and type(content) is str
+                              else self.sequence(content, block))
         return out
 
     def response(self, item):
         out = self.fields(item, "type", "role", "call_id", "name", "namespace", "status")
         if out.get("type") == "function_call_output":
             out["output"] = self.text_parts(item.get("output"), "input_text")
+        if out.get("role") == "user":
+            out["content"] = self.text_parts(item.get("content"), "input_text", user=True)
         return out
 
     def tool(self, tool, nested=False):

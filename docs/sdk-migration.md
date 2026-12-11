@@ -69,6 +69,14 @@ messages do not start a new turn. Independently, a clear leading analysis reques
 such as “Please analyze …” or “Audit …” in the latest user text prevents omissions
 across the request. This is a narrow intent check, not a general classifier.
 
+Audio is kept inline. Recognized provider audio inputs and references appear in
+`receipt.passthrough` with their JSON pointer and an unavailable token count.
+Tokenfold does not use the text-token count of Base64 as an audio-token count, so
+its native request estimate cannot certify a hard budget for an audio request.
+Python wrappers pass audio shape information to the planner without serializing
+the audio itself. See the [OpenAI audio guide](https://developers.openai.com/api/docs/guides/audio-chat-completions)
+and [Gemini content fields](https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/rest/Shared.Types/Content).
+
 A required budget needs an exact local count of the prepared scope. The SDK
 raises `BudgetError` if it cannot verify that limit; it does not return a payload
 on that error. This is not a provider billing measurement. `mode="observe"`

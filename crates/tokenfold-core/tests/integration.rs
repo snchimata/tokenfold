@@ -901,6 +901,33 @@ fn git_status_still_runs_mandatory_redaction() {
 }
 
 #[test]
+fn raw_provider_envelope_with_audio_stays_inline_and_is_not_counted_exactly() {
+    let wire = br#"{ "model":"gpt-4o", "messages":[{"role":"user","content":[{ "type":"input_audio", "input_audio":{"data":"QQ\u003d\u003d","format":"wav"} }]}] }"#;
+    let policy = CompressionPolicy::builder()
+        .fidelity(tokenfold_core::Fidelity::Lossless)
+        .build()
+        .unwrap();
+    let output = tokenfold_core::compress(
+        CompressionInput {
+            bytes: wire.to_vec(),
+            format: tokenfold_core::InputFormat::OpenAiJson,
+        },
+        &policy,
+    )
+    .unwrap();
+    assert_eq!(output.bytes, wire);
+    assert!(!output.report.estimator.is_exact);
+    let [audio] = output.report.passthrough.as_slice() else {
+        panic!("expected one audio part");
+    };
+    assert_eq!(audio.path, "/messages/0/content/0");
+    assert_eq!(
+        audio.token_count,
+        tokenfold_core::fit::TokenCount::unavailable()
+    );
+}
+
+#[test]
 fn mode_matrix_fixture_mirrors_the_rust_source_of_truth() {
     use tokenfold_core::InputFormat;
     use tokenfold_core::modes::ALL_ENTRIES;

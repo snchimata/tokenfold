@@ -64,6 +64,18 @@
     },
     "units": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/unit" } },
     "reverted_units": { "$ref": "#/$defs/nonNegativeInteger" },
+    "passthrough": {
+      "type": "array", "minItems": 1,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["path", "kind", "token_count"],
+        "properties": {
+          "path": {"type": "string", "pattern": "^/"},
+          "kind": {"const": "audio"},
+          "token_count": {"$ref": "#/$defs/sdkCount"}
+        }
+      }
+    },
     "transforms": { "type": "array", "items": { "type": "object" } },
     "warnings": { "type": "array", "items": { "type": "object" } }
   },

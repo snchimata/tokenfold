@@ -181,6 +181,7 @@ fn expire(draft: &mut Draft) {
     );
     baseline.feature_digest = draft.report.feature_digest.take();
     baseline.sdk_accounting = draft.report.sdk_accounting.take();
+    baseline.passthrough = std::mem::take(&mut draft.report.passthrough);
     draft.report = baseline;
 }
 
