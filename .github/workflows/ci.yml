@@ -177,8 +177,8 @@ jobs:
 
   golden-cross-platform:
     name: golden-cross-platform
-    # The cold Intel run reached the proxy integration suite at 14m50s.
-    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 20 || 10 }}
+    # Cold macOS runs can reach the proxy suite at 9m30s on ARM and 14m50s on Intel.
+    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 20 || matrix.os == 'macos-15' && 15 || 10 }}
     strategy:
       fail-fast: false
       matrix:
