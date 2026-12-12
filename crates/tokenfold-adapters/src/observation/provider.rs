@@ -1,8 +1,8 @@
 //! Explicit Responses and GenerateContent selectors. Selection is independent of proxy routing.
 
 use super::{
-    Eligible, ObservationPolicy, RawBlock, is_eligible, protects_file_read, result_text_parts,
-    roles::Selection, tool_result_format, wire,
+    Eligible, ObservationPolicy, RawBlock, is_eligible, opaque_text_slot, protects_file_read,
+    result_text_parts, roles::Selection, tool_result_format, wire,
 };
 use crate::{is_responses_tool_output, responses_output_type_for_call};
 use serde_json::Value;
@@ -215,7 +215,7 @@ pub(super) fn responses_units<'a>(
 
 pub(super) fn linked_opaque_responses_part(
     payload: &[u8],
-    [target, part]: [usize; 2],
+    (target, part): (usize, Option<usize>),
     expired: &dyn Fn() -> bool,
 ) -> bool {
     let Ok(Some(wire)) = parse_unambiguous_json_checked(payload, expired) else {
@@ -224,14 +224,11 @@ pub(super) fn linked_opaque_responses_part(
     let Some(items) = wire["input"].as_array() else {
         return false;
     };
-    let Some(part) = items
+    if !items
         .get(target)
         .filter(|item| is_responses_tool_output(item))
-        .and_then(|item| item["output"].as_array()?.get(part))
-    else {
-        return false;
-    };
-    if part["type"] != "input_text" || part.get("text") != Some(&Value::Null) {
+        .is_some_and(|item| opaque_text_slot(item.get("output"), part, "input_text"))
+    {
         return false;
     }
 
@@ -265,7 +262,9 @@ pub(super) fn linked_opaque_responses_part(
             Some(Some((batch, call))) => {
                 *counts.entry(batch).or_default() += 1;
                 group_valid &= (item["status"].is_null() || item["status"] == "completed")
-                    && (item["output"].is_string() || item["output"].is_array())
+                    && (item["output"].is_string()
+                        || item["output"].is_array()
+                        || (index == target && part.is_none()))
                     && (call["type"] != "custom_tool_call" || call["input"].is_string());
             }
             Some(None) if server_context => group_valid = false,

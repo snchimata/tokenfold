@@ -339,6 +339,78 @@ class TestSdkFacade(unittest.TestCase):
             self.assertEqual(counted, [])
             self.assertEqual(set(Path(root).rglob("*")), before)
 
+    def test_opaque_scalar_tool_text_keeps_the_request_without_count_or_storage(self):
+        def chat(text, call_id="one"):
+            return {"model": "gpt-4o", "messages": [
+                {"role": "assistant", "tool_calls": [{"id": "one", "type": "function",
+                    "function": {"name": "lookup", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": call_id, "content": text},
+            ]}
+
+        def messages(text, call_id="one"):
+            return {"model": "claude-sonnet-4-6", "max_tokens": 256, "messages": [
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "one", "name": "lookup", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": text}]},
+            ]}
+
+        def responses(text, call_id=None, *, target=0):
+            return {"model": "gpt-4o", "previous_response_id": "history", "input": [
+                {"type": "function_call", "call_id": "one", "name": "lookup", "arguments": "{}"},
+                {"type": "custom_tool_call", "call_id": "two", "name": "lookup", "input": "grammar"},
+                {"type": "function_call_output", "call_id": (call_id or "one") if target == 0 else "one",
+                 "output": text if target == 0 else "ordinary"},
+                {"type": "custom_tool_call_output", "call_id": (call_id or "two") if target == 1 else "two",
+                 "output": text if target == 1 else "ordinary"},
+            ]}
+
+        wires, counted = [], []
+        prepare_wire = Tokenfold._prepare
+
+        def record_wire(client, wire, request, counter):
+            wires.append(json.loads(wire))
+            return prepare_wire(client, wire, request, counter)
+
+        def counter(action):
+            counted.append(action)
+            raise AssertionError("opaque scalar must not be counted")
+
+        cases = [
+            ("openai_chat", "opaque_chat_part", [1, None], chat, b"private-scalar"),
+            ("anthropic_messages", "opaque_anthropic_part", [1, 0, None], messages, Decimal("14.7029")),
+            ("openai_responses", "opaque_responses_part", [2, None], responses, datetime(2042, 3, 19)),
+            ("openai_responses", "opaque_responses_part", [3, None],
+             lambda value, call_id=None: responses(value, call_id, target=1), b"private-custom-scalar"),
+        ]
+        with TemporaryDirectory() as root, Tokenfold(store=True, data_dir=root) as tf:
+            before = set(Path(root).rglob("*"))
+            with patch.object(Tokenfold, "_prepare", record_wire):
+                for protocol, marker, slot, body, opaque in cases:
+                    with self.subTest(protocol=protocol, slot=slot):
+                        request = body(opaque)
+                        decision = tf.prepare_request(request, protocol=protocol, counter=counter)
+                        self.assertIs(decision.output, request)
+                        self.assertFalse(decision.changed)
+                        self.assertEqual(decision.reason, "not_json")
+                        self.assertEqual(decision.receipt["sdk_accounting"]["output"],
+                                         {"tokens": None, "basis": "unavailable"})
+                        self.assertEqual(wires[-1][marker], slot)
+                        self.assertEqual(json.loads(wires[-1]["request"]), body(None))
+                        with self.assertRaises(BudgetError) as required:
+                            tf.prepare_request(request, protocol=protocol, counter=counter,
+                                               target_tokens=100, require_target=True)
+                        self.assertEqual(required.exception.code, "unknown")
+                        for invalid in [body(opaque, "missing"), body({"nested": opaque}),
+                                        {**request, "metadata": opaque}]:
+                            with self.assertRaises(InputError) as refused:
+                                tf.prepare_request(invalid, protocol=protocol, counter=counter)
+                            self.assertEqual(refused.exception.code, "not_json")
+                        ordinary = body(None)
+                        kept = tf.prepare_request(ordinary, protocol=protocol, policy={"deadline_ms": 0})
+                        self.assertIs(kept.output, ordinary)
+                        self.assertNotIn(marker, wires[-1])
+            self.assertEqual(counted, [])
+            self.assertEqual(set(Path(root).rglob("*")), before)
+
     def test_format_hints_do_not_treat_business_objects_as_provider_requests(self):
         body = {"messages": [{"role": "tool", "content": '{ "result": [ 1, 2 ] }'}], "id": 1}
         source = json.dumps(body, indent=2)

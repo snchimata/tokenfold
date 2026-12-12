@@ -244,18 +244,21 @@ function replaceSlot(value: object, key: string, replacement: unknown): object {
   descriptors[key] = { ...descriptors[key], value: replacement };
   return Object.defineProperties(Array.isArray(value) ? [] : Object.create(Object.getPrototypeOf(value)), descriptors);
 }
-function opaqueTextPart(parts: unknown[], kind = 'text'): { content: object; index: number } | undefined {
+function opaqueNumber(value: unknown): boolean {
+  return typeof value === 'bigint' || (typeof value === 'number' &&
+    (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))));
+}
+function opaqueTextPart(parts: unknown, kind = 'text'): { content: object | null; index: number | null } | undefined {
+  if (!plainArray(parts)) return opaqueNumber(parts) ? { content: null, index: null } : undefined;
   for (let index = 0; index < parts.length; index++) {
     const part = ownValue(parts, String(index));
     if (!plainRecord(part) || ownValue(part, 'type') !== kind) continue;
-    const text = ownValue(part, 'text');
-    if (typeof text === 'bigint' || (typeof text === 'number' &&
-        (!Number.isFinite(text) || (Number.isInteger(text) && !Number.isSafeInteger(text))))) {
+    if (opaqueNumber(ownValue(part, 'text'))) {
       return { content: replaceSlot(parts, String(index), replaceSlot(part, 'text', null)), index };
     }
   }
 }
-type OpaquePartPath = [number, number] | [number, number, number];
+type OpaquePartPath = [number, number | null] | [number, number, number | null];
 function opaqueToolPart(body: object, protocol: Protocol): { request: string; path: OpaquePartPath } | undefined {
   if (!plainRecord(body)) return;
   const responses = protocol === 'openai_responses';
@@ -263,7 +266,7 @@ function opaqueToolPart(body: object, protocol: Protocol): { request: string; pa
   const contentKey = responses ? 'output' : 'content';
   const items = ownValue(body, itemKey);
   if (!plainArray(items)) return;
-  const shape = (item: object, content: object, path: OpaquePartPath) => {
+  const shape = (item: object, content: object | null, path: OpaquePartPath) => {
     const turn = replaceSlot(item, contentKey, content);
     const projected = replaceSlot(body, itemKey, replaceSlot(items, String(path[0]), turn));
     // Preserve descriptors and validate the rest of the request, including any second opaque value.
@@ -276,9 +279,7 @@ function opaqueToolPart(body: object, protocol: Protocol): { request: string; pa
       if (!plainRecord(item)) continue;
       const kind = ownValue(item, 'type');
       if (kind !== 'function_call_output' && kind !== 'custom_tool_call_output') continue;
-      const output = ownValue(item, 'output');
-      if (!plainArray(output)) continue;
-      const part = opaqueTextPart(output, 'input_text');
+      const part = opaqueTextPart(ownValue(item, 'output'), 'input_text');
       if (part) return shape(item, part.content, [i, part.index]);
     }
     return;
@@ -289,18 +290,16 @@ function opaqueToolPart(body: object, protocol: Protocol): { request: string; pa
     const message = ownValue(items, String(i));
     if (!plainRecord(message) || ownValue(message, 'role') !== role) continue;
     const content = ownValue(message, 'content');
-    if (!plainArray(content)) continue;
     if (!anthropic) {
       const part = opaqueTextPart(content);
       if (part) return shape(message, part.content, [i, part.index]);
       continue;
     }
+    if (!plainArray(content)) continue;
     for (let j = 0; j < content.length; j++) {
       const result = ownValue(content, String(j));
       if (!plainRecord(result) || ownValue(result, 'type') !== 'tool_result') continue;
-      const parts = ownValue(result, 'content');
-      if (!plainArray(parts)) continue;
-      const part = opaqueTextPart(parts);
+      const part = opaqueTextPart(ownValue(result, 'content'));
       if (part) {
         return shape(message, replaceSlot(content, String(j), replaceSlot(result, 'content', part.content)),
           [i, j, part.index]);

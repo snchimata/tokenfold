@@ -3353,6 +3353,113 @@ fn opaque_anthropic_tool_text_requires_a_linked_result_prefix() {
 }
 
 #[test]
+fn opaque_scalar_tool_text_requires_a_present_null_slot() {
+    let responses = json!({"model":"gpt-4o","previous_response_id":"history","input":[
+        {"type":"function_call","call_id":"one","name":"lookup","arguments":"{}"},
+        {"type":"custom_tool_call","call_id":"two","name":"lookup","input":"grammar"},
+        {"type":"function_call_output","call_id":"one","status":"completed","output":"ordinary"},
+        {"type":"custom_tool_call_output","call_id":"two","status":"completed","output":"ordinary"}
+    ]});
+    for (protocol, marker, slot, result, field, mut shape) in [
+        (
+            "openai_chat",
+            "opaque_chat_part",
+            json!([1, null]),
+            "/messages/1",
+            "content",
+            json!({
+                "model":"gpt-4o","messages":[
+                    {"role":"assistant","tool_calls":[{"id":"one","type":"function",
+                        "function":{"name":"lookup","arguments":"{}"}}]},
+                    {"role":"tool","tool_call_id":"one","content":null}
+                ]
+            }),
+        ),
+        (
+            "anthropic_messages",
+            "opaque_anthropic_part",
+            json!([1, 0, null]),
+            "/messages/1/content/0",
+            "content",
+            json!({
+                "model":"claude-sonnet-4-6","messages":[
+                    {"role":"assistant","content":[{"type":"tool_use","id":"one","name":"lookup","input":{}}]},
+                    {"role":"user","content":[{"type":"tool_result","tool_use_id":"one","content":null}]}
+                ]
+            }),
+        ),
+        (
+            "openai_responses",
+            "opaque_responses_part",
+            json!([2, null]),
+            "/input/2",
+            "output",
+            responses.clone(),
+        ),
+        (
+            "openai_responses",
+            "opaque_responses_part",
+            json!([3, null]),
+            "/input/3",
+            "output",
+            responses,
+        ),
+    ] {
+        shape.pointer_mut(result).unwrap()[field] = Value::Null;
+        let call = |body: &Value, options: Value| {
+            let mut wire =
+                json!({"protocol":protocol,"request":body.to_string(),"options":options});
+            wire[marker] = slot.clone();
+            native_wire(&wire)
+        };
+        let decision = call(&shape, json!({}));
+        assert_eq!(
+            decision["reason"], "not_json",
+            "{protocol} {slot}: {decision}"
+        );
+        assert_eq!(decision["changed"], false);
+        assert_eq!(decision["output"], "");
+        assert_eq!(
+            decision["receipt"]["sdk_accounting"]["output"],
+            json!({"tokens":null,"basis":"unavailable"})
+        );
+        assert!(decision["receipt"]["retrieval"].is_null());
+        let hard = call(&shape, json!({"target_tokens":100,"require_target":true}));
+        assert_eq!(
+            hard["error"]["code"], "unknown",
+            "{protocol} {slot}: {hard}"
+        );
+        assert!(hard.get("output").is_none());
+
+        let normal = native_request(
+            protocol,
+            &shape.to_string(),
+            json!({"policy":{"deadline_ms":0}}),
+        );
+        assert_ne!(
+            normal["reason"], "not_json",
+            "legitimate JSON null is not an opaque claim"
+        );
+        assert_eq!(normal["output"], shape.to_string());
+        for invalid in [Some(json!("ordinary string")), Some(json!([])), None] {
+            let mut body = shape.clone();
+            let target = body.pointer_mut(result).unwrap().as_object_mut().unwrap();
+            if let Some(invalid) = invalid {
+                target.insert(field.into(), invalid);
+            } else {
+                target.remove(field);
+            }
+            let refused = call(&body, json!({}));
+            assert_eq!(
+                refused["error"]["code"], "not_json",
+                "{protocol} {slot}: {refused}"
+            );
+            assert!(refused.get("output").is_none());
+        }
+    }
+}
+
+#[test]
 fn opaque_responses_tool_text_requires_a_complete_local_call_batch() {
     let shape = json!({"model":"gpt-4o", "input":[
         {"type":"reasoning","encrypted_content":"opaque fixture"},

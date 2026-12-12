@@ -187,7 +187,7 @@ _OPAQUE_PART_FIELDS = {
 
 
 def _opaque_tool_shape(body, protocol):
-    # Only classify one non-JSON text part; native validates its call linkage.
+    # Only classify one non-JSON tool text slot; native validates its call linkage.
     def fields(value):
         return type(value) is dict and all(type(key) is str for key in value)
 
@@ -202,7 +202,7 @@ def _opaque_tool_shape(body, protocol):
 
     def opaque_part(parts, expected_kind="text"):
         if type(parts) is not list:
-            return None
+            return (None, None) if opaque_atom(parts) else None
         for j, part in enumerate(parts):
             if not fields(part) or type(kind := part.get("type")) is not str or kind != expected_kind:
                 continue
@@ -238,12 +238,13 @@ def _opaque_tool_shape(body, protocol):
     for i, message in enumerate(items):
         if not fields(message) or type(role := message.get("role")) is not str or role != expected_role:
             continue
-        if type(content := message.get("content")) is not list:
-            continue
+        content = message.get("content")
         if not anthropic:
             if (projected := opaque_part(content)) is not None:
                 parts, part = projected
                 return shape(i, message, parts, [part])
+            continue
+        if type(content) is not list:
             continue
         for j, result in enumerate(content):
             if not fields(result) or type(kind := result.get("type")) is not str or kind != "tool_result":

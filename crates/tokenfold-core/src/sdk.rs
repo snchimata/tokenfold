@@ -1102,9 +1102,9 @@ pub enum ProviderPayload<'a> {
 #[doc(hidden)]
 #[derive(Clone, Copy)]
 pub enum OpaqueToolPart {
-    Chat([usize; 2]),
-    Anthropic([usize; 3]),
-    Responses([usize; 2]),
+    Chat((usize, Option<usize>)),
+    Anthropic((usize, usize, Option<usize>)),
+    Responses((usize, Option<usize>)),
 }
 
 pub type ProviderAdapter = fn(
@@ -1142,11 +1142,11 @@ struct ProviderCall {
     protocol: String,
     request: String,
     #[serde(default)]
-    opaque_chat_part: Option<[usize; 2]>,
+    opaque_chat_part: Option<(usize, Option<usize>)>,
     #[serde(default)]
-    opaque_anthropic_part: Option<[usize; 3]>,
+    opaque_anthropic_part: Option<(usize, usize, Option<usize>)>,
     #[serde(default)]
-    opaque_responses_part: Option<[usize; 2]>,
+    opaque_responses_part: Option<(usize, Option<usize>)>,
     #[serde(default)]
     options: PrepareOptions,
     store: Option<restore::StoreOptions>,

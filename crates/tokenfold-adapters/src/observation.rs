@@ -2655,7 +2655,7 @@ fn anthropic_group<'a>(
 
 fn linked_opaque_anthropic_part(
     payload: &[u8],
-    [message, result, part]: [usize; 3],
+    (message, result, part): (usize, usize, Option<usize>),
     expired: &dyn Fn() -> bool,
 ) -> bool {
     let Ok(Some(wire)) = parse_unambiguous_json_checked(payload, expired) else {
@@ -2673,14 +2673,9 @@ fn linked_opaque_anthropic_part(
     else {
         return false;
     };
-    let Some(part) = results
+    results
         .get(result)
-        .and_then(|result| result["content"].as_array()?.get(part))
-    else {
-        return false;
-    };
-    part["type"] == "text"
-        && part.get("text") == Some(&Value::Null)
+        .is_some_and(|result| opaque_text_slot(result.get("content"), part, "text"))
         && results.iter().all(|result| {
             !expired()
                 && result
@@ -2690,6 +2685,17 @@ fn linked_opaque_anthropic_part(
                     .as_str()
                     .is_some_and(|id| ids.remove(id).is_some())
         })
+}
+
+fn opaque_text_slot(content: Option<&Value>, part: Option<usize>, kind: &str) -> bool {
+    // A null part index denotes a scalar slot; a missing field cannot stand in for it.
+    match (content, part) {
+        (Some(Value::Null), None) => true,
+        (Some(Value::Array(parts)), Some(index)) => parts
+            .get(index)
+            .is_some_and(|part| part["type"] == kind && part.get("text") == Some(&Value::Null)),
+        _ => false,
+    }
 }
 
 fn result_text_parts<'a>(
@@ -2855,7 +2861,7 @@ fn has_analysis_intent(text: &str) -> bool {
 
 fn linked_opaque_chat_part(
     payload: &[u8],
-    [message, part]: [usize; 2],
+    (message, part): (usize, Option<usize>),
     expired: &dyn Fn() -> bool,
 ) -> bool {
     let Ok(Some(wire)) = parse_unambiguous_json_checked(payload, expired) else {
@@ -2870,13 +2876,7 @@ fn linked_opaque_chat_part(
     else {
         return false;
     };
-    let Some(part) = result["content"]
-        .as_array()
-        .and_then(|parts| parts.get(part))
-    else {
-        return false;
-    };
-    if part["type"] != "text" || part.get("text") != Some(&Value::Null) {
+    if !opaque_text_slot(result.get("content"), part, "text") {
         return false;
     }
     let mut start = message;
@@ -4057,7 +4057,7 @@ mod tests {
                 "openai_chat",
                 ProviderPayload::Opaque {
                     shape,
-                    part: OpaqueToolPart::Chat([1, 0]),
+                    part: OpaqueToolPart::Chat((1, Some(0))),
                 },
                 &CompressionPolicy::builder()
                     .deadline_ms(deadline)
@@ -4099,7 +4099,7 @@ mod tests {
             polls.set(polls.get() + 1);
             polls.get() > parsing_polls
         };
-        assert!(!linked_opaque_chat_part(&shape, [1, 0], &expired));
+        assert!(!linked_opaque_chat_part(&shape, (1, Some(0)), &expired));
         assert!(
             polls.get() > parsing_polls,
             "the deadline must be checked before inspecting the tool suffix"
@@ -4130,7 +4130,11 @@ mod tests {
                 {"role":"user","content":user}
             ]}))
             .unwrap();
-            assert!(linked_opaque_anthropic_part(&shape, [1, 0, 0], &|| false));
+            assert!(linked_opaque_anthropic_part(
+                &shape,
+                (1, 0, Some(0)),
+                &|| false
+            ));
             let polls = std::cell::Cell::new(0);
             assert!(
                 parse_unambiguous_json_checked(&shape, || {
@@ -4146,7 +4150,7 @@ mod tests {
                 polls.get() > parsing_polls + 2
             };
             assert!(
-                !linked_opaque_anthropic_part(&shape, [1, 0, 0], &expired),
+                !linked_opaque_anthropic_part(&shape, (1, 0, Some(0)), &expired),
                 "must stop while inspecting {case}"
             );
         }

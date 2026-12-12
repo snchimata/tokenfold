@@ -38,7 +38,7 @@ the SDK returns no output. An unavailable token count never satisfies a hard
 target. An explicit zero deadline still skips optional preparation.
 
 For a linked OpenAI Chat, OpenAI Responses, or Anthropic Messages tool result
-containing one non-JSON numeric text part, `prepare_request` / `prepareRequest`
+containing one non-JSON numeric scalar or text part, `prepare_request` / `prepareRequest`
 can return the original request with a
 `not_json` skip and unavailable counts. It does not count or store a substitute.
 Python also supports an unsupported typed value at that single text slot, such

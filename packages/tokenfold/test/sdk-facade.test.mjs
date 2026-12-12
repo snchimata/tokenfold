@@ -207,6 +207,59 @@ test('non-JSON Responses tool text requires a complete local mixed batch', async
   } finally { tf.close(); rmSync(dataDir, { recursive: true, force: true }); }
 });
 
+test('opaque scalar tool text is kept without counting or writes', async () => {
+  const chat = (text, call_id = 'one') => ({ model: 'gpt-4o', messages: [
+    { role: 'assistant', tool_calls: [{ id: 'one', type: 'function', function: { name: 'lookup', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: call_id, content: text },
+  ] });
+  const messages = (text, call_id = 'one') => ({ model: 'claude-sonnet-4-6', max_tokens: 256, messages: [
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'one', name: 'lookup', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: call_id, content: text }] },
+  ] });
+  const responses = (text, id, target = 0) => ({ model: 'gpt-4o', previous_response_id: 'history', input: [
+    { type: 'function_call', call_id: 'one', name: 'lookup', arguments: '{}' },
+    { type: 'custom_tool_call', call_id: 'two', name: 'lookup', input: 'grammar' },
+    { type: 'function_call_output', call_id: target === 0 ? id ?? 'one' : 'one', output: target === 0 ? text : 'ordinary' },
+    { type: 'custom_tool_call_output', call_id: target === 1 ? id ?? 'two' : 'two', output: target === 1 ? text : 'ordinary' },
+  ] });
+  const cases = [
+    ['openai_chat', chat, 2n ** 63n],
+    ['anthropic_messages', messages, NaN],
+    ['openai_responses', responses, Infinity],
+    ['openai_responses', (text, id) => responses(text, id, 1), 2n ** 63n],
+  ];
+  const dataDir = mkdtempSync(join(tmpdir(), 'tokenfold-sdk-opaque-scalar-'));
+  const tf = new root.Tokenfold({ store: true, dataDir });
+  const counted = [];
+  const counter = action => {
+    counted.push(action);
+    throw new Error('opaque scalar must not be counted');
+  };
+  try {
+    const before = readdirSync(dataDir, { recursive: true });
+    for (const [protocol, body, opaque] of cases) {
+      const request = body(opaque);
+      const options = { protocol, counter };
+      const decision = await tf.prepareRequest(request, options);
+      assert.equal(decision.output, request);
+      assert.equal(decision.changed, false);
+      assert.equal(decision.reason, 'not_json');
+      assert.deepEqual(decision.receipt.sdk_accounting.output, { tokens: null, basis: 'unavailable' });
+      await assert.rejects(tf.prepareRequest(request, { ...options, targetTokens: 100, requireTarget: true }),
+        err => err instanceof root.BudgetError && err.code === 'unknown');
+      for (const invalid of [body(opaque, 'missing'), body({ nested: opaque }), { ...request, metadata: opaque }]) {
+        await assert.rejects(tf.prepareRequest(invalid, options), { code: 'not_json' });
+      }
+      const ordinary = body(null);
+      const kept = await tf.prepareRequest(ordinary, { protocol, policy: { deadlineMs: 0 } });
+      assert.equal(kept.output, ordinary);
+      assert.notEqual(kept.reason, 'not_json');
+    }
+    assert.deepEqual(counted, []);
+    assert.deepEqual(readdirSync(dataDir, { recursive: true }), before);
+  } finally { tf.close(); rmSync(dataDir, { recursive: true, force: true }); }
+});
+
 test('opaque Chat fallback rejects sparse arrays before reading any holes', async () => {
   const tool = { role: 'tool', tool_call_id: 'one', content: [{ type: 'text', text: 1n }] };
   const sparseMessages = [];
