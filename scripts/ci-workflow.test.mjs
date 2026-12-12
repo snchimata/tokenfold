@@ -415,6 +415,18 @@ test("manual release rehearsal executes the verified native installer pair on fi
   assert.doesNotMatch(smoke, /cargo build|attestations: write|id-token: write|contents: write/);
 });
 
+test("compact musl packaging is opt-in for manual rehearsal only", () => {
+  const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  assert.match(release, /workflow_dispatch:\n\s+inputs:\n\s+compact_musl:\n\s+description:[^\n]+\n\s+type: boolean\n\s+default: false/);
+  const build = release.slice(release.indexOf("\n  cross-compile:"), release.indexOf("\n  sbom:"));
+  assert.match(build, /if: [^\n]*matrix\.cross && github\.event_name == 'workflow_dispatch' && inputs\.compact_musl/);
+  assert.match(build, /cross build --profile compact-container-rehearsal --locked[^\n]*-p tokenfold-core -p tokenfold-cli -p tokenfold-proxy --features tokenfold-core\/compact-tokenizers/);
+  assert.match(build, /CLI_PROFILE: [^\n]*matrix\.cross && github\.event_name == 'workflow_dispatch' && inputs\.compact_musl && 'compact-container-rehearsal' \|\| 'release'/);
+  assert.match(build, /build="target\/\$target\/\$CLI_PROFILE"/);
+  const publish = release.slice(release.indexOf("\n  publish-github-release:"));
+  assert.doesNotMatch(publish, /compact_musl|compact-tokenizers|compact-container-rehearsal/);
+});
+
 test("manual release rehearsal validates native container images without pushing", () => {
   const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
   const smoke = release.split("\n  container-rehearsal:")[1]?.split(/\n  [a-z][a-z0-9-]*:/)[0];

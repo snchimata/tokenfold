@@ -14,6 +14,11 @@ on:
   push:
     tags: ["v*.*.*"]
   workflow_dispatch:
+    inputs:
+      compact_musl:
+        description: Rehearse compact tokenizers in the two Linux musl archives
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -125,11 +130,15 @@ jobs:
           targets: ${{ matrix.target }}
       - if: matrix.cross
         run: cargo install cross --locked
-      - if: matrix.cross
+      - if: ${{ matrix.cross && !(github.event_name == 'workflow_dispatch' && inputs.compact_musl) }}
         run: cross build --release --locked --target ${{ matrix.target }} -p tokenfold-cli -p tokenfold-proxy
+      - if: ${{ matrix.cross && github.event_name == 'workflow_dispatch' && inputs.compact_musl }}
+        run: cross build --profile compact-container-rehearsal --locked --target ${{ matrix.target }} -p tokenfold-core -p tokenfold-cli -p tokenfold-proxy --features tokenfold-core/compact-tokenizers
       - if: ${{ !matrix.cross }}
         run: cargo build --release --locked --target ${{ matrix.target }} -p tokenfold-cli -p tokenfold-proxy
       - name: package
+        env:
+          CLI_PROFILE: ${{ matrix.cross && github.event_name == 'workflow_dispatch' && inputs.compact_musl && 'compact-container-rehearsal' || 'release' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -137,7 +146,7 @@ jobs:
           ext=""
           if [[ "$target" == *windows* ]]; then ext=".exe"; fi
           mkdir release-assets
-          build="target/$target/release"
+          build="target/$target/$CLI_PROFILE"
           # Keep an internal reference binary to verify the packaged CLI byte for byte.
           cp "$build/tokenfold$ext" "release-assets/tokenfold-$target$ext"
           checksum() {

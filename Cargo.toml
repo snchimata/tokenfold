@@ -34,3 +34,10 @@ toon-format = { version = "0.5", default-features = false }
 
 proptest = "1"
 toml = "0.8"
+
+[profile.compact-container-rehearsal]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

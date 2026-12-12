@@ -44,6 +44,16 @@ qualify a registry package, release attestation, or upgrade from a published
 version. Those checks require the actual tagged artifacts and previous
 installations.
 
+## Compact Linux container rehearsal
+
+The manual Release workflow has an off-by-default **compact_musl** input.
+It enables exact compact tokenizer tables and a size-focused build profile
+for the two Linux musl CLI/proxy archives only. The container jobs use those
+same-run archives and test the resulting images on native AMD64 and ARM64,
+including the existing 25,000,000-byte limit. Tagged releases, SDK artifacts,
+and other platforms keep their normal builds. This input does not publish
+images or qualify the normal release profile.
+
 ## Standalone dependency licenses
 
 Each `tokenfold-sboms.tar.gz` bundle contains one CycloneDX inventory per
