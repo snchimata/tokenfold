@@ -23,6 +23,7 @@ name="tokenfold-image-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${arch}"
 image="$name:local"
 volume="$name-data"
 cleanup() {
+    timeout 10s docker rm -f "$name-tls" >/dev/null 2>&1 || true
     docker rm -f "$name" >/dev/null 2>&1 || true
     docker volume rm "$volume" >/dev/null 2>&1 || true
     docker image rm "$image" >/dev/null 2>&1 || true
@@ -68,4 +69,5 @@ if docker run --rm --network none --entrypoint /usr/local/bin/tokenfold-proxy "$
     echo 'healthcheck unexpectedly succeeded without a running proxy' >&2
     exit 1
 fi
-echo 'Image smoke passed; no provider TLS or OCI provenance was tested.'
+python3 scripts/smoke_container_https.py "$image" "$name-tls"
+echo 'Image smoke passed; no live-provider TLS or OCI provenance was tested.'

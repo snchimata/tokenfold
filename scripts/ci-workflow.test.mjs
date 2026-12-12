@@ -388,6 +388,7 @@ test("manual release rehearsal validates native container images without pushing
   assert.match(runner, /docker build --platform/);
   assert.match(runner, /--healthcheck/);
   assert.match(runner, /X-TokenFold-Proxy-Token/);
+  assert.match(runner, /python3 scripts\/smoke_container_https\.py "\$image"/);
   assert.match(runner, /program_headers=\$\(readelf -l "\$context\/\$binary"\)/);
   assert.doesNotMatch(runner, /readelf -l [^\n]*\|\s*grep/);
   assert.match(runner, /dynamic_section=\$\(readelf -d "\$context\/\$binary"\)/);

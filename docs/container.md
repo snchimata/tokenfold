@@ -25,8 +25,13 @@ qualification; use an immutable image digest when available.
 
 The manual release rehearsal includes local-only image smoke jobs on native
 amd64 and arm64 runners. They use the same run's verified paired archives, not
-another Cargo build, and do not push an image. Passing those jobs does not
-verify provider TLS or attest a published OCI image.
+another Cargo build, and do not push an image. In addition to bridge, health
+and authorization checks, a separate native Linux host-network run binds both
+the proxy and a mock HTTPS upstream to ephemeral `127.0.0.1` ports. It rejects
+the mock's private CA before forwarding an HTTP request, then mounts only the
+public CA certificate and verifies one successful request. This exercises
+outbound HTTPS against a loopback mock, not live-provider TLS or the provenance
+of a published OCI image.
 
 To run the local image with Compose or Podman Compose:
 
