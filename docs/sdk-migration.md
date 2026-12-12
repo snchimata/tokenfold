@@ -41,8 +41,10 @@ For linked OpenAI Chat, OpenAI Responses, or Anthropic Messages tool results
 containing up to 16 non-JSON numeric scalars or text parts across the request,
 `prepare_request` / `prepareRequest` can return the original request with a
 `not_json` skip and unavailable counts. It does not count or store a substitute.
-Python also supports unsupported typed values at those text slots, such
+Python also preserves unsupported typed values at those text slots, such
 as `datetime`, `Decimal`, or `bytes`, without inspecting or rendering them.
+Node preserves `Date` and `Uint8Array` (including `Buffer`) there, but not
+arbitrary class instances.
 Other non-JSON shapes may still be rejected, as is unverified tool linkage. This
 check does not validate the provider's complete request schema.
 Node SDK JSON inputs must use plain arrays and records; Proxies and Array

@@ -249,15 +249,18 @@ function replaceSlots(value: object, edits: ReadonlyArray<readonly [string | num
 function replaceSlot(value: object, key: string, replacement: unknown): object {
   return replaceSlots(value, [[key, replacement]]);
 }
-function opaqueNumber(value: unknown): boolean {
-  return typeof value === 'bigint' || (typeof value === 'number' &&
-    (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))));
+function opaqueToolValue(value: unknown): boolean {
+  if (typeof value === 'bigint' || (typeof value === 'number' &&
+      (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))))) return true;
+  // These brands do not use properties, prototypes, or coercion on the opaque leaf.
+  return value !== null && typeof value === 'object' && !nodeTypes.isProxy(value) &&
+    (nodeTypes.isDate(value) || nodeTypes.isUint8Array(value));
 }
 const MAX_OPAQUE_SLOTS = 16;
 function opaqueTextPart(parts: unknown, remaining: number, kind = 'text'): { content: object | null; indices: (number | null)[] } | undefined {
   const overCap = () => new InputError('not_json', 'too many opaque tool text slots');
   if (!plainArray(parts)) {
-    if (!opaqueNumber(parts)) return;
+    if (!opaqueToolValue(parts)) return;
     if (remaining === 0) throw overCap();
     return { content: null, indices: [null] };
   }
@@ -265,7 +268,7 @@ function opaqueTextPart(parts: unknown, remaining: number, kind = 'text'): { con
   for (let index = 0; index < parts.length; index++) {
     const part = ownValue(parts, String(index));
     if (!plainRecord(part) || ownValue(part, 'type') !== kind) continue;
-    if (opaqueNumber(ownValue(part, 'text'))) {
+    if (opaqueToolValue(ownValue(part, 'text'))) {
       if (edits.length === remaining) throw overCap();
       edits.push([index, replaceSlot(part, 'text', null)]);
     }

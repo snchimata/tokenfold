@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'n
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import test from 'node:test';
 import * as root from '../dist/index.js';
 import * as sdk from '../dist/sdk.js';
@@ -275,8 +276,7 @@ test('multiple opaque slots are bounded to one tool result', async () => {
   }
 });
 
-test('opaque slots span linked results under one request cap', async () => {
-  const body = (protocol, scalar, second, third, finalId = 'three') => {
+function opaqueCrossResultBody(protocol, scalar, second, third, finalId = 'three') {
     const parts = (type, values) => [null, ...values].map(text => ({ type, text }));
     if (protocol === 'openai_responses') return { model: 'gpt-4o', input: [
       { type: 'function_call', call_id: 'one', name: 'lookup', arguments: '{}' },
@@ -306,7 +306,10 @@ test('opaque slots span linked results under one request cap', async () => {
       assistant('three'),
       { role: 'tool', tool_call_id: finalId, content: parts('text', third) },
     ] };
-  };
+}
+
+test('opaque slots span linked results under one request cap', async () => {
+  const body = opaqueCrossResultBody;
   const dataDir = mkdtempSync(join(tmpdir(), 'tokenfold-opaque-cross-result-'));
   const tf = new root.Tokenfold({ store: true, dataDir });
   const wires = [], counted = [];
@@ -360,6 +363,97 @@ test('opaque slots span linked results under one request cap', async () => {
       await assert.rejects(tf.prepareRequest(body(protocol, 1n, [NaN], [NaN], 'unlinked'), opts),
         { code: 'not_json' });
     }
+    assert.deepEqual(counted, []);
+    assert.deepEqual(readdirSync(dataDir, { recursive: true }), before);
+  } finally {
+    proto.prepareRequestJson = original;
+    tf.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Node dates and typed byte views stay opaque in verified tool results', async () => {
+  const body = opaqueCrossResultBody;
+  const touched = [];
+  const poison = name => () => {
+    touched.push(name);
+    throw new Error('do not inspect a host value');
+  };
+  const date = new Date('2042-03-19T04:05:06.000Z');
+  const buffer = Buffer.from('fixture-raw-byte-canary');
+  const bytes = new Uint8Array([83, 52, 47]);
+  for (const value of [date, buffer, bytes]) {
+    Object.defineProperty(value, 'toJSON', { get: poison('toJSON') });
+    Object.defineProperty(value, 'constructor', { get: poison('constructor') });
+    Object.defineProperty(value, Symbol.toStringTag, { get: poison('toStringTag') });
+    Object.defineProperty(value, Symbol.iterator, { get: poison('iterator') });
+  }
+  class Unsupported {
+    get toJSON() { return poison('unknown class')(); }
+  }
+  class UnsupportedArray extends Array {
+    get toJSON() { return poison('array subclass')(); }
+  }
+  const proxied = new Proxy(date, { getPrototypeOf: poison('proxy prototype') });
+  const proxiedPrototype = Object.create(new Proxy({}, { getPrototypeOf: poison('prototype chain') }));
+  const revoked = Proxy.revocable(buffer, {});
+  revoked.revoke();
+  const dataDir = mkdtempSync(join(tmpdir(), 'tokenfold-branded-opaque-'));
+  const tf = new root.Tokenfold({ store: true, dataDir });
+  const counted = [], wires = [];
+  const counter = action => {
+    counted.push(action);
+    throw new Error('opaque request must not be counted');
+  };
+  const proto = native()._SdkClient.prototype;
+  const original = proto.prepareRequestJson;
+  try {
+    proto.prepareRequestJson = function (wire, ...args) {
+      wires.push(wire);
+      return original.call(this, wire, ...args);
+    };
+    const before = readdirSync(dataDir, { recursive: true });
+    for (const [protocol, first, second, third] of [
+      ['openai_chat', [1], [2], [4]],
+      ['anthropic_messages', [1, 0], [1, 1], [3, 0]],
+      ['openai_responses', [2], [3], [5]],
+    ]) {
+      const options = { protocol, counter };
+      const request = body(protocol, date, [buffer], [bytes]);
+      const decision = await tf.prepareRequest(request, options);
+      assert.equal(decision.output, request);
+      assert.equal(decision.changed, false);
+      assert.equal(decision.reason, 'not_json');
+      assert.deepEqual(decision.receipt.sdk_accounting.output, { tokens: null, basis: 'unavailable' });
+      const wire = wires.at(-1);
+      const projected = JSON.parse(wire);
+      const slots = [[...first, null], [...second, 1], [...third, 1]];
+      assert.deepEqual(projected.opaque_tool_slots, slots);
+      assert.deepEqual(JSON.parse(projected.request), body(protocol, null, [null], [null]));
+      assert.doesNotMatch(wire + JSON.stringify(decision.receipt), /2042-03-19|fixture-raw-byte-canary/);
+      for (const [index, slot] of slots.entries()) {
+        const content = protocol === 'openai_responses' ? request.input[slot[0]].output :
+          protocol === 'anthropic_messages' ? request.messages[slot[0]].content[slot[1]].content :
+          request.messages[slot[0]].content;
+        assert.equal(slot.at(-1) === null ? content : content[slot.at(-1)].text, [date, buffer, bytes][index]);
+      }
+      await assert.rejects(tf.prepareRequest(request, { ...options, targetTokens: 100, requireTarget: true }),
+        err => err instanceof root.BudgetError && err.code === 'unknown');
+
+      const wireCount = wires.length;
+      for (const invalid of [
+        ...[proxied, revoked.proxy, proxiedPrototype, new Unsupported(), new UnsupportedArray(),
+          runInNewContext('({ plain: true })'), { nested: buffer }].map(value => body(protocol, value, [bytes], [])),
+        { ...request, metadata: date },
+      ]) {
+        await assert.rejects(tf.prepareRequest(invalid, options), { code: 'not_json' });
+        assert.equal(wires.length, wireCount);
+      }
+    }
+    for (const value of [date, buffer, bytes]) {
+      await assert.rejects(tf.prepare(value), { code: 'not_json' });
+    }
+    assert.deepEqual(touched, []);
     assert.deepEqual(counted, []);
     assert.deepEqual(readdirSync(dataDir, { recursive: true }), before);
   } finally {
