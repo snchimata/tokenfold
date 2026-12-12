@@ -638,7 +638,7 @@ class Tokenfold:
             unwrapped_calls = self._unwrapped_calls
             bypass_calls = self._wrap_bypass_calls
             wrap_skips = self._wrap_skips.copy()
-        stats = _reply(self._client.stats_json(since))
+        stats = _reply(self._client.stats_json() if since is None else self._client.stats_json(since))
         ledger = stats.pop("ledger", None)
         stats.update(hook_errors=hook_errors, unwrapped_calls=unwrapped_calls)
         stats["calls"] += bypass_calls
