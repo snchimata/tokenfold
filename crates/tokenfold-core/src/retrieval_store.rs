@@ -29,6 +29,7 @@ use crate::transforms::redaction;
 mod query;
 mod restore;
 pub use query::RetrievalQuery;
+pub(crate) use restore::is_scoped_json_reference;
 pub use restore::{MarkerKind, ResolvedMarkers, contains_inline_marker_checked, resolve_markers};
 
 pub(crate) const TEXT_FRAME_KEY: &str = "$tf_text_v1";

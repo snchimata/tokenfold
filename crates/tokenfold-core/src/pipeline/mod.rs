@@ -462,7 +462,12 @@ pub fn sdk_prunable_items(
         return Some(0);
     }
     let value = crate::safety::parse_unambiguous_json_checked(bytes, &mut expired).ok()??;
-    transforms::json_prune::eligible_item_count(&value, policy.thresholds.min_items, &mut expired)
+    transforms::json_prune::eligible_item_count(
+        &value,
+        policy.thresholds.min_items,
+        &policy.retrieval_namespace,
+        &mut expired,
+    )
 }
 
 /// Compress an inner unit with the owning request's estimator and deadline origin.

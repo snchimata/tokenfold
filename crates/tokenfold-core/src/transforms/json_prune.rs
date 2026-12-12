@@ -978,6 +978,7 @@ fn collect_eligible_arrays<'a>(
 pub(crate) fn eligible_item_count(
     value: &Value,
     minimum: usize,
+    namespace: &str,
     expired: &mut impl FnMut() -> bool,
 ) -> Option<usize> {
     let mut arrays = Vec::new();
@@ -989,7 +990,16 @@ pub(crate) fn eligible_item_count(
         minimum.max(MIN_ARRAY_LEN),
         expired,
     )?;
-    Some(arrays.iter().map(|array| array.items.len()).sum())
+    let mut inline = 0;
+    for item in arrays.iter().flat_map(|array| array.items) {
+        if expired() {
+            return None;
+        }
+        inline += usize::from(!crate::retrieval_store::is_scoped_json_reference(
+            item, namespace,
+        ));
+    }
+    Some(inline)
 }
 
 /// Mirror of [`collect_eligible_arrays`]'s traversal, consuming `preserved_array`/`kept_mask`/

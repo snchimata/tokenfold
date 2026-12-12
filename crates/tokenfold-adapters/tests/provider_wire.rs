@@ -993,6 +993,88 @@ fn reversible_multipart_caps_publish_only_emitted_rows_for_each_provider() {
 }
 
 #[test]
+fn multipart_cap_excludes_only_pure_in_scope_replay_markers() {
+    let protocol = "openai_chat";
+    let fixture = &FIXTURES[0];
+    let root = std::env::temp_dir().join(format!("tokenfold-replay-cap-{}", std::process::id()));
+    let store = json!({"namespace":"cap","data_dir":root});
+    let catalog = retrieve_catalog(protocol);
+    let prepare = |part: &str, max_items: usize| {
+        let body = catalog_prefix(&fixture.render("a", "a", part), &catalog);
+        let mut wire = reversible_wire(protocol, &body, &store);
+        wire["options"]["policy"] =
+            json!({"keep_ratio":1.0,"tools":{"queue":{"max_items":max_items}}});
+        let reply = native_wire(&wire);
+        serde_json::from_str::<Value>(reply["output"].as_str().unwrap()).unwrap()
+    };
+    let count_inline = |text: &str| {
+        let rows: Value = serde_json::from_str(text).unwrap();
+        rows["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row.get("$tf_ref").is_none())
+            .count()
+    };
+    let restore = |text: &str| {
+        serde_json::from_str::<Value>(
+            &tokenfold_core::sdk::restore_json(&json!({"text":text,"store":store}).to_string())
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let original = reversible_rows();
+    let original_text = original.to_string();
+    let seed_part = fixture.wire(&original_text);
+    let seed = prepare(&seed_part, 2);
+    let marked = seed["messages"][2]["content"].as_str().unwrap();
+    assert_eq!(count_inline(marked), 2);
+    assert_eq!(restore(marked)["output"], original_text);
+
+    let replay: Value = serde_json::from_str(marked).unwrap();
+    let rows = replay["rows"].as_array().unwrap();
+    let marker = rows
+        .iter()
+        .find(|row| row.get("$tf_ref").is_some())
+        .unwrap();
+    let mut business_row = marker.clone();
+    business_row["status"] = json!("row data, not a marker");
+    let mut malformed = marker.clone();
+    malformed["$tf_ref"]["hash"] = json!("not-a-hash");
+    let mut foreign = marker.clone();
+    foreign["$tf_ref"]["namespace"] = json!("other");
+    let lookalike = |value| json!({"rows":[original["rows"][0], original["rows"][1], value]});
+    for (label, first, expected) in [
+        ("pure replay", marked.to_owned(), 2),
+        (
+            "ordinary row with marker field",
+            lookalike(business_row).to_string(),
+            1,
+        ),
+        ("malformed pure marker", lookalike(malformed).to_string(), 1),
+        ("foreign namespace", lookalike(foreign).to_string(), 1),
+    ] {
+        let mut new = reversible_rows();
+        for row in new["rows"].as_array_mut().unwrap() {
+            row["source"] = json!(label);
+        }
+        let second = new.to_string();
+        let parts = json!([{"type":"text","text":first},{"type":"text","text":second}]);
+        let parts_text = parts.to_string();
+        let envelope = prepare(&parts_text, 4);
+        let parts = envelope["messages"][2]["content"].as_array().unwrap();
+        assert_eq!(parts[0]["text"], first, "{label}");
+        let projected = parts[1]["text"].as_str().unwrap();
+        assert_eq!(count_inline(projected), expected, "{label}");
+        assert_eq!(restore(projected)["output"], second, "{label}");
+        if label == "foreign namespace" {
+            assert_eq!(restore(&first)["error"]["code"], "namespace_denied");
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn trusted_tool_limits_apply_and_reversible_caps_restore_exact_rows() {
     use tokenfold_adapters::sdk::{SdkClient, client_prepare_request_json};
 

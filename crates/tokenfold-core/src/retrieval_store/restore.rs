@@ -441,6 +441,20 @@ fn wrapped_json_reference(value: &Value) -> Result<Option<RetrievalReference>, T
     json_reference(marker).map(Some)
 }
 
+// A slot occupied by a pure in-scope marker is not inline data. This checks
+// wire shape only; it never authorizes resolution or checks whether a blob exists.
+pub(crate) fn is_scoped_json_reference(value: &Value, namespace: &str) -> bool {
+    let Some(marker) = value
+        .get("$tf_ref")
+        .filter(|marker| is_inner_reference(marker))
+    else {
+        return false;
+    };
+    marker["namespace"].as_str() == Some(namespace)
+        && marker["hash"].as_str().is_some_and(|hash| hash.len() == 64)
+        && matches!(wrapped_json_reference(value), Ok(Some(_)))
+}
+
 fn is_inner_reference(value: &Value) -> bool {
     value.as_object().is_some_and(|object| {
         object.len() == 3
