@@ -65,13 +65,16 @@ jobs:
             -e "RUSTUP_TOOLCHAIN=1.98.1-$MUSL_TARGET" "$RUST_ALPINE" \
             sh -ec 'apk add --no-cache python3 py3-pip patchelf && sh scripts/build-musl-sdk.sh "$@"' \
             builder "$MUSL_TARGET" target/sdk-musl "$kind"
-      - name: Install the exact wheel offline on Alpine
+      - name: Install and run the exact wheel offline on read-only Alpine
         run: |
           for image in "$PYTHON_FLOOR_ALPINE" "$PYTHON_NEWER_ALPINE"; do
-            docker run --rm --network none --pull=never --volume "$GITHUB_WORKSPACE:/io:ro" "$image" sh -ec '
-                python -m pip install --no-index --no-deps /io/target/sdk-musl/*.whl
-                python -I /io/scripts/smoke-sdk-musl.py
-              '
+            installed=$(mktemp -d "$RUNNER_TEMP/tokenfold-sdk-XXXXXX")
+            docker run --rm --network none --pull=never --user "$(id -u):$(id -g)" \
+              --volume "$GITHUB_WORKSPACE/target/sdk-musl:/wheel:ro" --volume "$installed:/sdk" \
+              "$image" sh -ec 'python -m pip install --no-index --no-deps --no-cache-dir --no-compile --target /sdk /wheel/*.whl'
+            docker run --rm --network none --read-only --pull=never --user "$(id -u):$(id -g)" \
+              --volume "$installed:/sdk:ro" --volume "$GITHUB_WORKSPACE/scripts/smoke-sdk-musl.py:/smoke.py:ro" \
+              "$image" python -IB /smoke.py /sdk
           done
       - uses: actions/upload-artifact@v7
         if: ${{ !inputs.build_addons }}
@@ -85,7 +88,7 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: packages/tokenfold/package-lock.json
-      - name: Pack and install the SDK and matching addon on Alpine
+      - name: Pack, install and run the SDK and matching addon offline on read-only Alpine
         if: inputs.build_addons
         env:
           NATIVE_PLATFORM: ${{ matrix.platform }}
@@ -97,11 +100,17 @@ jobs:
           npm pack ./target/sdk-musl-stage --pack-destination target/sdk-musl-tarballs
           npm pack ./packages/tokenfold --pack-destination target/sdk-musl-tarballs
           version=$(node -p "require('./packages/tokenfold/package.json').version")
-          for image in "$NODE_FLOOR_ALPINE" "$NODE_NEWER_ALPINE"; do
-            docker run --rm --network none --pull=never --volume "$GITHUB_WORKSPACE:/io:ro" "$image" \
-              sh /io/scripts/smoke-sdk-musl-node.sh /io/target/sdk-musl-tarballs "$version"
-          done
           addon="tokenfold-native-$NATIVE_PLATFORM-$version.tgz"
+          for image in "$NODE_FLOOR_ALPINE" "$NODE_NEWER_ALPINE"; do
+            installed=$(mktemp -d "$RUNNER_TEMP/tokenfold-sdk-XXXXXX")
+            docker run --rm --network none --pull=never --user "$(id -u):$(id -g)" -e HOME=/tmp \
+              --volume "$GITHUB_WORKSPACE/target/sdk-musl-tarballs:/packages:ro" --volume "$installed:/sdk" -w /sdk \
+              "$image" npm install --offline --ignore-scripts --omit=optional --no-audit --no-fund \
+              "/packages/tokenfold-$version.tgz" "/packages/$addon"
+            docker run --rm --network none --read-only --pull=never --user "$(id -u):$(id -g)" \
+              --volume "$installed:/sdk:ro" --volume "$GITHUB_WORKSPACE/scripts/smoke-sdk-musl-node.sh:/smoke.sh:ro" -w /sdk \
+              "$image" sh /smoke.sh --installed
+          done
           cp "target/sdk-musl-tarballs/$addon" target/sdk-musl-addons/
           (cd target/sdk-musl-addons && sha256sum "$addon" > "$addon.sha256")
       - uses: actions/upload-artifact@v7

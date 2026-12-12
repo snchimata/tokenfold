@@ -445,6 +445,34 @@ test("musl SDK packages are built and installed separately from the GNU addons",
   assert.match(workflow, /for platform in [^\r\n]*linux-arm64-musl[^\r\n]*linux-x64-musl/);
 });
 
+test("installed musl SDKs run their public SDK calls offline on a read-only filesystem", () => {
+  const musl = readFileSync(new URL("../.github/workflows/sdk-musl.yml", import.meta.url), "utf8");
+  const python = readFileSync(new URL("./smoke-sdk-musl.py", import.meta.url), "utf8");
+  const node = readFileSync(new URL("./smoke-sdk-musl-node.sh", import.meta.url), "utf8");
+  const containers = musl.replace(/\\\r?\n\s*/g, " ").split(/\r?\n/).filter(line => line.includes("docker run"));
+  const runtime = containers.filter(line => line.includes(" --read-only "));
+  assert.equal(runtime.length, 2, "expected separate Python and Node read-only execution containers");
+  for (const run of runtime) {
+    assert.match(run, /--network none --read-only --pull=never/);
+    assert.match(run, /--volume "\$installed:\/sdk:ro"/);
+    assert.doesNotMatch(run, /:\/io\b|--env| -e |secrets\./);
+  }
+  const install = containers.filter(line => /\b(?:pip|npm) install\b/.test(line));
+  assert.equal(install.length, 2);
+  for (const run of install) {
+    assert.match(run, /--network none --pull=never/);
+    assert.match(run, /--volume "\$installed:\/sdk"/);
+  }
+  assert.match(install[0], /pip install --no-index --no-deps.*--target \/sdk \/wheel\/\*\.whl/);
+  assert.match(install[1], /npm install --offline .*"\/packages\/tokenfold-\$version\.tgz" "\/packages\/\$addon"/);
+  assert.match(runtime[0], /python -IB \/smoke\.py \/sdk/);
+  assert.match(runtime[1], /sh \/smoke\.sh --installed/);
+  for (const api of ["prepare", "prepare_request", "wrap"]) assert.match(python, new RegExp(`\\b${api}\\(`));
+  for (const api of ["prepare", "prepareRequest"]) assert.match(node, new RegExp(`\\b${api}\\(`));
+  assert.match(python, /errno\.EROFS/);
+  assert.match(node, /code:\s*'EROFS'/);
+});
+
 test("musl prefetch retries pinned pulls without retrying builds or enabling install networking", () => {
   const musl = readFileSync(new URL("../.github/workflows/sdk-musl.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
   const pull = musl.match(/^      - name: Pull pinned Alpine images\n[\s\S]*?^        run: \|\n([\s\S]*?)(?=^      - )/m);
@@ -476,8 +504,8 @@ test("musl prefetch retries pinned pulls without retrying builds or enabling ins
     assert.equal(check.stdout.trim(), expected);
   }
   assert.equal((musl.match(/^  \w+_ALPINE: .*@sha256:[a-f0-9]{64}$/gm) ?? []).length, 5);
-  assert.equal((musl.match(/docker run --rm (?:--network none )?--pull=never\b/g) ?? []).length, 3);
-  assert.equal((musl.match(/docker run --rm --network none --pull=never\b/g) ?? []).length, 2);
+  assert.equal((musl.match(/docker run --rm (?:--network none (?:--read-only )?)?--pull=never\b/g) ?? []).length, 5);
+  assert.equal((musl.match(/docker run --rm --network none (?:--read-only )?--pull=never\b/g) ?? []).length, 4);
 });
 
 test("registry publishing is opt-in, and qualification still runs the full release-ready gate", () => {
