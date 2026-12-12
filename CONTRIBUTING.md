@@ -225,7 +225,7 @@ could opt out of classic branch protection. If you need an escape hatch, add a
 but that gap is closed: the job is now blocking on pull requests as well, so it
 is listed above as a required check.
 
-Two CI jobs are deliberately **not** required, because they cannot gate a PR:
+These ordinary CI jobs are deliberately **not** required, because they cannot gate a PR:
 
 | Job | Why it is not required |
 |---|---|
@@ -245,6 +245,22 @@ status checks above plus a deliberate maintainer review of the PR. Do not raise
 the approval count expecting an automatic second reviewer — there is no one to
 fill that role. If a real second reviewer becomes available, raise the count in
 `main-protection.json` and re-apply the ruleset.
+
+### Opt-in raw transport qualification
+
+On a pull request from a branch in this repository, add the
+`raw-transport-qualification` label before the next CI-triggering push or
+reopen. Applying or removing the label by itself does not start a workflow.
+The optional matrix does not run on unlabeled PRs, forks, or main pushes, and
+is not a required status check.
+
+Each Windows, Apple Silicon macOS, and Intel macOS runner runs the two raw
+loopback probes separately: complete 404/413 bodies on ordinary connection
+close and a complete 403 denial after client send-half-close. The second
+probe still runs when the first fails; either failure makes that runner's job
+fail, without canceling the other runners. Check both outcomes on the tested
+commit. This does not qualify draining a rejected request with an unread body,
+and normal CI's framed-client tests do not substitute for the raw probes.
 
 
 ## Evaluation and human review

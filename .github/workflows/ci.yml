@@ -93,6 +93,32 @@ jobs:
       - name: Pinned tokenizer reference
         run: cargo test -p tokenfold-core --locked --features hf-tokenizer --test model_tokenizers -j 1
 
+  raw-transport-qualification:
+    name: raw-transport-qualification (${{ matrix.os }})
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'raw-transport-qualification')
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify complete 404 and 413 replies on ordinary close
+        id: ordinary_close
+        run: cargo test --locked -j 1 -p tokenfold-proxy --test proxy retrieval_errors_deliver_full_bodies_on_raw_connection_close -- --ignored --exact --nocapture --test-threads=1
+      - name: Verify complete 403 reply on client send-half-close
+        if: ${{ !cancelled() && (steps.ordinary_close.outcome == 'success' || steps.ordinary_close.outcome == 'failure') }}
+        run: cargo test --locked -j 1 -p tokenfold-proxy --test proxy retrieval_refusal_delivers_the_full_body_after_client_half_close -- --ignored --exact --nocapture --test-threads=1
+
   sdk-artifacts:
     uses: ./.github/workflows/sdk-artifacts.yml
 

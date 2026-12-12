@@ -72,6 +72,34 @@ test("stock Linux launcher qualification verifies native assets before loopback 
   assert.doesNotMatch(qualification, /sysctl|--interactive|--privileged/);
 });
 
+test("raw proxy transport qualification runs only on a labeled same-repository PR", () => {
+  const raw = job("raw-transport-qualification");
+  assert.match(raw, /github.event_name == 'pull_request' &&\s+github.event.pull_request.head.repo.full_name == github.repository &&\s+contains\(github.event.pull_request.labels.\*\.name, 'raw-transport-qualification'\)/);
+  assert.match(raw, /strategy:\n\s+fail-fast: false\n\s+matrix:\n\s+os: \[windows-latest, macos-15, macos-15-intel\]/);
+  assert.match(raw, /runs-on: \$\{\{ matrix.os \}\}/);
+  assert.match(raw, /^    timeout-minutes: 20$/m);
+  assert.match(raw, /permissions:\n\s+contents: read/);
+  assert.match(raw, /persist-credentials: false/);
+  assert.doesNotMatch(raw, /continue-on-error:|secrets\.|contents: write|\|\| true/);
+});
+
+test("raw proxy qualification exercises both existing ignored tests even if ordinary close fails", () => {
+  const raw = job("raw-transport-qualification");
+  const tests = readFileSync(new URL("../crates/tokenfold-proxy/tests/proxy.rs", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const names = [
+    "retrieval_errors_deliver_full_bodies_on_raw_connection_close",
+    "retrieval_refusal_delivers_the_full_body_after_client_half_close",
+  ];
+  const command = name => `run: cargo test --locked -j 1 -p tokenfold-proxy --test proxy ${name} -- --ignored --exact --nocapture --test-threads=1`;
+  for (const name of names) {
+    assert.match(tests, new RegExp(`^#\\[ignore = "[^"\\n]+"\\]\\nfn ${name}\\(\\) \\{$`, "m"));
+    assert.equal(workflow.split(command(name)).length, 2);
+  }
+  assert.ok(raw.includes(`id: ordinary_close\n        ${command(names[0])}`));
+  assert.ok(raw.includes(`if: \${{ !cancelled() && (steps.ordinary_close.outcome == 'success' || steps.ordinary_close.outcome == 'failure') }}\n        ${command(names[1])}`));
+  assert.ok(raw.indexOf(command(names[0])) < raw.indexOf(command(names[1])));
+});
+
 test("only superseded PR CI runs share a cancellation group", () => {
   // PR numbers and push-run IDs must stay disjoint even if their numeric values match.
   const group = (event, pr, run) => workflow.match(/^  group: (.+)$/m)[1]
