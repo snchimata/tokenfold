@@ -42,14 +42,14 @@ struct Manifest {
 }
 
 struct State {
+    dir: PathBuf,
     manifest: PathBuf,
     backup: PathBuf,
     stage: PathBuf,
-    _lock: File,
 }
 
 impl State {
-    fn lock(path: &Path) -> Result<Self, TokenFoldError> {
+    fn for_path(path: &Path) -> Result<Self, TokenFoldError> {
         let root = data_dir();
         if !root.is_absolute() {
             return Err(config_error(
@@ -66,6 +66,15 @@ impl State {
         );
         let key = hex_sha256(canonical.as_os_str().as_encoded_bytes());
         let dir = root.join("agent-config").join(key);
+        Ok(Self {
+            manifest: dir.join("install.json"),
+            backup: dir.join("original"),
+            stage: path.with_file_name(".mcp.json.tokenfold-stage"),
+            dir,
+        })
+    }
+
+    fn lock(&self) -> Result<File, TokenFoldError> {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -73,28 +82,34 @@ impl State {
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
         }
-        builder.create(&dir)?;
-        if !fs::symlink_metadata(&dir)?.file_type().is_dir() {
-            return Err(config_error(
-                "expected a regular agent configuration state directory",
-            ));
-        }
-        let lock = dir.join("lock");
-        regular(&lock)?;
+        builder.create(&self.dir)?;
+        self.check_directory(false)?;
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(lock)?;
+            .open(self.lock_path()?)?;
         lock.try_lock()
             .map_err(|_| config_error("agent configuration is locked by another operation"))?;
-        Ok(Self {
-            manifest: dir.join("install.json"),
-            backup: dir.join("original"),
-            stage: path.with_file_name(".mcp.json.tokenfold-stage"),
-            _lock: lock,
-        })
+        Ok(lock)
+    }
+
+    fn lock_path(&self) -> Result<PathBuf, TokenFoldError> {
+        let lock = self.dir.join("lock");
+        regular(&lock)?;
+        Ok(lock)
+    }
+
+    fn check_directory(&self, allow_missing: bool) -> Result<(), TokenFoldError> {
+        match fs::symlink_metadata(&self.dir) {
+            Ok(metadata) if metadata.file_type().is_dir() => Ok(()),
+            Ok(_) => Err(config_error(
+                "expected a regular agent configuration state directory",
+            )),
+            Err(error) if allow_missing && error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn read_manifest(&self) -> Result<Option<Manifest>, TokenFoldError> {
@@ -131,11 +146,15 @@ pub(super) fn is_configured(path: &Path) -> Result<bool, TokenFoldError> {
 }
 
 pub(super) fn install(path: &Path, dry_run: bool) -> Result<bool, TokenFoldError> {
-    if dry_run {
-        let current = read(path)?;
-        return Ok(candidate(current.as_deref())?.is_some());
-    }
-    let state = State::lock(path)?;
+    let state = State::for_path(path)?;
+    let _lock = if dry_run {
+        // The preview is a read-only snapshot, not a guarantee that a later install can lock or write.
+        state.check_directory(true)?;
+        state.lock_path()?;
+        None
+    } else {
+        Some(state.lock()?)
+    };
     let current = read(path)?;
     let journal = state.read_manifest()?;
     let Some(installed) = candidate(current.as_deref())? else {
@@ -145,12 +164,17 @@ pub(super) fn install(path: &Path, dry_run: bool) -> Result<bool, TokenFoldError
                 .is_some_and(|bytes| hex_sha256(bytes) == manifest.installed)
         {
             // A crash between linking a fresh config and unlinking its stage leaves both names.
-            discard(&state.stage)?;
+            if dry_run {
+                regular(&state.stage)?;
+            } else {
+                discard(&state.stage)?;
+            }
         }
         return Ok(false);
     };
     let installed_hash = hex_sha256(&installed);
-    match journal {
+    let staged = regular(&state.stage)?;
+    let new_manifest = match journal {
         Some(manifest) => {
             if !manifest.original.matches(current.as_deref())
                 || manifest.installed != installed_hash
@@ -159,52 +183,70 @@ pub(super) fn install(path: &Path, dry_run: bool) -> Result<bool, TokenFoldError
                     "owned MCP config changed; run uninit before installing again",
                 ));
             }
+            None
         }
         None => {
-            if regular(&state.stage)? || regular(&state.backup)? {
+            if staged || regular(&state.backup)? {
                 return Err(config_error(
                     "unrecognized MCP transaction files; no settings changed",
                 ));
             }
-            let manifest = Manifest {
+            regular(&state.manifest.with_extension("stage"))?;
+            Some(Manifest {
                 version: 1,
                 original: current.as_deref().map_or(Original::Absent, |bytes| {
                     Original::Present(hex_sha256(bytes))
                 }),
                 installed: installed_hash,
-            };
-            let journal = serde_json::to_vec(&manifest)
-                .map_err(|_| config_error("could not encode MCP installation manifest"))?;
-            publish(
-                &state.manifest,
-                &state.manifest.with_extension("stage"),
-                None,
-                &journal,
-                None,
-            )?;
+            })
         }
-    }
-    if let Some(original) = &current {
+    };
+    let backup = if let Some(original) = &current {
         match read(&state.backup)? {
             Some(existing) if existing != *original => {
                 return Err(config_error("MCP backup does not match the original"));
             }
-            Some(_) => {}
-            None => publish(
-                &state.backup,
-                &state.backup.with_extension("stage"),
-                None,
-                original,
-                Some(path),
-            )?,
+            Some(_) => None,
+            None => {
+                regular(&state.backup.with_extension("stage"))?;
+                Some(original)
+            }
         }
+    } else if regular(&state.backup)? {
+        return Err(config_error("MCP backup does not match the original"));
+    } else {
+        None
+    };
+    if dry_run {
+        return Ok(true);
+    }
+    if let Some(manifest) = new_manifest {
+        let journal = serde_json::to_vec(&manifest)
+            .map_err(|_| config_error("could not encode MCP installation manifest"))?;
+        publish(
+            &state.manifest,
+            &state.manifest.with_extension("stage"),
+            None,
+            &journal,
+            None,
+        )?;
+    }
+    if let Some(original) = backup {
+        publish(
+            &state.backup,
+            &state.backup.with_extension("stage"),
+            None,
+            original,
+            Some(path),
+        )?;
     }
     publish(path, &state.stage, current.as_deref(), &installed, None)?;
     Ok(true)
 }
 
 pub(super) fn uninstall(path: &Path) -> Result<bool, TokenFoldError> {
-    let state = State::lock(path)?;
+    let state = State::for_path(path)?;
+    let _lock = state.lock()?;
     let current = read(path)?;
     let Some(manifest) = state.read_manifest()? else {
         if current

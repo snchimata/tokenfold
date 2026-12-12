@@ -1719,6 +1719,20 @@ fn claude_config_recovers_interrupted_install_and_undo_from_disk() {
     std::fs::remove_file(&backup).unwrap();
     std::fs::write(backup.with_extension("stage"), b"interrupted backup").unwrap();
     std::fs::write(&scratch, b"interrupted install").unwrap();
+    let preview = run_agent_config(&dir, "init", &["--dry-run", "--json"]);
+    assert!(preview.status.success(), "{preview:?}");
+    let report: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(
+        report["changes"],
+        serde_json::json!(["+ mcpServers.tokenfold"])
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(!backup.exists());
+    assert_eq!(std::fs::read(&scratch).unwrap(), b"interrupted install");
+    assert_eq!(
+        std::fs::read(backup.with_extension("stage")).unwrap(),
+        b"interrupted backup"
+    );
     let resumed = run_agent_config(&dir, "init", &[]);
     assert!(resumed.status.success(), "{resumed:?}");
     assert_eq!(std::fs::read(&path).unwrap(), applied);
@@ -1759,6 +1773,138 @@ fn claude_config_preview_does_not_expose_config_bytes_or_create_state() {
     );
     assert_eq!(std::fs::read(&path).unwrap(), before);
     assert!(!dir.join("test-data").exists());
+}
+
+#[test]
+fn claude_config_preview_refuses_an_unowned_staging_file() {
+    let dir = unique_temp_dir("claude_unowned_preview_stage");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join(".mcp.json");
+    let stage = dir.join(".mcp.json.tokenfold-stage");
+    let original = br#"{"keep":"synthetic-private-preview-canary"}"#;
+    let foreign = b"unowned staging bytes";
+    std::fs::write(&path, original).unwrap();
+    std::fs::write(&stage, foreign).unwrap();
+
+    let preview = run_agent_config(&dir, "init", &["--dry-run", "--json"]);
+    assert_eq!(preview.status.code(), Some(5), "{preview:?}");
+    assert!(preview.stdout.is_empty());
+    assert!(!dir.join("test-data").exists());
+    let applied = run_agent_config(&dir, "init", &["--json"]);
+    assert_eq!(applied.status.code(), Some(5), "{applied:?}");
+    assert_eq!(preview.stderr, applied.stderr);
+    let diagnostic = String::from_utf8_lossy(&preview.stderr);
+    assert!(diagnostic.contains("unrecognized MCP transaction files"));
+    assert!(!diagnostic.contains("synthetic-private-preview-canary"));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(std::fs::read(&stage).unwrap(), foreign);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn claude_config_preview_refuses_a_mismatched_recovery_backup() {
+    let dir = unique_temp_dir("claude_mismatched_preview_backup");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join(".mcp.json");
+    let original = br#"{"keep":"synthetic-private-preview-canary"}"#;
+    std::fs::write(&path, original).unwrap();
+    assert!(run_agent_config(&dir, "init", &[]).status.success());
+    let state = std::fs::read_dir(dir.join("test-data/agent-config"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let journal = state.join("install.json");
+    let manifest = std::fs::read(&journal).unwrap();
+    let backup = state.join("original");
+    let foreign = b"synthetic-private-backup-canary";
+    std::fs::write(&path, original).unwrap();
+    std::fs::write(&backup, foreign).unwrap();
+
+    let preview = run_agent_config(&dir, "init", &["--dry-run", "--json"]);
+    assert_eq!(preview.status.code(), Some(5), "{preview:?}");
+    assert!(preview.stdout.is_empty());
+    let applied = run_agent_config(&dir, "init", &["--json"]);
+    assert_eq!(applied.status.code(), Some(5), "{applied:?}");
+    assert_eq!(preview.stderr, applied.stderr);
+    let diagnostic = String::from_utf8_lossy(&preview.stderr);
+    assert!(diagnostic.contains("MCP backup does not match the original"));
+    assert!(!diagnostic.contains("synthetic-private-"));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(std::fs::read(&backup).unwrap(), foreign);
+    assert_eq!(std::fs::read(&journal).unwrap(), manifest);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn claude_config_preview_refuses_an_unexpected_backup_for_an_absent_original() {
+    let dir = unique_temp_dir("claude_absent_preview_backup");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join(".mcp.json");
+    assert!(run_agent_config(&dir, "init", &[]).status.success());
+    let state = std::fs::read_dir(dir.join("test-data/agent-config"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let journal = state.join("install.json");
+    let manifest = std::fs::read(&journal).unwrap();
+    let backup = state.join("original");
+    assert!(!backup.exists());
+    std::fs::remove_file(&path).unwrap();
+    let foreign = b"synthetic-private-unexpected-backup-canary";
+    std::fs::write(&backup, foreign).unwrap();
+
+    let preview = run_agent_config(&dir, "init", &["--dry-run", "--json"]);
+    assert!(!path.exists());
+    let applied = run_agent_config(&dir, "init", &["--json"]);
+    assert_eq!(
+        (preview.status.code(), applied.status.code()),
+        (Some(5), Some(5)),
+        "preview: {preview:?}; apply: {applied:?}"
+    );
+    assert!(preview.stdout.is_empty());
+    assert_eq!(preview.stderr, applied.stderr);
+    let diagnostic = String::from_utf8_lossy(&preview.stderr);
+    assert!(diagnostic.contains("MCP backup does not match the original"));
+    assert!(!diagnostic.contains("synthetic-private-"));
+    assert!(!path.exists());
+    assert_eq!(std::fs::read(&backup).unwrap(), foreign);
+    assert_eq!(std::fs::read(&journal).unwrap(), manifest);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn claude_config_preview_refuses_a_nonregular_lock_path() {
+    let dir = unique_temp_dir("claude_invalid_preview_lock");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join(".mcp.json");
+    assert!(run_agent_config(&dir, "init", &[]).status.success());
+    let installed = std::fs::read(&path).unwrap();
+    let state = std::fs::read_dir(dir.join("test-data/agent-config"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let lock = state.join("lock");
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    let foreign = lock.join("keep");
+    std::fs::write(&foreign, b"not a lock").unwrap();
+
+    let preview = run_agent_config(&dir, "init", &["--dry-run", "--json"]);
+    assert_eq!(preview.status.code(), Some(5), "{preview:?}");
+    assert!(preview.stdout.is_empty());
+    let applied = run_agent_config(&dir, "init", &["--json"]);
+    assert_eq!(applied.status.code(), Some(5), "{applied:?}");
+    assert_eq!(preview.stderr, applied.stderr);
+    assert!(String::from_utf8_lossy(&preview.stderr).contains("must be regular files"));
+    assert_eq!(std::fs::read(&path).unwrap(), installed);
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"not a lock");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

@@ -169,6 +169,7 @@ codex mcp add tokenfold -- tokenfold mcp serve
 
 `tokenfold init --agent claude-code` adds a project-scoped `.mcp.json` entry without reformatting
 other settings. Use `--dry-run` to preview the change without writing or printing the config.
+It checks for existing transaction conflicts but does not reserve files or guarantee write access.
 `uninit` restores the original bytes if the file is unchanged; if you edited other settings,
 it removes only Tokenfold's unchanged entry. It refuses edited or manually configured entries.
 The ownership manifest and original backup are stored under Tokenfold's data directory; keep
