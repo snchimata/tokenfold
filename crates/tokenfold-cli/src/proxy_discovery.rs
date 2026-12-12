@@ -179,6 +179,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let json = json.clone();
+            let (complete, wait) = std::sync::mpsc::channel();
             let server = std::thread::spawn(move || {
                 let (mut socket, _) = listener.accept().unwrap();
                 read_request(&mut socket, addr);
@@ -192,8 +193,11 @@ mod tests {
                 } else {
                     write!(socket, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{json}\r\n0\r\n\r\n", json.len()).unwrap();
                 }
+                // Test the framing, not whether an immediate TCP close delivers it.
+                wait.recv_timeout(Duration::from_secs(2)).unwrap();
             });
             let result = health(addr, Duration::from_secs(1));
+            let _ = complete.send(());
             server.join().unwrap();
             assert_eq!(result, fixed_length.then(|| identity.clone()));
         }
