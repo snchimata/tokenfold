@@ -174,8 +174,9 @@ it removes only Tokenfold's unchanged entry. It refuses edited or manually confi
 The ownership manifest and original backup are stored under Tokenfold's data directory; keep
 that directory private, since the backup may contain credentials. `uninit --all` applies only
 to supported, owned integrations in the current project. `tokenfold doctor --agent claude-code`
-checks the entry. `tokenfold doctor` also lists verified local proxies from the data
-directory without reporting their upstream destinations. `tokenfold_inspect`
+checks the entry. `tokenfold doctor` probes up to four local proxy candidates from the data
+directory without reporting their upstream destinations; an empty list is inconclusive.
+`tokenfold_inspect`
 is side-effect-free (never returns a modified payload). `tokenfold_detect` takes a
 `content` string and returns only its `kind` (for example, `code:rust`), without
 compressing or persisting the input. `tokenfold_retrieve`
