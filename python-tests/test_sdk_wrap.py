@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 from threading import get_ident
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from tokenfold import _native
 from tokenfold._provider_wrap import _InlineCap, _Projection, _apply
@@ -512,6 +513,68 @@ class TestProviderWrappers(unittest.TestCase):
         self.assertIs(result["messages"], args["messages"])
         self.assertEqual(tf.stats().skips["inline_cap"], 1)
         self.assertEqual(len(source.sent), 1)
+
+    def test_wrapper_off_switch_turns_off_projection_and_native_work_per_call(self):
+        for source_type, mode in ((SyncChat, "optimize"), (AsyncChat, "optimize"), (SyncChat, "observe")):
+            with self.subTest(source=source_type.__name__, mode=mode), patch.dict("os.environ", {"TOKENFOLD_SDK_OFF": "0"}):
+                source = source_type()
+                receipts, native_calls = [], []
+                with Tokenfold(policy={"deadline_ms": 3000}) as tf:
+                    native = tf._client
+
+                    class Spy:
+                        def __getattr__(self, name):
+                            return getattr(native, name)
+
+                        def prepare_wrapper_json(self, wire):
+                            native_calls.append(wire)
+                            return native.prepare_wrapper_json(wire)
+
+                    tf._client = Spy()
+                    wrapped = tf.wrap(source, mode=mode, on_receipt=lambda report: receipts.append((len(source.sent), report)))
+
+                    def send(args):
+                        result = wrapped.chat.completions.create(**args)
+                        return asyncio.run(result) if source_type is AsyncChat else result
+
+                    with (
+                        patch.object(_Projection, "request", autospec=True, side_effect=_Projection.request) as project,
+                        patch("tokenfold._provider_wrap.to_thread", wraps=asyncio.to_thread) as offload,
+                    ):
+                        large = chat_args("x" * (33 * 1024))
+                        with patch.dict("os.environ", {"TOKENFOLD_SDK_OFF": "1"}):
+                            kept = send(large)
+                            self.assertIs(kept["messages"], large["messages"])
+                            self.assertIs(kept["extra_headers"], large["extra_headers"])
+                            self.assertEqual(len(source.sent), 1)
+                            before_send, report = receipts[0]
+                            self.assertEqual(before_send, 0)
+                            self.assertEqual(
+                                (report["bypass"]["reason"], report["mode"], project.call_count,
+                                 offload.call_count, len(native_calls)),
+                                ("env_off", "passthrough", 0, 0, 0),
+                            )
+                            self.assertEqual(report["sdk_accounting"]["original"],
+                                             {"tokens": None, "basis": "unavailable"})
+                            self.assertEqual(report["sdk_accounting"]["output"],
+                                             {"tokens": None, "basis": "unavailable"})
+                            self.assertIsNone(report.get("would_save"))
+                            self.assertIsNone(report["sdk_accounting"].get("would_save"))
+                            stats = tf.stats()
+                            self.assertEqual((stats.calls, stats.changed, stats.skips),
+                                             (1, 0, {"env_off": 1}))
+
+                        small = chat_args()
+                        resumed = send(small)
+                        self.assertEqual((len(source.sent), len(receipts), len(native_calls)), (2, 2, 1))
+                        self.assertGreater(project.call_count, 0)
+                        resumed_report = receipts[1][1]
+                        self.assertEqual(resumed_report["mode"], mode)
+                        if mode == "observe":
+                            self.assertIs(resumed["messages"], small["messages"])
+                            self.assertGreater(resumed_report["would_save"], 0)
+                        else:
+                            self.assertEqual(resumed["messages"][2]["content"], PATCHED)
 
     def test_rewrap_uses_the_new_client_once_and_local_fault_passes_through(self):
         first, second, source = Tokenfold(), Tokenfold(), SyncChat()

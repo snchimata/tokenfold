@@ -4,6 +4,7 @@ from asyncio import to_thread
 from functools import wraps
 from inspect import getattr_static, iscoroutinefunction, unwrap
 import json
+from os import getenv
 
 from ._sdk import InputError, _opaque_tool_atom, _reply, _wire, retrieve_tool
 
@@ -259,7 +260,10 @@ def _method(method, protocol, options, native, skip, notify, template):
     def deliver(receipt):
         if notify is not None:
             if isinstance(receipt, str):
-                receipt = {**template, "bypass": {"source": "sdk", "reason": receipt}}
+                reason = receipt
+                receipt = {**template, "bypass": {"source": "sdk", "reason": reason}}
+                if reason == "env_off":
+                    receipt["mode"] = "passthrough"
             notify(receipt)
 
     def prepare(kwargs, cap):
@@ -293,6 +297,8 @@ def _method(method, protocol, options, native, skip, notify, template):
             return kwargs, "preparation_failed"
 
     def inline(args, kwargs):
+        if getenv("TOKENFOLD_SDK_OFF") == "1":
+            return bypass(kwargs, "env_off")
         return bypass(kwargs, "unsupported_shape") if args else prepare(kwargs, _INLINE_BYTES)
 
     if iscoroutinefunction(unwrap(method)):

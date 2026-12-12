@@ -198,6 +198,8 @@ contain its referenced source. This explicit provider mode does not use a store
 or a restore query. Re-preparing a request that already contains the references
 leaves its inline sources untouched.
 `TOKENFOLD_SDK_OFF=1` bypasses SDK restore too and returns the supplied text unchanged.
+Python wrappers check the switch on each call and pass through the original
+arguments without preparing a local projection.
 
 For standalone prose, pass a `query` with reversible fidelity and an authorized
 store. `text_select` ranks intact English and CJK spans and keeps headings,
