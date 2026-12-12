@@ -1594,17 +1594,19 @@ mod tests {
                     ])
                     .env("TOKENFOLD_TEST_LEDGER_WORKER_PATH", &path)
                     .env("TOKENFOLD_TEST_LEDGER_WORKER_ID", worker.to_string())
-                    .stdout(Stdio::null())
+                    .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .spawn()
                     .unwrap()
             })
             .collect();
-        for child in children {
+        for (worker, child) in children.into_iter().enumerate() {
             let output = child.wait_with_output().unwrap();
             assert!(
                 output.status.success(),
-                "{}",
+                "ledger worker {worker} exited with {}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
         }
