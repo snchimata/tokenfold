@@ -793,9 +793,19 @@ fn run_compress(
         }
     }
     let policy = build_policy(config, headers, value).map_err(invalid_request)?;
+    let openai_responses = match shape {
+        Some(AdapterFormat::OpenAiChat) => Some(false),
+        Some(AdapterFormat::OpenAiResponses) => Some(true),
+        _ => None,
+    };
     let attempt = recover_compression(config, || {
         if bypassed {
-            tokenfold_core::pipeline::compress_client_bypass(input, &policy, "proxy_compress")
+            tokenfold_core::pipeline::compress_client_bypass_with_openai_route(
+                input,
+                &policy,
+                "proxy_compress",
+                openai_responses,
+            )
         } else if shape.is_none()
             && !from_messages
             && tokenfold_core::router::json_is_invalid(input.format, &input.bytes)
@@ -819,10 +829,11 @@ fn run_compress(
         None => {
             let (baseline, _) = build_input(value, shape).map_err(invalid_request)?;
             let fallback = recover_private(|| {
-                tokenfold_core::pipeline::compress_panic_fallback(
+                tokenfold_core::pipeline::compress_panic_fallback_with_openai_route(
                     baseline,
                     &policy,
                     "proxy_compress",
+                    openai_responses,
                 )
             })
             .and_then(Result::ok)
@@ -3437,6 +3448,40 @@ mod response_tests {
                 sessions: SessionLedger::new(timeout, 1),
                 panic_next_compression: AtomicBool::new(true),
             };
+            if !observations && !observe {
+                let malformed = json!({
+                    "shape":"openai_responses",
+                    "content":r#"{"input":[],"input":"private-audio-canary"}"#
+                });
+                let (status, error) = run_compress(&config, &[], &malformed).unwrap_err();
+                assert_eq!(status, 422);
+                assert!(!error.contains("private-audio-canary"));
+                assert!(
+                    config.panic_next_compression.load(Ordering::Relaxed),
+                    "shape validation must reject malformed input before compression"
+                );
+
+                let audio = r#"{"model":"gpt-4o","messages":[],"input":[
+                    {"type":"message","role":"user","content":[
+                        { "type":"input_audio", "input_audio":{"data":"QQ\u003d\u003d","format":"wav"} }
+                    ]}
+                ]}"#;
+                let request = json!({"shape":"openai_responses","content":audio});
+                let (result, report) = run_compress(&config, &[], &request).unwrap();
+                assert_eq!(result["content"], audio);
+                assert_eq!(report.bypass.unwrap().reason, "compression_panic");
+                assert_eq!(
+                    json!(report.passthrough),
+                    json!([{
+                        "kind":"audio",
+                        "path":"/input/0/content/0",
+                        "token_count":{"basis":"unavailable","tokens":null}
+                    }]),
+                    "panic recovery still needs the explicit Responses shape for audio accounting"
+                );
+                assert!(!report.estimator.is_exact);
+                config.panic_next_compression.store(true, Ordering::Relaxed);
+            }
             let stopping = AtomicBool::new(false);
             let client = crate::upstream::agent(
                 timeouts,

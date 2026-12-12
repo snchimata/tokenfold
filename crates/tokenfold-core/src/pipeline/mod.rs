@@ -95,7 +95,10 @@ pub fn compress_invalid_json(
         source,
         "invalid_json",
         Some("invalid JSON kept without compression"),
-        CompressionPath::RedactOnly { check_json: false },
+        CompressionPath::RedactOnly {
+            check_json: false,
+            openai_responses: None,
+        },
     )
 }
 
@@ -105,13 +108,26 @@ pub fn compress_panic_fallback(
     policy: &CompressionPolicy,
     source: &str,
 ) -> Result<CompressionOutput, TokenFoldError> {
+    compress_panic_fallback_with_openai_route(input, policy, source, None)
+}
+
+#[doc(hidden)]
+pub fn compress_panic_fallback_with_openai_route(
+    input: CompressionInput,
+    policy: &CompressionPolicy,
+    source: &str,
+    openai_responses: Option<bool>,
+) -> Result<CompressionOutput, TokenFoldError> {
     redact_only(
         input,
         policy,
         source,
         "compression_panic",
         Some("compression stopped; baseline kept after redaction"),
-        CompressionPath::RedactOnly { check_json: true },
+        CompressionPath::RedactOnly {
+            check_json: true,
+            openai_responses,
+        },
     )
 }
 
@@ -121,13 +137,26 @@ pub fn compress_client_bypass(
     policy: &CompressionPolicy,
     source: &str,
 ) -> Result<CompressionOutput, TokenFoldError> {
+    compress_client_bypass_with_openai_route(input, policy, source, None)
+}
+
+#[doc(hidden)]
+pub fn compress_client_bypass_with_openai_route(
+    input: CompressionInput,
+    policy: &CompressionPolicy,
+    source: &str,
+    openai_responses: Option<bool>,
+) -> Result<CompressionOutput, TokenFoldError> {
     redact_only(
         input,
         policy,
         source,
         "client_bypass",
         None,
-        CompressionPath::RedactOnly { check_json: true },
+        CompressionPath::RedactOnly {
+            check_json: true,
+            openai_responses,
+        },
     )
 }
 
@@ -142,7 +171,10 @@ pub(crate) fn compress_sdk_unsafe_number(
         "sdk",
         "unsafe_number",
         None,
-        CompressionPath::RedactOnly { check_json: true },
+        CompressionPath::RedactOnly {
+            check_json: true,
+            openai_responses: None,
+        },
     )?;
     output.report.format = format_label(InputFormat::Json).into();
     output.report.output_encoding = "json".into();
@@ -239,6 +271,7 @@ enum CompressionPath {
     },
     RedactOnly {
         check_json: bool,
+        openai_responses: Option<bool>,
     },
 }
 
@@ -580,16 +613,40 @@ fn compress_inner(
         }
         _ => estimator.info(),
     };
-    let passthrough = json.as_ref().map_or_else(Vec::new, |body| match path {
-        CompressionPath::ProviderBaseline {
+    let (passthrough, audio_inspection_incomplete) = match path {
+        CompressionPath::RedactOnly {
             openai_responses: Some(responses),
             ..
-        } => crate::provider_media::openai_audio_passthrough(body, responses),
-        _ => crate::provider_media::audio_passthrough(body, input.format),
-    });
+        } => {
+            // Redact-only keeps its plain-text baseline. Inspect only media metadata
+            // from the validated envelope, without changing redaction or its clock.
+            let expired = || {
+                deadline
+                    .clock
+                    .is_some_and(|(start, limit)| !limit.is_zero() && start.elapsed() >= limit)
+            };
+            match transforms::json::parse_json_checked(&input.bytes, expired) {
+                Ok(Some(body)) => (
+                    crate::provider_media::openai_audio_passthrough(&body, responses),
+                    false,
+                ),
+                _ => (Vec::new(), true),
+            }
+        }
+        _ => (
+            json.as_ref().map_or_else(Vec::new, |body| match path {
+                CompressionPath::ProviderBaseline {
+                    openai_responses: Some(responses),
+                    ..
+                } => crate::provider_media::openai_audio_passthrough(body, responses),
+                _ => crate::provider_media::audio_passthrough(body, input.format),
+            }),
+            false,
+        ),
+    };
     let preserve_audio = !passthrough.is_empty();
     // A text counter can size the envelope but cannot certify the provider's audio tokens.
-    estimator_info.is_exact &= !preserve_audio;
+    estimator_info.is_exact &= !preserve_audio && !audio_inspection_incomplete;
     let reserved_target = model.and_then(|model| model.reserved_input_target(policy));
     let adjusted = reserved_target
         .filter(|target| Some(*target) != policy.target_tokens)
@@ -926,7 +983,7 @@ fn apply_transforms(
     // Step 1: secret_redaction — mandatory, always first, cannot be disabled via `disabled`
     // (CompressionPolicyBuilder::build rejects that).
     let check_envelope = match path {
-        CompressionPath::RedactOnly { check_json } => check_json,
+        CompressionPath::RedactOnly { check_json, .. } => check_json,
         CompressionPath::ProviderBaseline { .. } => true,
         _ => {
             policy.deadline_ms.is_some()

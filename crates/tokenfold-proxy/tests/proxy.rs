@@ -3023,18 +3023,23 @@ fn compress_route_explicit_shape_selects_each_provider_without_forwarding() {
         .http_status_as_error(false)
         .build()
         .into();
-    let submit = |body: serde_json::Value| {
-        let response = client
+    let submit_with_mode = |body: serde_json::Value, bypass| {
+        let request = client
             .post(proxy.url("/v1/compress"))
-            .header("Content-Type", "application/json")
-            .send(body.to_string().as_bytes())
-            .unwrap();
+            .header("Content-Type", "application/json");
+        let request = if bypass {
+            request.header("X-TokenFold-Mode", "passthrough")
+        } else {
+            request
+        };
+        let response = request.send(body.to_string().as_bytes()).unwrap();
         let status = response.status().as_u16();
         (
             status,
             serde_json::from_str::<serde_json::Value>(&body_text(response)).unwrap(),
         )
     };
+    let submit = |body| submit_with_mode(body, false);
     for fixture in &fixtures {
         let (status, result) = submit(serde_json::json!({
             "shape": fixture["call"]["protocol"], "content": fixture["call"]["request"]
@@ -3051,11 +3056,12 @@ fn compress_route_explicit_shape_selects_each_provider_without_forwarding() {
             { "type":"input_audio", "input_audio":{"data":"QQ\u003d\u003d","format":"wav"} }
         ]}
     ]}"#;
-    let (status, result) = submit(serde_json::json!({
+    let request = serde_json::json!({
         "shape": "openai_responses",
         "content": responses_audio,
         "target_tokens": 4000
-    }));
+    });
+    let (status, result) = submit(request.clone());
     assert_eq!(status, 200, "{result}");
     assert_eq!(result["content"], responses_audio);
     assert_eq!(
@@ -3068,6 +3074,29 @@ fn compress_route_explicit_shape_selects_each_provider_without_forwarding() {
         "the local baseline must use the explicit Responses shape before budget admission"
     );
     assert_eq!(result["report"]["estimator"]["is_exact"], false);
+
+    for invalid in [
+        r#"{"input":["private-audio-canary"]"#,
+        r#"{"input":[],"input":"private-audio-canary"}"#,
+        r#"{"messages":[{"role":"user","content":"private-audio-canary"}]}"#,
+    ] {
+        let (status, rejected) = submit_with_mode(
+            serde_json::json!({"shape":"openai_responses", "content":invalid}),
+            true,
+        );
+        assert_eq!(status, 422);
+        assert!(rejected.get("content").is_none());
+        assert!(!rejected.to_string().contains("private-audio-canary"));
+    }
+    let (status, bypass) = submit_with_mode(request, true);
+    assert_eq!(status, 200, "{bypass}");
+    assert_eq!(bypass["content"], responses_audio);
+    assert_eq!(bypass["report"]["bypass"]["reason"], "client_bypass");
+    assert_eq!(
+        bypass["report"]["passthrough"], result["report"]["passthrough"],
+        "a bypass still needs the explicit Responses shape for audio accounting"
+    );
+    assert_eq!(bypass["report"]["estimator"]["is_exact"], false);
 
     let (status, result) = submit(serde_json::json!({
         "shape": "openai_chat", "messages": [{"role":"user","content":"keep this"}]
