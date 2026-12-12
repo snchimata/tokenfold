@@ -43,9 +43,9 @@ def _json(value: object, *, path_errors: bool = False) -> str:
             if path_errors:
                 check_text(item)
             return
-        if type(item) in (type(None), bool):
+        if item is None or type(item) is bool:
             return
-        if isinstance(item, (int, float)) and type(item) in (int, float):
+        if type(item) is int or type(item) is float:
             if path_errors and type(item) is int and abs(item) > 2**53 - 1:
                 raise invalid("unsafe JSON number", "unsafe integer")
             if not math.isfinite(item):
@@ -53,12 +53,13 @@ def _json(value: object, *, path_errors: bool = False) -> str:
             if int(item) == item and abs(item) > 2**53 - 1:
                 raise invalid("unsafe JSON number", "unsafe integer")
             return
-        if type(item) not in (list, dict):
+        # Exact types avoid both instance __class__ lookup and metaclass equality.
+        if type(item) is not list and type(item) is not dict:
             raise invalid("invalid JSON value or cycle", "unsupported object")
         if id(item) in active:
             raise invalid("invalid JSON value or cycle", "cyclic object")
         active.add(id(item))
-        if isinstance(item, dict):
+        if type(item) is dict:
             for index, (key, child) in enumerate(item.items()):
                 if path_errors:
                     path.append((index, True))
@@ -69,7 +70,7 @@ def _json(value: object, *, path_errors: bool = False) -> str:
                 walk(child, depth + 1)
                 if path_errors:
                     path.pop()
-        elif isinstance(item, list):
+        else:
             for index, child in enumerate(item):
                 if path_errors:
                     path.append((index, False))

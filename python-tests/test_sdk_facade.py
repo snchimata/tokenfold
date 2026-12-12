@@ -748,6 +748,38 @@ with Tokenfold(model="test-local-cl100k") as tf:
         self.assertTrue(folded.changed)
         self.assertEqual(_sdk.restore(folded.output), source)
 
+    def test_strict_json_admission_does_not_call_host_type_hooks(self):
+        seen = []
+
+        class ClassProperty:
+            @property
+            def __class__(self):
+                seen.append("instance class")
+                return int
+
+        class EqualityMeta(type):
+            def __eq__(self, other):
+                seen.append("class comparison")
+                return NotImplemented
+
+        class TypedValue(metaclass=EqualityMeta):
+            pass
+
+        with Tokenfold() as tf:
+            for name, value in [("descriptor", ClassProperty()), ("metaclass", TypedValue())]:
+                with self.subTest(name=name):
+                    seen.clear()
+                    with self.assertRaises(InputError) as standalone:
+                        tf.prepare({"private field": value})
+                    self.assertEqual(standalone.exception.code, "not_json")
+                    self.assertIn("$[member 0]", str(standalone.exception))
+                    self.assertNotIn("private field", str(standalone.exception))
+                    self.assertEqual(seen, [])
+                    with self.assertRaises(InputError) as request:
+                        tf.prepare_request({"model": value, "messages": []}, protocol="openai_chat")
+                    self.assertEqual(request.exception.code, "not_json")
+                    self.assertEqual(seen, [])
+
     def test_typed_json_error_reports_a_position_without_user_keys_or_values(self):
         for bad, label in [(float("nan"), "non-finite number"), (float("inf"), "non-finite number"),
                            (2**53, "unsafe integer"), (10**500, "unsafe integer"),
