@@ -159,6 +159,19 @@ impl NativeSdkClient {
         ))
     }
 
+    #[napi(js_name = "validateWrapperOptionsJson")]
+    pub fn validate_wrapper_options_json(&self, wire: String) -> Result<String> {
+        self.0
+            .validate_wrapper_options_json(&wire)
+            .map_err(|_| error("InternalError"))
+    }
+
+    #[napi(js_name = "prepareWrapperJson")]
+    pub fn prepare_wrapper_json(&self, wire: String) -> Result<String> {
+        tokenfold_adapters::sdk::client_prepare_wrapper_json(&self.0, &wire)
+            .map_err(|_| error("InternalError"))
+    }
+
     #[napi(js_name = "beginPrepare")]
     pub fn begin_prepare(
         &self,

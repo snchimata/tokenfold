@@ -106,7 +106,7 @@ test('fresh packed install outside checkout: public SDK, CLI launcher, missing a
     assert.ok(mcp.result.tools.some(tool=>tool.name==='tokenfold_compress'));
     assert.ok(mcp.result.tools.every(tool=>tool.name!=='tokenfold_read'));
     // Exercise the wire fixtures against the installed addon, not the checkout copy.
-    const suites=['fit.test.mjs','native.test.mjs','parity.test.mjs','sdk-prepare-wire.test.mjs'];
+    const suites=['fit.test.mjs','native.test.mjs','parity.test.mjs','sdk-prepare-wire.test.mjs','sdk-wrap-openai.test.mjs'];
     for (const name of suites) {
       const source=readFileSync(join(facade,'test',name),'utf8')
         .replaceAll("'../dist/", "'./node_modules/tokenfold/dist/")
@@ -115,7 +115,14 @@ test('fresh packed install outside checkout: public SDK, CLI launcher, missing a
         .replaceAll('../../../tests/fixtures/sdk-prepare/',pathToFileURL(join(root,'tests/fixtures/sdk-prepare')+'/').href);
       writeFileSync(join(install,name),source);
     }
-    execFileSync(process.execPath,['--test','--test-concurrency=1',...suites],{cwd:install,env:cleanEnv,stdio:'pipe'});
+    const installedSuiteEnv={...cleanEnv};
+    delete installedSuiteEnv.NODE_TEST_CONTEXT;
+    const installedTests=execFileSync(process.execPath,['--test','--test-concurrency=1','--test-reporter=tap',...suites],{
+      cwd:install,env:installedSuiteEnv,encoding:'utf8',stdio:'pipe',
+    });
+    const packedTestCounts=Object.fromEntries([...installedTests.matchAll(/^# (tests|pass|skipped) (\d+)$/gm)]
+      .map(([,key,count])=>[key,Number(count)]));
+    assert.ok(packedTestCounts.pass > 0);
     copyFileSync(join(facade,'test/fit-types.ts'),join(install,'fit-types.ts'));
     execFileSync(process.execPath,[join(facade,'node_modules/typescript/bin/tsc'),'--noEmit','--strict','--target','ES2022','--lib','ES2024','--module','NodeNext','--moduleResolution','NodeNext','--typeRoots',join(facade,'node_modules/@types'),'fit-types.ts'],{cwd:install,stdio:'pipe'});
     const addon=join(install,'node_modules/@tokenfold',`native-${platform}`,'tokenfold.node');
@@ -131,6 +138,6 @@ test('fresh packed install outside checkout: public SDK, CLI launcher, missing a
     const installedManifest=join(install,'node_modules/tokenfold/package.json');
     const mismatch=JSON.parse(readFileSync(installedManifest));mismatch.version='0.0.0';writeFileSync(installedManifest,JSON.stringify(mismatch));
     execFileSync(process.execPath,['--input-type=module','-e',missingCheck],{cwd:install,env:cleanEnv});
-    console.log(`installed artifact receipts ${JSON.stringify({sdk:sdkPack.integrity,native:nativePack.integrity,...JSON.parse(output)})}`);
+    console.log(`installed artifact receipts ${JSON.stringify({sdk:sdkPack.integrity,native:nativePack.integrity,packedTestCounts,...JSON.parse(output)})}`);
   } finally { rmSync(temp,{recursive:true,force:true}); }
 });

@@ -1,4 +1,4 @@
-import { doctor, prepare, prepareRequest, restore, Tokenfold, type CounterHook, type Decision, type DoctorReport, type FormatHint, type JsonObject, type JsonValue, type SavedContext } from 'tokenfold';
+import { doctor, prepare, prepareRequest, restore, wrap, Tokenfold, type CounterHook, type Decision, type DoctorReport, type FormatHint, type JsonObject, type JsonValue, type SavedContext } from 'tokenfold';
 import { count, detect, parseReport, type CompressionReport, type TokenCount } from 'tokenfold/lowlevel';
 
 const text: Promise<Decision<string>> = prepare('text', { targetTokens: 20 });
@@ -7,6 +7,10 @@ const hinted: Promise<Decision<string>> = prepare('fn main() {}', { format: hint
 const data: Promise<Decision<string>> = prepare({ z: [1], a: true }, { representation: 'folded' });
 const request = { model: 'gpt-4o', messages: [] as object[] };
 const provider: Promise<Decision<typeof request>> = prepareRequest(request, { protocol: 'openai_chat' });
+declare const openAI: { responses: { create(body: { model: string }): Promise<string> & { asResponse(): Promise<Response> } } };
+const nativeResponse: Promise<Response> = wrap(openAI).responses.create({ model: 'gpt-4o' }).asResponse();
+// @ts-expect-error Gemini wrappers are not exposed
+wrap(openAI, { protocol: 'gemini_generate' });
 const counter: CounterHook = async input => [input.payload.length, 'exact'];
 const client = new Tokenfold({ counter, fidelity: 'lossy', allowUnrecoverable: true });
 const local: Promise<DoctorReport> = doctor();
@@ -36,4 +40,4 @@ prepare({}, { representation: 'xml' });
 prepareRequest('text', { protocol: 'openai_chat' });
 // @ts-expect-error accounting views are immutable
 client.stats().calls = 0;
-void [text, hinted, data, provider, precise, label, restored, tokens, digest, wrong, parseReport, configured, local, clientLocal, saved, loaded, keys, deleted];
+void [text, hinted, data, provider, precise, label, restored, tokens, digest, wrong, parseReport, configured, local, clientLocal, saved, loaded, keys, deleted, nativeResponse];

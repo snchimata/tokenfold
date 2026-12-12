@@ -95,6 +95,38 @@ deadlines, and inputs exceeding the diagnostic limits (128 KiB or 128
 counted provider spans) return `blocks: null` without changing the primary
 simulation result. These diagnostics are currently simulation-only.
 
+### Wrap an OpenAI client in Node.js
+
+```js
+import OpenAI from 'openai';
+import { wrap } from 'tokenfold';
+
+const original = new OpenAI();
+const client = wrap(original);
+```
+
+The Node wrapper prepares eligible linked tool-result text in
+`chat.completions.create` and `responses.create`, using the same lossless
+native planner as the Python wrappers. The wrapped client sends each call
+through the original provider method, with no changes to the original client
+or request. It returns the provider's own promise, including `asResponse()`
+and `withResponse()`, and does not read the result or stream. Install OpenAI's
+SDK separately; Tokenfold adds no transport or retries.
+
+By default both methods are covered. To restrict wrapping to one, set
+`protocol: 'openai_chat'` or `'openai_responses'`. Use
+`policy: { frozenPrefixMessages: n }` to keep the first `n` entries out of
+the rewrite. The wrapper leaves tools, unrelated arguments, cache-marked
+tool blocks and reasoning intact. It passes through unsupported object
+shapes (including accessors on objects it would copy), requests exceeding
+the 32 KiB projection or copy-width limits,
+expired deadlines and calls made with `TOKENFOLD_SDK_OFF=1`. The projection
+limit does not bound the size or enumeration time of the caller's whole object.
+Other helpers (including parsing and convenience
+stream helpers) are not rewritten. The wrapper only supports lossless JSON,
+not target fitting, counter or receipt hooks, or Gemini and Anthropic clients;
+use `prepareRequest` for those other preparation paths.
+
 ### Prepare explicit Gemini requests
 
 Pass `protocol="gemini_generate"` to Python `prepare_request` or Node

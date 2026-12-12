@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { types as nodeTypes } from 'node:util';
 import { native, type NativeCancellation, type NativeSdkClient } from './native.js';
 import { InvalidInputError } from './errors.js';
+import { openAIWrapper, type OpenAIProtocol } from './openai-wrapper.js';
 import { freeze, hasOpaqueToolBrand, json, JsonBudgetExceeded, tokenCount, type AccountingScope, type CountBasis, type JsonLimits, type JsonObject, type JsonValue, type TokenCount } from './types.js';
 
 type Mode = 'optimize' | 'observe' | 'passthrough';
@@ -99,6 +100,13 @@ export interface PrepareOptions {
   signal?: AbortSignal;
 }
 export interface RequestOptions extends Omit<PrepareOptions, 'format' | 'query'> { protocol: Protocol }
+export interface WrapOptions {
+  protocol?: OpenAIProtocol;
+  mode?: Mode;
+  disable?: readonly string[];
+  compressors?: readonly string[];
+  policy?: Pick<Policy, 'deadlineMs' | 'frozenPrefixMessages' | 'minUnitTokens' | 'excludeTools' | 'protectReads'>;
+}
 export interface SaveOptions {
   readonly key?: string;
   readonly ttl?: number;
@@ -514,6 +522,33 @@ export class Tokenfold {
     return decision({ ...fields, output });
   }
 
+  /** Prepare eligible OpenAI tool results before the original provider call. */
+  wrap<T extends object>(client: T, options: WrapOptions = {}): T {
+    if (this.#counter || this.#onReceipt) {
+      throw new InputError('bad_option', 'OpenAI wrapper does not support counter or receipt hooks; use prepareRequest');
+    }
+    const { protocol, ...settings } = optionObject(options, HANDOFF_OPTIONS_LIMIT);
+    if ((protocol !== undefined && protocol !== 'openai_chat' && protocol !== 'openai_responses') ||
+        Object.keys(settings).some(key => !['mode', 'policy', 'disable', 'compressors'].includes(key)) ||
+        (settings.policy !== undefined && Object.keys(optionObject(settings.policy)).some(key =>
+          !['deadlineMs', 'frozenPrefixMessages', 'minUnitTokens', 'excludeTools', 'protectReads'].includes(key)))) {
+      throw new InputError('bad_option', 'unsupported OpenAI wrapper option');
+    }
+    const nativeSettings = { ...nativeOptions(settings), fidelity: 'lossless', representation: 'json', allow_unrecoverable: false };
+    reply(this.#client.validateWrapperOptionsJson(JSON.stringify({ options: nativeSettings })));
+    let wrapped: T | undefined;
+    try {
+      wrapped = openAIWrapper(client, (route, request) => {
+        const { patches } = reply<{ patches: Array<{ path: string; text: string }> }>(
+          this.#client.prepareWrapperJson(JSON.stringify({ protocol: route, request, options: nativeSettings })));
+        return patches;
+      }, protocol);
+    } catch { /* The original client must never be changed for unsupported shapes. */ }
+    if (wrapped === undefined) throw new InputError('unknown_client',
+      'expected OpenAI chat.completions.create or responses.create; use prepareRequest for other request shapes');
+    return wrapped;
+  }
+
   async #prepare(method: 'prepareJson' | 'prepareRequestJson', wire: string, hook: ReceiptHook | null,
                  counter: CounterHook | null, signal?: AbortSignal): Promise<Decision<string>> {
     const run = (cancel?: NativeCancellation) => counter
@@ -650,6 +685,9 @@ export async function prepare(value: JsonValue, options?: PrepareOptions): Promi
 }
 export async function prepareRequest<B extends object>(body: B, options: RequestOptions): Promise<Decision<B>> {
   return root().prepareRequest(body, options);
+}
+export function wrap<T extends object>(client: T, options?: WrapOptions): T {
+  return root().wrap(client, options);
 }
 export async function restore(textOrRef: string, options?: RestoreOptions): Promise<string> {
   return root().restore(textOrRef, options);
