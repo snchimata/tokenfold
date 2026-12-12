@@ -1,5 +1,6 @@
-use std::net::SocketAddr;
-use std::time::Duration;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
 
 use tokenfold_core::Preset;
 use tokenfold_core::proxy_registry::{
@@ -14,7 +15,6 @@ pub(super) struct DiscoveredProxy {
 }
 
 pub(super) fn discover() -> Vec<DiscoveredProxy> {
-    let local = local_agent(Duration::from_millis(250));
     registered_ports()
         .into_iter()
         .filter_map(read_held_run)
@@ -25,7 +25,7 @@ pub(super) fn discover() -> Vec<DiscoveredProxy> {
                 && !run.identity.instance_id.is_empty()
         })
         .take(4)
-        .filter(|run| still_serving(&local, run))
+        .filter(|run| still_serving(run, Duration::from_millis(250)))
         .map(|run| DiscoveredProxy {
             bind: run.bind,
             preset: run.identity.preset,
@@ -34,34 +34,191 @@ pub(super) fn discover() -> Vec<DiscoveredProxy> {
         .collect()
 }
 
-pub(super) fn local_agent(timeout: Duration) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .proxy(None)
-        .timeout_global(Some(timeout))
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .build()
-        .into()
-}
-
-pub(super) fn still_serving(local: &ureq::Agent, run: &ProxyRun) -> bool {
-    // Never trust a registry-provided remote destination, even if its lock is held.
-    run.bind.ip().to_canonical().is_loopback()
-        && health(local, run.bind).as_ref() == Some(&run.identity)
+pub(super) fn still_serving(run: &ProxyRun, timeout: Duration) -> bool {
+    health(run.bind, timeout).as_ref() == Some(&run.identity)
         // Reject a record replaced, or unlocked, during the health request.
         && read_held_run(run.bind.port()).as_ref() == Some(run)
 }
 
-fn health(local: &ureq::Agent, addr: SocketAddr) -> Option<ProxyIdentity> {
-    let mut response = local.get(format!("http://{addr}/health")).call().ok()?;
-    if response.status() != 200 {
+fn health(addr: SocketAddr, timeout: Duration) -> Option<ProxyIdentity> {
+    const MAX_HEAD_BYTES: usize = 4096;
+    // Never trust a registry-provided remote destination, even if its lock is held.
+    if !addr.ip().to_canonical().is_loopback() {
         return None;
     }
-    let body = response
-        .body_mut()
-        .with_config()
-        .limit(MAX_RECORD_BYTES)
-        .read_to_vec()
-        .ok()?;
-    serde_json::from_slice(&body).ok()
+    let deadline = Instant::now() + timeout;
+    let remaining = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|duration| !duration.is_zero())
+    };
+    let mut socket = TcpStream::connect_timeout(&addr, remaining()?).ok()?;
+    let request = format!("GET /health HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+    let mut unwritten = request.as_bytes();
+    while !unwritten.is_empty() {
+        socket.set_write_timeout(Some(remaining()?)).ok()?;
+        match socket.write(unwritten) {
+            Ok(n) if n != 0 => unwritten = &unwritten[n..],
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            _ => return None,
+        }
+    }
+    // Leave the write side open while reading; the native ingress owns the response.
+    let mut read = |output: &mut [u8]| loop {
+        socket.set_read_timeout(Some(remaining()?)).ok()?;
+        match socket.read(output) {
+            Ok(n) if n != 0 => break Some(n),
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            _ => break None,
+        }
+    };
+    let mut bytes = [0; MAX_HEAD_BYTES + MAX_RECORD_BYTES as usize];
+    let mut len = 0;
+    let (body_start, body_end) = loop {
+        len += read(&mut bytes[len..MAX_HEAD_BYTES])?;
+        let mut headers = [httparse::EMPTY_HEADER; 32];
+        let mut response = httparse::Response::new(&mut headers);
+        match response.parse(&bytes[..len]).ok()? {
+            httparse::Status::Partial if len < MAX_HEAD_BYTES => continue,
+            httparse::Status::Complete(start) if response.code == Some(200) => {
+                let mut length = None;
+                for header in response.headers {
+                    if header.name.eq_ignore_ascii_case("transfer-encoding") {
+                        return None;
+                    }
+                    if header.name.eq_ignore_ascii_case("content-length") {
+                        if length.is_some() || !header.value.iter().all(u8::is_ascii_digit) {
+                            return None;
+                        }
+                        length = Some(
+                            std::str::from_utf8(header.value)
+                                .ok()?
+                                .parse::<usize>()
+                                .ok()?,
+                        );
+                    }
+                }
+                let length = length.filter(|&n| (1..=MAX_RECORD_BYTES as usize).contains(&n))?;
+                break (start, start + length);
+            }
+            _ => return None,
+        }
+    };
+    while len < body_end {
+        len += read(&mut bytes[len..body_end])?;
+    }
+    remaining()?;
+    serde_json::from_slice(&bytes[body_start..body_end]).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    fn read_request(socket: &mut TcpStream, addr: SocketAddr) {
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut request = BufReader::new(socket);
+        let mut line = String::new();
+        request.read_line(&mut line).unwrap();
+        assert_eq!(line, "GET /health HTTP/1.1\r\n");
+        let mut has_host = false;
+        loop {
+            line.clear();
+            assert_ne!(request.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            assert!(
+                !line.split_once(':').is_some_and(|(name, value)| {
+                    name.eq_ignore_ascii_case("connection")
+                        && value
+                            .split(',')
+                            .any(|token| token.trim().eq_ignore_ascii_case("close"))
+                }),
+                "probe must not request connection close"
+            );
+            has_host |= line == format!("Host: {addr}\r\n");
+        }
+        assert!(has_host);
+    }
+
+    #[test]
+    fn health_reads_a_complete_response_without_waiting_for_peer_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let identity = ProxyIdentity::new("test", Preset::Balanced, "test-digest".into(), true);
+        let json = serde_json::to_string(&identity).unwrap();
+        let (complete, wait) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            read_request(&mut socket, addr);
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{json}",
+                json.len()
+            )
+            .unwrap();
+            // Keep the server side open until the probe has returned.
+            wait.recv_timeout(Duration::from_secs(2)).unwrap();
+        });
+        let result = health(addr, Duration::from_secs(1));
+        let _ = complete.send(());
+        server.join().unwrap();
+        assert_eq!(result, Some(identity));
+    }
+
+    #[test]
+    fn health_accepts_the_fixed_native_response_only() {
+        let identity = ProxyIdentity::new("test", Preset::Balanced, "test-digest".into(), true);
+        let json = serde_json::to_string(&identity).unwrap();
+        for fixed_length in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let json = json.clone();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                read_request(&mut socket, addr);
+                if fixed_length {
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{json}",
+                        json.len()
+                    )
+                    .unwrap();
+                } else {
+                    write!(socket, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{json}\r\n0\r\n\r\n", json.len()).unwrap();
+                }
+            });
+            let result = health(addr, Duration::from_secs(1));
+            server.join().unwrap();
+            assert_eq!(result, fixed_length.then(|| identity.clone()));
+        }
+    }
+
+    #[test]
+    fn health_head_and_body_share_one_probe_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            read_request(&mut socket, addr);
+            let identity = ProxyIdentity::new("test", Preset::Balanced, "test-digest".into(), true);
+            let body = serde_json::to_vec(&identity).unwrap();
+            // Each delay is shorter than the probe budget, but together they exceed it.
+            std::thread::sleep(Duration::from_millis(110));
+            let _ = write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            std::thread::sleep(Duration::from_millis(150));
+            let _ = socket.write_all(&body);
+        });
+        assert!(health(addr, Duration::from_millis(200)).is_none());
+        server.join().unwrap();
+    }
 }

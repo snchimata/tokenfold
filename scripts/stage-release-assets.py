@@ -9,6 +9,8 @@ import sys
 import tarfile
 import zlib
 
+from release_sboms import MAX_DOCUMENT_BYTES, decode_inventory, third_party_licenses
+
 
 # Keep in sync with the CLI release matrix. Both GNU and musl npm addons stay
 # in the workflow handoff, not on the public download page.
@@ -64,7 +66,7 @@ def verify_sboms(path: Path, version: str) -> None:
         with tarfile.open(path, "r:gz") as archive:
             members = archive.getmembers()
             if sorted(item.name for item in members) != sorted(["index.json", *expected]) or any(
-                not item.isfile() for item in members
+                not item.isfile() or item.size > MAX_DOCUMENT_BYTES for item in members
             ):
                 raise ValueError("unexpected SBOM bundle members")
             with archive.extractfile("index.json") as entry:
@@ -74,14 +76,19 @@ def verify_sboms(path: Path, version: str) -> None:
             entries = index["inventories"]
             if sorted(entry["file"] for entry in entries) != sorted(expected):
                 raise ValueError("unexpected SBOM bundle index entries")
+            documents = {}
             for entry in entries:
                 name = entry["file"]
                 if (entry["binary"], entry["target"]) != expected[name]:
                     raise ValueError(f"incorrect SBOM bundle index identity for {name}")
                 with archive.extractfile(name) as source:
-                    if hashlib.file_digest(source, "sha256").hexdigest() != entry["sha256"]:
+                    raw = source.read()
+                    if hashlib.sha256(raw).hexdigest() != entry["sha256"]:
                         raise ValueError(f"SBOM checksum mismatch for {name}")
-    except (tarfile.TarError, EOFError, KeyError, TypeError, json.JSONDecodeError) as error:
+                documents[name] = decode_inventory(raw, *expected[name], version, name)
+            if index.get("third_party_licenses") != third_party_licenses(documents):
+                raise ValueError("license report does not match the bundled SBOMs")
+    except (tarfile.TarError, EOFError, AttributeError, KeyError, TypeError, json.JSONDecodeError) as error:
         raise ValueError(f"invalid SBOM bundle: {error}") from error
 
 

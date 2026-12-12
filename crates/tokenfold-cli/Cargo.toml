@@ -22,10 +22,10 @@ tokenfold-rag = { version = "0.6.2", path = "../tokenfold-rag" }
 clap = { workspace = true }
 ctrlc = { version = "3.5", features = ["termination"] }
 http = "1"
+httparse = "1.10"
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 toml = { workspace = true }
-ureq = { version = "3", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs", "termios"] }
@@ -36,3 +36,4 @@ windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_Fil
 [dev-dependencies]
 serde_json = { workspace = true }
 tiny_http = "0.12"
+ureq = { version = "3", default-features = false }

@@ -1984,6 +1984,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "http",
+ "httparse",
  "rustix",
  "serde",
  "serde_json",

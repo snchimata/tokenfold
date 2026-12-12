@@ -28,10 +28,15 @@ test("CI and release lint check workflows with a verified actionlint binary", ()
   assert.match(tool, /[a-f0-9]{64}.*\n.*sha256sum -c/);
 });
 
-test("CI and release security check the shipped native SDK dependency graphs", () => {
+test("CI and release security check the shipped native SDK and CLI dependency graphs", () => {
   const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
   for (const security of [job("security"), release.match(/\n  security:\n([\s\S]*?)(?=\n  \w)/)?.[1] ?? ""]) {
     assert.match(security, /run: bash scripts\/check-sdk-dependency-boundary\.sh/);
+  }
+  const gate = readFileSync(new URL("./check-sdk-dependency-boundary.sh", import.meta.url), "utf8");
+  assert.match(gate, /--edges normal,build/);
+  for (const artifact of ["tokenfold-py", "tokenfold-node", "tokenfold-cli"]) {
+    assert.match(gate, new RegExp(`^check -p ${artifact}\\b`, "m"));
   }
 });
 

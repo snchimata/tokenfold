@@ -79,7 +79,7 @@ class StageAssets(unittest.TestCase):
         self.write_checksum(path)
         self.expected.add(filename)
 
-    def write_bundle(self, *, version=VERSION, bad_checksum=False):
+    def write_bundle(self, *, version=VERSION, bad_checksum=False, inaccurate_licenses=False):
         bundle = self.dist / "sbom/tokenfold-sboms.tar.gz"
         inventories = []
         with tarfile.open(bundle, "w:gz") as archive:
@@ -91,11 +91,30 @@ class StageAssets(unittest.TestCase):
             for target, _ in TARGETS:
                 for binary in ("tokenfold", "tokenfold-proxy"):
                     file = f"{binary}-{target}.cdx.json"
-                    data = f"fixture:{file}".encode()
+                    data = json.dumps({
+                        "bomFormat": "CycloneDX",
+                        "metadata": {
+                            "component": {"name": binary, "version": VERSION, "type": "application"},
+                            "properties": [{"name": "cdx:rustc:sbom:target:triple", "value": target}],
+                        },
+                        "components": [
+                            {"name": "tokenfold-core", "version": VERSION,
+                             "purl": f"pkg:cargo/tokenfold-core@{VERSION}?download_url=file://../tokenfold-core"},
+                            {"name": "fixture-dep", "version": "1.2.3", "purl": "pkg:cargo/fixture-dep@1.2.3",
+                             "licenses": [{"expression": "MIT OR Apache-2.0"}]},
+                        ],
+                    }).encode()
                     add(file, data)
                     digest = "0" * 64 if bad_checksum else hashlib.sha256(data).hexdigest()
                     inventories.append({"binary": binary, "target": target, "file": file, "sha256": digest})
-            add("index.json", json.dumps({"version": version, "inventories": inventories}).encode())
+            add("index.json", json.dumps({
+                "version": version, "inventories": inventories,
+                "third_party_licenses": [{
+                    "name": "fixture-dep", "version": "1.2.3", "purl": "pkg:cargo/fixture-dep@1.2.3",
+                    "declared": [{"expression": "MIT" if inaccurate_licenses else "MIT OR Apache-2.0"}],
+                    "inventories": sorted(entry["file"] for entry in inventories),
+                }],
+            }).encode())
 
     def asset(self, folder, name, *, checksum=False, public=True):
         path = self.dist / folder / name
@@ -207,6 +226,10 @@ class StageAssets(unittest.TestCase):
         self.assert_refused("SBOM bundle version")
         self.write_bundle(bad_checksum=True)
         self.assert_refused("SBOM checksum mismatch")
+
+    def test_rejects_a_license_report_that_does_not_match_the_checksums_verified_boms(self):
+        self.write_bundle(inaccurate_licenses=True)
+        self.assert_refused("license report does not match")
 
     def test_rejects_checksumming_a_binary_archive_missing_its_proxy(self):
         target = "x86_64-apple-darwin"

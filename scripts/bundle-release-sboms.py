@@ -7,33 +7,32 @@ import sys
 import tarfile
 import tomllib
 
+from release_sboms import MAX_DOCUMENT_BYTES, decode_inventory, third_party_licenses
+
 
 def bundle(output: Path, targets: list[str]) -> None:
     with Path("Cargo.toml").open("rb") as manifest:
         version = tomllib.load(manifest)["workspace"]["package"]["version"]
     inventories = []
     files = {}
+    documents = {}
     for target in targets:
         for crate, binary in (("tokenfold-cli", "tokenfold"), ("tokenfold-proxy", "tokenfold-proxy")):
             path = Path("crates") / crate / f"{binary}_bin_{target}.cdx.json"
-            raw = path.read_bytes()
-            doc = json.loads(raw)
-            metadata = doc.get("metadata", {})
-            root = metadata.get("component", {})
-            if (doc.get("bomFormat"), root.get("type"), root.get("name"), root.get("version")) != (
-                "CycloneDX", "application", binary, version
-            ) or not any(item.get("name") == "tokenfold-core" for item in doc.get("components", [])):
-                raise ValueError(f"incorrect SBOM identity or dependencies: {path}")
-            triples = [prop.get("value") for prop in metadata.get("properties", [])
-                       if prop.get("name") == "cdx:rustc:sbom:target:triple"]
-            if triples != [target]:
-                raise ValueError(f"incorrect SBOM target: {path} (expected {target})")
+            with path.open("rb") as source:
+                raw = source.read(MAX_DOCUMENT_BYTES + 1)
             name = f"{binary}-{target}.cdx.json"
+            documents[name] = decode_inventory(raw, binary, target, version, path)
             inventories.append({"binary": binary, "target": target, "file": name,
                                 "sha256": hashlib.sha256(raw).hexdigest()})
             files[name] = raw
 
-    files["index.json"] = (json.dumps({"version": version, "inventories": inventories}, indent=2) + "\n").encode()
+    files["index.json"] = (json.dumps({
+        "version": version, "inventories": inventories,
+        "third_party_licenses": third_party_licenses(documents),
+    }, indent=2) + "\n").encode()
+    if len(files["index.json"]) > MAX_DOCUMENT_BYTES:
+        raise ValueError("oversized SBOM index")
     output.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(output, "w:gz") as archive:
         for name, data in sorted(files.items()):
@@ -47,5 +46,5 @@ if __name__ == "__main__":
         sys.exit("usage: bundle-release-sboms.py OUTPUT TARGET [TARGET ...] (unique targets)")
     try:
         bundle(Path(sys.argv[1]), sys.argv[2:])
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, AttributeError, KeyError, TypeError) as error:
         sys.exit(str(error))

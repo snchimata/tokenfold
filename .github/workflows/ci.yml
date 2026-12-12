@@ -78,6 +78,8 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo test --workspace --locked
+      - name: Check Grafana selectors against the local proxy
+        run: python3 scripts/test_observability_recipes.py target/debug/tokenfold-proxy
 
   windows-smoke:
     name: windows-smoke

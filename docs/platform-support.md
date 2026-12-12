@@ -27,3 +27,18 @@ executables and packages from the release you intend to install.
 Sources: [SDK installed-artifact workflow](../.github/workflows/sdk-artifacts.yml),
 [musl SDK workflow](../.github/workflows/sdk-musl.yml), and
 [release workflow](../.github/workflows/release.yml).
+
+## Standalone dependency licenses
+
+Each `tokenfold-sboms.tar.gz` bundle contains one CycloneDX inventory per
+target and standalone executable. In `index.json`, `third_party_licenses`
+lists the external Cargo packages, their declared license choices or SPDX
+expressions, and the inventory files where they appear. An empty `declared`
+list means the inventory did not declare a license; it does not mean the
+package is unrestricted. The release stager checks the report against the
+bundled inventories before staging downloads.
+
+This reports declarations for standalone CLI and proxy Cargo dependencies,
+not legal clearance, package-specific notices, or a Python/Node dependency
+inventory. Consult the original licenses and notices for redistributing a
+package or its assets.

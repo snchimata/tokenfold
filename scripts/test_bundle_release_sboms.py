@@ -28,7 +28,13 @@ class BundleSboms(unittest.TestCase):
                     "bomFormat": "CycloneDX",
                     "metadata": {"component": {"name": binary, "version": "0.7.0", "type": "application"},
                                  "properties": [{"name": "cdx:rustc:sbom:target:triple", "value": target}]},
-                    "components": [{"name": "tokenfold-core"}],
+                    "components": [
+                        {"name": "tokenfold-core", "version": "0.7.0",
+                         "purl": "pkg:cargo/tokenfold-core@0.7.0?download_url=file://../tokenfold-core"},
+                        {"name": "fixture-dep", "version": "1.2.3", "purl": "pkg:cargo/fixture-dep@1.2.3",
+                         "licenses": [{"expression": "MIT OR Apache-2.0"}]},
+                        {"name": "undeclared", "version": "1.0.0", "purl": "pkg:cargo/undeclared@1.0.0"},
+                    ],
                 }))
 
     def run_bundle(self):
@@ -47,6 +53,13 @@ class BundleSboms(unittest.TestCase):
             self.assertEqual({(e["binary"], e["target"]) for e in entries}, expected)
             self.assertEqual(len(entries), len(expected))
             self.assertEqual(set(bundle.getnames()), {"index.json", *(e["file"] for e in entries)})
+            inventory_files = sorted(e["file"] for e in entries)
+            self.assertEqual(index["third_party_licenses"], [
+                {"name": "fixture-dep", "version": "1.2.3", "purl": "pkg:cargo/fixture-dep@1.2.3",
+                 "declared": [{"expression": "MIT OR Apache-2.0"}], "inventories": inventory_files},
+                {"name": "undeclared", "version": "1.0.0", "purl": "pkg:cargo/undeclared@1.0.0",
+                 "declared": [], "inventories": inventory_files},
+            ])
             for entry in entries:
                 raw = bundle.extractfile(entry["file"]).read()
                 self.assertEqual(hashlib.sha256(raw).hexdigest(), entry["sha256"])

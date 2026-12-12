@@ -53,9 +53,11 @@ provider traffic. For an enforced air gap, deny egress in the host, container,
 or network policy. `TOKENFOLD_OFFLINE=1` refuses optional Select dependency
 provisioning; it does not disable intentionally configured proxy routes or an
 application's provider client. `python -B -m tokenfold_select_runtime verify APPROVAL`
-checks local approval pins without running the worker. CI checks the Python and
-Node native libraries for known HTTP client dependencies; that's not a network
-policy. A stateless proxy disables the analytics ledger and
+checks local approval pins without running the worker. CI checks the standalone
+CLI and the Python and Node native libraries for known general HTTP client
+dependencies. The CLI still uses a fixed numeric-loopback health check for
+proxy discovery; the dependency check is not a network policy. A stateless
+proxy disables the analytics ledger and
 TCP run-file registration and defaults retrieval to memory; explicitly
 configured stores, logs and receipts are separate.
 
