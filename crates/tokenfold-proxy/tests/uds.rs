@@ -37,6 +37,7 @@ fn unix_socket_conflicts_with_tcp_bind_healthcheck_and_launcher_protocol() {
 
 #[cfg(unix)]
 mod unix {
+    use std::collections::HashSet;
     use std::fs::{self, DirBuilder};
     use std::io::{Read, Write};
     use std::os::unix::{
@@ -45,20 +46,28 @@ mod unix {
     };
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicU64, Ordering},
+    };
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
 
     struct Scratch(PathBuf);
 
     impl Scratch {
         fn new() -> Self {
+            // Keep the path short for Unix sockets; the clock need not distinguish threads.
             let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
-                "tfu-{:x}-{:x}",
+                "tfu-{:x}-{:x}-{:x}",
                 std::process::id(),
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap()
-                    .as_nanos(),
+                    .as_secs(),
+                NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed),
             ));
             DirBuilder::new().mode(0o700).create(&root).unwrap();
             Self(root)
@@ -95,6 +104,27 @@ mod unix {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn concurrent_scratch_directories_are_distinct() {
+        let gate = Barrier::new(4);
+        let scratches = thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        gate.wait();
+                        Scratch::new()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let paths: HashSet<_> = scratches.iter().map(|scratch| &scratch.0).collect();
+        assert_eq!(paths.len(), 4);
     }
 
     struct Running(Child);
