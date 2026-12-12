@@ -228,6 +228,34 @@ cache control. If you've already sent the final user message, set
 The same size, shape and lossless-only limits apply as for OpenAI. Choose
 `protocol: 'anthropic_messages'` to select this wrapper explicitly.
 
+### Wrap a Vercel AI Gateway LanguageModel V4 in Node.js
+
+```js
+import { wrap } from 'tokenfold';
+
+const model = wrap(applicationGatewayModel, { protocol: 'ai_sdk' });
+```
+
+Use the wrapped model where your app already uses a Vercel AI Gateway V4
+model. Tokenfold supports only the explicit `ai_sdk` wrapper, not other model
+versions, non-Gateway adapters, model ID strings, or a manual
+`prepareRequest` format. It does not import the AI SDK. Authentication,
+routing, retries and streaming still belong to your chosen model and app.
+
+Only scalar text from a complete client tool-result group at the end of the
+prompt can change, and only through the lossless planner. Earlier prompt
+rows stay untouched. Provider-specific options on the call or latest group,
+hosted tools, signed or opaque parts, approvals, errors, and structured or
+multimodal tool results make the wrapper pass through the original call.
+Set `policy.frozenPrefixMessages` to include the final tool message if it
+was previously sent. `doGenerate` and `doStream` return the model's original
+thenable or promise unchanged.
+
+Offline tests use `ai@7.0.181` / `@ai-sdk/provider@4.0.39` and the
+`@ai-sdk/gateway@4.0.154` adapter with injected responses. They establish how
+the Gateway client serializes text, not downstream provider caching, token
+usage or billing.
+
 ### Prepare explicit Gemini requests
 
 Pass `protocol="gemini_generate"` to Python `prepare_request` or Node

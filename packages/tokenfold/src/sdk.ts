@@ -106,6 +106,7 @@ export interface RawRequestOptions extends Pick<RequestOptions, 'mode' | 'model'
   policy?: Pick<Policy, 'deadlineMs' | 'frozenPrefixMessages' | 'minUnitTokens'>;
 }
 export interface WrapOptions {
+  /** ai_sdk must be explicit and supports only Vercel AI Gateway LanguageModelV4. */
   protocol?: WrapperProtocol;
   mode?: Mode;
   disable?: readonly string[];
@@ -562,13 +563,13 @@ export class Tokenfold {
     return decision(await this.#prepare('prepareRequestJson', input, hook, counter, signal));
   }
 
-  /** Prepare eligible OpenAI or Anthropic tool results before the original provider call. */
+  /** Prepare eligible OpenAI, Anthropic, or Vercel AI Gateway V4 tool results before the original provider call. */
   wrap<T extends object>(client: T, options: WrapOptions = {}): T {
     if (this.#counter || this.#onReceipt) {
       throw new InputError('bad_option', 'Provider wrapper does not support counter or receipt hooks; use prepareRequest');
     }
     const { protocol, ...settings } = optionObject(options, HANDOFF_OPTIONS_LIMIT);
-    if ((protocol !== undefined && protocol !== 'openai_chat' && protocol !== 'openai_responses' && protocol !== 'anthropic_messages') ||
+    if ((protocol !== undefined && protocol !== 'openai_chat' && protocol !== 'openai_responses' && protocol !== 'anthropic_messages' && protocol !== 'ai_sdk') ||
         Object.keys(settings).some(key => !['mode', 'policy', 'disable', 'compressors'].includes(key)) ||
         (settings.policy !== undefined && Object.keys(optionObject(settings.policy)).some(key =>
           !['deadlineMs', 'frozenPrefixMessages', 'minUnitTokens', 'excludeTools', 'protectReads'].includes(key)))) {
@@ -585,7 +586,7 @@ export class Tokenfold {
       }, protocol);
     } catch { /* The original client must never be changed for unsupported shapes. */ }
     if (wrapped === undefined) throw new InputError('unknown_client',
-      'expected OpenAI chat.completions.create, responses.create, or Anthropic messages.create; use prepareRequest for other request shapes');
+      'expected OpenAI chat.completions.create, responses.create, Anthropic messages.create, or explicit Vercel AI Gateway LanguageModelV4 (ai_sdk)');
     return wrapped;
   }
 

@@ -1,8 +1,9 @@
 import { types } from 'node:util';
 
-export type WrapperProtocol = 'openai_chat' | 'openai_responses' | 'anthropic_messages';
+type NativeWrapperProtocol = 'openai_chat' | 'openai_responses' | 'anthropic_messages';
+export type WrapperProtocol = NativeWrapperProtocol | 'ai_sdk';
 type Patch = { path: string; text: string };
-type Plan = (protocol: WrapperProtocol, request: string) => readonly Patch[];
+type Plan = (protocol: NativeWrapperProtocol, request: string) => readonly Patch[];
 const INLINE_BYTES = 32 * 1024;
 const MAX_ARRAY_ITEMS = 1024;
 const MAX_OBJECT_SLOTS = 256;
@@ -26,7 +27,7 @@ function field(object: object, key: string): unknown {
 }
 
 /** Only send selector fields and eligible tool text across the native boundary. */
-function project(body: object, protocol: WrapperProtocol) {
+function project(body: object, protocol: NativeWrapperProtocol) {
   let left = INLINE_BYTES;
   const spend = (n: number) => { left -= n; if (left < 0) throw Error(); };
   const text = new Map<string, string>();
@@ -140,6 +141,110 @@ function project(body: object, protocol: WrapperProtocol) {
   return { request, text };
 }
 
+function gatewayProjection(body: object) {
+  const shape = (value: unknown, ...keys: string[]) => {
+    if (!plain(value) || Reflect.ownKeys(value).some(key => typeof key !== 'string' || !keys.includes(key)) ||
+        field(value, 'providerOptions') !== undefined) throw Error();
+    return value;
+  };
+  shape(body, 'prompt', 'maxOutputTokens', 'temperature', 'stopSequences', 'topP', 'topK', 'presencePenalty',
+    'frequencyPenalty', 'responseFormat', 'seed', 'tools', 'toolChoice', 'includeRawChunks', 'abortSignal',
+    'headers', 'reasoning', 'providerOptions');
+  const rows = (value: unknown) => {
+    if (!array(value) || value.length > MAX_ARRAY_ITEMS ||
+        Reflect.ownKeys(value).length !== value.length + 1) throw Error();
+    return value;
+  };
+  const definitions = field(body, 'tools');
+  if (definitions !== undefined) {
+    const tools = rows(definitions);
+    for (let i = 0; i < tools.length; i++) {
+      const tool = shape(field(tools, String(i)), 'type', 'name', 'description', 'inputSchema', 'inputExamples',
+        'strict', 'providerOptions');
+      if (field(tool, 'type') !== 'function') throw Error();
+    }
+  }
+
+  const prompt = rows(field(body, 'prompt'));
+  const latest = prompt.length - 1;
+  if (latest < 1) throw Error();
+  const assistant = shape(field(prompt, String(latest - 1)), 'role', 'content', 'providerOptions');
+  const tool = shape(field(prompt, String(latest)), 'role', 'content', 'providerOptions');
+  if (field(assistant, 'role') !== 'assistant' || field(tool, 'role') !== 'tool') throw Error();
+  let remaining = INLINE_BYTES;
+  const scalar = (value: unknown) => {
+    if (typeof value !== 'string' || value.length === 0 || (remaining -= value.length) < 0 || !value.isWellFormed()) {
+      throw Error();
+    }
+    return value;
+  };
+  const calls = new Map<string, string>();
+  const parts = rows(field(assistant, 'content'));
+  const toolCalls = [];
+  for (let i = 0; i < parts.length; i++) {
+    const part = field(parts, String(i));
+    if (!plain(part)) throw Error();
+    if (field(part, 'type') === 'text') {
+      shape(part, 'type', 'text', 'providerOptions');
+      if (typeof field(part, 'text') !== 'string') throw Error();
+      continue;
+    }
+    shape(part, 'type', 'toolCallId', 'toolName', 'input', 'providerExecuted', 'providerOptions');
+    const hosted = field(part, 'providerExecuted');
+    if (field(part, 'type') !== 'tool-call' || (hosted !== undefined && hosted !== false)) throw Error();
+    const id = scalar(field(part, 'toolCallId'));
+    const name = scalar(field(part, 'toolName'));
+    const short = name.startsWith('mcp__') ? name.slice(5).split('__').at(-1) ?? name : name;
+    // Do not expose tool input to native or weaken protection for an ambiguous file read.
+    if (calls.has(id) || /^(?:read_multiple_files|read|read_file|read_text_file|readFile|ReadFile)$/.test(short)) {
+      throw Error();
+    }
+    calls.set(id, name);
+    toolCalls.push({ type: 'tool_use', id, name });
+  }
+
+  // Reused IDs in earlier tool messages make the latest exchange ambiguous.
+  for (let i = 0; i < latest - 1; i++) {
+    const message = field(prompt, String(i));
+    if (!plain(message)) throw Error();
+    const role = field(message, 'role');
+    if (role !== 'assistant' && role !== 'tool') continue;
+    const earlier = rows(field(message, 'content'));
+    if ((remaining -= earlier.length) < 0) throw Error();
+    for (let j = 0; j < earlier.length; j++) {
+      const part = field(earlier, String(j));
+      if (!plain(part)) throw Error();
+      const type = field(part, 'type');
+      if ((type === 'tool-call' || type === 'tool-result') && calls.has(field(part, 'toolCallId') as string)) throw Error();
+    }
+  }
+
+  const results = rows(field(tool, 'content'));
+  if (!calls.size || calls.size !== results.length) throw Error();
+  const paths = new Map<string, string>();
+  const text = new Map<string, string>();
+  const response = Array.from({ length: results.length }, (_, i) => {
+    const part = shape(field(results, String(i)), 'type', 'toolCallId', 'toolName', 'output', 'providerOptions');
+    const output = shape(field(part, 'output'), 'type', 'value', 'providerOptions');
+    const id = scalar(field(part, 'toolCallId'));
+    if (field(part, 'type') !== 'tool-result' || field(output, 'type') !== 'text' || !calls.has(id) ||
+        calls.get(id) !== scalar(field(part, 'toolName'))) throw Error();
+    calls.delete(id);
+    const content = scalar(field(output, 'value'));
+    const path = `/prompt/${latest}/content/${i}/output/value`;
+    paths.set(`/messages/${latest}/content/${i}/content`, path);
+    text.set(path, content);
+    return { type: 'tool_result', tool_use_id: id, content };
+  });
+  // Preserve the full prefix length without projecting older content.
+  const request = JSON.stringify({ messages: [
+    ...Array.from({ length: latest - 1 }, () => ({ role: 'system' })),
+    { role: 'assistant', content: toolCalls }, { role: 'user', content: response },
+  ] });
+  if (Buffer.byteLength(request) > INLINE_BYTES) throw Error();
+  return { request, paths, text };
+}
+
 function checkCopyWidths(body: object, paths: Iterable<string>) {
   const checked = new WeakSet<object>();
   for (const path of paths) {
@@ -214,10 +319,40 @@ function overlay<T extends object>(target: T, entries: Record<string, unknown>):
   } });
 }
 
+function gatewayWrapper<T extends object>(model: T, plan: Plan): T | undefined {
+  if (methodSlot(model, 'specificationVersion') !== 'v4' || Reflect.get(model, 'provider', model) !== 'gateway') return;
+  const entries: Record<string, unknown> = {};
+  for (const name of ['doGenerate', 'doStream']) {
+    const method = methodSlot(model, name);
+    if (typeof method !== 'function') return;
+    entries[name] = function (...args: unknown[]) {
+      if (process.env.TOKENFOLD_SDK_OFF !== '1' && args.length === 1 && plain(args[0]) &&
+          !Object.hasOwn(Object.prototype, 'toJSON') && !Object.hasOwn(Array.prototype, 'toJSON')) {
+        try {
+          const signal = field(args[0], 'abortSignal');
+          if (signal === undefined || !signalAborted.call(signal)) {
+            const { request, paths, text } = gatewayProjection(args[0]);
+            checkCopyWidths(args[0], text.keys());
+            const patches = plan('anthropic_messages', request).map(({ path, text }) => {
+              const target = paths.get(path);
+              if (!target) throw Error();
+              return { path: target, text };
+            });
+            args[0] = apply(args[0], patches, text);
+          }
+        } catch { /* An unproven projection never replaces the caller's argument. */ }
+      }
+      return Reflect.apply(method, model, args);
+    };
+  }
+  return overlay(model, entries);
+}
+
 /** Returns undefined for unsupported client shapes; does not patch the caller's client. */
 export function providerWrapper<T extends object>(client: T, plan: Plan, only?: WrapperProtocol): T | undefined {
   if (!object(client)) return;
-  function intercept(resource: unknown, protocol: WrapperProtocol, methods: readonly string[] = ['create']) {
+  if (only === 'ai_sdk') return gatewayWrapper(client, plan);
+  function intercept(resource: unknown, protocol: NativeWrapperProtocol, methods: readonly string[] = ['create']) {
     if (!object(resource)) return;
     const entries: Record<string, unknown> = {};
     for (const name of methods) {
