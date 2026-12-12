@@ -4236,6 +4236,119 @@ fn golden_reversible_forwarding_stores_exact_rows_and_binds_receipt_to_attempt()
 }
 
 #[test]
+fn reversible_forwarding_shares_multipart_cap_with_live_replay() {
+    use serde_json::{Value, json};
+    use tokenfold_core::retrieval_store::{RetrievalOutcome, RetrievalStore, hex_sha256};
+
+    let root = unique_temp_path("proxy-multipart-replay-cap");
+    let originals_dir = root.join("originals");
+    let config = root.join("policy.toml");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        &config,
+        "[policy]\nkeep_ratio = 1.0\n[policy.tools.queue_status]\nmax_items = 4\n",
+    )
+    .unwrap();
+    let store = RetrievalStore::filesystem(&originals_dir);
+    let mut archived = reversible_tool_rows();
+    let rows = archived["rows"].as_array_mut().unwrap();
+    let contents: Vec<_> = rows[2..].iter().map(|row| row.to_string()).collect();
+    let entries: Vec<_> = contents
+        .iter()
+        .map(|row| (row.as_bytes(), "mine", None))
+        .collect();
+    for (row, marker) in rows[2..]
+        .iter_mut()
+        .zip(store.store_batch(&entries).unwrap())
+    {
+        *row = json!({"$tf_ref":{"hash":marker.hash,"alg":"sha256","namespace":"mine"}});
+    }
+    let archived = serde_json::to_string_pretty(&archived).unwrap();
+    let mut fresh = reversible_tool_rows();
+    for (index, row) in fresh["rows"].as_array_mut().unwrap().iter_mut().enumerate() {
+        row["fixture_label"] = json!(format!("synthetic-private-record-{index:02}"));
+    }
+    let mut input = chat_with_one_tool_result();
+    input["messages"][2]["content"] = json!([
+        {"type":"text","text":archived},
+        {"type":"text","text":fresh.to_string()}
+    ]);
+    let input = input.to_string();
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let upstream = format!("http://{}", server.server_addr());
+    let upstream_task = thread::spawn(move || {
+        let mut request = server
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        let mut wire = String::new();
+        request.as_reader().read_to_string(&mut wire).unwrap();
+        // The provider can look up every newly emitted reference before it responds.
+        let forwarded: Value = serde_json::from_str(&wire).unwrap();
+        let parts = forwarded["messages"][2]["content"].as_array().unwrap();
+        let marked: Value = serde_json::from_str(parts[1]["text"].as_str().unwrap()).unwrap();
+        let observed: Vec<_> = marked["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                row["$tf_ref"]["hash"]
+                    .as_str()
+                    .map(|hash| store.retrieve_authorized(hash, "mine", &[], None))
+            })
+            .collect();
+        request.respond(Response::from_string("{}")).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["text"], archived);
+        assert!(wire.contains(&serde_json::to_string(&archived).unwrap()));
+        assert_eq!(
+            forwarded["tools"][0]["function"]["name"],
+            "tokenfold_retrieve"
+        );
+        assert_eq!(observed.len(), 20);
+        assert_eq!(observed.iter().filter(|row| row.is_none()).count(), 2);
+        for (index, stored) in observed.into_iter().enumerate() {
+            let source = &fresh["rows"][index];
+            if let Some(stored) = stored {
+                assert_eq!(marked["rows"][index]["$tf_ref"]["namespace"], "mine");
+                assert_eq!(
+                    stored,
+                    RetrievalOutcome::Found(source.to_string().into_bytes())
+                );
+                assert!(!wire.contains(source["fixture_label"].as_str().unwrap()));
+            } else {
+                assert_eq!(&marked["rows"][index], source);
+                let hash = hex_sha256(source.to_string().as_bytes());
+                assert_eq!(store.retrieve(&hash, "mine"), RetrievalOutcome::Missing);
+            }
+        }
+    });
+    let proxy = ProxyProcess::start_with_env(
+        &upstream,
+        &[
+            "--config",
+            config.to_str().unwrap(),
+            "--fidelity",
+            "reversible",
+            "--retrieval-store-path",
+            originals_dir.to_str().unwrap(),
+        ],
+        &[("TOKENFOLD_RETRIEVAL_AUTHORIZED_NAMESPACES", "mine")],
+    );
+    let response = ureq::post(proxy.url("/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .header("X-TokenFold-Store-Originals", "true")
+        .header("X-TokenFold-Retrieve-Store", "mine")
+        .send(input.as_bytes())
+        .unwrap();
+    assert_eq!(response.headers()["x-tokenfold-status"], "compressed");
+    upstream_task.join().unwrap();
+    drop(proxy);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn golden_reversible_provider_prose_proxy_commits_before_forwarding() {
     use serde_json::{Value, json};
 
