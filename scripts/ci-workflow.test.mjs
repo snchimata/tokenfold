@@ -72,6 +72,25 @@ test("stock Linux launcher qualification verifies native assets before loopback 
   assert.doesNotMatch(qualification, /sysctl|--interactive|--privileged/);
 });
 
+test("stock Linux launcher qualification runs the 602-second probe inside the existing isolation", () => {
+  const qualification = job("named-client-loopback");
+  assert.match(qualification, /^    timeout-minutes: 20$/m);
+  assert.match(qualification, /install -m 0644 tests\/spikes\/\{[^}]*claude_stream_loopback[^}]*\}\.py/);
+  const probes = qualification.split("<<'PROBES'\n")[1]?.split(/\n +PROBES\n/)[0];
+  assert.match(probes, /python3 -B tests\/spikes\/claude_stream_loopback\.py \\\n\s+--claude "\$PWD\/claude" --tokenfold "\$PWD\/tokenfold\/tokenfold" --seconds 602$/m);
+  assert.doesNotMatch(qualification, /continue-on-error:|TOKENFOLD_PROXY_UPSTREAM_TIMEOUT_SECS/);
+});
+
+test("stock Linux launcher long stream keeps only the client timeout explicit", () => {
+  const probe = readFileSync(new URL("../tests/spikes/claude_stream_loopback.py", import.meta.url), "utf8");
+  assert.doesNotMatch(probe, /TOKENFOLD_PROXY_UPSTREAM_TIMEOUT_SECS|--upstream-timeout-secs/);
+  assert.match(probe, /API_TIMEOUT_MS=str\(\(hold \+ 98\) \* 1000\)/);
+  assert.match(probe, /timeout=hold \+ 88/);
+  assert.match(probe, /"launch", "claude", "--stateless"/);
+  assert.match(probe, /FINAL_TEXT in result\["result"\]/);
+  assert.match(probe, /len\(requests\) == 1 and len\(elapsed\) == 1 and elapsed\[0\] >= hold/);
+});
+
 test("raw proxy transport qualification runs only on a labeled same-repository PR", () => {
   const raw = job("raw-transport-qualification");
   assert.match(raw, /github.event_name == 'pull_request' &&\s+github.event.pull_request.head.repo.full_name == github.repository &&\s+contains\(github.event.pull_request.labels.\*\.name, 'raw-transport-qualification'\)/);

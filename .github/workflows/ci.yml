@@ -205,7 +205,7 @@ jobs:
       contains(github.event.pull_request.labels.*.name, 'named-client-loopback')
     needs: linux-binaries
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -225,7 +225,7 @@ jobs:
           chmod 0755 "$stage"
           mkdir -p "$stage/codex" "$stage/tokenfold" "$stage/tests/spikes" "$stage/tests/fixtures/agent-replay"
           install -m 0755 target/release/{tokenfold,tokenfold-proxy} "$stage/tokenfold/"
-          install -m 0644 tests/spikes/{claude_compaction_loopback,codex_http_fallback}.py "$stage/tests/spikes/"
+          install -m 0644 tests/spikes/{claude_compaction_loopback,claude_stream_loopback,codex_http_fallback}.py "$stage/tests/spikes/"
           install -m 0644 tests/fixtures/agent-replay/claude-compaction.json "$stage/tests/fixtures/agent-replay/"
           printf 'Candidate checkout: %s\n' "$(git rev-parse HEAD)"
           sha256sum "$stage/tokenfold/"{tokenfold,tokenfold-proxy}
@@ -271,6 +271,8 @@ jobs:
             --claude "$PWD/claude" --tokenfold "$PWD/tokenfold/tokenfold"
           python3 -B tests/spikes/codex_http_fallback.py \
             --codex "$PWD/codex/bin/codex" --tokenfold "$PWD/tokenfold/tokenfold" --launcher
+          python3 -B tests/spikes/claude_stream_loopback.py \
+            --claude "$PWD/claude" --tokenfold "$PWD/tokenfold/tokenfold" --seconds 602
           PROBES
 
   node-api:

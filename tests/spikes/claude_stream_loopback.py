@@ -1,7 +1,9 @@
-"""Manual W7 qualification against a named native Claude executable and a synthetic provider.
+"""W7 qualification of the owned proxy's default deadline against a named native Claude.
 
 Pass absolute paths to a test-built tokenfold (with its sibling proxy) and native Claude.
-The default holds a single SSE response open for 602 seconds. Use --seconds 1 for a smoke only.
+The synthetic provider holds a single SSE response open for 602 seconds. The proxy
+uses its default deadline and the Claude API deadline is set explicitly. Use
+--seconds 1 for a smoke only.
 """
 
 import argparse
@@ -129,7 +131,6 @@ def qualify(cli, claude, hold):
             HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), LOCALAPPDATA=str(home),
             CLAUDE_CONFIG_DIR=str(home), CI="true", TOKENFOLD_CONFIG_DIR=str(home / "config"),
             TOKENFOLD_DATA_DIR=str(home / "data"), TOKENFOLD_PROXY_WORKERS="1",
-            TOKENFOLD_PROXY_UPSTREAM_TIMEOUT_SECS=str(hold + 58),
             API_TIMEOUT_MS=str((hold + 98) * 1000), TOKENFOLD_ANALYTICS_ENABLED="false",
             DISABLE_TELEMETRY="1", DISABLE_ERROR_REPORTING="1", DISABLE_AUTOUPDATER="1",
             CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_PROMPT_CACHING="1",
@@ -155,7 +156,10 @@ def qualify(cli, claude, hold):
             result = json.loads(proc.stdout)
             assert not result.get("is_error") and FINAL_TEXT in result["result"], proof
             assert len(requests) == 1 and len(elapsed) == 1 and elapsed[0] >= hold, proof
-            print(f"PASS: one named-Claude loopback stream finished after {elapsed[0]:.3f}s")
+            print(
+                f"PASS: one named-Claude loopback stream finished after {elapsed[0]:.3f}s "
+                f"(default proxy timeout; explicit Claude API_TIMEOUT_MS={env['API_TIMEOUT_MS']})"
+            )
         finally:
             server.shutdown()
             thread.join()
@@ -167,6 +171,6 @@ if __name__ == "__main__":
     parser.add_argument("--claude", required=True, type=Path)
     parser.add_argument("--seconds", type=int, default=602)
     options = parser.parse_args()
-    if not 1 <= options.seconds <= 1200:
-        parser.error("--seconds must be in 1..1200")
+    if not 1 <= options.seconds <= 602:
+        parser.error("--seconds must be in 1..602")
     qualify(options.tokenfold.resolve(strict=True), options.claude.resolve(strict=True), options.seconds)
