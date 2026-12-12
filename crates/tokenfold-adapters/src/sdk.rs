@@ -37,6 +37,14 @@ fn restore_provider(protocol: RestoreProtocol, text: &str) -> Result<String, Pro
     String::from_utf8(expanded).map_err(|_| ProviderRestoreError::BadOption)
 }
 
+/// Simulate a provider request with the same adapter as native SDK Observe.
+pub fn simulate_request(
+    client: &SdkClient,
+    wire: &str,
+) -> Result<tokenfold_core::report::SimulationReport, tokenfold_core::TokenFoldError> {
+    client.simulate(wire, Some(crate::observation::prepare_sdk_request))
+}
+
 pub fn prepare_request_json(wire: &str) -> serde_json::Result<String> {
     tokenfold_core::sdk::prepare_provider_json(wire, crate::observation::prepare_sdk_request)
 }

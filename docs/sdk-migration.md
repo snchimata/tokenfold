@@ -31,6 +31,36 @@ Per-call options override client defaults, which override file defaults.
 Compressor allowlists and disables from config remain restrictions. Config
 does not enable storage or authorize a change in fidelity.
 
+### Simulate without sending or storing a payload
+
+```sh
+tokenfold simulate payload.json --format json
+tokenfold simulate value.json --json-value
+tokenfold simulate request.json --protocol openai_chat
+```
+
+`simulate` reads one UTF-8 input (stdin when omitted) and writes one JSON
+report to stdout. It neither emits the payload nor writes local state or
+contacts a provider. By default it treats the input as source text, like
+`prepare(text, mode="observe")`. Use `--json-value` to match a typed value
+instead of source text, or `--protocol` to match SDK request preparation
+(`openai_chat`, `openai_responses`, or `anthropic_messages`).
+`gemini_generate` is also accepted for baseline accounting only: the SDK
+reports `unsupported_protocol`, and `would_save` and `tokens_after` are
+`null`, not zero savings or an estimate of a Gemini candidate.
+Compare provider results using the same serialized request bytes: the SDK
+may compact an object before native preparation, whereas the CLI reads the
+request as supplied. The command uses the storeless lossless SDK policy and its built-in counter;
+pass `--config PATH` to opt into SDK policy settings from a local TOML file.
+
+Top-level `would_save` is the SDK Observe projection. Top-level `tokens_after`
+counts the candidate a matching optimize call would return; the nested
+`receipt` describes Observe itself, which leaves the original unchanged.
+When projection is unavailable (for example, when the deadline expires),
+`tokens_after` is `null` and `exact` is false. Counts are local, not provider
+billing. When `TOKENFOLD_SDK_OFF=1`, the report describes passthrough and has
+no savings projection.
+
 ### Pass context between local processes
 
 SharedContext is client-only. Open both processes with `store=True` in Python

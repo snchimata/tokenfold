@@ -10,6 +10,7 @@ mod proxy_discovery;
 mod render;
 mod rtk;
 mod select_cmd;
+mod simulate_cmd;
 mod stats_cmd;
 
 use std::ffi::OsString;
@@ -102,6 +103,8 @@ enum Command {
         #[arg(default_value = "-")]
         input: Input,
     },
+    /// Estimate lossless savings without emitting a payload or writing state.
+    Simulate(simulate_cmd::SimulateArgs),
     /// Dry-run preview of achievable savings (previews per-transform even with no target).
     Inspect {
         #[command(flatten)]
@@ -458,6 +461,7 @@ fn main() {
     }
     let global = GlobalFlags::from_cli(&cli);
     let result = match cli.cmd {
+        Command::Simulate(args) => simulate_cmd::run(args, &global),
         Command::Detect { input } => read_input(&input, "detect").map(|bytes| {
             println!("{}", tokenfold_core::router::detect(&bytes));
             0

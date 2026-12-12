@@ -5634,3 +5634,240 @@ fn select_refuses_json_escaped_secrets_without_echoing_them() {
     assert!(output.stdout.is_empty());
     assert!(!String::from_utf8_lossy(&output.stderr).contains("ABCDEFGHIJ"));
 }
+
+#[test]
+fn simulate_reports_sdk_observe_savings_and_real_output_count() {
+    use serde_json::{Value, json};
+    let text = "{ \"items\" : [  1, 2, 3 ], \"name\" : \"offline canary here\" }";
+    let sdk = |mode| -> Value {
+        let wire = json!({
+            "input": {"kind":"text", "text":text},
+            "options": {"mode":mode, "format":"json"},
+        });
+        serde_json::from_str(&tokenfold_adapters::sdk::prepare_json(&wire.to_string()).unwrap())
+            .unwrap()
+    };
+    let observed = sdk("observe");
+    let optimized = sdk("optimize");
+    let output = run_stdin(&["simulate", "--format", "json"], text.as_bytes());
+    assert!(output.status.success(), "{:?}", output);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["schema_version"], "1.0");
+    assert_eq!(report["mode"], "observe");
+    assert_eq!(report["tokens_before"], observed["tokens_before"]);
+    assert!(
+        observed["would_save"]
+            .as_u64()
+            .is_some_and(|saved| saved > 0)
+    );
+    assert_eq!(report["would_save"], observed["would_save"]);
+    assert_eq!(
+        report["tokens_after"],
+        optimized["receipt"]["compressed_tokens"]
+    );
+    assert_ne!(report["tokens_after"], observed["tokens_after"]);
+    assert!(report.get("output").is_none());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("offline canary"));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn simulate_provider_matches_sdk_and_neither_writes_nor_calls_an_upstream() {
+    use serde_json::{Value, json};
+    use std::net::TcpListener;
+
+    let text = serde_json::to_string(&json!({
+        "model":"gpt-4o", "messages":[
+            {"role":"user","content":"summarize"},
+            {"role":"assistant","content":null,"tool_calls":[
+                {"id":"abc","type":"function","function":{"name":"tool","arguments":"{}"}}
+            ]},
+            {"role":"tool","tool_call_id":"abc","content":"{ \"items\" : [  1, 2, 3, 4, 5, 6, 7, 8, 9 ] }"},
+        ]
+    })).unwrap();
+    let sdk = |mode| -> Value {
+        let wire = json!({
+            "protocol": "openai_chat", "request":text, "options": {"mode":mode},
+        });
+        serde_json::from_str(
+            &tokenfold_adapters::sdk::prepare_request_json(&wire.to_string()).unwrap(),
+        )
+        .unwrap()
+    };
+    let observed = sdk("observe");
+    let optimized = sdk("optimize");
+    let data = unique_temp_dir("simulate-no-data");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let denied_proxy = format!("http://{}", listener.local_addr().unwrap());
+    let mut child = Command::new(bin())
+        .args(["simulate", "--protocol", "openai_chat"])
+        .env("TOKENFOLD_DATA_DIR", &data)
+        .env("TOKENFOLD_RETRIEVAL_STORE_PATH", data.join("retrieve"))
+        .env("TOKENFOLD_ANALYTICS_ENABLED", "true")
+        .env("HTTP_PROXY", &denied_proxy)
+        .env("HTTPS_PROXY", &denied_proxy)
+        .env("ALL_PROXY", &denied_proxy)
+        .env_remove("NO_PROXY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _ = child.stdin.take().unwrap().write_all(text.as_bytes());
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        observed["would_save"]
+            .as_u64()
+            .is_some_and(|saved| saved > 0),
+        "{observed}"
+    );
+    assert_eq!(report["would_save"], observed["would_save"]);
+    assert_eq!(
+        report["tokens_after"],
+        optimized["receipt"]["compressed_tokens"]
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(
+        !data.exists(),
+        "simulate must not create a ledger or retrieval store"
+    );
+}
+
+#[test]
+fn simulate_keeps_unknown_projection_and_sdk_off_distinct_from_zero_savings() {
+    use serde_json::Value;
+
+    let input = br#"{ "items" : [ 1, 2, 3 ] }"#;
+    let out = run_stdin(&["simulate", "--deadline-ms", "0"], input);
+    assert!(out.status.success(), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["reason"], "deadline");
+    assert!(report["tokens_before"].is_number());
+    assert!(report["would_save"].is_null());
+    assert!(report["tokens_after"].is_null());
+    assert_eq!(report["exact"], false);
+
+    let mut child = Command::new(bin())
+        .arg("simulate")
+        .env("TOKENFOLD_SDK_OFF", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["mode"], "passthrough");
+    assert_eq!(report["reason"], "env_off");
+    assert_eq!(report["tokens_after"], report["tokens_before"]);
+    assert!(report["would_save"].is_null());
+}
+
+#[test]
+fn simulate_typed_input_and_explicit_config_match_the_sdk() {
+    use serde_json::{Value, json};
+
+    let root = unique_temp_dir("simulate-config");
+    let input = b"{ \"items\" : [ 1, 2, 3 ] }";
+    std::fs::create_dir(&root).unwrap();
+    let config = root.join("simulation.toml");
+    std::fs::write(&config, "[policy]\ndeadline_ms = 0\n").unwrap();
+    let out = run_stdin(
+        &[
+            "simulate",
+            "--json-value",
+            "--config",
+            config.to_str().unwrap(),
+        ],
+        input,
+    );
+    assert!(out.status.success(), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+
+    let client =
+        tokenfold_adapters::sdk::SdkClient::open(&json!({"config_path": config}).to_string())
+            .unwrap();
+    let wire = json!({
+        "input": {"kind": "json", "value": {"items": [1, 2, 3]}},
+        "options": {"mode": "observe"},
+    });
+    let observed: Value =
+        serde_json::from_str(&client.prepare_json(&wire.to_string()).unwrap()).unwrap();
+    assert_eq!(report["tokens_before"], observed["tokens_before"]);
+    assert_eq!(report["would_save"], observed["would_save"]);
+    assert_eq!(report["reason"], "deadline");
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    std::fs::remove_file(config).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn simulate_rejects_ambiguous_typed_json_without_echoing_data() {
+    let out = run_stdin(&["simulate", "--json-value"], br#"{"canary":1,"canary":2}"#);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("canary"));
+}
+
+#[test]
+fn simulate_keeps_gemini_baseline_only_without_claiming_a_projection() {
+    use serde_json::{Value, json};
+    let text = r#"{"contents":[{"role":"user","parts":[{"text":"offline canary here"}]}]}"#;
+    let out = run_stdin(
+        &["simulate", "--protocol", "gemini_generate"],
+        text.as_bytes(),
+    );
+    assert!(out.status.success(), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let sdk_wire = json!({
+        "protocol": "gemini_generate", "request": text, "options": {"mode": "observe"}
+    })
+    .to_string();
+    let observed: Value =
+        serde_json::from_str(&tokenfold_adapters::sdk::prepare_request_json(&sdk_wire).unwrap())
+            .unwrap();
+
+    assert_eq!(report["reason"], "unsupported_protocol");
+    assert_eq!(report["reason"], observed["reason"]);
+    assert!(
+        report["tokens_before"]
+            .as_u64()
+            .is_some_and(|count| count > 0)
+    );
+    assert_eq!(report["tokens_before"], observed["tokens_before"]);
+    assert_eq!(report["would_save"], observed["would_save"]);
+    assert!(report["would_save"].is_null());
+    assert!(report["tokens_after"].is_null());
+    assert_eq!(report["exact"], false);
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("offline canary"));
+}
+
+#[test]
+fn simulate_reports_mandatory_redaction_refusal_without_echoing_input() {
+    use serde_json::{Value, json};
+    // The synthetic URL-shaped match crosses JSON fields; removing it would change the envelope.
+    let text = r#"{"a":"https://canary:","b":"x@y"}"#;
+    let out = run_stdin(&["simulate", "--format", "json"], text.as_bytes());
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("canary"));
+
+    let sdk_wire = json!({
+        "input":{"kind":"text","text":text}, "options":{"mode":"observe", "format":"json"},
+    })
+    .to_string();
+    let observed: Value =
+        serde_json::from_str(&tokenfold_adapters::sdk::prepare_json(&sdk_wire).unwrap()).unwrap();
+    assert_eq!(
+        observed["error"]["code"], "internal",
+        "existing SDK error wire is unchanged"
+    );
+    assert!(!observed.to_string().contains("canary"));
+}

@@ -59,6 +59,21 @@ pub struct CompressionReport {
     pub warnings: Vec<Warning>,
 }
 
+/// Metadata-only view of the built-in SDK Observe plan; no source or output bytes.
+#[derive(Debug, Serialize)]
+pub struct SimulationReport {
+    pub schema_version: &'static str,
+    pub kind: String,
+    pub mode: SupportMode,
+    pub reason: Option<String>,
+    pub tokens_before: Option<u64>,
+    /// The planner's projected count for the optimized result, not the unchanged Observe output.
+    pub tokens_after: Option<u64>,
+    pub would_save: Option<u64>,
+    pub exact: bool,
+    pub receipt: CompressionReport,
+}
+
 impl CompressionReport {
     /// Whether pruning kept at least one array inline to protect a matching row.
     pub fn protected_rows_preserved(&self) -> bool {

@@ -12,11 +12,12 @@ use super::{
     RestoreClient, finish_until, plan_provider, prepare, prepare_policy, resolve_store, restore,
     serialize_reply,
 };
+use crate::TokenFoldError;
 use crate::config::{
     CompressorControls, PolicySection, env_string, load_local_config_with_project_source,
 };
 use crate::fit::AccountingScope;
-use crate::report::SupportMode;
+use crate::report::{SimulationReport, SupportMode};
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -324,6 +325,58 @@ impl SdkClient {
         self.store.as_ref().map(|(_, store)| store.as_ref())
     }
 
+    /// Reuse the native Observe plan but expose the candidate count, never its bytes.
+    #[doc(hidden)]
+    pub fn simulate(
+        &self,
+        wire: &str,
+        adapter: Option<ProviderAdapter>,
+    ) -> Result<SimulationReport, TokenFoldError> {
+        if self.store.is_some() {
+            return Err(TokenFoldError::InvalidInput(
+                "simulation must use a storeless SDK client".into(),
+            ));
+        }
+        let start = Instant::now();
+        let safe_error = |error: ErrorData| match error.code {
+            Code::Internal => TokenFoldError::InternalError(error.message.into()),
+            Code::Safety => {
+                TokenFoldError::SafetyViolation("could not verify safe simulation redaction".into())
+            }
+            _ => TokenFoldError::InvalidInput(error.message.into()),
+        };
+        let draft = if let Some(adapter) = adapter {
+            let mut call: super::ProviderCall =
+                self.decode(wire, CallKind::Provider).map_err(safe_error)?;
+            call.options.mode = SupportMode::Observe;
+            super::plan_provider_call(call, false, adapter, Some(self), start)
+        } else {
+            let mut call: super::PrepareCall =
+                self.decode(wire, CallKind::Prepare).map_err(safe_error)?;
+            call.options.mode = SupportMode::Observe;
+            prepare(call, false, Some(self), start)
+        }
+        .map_err(safe_error)?;
+        let projected = draft.projected_after.map(|count| count as u64);
+        let decision = super::finish(draft).map_err(safe_error)?;
+        let tokens_after = if decision.mode == SupportMode::Passthrough {
+            decision.tokens_before
+        } else {
+            projected
+        };
+        Ok(SimulationReport {
+            schema_version: "1.0",
+            kind: decision.kind,
+            mode: decision.mode,
+            reason: decision.reason,
+            tokens_before: decision.tokens_before,
+            tokens_after,
+            would_save: decision.would_save,
+            exact: decision.exact && tokens_after.is_some(),
+            receipt: decision.receipt,
+        })
+    }
+
     pub fn prepare_json(&self, wire: &str) -> serde_json::Result<String> {
         self.prepare_json_until(wire, None)
     }
@@ -624,6 +677,20 @@ fn increment(counts: &mut BTreeMap<String, u64>, key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simulation_preserves_the_internal_exit_code_from_its_adapter() {
+        let client = SdkClient::open("{}").unwrap();
+        let error = client
+            .simulate(
+                r#"{"protocol":"openai_chat","request":"private canary"}"#,
+                Some(|_, _, _, _, _, _| Err(super::super::ProviderError::Internal)),
+            )
+            .unwrap_err();
+        assert_eq!(error.exit_code(), 6);
+        assert!(matches!(error, TokenFoldError::InternalError(_)));
+        assert!(!error.to_string().contains("private canary"));
+    }
 
     #[test]
     fn tool_exclusions_from_config_defaults_and_calls_are_additive() {

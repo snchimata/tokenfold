@@ -169,6 +169,9 @@ enum Code {
     Busy,
     Closed,
     Cancelled,
+    // Preserve SDK wire compatibility while letting the CLI identify a safety failure.
+    #[serde(rename = "internal")]
+    Safety,
     Internal,
 }
 
@@ -219,7 +222,7 @@ impl ErrorData {
             ),
             Code::Closed => ("unavailable_error", "SDK client is closed"),
             Code::Cancelled => ("tokenfold_error", "native preparation was cancelled"),
-            Code::Internal => ("tokenfold_error", "native SDK operation failed"),
+            Code::Internal | Code::Safety => ("tokenfold_error", "native SDK operation failed"),
         };
         Self {
             code,
@@ -455,6 +458,7 @@ fn prepare_policy(
 struct Draft {
     text: String,
     candidate: Option<String>,
+    projected_after: Option<usize>,
     kind: String,
     format: InputFormat,
     mode: SupportMode,
@@ -730,6 +734,7 @@ fn prepare(
             mark_native_count_unavailable(&mut report, &policy);
             return Ok(Draft {
                 candidate: None,
+                projected_after: None,
                 text,
                 kind,
                 format,
@@ -742,6 +747,7 @@ fn prepare(
         }
     }
     let mut originals = Vec::new();
+    let mut projected_after = None;
     let (rendered, report) = if mode == SupportMode::Passthrough || skip.is_some() {
         let estimator = crate::token_estimator::for_model(policy.sdk_model);
         let bytes = text.as_bytes();
@@ -754,17 +760,11 @@ fn prepare(
             info = crate::token_estimator::for_json_request(info, format, &json);
         }
         let reason = skip.unwrap_or(if off { "env_off" } else { "passthrough" });
+        let tokens = estimator.count_bytes(bytes);
+        projected_after = (mode == SupportMode::Observe && reason != "deadline").then_some(tokens);
         (
             None,
-            baseline_receipt(
-                format,
-                &policy,
-                estimator.count_bytes(bytes),
-                info,
-                mode,
-                Some(reason),
-                None,
-            ),
+            baseline_receipt(format, &policy, tokens, info, mode, Some(reason), None),
         )
     } else {
         // With a host counter the native target cannot decide to skip a viable transform.
@@ -801,6 +801,8 @@ fn prepare(
                 crate::TokenFoldError::InvalidInput(_) if format == InputFormat::Json => {
                     Code::NotJson
                 }
+                crate::TokenFoldError::SafetyViolation(_)
+                | crate::TokenFoldError::RedactionFailed(_) => Code::Safety,
                 _ => Code::Internal,
             })
         })?;
@@ -811,6 +813,7 @@ fn prepare(
                 .as_ref()
                 .map_or("observed", |bypass| bypass.reason.as_str());
             let projected = (reason != "deadline").then_some(report.saved_tokens);
+            projected_after = projected.map(|_| report.compressed_tokens);
             let candidate = if stepped && projected.is_some() && output.bytes != text.as_bytes() {
                 Some(String::from_utf8(output.bytes).map_err(|_| ErrorData::new(Code::Internal))?)
             } else {
@@ -853,6 +856,7 @@ fn prepare(
     };
     Ok(Draft {
         candidate: rendered.filter(|value| value != &text),
+        projected_after,
         text,
         kind,
         format,
@@ -937,6 +941,7 @@ fn finish_until(
         mut report,
         unit_skips,
         publication,
+        ..
     } = draft;
     let rendered = if mode == SupportMode::Optimize {
         candidate
@@ -1043,6 +1048,7 @@ fn finish_until(
         return finish(Draft {
             text,
             candidate: None,
+            projected_after: None,
             kind,
             format,
             mode,
@@ -1355,6 +1361,13 @@ fn plan_provider_call(
                 .as_ref()
                 .map_or(0, |(_, after)| before.saturating_sub(*after))
         });
+    let projected_after = projected.and_then(|_| {
+        preparation
+            .candidate
+            .as_ref()
+            .map(|(_, after)| *after)
+            .or(preparation.original_tokens)
+    });
     let mut report = baseline_receipt(
         preparation.format,
         &policy,
@@ -1412,6 +1425,7 @@ fn plan_provider_call(
     }
     Ok(Draft {
         candidate: rendered.filter(|value| value != &request),
+        projected_after,
         // The binding returns the original host object, not the classification shape.
         text: if shape_only { String::new() } else { request },
         kind: "json_messages".into(),
