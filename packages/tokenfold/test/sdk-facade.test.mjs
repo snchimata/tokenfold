@@ -10,6 +10,49 @@ import * as sdk from '../dist/sdk.js';
 import { native } from '../dist/native.js';
 import { InputError, Tokenfold, UnavailableError, prepare } from '../dist/sdk.js';
 
+test('public Chat tool text-part arrays patch only eligible text', async () => {
+  const tf = new root.Tokenfold({ policy: { deadlineMs: 3000 } });
+  const options = { protocol: 'openai_chat' };
+  const original = '{ "rows" : [ 1, 2, 3, 4, 5 ] }';
+  const first = { type: 'text', text: original, vendor: { note: 'keep metadata' } };
+  const second = { type: 'text', text: 'Keep this note.' };
+  const tools = [{ type: 'function', function: { name: 'lookup' } }];
+  const body = { model: 'gpt-4o', tools, messages: [
+    { role: 'user', content: 'offline fixture' },
+    { role: 'assistant', tool_calls: [{ type: 'function', id: 'one', function: { name: 'lookup', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'one', content: [first, second] },
+  ] };
+  try {
+    const d = await tf.prepareRequest(body, options);
+    assert.equal(d.changed, true);
+    const parts = d.output.messages[2].content;
+    assert.equal(parts[0].text, '{"rows":[1,2,3,4,5]}');
+    assert.equal(parts[0].vendor, first.vendor);
+    assert.equal(parts[1], second);
+    assert.equal(first.text, original);
+    assert.equal(d.output.messages[0], body.messages[0]);
+    assert.equal(d.output.messages[1], body.messages[1]);
+    assert.equal(d.output.tools, tools);
+    assert.deepEqual(d.receipt.units.map(unit => unit.path), ['/messages/2/content/0/text']);
+
+    const fixed = await tf.prepareRequest(d.output, options);
+    assert.equal(fixed.changed, false);
+    assert.equal(fixed.output, d.output);
+    for (const refused of [
+      { ...second, prompt_cache_breakpoint: null },
+      { ...second, type: 'input_audio' },
+      { ...second, text: false },
+    ]) {
+      const request = { ...body, messages: [
+        ...body.messages.slice(0, 2), { ...body.messages[2], content: [first, refused] },
+      ] };
+      const kept = await tf.prepareRequest(request, options);
+      assert.equal(kept.changed, false);
+      assert.equal(kept.output, request);
+    }
+  } finally { tf.close(); }
+});
+
 test('explicit provider restore expands line blocks without using the retrieval store', async () => {
   const repeated = Array.from({length: 24}, (_, i) => `Dispatch ${i} reconciled the latest inventory manifest.\r\n`).join('');
   const protocol = 'openai_chat';
