@@ -467,9 +467,15 @@ For files and stdin, install the CLI with `cargo install tokenfold-cli` or use a
 [checksummed GitHub Release](https://github.com/snchimata/tokenfold/releases/latest):
 
 ```bash
+tokenfold simulate payload.json --format json
 tokenfold inspect payload.json --format json
 tokenfold compress payload.json --format json --output payload.compact.json
 ```
+
+`simulate` uses the local SDK's lossless Observe planner and prints one JSON
+report without emitting a payload, writing state, or contacting a provider.
+See the [SDK simulation guide](docs/sdk-migration.md#simulate-without-sending-or-storing-a-payload)
+for provider formats and report fields.
 
 In 0.7, `tokenfold detect payload.json` prints the detected content kind without
 rewriting or storing the input. Omit the filename to read from stdin.
@@ -1053,6 +1059,9 @@ still reports that difference.
 <br />
 
 ## Safety and auditability
+
+See [security and offline use](docs/security-model.md), [platform support](docs/platform-support.md),
+[limitations](docs/limitations.md), and [troubleshooting](docs/troubleshooting.md).
 
 - **Never larger:** Core keeps a transform only when exact recounting shows a
   reduction; a lossy branch must also beat the lossless result.

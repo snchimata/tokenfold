@@ -1,0 +1,59 @@
+# Security and data handling
+
+Tokenfold is local-first, not a sandbox or a credential store. The operating
+system account that runs it and the application that supplies configuration
+are trusted. Treat request bodies, tool output, and project files as data;
+they must not be able to authorize a new upstream, namespace, or filesystem
+root. A user who can modify the executable, trusted configuration, or local
+state is outside this boundary.
+
+## Trust by surface
+
+| Surface | Trust and persistence |
+| --- | --- |
+| CLI compression and native SDKs | Compression runs in-process. Receipts can contain identifiers and diagnostic metadata. A host enables the filesystem retrieval store explicitly for SDK calls; SharedContext values use that store and the client namespace. A handoff key is not an authorization credential. |
+| Proxy | Trusted startup configuration selects the provider and any upstream proxy. The proxy can keep a local run-file, store, and configured analytics ledger. Private attempt logs and per-request receipt files are opt-in. Do not enable those options if the corresponding state must stay in memory. |
+| MCP | Stdio is the transport. Host configuration controls retrieval scope and optional workspace access; project-local configuration cannot authorize reads. Only enable workspace reads for a directory you intend to expose to the client. |
+| Optional Select runtime and integrations | Provision and trust the runtime, model artifacts and adapters separately. The host application's providers and third-party frameworks have their own networking, tracing, and storage policies. |
+
+Use a private directory for state and keep it out of shared workspaces,
+commits, and backup destinations that should not receive its contents. An
+expiry can end access before the bytes are physically reclaimed. In
+particular, a SharedContext expiry does not guarantee immediate erasure;
+delete an entry explicitly when required. See
+[configuration and retention](configuration.md#bounded-authorized-retrieval)
+and [SharedContext](sdk-migration.md).
+
+## Proxy boundary
+
+- Prefer the default loopback bind or a private Unix socket. For TCP clients
+  outside loopback, keep authentication enabled and use an authenticated
+  gateway plus network isolation. The proxy's listener does not turn the
+  connection into HTTPS; provide inbound TLS at the gateway if required.
+- The proxy credential is sent as `X-TokenFold-Proxy-Token`. Provider
+  `Authorization` remains a separate credential and goes upstream. Do not
+  put a proxy token into the provider header.
+- Limit allowed Host names to the names clients actually use. Browser-origin
+  checks and body ceilings are additional controls, not substitutes for
+  authentication. A request to a forwarding route may contain data that is
+  forwarded unchanged in a bypass or another uninspected path. In contrast,
+  bypass on local `/v1/compress` still masks recognized secrets.
+- Recognized-secret redaction is not a proof that content is safe to disclose.
+  Opaque bytes, unusual encodings, custom credentials and private non-secret
+  data may fall outside redaction. Review what can leave the provider boundary,
+  and never send synthetic receipts as evidence that real data was safe.
+
+## Offline and air-gapped use
+
+Pre-stage verified packages, runtime dependencies, and any explicitly approved
+model artifacts. Native compression and SDK handoff do not need a provider
+connection. Proxy forwarding, downloads, package managers and explicit live
+evaluation can require egress; loopback health/discovery is separate from
+provider traffic. For an enforced air gap, deny egress in the host, container,
+or network policy. Do not treat an SDK configuration option or a no-telemetry
+default as a firewall. A stateless proxy disables the analytics ledger and
+TCP run-file registration and defaults retrieval to memory; explicitly
+configured stores, logs and receipts are separate.
+
+See also [platform support](platform-support.md) and
+[troubleshooting](troubleshooting.md).

@@ -1,0 +1,29 @@
+# Platform support
+
+This matrix describes the build targets and installed SDK checks. It is not a
+claim that every development commit is published. Download only matching
+executables and packages from the release you intend to install.
+
+| Platform | CLI/proxy release archive | Native Python and Node SDK artifacts |
+| --- | --- | --- |
+| Windows x86-64 | MSVC | Windows x86-64 |
+| macOS Intel x86-64 | Darwin x86-64 | Darwin x86-64 |
+| macOS Apple Silicon | Darwin arm64 | Darwin arm64 |
+| Linux x86-64 | Static musl | GNU/glibc builds and separate musl builds |
+| Linux arm64 | Static musl | GNU/glibc builds and separate musl builds |
+
+- The Python SDK builds for CPython's 3.11 stable ABI and requires Python
+  3.11 or later. The Node SDK requires Node 22 or later. Installed-artifact
+  CI exercises CPython 3.11 and 3.13, Node 22 and 24, and Alpine/musl for both
+  Linux architectures. Those are tested runtime pairs, not vendor OS end-of-life
+  promises.
+- The Node SDK does not fall back to a CLI binary when the native addon is
+  missing. Match Node's architecture and, on Linux, the host libc. Match the
+  Python wheel to the interpreter architecture and OS.
+- Unix-domain sockets require Unix. Windows uses the TCP listener. A container
+  or AppImage is a different distribution path from a wheel or Node addon;
+  passing one path does not qualify another.
+
+Sources: [SDK installed-artifact workflow](../.github/workflows/sdk-artifacts.yml),
+[musl SDK workflow](../.github/workflows/sdk-musl.yml), and
+[release workflow](../.github/workflows/release.yml).
