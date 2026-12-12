@@ -525,12 +525,15 @@ impl ScorerDispatcher {
         self.shared.changed.notify_one();
         Ok(ScoreTicket { inner })
     }
+    /// Stop admission and mark queued work closed before cancelling host sessions.
+    pub fn begin_close(&self) {
+        let mut queue = self.shared.queue.lock().unwrap();
+        queue.closing = true;
+        self.shared.changed.notify_all();
+    }
+
     pub fn close(&self) {
-        {
-            let mut queue = self.shared.queue.lock().unwrap();
-            queue.closing = true;
-            self.shared.changed.notify_all();
-        }
+        self.begin_close();
         if self.owner_thread_id == std::thread::current().id() {
             return;
         }

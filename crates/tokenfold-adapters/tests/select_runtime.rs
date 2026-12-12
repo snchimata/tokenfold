@@ -493,6 +493,28 @@ fn close_wakes_active_waiters_and_preserves_caller_scratch() {
     f.assert_reaped();
 }
 #[test]
+fn close_signal_wins_over_subsequent_session_cancellation_for_queued_work() {
+    let f = Fixture::new("normal", 3000);
+    let d = f.dispatcher(2);
+    let active = submit(&d, "hold");
+    f.wait_file("active");
+    let cancellation = CancellationToken::default();
+    let queued = d
+        .submit(
+            request("waiter"),
+            cancellation.clone(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+    // Bindings first establish dispatcher closure, then signal every session.
+    d.begin_close();
+    cancellation.cancel();
+    d.close();
+    assert_eq!(queued.wait().outcome, Err(RuntimeError::Closed));
+    assert_eq!(active.wait().outcome, Err(RuntimeError::Closed));
+    f.assert_reaped();
+}
+#[test]
 fn oversized_native_admission_never_starts_worker() {
     let f = Fixture::new("normal", 3000);
     let d = f.dispatcher(0);

@@ -232,6 +232,9 @@ impl PyClient {
         py.detach(|| {
             let mut state = self.inner.state.lock().unwrap();
             state.closed = true;
+            if let Some(dispatcher) = &self.inner.dispatcher {
+                dispatcher.begin_close();
+            }
             for token in state.sessions.values() {
                 token.cancel();
             }

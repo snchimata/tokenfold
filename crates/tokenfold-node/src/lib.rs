@@ -453,6 +453,9 @@ impl NativeClient {
     pub fn close(&self) -> AsyncTask<Close> {
         let mut state = self.inner.state.lock().unwrap();
         state.closed = true;
+        if let Some(dispatcher) = &self.inner.dispatcher {
+            dispatcher.begin_close();
+        }
         for c in state.sessions.values() {
             c.cancel();
         }
