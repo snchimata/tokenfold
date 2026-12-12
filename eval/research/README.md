@@ -114,6 +114,31 @@ network connections, and stop if isolation is unavailable. The responder
 accepts only the fixture routes and bounded, unchunked POSTs. Missing,
 duplicate, and incompatible forwards do not count as zero bytes.
 
+### Run the synthetic holdouts
+
+The default `recorded` suite still uses the original Claude and Codex
+loopback recordings (seven turns). Pass `--suite holdout` to **both**
+`capture` commands and to `compare` to exercise a separate set of four
+three-turn sessions. Their request hashes and case IDs differ from the
+recorded suite, so mixing reports from the two suites is refused. Both
+suites use the unchanged v1 report and their own per-session prefix guards.
+
+| Case | Synthetic history and tool result |
+| --- | --- |
+| `claude-structured` | Claude Messages with a stable system/cache marker and tool schema; prettified inventory snapshots with status exceptions. |
+| `claude-logs` | Claude Messages with stable system/cache metadata; repeated build diagnostics ending in one distinct error per call. |
+| `codex-structured` | Responses with an explicit function catalog rather than recorded discovery turns; structured JSON job samples containing retry markers. |
+| `codex-search` | Responses with an explicit function catalog; plain-text virtual code search results and distinct review symbols. |
+
+The [holdout inputs](replay_holdouts/) are project-authored public synthetic
+data for structural and prefix characterization. They use fabricated IDs,
+virtual relative paths, and invented records, not real user data, credentials,
+or session recordings. Retention owner: project maintainer. Approved for
+sealed fixture replay only; these cases are neither independent recorded
+sessions nor held-out downstream task-fidelity evidence. Compare prefix-valid
+outcomes and guard failures separately; do not reuse the original suite's
+Headroom observations as holdout evidence.
+
 ### Interpret the output
 
 The report contains input and forwarded SHA-256/UTF-8 byte counts, a fixed

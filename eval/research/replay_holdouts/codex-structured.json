@@ -1,0 +1,74 @@
+{
+  "agent": "OpenAI Responses synthetic holdout",
+  "route": "/v1/responses",
+  "history_key": "input",
+  "envelope": {
+    "model": "gpt-5.2-codex",
+    "instructions": "Fictional job status only. Preserve retry markers and exact step IDs.",
+    "tools": [
+      {
+        "type": "function",
+        "name": "fixture_quality_log",
+        "description": "Return authored synthetic JSON samples.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "part": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "part"
+          ],
+          "additionalProperties": false
+        },
+        "strict": true
+      }
+    ]
+  },
+  "appended": [
+    [
+      {
+        "type": "message",
+        "id": "msg_synthetic_question",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Inspect retry locations in both sample windows."
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "type": "function_call",
+        "id": "fc_synthetic_early",
+        "name": "fixture_quality_log",
+        "call_id": "call_synthetic_early",
+        "arguments": "{\"part\": \"early\"}"
+      },
+      {
+        "type": "function_call_output",
+        "id": "out_synthetic_early",
+        "call_id": "call_synthetic_early",
+        "output": "{\n  \"job\": \"color-check\",\n  \"samples\": [\n    {\n      \"step\": 1,\n      \"event\": \"quality-probe\",\n      \"resource\": {\n        \"kind\": \"synthetic worker\",\n        \"queue\": \"proof\"\n      },\n      \"elapsed_ms\": 3,\n      \"action\": \"advance\"\n    },\n    {\n      \"step\": 2,\n      \"event\": \"quality-probe\",\n      \"resource\": {\n        \"kind\": \"synthetic worker\",\n        \"queue\": \"proof\"\n      },\n      \"elapsed_ms\": 6,\n      \"action\": \"advance\"\n    },\n    {\n      \"step\": 3,\n      \"event\": \"quality-probe\",\n      \"resource\": {\n        \"kind\": \"synthetic worker\",\n        \"queue\": \"proof\"\n      },\n      \"elapsed_ms\": 9,\n      \"action\": \"retry\"\n    },\n    {\n      \"step\": 4,\n      \"event\": \"quality-probe\",\n      \"resource\": {\n        \"kind\": \"synthetic worker\",\n        \"queue\": \"proof\"\n      },\n      \"elapsed_ms\": 12,\n      \"action\": \"advance\"\n    },\n    {\n      \"step\": 5,\n      \"event\": \"quality-probe\",\n      \"resource\": {\n        \"kind\": \"synthetic worker\",\n        \"queue\": \"proof\"\n      },\n      \"elapsed_ms\": 15,\n      \"action\": \"advance\"\n    },\n    {\n      \"step\": 6,\n      \"event\": \"quality-probe\",\n      \"resource\": {\n        \"kind\": \"synthetic worker\",\n        \"queue\": \"proof\"\n      },\n      \"elapsed_ms\": 18,\n      \"action\": \"advance\"\n    },\n    {\n      \"step\": 7,\n      \"event\": \"quality-probe\",\n      \"resource\": {\n        \"kind\": \"synthetic worker\",\n        \"queue\": \"proof\"\n      },\n      \"elapsed_ms\": 21,\n      \"action\": \"advance\"\n    },\n    {\n      \"step\": 8,\n      \"event\": \"quality-probe\",\n      \"resource\": {\n        \"kind\": \"synthetic worker\",\n        \"queue\": \"proof\"\n      },\n      \"elapsed_ms\": 24,\n      \"action\": \"advance\"\n    },\n    {\n      \"step\": 9,\n      \"event\": \"quality-probe\",\n      \"resource\": {\n        \"kind\": \"synthetic worker\",\n        \"queue\": \"proof\"\n      },\n      \"elapsed_ms\": 27,\n      \"action\": \"advance\"\n    },\n    {\n      \"step\": 10,\n      \"event\": \"quality-probe\",\n      \"resource\": {\n        \"kind\": \"synthetic worker\",\n        \"queue\": \"proof\"\n      },\n      \"elapsed_ms\": 30,\n      \"action\": \"advance\"\n    },\n    {\n      \"step\": 11,\n      \"event\": \"quality-probe\",\n      \"resource\": {\n        \"kind\": \"synthetic worker\",\n        \"queue\": \"proof\"\n      },\n      \"elapsed_ms\": 33,\n      \"action\": \"advance\"\n    },\n    {\n      \"step\": 12,\n      \"event\": \"quality-probe\",\n      \"resource\": {\n        \"kind\": \"synthetic worker\",\n        \"queue\": \"proof\"\n      },\n      \"elapsed_ms\": 36,\n      \"action\": \"advance\"\n    }\n  ]\n}"
+      }
+    ],
+    [
+      {
+        "type": "function_call",
+        "id": "fc_synthetic_late",
+        "name": "fixture_quality_log",
+        "call_id": "call_synthetic_late",
+        "arguments": "{\"part\": \"late\"}"
+      },
+      {
+        "type": "function_call_output",
+        "id": "out_synthetic_late",
+        "call_id": "call_synthetic_late",
+        "output": "{\n  \"job\": \"shape-check\",\n  \"samples\": [\n    {\n      \"step\": 1,\n      \"event\": \"quality-probe\",\n      \"resource\": {\n        \"kind\": \"synthetic worker\",\n        \"queue\": \"proof\"\n      },\n      \"elapsed_ms\": 3,\n      \"action\": \"advance\"\n    },\n    {\n      \"step\": 2,\n      \"event\": \"quality-probe\",\n      \"resource\": {\n        \"kind\": \"synthetic worker\",\n        \"queue\": \"proof\"\n      },\n      \"elapsed_ms\": 6,\n      \"action\": \"advance\"\n    },\n    {\n      \"step\": 3,\n      \"event\": \"quality-probe\",\n      \"resource\": {\n        \"kind\": \"synthetic worker\",\n        \"queue\": \"proof\"\n      },\n      \"elapsed_ms\": 9,\n      \"action\": \"advance\"\n    },\n    {\n      \"step\": 4,\n      \"event\": \"quality-probe\",\n      \"resource\": {\n        \"kind\": \"synthetic worker\",\n        \"queue\": \"proof\"\n      },\n      \"elapsed_ms\": 12,\n      \"action\": \"advance\"\n    },\n    {\n      \"step\": 5,\n      \"event\": \"quality-probe\",\n      \"resource\": {\n        \"kind\": \"synthetic worker\",\n        \"queue\": \"proof\"\n      },\n      \"elapsed_ms\": 15,\n      \"action\": \"advance\"\n    },\n    {\n      \"step\": 6,\n      \"event\": \"quality-probe\",\n      \"resource\": {\n        \"kind\": \"synthetic worker\",\n        \"queue\": \"proof\"\n      },\n      \"elapsed_ms\": 18,\n      \"action\": \"advance\"\n    },\n    {\n      \"step\": 7,\n      \"event\": \"quality-probe\",\n      \"resource\": {\n        \"kind\": \"synthetic worker\",\n        \"queue\": \"proof\"\n      },\n      \"elapsed_ms\": 21,\n      \"action\": \"advance\"\n    },\n    {\n      \"step\": 8,\n      \"event\": \"quality-probe\",\n      \"resource\": {\n        \"kind\": \"synthetic worker\",\n        \"queue\": \"proof\"\n      },\n      \"elapsed_ms\": 24,\n      \"action\": \"advance\"\n    },\n    {\n      \"step\": 9,\n      \"event\": \"quality-probe\",\n      \"resource\": {\n        \"kind\": \"synthetic worker\",\n        \"queue\": \"proof\"\n      },\n      \"elapsed_ms\": 27,\n      \"action\": \"advance\"\n    },\n    {\n      \"step\": 10,\n      \"event\": \"quality-probe\",\n      \"resource\": {\n        \"kind\": \"synthetic worker\",\n        \"queue\": \"proof\"\n      },\n      \"elapsed_ms\": 30,\n      \"action\": \"advance\"\n    },\n    {\n      \"step\": 11,\n      \"event\": \"quality-probe\",\n      \"resource\": {\n        \"kind\": \"synthetic worker\",\n        \"queue\": \"proof\"\n      },\n      \"elapsed_ms\": 33,\n      \"action\": \"retry\"\n    },\n    {\n      \"step\": 12,\n      \"event\": \"quality-probe\",\n      \"resource\": {\n        \"kind\": \"synthetic worker\",\n        \"queue\": \"proof\"\n      },\n      \"elapsed_ms\": 36,\n      \"action\": \"advance\"\n    }\n  ]\n}"
+      }
+    ]
+  ]
+}

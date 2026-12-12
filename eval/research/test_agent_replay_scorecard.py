@@ -26,6 +26,27 @@ class ReplayScorecard(unittest.TestCase):
             self.assertEqual(replay.prefix_checks(case["static"], previous, b"{}")[:2],
                              (False, False))
 
+    def test_holdout_is_fixed_and_does_not_change_original_wire_pins(self):
+        recorded = replay.load_cases()
+        self.assertEqual([[replay.digest(wire)[:16] for wire in case["turns"]] for case in recorded], [
+            ["7b9cff4d17ed77c6", "7e0b14c7aad680ed", "c8a1576fe1fe1897"],
+            ["b0dfb71621dd70a8", "a563d4bf50d58ff9", "8e864e30e31a888d", "6bdae01411bb84b7"],
+        ])
+        holdout = replay.load_cases("holdout")
+        self.assertEqual([c["id"] for c in holdout],
+                         ["claude-structured", "claude-logs", "codex-structured", "codex-search"])
+        self.assertEqual([c["route"] for c in holdout], ["/v1/messages"] * 2 + ["/v1/responses"] * 2)
+        pins = {replay.digest(w) for c in recorded for w in c["turns"]}
+        for case in holdout:
+            self.assertEqual(len(case["turns"]), 3)
+            previous = None
+            for wire in case["turns"]:
+                self.assertNotIn(replay.digest(wire), pins)
+                pins.add(replay.digest(wire))
+                static, prior, previous = replay.prefix_checks(case["static"], previous, wire)
+                self.assertTrue(static)
+                self.assertIsNot(prior, False)
+
     def test_comparison_fails_closed_on_tampered_inputs_and_unsuccessful_replay(self):
         cases = replay.load_cases()
         rows = []
@@ -40,6 +61,8 @@ class ReplayScorecard(unittest.TestCase):
         right = replay.make_report("headroom", "c" * 40, "d" * 64,
                                    [dict(row) for row in rows], "isolated_external")
         compared = replay.compare(left, right, cases)
+        with self.assertRaisesRegex(ValueError, "pinned fixture"):
+            replay.compare(left, right, replay.load_cases("holdout"))
         self.assertEqual(compared["rows"][0]["forwarded_byte_delta"], 0)
         self.assertIsNone(compared["token_counts"])
         tokenizer = {"backend": "tiktoken", "encoding": "o200k_base", "cli_sha256": "e" * 64}

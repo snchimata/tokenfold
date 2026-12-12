@@ -1,0 +1,74 @@
+{
+  "agent": "OpenAI Responses synthetic holdout",
+  "route": "/v1/responses",
+  "history_key": "input",
+  "envelope": {
+    "model": "gpt-5.2-codex",
+    "instructions": "Fictional virtual paths only. Preserve the review symbol.",
+    "tools": [
+      {
+        "type": "function",
+        "name": "fixture_code_search",
+        "description": "Return authored plain-text search results.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "part": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "part"
+          ],
+          "additionalProperties": false
+        },
+        "strict": true
+      }
+    ]
+  },
+  "appended": [
+    [
+      {
+        "type": "message",
+        "id": "msg_synthetic_question",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Find the review symbols in the two synthetic result groups."
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "type": "function_call",
+        "id": "fc_synthetic_api",
+        "name": "fixture_code_search",
+        "call_id": "call_synthetic_api",
+        "arguments": "{\"part\": \"api\"}"
+      },
+      {
+        "type": "function_call_output",
+        "id": "out_synthetic_api",
+        "call_id": "call_synthetic_api",
+        "output": "virtual/api/synthetic_001.rs:20:pub fn fixture_return_1() {}\nvirtual/api/synthetic_002.rs:21:pub fn fixture_return_2() {}\nvirtual/api/synthetic_003.rs:22:pub fn fixture_return_3() {}\nvirtual/api/synthetic_004.rs:23:pub fn fixture_return_4() {}\nvirtual/api/synthetic_005.rs:24:pub fn fixture_return_5() {}\nvirtual/api/synthetic_006.rs:25:pub fn fixture_return_6() {}\nvirtual/api/synthetic_007.rs:26:pub fn fixture_return_7() {}\nvirtual/api/synthetic_008.rs:27:pub fn fixture_return_8() {}\nvirtual/api/synthetic_009.rs:28:pub fn fixture_return_9() {}\nvirtual/api/synthetic_010.rs:29:pub fn fixture_return_10() {}\nvirtual/api/synthetic_011.rs:30:pub fn fixture_return_11() {}\nvirtual/api/synthetic_012.rs:31:pub fn fixture_return_12() {}\nvirtual/api/synthetic_013.rs:32:pub fn fixture_return_13() {}\nvirtual/api/synthetic_014.rs:33:pub fn fixture_return_14() {}\nvirtual/api/synthetic_015.rs:34:pub fn fixture_return_15() {}\nvirtual/api/review.rs:71:pub fn inspect_fixture_edge() {}"
+      }
+    ],
+    [
+      {
+        "type": "function_call",
+        "id": "fc_synthetic_index",
+        "name": "fixture_code_search",
+        "call_id": "call_synthetic_index",
+        "arguments": "{\"part\": \"index\"}"
+      },
+      {
+        "type": "function_call_output",
+        "id": "out_synthetic_index",
+        "call_id": "call_synthetic_index",
+        "output": "virtual/index/synthetic_001.rs:20:pub fn fixture_return_1() {}\nvirtual/index/synthetic_002.rs:21:pub fn fixture_return_2() {}\nvirtual/index/synthetic_003.rs:22:pub fn fixture_return_3() {}\nvirtual/index/synthetic_004.rs:23:pub fn fixture_return_4() {}\nvirtual/index/synthetic_005.rs:24:pub fn fixture_return_5() {}\nvirtual/index/synthetic_006.rs:25:pub fn fixture_return_6() {}\nvirtual/index/synthetic_007.rs:26:pub fn fixture_return_7() {}\nvirtual/index/synthetic_008.rs:27:pub fn fixture_return_8() {}\nvirtual/index/synthetic_009.rs:28:pub fn fixture_return_9() {}\nvirtual/index/synthetic_010.rs:29:pub fn fixture_return_10() {}\nvirtual/index/synthetic_011.rs:30:pub fn fixture_return_11() {}\nvirtual/index/synthetic_012.rs:31:pub fn fixture_return_12() {}\nvirtual/index/synthetic_013.rs:32:pub fn fixture_return_13() {}\nvirtual/index/synthetic_014.rs:33:pub fn fixture_return_14() {}\nvirtual/index/synthetic_015.rs:34:pub fn fixture_return_15() {}\nvirtual/index/review.rs:71:pub fn lookup_fixture_boundary() {}"
+      }
+    ]
+  ]
+}

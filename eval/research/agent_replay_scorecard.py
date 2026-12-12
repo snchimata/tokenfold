@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture and compare byte-level proxy replay on two public synthetic agent sessions."""
+"""Capture and compare byte-level proxy replay on fixed public agent fixtures."""
 
 import argparse
 import hashlib
@@ -24,6 +24,14 @@ from measure_proxy_compression_cap import find_port
 
 FIXTURES = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "agent-replay"
 CASES = {"claude": "/v1/messages", "codex": "/v1/responses"}
+HOLDOUT_FIXTURES = Path(__file__).resolve().with_name("replay_holdouts")
+HOLDOUT_CASES = {
+    "claude-structured": CASES["claude"],
+    "claude-logs": CASES["claude"],
+    "codex-structured": CASES["codex"],
+    "codex-search": CASES["codex"],
+}
+SUITES = ("recorded", "holdout")
 MAX_BODY = 64 * 1024
 MAX_REPORT = 16 * 1024
 MAX_RESULT = 32 * 1024
@@ -41,10 +49,16 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def load_cases():
+def load_cases(suite="recorded"):
+    if suite == "recorded":
+        fixtures, routes = FIXTURES, CASES
+    elif suite == "holdout":
+        fixtures, routes = HOLDOUT_FIXTURES, HOLDOUT_CASES
+    else:
+        raise ValueError("unknown pinned replay suite")
     cases = []
-    for case, route in CASES.items():
-        source = json.loads((FIXTURES / f"{case}.json").read_bytes())
+    for case, route in routes.items():
+        source = json.loads((fixtures / f"{case}.json").read_bytes())
         envelope = source["envelope"]
         static = wire_json(envelope)[:-1]
         history = envelope[source["history_key"]] = []
@@ -429,9 +443,11 @@ def main():
     cmp = commands.add_parser("compare")
     cmp.add_argument("left", type=Path)
     cmp.add_argument("right", type=Path)
+    for command in (record, cmp):
+        command.add_argument("--suite", choices=SUITES, default="recorded", help="pinned replay fixture suite")
     args = parser.parse_args()
     try:
-        cases = load_cases()
+        cases = load_cases(args.suite)
         report = (capture(args, cases) if args.mode == "capture"
                   else compare(read_report(args.left), read_report(args.right), cases))
         encoded = json.dumps(report, indent=2, allow_nan=False)
