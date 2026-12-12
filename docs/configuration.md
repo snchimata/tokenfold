@@ -698,6 +698,18 @@ another early skip reason applies, such as an encoded forwarding body.
 The control headers are never sent upstream; invalid or repeated mode
 headers on these routes return HTTP 400.
 
+### Local proxy health check
+
+Run `tokenfold-proxy --healthcheck --bind 127.0.0.1:8787` to check a running
+proxy. It uses the effective `bind` setting, probes `/health` over numeric
+loopback only, and exits `0` for a healthy Tokenfold proxy or `1` if the probe
+fails. Wildcard binds are checked through their matching loopback address;
+port `0` is not a probe target. The check has a one-second timeout, ignores
+ambient HTTP proxies, and does not follow redirects or start a second proxy.
+`--healthcheck` is a command-line switch, not a persistent setting. Argument
+parser errors still exit `2` and configuration resolution errors still exit `5`.
+An unusable effective probe address counts as a failed probe (`1`).
+
 ### Proxy workers and upstream connection pool
 
 The proxy defaults to twice the available CPU count, with 4–16 workers, to

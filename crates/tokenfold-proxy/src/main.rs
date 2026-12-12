@@ -14,6 +14,7 @@ use tokenfold_adapters::observation::ObservationPolicy;
 use tokenfold_adapters::session::SessionLedger;
 
 use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -26,7 +27,8 @@ use tokenfold_core::config::proxy::{
 };
 use tokenfold_core::config::{AnalyticsSettings, CompressorControls, RetrievalRetention};
 use tokenfold_core::proxy_registry::{
-    LAUNCH_CODEX_API_ENV, LAUNCH_REUSE_CONTRACT, ProxyIdentity, ProxyRegistration, ProxyRun,
+    LAUNCH_CODEX_API_ENV, LAUNCH_REUSE_CONTRACT, MAX_RECORD_BYTES, ProxyIdentity,
+    ProxyRegistration, ProxyRun,
 };
 use tokenfold_core::retrieval_store::RetrievalStore;
 
@@ -51,6 +53,48 @@ fn request_shutdown(stopping: &AtomicBool, grace: Duration) {
     }
 }
 
+fn healthcheck_address(bind: &str) -> Option<SocketAddr> {
+    let bind: SocketAddr = bind.parse().ok()?;
+    let ip = match bind.ip().to_canonical() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip if ip.is_loopback() => ip,
+        _ => return None,
+    };
+    (bind.port() != 0).then(|| SocketAddr::new(ip, bind.port()))
+}
+
+fn probe_health(bind: &str) -> Option<()> {
+    #[derive(serde::Deserialize)]
+    struct Health<'a> {
+        status: &'a str,
+        service: &'a str,
+    }
+
+    let addr = healthcheck_address(bind)?;
+    let local: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(1)))
+        .max_redirects(0)
+        .build()
+        .into();
+    let mut response = local.get(format!("http://{addr}/health")).call().ok()?;
+    if response.status() != 200 {
+        return None;
+    }
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_RECORD_BYTES + 1)
+        .read_to_vec()
+        .ok()?;
+    if body.len() as u64 > MAX_RECORD_BYTES {
+        return None;
+    }
+    let health: Health<'_> = serde_json::from_slice(&body).ok()?;
+    (health.status == "ok" && health.service == "tokenfold-proxy").then_some(())
+}
+
 fn main() {
     let ResolvedProxyArgs {
         args: cli,
@@ -60,6 +104,13 @@ fn main() {
         ..
     } = resolve_proxy_args(std::env::args_os().collect())
         .unwrap_or_else(|error| invalid_proxy_args(error));
+    if cli.healthcheck {
+        if probe_health(&cli.bind).is_none() {
+            eprintln!("error: local Tokenfold proxy health check failed");
+            std::process::exit(1);
+        }
+        return;
+    }
     for (allow, disable, source) in [
         (cli.compressors.as_slice(), &[][..], sources["compressors"]),
         (&[][..], cli.disable.as_slice(), sources["disable"]),
@@ -428,4 +479,25 @@ fn main() {
     let _maintenance = config.analytics.start_maintenance();
     server::run(&config, &http_server, &stopping);
     drop(registration);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::healthcheck_address;
+
+    #[test]
+    fn proxy_healthcheck_addresses_are_numeric_loopback_only() {
+        for (bind, destination) in [
+            ("0.0.0.0:8787", "127.0.0.1:8787"),
+            ("[::]:8787", "[::1]:8787"),
+        ] {
+            assert_eq!(
+                healthcheck_address(bind),
+                Some(destination.parse().unwrap())
+            );
+        }
+        for bind in ["127.0.0.1:0", "203.0.113.1:8787", "localhost:8787"] {
+            assert_eq!(healthcheck_address(bind), None);
+        }
+    }
 }

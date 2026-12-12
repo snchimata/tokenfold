@@ -28,6 +28,9 @@ pub struct ProxyArgs {
     /// Read settings from this host-managed config file.
     #[arg(long)]
     pub config: Option<PathBuf>,
+    /// Probe the local proxy's /health and exit 0 when healthy or 1 otherwise.
+    #[arg(long, conflicts_with = "launch_stdio")]
+    pub healthcheck: bool,
     /// Explicit data representation for the compression route and opted-in observations.
     #[arg(long, default_value = "json")]
     pub representation: Representation,
@@ -491,7 +494,10 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
     for arg in schema.get_arguments() {
         let id = arg.get_id().as_str();
         let Some(long) = arg.get_long() else { continue };
-        if matches!(id, "config" | "help" | "version" | "launch_stdio") {
+        if matches!(
+            id,
+            "config" | "help" | "version" | "launch_stdio" | "healthcheck"
+        ) {
             continue;
         }
         let alias = retrieval_alias(id);

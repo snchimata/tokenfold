@@ -2912,6 +2912,143 @@ fn livez_and_health_respond_ok() {
     assert_eq!(details["version"], env!("CARGO_PKG_VERSION"));
 }
 
+fn proxy_healthcheck_command(scratch: &Path) -> Command {
+    let mut cmd = Command::new(bin());
+    cmd.arg("--healthcheck")
+        .current_dir(scratch)
+        .env("TOKENFOLD_CONFIG_DIR", scratch)
+        .env("TOKENFOLD_DATA_DIR", scratch.join("state"))
+        .env_remove("TOKENFOLD_CONFIG")
+        .env_remove("TOKENFOLD_PROXY_CONFIG")
+        .env_remove("TOKENFOLD_PROXY_UPSTREAM");
+    cmd
+}
+
+#[test]
+fn proxy_healthcheck_checks_locally_without_starting_proxy_state() {
+    let scratch = unique_temp_path("healthcheck_local");
+    std::fs::create_dir(&scratch).unwrap();
+    let proxy = ProxyProcess::start("https://example.invalid", &[]);
+    let port = proxy.addr.parse::<std::net::SocketAddr>().unwrap().port();
+    let gateway = TcpListener::bind("127.0.0.1:0").unwrap();
+    gateway.set_nonblocking(true).unwrap();
+    let fake_proxy = format!("http://{}", gateway.local_addr().unwrap());
+
+    let healthy = proxy_healthcheck_command(&scratch)
+        .env("TOKENFOLD_PROXY_BIND", &proxy.addr)
+        .env("HTTP_PROXY", &fake_proxy)
+        .env("http_proxy", &fake_proxy)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .output()
+        .unwrap();
+    assert_eq!(healthy.status.code(), Some(0), "{healthy:?}");
+    assert!(healthy.stdout.is_empty());
+    assert_eq!(
+        gateway.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    let config = scratch.join("proxy.toml");
+    std::fs::write(&config, format!("[proxy]\nbind = {:?}\n", proxy.addr)).unwrap();
+    let configured = proxy_healthcheck_command(&scratch)
+        .arg("--config")
+        .arg(&config)
+        .env_remove("TOKENFOLD_PROXY_BIND")
+        .output()
+        .unwrap();
+    assert_eq!(configured.status.code(), Some(0), "{configured:?}");
+    let inherited = proxy_healthcheck_command(&scratch)
+        .arg("--config")
+        .arg(&config)
+        .env("TOKENFOLD_PROXY_BIND", "127.0.0.1:0")
+        .output()
+        .unwrap();
+    assert_eq!(inherited.status.code(), Some(1), "{inherited:?}");
+
+    let wildcard = proxy_healthcheck_command(&scratch)
+        .arg("--config")
+        .arg(&config)
+        .env("TOKENFOLD_PROXY_BIND", "127.0.0.1:0")
+        .args(["--bind", &format!("0.0.0.0:{port}")])
+        .output()
+        .unwrap();
+    assert_eq!(wildcard.status.code(), Some(0), "{wildcard:?}");
+
+    drop(proxy);
+    let stopped = proxy_healthcheck_command(&scratch)
+        .args(["--bind", &format!("127.0.0.1:{port}")])
+        .output()
+        .unwrap();
+    assert_eq!(stopped.status.code(), Some(1), "{stopped:?}");
+    assert!(stopped.stdout.is_empty());
+    assert!(!scratch.join("state").exists());
+    std::fs::remove_file(config).unwrap();
+    std::fs::remove_dir(scratch).unwrap();
+}
+
+#[test]
+fn proxy_healthcheck_retains_configuration_error_exit() {
+    let scratch = unique_temp_path("healthcheck_config_error");
+    std::fs::create_dir(&scratch).unwrap();
+    let config = scratch.join("invalid.toml");
+    std::fs::write(&config, "[proxy]\nbind = [\n").unwrap();
+    let output = proxy_healthcheck_command(&scratch)
+        .arg("--config")
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("parse trusted proxy config"));
+    assert!(!scratch.join("state").exists());
+    std::fs::remove_file(config).unwrap();
+    std::fs::remove_dir(scratch).unwrap();
+}
+
+#[test]
+fn proxy_healthcheck_refuses_non_identity_oversized_and_redirect_responses() {
+    let scratch = unique_temp_path("healthcheck_refusals");
+    std::fs::create_dir(&scratch).unwrap();
+    let redirect_target = TcpListener::bind("127.0.0.1:0").unwrap();
+    redirect_target.set_nonblocking(true).unwrap();
+    let mut oversized = r#"{"status":"ok","service":"tokenfold-proxy"}"#.to_owned();
+    oversized.push_str(&" ".repeat(4096));
+
+    for (status, body) in [(200, r#"{"status":"ok"}"#), (200, &oversized), (302, "")] {
+        let peer = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let bind = peer.server_addr().to_string();
+        let body = body.to_owned();
+        let location = format!("http://{}/health", redirect_target.local_addr().unwrap());
+        let serving = thread::spawn(move || {
+            let Some(request) = peer.recv_timeout(Duration::from_secs(3)).unwrap() else {
+                return false;
+            };
+            assert_eq!(request.url(), "/health");
+            let mut response = Response::from_string(body).with_status_code(status);
+            if status == 302 {
+                response.add_header(Header::from_bytes("Location", location.as_bytes()).unwrap());
+            }
+            // The bounded client may already have closed on the oversized response.
+            let _ = request.respond(response);
+            true
+        });
+        let output = proxy_healthcheck_command(&scratch)
+            .args(["--bind", &bind])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{status} {output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(serving.join().unwrap());
+    }
+    assert_eq!(
+        redirect_target.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(!scratch.join("state").exists());
+    std::fs::remove_dir(scratch).unwrap();
+}
+
 fn host_feature_digest(proxy: &ProxyProcess) -> String {
     let get = |path| {
         let response = ureq::get(proxy.url(path)).call().unwrap();
