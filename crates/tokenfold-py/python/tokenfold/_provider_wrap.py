@@ -73,7 +73,7 @@ class _Projection:
         self.spend(len(obj) + 2)
         return [project(item) if type(item) is dict else None for item in obj]
 
-    def text_parts(self, value, kind, user=False):
+    def text_parts(self, value, kind, user=False, *, chat_tool=False):
         def text(value):
             # Intent gates need only a bounded text prefix, never an audio/file payload.
             return self.scalar(value[:4096] if user and type(value) is str else value)
@@ -85,6 +85,9 @@ class _Projection:
             out = self.fields(part, "type")
             if out.get("type") == kind and "text" in part:
                 out["text"] = text(part["text"])
+            if chat_tool and "prompt_cache_breakpoint" in part:
+                # Native selection protects any breakpoint, regardless of its private value.
+                out["prompt_cache_breakpoint"] = None
             return out
 
         return self.sequence(value, project)
@@ -92,7 +95,7 @@ class _Projection:
     def chat(self, message):
         out = self.fields(message, "role", "tool_call_id")
         if out.get("role") == "tool":
-            out["content"] = self.scalar(message.get("content"))
+            out["content"] = self.text_parts(message.get("content"), "text", chat_tool=True)
         if out.get("role") == "user":
             out["content"] = self.text_parts(message.get("content"), "text", user=True)
         if out.get("role") == "assistant" and type(message.get("audio")) is dict:

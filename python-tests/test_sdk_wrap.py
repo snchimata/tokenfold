@@ -167,6 +167,48 @@ class TestProviderWrappers(unittest.TestCase):
         self.assertEqual(source.chat.completions.create(**args)["messages"][2]["content"], ORIGINAL)
         self.assertEqual(tf.stats().calls, 1)
 
+    def test_chat_tool_text_parts_patch_only_eligible_text(self):
+        for container in (list, tuple):
+            with self.subTest(container=container):
+                source, receipts = SyncChat(), []
+                vendor = object()
+                changed = {"type": "text", "text": ORIGINAL, "vendor": vendor}
+                unchanged = {"type": "text", "text": "Keep this note.", "vendor": object()}
+                args = chat_args(container((changed, unchanged)))
+                args["tools"] = [{"type": "function", "function": {"name": "lookup"}}]
+                with Tokenfold(policy={"deadline_ms": 3000}) as tf:
+                    wrapped = tf.wrap(source, on_receipt=receipts.append)
+                    sent = wrapped.chat.completions.create(**args)
+
+                parts = sent["messages"][2]["content"]
+                self.assertIs(type(parts), container)
+                self.assertEqual(parts[0]["text"], PATCHED)
+                self.assertIs(parts[0]["vendor"], vendor)
+                self.assertIs(parts[1], unchanged)
+                self.assertEqual(changed["text"], ORIGINAL)
+                self.assertIs(sent["messages"][0], args["messages"][0])
+                self.assertIs(sent["messages"][1], args["messages"][1])
+                self.assertIs(sent["tools"], args["tools"])
+                self.assertEqual(len(source.sent), 1)
+                receipt, = receipts
+                unit, = receipt["units"]
+                self.assertEqual(unit["path"], "/messages/2/content/0/text")
+
+    def test_chat_unsupported_tool_text_parts_keep_the_entire_result_inline(self):
+        for part in (
+            {"type": "text", "text": "cached", "prompt_cache_breakpoint": object()},
+            {"type": "text", "text": "cached", "prompt_cache_breakpoint": None},
+            {"type": "input_audio", "text": "not text content", "input_audio": object()},
+            {"type": "text", "text": False},
+        ):
+            with self.subTest(part=part):
+                source = SyncChat()
+                args = chat_args([{"type": "text", "text": ORIGINAL}, part])
+                with Tokenfold(policy={"deadline_ms": 3000}) as tf:
+                    sent = tf.wrap(source).chat.completions.create(**args)
+                self.assertIs(sent["messages"], args["messages"])
+                self.assertEqual(len(source.sent), 1)
+
     def test_responses_custom_tool_output_patches_only_text(self):
         source = SyncResponses()
         custom = {"type": "custom_tool_call", "id": "ctc_keep", "call_id": "custom-one",
