@@ -5,7 +5,24 @@ use std::time::Duration;
 
 fn main() {
     let args: Vec<_> = env::args().skip(1).collect();
-    if args.iter().any(|arg| arg == "--launch-stdio") {
+    let proxy = args.iter().any(|arg| arg == "--launch-stdio");
+    let quiet = env::var("TOKENFOLD_TEST_QUIET_ENV").as_deref() == Ok("1");
+    for (name, value) in [
+        ("NO_COLOR", "1"),
+        ("PAGER", "cat"),
+        ("GIT_PAGER", "cat"),
+        ("CARGO_TERM_PROGRESS_WHEN", "never"),
+        ("NPM_CONFIG_PROGRESS", "false"),
+        ("PIP_PROGRESS_BAR", "off"),
+    ] {
+        let expected = match (proxy, quiet, name) {
+            (true, true, "PAGER") => Some("parent fixture pager"),
+            (false, true, _) => Some(value),
+            _ => None,
+        };
+        assert_eq!(env::var(name).ok().as_deref(), expected, "{name}");
+    }
+    if proxy {
         let arg = |key| args.iter().position(|arg| arg == key).unwrap() + 1;
         assert_eq!(args[arg("--client-usage")], "uncompressed");
         let listener = TcpListener::bind(&args[arg("--bind")]).unwrap();

@@ -210,6 +210,11 @@ custom provider or a ChatGPT sign-in route. Put `exec` or `e` immediately after
 Tokenfold's `--` to preview the matching subcommand overrides. Use Codex's own
 `--` before a literal prompt that resembles a CLI option.
 
+Add `--quiet-env` before `--` to set `NO_COLOR=1`, `PAGER=cat`, `GIT_PAGER=cat`,
+`CARGO_TERM_PROGRESS_WHEN=never`, `NPM_CONFIG_PROGRESS=false`, and `PIP_PROGRESS_BAR=off`
+only for the launched agent and its children. `--dry-run` shows those overrides;
+without the flag, the agent inherits these variables as usual.
+
 Codex live launch requires the native Codex CLI **0.147.0** on `PATH`, an
 explicit `CODEX_API_KEY`, and no `CODEX_ACCESS_TOKEN`. Interactive use requires
 a terminal and an existing native Codex API-key login with the same key.

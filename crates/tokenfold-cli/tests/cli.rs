@@ -60,6 +60,55 @@ fn launch_lists_routes_without_discovering_agents_or_config() {
     assert!(!root.exists());
 }
 
+const QUIET_ENV_EXPECTED: [(&str, &str); 6] = [
+    ("NO_COLOR", "1"),
+    ("PAGER", "cat"),
+    ("GIT_PAGER", "cat"),
+    ("CARGO_TERM_PROGRESS_WHEN", "never"),
+    ("NPM_CONFIG_PROGRESS", "false"),
+    ("PIP_PROGRESS_BAR", "off"),
+];
+
+#[test]
+fn launch_quiet_env_previews_exact_child_values_for_both_routes() {
+    let root = unique_temp_dir("launch_quiet_preview");
+    for agent in ["claude", "codex"] {
+        let mut command = Command::new(bin());
+        command
+            .args(["launch", agent, "--dry-run"])
+            .env("PATH", root.join("no-binaries"))
+            .env("PAGER", "private parent pager")
+            .env("TOKENFOLD_DATA_DIR", root.join("data"))
+            .env_remove("TOKENFOLD_PORT");
+        let default = command.output().unwrap();
+        assert!(default.status.success(), "{agent}: {default:?}");
+        let default: serde_json::Value = serde_json::from_slice(&default.stdout).unwrap();
+        assert!(
+            QUIET_ENV_EXPECTED
+                .iter()
+                .all(|(name, _)| default["env"].get(name).is_none())
+        );
+        let mut expected = default["env"].clone();
+        for (name, value) in QUIET_ENV_EXPECTED {
+            expected[name] = serde_json::json!(value);
+        }
+        let quiet = command.arg("--quiet-env").output().unwrap();
+        assert!(quiet.status.success(), "{agent}: {quiet:?}");
+        let quiet: serde_json::Value = serde_json::from_slice(&quiet.stdout).unwrap();
+        assert_eq!(quiet["env"], expected, "{agent}");
+        assert_eq!(quiet["argv"], default["argv"], "{agent}");
+        assert_eq!(quiet["files"], serde_json::json!([]));
+    }
+    let list = Command::new(bin())
+        .args(["launch", "--list", "--quiet-env"])
+        .output()
+        .unwrap();
+    assert_eq!(list.status.code(), Some(2));
+    assert!(list.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&list.stderr).contains("cannot be used with"));
+    assert!(!root.exists());
+}
+
 #[test]
 fn launch_claude_previews_managed_args_without_echoing_child_args_or_secrets() {
     let root = unique_temp_dir("launch_claude");
@@ -473,11 +522,23 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
     std::fs::copy(&agent, &proxy).unwrap();
     let ended = root.join("proxy-exited");
 
-    let run = |version: &str, port: u16, stateless: bool, config: Option<&std::path::Path>| {
+    let run_quiet = |version: &str,
+                     port: u16,
+                     stateless: bool,
+                     config: Option<&std::path::Path>,
+                     quiet: bool| {
         let mut command = Command::new(&launcher);
         command.args(["launch", "claude"]);
         if stateless {
             command.arg("--stateless");
+        }
+        for (name, _) in QUIET_ENV_EXPECTED {
+            command.env_remove(name);
+        }
+        if quiet {
+            command
+                .arg("--quiet-env")
+                .env("PAGER", "parent fixture pager");
         }
         if let Some(config) = config {
             command.arg("--config").arg(config);
@@ -525,6 +586,7 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
             .env_remove("HTTP_PROXY")
             .env_remove("http_proxy")
             .env("TOKENFOLD_TEST_PROXY_VERSION", version)
+            .env("TOKENFOLD_TEST_QUIET_ENV", if quiet { "1" } else { "0" })
             .env("TOKENFOLD_TEST_PROXY_EXITED", &ended)
             .env(
                 "TOKENFOLD_TEST_PROXY_FINGERPRINT",
@@ -535,14 +597,24 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
             .output()
             .unwrap()
     };
-    let success = run(env!("CARGO_PKG_VERSION"), 0, true, None);
-    assert_eq!(success.status.code(), Some(47), "{success:?}");
-    let text = String::from_utf8(success.stdout).unwrap();
-    let addr = text.trim().strip_prefix("agent reached ").unwrap();
-    assert!(addr.starts_with("127.0.0.1:"));
-    assert!(std::net::TcpStream::connect(addr).is_err());
-    assert_eq!(std::fs::read(&ended).unwrap(), b"closed");
-    std::fs::remove_file(&ended).unwrap();
+    for quiet in [false, true] {
+        let success = run_quiet(env!("CARGO_PKG_VERSION"), 0, true, None, quiet);
+        assert_eq!(
+            success.status.code(),
+            Some(47),
+            "quiet={quiet}: {success:?}"
+        );
+        let text = String::from_utf8(success.stdout).unwrap();
+        let addr = text.trim().strip_prefix("agent reached ").unwrap();
+        assert!(addr.starts_with("127.0.0.1:"));
+        assert!(std::net::TcpStream::connect(addr).is_err());
+        assert_eq!(std::fs::read(&ended).unwrap(), b"closed");
+        std::fs::remove_file(&ended).unwrap();
+    }
+
+    let run = |version: &str, port, stateless, config: Option<&std::path::Path>| {
+        run_quiet(version, port, stateless, config, false)
+    };
 
     let mismatch = run("wrong-version", 0, true, None);
     assert_eq!(mismatch.status.code(), Some(6), "{mismatch:?}");

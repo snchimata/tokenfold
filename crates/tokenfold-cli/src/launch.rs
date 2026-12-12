@@ -12,6 +12,14 @@ use tokenfold_core::transforms::redaction::contains_secret;
 
 const CLAUDE_CLIENT_USAGE: &str = "uncompressed";
 const CODEX_VERSION: &str = "0.147.0";
+const QUIET_ENV: [(&str, &str); 6] = [
+    ("NO_COLOR", "1"),
+    ("PAGER", "cat"),
+    ("GIT_PAGER", "cat"),
+    ("CARGO_TERM_PROGRESS_WHEN", "never"),
+    ("NPM_CONFIG_PROGRESS", "false"),
+    ("PIP_PROGRESS_BAR", "off"),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -55,11 +63,14 @@ pub(crate) struct LaunchArgs {
     #[arg(value_enum, required_unless_present = "list")]
     agent: Option<Agent>,
     /// List known routing targets without inspecting installed agents or configuration.
-    #[arg(long, conflicts_with_all = ["agent", "dry_run", "one_million", "model", "tool_search", "upstream", "stateless", "forwarded"])]
+    #[arg(long, conflicts_with_all = ["agent", "dry_run", "one_million", "model", "tool_search", "upstream", "stateless", "quiet_env", "forwarded"])]
     list: bool,
     /// Show managed routing without starting a process or changing files.
     #[arg(long)]
     dry_run: bool,
+    /// Suppress supported color, paging, and progress output in the agent's environment.
+    #[arg(long)]
+    quiet_env: bool,
     /// Request Claude Code's 1M context model variant (Sonnet by default).
     #[arg(long = "1m")]
     one_million: bool,
@@ -99,6 +110,9 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
     let target = *TARGETS.iter().find(|target| target.agent == agent).unwrap();
     let upstream = runtime::upstream(args.upstream.as_deref().unwrap_or(target.upstream))?;
     let mut env = BTreeMap::new();
+    if args.quiet_env {
+        env.extend(QUIET_ENV.map(|(name, value)| (name, value.to_owned())));
+    }
     let mut argv = Vec::new();
     let port = port()?;
     let stateless = args.stateless || agent == Agent::Codex;
@@ -155,6 +169,7 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
                 ));
             }
             let mut child = runtime::codex_command(exec.is_none())?;
+            child.envs(env);
             let terminal = exec
                 .is_none()
                 .then(terminal::TerminalState::capture)
