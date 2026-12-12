@@ -72,6 +72,12 @@ already built. The optional test checks archive integrity before installing it
 offline and supplies a fake transport. No API key is needed. The default suite
 does not need or fetch this archive.
 
+For the official Anthropic client, set `TOKENFOLD_TEST_ANTHROPIC=1` after
+the archives pinned by the [test-only lockfile](packages/tokenfold/test/fixtures/official-anthropic/package-lock.json)
+are present in the local npm cache. The packed test uses those exact cached
+versions with injected transport. It refuses a missing archive instead of
+accessing a registry.
+
 ## Cutting a release
 
 Release commits go through a PR like everything else.

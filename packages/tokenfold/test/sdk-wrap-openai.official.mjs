@@ -1,32 +1,10 @@
 // Runs only from the fresh packed install when the official tarball is supplied.
-import net from 'node:net';
-import { syncBuiltinESMExports } from 'node:module';
-import dns from 'node:dns';
-import http from 'node:http';
-import https from 'node:https';
-import http2 from 'node:http2';
-import tls from 'node:tls';
-import dgram from 'node:dgram';
-
-let attempts = 0;
-const blocked = () => {
-  attempts++;
-  throw Error('unexpected network entry point in injected SDK fixture');
-};
-globalThis.fetch = blocked;
-net.Socket.prototype.connect = blocked;
-net.connect = net.createConnection = tls.connect = http2.connect = dgram.createSocket = blocked;
-http.request = http.get = https.request = https.get = blocked;
-dns.lookup = dns.resolve = dns.promises.lookup = dns.promises.resolve = blocked;
-syncBuiltinESMExports();
-const unexpectedNetworkAttempts = () => attempts;
-
+import './official-sdk-egress.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import test, { after } from 'node:test';
+import test from 'node:test';
 const [{ default: OpenAI }, { Tokenfold, prepare, wrap }] = await Promise.all([import('openai'), import('tokenfold')]);
 assert.equal(JSON.parse(readFileSync(new URL('./node_modules/openai/package.json', import.meta.url), 'utf8')).version, '7.74.0');
-after(() => assert.equal(unexpectedNetworkAttempts(), 0));
 await prepare('prewarm', { model: 'gpt-4o' });
 
 const key = 'synthetic-a46-fixture-do-not-use';

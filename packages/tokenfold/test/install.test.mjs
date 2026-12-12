@@ -27,6 +27,24 @@ function officialOpenAIArtifact(path) {
     return bytes;
   } finally { closeSync(file); }
 }
+
+function runOfficialSDK(directory, install, provider, pin, cases) {
+  const named=`sdk-wrap-${provider}.official.mjs`;
+  for (const file of [named,'official-sdk-egress.mjs']) {
+    copyFileSync(join(facade,'test',file),join(directory,file));
+  }
+  const env={PATH:'',HOME:directory,USERPROFILE:directory,TMPDIR:directory,TEMP:directory,TMP:directory,
+    TOKENFOLD_DATA_DIR:join(directory,'data'),TOKENFOLD_CONFIG_DIR:join(directory,'config'),TOKENFOLD_SDK_OFF:'0'};
+  if (process.env.SystemRoot) env.SystemRoot=process.env.SystemRoot;
+  const output=execFileSync(process.execPath,['--test-reporter=tap','--permission',`--allow-fs-read=${install}`,'--allow-addons',named],{
+    cwd:directory,env,encoding:'utf8',timeout:15_000,
+  });
+  assert.match(output,new RegExp(`^# tests ${cases}$`,'m'));
+  assert.match(output,new RegExp(`^# pass ${cases}$`,'m'));
+  assert.match(output,/^# fail 0$/m);
+  console.log(`installed official ${pin}: ${cases} injected transport cases passed`);
+}
+
 test('native manifests are synchronized, select the correct Linux libc and never compile on install',()=>{
   const pkg=JSON.parse(readFileSync(join(facade,'package.json')));
   for(const platform of ['darwin-x64','darwin-arm64','linux-x64','linux-arm64','linux-x64-musl','linux-arm64-musl','win32-x64']){
@@ -45,6 +63,8 @@ test('native manifests are synchronized, select the correct Linux libc and never
 });
 test('fresh packed install outside checkout: public SDK, CLI launcher, missing addon and installed types', {timeout:120000},()=>{
   const openai=officialOpenAIArtifact(process.env.TOKENFOLD_TEST_OPENAI_TARBALL);
+  const anthropic=process.env.TOKENFOLD_TEST_ANTHROPIC;
+  assert.ok(anthropic===undefined || anthropic==='1', 'TOKENFOLD_TEST_ANTHROPIC must be unset or 1');
   const temp=mkdtempSync(join(tmpdir(),'tokenfold-native-install-'));
   try {
     const npm=process.env.npm_execpath ?? join(dirname(process.execPath),'node_modules/npm/bin/npm-cli.js');
@@ -69,19 +89,15 @@ test('fresh packed install outside checkout: public SDK, CLI launcher, missing a
       archives.push(tarball);
     }
     call(['install','--offline','--no-audit','--no-fund','--omit=optional',...(openai ? ['--ignore-scripts'] : []),...archives],install);
-    if (openai) {
-      const named='sdk-wrap-openai.official.mjs';
-      copyFileSync(join(facade,'test',named),join(install,named));
-      const env={PATH:'',HOME:install,USERPROFILE:install,TMPDIR:install,TEMP:install,TMP:install,
-        TOKENFOLD_DATA_DIR:join(install,'data'),TOKENFOLD_CONFIG_DIR:join(install,'config'),TOKENFOLD_SDK_OFF:'0'};
-      if (process.env.SystemRoot) env.SystemRoot=process.env.SystemRoot;
-      const output=execFileSync(process.execPath,['--test-reporter=tap','--permission',`--allow-fs-read=${install}`,'--allow-addons',named],{
-        cwd:install,env,encoding:'utf8',timeout:15_000,
-      });
-      assert.match(output,/^# tests 7$/m);
-      assert.match(output,/^# pass 7$/m);
-      assert.match(output,/^# fail 0$/m);
-      console.log('installed official openai@7.74.0: 7 injected transport cases passed');
+    if (openai) runOfficialSDK(install,install,'openai','openai@7.74.0',7);
+    if (anthropic) {
+      const directory=join(install,'official-anthropic');
+      mkdirSync(directory);
+      for (const file of ['package.json','package-lock.json']) {
+        copyFileSync(join(facade,'test/fixtures/official-anthropic',file),join(directory,file));
+      }
+      call(['ci','--offline','--ignore-scripts','--no-audit','--no-fund','--omit=optional'],directory);
+      runOfficialSDK(directory,install,'anthropic','@anthropic-ai/sdk@0.100.1',3);
     }
     const script=join(install,'smoke.mjs');
     writeFileSync(join(install,'tokenfold.toml'),'[compression]\nformat = "text"\n');
