@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -51,6 +52,26 @@ class SyncResponses(SyncChat):
 
 
 class TestWrapperShapes(unittest.TestCase):
+    def test_throwing_diagnostic_handler_does_not_prevent_wrapped_send(self):
+        class BrokenHandler(logging.Handler):
+            def emit(self, record):
+                seen.append(record.getMessage())
+                raise RuntimeError("private logger failure")
+
+        logger = logging.getLogger("tokenfold")
+        self.addCleanup(logger.setLevel, logger.level)
+        logger.setLevel(logging.DEBUG)
+        source, seen, receipts = SyncChat(), [], []
+        args = chat_args("private tool result")
+        with (Tokenfold() as tf, patch.dict("os.environ", {"TOKENFOLD_SDK_OFF": "1"}),
+              patch.object(logger, "propagate", False), patch.object(logger, "handlers", [BrokenHandler()])):
+            sent = tf.wrap(source, on_receipt=receipts.append).chat.completions.create(**args)
+        self.assertIs(sent["messages"], args["messages"])
+        self.assertEqual(len(source.sent), 1)
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(receipts[0]["bypass"]["reason"], "env_off")
+        self.assertEqual(seen, ["SDK preparation skipped: env_off"])
+
     def test_projection_and_patch_use_exact_types_without_host_comparison(self):
         seen = []
 
@@ -324,7 +345,8 @@ class TestProviderWrappers(unittest.TestCase):
                     return native.prepare_wrapper_json(wire)
 
             tf._client = Spy()
-            sent = tf.wrap(source, on_receipt=receipts.append).chat.completions.create(**args)
+            with self.assertLogs("tokenfold", "DEBUG") as logs:
+                sent = tf.wrap(source, on_receipt=receipts.append).chat.completions.create(**args)
             stats = tf.stats()
 
         self.assertEqual(len(source.sent), 1)
@@ -343,6 +365,7 @@ class TestProviderWrappers(unittest.TestCase):
         diagnostics = wire + json.dumps(receipt, default=dict)
         self.assertNotIn(str(opaque), diagnostics)
         self.assertNotIn(raw_bytes.decode(), diagnostics)
+        self.assertEqual(logs.output, ["DEBUG:tokenfold:SDK preparation skipped: not_json"])
         self.assertEqual(receipt["sdk_accounting"]["counter_id"], "tokenfold:wrapper-skeleton")
         self.assertEqual([unit["path"] for unit in receipt["units"]], ["/messages/5/content"])
         self.assertEqual([item for item in receipt["warnings"] if "not_json" in item["message"]], [{

@@ -6,7 +6,7 @@ from inspect import getattr_static, iscoroutinefunction, unwrap
 import json
 from os import getenv
 
-from ._sdk import InputError, _opaque_tool_atom, _reply, _wire, retrieve_tool
+from ._sdk import InputError, _log_preparation_skips, _opaque_tool_atom, _reply, _wire, retrieve_tool
 
 
 _INLINE_BYTES = 32 * 1024
@@ -255,9 +255,13 @@ def _method(method, protocol, options, native, skip, notify, template):
 
     def bypass(kwargs, reason):
         skip(reason)
-        return kwargs, reason
+        return kwargs, reason, None, None
 
-    def deliver(receipt):
+    def deliver(receipt, reason, extra):
+        if type(receipt) is str:
+            _log_preparation_skips(receipt)
+        else:
+            _log_preparation_skips(reason, receipt, extra)
         if notify is not None:
             if isinstance(receipt, str):
                 reason = receipt
@@ -283,7 +287,7 @@ def _method(method, protocol, options, native, skip, notify, template):
             patches = reply["patches"]
             # Native preparation can release the GIL; a sibling may no longer be eligible.
             if patches and _Projection(cap, retrieve_schema).request(protocol, kwargs) != baseline:
-                return kwargs, "preparation_failed"
+                return kwargs, "preparation_failed", None, None
             prepared = _apply(kwargs, baseline, patches, cap)
             receipt = reply["receipt"]
             if projection.omitted_non_json:
@@ -292,9 +296,9 @@ def _method(method, protocol, options, native, skip, notify, template):
                     "message": "Omitted non-JSON tool text from the wrapper projection (not_json).",
                 })
                 skip("not_json", bypass=False)
-            return prepared, receipt
+            return prepared, receipt, reply.get("reason"), "not_json" if projection.omitted_non_json else None
         except Exception:
-            return kwargs, "preparation_failed"
+            return kwargs, "preparation_failed", None, None
 
     def inline(args, kwargs):
         if getenv("TOKENFOLD_SDK_OFF") == "1":
@@ -305,19 +309,19 @@ def _method(method, protocol, options, native, skip, notify, template):
         @wraps(method)
         async def call(*args, **kwargs):
             try:
-                prepared, receipt = inline(args, kwargs)
+                prepared, receipt, reason, extra = inline(args, kwargs)
             except _InlineCap:
-                prepared, receipt = await to_thread(prepare, kwargs, None)
-            deliver(receipt)
+                prepared, receipt, reason, extra = await to_thread(prepare, kwargs, None)
+            deliver(receipt, reason, extra)
             return await method(*args, **prepared)
     else:
         @wraps(method)
         def call(*args, **kwargs):
             try:
-                prepared, receipt = inline(args, kwargs)
+                prepared, receipt, reason, extra = inline(args, kwargs)
             except _InlineCap:
-                prepared, receipt = bypass(kwargs, "inline_cap")
-            deliver(receipt)
+                prepared, receipt, reason, extra = bypass(kwargs, "inline_cap")
+            deliver(receipt, reason, extra)
             return method(*args, **prepared)
     return call
 

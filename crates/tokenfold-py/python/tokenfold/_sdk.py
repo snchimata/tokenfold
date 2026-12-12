@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from inspect import iscoroutine, iscoroutinefunction
 import json
-from logging import getLogger
+from logging import DEBUG, getLogger
 from math import isfinite
 from os import PathLike, fspath
 from threading import Lock
@@ -26,7 +26,38 @@ Protocol = Literal["openai_chat", "openai_responses", "anthropic_messages"]
 RETRIEVE_TOOL_NAME = "tokenfold_retrieve"
 T = TypeVar("T")
 ReceiptHook = Callable[[Mapping[str, object]], None]
-_logger = getLogger(__name__)
+_logger = getLogger("tokenfold")
+
+# Only terminal SDK reason codes are safe to publish, never receipt messages or paths.
+_DIAGNOSTIC_SKIPS = frozenset({
+    "already_compact", "analysis_intent", "candidate_reverted", "count_unavailable",
+    "counter_growth", "counter_unverified", "deadline", "env_off", "invalid_json",
+    "model_limits_unknown", "no_eligible_result", "no_retrieve_tool", "no_supported_units",
+    "no_verified_savings", "not_json", "output_reserve_exhausted", "passthrough",
+    "protected_rows", "recent_turn", "restore_limit", "retrieval_probe_unavailable",
+    "retrieval_replay", "retrieve_loop_guard", "retrieve_tool_overhead", "secret_detected",
+    "store_unavailable", "stored_original", "target_already_met", "unchanged", "unit_rejected",
+    "unsafe_number", "unsupported_protocol", "workflow_tag",
+    "inline_cap", "preparation_failed", "unsupported_shape",  # Python wrapper only.
+})
+
+
+def _log_preparation_skips(reason, receipt=None, extra=None):
+    try:
+        if not _logger.isEnabledFor(DEBUG):
+            return
+        reasons = [reason]
+        if receipt is not None:
+            reasons.append((receipt.get("bypass") or {}).get("reason"))
+            reasons.extend(unit.get("skip_reason") for unit in receipt.get("units", ()))
+        reasons.append(extra)
+    except (Exception, CancelledError):
+        return
+    for code in dict.fromkeys(r for r in reasons if type(r) is str and r in _DIAGNOSTIC_SKIPS):
+        try:
+            _logger.debug("SDK preparation skipped: %s", code)
+        except (Exception, CancelledError):
+            pass  # Application logging handlers cannot interrupt SDK preparation or send.
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -494,6 +525,7 @@ class Tokenfold:
             raise
         if hook is not None:
             self._notify(hook, result["receipt"])
+        _log_preparation_skips(result.get("reason"), result["receipt"])
         return result
 
     def _count_wrap_skip(self, reason: str, *, bypass: bool = True) -> None:

@@ -58,6 +58,15 @@ nested values inside plain lists or dictionaries supplied as text. Independent
 eligible tool groups can still be prepared; the warning does not verify
 provider linkage or count the opaque text.
 
+For SDK preparation and Python wrapping, skip diagnostics report only recognized
+reason codes visible in a completed decision or its receipt. Repeated reasons
+within a call are reported once. They do not include tool names, paths, input,
+or private candidate reasons not shown in an observe receipt. Python logs at
+`DEBUG` on the `tokenfold` logger without installing a handler. Node publishes
+`{ reason }` on the `tokenfold:sdk:skip` diagnostics channel. Node subscribers
+must not throw: [Node's diagnostics channel reports subscriber exceptions as
+uncaught exceptions](https://nodejs.org/api/diagnostics_channel.html#diagnostics_channelsubscribename-onmessage).
+
 By default, SDK provider calls use the bundled model registry. Naming a model
 in the request does not load local overrides. The explicit SDK `model` option
 can still select a trusted profile from the configured `models.toml`.

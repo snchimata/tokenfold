@@ -51,7 +51,9 @@ class TestSdkFacade(unittest.TestCase):
                        "function": {"name": "read", "arguments": "{}"}}]},
                     {"role": "tool", "tool_call_id": key, "content": content},
                 ])
-            result = tf.prepare_request(body, protocol="openai_chat", fidelity="reversible")
+            with self.assertLogs("tokenfold", "DEBUG") as diagnostics:
+                result = tf.prepare_request(body, protocol="openai_chat", fidelity="reversible")
+            self.assertEqual(diagnostics.output, ["DEBUG:tokenfold:SDK preparation skipped: secret_detected"])
             self.assertTrue(result.changed)
             self.assertEqual(result.output["messages"][2]["content"], private)
             self.assertEqual(result.output["messages"][4]["content"], private)
@@ -59,12 +61,21 @@ class TestSdkFacade(unittest.TestCase):
             self.assertEqual(sum(u.get("skip_reason") == "secret_detected" for u in result.receipt["units"]), 2)
             stats = tf.stats()
             self.assertEqual((stats.calls, stats.changed, stats.skips.get("secret_detected")), (1, 1, 1))
-            observed = tf.prepare_request(body, protocol="openai_chat", fidelity="reversible", mode="observe")
+            with self.assertNoLogs("tokenfold", "DEBUG"):
+                observed = tf.prepare_request(body, protocol="openai_chat", fidelity="reversible", mode="observe")
             self.assertIs(observed.output, body)
             self.assertFalse(observed.receipt.get("units"))
             self.assertEqual(tf.stats().skips.get("secret_detected"), 2)
             self.assertNotIn(canary, str(result.receipt) + str(observed.receipt) + str(tf.stats()))
             self.assertFalse(list(Path(root).rglob("*.bin")))
+
+    def test_standalone_skip_logs_only_the_visible_code_once(self):
+        with Tokenfold() as tf, patch.dict(os.environ, {"TOKENFOLD_SDK_OFF": "1"}):
+            source = "must not enter the SDK diagnostic"
+            with self.assertLogs("tokenfold", "DEBUG") as diagnostics:
+                result = tf.prepare(source)
+            self.assertEqual((result.output, result.reason), (source, "env_off"))
+            self.assertEqual(diagnostics.output, ["DEBUG:tokenfold:SDK preparation skipped: env_off"])
 
     def test_non_json_chat_tool_text_is_kept_without_counting_or_writes(self):
         opaque = float("nan")

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { channel } from 'node:diagnostics_channel';
 import { addAbortListener } from 'node:events';
 import { types as nodeTypes } from 'node:util';
 import { native, type NativeCancellation, type NativeSdkClient } from './native.js';
@@ -122,6 +123,37 @@ const errors = new Map([
 const signalAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted')!.get!;
 const signalReason = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'reason')!.get!;
 const throwIfAborted = AbortSignal.prototype.throwIfAborted;
+const skipDiagnostic = channel('tokenfold:sdk:skip');
+// Match only terminal SDK reason codes, never receipt messages or paths.
+const diagnosticSkips = new Set([
+  'already_compact', 'analysis_intent', 'candidate_reverted', 'count_unavailable',
+  'counter_growth', 'counter_unverified', 'deadline', 'env_off', 'invalid_json',
+  'model_limits_unknown', 'no_eligible_result', 'no_retrieve_tool', 'no_supported_units',
+  'no_verified_savings', 'not_json', 'output_reserve_exhausted', 'passthrough',
+  'protected_rows', 'recent_turn', 'restore_limit', 'retrieval_probe_unavailable',
+  'retrieval_replay', 'retrieve_loop_guard', 'retrieve_tool_overhead', 'secret_detected',
+  'store_unavailable', 'stored_original', 'target_already_met', 'unchanged', 'unit_rejected',
+  'unsafe_number', 'unsupported_protocol', 'workflow_tag',
+]);
+
+function publishPreparationSkips(fields: Decision<unknown>): void {
+  if (!skipDiagnostic.hasSubscribers) return;
+  const data = (owner: unknown, key: string): unknown => {
+    if (!owner || typeof owner !== 'object') return undefined;
+    const descriptor = Object.getOwnPropertyDescriptor(owner, key);
+    return descriptor && Object.hasOwn(descriptor, 'value') ? descriptor.value : undefined;
+  };
+  const reasons = new Set<string>();
+  const collect = (code: unknown) => {
+    if (typeof code === 'string' && diagnosticSkips.has(code)) reasons.add(code);
+  };
+  collect(data(fields, 'reason'));
+  const receipt = data(fields, 'receipt');
+  collect(data(data(receipt, 'bypass'), 'reason'));
+  const units = data(receipt, 'units');
+  if (Array.isArray(units)) for (const unit of units) collect(data(unit, 'skip_reason'));
+  for (const code of reasons) skipDiagnostic.publish(Object.freeze({ reason: code }));
+}
 
 interface ErrorData {
   code: string;
@@ -362,7 +394,9 @@ function decision<T>(fields: Decision<T>): Decision<T> {
     return `${kind}: ${count}, ${changed ? fidelity : `unchanged (${reason ?? 'kept'})`}`;
   } });
   // Freezing the output graph would also freeze untouched caller-owned objects.
-  return Object.freeze(fields);
+  Object.freeze(fields);
+  publishPreparationSkips(fields);
+  return fields;
 }
 
 export class Tokenfold {

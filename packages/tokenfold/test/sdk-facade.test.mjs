@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { channel } from 'node:diagnostics_channel';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -651,6 +652,10 @@ test('SDK counts a protected tool skip even when an independent result compresse
       {role:'assistant', tool_calls:[{type:'function', id:String(i), function:{name:'read', arguments:'{}'}}]},
       {role:'tool', tool_call_id:String(i), content},
     ])]};
+  const events = [];
+  const diagnostics = channel('tokenfold:sdk:skip');
+  const listener = event => events.push(event);
+  diagnostics.subscribe(listener);
   try {
     const opts = {protocol:'openai_chat', fidelity:'reversible'};
     const d = await tf.prepareRequest(body, opts);
@@ -660,13 +665,85 @@ test('SDK counts a protected tool skip even when an independent result compresse
     assert.notEqual(d.output.messages[6].content, safe);
     assert.equal(d.receipt.units.filter(unit => unit.skip_reason === 'secret_detected').length, 2);
     assert.equal(tf.stats().skips.secret_detected, 1);
+    assert.deepEqual(events, [{reason:'secret_detected'}]);
     const observed = await tf.prepareRequest(body, {...opts, mode:'observe'});
     assert.equal(observed.output, body);
     assert.equal(tf.stats().skips.secret_detected, 2);
+    assert.deepEqual(events, [{reason:'secret_detected'}], 'private observe skips are not published');
     assert.ok(!JSON.stringify([d.receipt, observed.receipt, tf.stats()]).includes(canary));
   } finally {
+    diagnostics.unsubscribe(listener);
     tf.close();
     rmSync(store, {recursive:true, force:true});
+  }
+});
+
+test('standalone SDK publishes just its one visible skip code', async () => {
+  const old = process.env.TOKENFOLD_SDK_OFF;
+  const events = [];
+  const diagnostics = channel('tokenfold:sdk:skip');
+  const listener = event => events.push(event);
+  diagnostics.subscribe(listener);
+  try {
+    process.env.TOKENFOLD_SDK_OFF = '1';
+    const source = 'must not enter the SDK diagnostic';
+    const d = await prepare(source);
+    assert.deepEqual([d.output, d.reason], [source, 'env_off']);
+    assert.deepEqual(events, [{reason:'env_off'}]);
+    assert.ok(Object.isFrozen(events[0]));
+  } finally {
+    diagnostics.unsubscribe(listener);
+    if (old === undefined) delete process.env.TOKENFOLD_SDK_OFF;
+    else process.env.TOKENFOLD_SDK_OFF = old;
+  }
+});
+
+test('SDK skip diagnostics ignore inherited receipt accessors', async t => {
+  const proto = native()._SdkClient.prototype;
+  const prepareJson = proto.prepareJson;
+  const diagnostics = channel('tokenfold:sdk:skip');
+  const old = process.env.TOKENFOLD_SDK_OFF;
+  try {
+    process.env.TOKENFOLD_SDK_OFF = '1';
+    for (const [name, receiptFields, fabricated] of [
+      ['bypass', {}, undefined],
+      ['units', {}, [{skip_reason:'secret_detected'}]],
+      ['reason', {bypass:{source:'sdk'}}, 'secret_detected'],
+      ['skip_reason', {units:[{path:'/unrelated'}]}, 'secret_detected'],
+    ]) {
+      await t.test(name, async () => {
+        const events = [];
+        const listener = event => events.push(event);
+        const previous = Object.getOwnPropertyDescriptor(Object.prototype, name);
+        let gets = 0;
+        proto.prepareJson = async function (...args) {
+          const reply = JSON.parse(await prepareJson.apply(this, args));
+          delete reply.receipt.bypass;
+          delete reply.receipt.units;
+          return JSON.stringify({ ...reply, receipt: { ...reply.receipt, ...receiptFields } });
+        };
+        diagnostics.subscribe(listener);
+        Object.defineProperty(Object.prototype, name, { configurable: true, get() {
+          gets++;
+          if (fabricated === undefined) throw new Error('inherited receipt accessor');
+          return fabricated;
+        } });
+        let result;
+        try { result = await prepare('keep original'); }
+        finally {
+          if (previous) Object.defineProperty(Object.prototype, name, previous);
+          else delete Object.prototype[name];
+          proto.prepareJson = prepareJson;
+          diagnostics.unsubscribe(listener);
+        }
+        assert.equal(result.output, 'keep original');
+        assert.deepEqual(events, [{reason:'env_off'}]);
+        assert.equal(gets, 0);
+      });
+    }
+  } finally {
+    if (old === undefined) delete process.env.TOKENFOLD_SDK_OFF;
+    else process.env.TOKENFOLD_SDK_OFF = old;
   }
 });
 
