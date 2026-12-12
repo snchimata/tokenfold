@@ -115,6 +115,57 @@ class TestSdkFacade(unittest.TestCase):
                 tf.prepare_request(orphan, protocol="openai_chat")
             self.assertEqual(unit.exception.code, "not_json")
 
+    def test_non_json_anthropic_tool_text_requires_a_link_and_keeps_the_request(self):
+        opaque = float("nan")
+        call = {"type": "tool_use", "id": "one", "name": "lookup", "input": {}}
+        result = {"type": "tool_result", "tool_use_id": "one", "content": [
+            {"type": "text", "text": '{ "rows": [ 1, 2, 3 ] }'},
+            {"type": "text", "text": opaque},
+        ]}
+        note = {"type": "text", "text": "Keep this user note"}
+
+        def request(calls, results):
+            return {"model": "claude-sonnet-4-6", "max_tokens": 256, "messages": [
+                {"role": "assistant", "content": calls},
+                {"role": "user", "content": results},
+            ]}
+
+        body = request([call], [result, note])
+        counted, receipts = [], []
+
+        def counter(action):
+            counted.append(action)
+            raise AssertionError("opaque request must not be counted")
+
+        with TemporaryDirectory() as root, Tokenfold(store=True, data_dir=root) as tf:
+            before = set(Path(root).rglob("*"))
+            decision = tf.prepare_request(body, protocol="anthropic_messages", counter=counter,
+                                          on_receipt=receipts.append)
+            self.assertIs(decision.output, body)
+            self.assertFalse(decision.changed)
+            self.assertFalse(decision.exact)
+            self.assertEqual(decision.reason, "not_json")
+            self.assertEqual((decision.tokens_before, decision.tokens_after), (None, None))
+            self.assertEqual(decision.receipt["sdk_accounting"]["output"], {"tokens": None, "basis": "unavailable"})
+            self.assertEqual(len(receipts), 1)
+            self.assertEqual(tf.stats().skips.get("not_json"), 1)
+
+            with self.assertRaises(BudgetError) as required:
+                tf.prepare_request(body, protocol="anthropic_messages", counter=counter,
+                                   target_tokens=100, require_target=True)
+            self.assertEqual(required.exception.code, "unknown")
+            for label, invalid in [
+                ("wrong tool id", request([call], [{**result, "tool_use_id": "missing"}, note])),
+                ("incomplete parallel group", request([call, {**call, "id": "two"}], [result, note])),
+                ("interrupted group", request([call], [note, result])),
+                ("user prose", request([call], [{**note, "text": opaque}])),
+            ]:
+                with self.subTest(label=label), self.assertRaises(InputError) as error:
+                    tf.prepare_request(invalid, protocol="anthropic_messages", counter=counter)
+                self.assertEqual(error.exception.code, "not_json")
+            self.assertFalse(counted)
+            self.assertEqual(set(Path(root).rglob("*")), before)
+
     def test_format_hints_do_not_treat_business_objects_as_provider_requests(self):
         body = {"messages": [{"role": "tool", "content": '{ "result": [ 1, 2 ] }'}], "id": 1}
         source = json.dumps(body, indent=2)

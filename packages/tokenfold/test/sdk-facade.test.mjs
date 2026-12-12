@@ -103,6 +103,53 @@ test('non-JSON Chat tool text is kept without counting or writes', async () => {
   } finally { tf.close(); rmSync(dataDir, { recursive: true, force: true }); }
 });
 
+test('non-JSON Anthropic tool text requires a link and is kept without counting or writes', async () => {
+  const opaque = 2n ** 63n;
+  const call = { type: 'tool_use', id: 'one', name: 'lookup', input: {} };
+  const result = { type: 'tool_result', tool_use_id: 'one', content: [
+    { type: 'text', text: '{ "rows": [ 1, 2, 3 ] }' },
+    { type: 'text', text: opaque },
+  ] };
+  const note = { type: 'text', text: 'Keep this user note' };
+  const request = (calls, results) => ({ model: 'claude-sonnet-4-6', max_tokens: 256, messages: [
+    { role: 'assistant', content: calls },
+    { role: 'user', content: results },
+  ] });
+  const body = request([call], [result, note]);
+  const dataDir = mkdtempSync(join(tmpdir(), 'tokenfold-sdk-opaque-anthropic-'));
+  const tf = new root.Tokenfold({ store: true, dataDir });
+  const counted = [], receipts = [];
+  const counter = action => {
+    counted.push(action);
+    throw new Error('opaque request must not be counted');
+  };
+  const opts = { protocol: 'anthropic_messages', counter };
+  try {
+    const before = readdirSync(dataDir, { recursive: true });
+    const decision = await tf.prepareRequest(body, { ...opts, onReceipt: receipt => receipts.push(receipt) });
+    assert.equal(decision.output, body);
+    assert.equal(decision.changed, false);
+    assert.equal(decision.exact, false);
+    assert.equal(decision.reason, 'not_json');
+    assert.deepEqual([decision.tokens_before, decision.tokens_after], [null, null]);
+    assert.deepEqual(decision.receipt.sdk_accounting.output, { tokens: null, basis: 'unavailable' });
+    assert.equal(receipts.length, 1);
+    assert.equal(tf.stats().skips.not_json, 1);
+    await assert.rejects(tf.prepareRequest(body, { ...opts, targetTokens: 100, requireTarget: true }),
+      err => err instanceof root.BudgetError && err.code === 'unknown');
+    for (const invalid of [
+      request([call], [{ ...result, tool_use_id: 'missing' }, note]),
+      request([call, { ...call, id: 'two' }], [result, note]),
+      request([call], [note, result]),
+      request([call], [{ ...note, text: opaque }]),
+    ]) {
+      await assert.rejects(tf.prepareRequest(invalid, opts), { code: 'not_json' });
+    }
+    assert.deepEqual(counted, []);
+    assert.deepEqual(readdirSync(dataDir, { recursive: true }), before);
+  } finally { tf.close(); rmSync(dataDir, { recursive: true, force: true }); }
+});
+
 test('opaque Chat fallback rejects sparse arrays before reading any holes', async () => {
   const tool = { role: 'tool', tool_call_id: 'one', content: [{ type: 'text', text: 1n }] };
   const sparseMessages = [];

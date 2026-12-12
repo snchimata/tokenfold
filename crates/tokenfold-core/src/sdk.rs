@@ -1093,7 +1093,17 @@ pub enum ProviderError {
 #[doc(hidden)]
 pub enum ProviderPayload<'a> {
     Wire(&'a [u8]),
-    OpaqueChatPart { shape: &'a [u8], part: [usize; 2] },
+    Opaque {
+        shape: &'a [u8],
+        part: OpaqueToolPart,
+    },
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum OpaqueToolPart {
+    Chat([usize; 2]),
+    Anthropic([usize; 3]),
 }
 
 pub type ProviderAdapter = fn(
@@ -1133,6 +1143,8 @@ struct ProviderCall {
     #[serde(default)]
     opaque_chat_part: Option<[usize; 2]>,
     #[serde(default)]
+    opaque_anthropic_part: Option<[usize; 3]>,
+    #[serde(default)]
     options: PrepareOptions,
     store: Option<restore::StoreOptions>,
 }
@@ -1142,6 +1154,7 @@ fn plan_provider_call(
         protocol,
         request,
         opaque_chat_part,
+        opaque_anthropic_part,
         options,
         store,
     }: ProviderCall,
@@ -1150,10 +1163,14 @@ fn plan_provider_call(
     client: Option<&SdkClient>,
     start: Instant,
 ) -> Result<Draft, ErrorData> {
-    if options.format.is_some()
-        || options.query.is_some()
-        || (stepped && opaque_chat_part.is_some())
-    {
+    let opaque = match (opaque_chat_part, opaque_anthropic_part) {
+        (None, None) => None,
+        (Some(part), None) => Some(OpaqueToolPart::Chat(part)),
+        (None, Some(part)) => Some(OpaqueToolPart::Anthropic(part)),
+        (Some(_), Some(_)) => return Err(ErrorData::new(Code::BadOption)),
+    };
+    let shape_only = opaque.is_some();
+    if options.format.is_some() || options.query.is_some() || (stepped && shape_only) {
         return Err(ErrorData::new(Code::BadOption));
     }
     let (mode, off) = effective_mode(options.mode);
@@ -1162,8 +1179,8 @@ fn plan_provider_call(
         None => resolve_store(store)?,
     };
     let mut policy = prepare_policy(&options, mode, store.as_ref())?;
-    let payload = match opaque_chat_part {
-        Some(part) => ProviderPayload::OpaqueChatPart {
+    let payload = match opaque {
+        Some(part) => ProviderPayload::Opaque {
             shape: request.as_bytes(),
             part,
         },
@@ -1177,7 +1194,7 @@ fn plan_provider_call(
                 ProviderError::Internal => Code::Internal,
             })
         })?;
-    if opaque_chat_part.is_some()
+    if shape_only
         && (preparation.original_tokens.is_some()
             || preparation.candidate.is_some()
             || !preparation.originals.is_empty()
@@ -1262,11 +1279,7 @@ fn plan_provider_call(
     Ok(Draft {
         candidate: rendered.filter(|value| value != &request),
         // The binding returns the original host object, not the classification shape.
-        text: if opaque_chat_part.is_some() {
-            String::new()
-        } else {
-            request
-        },
+        text: if shape_only { String::new() } else { request },
         kind: "json_messages".into(),
         format: preparation.format,
         mode,

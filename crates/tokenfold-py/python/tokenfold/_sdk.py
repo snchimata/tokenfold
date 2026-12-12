@@ -179,43 +179,54 @@ def _wire(value: object, code: str = "not_json", *, path_errors: bool = False) -
         raise InputError(code, str(error)) from None
 
 
-def _opaque_chat_shape(body):
+def _opaque_tool_shape(body, anthropic):
     # Only classify a single non-JSON numeric text part; native validates its call linkage.
     def fields(value):
         return type(value) is dict and all(type(key) is str for key in value)
 
-    if not fields(body) or type(messages := body.get("messages")) is not list:
-        return None
-    indices = None
-    for i, message in enumerate(messages):
-        if not fields(message) or type(role := message.get("role")) is not str or role != "tool":
-            continue
-        if type(parts := message.get("content")) is not list:
-            continue
+    def opaque_part(parts):
+        if type(parts) is not list:
+            return None
         for j, part in enumerate(parts):
             if not fields(part) or type(kind := part.get("type")) is not str or kind != "text":
                 continue
             value = part.get("text")
-            if type(value) is int:
-                unsafe = abs(value) > 2**53 - 1
-            elif type(value) is float:
-                unsafe = not isfinite(value) or (value.is_integer() and abs(value) > 2**53 - 1)
-            else:
-                continue
-            if unsafe:
-                if indices is not None:
-                    return None
-                indices = [i, j]
-    if indices is None:
+            if ((type(value) is int and abs(value) > 2**53 - 1)
+                    or (type(value) is float
+                        and (not isfinite(value) or (value.is_integer() and abs(value) > 2**53 - 1)))):
+                copy = parts.copy()
+                copy[j] = {**part, "text": None}
+                return copy, j
         return None
-    i, j = indices
-    shape_messages = messages.copy()
-    shape_message = messages[i].copy()
-    shape_parts = shape_message["content"].copy()
-    shape_parts[j] = {**shape_parts[j], "text": None}
-    shape_message["content"] = shape_parts
-    shape_messages[i] = shape_message
-    return {**body, "messages": shape_messages}, indices
+
+    if not fields(body) or type(messages := body.get("messages")) is not list:
+        return None
+
+    def shape(i, message, content, indices):
+        copy = messages.copy()
+        copy[i] = {**message, "content": content}
+        return {**body, "messages": copy}, [i, *indices]
+
+    expected_role = "user" if anthropic else "tool"
+    for i, message in enumerate(messages):
+        if not fields(message) or type(role := message.get("role")) is not str or role != expected_role:
+            continue
+        if type(content := message.get("content")) is not list:
+            continue
+        if not anthropic:
+            if (projected := opaque_part(content)) is not None:
+                parts, part = projected
+                return shape(i, message, parts, [part])
+            continue
+        for j, result in enumerate(content):
+            if not fields(result) or type(kind := result.get("type")) is not str or kind != "tool_result":
+                continue
+            if (projected := opaque_part(result.get("content"))) is not None:
+                parts, part = projected
+                results = content.copy()
+                results[j] = {**result, "content": parts}
+                return shape(i, message, results, [j, part])
+    return None
 
 
 def _reply(wire: str):
@@ -335,9 +346,9 @@ class Tokenfold:
         try:
             source = _wire(body)
         except InputError as error:
-            if type(protocol) is not str or protocol != "openai_chat":
+            if type(protocol) is not str or protocol not in ("openai_chat", "anthropic_messages"):
                 raise
-            if (shape := _opaque_chat_shape(body)) is None:
+            if (shape := _opaque_tool_shape(body, protocol == "anthropic_messages")) is None:
                 raise
             try:
                 source = _wire(shape[0], path_errors=True)
@@ -347,10 +358,10 @@ class Tokenfold:
             counter = None  # A structural projection is never a countable request.
         call: dict[str, object] = {"request": source, "protocol": protocol, "options": options}
         if opaque is not None:
-            call["opaque_chat_part"] = opaque
+            call["opaque_anthropic_part" if protocol == "anthropic_messages" else "opaque_chat_part"] = opaque
         wire = _wire(call, "bad_option")
         result = self._completed_reply(self._prepare(wire, True, counter), hook)
-        result["output"] = _reuse(body, json.loads(result["output"])) if result["changed"] else body
+        result["output"] = _reuse(body, json.loads(result["output"])) if opaque is None and result["changed"] else body
         return cast(Decision[T], Decision(**result))
 
     def _prepare(self, wire: str, request: bool, counter: CounterHook | None) -> str:

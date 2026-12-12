@@ -37,7 +37,7 @@ those checks after the optional deadline; if admission cannot be verified,
 the SDK returns no output. An unavailable token count never satisfies a hard
 target. An explicit zero deadline still skips optional preparation.
 
-For a linked OpenAI Chat tool result containing one non-JSON numeric text part,
+For a linked OpenAI Chat or Anthropic Messages tool result containing one non-JSON numeric text part,
 `prepare_request` / `prepareRequest` can return the original request with a
 `not_json` skip and unavailable counts. It does not count or store a substitute.
 Other non-JSON shapes may still be rejected, as are invalid provider envelopes.

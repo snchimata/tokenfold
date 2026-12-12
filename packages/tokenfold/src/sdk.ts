@@ -244,27 +244,50 @@ function replaceSlot(value: object, key: string, replacement: unknown): object {
   descriptors[key] = { ...descriptors[key], value: replacement };
   return Object.defineProperties(Array.isArray(value) ? [] : Object.create(Object.getPrototypeOf(value)), descriptors);
 }
-function opaqueChatPart(body: object): { request: string; path: [number, number] } | undefined {
+function opaqueTextPart(parts: unknown[]): { content: object; index: number } | undefined {
+  for (let index = 0; index < parts.length; index++) {
+    const part = ownValue(parts, String(index));
+    if (!plainRecord(part) || ownValue(part, 'type') !== 'text') continue;
+    const text = ownValue(part, 'text');
+    if (typeof text === 'bigint' || (typeof text === 'number' &&
+        (!Number.isFinite(text) || (Number.isInteger(text) && !Number.isSafeInteger(text))))) {
+      return { content: replaceSlot(parts, String(index), replaceSlot(part, 'text', null)), index };
+    }
+  }
+}
+type OpaquePartPath = [number, number] | [number, number, number];
+function opaqueToolPart(body: object, anthropic: boolean): { request: string; path: OpaquePartPath } | undefined {
   if (!plainRecord(body)) return;
   const messages = ownValue(body, 'messages');
   if (!plainArray(messages)) return;
+  const shape = (message: object, content: object, path: OpaquePartPath) => {
+    const turn = replaceSlot(message, 'content', content);
+    const projected = replaceSlot(body, 'messages', replaceSlot(messages, String(path[0]), turn));
+    // Preserve descriptors and validate the rest of the request, including any second opaque value.
+    try { return { request: wire(projected, 'not_json', true), path }; }
+    catch { return; }
+  };
+  const role = anthropic ? 'user' : 'tool';
   for (let i = 0; i < messages.length; i++) {
     const message = ownValue(messages, String(i));
-    if (!plainRecord(message) || ownValue(message, 'role') !== 'tool') continue;
+    if (!plainRecord(message) || ownValue(message, 'role') !== role) continue;
     const content = ownValue(message, 'content');
     if (!plainArray(content)) continue;
+    if (!anthropic) {
+      const part = opaqueTextPart(content);
+      if (part) return shape(message, part.content, [i, part.index]);
+      continue;
+    }
     for (let j = 0; j < content.length; j++) {
-      const part = ownValue(content, String(j));
-      if (!plainRecord(part) || ownValue(part, 'type') !== 'text') continue;
-      const text = ownValue(part, 'text');
-      if (typeof text !== 'bigint' && !(typeof text === 'number' &&
-          (!Number.isFinite(text) || (Number.isInteger(text) && !Number.isSafeInteger(text))))) continue;
-      // Preserve descriptors and validate the rest of the request, including any second opaque value.
-      const parts = replaceSlot(content, String(j), replaceSlot(part, 'text', null));
-      const turn = replaceSlot(message, 'content', parts);
-      const projected = replaceSlot(body, 'messages', replaceSlot(messages, String(i), turn));
-      try { return { request: wire(projected, 'not_json', true), path: [i, j] }; }
-      catch { return; }
+      const result = ownValue(content, String(j));
+      if (!plainRecord(result) || ownValue(result, 'type') !== 'tool_result') continue;
+      const parts = ownValue(result, 'content');
+      if (!plainArray(parts)) continue;
+      const part = opaqueTextPart(parts);
+      if (part) {
+        return shape(message, replaceSlot(content, String(j), replaceSlot(result, 'content', part.content)),
+          [i, j, part.index]);
+      }
     }
   }
 }
@@ -344,15 +367,17 @@ export class Tokenfold {
     const { options: { protocol, ...rest }, hook, counter, signal } = splitOptions(options, this.#onReceipt, this.#counter);
     if (signal) throwIfAborted.call(signal);
     let request: string;
-    let opaque: [number, number] | undefined;
+    let opaque: OpaquePartPath | undefined;
     try { request = wire(body); }
     catch (error) {
-      if (protocol !== 'openai_chat') throw error;
-      const projected = opaqueChatPart(body);
+      if (protocol !== 'openai_chat' && protocol !== 'anthropic_messages') throw error;
+      const projected = opaqueToolPart(body, protocol === 'anthropic_messages');
       if (!projected) throw error;
       ({ request, path: opaque } = projected);
     }
-    const input = JSON.stringify({ request, protocol, options: nativeOptions(rest), opaque_chat_part: opaque });
+    const input = JSON.stringify({ request, protocol, options: nativeOptions(rest),
+      opaque_chat_part: opaque?.length === 2 ? opaque : undefined,
+      opaque_anthropic_part: opaque?.length === 3 ? opaque : undefined });
     const fields = await this.#prepare('prepareRequestJson', input, hook, opaque ? null : counter, signal);
     const output = !opaque && fields.changed ? reuse(body, JSON.parse(fields.output)) as B : body;
     return decision({ ...fields, output });

@@ -54,6 +54,7 @@ use tokenfold_core::provider_media;
 use tokenfold_core::report::{BypassReport, CompressionReport, PassthroughMedia, UnitReport};
 use tokenfold_core::retrieval_store::hex_sha256;
 use tokenfold_core::safety::{parse_unambiguous_json, parse_unambiguous_json_checked};
+use tokenfold_core::sdk::OpaqueToolPart;
 use tokenfold_core::token_estimator::{self, ByteHeuristicEstimator, TokenEstimator};
 use tokenfold_core::transforms::{
     json::{minify_json, parse_json_checked},
@@ -1065,9 +1066,7 @@ pub(crate) fn prepare_sdk_request(
 
     let (payload, kind) = match payload {
         ProviderPayload::Wire(payload) => (payload, ProviderPreparationKind::Request),
-        ProviderPayload::OpaqueChatPart { shape, part } => {
-            (shape, ProviderPreparationKind::OpaqueChatPart(part))
-        }
+        ProviderPayload::Opaque { shape, part } => (shape, ProviderPreparationKind::Opaque(part)),
     };
     prepare_provider_request(protocol, payload, policy, mode, stepped, start, kind)
 }
@@ -1102,7 +1101,7 @@ enum ProviderPreparationKind<'a> {
         replay: &'a mut Vec<String>,
     },
     Request,
-    OpaqueChatPart([usize; 2]),
+    Opaque(OpaqueToolPart),
     Wrapper,
     Forwarding(ForwardingScope<'a>),
 }
@@ -1133,8 +1132,8 @@ fn prepare_provider_request(
 
     let wrapper = matches!(kind, ProviderPreparationKind::Wrapper);
     let local = matches!(kind, ProviderPreparationKind::Local { .. });
-    let opaque_chat_part = match &kind {
-        ProviderPreparationKind::OpaqueChatPart(part) => Some(*part),
+    let opaque = match &kind {
+        ProviderPreparationKind::Opaque(part) => Some(*part),
         _ => None,
     };
     let (forwarding, local_session, deferred_replay) = match kind {
@@ -1194,10 +1193,18 @@ fn prepare_provider_request(
     // Zero disables optional work while retaining the validated baseline and its count.
     let timed = policy.deadline_ms.is_some_and(|ms| ms > 0);
     let expired = || deadline_elapsed(policy, start);
-    if let Some(part) = opaque_chat_part {
-        if format != AdapterFormat::OpenAiChat
-            || !linked_opaque_chat_part(payload, part, &|| timed && expired())
-        {
+    if let Some(part) = opaque {
+        let admission_expired = || timed && expired();
+        let linked = match (format, part) {
+            (AdapterFormat::OpenAiChat, OpaqueToolPart::Chat(part)) => {
+                linked_opaque_chat_part(payload, part, &admission_expired)
+            }
+            (AdapterFormat::AnthropicMessages, OpaqueToolPart::Anthropic(part)) => {
+                linked_opaque_anthropic_part(payload, part, &admission_expired)
+            }
+            _ => false,
+        };
+        if !linked {
             return Err(ProviderError::NotJson);
         }
         return Ok(unavailable("not_json", None));
@@ -2509,6 +2516,56 @@ fn anthropic_eligible_results<'a>(
     eligible
 }
 
+struct AnthropicResults<'a> {
+    results: &'a [Value],
+    ids: HashMap<&'a str, Option<&'a str>>,
+}
+
+fn anthropic_result_prefix<'a>(
+    pair: &'a [Value],
+    expired: &dyn Fn() -> bool,
+    allow_call: impl Fn(Option<&str>, &Value) -> bool,
+) -> Option<AnthropicResults<'a>> {
+    let [assistant, user] = pair else { return None };
+    if assistant.get("role").and_then(Value::as_str) != Some("assistant")
+        || user.get("role").and_then(Value::as_str) != Some("user")
+    {
+        return None;
+    }
+    let calls = assistant["content"].as_array()?;
+    let results = user["content"].as_array()?;
+    let mut ids = HashMap::new();
+    for call in calls {
+        if expired() {
+            return None;
+        }
+        if call["type"] != "tool_use" {
+            continue;
+        }
+        let id = call["id"].as_str().filter(|id| !id.is_empty())?;
+        let name = call["name"].as_str();
+        if !allow_call(name, call) || ids.insert(id, name).is_some() {
+            return None;
+        }
+    }
+    if ids.is_empty() {
+        return None;
+    }
+    // Client results must open the immediately following user turn and answer
+    // each call exactly once. Any following user text is protected.
+    let (results, following) = results.split_at_checked(ids.len())?;
+    if results
+        .iter()
+        .any(|block| expired() || block["type"] != "tool_result")
+        || following
+            .iter()
+            .any(|block| expired() || block["type"] == "tool_result")
+    {
+        return None;
+    }
+    Some(AnthropicResults { results, ids })
+}
+
 fn anthropic_group<'a>(
     pair: &'a [Value],
     wire: &[RawMessage<'a>],
@@ -2522,49 +2579,18 @@ fn anthropic_group<'a>(
         expired,
         ..
     } = *selection;
-    let [assistant, user] = pair else { return None };
-    if assistant.get("role").and_then(Value::as_str) != Some("assistant")
-        || user.get("role").and_then(Value::as_str) != Some("user")
-    {
-        return None;
-    }
-    let calls = assistant["content"].as_array()?;
-    let results = user["content"].as_array()?;
-    let mut ids = HashMap::new();
-    for call in calls.iter().filter(|block| block["type"] == "tool_use") {
-        let id = call["id"].as_str().filter(|id| !id.is_empty())?;
-        let name = call["name"].as_str();
-        if expired()
-            || selection.excludes_tool(name)
-            || protects_file_read(name, &call["input"], selection.compression, expired)
-            || ids.insert(id, name).is_some()
-        {
-            return None;
-        }
-    }
-    if ids.is_empty() {
-        return None;
-    }
-    // Client results must open the immediately following user turn and answer
-    // each call exactly once. Any following user text is protected.
-    let count = results
-        .iter()
-        .take_while(|block| block["type"] == "tool_result")
-        .count();
-    if count != ids.len()
-        || results[count..]
-            .iter()
-            .any(|block| block["type"] == "tool_result")
-    {
-        return None;
-    }
+    let AnthropicResults { results, mut ids } =
+        anthropic_result_prefix(pair, expired, |name, call| {
+            !selection.excludes_tool(name)
+                && !protects_file_read(name, &call["input"], selection.compression, expired)
+        })?;
 
     // The typed raw views reject ambiguous selection fields on either side of the
     // tool exchange; the actual string ranges point into the baseline bytes.
     RawBlock::read_array(wire[0].content?, expired)?;
     let wire_results = RawBlock::read_array(wire[1].content?, expired)?;
     let mut units = Vec::new();
-    for (index, result) in results[..count].iter().enumerate() {
+    for (index, result) in results.iter().enumerate() {
         let tool = ids.remove(result["tool_use_id"].as_str()?)?;
         if expired()
             || result
@@ -2622,6 +2648,45 @@ fn anthropic_group<'a>(
         }
     }
     Some(units)
+}
+
+fn linked_opaque_anthropic_part(
+    payload: &[u8],
+    [message, result, part]: [usize; 3],
+    expired: &dyn Fn() -> bool,
+) -> bool {
+    let Ok(Some(wire)) = parse_unambiguous_json_checked(payload, expired) else {
+        return false;
+    };
+    let Some(pair) = message
+        .checked_sub(1)
+        .and_then(|previous| wire["messages"].as_array()?.get(previous..))
+        .and_then(|tail| tail.get(..2))
+    else {
+        return false;
+    };
+    let Some(AnthropicResults { results, mut ids }) =
+        anthropic_result_prefix(pair, expired, |_, _| true)
+    else {
+        return false;
+    };
+    let Some(part) = results
+        .get(result)
+        .and_then(|result| result["content"].as_array()?.get(part))
+    else {
+        return false;
+    };
+    part["type"] == "text"
+        && part.get("text") == Some(&Value::Null)
+        && results.iter().all(|result| {
+            !expired()
+                && result
+                    .get("is_error")
+                    .is_none_or(|value| value.as_bool() == Some(false))
+                && result["tool_use_id"]
+                    .as_str()
+                    .is_some_and(|id| ids.remove(id).is_some())
+        })
 }
 
 fn result_text_parts<'a>(
@@ -2818,14 +2883,22 @@ fn linked_opaque_chat_part(
         }
         start -= 1;
     }
-    let (group, _) = result_group(messages, start);
+    if expired() {
+        return false;
+    }
     let Some(calls) = preceding_tool_calls(messages, start) else {
         return false;
     };
+    // The declared call count bounds the candidate run; do not scan an arbitrary suffix.
+    let Some((group, tail)) = messages[start..].split_at_checked(calls.len()) else {
+        return false;
+    };
     let mut ids = HashSet::new();
-    calls.len() == group.len()
+    message - start < group.len()
+        && tail.first().is_none_or(|next| next["role"] != "tool")
         && calls.iter().zip(group).all(|(call, result)| {
             !expired()
+                && result["role"] == "tool"
                 && call["id"].as_str().is_some_and(|id| {
                     !id.is_empty() && ids.insert(id) && result["tool_call_id"].as_str() == Some(id)
                 })
@@ -3979,9 +4052,9 @@ mod tests {
         let prepare = |deadline| {
             prepare_sdk_request(
                 "openai_chat",
-                ProviderPayload::OpaqueChatPart {
+                ProviderPayload::Opaque {
                     shape,
-                    part: [1, 0],
+                    part: OpaqueToolPart::Chat([1, 0]),
                 },
                 &CompressionPolicy::builder()
                     .deadline_ms(deadline)
@@ -3999,6 +4072,81 @@ mod tests {
             result.candidate.is_none() && result.units.is_empty() && result.originals.is_empty()
         );
         assert!(matches!(prepare(1), Err(ProviderError::NotJson)));
+    }
+
+    #[test]
+    fn opaque_chat_part_checks_expiry_after_parsing_before_scanning_tool_suffix() {
+        let mut messages = vec![
+            json!({"role":"assistant","tool_calls":[{"id":"one"}]}),
+            json!({"role":"tool","tool_call_id":"one","content":[{"type":"text","text":null}]}),
+        ];
+        messages.extend((0..128).map(|_| json!({"role":"tool","tool_call_id":"extra"})));
+        let shape = serde_json::to_vec(&json!({"messages":messages})).unwrap();
+        let polls = std::cell::Cell::new(0);
+        assert!(
+            parse_unambiguous_json_checked(&shape, || {
+                polls.set(polls.get() + 1);
+                false
+            })
+            .unwrap()
+            .is_some()
+        );
+        let parsing_polls = polls.replace(0);
+        let expired = || {
+            polls.set(polls.get() + 1);
+            polls.get() > parsing_polls
+        };
+        assert!(!linked_opaque_chat_part(&shape, [1, 0], &expired));
+        assert!(
+            polls.get() > parsing_polls,
+            "the deadline must be checked before inspecting the tool suffix"
+        );
+    }
+
+    #[test]
+    fn opaque_anthropic_part_checks_expiry_while_proving_tool_prefix() {
+        let call = json!({"type":"tool_use","id":"one","name":"lookup","input":{}});
+        let result = json!({
+            "type":"tool_result","tool_use_id":"one","content":[{"type":"text","text":null}]
+        });
+        let notes = vec![json!({"type":"text","text":"ordinary note"}); 128];
+        let mut assistant_with_notes = notes.clone();
+        assistant_with_notes.push(call.clone());
+        let mut user_with_notes = vec![result.clone()];
+        user_with_notes.extend(notes);
+        for (case, assistant, user) in [
+            (
+                "assistant blocks before the call",
+                assistant_with_notes,
+                vec![result],
+            ),
+            ("user blocks after the result", vec![call], user_with_notes),
+        ] {
+            let shape = serde_json::to_vec(&json!({"messages":[
+                {"role":"assistant","content":assistant},
+                {"role":"user","content":user}
+            ]}))
+            .unwrap();
+            assert!(linked_opaque_anthropic_part(&shape, [1, 0, 0], &|| false));
+            let polls = std::cell::Cell::new(0);
+            assert!(
+                parse_unambiguous_json_checked(&shape, || {
+                    polls.set(polls.get() + 1);
+                    false
+                })
+                .unwrap()
+                .is_some()
+            );
+            let parsing_polls = polls.replace(0);
+            let expired = || {
+                polls.set(polls.get() + 1);
+                polls.get() > parsing_polls + 2
+            };
+            assert!(
+                !linked_opaque_anthropic_part(&shape, [1, 0, 0], &expired),
+                "must stop while inspecting {case}"
+            );
+        }
     }
 
     use crate::session::SessionLedger;

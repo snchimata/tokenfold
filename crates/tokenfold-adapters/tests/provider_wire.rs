@@ -3287,6 +3287,72 @@ fn native_prepare_request_validates_shape_and_admits_only_exact_required_budgets
 }
 
 #[test]
+fn opaque_anthropic_tool_text_requires_a_linked_result_prefix() {
+    let shape = json!({"model":"claude-sonnet-4-6", "messages":[
+        {"role":"assistant","content":[
+            {"type":"thinking","thinking":"private fixture","signature":"signed fixture"},
+            {"type":"tool_use","id":"one","name":"lookup","input":{}},
+            {"type":"tool_use","id":"two","name":"lookup","input":{}}
+        ]},
+        {"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"one","is_error":false,
+             "content":[{"type":"text","text":null}]},
+            {"type":"tool_result","tool_use_id":"two","content":"ordinary fixture"},
+            {"type":"text","text":"following user text"}
+        ]}
+    ]});
+    let call = |body: &Value, options: Value| {
+        native_wire(&json!({
+            "protocol":"anthropic_messages", "request":body.to_string(),
+            "opaque_anthropic_part":[1,0,0], "options":options,
+        }))
+    };
+    let admitted = call(&shape, json!({"policy":{"deadline_ms":0}}));
+    assert_eq!(admitted["reason"], "not_json", "{admitted}");
+    assert_eq!(admitted["changed"], false);
+    assert_eq!(admitted["output"], "", "opaque shape must not be returned");
+    assert_eq!(admitted["tokens_before"], Value::Null);
+    assert_eq!(admitted["tokens_after"], Value::Null);
+    assert_eq!(
+        admitted["receipt"]["sdk_accounting"]["output"]["basis"],
+        "unavailable"
+    );
+    assert!(admitted["receipt"]["units"].is_null() || admitted["receipt"]["units"] == json!([]));
+    assert!(admitted["receipt"]["retrieval"].is_null());
+
+    let hard = call(&shape, json!({"target_tokens":100,"require_target":true}));
+    assert_eq!(hard["error"]["code"], "unknown", "{hard}");
+    assert!(hard.get("output").is_none());
+    let mixed = native_wire(&json!({
+        "protocol":"anthropic_messages", "request":shape.to_string(),
+        "opaque_anthropic_part":[1,0,0], "opaque_chat_part":[1,0],
+    }));
+    assert_eq!(mixed["error"]["code"], "bad_option", "{mixed}");
+
+    for (path, invalid) in [
+        ("/messages/0/content/2/id", json!("one")),
+        ("/messages/1/content/1/tool_use_id", json!("one")),
+        ("/messages/1/content/0/tool_use_id", json!("unlinked")),
+        ("/messages/1/content/0/is_error", json!("false")),
+        ("/messages/1/content/0/content/0/text", json!("not opaque")),
+    ] {
+        let mut body = shape.clone();
+        *body.pointer_mut(path).unwrap() = invalid;
+        let refused = call(&body, json!({}));
+        assert_eq!(refused["error"]["code"], "not_json", "{path}: {refused}");
+        assert!(refused.get("output").is_none());
+    }
+    let mut late = shape;
+    late["messages"][1]["content"]
+        .as_array_mut()
+        .unwrap()
+        .swap(1, 2);
+    let refused = call(&late, json!({}));
+    assert_eq!(refused["error"]["code"], "not_json", "{refused}");
+    assert!(refused.get("output").is_none());
+}
+
+#[test]
 fn timed_native_provider_retains_the_baseline_when_its_count_is_unavailable() {
     let body = FIXTURES[0]
         .render(
