@@ -88,8 +88,10 @@ class _Projection:
 
     def text_parts(self, value, kind, user=False, *, chat_tool=False):
         def text(value):
-            # Intent gates need only a bounded text prefix, never an audio/file payload.
-            return self.scalar(value[:4096] if user and type(value) is str else value)
+            # Keep the slot for selection, but never serialize non-text values.
+            if type(value) is not str:
+                return None
+            return self.scalar(value[:4096] if user else value)
 
         if type(value) is str:
             return text(value)

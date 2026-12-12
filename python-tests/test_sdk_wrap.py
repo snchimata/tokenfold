@@ -294,6 +294,44 @@ class TestProviderWrappers(unittest.TestCase):
                 self.assertIs(sent["messages"], args["messages"])
                 self.assertEqual(len(source.sent), 1)
 
+    def test_non_json_tool_text_keeps_its_group_without_blocking_an_independent_group(self):
+        opaque = 16_234_567_890_123_456_789
+        entry = {"type": "text", "text": opaque}
+        args = chat_args([{"type": "text", "text": ORIGINAL}, entry])
+        sibling = chat_args()
+        sibling["messages"][1]["tool_calls"][0]["id"] = "two"
+        sibling["messages"][2]["tool_call_id"] = "two"
+        args["messages"].extend(sibling["messages"])
+        source, receipts, wires = SyncChat(), [], []
+        with Tokenfold(policy={"deadline_ms": 3000}) as tf:
+            native = tf._client
+
+            class Spy:
+                def __getattr__(self, name):
+                    return getattr(native, name)
+
+                def prepare_wrapper_json(self, wire):
+                    wires.append(wire)
+                    return native.prepare_wrapper_json(wire)
+
+            tf._client = Spy()
+            sent = tf.wrap(source, on_receipt=receipts.append).chat.completions.create(**args)
+
+        self.assertEqual(len(source.sent), 1)
+        self.assertIs(source.sent[0], sent)
+        self.assertIs(sent["messages"][2], args["messages"][2])
+        self.assertIs(sent["messages"][2]["content"][1], entry)
+        self.assertIs(entry["text"], opaque)
+        self.assertEqual(sent["messages"][5]["content"], PATCHED)
+        self.assertEqual(args["messages"][5]["content"], ORIGINAL)
+        wire, = wires
+        projection = json.loads(json.loads(wire)["request"])
+        self.assertIsNone(projection["messages"][2]["content"][1]["text"])
+        receipt, = receipts
+        self.assertNotIn(str(opaque), wire + json.dumps(receipt, default=dict))
+        self.assertEqual(receipt["sdk_accounting"]["counter_id"], "tokenfold:wrapper-skeleton")
+        self.assertEqual([unit["path"] for unit in receipt["units"]], ["/messages/5/content"])
+
     def test_chat_tool_part_mutation_during_native_preparation_discards_patch(self):
         for change in ({"prompt_cache_breakpoint": object()}, {"type": "input_audio"}):
             with self.subTest(change=change):
