@@ -123,10 +123,15 @@ test('score waits do not occupy libuv; waiting abort does not kill active child;
 test('queue timeout and close wake waiters and reap the owned child', async t => {
   const fixture=runtimeFixture(t);if(!fixture)return;
   const {root,select}=fixture;
-  const client=new tf.Tokenfold({select,scoreWaitTimeoutMs:30});t.after(()=>client.close());
+  // Allow Windows to schedule the first ticket; the fake active scorer holds for 60 seconds.
+  const client=new tf.Tokenfold({select,scoreWaitTimeoutMs:1000});t.after(()=>client.close());
   const active=client.fit(context('hold'),{targetTokens:8,allowSelection:true});
-  const completion=active.then(result=>({result}),error=>({error}));
-  await waitFor(()=>existsSync(join(root,'active')));
+  let finished;
+  const completion=active.then(result=>(finished={result}),error=>(finished={error}));
+  const marker=join(root,'active');
+  await waitFor(()=>existsSync(marker)||finished!==undefined);
+  assert.ok(existsSync(marker),
+    `first score finished before activation: ${finished?.error?.name??finished?.result?.reason??'no result'} (scorerAttempted=${finished?.result?.receipt.scorerAttempted??'unknown'})`);
   const timeout=await client.fit(context(),{targetTokens:8,allowSelection:true});
   assert.equal(timeout.reason,'scorer_queue_timeout');assert.equal(timeout.receipt.scorerAttempted,false);
   assert.equal(readFileSync(join(root,'active'),'utf8'),'hold','a queued timeout must not replace the active score');
