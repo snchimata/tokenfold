@@ -94,9 +94,13 @@ try {
         throw 'Archive SHA-256 verification failed.'
     }
     if (Get-Command gh -ErrorAction SilentlyContinue) {
-        & gh attestation verify $bundle --hostname github.com --repo $repo `
-            --signer-workflow "$repo/.github/workflows/release.yml" --source-ref "refs/tags/$Tag" `
-            --deny-self-hosted-runners | Out-Null
+        $priorPrompt = $env:GH_PROMPT_DISABLED
+        try {
+            $env:GH_PROMPT_DISABLED = '1'
+            & gh attestation verify $bundle --hostname github.com --repo $repo `
+                --signer-workflow "$repo/.github/workflows/release.yml" --source-ref "refs/tags/$Tag" `
+                --deny-self-hosted-runners | Out-Null
+        } finally { $env:GH_PROMPT_DISABLED = $priorPrompt }
         if ($LASTEXITCODE -ne 0) { throw 'Archive attestation verification failed.' }
     } else {
         Write-Warning 'GitHub CLI not found; verified SHA-256 only, not release provenance.'

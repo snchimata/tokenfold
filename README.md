@@ -292,7 +292,9 @@ explicit tag: `bash ./install.sh v0.7.0` on Linux or macOS, or
 They require curl 8.4 or later and system tar, and verify the archive SHA-256
 before unpacking. If a supported GitHub CLI is
 installed, they also require its [archive attestation verification](https://cli.github.com/manual/gh_attestation_verify)
-to pass for that tag and release workflow; without `gh`, the warning means only
+to pass for that tag and release workflow. Online verification requires GitHub
+CLI authentication (`gh auth login` or `GH_TOKEN`), even for a public repository;
+without `gh`, the warning means only
 the checksum was verified. A failed attestation is never ignored.
 
 The installers print the versioned directory containing both executables and do

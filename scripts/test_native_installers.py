@@ -64,7 +64,7 @@ function curl.exe {
 }
 function gh {
     $all = ' ' + ($args -join ' ') + ' '
-    if ($args[0] -cne 'attestation' -or $args[1] -cne 'verify' -or
+    if ($env:GH_PROMPT_DISABLED -cne '1' -or $args[0] -cne 'attestation' -or $args[1] -cne 'verify' -or
         !$all.Contains(' --repo snchimata/tokenfold ') -or
         !$all.Contains(' --hostname github.com ') -or !$all.Contains(' --deny-self-hosted-runners ') -or
         !$all.Contains(" --source-ref refs/tags/$env:FIXTURE_TAG ") -or
@@ -73,7 +73,9 @@ function gh {
     }
     $global:LASTEXITCODE = [int]$env:FIXTURE_ATTEST_RESULT
 }
-& $env:FIXTURE_INSTALLER -Tag $env:FIXTURE_INPUT_TAG -InstallRoot $env:FIXTURE_TARGET
+$env:GH_PROMPT_DISABLED = 'prior-value'
+try { & $env:FIXTURE_INSTALLER -Tag $env:FIXTURE_INPUT_TAG -InstallRoot $env:FIXTURE_TARGET }
+finally { if ($env:GH_PROMPT_DISABLED -cne 'prior-value') { throw 'GH_PROMPT_DISABLED was not restored' } }
 '''
 
 
