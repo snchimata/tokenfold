@@ -18,6 +18,16 @@ function sdkTargets(workflow) {
   return [...workflow.matchAll(/^\s+- \{os: [^,]+, target: ([\w-]+)[,}]/gm)].map(m => m[1]).sort();
 }
 
+test("CI and release lint check workflows with a verified actionlint binary", () => {
+  const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const tool = readFileSync(new URL("./lint-workflows.sh", import.meta.url), "utf8");
+  for (const lint of [job("lint"), release.match(/\n  lint:\n([\s\S]*?)(?=\n  \w)/)?.[1] ?? ""]) {
+    assert.match(lint, /run: bash scripts\/lint-workflows\.sh/);
+  }
+  assert.match(tool, /actionlint\/releases\/download\/v1\.7\.12\/actionlint_1\.7\.12_linux_amd64\.tar\.gz/);
+  assert.match(tool, /[a-f0-9]{64}.*\n.*sha256sum -c/);
+});
+
 test("one Linux release build feeds both Node versions and evaluation", () => {
   assert.equal((workflow.match(/run: cargo build --release --locked -p tokenfold-cli/g) ?? []).length, 1);
   const producer = job("linux-binaries");

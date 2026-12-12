@@ -40,6 +40,7 @@ jobs:
         run: |
           version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
           test "$GITHUB_REF_NAME" = "v$version"
+      - run: bash scripts/lint-workflows.sh
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -171,7 +172,7 @@ jobs:
           if-no-files-found: error
 
   appimage:
-    name: appimage (anylinux-${{ matrix.arch }})
+    name: appimage
     needs: [lint, test, security, golden-cross-platform, fidelity-smoke]
     uses: ./.github/workflows/appimage-build.yml
 

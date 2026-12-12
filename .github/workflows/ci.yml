@@ -45,6 +45,7 @@ jobs:
         with:
           key: ${{ runner.os }}-${{ runner.arch }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - run: bash scripts/lint-workflows.sh
       - run: cargo fmt --all --check
       - run: python3 scripts/check-release-versions.py
       - run: cargo clippy --workspace --all-targets -- -D warnings
