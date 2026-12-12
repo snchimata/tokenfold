@@ -3,7 +3,9 @@ use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use clap::{ArgAction, CommandFactory, Parser, error::ErrorKind, parser::ValueSource};
+use clap::{
+    Arg, ArgAction, CommandFactory, FromArgMatches, Parser, error::ErrorKind, parser::ValueSource,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -475,11 +477,19 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
         policy: super::PolicySection,
     }
 
-    let schema = ProxyArgs::command();
+    // Keep this private argv-only role out of the public ProxyArgs structure.
+    let schema = ProxyArgs::command().arg(
+        Arg::new("claude_service")
+            .long("claude-service")
+            .hide(true)
+            .action(ArgAction::SetTrue)
+            .conflicts_with_all(["launch_stdio", "healthcheck"]),
+    );
     let flags = schema
         .clone()
         .try_get_matches_from(&argv)
         .map_err(ProxyArgsError::Cli)?;
+    let claude_service = flags.get_flag("claude_service");
     let config_env = std::env::var_os("TOKENFOLD_PROXY_CONFIG")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
@@ -509,7 +519,13 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
         let Some(long) = arg.get_long() else { continue };
         if matches!(
             id,
-            "config" | "help" | "version" | "launch_stdio" | "healthcheck" | "uds"
+            "config"
+                | "help"
+                | "version"
+                | "launch_stdio"
+                | "claude_service"
+                | "healthcheck"
+                | "uds"
         ) {
             continue;
         }
@@ -566,10 +582,23 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
     effective.extend(argv.into_iter().skip(1));
     // Clap errors for inherited values can quote secrets. The explicit argv was already
     // validated above, so never print the final parser's raw error.
-    let mut args = ProxyArgs::try_parse_from(effective).map_err(|_| {
-        ProxyArgsError::config("invalid proxy option from [proxy] or TOKENFOLD_PROXY_*; see --help")
-    })?;
-    if args.launch_stdio && sources["upstream_timeout_secs"] == ProxySource::Default {
+    let mut args = schema
+        .try_get_matches_from(effective)
+        .and_then(|mut matches| ProxyArgs::from_arg_matches_mut(&mut matches))
+        .map_err(|_| {
+            ProxyArgsError::config(
+                "invalid proxy option from [proxy] or TOKENFOLD_PROXY_*; see --help",
+            )
+        })?;
+    if claude_service && args.client_usage != "uncompressed" {
+        return Err(invalid_value(
+            ProxySource::Flag,
+            "--claude-service requires uncompressed client usage",
+        ));
+    }
+    if (args.launch_stdio || claude_service)
+        && sources["upstream_timeout_secs"] == ProxySource::Default
+    {
         // Leave room for a ten-minute Claude stream plus the rest of its exchange.
         args.upstream_timeout_secs = args.launcher_exchange_default_secs();
     }
@@ -871,12 +900,12 @@ mod tests {
     }
 
     #[test]
-    fn claude_owned_proxy_defaults_to_a_longer_exchange_without_overriding_host_limits() {
+    fn claude_roles_default_to_a_longer_exchange_without_overriding_host_limits() {
         const CHILD: &str = "TOKENFOLD_TEST_CLAUDE_EXCHANGE_TIMEOUT";
         const TIMEOUT: &str = "TOKENFOLD_PROXY_UPSTREAM_TIMEOUT_SECS";
         if let Some(path) = std::env::var_os(CHILD) {
             let config = PathBuf::from(path);
-            let resolve = |mode: &str, owned, extra: &[&str]| {
+            let resolve = |mode: &str, role: Option<&str>, extra: &[&str]| {
                 let mut argv = vec![
                     OsString::from("tokenfold-proxy"),
                     "--config".into(),
@@ -884,46 +913,68 @@ mod tests {
                     "--client-usage".into(),
                     mode.into(),
                 ];
-                if owned {
-                    argv.push("--launch-stdio".into());
-                }
+                argv.extend(role.map(OsString::from));
                 argv.extend(extra.iter().copied().map(OsString::from));
-                let resolved = resolve_proxy_args(argv).unwrap();
+                let resolved = resolve_proxy_args(argv)?;
                 assert_eq!(resolved.args.stream_timeout_secs, Some(9));
-                (
+                Ok::<_, ProxyArgsError>((
                     resolved.args.upstream_timeout_secs,
                     resolved.sources["upstream_timeout_secs"],
-                )
+                ))
             };
+            let claude_modes = [Some("--launch-stdio"), Some("--claude-service")];
             if std::env::var_os(TIMEOUT).is_some() {
-                assert_eq!(
-                    resolve("uncompressed", true, &[]),
-                    (330, ProxySource::Environment)
-                );
-                assert_eq!(
-                    resolve("uncompressed", true, &["--upstream-timeout-secs=340"]),
-                    (340, ProxySource::Flag)
-                );
+                for role in claude_modes {
+                    assert_eq!(
+                        resolve("uncompressed", role, &[]).unwrap(),
+                        (330, ProxySource::Environment)
+                    );
+                    assert_eq!(
+                        resolve("uncompressed", role, &["--upstream-timeout-secs=340"]).unwrap(),
+                        (340, ProxySource::Flag)
+                    );
+                }
             } else {
-                assert_eq!(resolve("provider", false, &[]), (300, ProxySource::Default));
-                assert_eq!(resolve("provider", true, &[]), (300, ProxySource::Default));
                 assert_eq!(
-                    resolve("uncompressed", false, &[]),
+                    resolve("provider", None, &[]).unwrap(),
                     (300, ProxySource::Default)
                 );
                 assert_eq!(
-                    resolve("uncompressed", true, &[]),
-                    (660, ProxySource::Default)
+                    resolve("provider", Some("--launch-stdio"), &[]).unwrap(),
+                    (300, ProxySource::Default)
                 );
+                assert!(resolve("provider", Some("--claude-service"), &[]).is_err());
+                assert!(
+                    resolve(
+                        "uncompressed",
+                        Some("--claude-service"),
+                        &["--launch-stdio"]
+                    )
+                    .is_err()
+                );
+                assert_eq!(
+                    resolve("uncompressed", None, &[]).unwrap(),
+                    (300, ProxySource::Default)
+                );
+                for role in claude_modes {
+                    assert_eq!(
+                        resolve("uncompressed", role, &[]).unwrap(),
+                        (660, ProxySource::Default)
+                    );
+                }
                 std::fs::write(
                     &config,
                     "[proxy]\nstream_timeout_secs = 9\nupstream_timeout_secs = 300\n",
                 )
                 .unwrap();
-                assert_eq!(
-                    resolve("uncompressed", true, &[]),
-                    (300, ProxySource::ConfigFile)
-                );
+                for role in claude_modes {
+                    assert_eq!(
+                        resolve("uncompressed", role, &[]).unwrap(),
+                        (300, ProxySource::ConfigFile)
+                    );
+                }
+                std::fs::write(&config, "[proxy]\nclaude_service = true\n").unwrap();
+                assert!(resolve("uncompressed", None, &[]).is_err());
             }
             return;
         }
@@ -942,8 +993,9 @@ mod tests {
             std::fs::write(&config, settings).unwrap();
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child
-                .args(["--exact", "config::proxy::tests::claude_owned_proxy_defaults_to_a_longer_exchange_without_overriding_host_limits"])
+                .args(["--exact", "config::proxy::tests::claude_roles_default_to_a_longer_exchange_without_overriding_host_limits"])
                 .env(CHILD, &config)
+                .env("TOKENFOLD_PROXY_CLAUDE_SERVICE", "true")
                 .env_remove("TOKENFOLD_PROXY_STREAM_TIMEOUT_SECS")
                 .env_remove(TIMEOUT);
             if let Some(timeout) = timeout {

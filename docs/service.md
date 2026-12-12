@@ -55,12 +55,19 @@ tokenfold launch claude --service-profile claude
 ```
 
 This profile uses the same one managed unit, but pins the balanced preset,
-Claude client accounting and the HTTPS Anthropic origin. It keeps its run
-registry and default state under the private `services/claude` subdirectory of
+Claude client accounting and the HTTPS Anthropic origin. Use matching
+Tokenfold CLI and proxy builds. The profile keeps its run registry and
+default state under the private `services/claude` subdirectory of
 your normal Tokenfold data root; normal launch discovery does not search it.
 Use the same normal data root when managing or joining the profile. Uninstall
 does not remove profile data. Changing between a standalone unit and this
-profile requires uninstalling the existing unit first.
+profile requires uninstalling the existing unit first. If you installed an
+earlier pre-release Claude profile, uninstall it before running the new
+`ensure` command. This keeps its existing profile data.
+
+The upstream exchange defaults to 660 seconds, as in a launcher-owned Claude
+proxy. An explicit timeout in trusted configuration or the service environment
+still applies; a nondefault timeout prevents warm reuse.
 
 An explicit warm launch adopts the existing service configuration, checks that
 the manager's PID owns the live registered loopback proxy, and never starts a

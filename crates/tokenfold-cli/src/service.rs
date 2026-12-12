@@ -96,7 +96,10 @@ mod linux {
     const HEADER: &str = "# Tokenfold managed unit v1\n[Unit]\nDescription=Tokenfold loopback proxy\n\n[Service]\nType=exec\nExecStart=\"";
     const ARG: &str = "\" --config \"";
     const BIND: &str = "\" --bind 127.0.0.1:8787";
-    const CLAUDE_PROFILE: &str = " --upstream https://api.anthropic.com --client-usage uncompressed --preset balanced\nEnvironment=\"TOKENFOLD_DATA_DIR=";
+    const CLAUDE_PROFILE: &str =
+        " --upstream https://api.anthropic.com --client-usage uncompressed --preset balanced";
+    const CLAUDE_SERVICE: &str = " --claude-service";
+    const PROFILE_DATA: &str = "\nEnvironment=\"TOKENFOLD_DATA_DIR=";
     const FOOTER: &str =
         "\nRestart=on-failure\nRestartSec=2s\n\n[Install]\nWantedBy=default.target\n";
     const SHOW: &[&str] = &[
@@ -377,7 +380,10 @@ mod linux {
         let data = if tail.is_empty() {
             None
         } else {
-            let path = Path::new(tail.strip_prefix(CLAUDE_PROFILE)?.strip_suffix('"')?);
+            // Continue to recognize exactly the pre-release stanza for cleanup.
+            let tail = tail.strip_prefix(CLAUDE_PROFILE)?;
+            let tail = tail.strip_prefix(CLAUDE_SERVICE).unwrap_or(tail);
+            let path = Path::new(tail.strip_prefix(PROFILE_DATA)?.strip_suffix('"')?);
             safe_unit_path(path)?;
             Some(path)
         };
@@ -619,6 +625,8 @@ mod linux {
             if matches!(profile, Some(Profile::Claude)) {
                 let data = data_base.join("services/claude");
                 body.push_str(CLAUDE_PROFILE);
+                body.push_str(CLAUDE_SERVICE);
+                body.push_str(PROFILE_DATA);
                 body.push_str(
                     safe_unit_path(&data)
                         .ok_or_else(|| problem("invalid service profile data path"))?,
@@ -949,6 +957,36 @@ mod tests {
             "Environment=\"TOKENFOLD_DATA_DIR={}\"",
             data.display()
         )));
+        let exec = body
+            .lines()
+            .find_map(|line| line.strip_prefix("ExecStart="))
+            .unwrap();
+        let positional = format!("\"{}\" --config \"{}\" ", proxy.display(), config.display());
+        let mut proxy_argv = vec![
+            "tokenfold-proxy".into(),
+            "--config".into(),
+            config.clone().into_os_string(),
+        ];
+        proxy_argv.extend(
+            exec.strip_prefix(&positional)
+                .unwrap()
+                .split_ascii_whitespace()
+                .map(std::ffi::OsString::from),
+        );
+        let resolved =
+            tokenfold_core::config::proxy::resolve_proxy_args(proxy_argv.clone()).unwrap();
+        assert!(
+            resolved.args.uses_default_upstream_transport(),
+            "generated Claude service has incompatible default upstream timeout: {} seconds",
+            resolved.args.upstream_timeout_secs
+        );
+        assert!(!resolved.args.launch_stdio);
+
+        // Restarting with a trusted config can still change this limit, even for a managed profile.
+        fs::write(&config, "[proxy]\nupstream_timeout_secs = 420\n").unwrap();
+        let overridden = tokenfold_core::config::proxy::resolve_proxy_args(proxy_argv).unwrap();
+        assert_eq!(overridden.args.upstream_timeout_secs, 420);
+        assert!(!overridden.args.uses_default_upstream_transport());
         assert!(!base.join("run").exists());
         let registry = data.join("run");
         fs::create_dir(&registry).unwrap();
@@ -963,6 +1001,17 @@ mod tests {
         drops.set("/unknown/drop-in.conf");
         assert!(service.active_profile_in(Profile::Claude, &base).is_err());
         drops.set("");
+        let foreign = body.replace(" --claude-service", " --claude-service --launch-stdio");
+        fs::write(&unit, foreign).unwrap();
+        assert!(service.active_profile_in(Profile::Claude, &base).is_err());
+        let previous = body.replace(" --claude-service", "");
+        fs::write(&unit, &previous).unwrap();
+        assert!(
+            service
+                .handle_in(&ensure, Some(&proxy), Some(&config), &base)
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&unit).unwrap(), previous);
         service
             .handle_in(&Action::Uninstall, None, None, &base)
             .unwrap();
