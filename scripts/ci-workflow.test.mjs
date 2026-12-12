@@ -44,6 +44,34 @@ test("one Linux release build feeds both Node versions and evaluation", () => {
   assert.match(job("eval-harness"), /TOKENFOLD_PROXY_BIN: \$\{\{ github.workspace \}\}\/target\/release\/tokenfold-proxy/);
 });
 
+test("stock Linux launcher qualification requires an opted-in same-repo PR", () => {
+  const qualification = job("named-client-loopback");
+  assert.match(qualification, /needs: linux-binaries/);
+  assert.match(qualification, /github.event_name == 'pull_request' &&\s+github.event.pull_request.head.repo.full_name == github.repository &&\s+contains\(github.event.pull_request.labels.\*.name, 'named-client-loopback'\)/);
+  assert.match(qualification, /runs-on: ubuntu-24\.04/);
+  assert.match(qualification, /permissions:\n\s+contents: read/);
+  assert.match(qualification, /persist-credentials: false/);
+  assert.match(qualification, /actions\/download-artifact@v8\n\s+with:\n\s+name: linux-binaries/);
+  assert.doesNotMatch(qualification, /cargo build|github-token:|run-id:|secrets\.|contents: write/);
+});
+
+test("stock Linux launcher qualification verifies native assets before loopback isolation", () => {
+  const qualification = job("named-client-loopback");
+  assert.match(qualification, /https:\/\/downloads\.claude\.ai\/claude-code-releases\/2\.1\.178\/linux-x64\/claude/);
+  assert.match(qualification, /https:\/\/github\.com\/openai\/codex\/releases\/download\/rust-v0\.147\.0\/codex-package-x86_64-unknown-linux-musl\.tar\.gz/);
+  assert.match(qualification, /sha256sum -c[\s\S]*[a-f0-9]{64}  claude\n\s+[a-f0-9]{64}  codex\.tar\.gz/);
+  assert.ok(qualification.indexOf("sha256sum -c") < qualification.indexOf("tar -x"));
+  assert.ok(qualification.indexOf("tar -x") < qualification.indexOf("sudo -n unshare"));
+  assert.match(qualification, /chmod 0755 "\$stage"/);
+  assert.match(qualification, /sudo -n unshare --net --mount --propagation private -- bash -euo pipefail/);
+  assert.match(qualification, /ip link set lo up[\s\S]*map\(\.ifname\) == \["lo"\]/);
+  assert.match(qualification, /ipv4=\$\(ip -4 route show default\)\s+ipv6=\$\(ip -6 route show default\)\s+test -z "\$ipv4\$ipv6"/);
+  assert.match(qualification, /mount -o remount,bind,ro,nosuid,nodev/);
+  assert.match(qualification, /setpriv --reuid=nobody --regid=nogroup --clear-groups[\s\S]*--no-new-privs[\s\S]*env -i/);
+  assert.match(qualification, /python3 -B tests\/spikes\/claude_compaction_loopback\.py[\s\S]*python3 -B tests\/spikes\/codex_http_fallback\.py[\s\S]*--launcher/);
+  assert.doesNotMatch(qualification, /sysctl|--interactive|--privileged/);
+});
+
 test("only superseded PR CI runs share a cancellation group", () => {
   // PR numbers and push-run IDs must stay disjoint even if their numeric values match.
   const group = (event, pr, run) => workflow.match(/^  group: (.+)$/m)[1]

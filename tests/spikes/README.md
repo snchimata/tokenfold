@@ -88,3 +88,9 @@ dependency. It uses a disposable native API-key login and checks that the
 launcher refuses to start without one. Omit `--launcher` to use only the
 interactive preview argv. None of these modes qualifies ChatGPT auth, a
 WebSocket relay, or a commercial provider.
+
+Maintainers can opt a same-repository PR into the hosted Linux checks by adding
+the `named-client-loopback` label before the next normal PR CI event. The job
+uses that run's CLI and proxy binaries, checksum-pinned native clients, and an
+isolated loopback network. It records offline launcher evidence only; it does
+not use provider credentials or publish anything.

@@ -117,6 +117,82 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  named-client-loopback:
+    name: named-client-loopback
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'named-client-loopback')
+    needs: linux-binaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-binaries
+          path: target/release
+      - name: Qualify pinned stock launchers against the same-run candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 022
+          stage=$(mktemp -d "$RUNNER_TEMP/named-client.XXXXXXXX")
+          chmod 0755 "$stage"
+          mkdir -p "$stage/codex" "$stage/tokenfold" "$stage/tests/spikes" "$stage/tests/fixtures/agent-replay"
+          install -m 0755 target/release/{tokenfold,tokenfold-proxy} "$stage/tokenfold/"
+          install -m 0644 tests/spikes/{claude_compaction_loopback,codex_http_fallback}.py "$stage/tests/spikes/"
+          install -m 0644 tests/fixtures/agent-replay/claude-compaction.json "$stage/tests/fixtures/agent-replay/"
+          printf 'Candidate checkout: %s\n' "$(git rev-parse HEAD)"
+          sha256sum "$stage/tokenfold/"{tokenfold,tokenfold-proxy}
+
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            'https://downloads.claude.ai/claude-code-releases/2.1.178/linux-x64/claude' -o "$stage/claude"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            'https://github.com/openai/codex/releases/download/rust-v0.147.0/codex-package-x86_64-unknown-linux-musl.tar.gz' -o "$stage/codex.tar.gz"
+          # Anthropic's versioned manifest and the Codex rust-v0.147.0 release asset digest.
+          (
+            cd "$stage"
+            sha256sum -c <<'CHECKSUMS'
+          17ed1a983a49404c4673de286419a8fd6617c92440a2e0f789bcc413a3b14de1  claude
+          bd758d53d56e41dc65e045f4589df79a038ed197a011adcb52a258e6ad64cfda  codex.tar.gz
+          CHECKSUMS
+          )
+          chmod 0755 "$stage/claude"
+          tar -xzf "$stage/codex.tar.gz" --no-same-owner --no-same-permissions -C "$stage/codex"
+          test -x "$stage/codex/bin/codex"
+
+          # The clients run only after the new namespace is verified. Hide host runtime sockets
+          # in /run and /tmp, and make the staged binaries and fixtures read-only in the probe.
+          sudo -n unshare --net --mount --propagation private -- bash -euo pipefail -c '
+            ip link set lo up
+            ip -j link show | jq -e '\''map(.ifname) == ["lo"]'\''
+            ipv4=$(ip -4 route show default)
+            ipv6=$(ip -6 route show default)
+            test -z "$ipv4$ipv6"
+            mount -t tmpfs -o nosuid,nodev,noexec,mode=0755 tmpfs /run
+            mount -t tmpfs -o nosuid,nodev,mode=1777 tmpfs /tmp
+            mkdir /tmp/fixture
+            mount --bind "$1" /tmp/fixture
+            mount -o remount,bind,ro,nosuid,nodev /tmp/fixture
+            install -d -o nobody -g nogroup -m 0700 /tmp/home
+            cd /tmp/fixture
+            exec setpriv --reuid=nobody --regid=nogroup --clear-groups \
+              --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs \
+              env -i PATH=/usr/bin:/bin HOME=/tmp/home TMPDIR=/tmp bash -eus
+          ' _ "$stage" <<'PROBES'
+          test "$(id -u)" != 0
+          test "$(./codex/bin/codex --version)" = 'codex-cli 0.147.0'
+          python3 -B tests/spikes/claude_compaction_loopback.py \
+            --claude "$PWD/claude" --tokenfold "$PWD/tokenfold/tokenfold"
+          python3 -B tests/spikes/codex_http_fallback.py \
+            --codex "$PWD/codex/bin/codex" --tokenfold "$PWD/tokenfold/tokenfold" --launcher
+          PROBES
+
   node-api:
     name: node-api (Node ${{ matrix.node }})
     timeout-minutes: 10
