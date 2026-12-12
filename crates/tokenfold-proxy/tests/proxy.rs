@@ -4558,7 +4558,7 @@ fn enabling_observations_shrinks_only_the_tool_result() {
     let expected = host_feature_digest(&proxy);
     assert_eq!(
         expected,
-        "da3715c69003359c8300988957acb6124f2103773d46324aaa9a868ea6ae26d0"
+        "28726a00ebc3090c282755fa553210e8884223d2d99af037b5a1b8d60783dbdf"
     );
     assert_eq!(
         response.headers()["x-tokenfold-feature-digest"]
@@ -6690,7 +6690,7 @@ fn reversible_proxy_fidelity_only_publishes_retrievable_markers_with_consent() {
     assert_eq!(body["content"], original["rows"][index].to_string());
     assert_eq!(
         body["strategies"],
-        serde_json::json!([{"id":"json_prune","version":"1.2.0"}])
+        serde_json::json!([{"id":"json_prune","version":"1.3.0"}])
     );
     let wire = serde_json::json!({"text":report["content"],"store":{"data_dir":root}}).to_string();
     let restore = || -> serde_json::Value {

@@ -39,7 +39,7 @@ use crate::retrieval_store::hex_sha256;
 use crate::token_estimator::TokenEstimator;
 
 pub const TRANSFORM_ID: &str = "json_prune";
-pub const TRANSFORM_VERSION: &str = "1.2.0";
+pub const TRANSFORM_VERSION: &str = "1.3.0";
 
 /// Bounded regexes over decoded JSON keys or scalar values, never encoded wire fragments.
 #[derive(Clone)]
@@ -447,7 +447,11 @@ pub(crate) fn prune_with_counts(
         }
         let mut kept = Vec::with_capacity(array.items.len());
         for item in array.items {
-            if has_structural_failure_signal(item) {
+            let Some(failure) = structural_failure_signal_checked(item, || counter.expired())
+            else {
+                return Ok(PruneAttempt::Uncounted);
+            };
+            if failure {
                 kept.push(true);
             } else {
                 let Some(nested_failure) = nested_failure_signal(item, &mut counter) else {
@@ -1205,48 +1209,84 @@ const FAILURE_LABELS: &[&str] = &["error", "failed", "failure", "fatal", "critic
 /// matching on serialized text (which would false-positive on e.g. `"error_count": 0` or
 /// `"failed": false`, since those strings literally contain the flagged word).
 pub(super) fn has_structural_failure_signal(item: &Value) -> bool {
+    structural_failure_signal_checked(item, || false).unwrap_or(false)
+}
+
+fn structural_failure_signal_checked(
+    item: &Value,
+    mut expired: impl FnMut() -> bool,
+) -> Option<bool> {
     let Value::Object(map) = item else {
-        return false;
+        return Some(false);
     };
-    for (k, v) in map {
-        let lower = k.to_ascii_lowercase();
-        if STATUS_FALSE_KEYS.contains(&lower.as_str()) && v == &Value::Bool(false) {
-            return true;
+    for (index, (key, value)) in map.iter().enumerate() {
+        if index.is_multiple_of(64) && expired() {
+            return None;
         }
-        if FAILURE_TRUE_KEYS.contains(&lower.as_str()) && v == &Value::Bool(true) {
-            return true;
+        let key_is = |names: &[&str]| names.iter().any(|name| key.eq_ignore_ascii_case(name));
+        if (value == &Value::Bool(false) && key_is(STATUS_FALSE_KEYS))
+            || (value == &Value::Bool(true) && key_is(FAILURE_TRUE_KEYS))
+        {
+            return Some(true);
         }
-        if lower == "error"
-            && match v {
+        if key.eq_ignore_ascii_case("error")
+            && match value {
                 Value::Bool(error) => *error,
-                Value::String(error) => !error.trim().is_empty(),
+                Value::String(error) => !trim_failure_text(error, &mut expired)?.is_empty(),
                 Value::Object(error) => !error.is_empty(),
                 _ => false,
             }
         {
-            return true;
+            return Some(true);
         }
-        if (ERROR_COUNT_KEYS.contains(&lower.as_str()) && v.as_f64().is_some_and(|f| f > 0.0))
-            || (lower == "errors" && v.as_array().is_some_and(|errors| !errors.is_empty()))
+        if (value.as_f64().is_some_and(|f| f > 0.0) && key_is(ERROR_COUNT_KEYS))
+            || (value.as_array().is_some_and(|errors| !errors.is_empty())
+                && key.eq_ignore_ascii_case("errors"))
         {
-            return true;
+            return Some(true);
         }
-        if STATUS_CODE_KEYS.contains(&lower.as_str())
-            && v.as_i64().is_some_and(|n| (400..=599).contains(&n))
-        {
-            return true;
+        if value.as_i64().is_some_and(|n| (400..=599).contains(&n)) && key_is(STATUS_CODE_KEYS) {
+            return Some(true);
         }
-        if STATUS_LABEL_KEYS.contains(&lower.as_str())
-            && v.as_str().is_some_and(|label| {
-                FAILURE_LABELS
-                    .iter()
-                    .any(|failure| label.trim().eq_ignore_ascii_case(failure))
-            })
-        {
-            return true;
+        if let Some(label) = value.as_str().filter(|_| key_is(STATUS_LABEL_KEYS)) {
+            let label = trim_failure_text(label, &mut expired)?;
+            if FAILURE_LABELS
+                .iter()
+                .any(|failure| label.eq_ignore_ascii_case(failure))
+            {
+                return Some(true);
+            }
         }
     }
-    false
+    Some(false)
+}
+
+fn trim_failure_text<'a>(text: &'a str, expired: &mut impl FnMut() -> bool) -> Option<&'a str> {
+    if text.len() <= 4096 {
+        return Some(text.trim());
+    }
+    let Some((start, _)) = first_non_whitespace(text.char_indices(), expired)? else {
+        return Some("");
+    };
+    let (end, last) = first_non_whitespace(text.char_indices().rev(), expired)?
+        .expect("a non-whitespace character exists");
+    Some(&text[start..end + last.len_utf8()])
+}
+
+fn first_non_whitespace(
+    chars: impl Iterator<Item = (usize, char)>,
+    expired: &mut impl FnMut() -> bool,
+) -> Option<Option<(usize, char)>> {
+    for (index, item) in chars.enumerate() {
+        // 1,024 Unicode scalar values span at most 4 KiB.
+        if index.is_multiple_of(1024) && expired() {
+            return None;
+        }
+        if !item.1.is_whitespace() {
+            return Some(Some(item));
+        }
+    }
+    Some(None)
 }
 
 // Inner array rows cannot be selected separately, so protect the enclosing selectable row.
@@ -1257,7 +1297,9 @@ fn nested_failure_signal(value: &Value, counter: &mut PruneCounter<'_>) -> Optio
                 if counter.expired() {
                     return None;
                 }
-                if has_structural_failure_signal(item) || nested_failure_signal(item, counter)? {
+                if structural_failure_signal_checked(item, || counter.expired())?
+                    || nested_failure_signal(item, counter)?
+                {
                     return Some(true);
                 }
             }
@@ -1677,6 +1719,55 @@ mod tests {
             "expiry inside the nested scan must beat pricing"
         );
         assert!(matches!(outcome, PruneAttempt::Uncounted));
+    }
+
+    #[test]
+    fn typed_failure_scans_stop_on_deadline_inside_wide_rows_and_long_labels() {
+        let mut wide: serde_json::Map<_, _> = (0..4096)
+            .map(|index| (format!("annotation_{index}"), Value::Null))
+            .collect();
+        wide.insert("status".into(), serde_json::json!("critical"));
+        let whitespace = " \t\u{3000}".repeat(50_000);
+        for (case, row) in [
+            ("wide row", Value::Object(wide)),
+            (
+                "trailing label space",
+                serde_json::json!({"STATUS": format!("FaTaL{whitespace}")}),
+            ),
+            (
+                "leading error space",
+                serde_json::json!({"error": format!("{whitespace}the job failed")}),
+            ),
+        ] {
+            assert!(has_structural_failure_signal(&row), "{case}");
+            for nested in [false, true] {
+                let first = if nested {
+                    serde_json::json!({"payload": {"records": [row]}})
+                } else {
+                    row.clone()
+                };
+                let mut batches = vec![first];
+                batches.extend(vec![serde_json::json!({"failed": true}); 5]);
+                let mut polls = 0;
+                let outcome = prune_with_counts(
+                    PruneInput::Admitted(serde_json::json!({"batches": batches})),
+                    &opts(0.0),
+                    (0, None),
+                    true,
+                    None,
+                    None,
+                    PruneCounter::Bounded(&ByteHeuristicEstimator, &mut || {
+                        polls += 1;
+                        polls >= 32
+                    }),
+                )
+                .unwrap();
+                assert!(
+                    matches!(outcome, PruneAttempt::Uncounted),
+                    "{case}, nested={nested}: expiry must interrupt typed matching, got {polls} polls"
+                );
+            }
+        }
     }
 
     #[test]
