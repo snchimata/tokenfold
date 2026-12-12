@@ -32,15 +32,17 @@ class _InlineCap(Exception):
     pass
 
 
-def _same_schema(value, expected):
+def _same_schema(value, expected, checked_dict):
     # Follow only the bounded public schema, without invoking equality on custom objects.
     if type(value) is not type(expected):
         return False
     if type(expected) is dict:
-        return (len(value) == len(expected) and all(type(key) is str for key in value)
-                and all(key in value and _same_schema(value[key], item) for key, item in expected.items()))
+        return (len(value) == len(expected) and checked_dict(value)
+                and all(key in value and _same_schema(value[key], item, checked_dict)
+                        for key, item in expected.items()))
     if type(expected) is list:
-        return len(value) == len(expected) and all(_same_schema(a, b) for a, b in zip(value, expected))
+        return (len(value) == len(expected)
+                and all(_same_schema(a, b, checked_dict) for a, b in zip(value, expected)))
     return value == expected
 
 
@@ -64,9 +66,18 @@ class _Projection:
             return value
         return value if kind is bool or kind is int else None
 
+    def checked_dict(self, obj):
+        if type(obj) is not dict:
+            return False
+        # Iteration can scan deleted slots too; charge allocated storage, not live keys.
+        self.spend(dict.__sizeof__(obj) // 8)
+        if any(type(key) is not str for key in obj):
+            raise ValueError("wrapper dictionary keys must be strings")
+        return True
+
     def fields(self, obj, *keys):
         self.spend(len(keys) + 2)
-        return {key: self.scalar(obj[key]) for key in keys if key in obj} if type(obj) is dict else {}
+        return {key: self.scalar(obj[key]) for key in keys if key in obj} if self.checked_dict(obj) else {}
 
     def sequence(self, obj, project):
         kind = type(obj)
@@ -156,12 +167,12 @@ class _Projection:
     def schema(self, name, value):
         if name == "tokenfold_retrieve" and self.retrieve_schema is not None:
             schema, schema_bytes = self.retrieve_schema
-            if _same_schema(value, schema):
+            if _same_schema(value, schema, self.checked_dict):
                 self.spend(schema_bytes)
                 return schema
         out = self.fields(value, "type")
         props = value.get("properties") if type(value) is dict else None
-        if type(props) is dict and "ref" in props:
+        if self.checked_dict(props) and "ref" in props:
             out["properties"] = {"ref": self.fields(props["ref"], "type")}
         return out
 
@@ -187,7 +198,9 @@ class _Projection:
         return out
 
 
-def _apply(original, baseline, patches):
+def _apply(original, baseline, patches, cap=None):
+    if not patches:
+        return original
     # Build the path tree once so every changed container is copied at most once.
     edits = {}
     for patch in patches:
@@ -199,6 +212,8 @@ def _apply(original, baseline, patches):
             node = node.setdefault(part, {})
         node[None] = patch["text"]
 
+    budget = _Projection(cap)
+
     def copy(value, source, tree):
         kind = type(value)
         if None in tree:
@@ -206,6 +221,7 @@ def _apply(original, baseline, patches):
                 raise ValueError("wrapper request changed before patch")
             return tree[None]
         if kind is dict and type(source) is dict:
+            budget.checked_dict(value)
             result = value.copy()
             for part, child in tree.items():
                 result[part] = copy(value[part], source[part], child)
@@ -222,7 +238,7 @@ def _apply(original, baseline, patches):
             raise ValueError("invalid wrapper patch path")
         return result
 
-    return copy(original, baseline, edits) if edits else original
+    return copy(original, baseline, edits)
 
 
 def _method(method, protocol, options, native, skip, notify, template):
@@ -258,7 +274,7 @@ def _method(method, protocol, options, native, skip, notify, template):
             # Native preparation can release the GIL; a sibling may no longer be eligible.
             if patches and _Projection(cap, retrieve_schema).request(protocol, kwargs) != baseline:
                 return kwargs, "preparation_failed"
-            return _apply(kwargs, baseline, patches), reply["receipt"]
+            return _apply(kwargs, baseline, patches, cap), reply["receipt"]
         except Exception:
             return kwargs, "preparation_failed"
 

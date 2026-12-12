@@ -87,6 +87,52 @@ class TestWrapperShapes(unittest.TestCase):
                        [{"path": "/messages/0", "text": PATCHED}])
             self.assertEqual(seen, [])
 
+    def test_wrapper_rejects_non_string_mapping_keys_without_key_comparison(self):
+        seen = []
+
+        class OpaqueKey:
+            def __init__(self, slot):
+                self.slot = slot
+
+            def __hash__(self):
+                return hash(self.slot)
+
+            def __eq__(self, other):
+                seen.append("key comparison")
+                return True
+
+        part = {"type": "text", OpaqueKey("text"): ORIGINAL}
+        request = chat_args([part])
+        tool = {"type": "function", "name": "lookup", "parameters": {
+            "properties": {OpaqueKey("ref"): {"type": "string"}},
+        }}
+        seen.clear()
+        with self.subTest("nested text projection"):
+            with self.assertRaisesRegex(ValueError, "wrapper dictionary keys must be strings"):
+                _Projection(4096).request("openai_chat", request)
+            self.assertEqual(seen, [])
+        seen.clear()
+        with self.subTest("schema properties projection"):
+            with self.assertRaisesRegex(ValueError, "wrapper dictionary keys must be strings"):
+                _Projection(4096).request("openai_responses", {"tools": [tool]})
+            self.assertEqual(seen, [])
+        seen.clear()
+        with self.subTest("patch lookup"):
+            with self.assertRaisesRegex(ValueError, "wrapper dictionary keys must be strings"):
+                _apply(part, {"text": ORIGINAL}, [{"path": "/text", "text": PATCHED}])
+            self.assertEqual(seen, [])
+
+    def test_wrapper_budgets_dictionary_key_checks_before_scanning(self):
+        for deleted in (False, True):
+            with self.subTest(deleted=deleted):
+                wide = {f"vendor_{index}": None for index in range(1024)}
+                wide["messages"] = []
+                if deleted:
+                    for index in range(1024):
+                        del wide[f"vendor_{index}"]
+                with self.assertRaises(_InlineCap):
+                    _Projection(64).request("openai_chat", wide)
+
 
 class TestResponsesProjection(unittest.TestCase):
     def test_retrieval_schema_projection_is_typed_and_budgeted(self):
