@@ -13,6 +13,9 @@ const nativeResponse: Promise<Response> = wrap(openAI).responses.create({ model:
 wrap(openAI, { protocol: 'gemini_generate' });
 const counter: CounterHook = async input => [input.payload.length, 'exact'];
 const client = new Tokenfold({ counter, fidelity: 'lossy', allowUnrecoverable: true });
+const historicCalls: number | undefined = new Tokenfold({ ledger: true }).stats({ since: '24h' }).ledger?.recorded_calls;
+// @ts-expect-error SDK ledger durations use the CLI-style string shorthand
+client.stats({ since: 24 });
 const local: Promise<DoctorReport> = doctor();
 const clientLocal: Promise<DoctorReport> = client.doctor();
 const configured: Tokenfold = Tokenfold.fromConfig('tokenfold.toml', { targetTokens: 20 });
@@ -40,4 +43,4 @@ prepare({}, { representation: 'xml' });
 prepareRequest('text', { protocol: 'openai_chat' });
 // @ts-expect-error accounting views are immutable
 client.stats().calls = 0;
-void [text, hinted, data, provider, precise, label, restored, tokens, digest, wrong, parseReport, configured, local, clientLocal, saved, loaded, keys, deleted, nativeResponse];
+void [text, hinted, data, provider, precise, label, restored, tokens, digest, wrong, parseReport, configured, local, clientLocal, saved, loaded, keys, deleted, nativeResponse, historicCalls];

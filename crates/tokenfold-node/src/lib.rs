@@ -208,8 +208,10 @@ impl NativeSdkClient {
     }
 
     #[napi(js_name = "statsJson")]
-    pub fn stats_json(&self) -> Result<String> {
-        self.0.stats_json().map_err(|_| error("InternalError"))
+    pub fn stats_json(&self, since: Option<String>) -> Result<String> {
+        self.0
+            .stats_since_json(since.as_deref())
+            .map_err(|_| error("InternalError"))
     }
 
     #[napi(js_name = "doctorJson")]

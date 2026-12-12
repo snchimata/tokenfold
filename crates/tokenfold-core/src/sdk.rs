@@ -22,6 +22,7 @@ use crate::{
 
 mod client;
 mod handoff;
+mod ledger;
 mod restore;
 mod simulation;
 mod stepped;
@@ -157,6 +158,8 @@ enum Code {
     BadOption,
     NotJson,
     NeedsStore,
+    NeedsLedger,
+    LedgerUnavailable,
     StoreUnavailable,
     StoreFull,
     EnvOff,
@@ -192,6 +195,14 @@ impl ErrorData {
             Code::BadOption => ("input_error", "invalid or unsupported SDK option"),
             Code::NotJson => ("input_error", "input is not supported JSON"),
             Code::NeedsStore => ("unavailable_error", "this operation needs a store"),
+            Code::NeedsLedger => (
+                "unavailable_error",
+                "a time window requires an enabled SDK ledger",
+            ),
+            Code::LedgerUnavailable => (
+                "unavailable_error",
+                "SDK ledger must be a valid local ledger no larger than 16 MiB",
+            ),
             Code::StoreUnavailable => (
                 "unavailable_error",
                 "the local handoff store is unavailable",

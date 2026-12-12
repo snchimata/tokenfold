@@ -7,6 +7,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
+use super::ledger::{SdkLedger, Totals};
 use super::{
     ClientStore, Code, Decision, Draft, ErrorData, PrepareOptions, PrepareSession, ProviderAdapter,
     RestoreClient, finish_until, plan_provider, prepare, prepare_policy, resolve_store, restore,
@@ -23,6 +24,7 @@ use crate::report::{SimulationReport, SupportMode};
 #[serde(default, deny_unknown_fields)]
 struct OpenOptions {
     store: bool,
+    ledger: bool,
     namespace: Option<String>,
     data_dir: Option<PathBuf>,
     defaults: Map<String, Value>,
@@ -276,6 +278,7 @@ impl SdkClient {
     pub fn open(wire: &str) -> Result<Self, &'static str> {
         let OpenOptions {
             store,
+            ledger,
             namespace,
             data_dir,
             defaults,
@@ -294,6 +297,9 @@ impl SdkClient {
         apply_config_disables(&mut validation, &config_disabled).ok_or("bad_option")?;
         let options: PrepareOptions =
             serde_json::from_value(Value::Object(validation)).map_err(|_| "bad_option")?;
+        let ledger = ledger
+            .then(|| SdkLedger::new(data_dir.clone()))
+            .transpose()?;
         let store = resolve_store(store.then_some(restore::StoreOptions {
             namespace,
             data_dir,
@@ -311,7 +317,10 @@ impl SdkClient {
             defaults: configured,
             config_disabled,
             closed: AtomicBool::new(false),
-            preparation: Arc::default(),
+            preparation: Arc::new(PreparationActivity {
+                totals: Mutex::default(),
+                ledger,
+            }),
             restore: RestoreClient::default(),
         })
     }
@@ -534,20 +543,37 @@ impl SdkClient {
     }
 
     pub fn stats_json(&self) -> serde_json::Result<String> {
+        self.stats_since_json(None)
+    }
+
+    pub fn stats_since_json(&self, since: Option<&str>) -> serde_json::Result<String> {
         #[derive(Serialize)]
         struct Snapshot<'a> {
             #[serde(flatten)]
             preparation: &'a PreparationStats,
             retrieval: restore::RetrievalSnapshot,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            ledger: Option<Totals<'a>>,
         }
+        let ledger = match (&self.preparation.ledger, since) {
+            (None, Some(_)) => {
+                return serialize_reply(Err::<Snapshot<'_>, _>(ErrorData::new(Code::NeedsLedger)));
+            }
+            (None, None) => None,
+            (Some(store), since) => match store.totals(since) {
+                Ok(report) => Some(report),
+                Err(error) => return serialize_reply(Err::<Snapshot<'_>, _>(error)),
+            },
+        };
         let totals = self
             .preparation
-            .0
+            .totals
             .lock()
             .unwrap_or_else(|lock| lock.into_inner());
         serde_json::to_string(&Snapshot {
             preparation: &totals,
             retrieval: self.restore.snapshot(),
+            ledger,
         })
     }
 
@@ -624,8 +650,10 @@ impl SdkClient {
     }
 }
 
-#[derive(Default)]
-pub(super) struct PreparationActivity(Mutex<PreparationStats>);
+pub(super) struct PreparationActivity {
+    totals: Mutex<PreparationStats>,
+    ledger: Option<SdkLedger>,
+}
 
 #[derive(Default, Serialize)]
 struct PreparationStats {
@@ -649,7 +677,7 @@ impl PreparationActivity {
         {
             return;
         }
-        let mut stats = self.0.lock().unwrap_or_else(|lock| lock.into_inner());
+        let mut stats = self.totals.lock().unwrap_or_else(|lock| lock.into_inner());
         stats.calls = stats.calls.saturating_add(1);
         let reason = match result {
             Ok(decision) => {
@@ -690,6 +718,10 @@ impl PreparationActivity {
         if let Some(reason) = reason {
             increment(&mut stats.skips, &reason);
         }
+        drop(stats);
+        if let (Some(ledger), Ok(decision)) = (&self.ledger, result) {
+            ledger.record(decision);
+        }
     }
 }
 
@@ -701,6 +733,70 @@ fn increment(counts: &mut BTreeMap<String, u64>, key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opted_in_sdk_ledger_records_only_after_a_counted_preparation() {
+        let dir = std::env::temp_dir().join(format!(
+            "tokenfold-sdk-ledger-{}",
+            crate::stats::generate_request_id()
+        ));
+        let client =
+            SdkClient::open(&serde_json::json!({"ledger": true, "data_dir": dir}).to_string())
+                .unwrap_or_else(|code| panic!("ledger opt-in refused: {code}"));
+        let stats = |client: &SdkClient| -> Value {
+            serde_json::from_str(&client.stats_json().unwrap()).unwrap()
+        };
+        assert_eq!(stats(&client)["ledger"]["recorded_calls"], 0);
+        assert!(!dir.exists());
+        let response: Value = serde_json::from_str(
+            &client
+                .prepare_json_until(
+                    r#"{"input":{"kind":"text","text":"local private ledger fixture"}}"#,
+                    None,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(response.get("error").is_none(), "{response:?}");
+        assert_eq!(stats(&client)["ledger"]["recorded_calls"], 1);
+        let raw = std::fs::read_to_string(dir.join("ledger.db")).unwrap();
+        assert!(raw.contains(r#""surface":"sdk""#));
+        assert!(!raw.contains("local private ledger fixture"));
+        let store = crate::stats::LedgerStore::new(dir.join("ledger.db"));
+        let mut old = store.read_all().unwrap().remove(0);
+        old.request_id = "older-sdk-request".into();
+        old.timestamp = crate::stats::format_unix_timestamp(crate::stats::now_unix() - 3 * 86_400);
+        store.append(&old).unwrap();
+        let mut unrelated = old.clone();
+        unrelated.surface = "proxy".into();
+        store.append(&unrelated).unwrap();
+        assert_eq!(stats(&client)["ledger"]["recorded_calls"], 2);
+        let recent: Value =
+            serde_json::from_str(&client.stats_since_json(Some("24h")).unwrap()).unwrap();
+        assert_eq!(recent["ledger"]["recorded_calls"], 1);
+        assert_eq!(recent["ledger"]["window"], "24h");
+        let missing: Value = serde_json::from_str(
+            &SdkClient::open("{}")
+                .unwrap()
+                .stats_since_json(Some("24h"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(missing["error"]["code"], "needs_ledger");
+        let cancelled = SdkCancellation::default();
+        cancelled.cancel();
+        let _ = client
+            .prepare_json_until(
+                r#"{"input":{"kind":"text","text":"not committed"}}"#,
+                Some(&cancelled),
+            )
+            .unwrap();
+        assert_eq!(stats(&client)["ledger"]["recorded_calls"], 2);
+        std::fs::write(store.path(), b"invalid-private-row").unwrap();
+        assert_eq!(stats(&client)["error"]["code"], "ledger_unavailable");
+        assert!(!stats(&client).to_string().contains("invalid-private-row"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn simulation_preserves_the_internal_exit_code_from_its_adapter() {

@@ -437,7 +437,10 @@ pub fn merge_gain_snapshots(
         for row in &rows {
             let timestamp = &row.timestamp;
             if row.request_id.trim().is_empty()
-                || !matches!(row.surface.as_str(), "cli" | "wrap" | "proxy" | "mcp")
+                || !matches!(
+                    row.surface.as_str(),
+                    "cli" | "wrap" | "proxy" | "mcp" | "sdk"
+                )
                 || row.saved_tokens != row.original_tokens.saturating_sub(row.compressed_tokens)
                 || timestamp.len() != 20
                 || timestamp.as_bytes()[4] != b'-'
@@ -665,7 +668,7 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-fn parse_timestamp_to_unix(ts: &str) -> Option<u64> {
+pub(crate) fn parse_timestamp_to_unix(ts: &str) -> Option<u64> {
     let ts = ts.strip_suffix('Z')?;
     let (date, time) = ts.split_once('T')?;
     let mut date_parts = date.splitn(3, '-');
@@ -726,11 +729,40 @@ impl LedgerStore {
     }
 
     pub fn append(&self, record: &LedgerRecord) -> Result<(), TokenFoldError> {
+        let line = Self::record_line(record)?;
+        let (path, _lock) = self.lock()?;
+        Self::append_locked(&path, line)
+    }
+
+    /// The explicitly enabled SDK ledger never waits for another writer's lock.
+    pub(crate) fn try_append_sdk(&self, record: &LedgerRecord) -> Result<(), TokenFoldError> {
+        let ordinary_or_missing = |path: &Path| match fs::symlink_metadata(path) {
+            Ok(metadata) if ordinary_probe_file(&metadata) => Ok(()),
+            Ok(_) => Err(io::ErrorKind::InvalidInput.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        };
+        ordinary_or_missing(&self.path)?;
+        ordinary_or_missing(&ledger_sidecar(&self.path, ".lock"))?;
+        let (path, file) = self.open_lock()?;
+        let _lock = match file.try_lock() {
+            Ok(()) => LedgerLock(file),
+            Err(fs::TryLockError::WouldBlock) => return Ok(()),
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+        };
+        ordinary_or_missing(&path)?;
+        Self::append_locked(&path, Self::record_line(record)?)
+    }
+
+    fn record_line(record: &LedgerRecord) -> Result<String, TokenFoldError> {
         let mut line = serde_json::to_string(record).map_err(|e| {
             TokenFoldError::InternalError(format!("failed to encode ledger record: {e}"))
         })?;
         line.push('\n');
-        let (path, _lock) = self.lock()?;
+        Ok(line)
+    }
+
+    fn append_locked(path: &Path, mut line: String) -> Result<(), TokenFoldError> {
         let mut options = OpenOptions::new();
         options.create(true).read(true).append(true);
         #[cfg(unix)]
@@ -1023,7 +1055,7 @@ impl LedgerStore {
     }
 }
 
-fn ordinary_probe_file(metadata: &fs::Metadata) -> bool {
+pub(crate) fn ordinary_probe_file(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

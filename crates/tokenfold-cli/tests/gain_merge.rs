@@ -108,15 +108,15 @@ fn merge_separate_gain_exports_recomputes_windowed_totals_and_omits_rows() {
         "30d",
         &[row("private-a", 30, 200, 100, false)],
     );
+    let mut old_sdk = row("private-old-sdk", 3 * 86_400, 300, 150, false);
+    old_sdk["surface"] = "sdk".into();
     let right = dir.snapshot(
         "b.json",
         "user",
         "720h",
-        &[
-            row("private-b", 31, 200, 200, true),
-            row("private-old", 3 * 86_400, 300, 150, false),
-        ],
+        &[row("private-b", 31, 200, 200, true), old_sdk],
     );
+    let originals = [&left, &right].map(|path| fs::read(path).unwrap());
     let output = dir.merge(
         &left,
         &right,
@@ -144,6 +144,10 @@ fn merge_separate_gain_exports_recomputes_windowed_totals_and_omits_rows() {
     let csv = String::from_utf8(csv.stdout).unwrap();
     assert!(csv.contains("1.0,user,24h,,2,"));
     assert!(!csv.contains("private-"));
+    assert_eq!(
+        [&left, &right].map(|path| fs::read(path).unwrap()),
+        originals
+    );
 
     let merged = dir.write("merged.json", output.stdout);
     let output = dir.merge(

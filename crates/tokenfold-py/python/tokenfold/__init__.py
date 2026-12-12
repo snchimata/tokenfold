@@ -15,6 +15,7 @@ from ._sdk import (
     DoctorReport as DoctorReport,
     FormatHint as FormatHint,
     InputError as InputError,
+    LedgerStats as LedgerStats,
     MissingError as MissingError,
     PrepareOptions as PrepareOptions,
     ReceiptHook as ReceiptHook,

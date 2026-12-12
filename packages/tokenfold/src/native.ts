@@ -23,7 +23,7 @@ export interface NativeSdkClient {
   beginPrepare(wire: string, counterId: string, request: boolean): Promise<NativeSdkPreparation>;
   restoreJson(wire: string): Promise<string>;
   handoffJson(wire: string): Promise<string>;
-  statsJson(): string;
+  statsJson(since?: string): string;
   doctorJson(facts: string): Promise<string>;
   close(): void;
 }

@@ -658,9 +658,9 @@ impl SdkClient {
             .map_err(|_| InternalError::new_err("native handoff failed"))
     }
 
-    fn stats_json(&self) -> PyResult<String> {
-        self.0
-            .stats_json()
+    #[pyo3(signature = (since=None))]
+    fn stats_json(&self, py: Python<'_>, since: Option<String>) -> PyResult<String> {
+        py.detach(|| self.0.stats_since_json(since.as_deref()))
             .map_err(|_| InternalError::new_err("native stats failed"))
     }
 

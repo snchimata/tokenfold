@@ -224,6 +224,19 @@ class Decision(Generic[T]):
 
 
 @dataclass(frozen=True, slots=True)
+class LedgerStats:
+    window: str | None
+    recorded_calls: int
+    changed: int
+    observed_calls: int
+    tokens_before: int
+    tokens_after: int
+    saved: int
+    would_save: int
+    exact_calls: int
+
+
+@dataclass(frozen=True, slots=True)
 class Stats:
     calls: int
     changed: int
@@ -238,6 +251,15 @@ class Stats:
     retrieval: dict[str, int]
     hook_errors: int
     unwrapped_calls: int
+
+    @property
+    def ledger(self) -> LedgerStats | None:
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class _StatsWithLedger(Stats):
+    ledger: LedgerStats
 
 
 def _wire(value: object, code: str = "not_json", *, path_errors: bool = False,
@@ -414,12 +436,12 @@ def _reuse(original, output):
 
 
 class Tokenfold:
-    def __init__(self, *, store: bool = False, namespace: str | None = None,
+    def __init__(self, *, store: bool = False, ledger: bool = False, namespace: str | None = None,
                  data_dir: str | None = None, **defaults: Unpack[PrepareOptions]) -> None:
-        self._open({"store": store, "namespace": namespace, "data_dir": data_dir}, defaults)
+        self._open({"store": store, "ledger": ledger, "namespace": namespace, "data_dir": data_dir}, defaults)
 
     @classmethod
-    def from_config(cls, path: str | PathLike[str] | None = None, *, store: bool = False,
+    def from_config(cls, path: str | PathLike[str] | None = None, *, store: bool = False, ledger: bool = False,
                     namespace: str | None = None, data_dir: str | None = None,
                     **defaults: Unpack[PrepareOptions]) -> Self:
         """Opt in to CLI config discovery or load an explicitly named TOML file."""
@@ -430,7 +452,7 @@ class Tokenfold:
         if config_path is not None and (not isinstance(config_path, str) or not config_path):
             raise InputError("bad_option", "invalid SDK config path")
         client = cls.__new__(cls)
-        client._open({"store": store, "namespace": namespace, "data_dir": data_dir,
+        client._open({"store": store, "ledger": ledger, "namespace": namespace, "data_dir": data_dir,
                       "config_path": config_path}, defaults)
         return client
 
@@ -607,19 +629,22 @@ class Tokenfold:
         except Exception:
             pass  # Diagnostics must not prevent the provider call.
 
-    def stats(self) -> Stats:
+    def stats(self, *, since: str | None = None) -> Stats:
+        if since is not None and (type(since) is not str or len(since) > 256):
+            raise InputError("bad_option", "invalid SDK ledger window")
         # A projection skip follows the native call it describes.
         with self._wrap_lock:
             hook_errors = self._hook_errors
             unwrapped_calls = self._unwrapped_calls
             bypass_calls = self._wrap_bypass_calls
             wrap_skips = self._wrap_skips.copy()
-        stats = _reply(self._client.stats_json())
+        stats = _reply(self._client.stats_json(since))
+        ledger = stats.pop("ledger", None)
         stats.update(hook_errors=hook_errors, unwrapped_calls=unwrapped_calls)
         stats["calls"] += bypass_calls
         for reason, count in wrap_skips.items():
             stats["skips"][reason] = stats["skips"].get(reason, 0) + count
-        return Stats(**stats)
+        return Stats(**stats) if ledger is None else _StatsWithLedger(**stats, ledger=LedgerStats(**ledger))
 
     def doctor(self) -> DoctorReport:
         """Report local setup without contacting providers or starting tools."""
@@ -671,8 +696,8 @@ def retrieve_tool(protocol: _FrameProtocol) -> dict[str, JsonValue]:
     return cast(dict[str, JsonValue], json.loads(tool))
 
 
-def stats() -> Stats:
-    return _default_client().stats()
+def stats(*, since: str | None = None) -> Stats:
+    return _default_client().stats(since=since)
 
 
 def wrap(client: T, *, protocol: _FrameProtocol | None = None, **options: Unpack[WrapOptions]) -> T:

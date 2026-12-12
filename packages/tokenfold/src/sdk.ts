@@ -124,6 +124,7 @@ export interface RestoreOptions {
 }
 export interface ClientOptions extends Omit<PrepareOptions, 'signal'> {
   store?: boolean;
+  ledger?: boolean;
   namespace?: string;
   dataDir?: string;
 }
@@ -142,6 +143,18 @@ export interface Decision<T> {
   readonly budget_status: 'met' | 'unmet' | 'unknown' | null;
   readonly receipt: JsonObject;
 }
+export interface StatsOptions { since?: string }
+export interface LedgerStats {
+  readonly window: string | null;
+  readonly recorded_calls: number;
+  readonly changed: number;
+  readonly observed_calls: number;
+  readonly tokens_before: number;
+  readonly tokens_after: number;
+  readonly saved: number;
+  readonly would_save: number;
+  readonly exact_calls: number;
+}
 export interface Stats {
   readonly calls: number;
   readonly changed: number;
@@ -156,6 +169,7 @@ export interface Stats {
   readonly retrieval: Readonly<{ hit: number; miss: number; expired: number }>;
   readonly hook_errors: number;
   readonly unwrapped_calls: number;
+  readonly ledger?: LedgerStats;
 }
 
 export class TokenfoldError extends Error {
@@ -474,10 +488,10 @@ export class Tokenfold {
         (typeof configPath !== 'string' || !configPath || !configPath.isWellFormed())) {
       throw new InputError('bad_option', 'invalid SDK config path');
     }
-    const { options: { store = false, namespace, dataDir, ...defaults }, hook, counter } = splitOptions(options, null, null, false);
+    const { options: { store = false, ledger = false, namespace, dataDir, ...defaults }, hook, counter } = splitOptions(options, null, null, false);
     this.#onReceipt = hook;
     this.#counter = counter;
-    const config = JSON.stringify({ store, namespace, data_dir: dataDir, config_path: configPath,
+    const config = JSON.stringify({ store, ledger, namespace, data_dir: dataDir, config_path: configPath,
       defaults: nativeOptions(defaults) });
     const Client = native()._SdkClient;
     try { this.#client = new Client(config); }
@@ -662,8 +676,12 @@ export class Tokenfold {
 
   retrieveTool(protocol: FrameProtocol): JsonObject { return retrieveTool(protocol); }
 
-  stats(): Stats {
-    return freeze({ ...reply<Stats>(this.#client.statsJson()), hook_errors: this.#hookErrors, unwrapped_calls: 0 });
+  stats(options: StatsOptions = {}): Stats {
+    const { since, ...extra } = optionObject(options, { maxUnits: 512 });
+    if (Object.keys(extra).length || (since !== undefined && (typeof since !== 'string' || since.length > 256))) {
+      throw new InputError('bad_option', 'invalid SDK ledger window');
+    }
+    return freeze({ ...reply<Stats>(this.#client.statsJson(since)), hook_errors: this.#hookErrors, unwrapped_calls: 0 });
   }
   async doctor(): Promise<DoctorReport> {
     const [openai, anthropic] = await Promise.all([
@@ -697,5 +715,5 @@ export function retrieveTool(protocol: FrameProtocol): JsonObject {
   if (tool == null) throw new InputError('bad_option', 'unsupported retrieval tool protocol');
   return JSON.parse(tool) as JsonObject;
 }
-export function stats(): Stats { return root().stats(); }
+export function stats(options?: StatsOptions): Stats { return root().stats(options); }
 export async function doctor(): Promise<DoctorReport> { return root().doctor(); }

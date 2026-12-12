@@ -95,6 +95,48 @@ deadlines, and inputs exceeding the diagnostic limits (128 KiB or 128
 counted provider spans) return `blocks: null` without changing the primary
 simulation result. These diagnostics are currently simulation-only.
 
+### Read an SDK ledger window
+
+`stats()` normally reports the current SDK client's in-memory session.
+Enable the local ledger explicitly to add historical preparation totals:
+
+```python
+from tokenfold import Tokenfold
+
+with Tokenfold(ledger=True) as client:
+    client.prepare("Local text to prepare")
+    recent = client.stats(since="24h").ledger
+```
+
+```js
+import { Tokenfold } from 'tokenfold';
+
+const client = new Tokenfold({ ledger: true });
+await client.prepare('Local text to prepare');
+const recent = client.stats({ since: '24h' }).ledger;
+client.close();
+```
+
+Without opt-in, no ledger is opened and `since` raises `needs_ledger`.
+With opt-in, omit `since` to read all retained SDK rows. The original
+top-level `stats()` fields still describe the current session; `since` filters
+only the separate `ledger` report. That report includes recorded, changed and
+observed call counts, local token totals, exact-counter call counts, and
+`would_save` projections separate from realized local savings. It does not
+contain provider usage, billed savings, or per-request metadata.
+
+The SDK uses the ordinary `ledger.db` under the shared Tokenfold data root or
+an explicit `data_dir` / `dataDir`. Use a trusted, caller-owned absolute
+directory. SDK totals include every `surface=sdk` row there, not just one
+client or retrieval namespace; use separate data roots to isolate apps.
+The file isn't created until the first eligible completed preparation can
+be recorded. Failed or uncountable preparations, simulations, and SDK-off
+calls do not append. Writes are best effort: contention or an unavailable
+path can leave a result out without failing the preparation. Reads report an
+invalid or oversized ledger (over 16 MiB) as unavailable, not partial totals.
+If a read races an append and sees an incomplete record, try again after the
+write finishes. There is no upload or automatic SDK ledger cleanup.
+
 ### Wrap an OpenAI client in Node.js
 
 ```js
