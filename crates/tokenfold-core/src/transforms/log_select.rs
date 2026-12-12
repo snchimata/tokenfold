@@ -1,6 +1,6 @@
 //! Reversible selection for recognized build/test logs, after lossless folding.
 
-use crate::relevance::{Bm25Index, Chunk};
+use crate::relevance::score_prose_checked;
 use crate::transforms::json_prune::EvidenceProducer;
 use crate::transforms::text_select::{
     ReversibleTextPlan, SelectionSpan, coalesce_spans, plan_with_checked,
@@ -126,15 +126,11 @@ pub(crate) fn select_spans(
         return None;
     }
     if available > 0 && query.chars().any(char::is_alphanumeric) {
-        let chunks: Vec<_> = spans
-            .iter()
-            .enumerate()
-            .map(|(index, span)| Chunk {
-                id: index.to_string(),
-                text: text[span.range.clone()].to_owned(),
-            })
-            .collect();
-        let scores = Bm25Index::build_for_prose(&chunks).scores(query);
+        let scores = score_prose_checked(
+            spans.iter().map(|span| &text[span.range.clone()]),
+            query,
+            expired,
+        )?;
         if expired() {
             return None;
         }
@@ -172,7 +168,45 @@ mod tests {
     use crate::retrieval_store::{
         RetrievalOutcome, RetrievalStore, TEXT_FRAME_KEY, resolve_markers,
     };
+    use std::cell::Cell;
     use std::fmt::Write;
+
+    #[test]
+    fn query_ranked_log_checks_deadline_during_scoring() {
+        let diagnostic = "error: build failed\r\n";
+        let matching = "artifact 東京 label\r\n";
+        let filler = "ordinary progress contents\r\n".repeat(128);
+        let input = format!("{diagnostic}{filler}{matching}{filler}{matching}{filler}");
+        let query = "artifact 東京 artifact";
+        let select = |expired: &dyn Fn() -> bool| {
+            select_spans(&input, query, input.len(), Some(2), true, &expired)
+        };
+
+        let (spans, kept) = select(&|| false).expect("query should retain one matching line");
+        assert_eq!(kept, 2);
+        let first_match = input.find(matching).unwrap();
+        assert_eq!(
+            spans
+                .into_iter()
+                .filter(|span| span.keep)
+                .map(|span| span.range)
+                .collect::<Vec<_>>(),
+            [
+                0..diagnostic.len(),
+                first_match..first_match + matching.len()
+            ]
+        );
+
+        // Let classification and the old post-score/rank checks fit. The scoring
+        // pass itself must poll and decline instead of returning the selection.
+        let polls = Cell::new(0);
+        let limit = input.lines().count() + 3;
+        let expired = || {
+            polls.set(polls.get() + 1);
+            polls.get() > limit
+        };
+        assert!(select(&expired).is_none());
+    }
 
     const JEST_FAILURE: &str = concat!(
         "FAIL packages/media/src/resize.test.ts\r\n",

@@ -218,10 +218,6 @@ impl Bm25Index {
         Self::build_with(chunks, tokenize)
     }
 
-    pub(crate) fn build_for_prose(chunks: &[Chunk]) -> Self {
-        Self::build_with(chunks, tokenize_prose)
-    }
-
     fn build_with(chunks: &[Chunk], tokenizer: fn(&str) -> Vec<String>) -> Self {
         let mut doc_ids = Vec::with_capacity(chunks.len());
         let mut term_freqs = Vec::with_capacity(chunks.len());
@@ -360,7 +356,7 @@ mod tests {
                 text: (*text).into(),
             })
             .collect();
-        let index = Bm25Index::build_for_prose(&chunks);
+        let index = Bm25Index::build_with(&chunks, tokenize_prose);
         for query in [
             "ESCALATION escalation 4821",
             "工單重試遲工單",
