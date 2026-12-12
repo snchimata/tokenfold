@@ -5683,6 +5683,49 @@ fn unrelated_routes_keep_non_chat_and_chat_shaped_json_byte_identical() {
 }
 
 #[test]
+fn unrelated_delete_keeps_json_body_byte_identical() {
+    let raw = br#" { "sku": "\u0041\/17", "stock": 1.00e+02 } "#;
+    let route = "/v1/inventory";
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let address = upstream.server_addr().to_string();
+    let provider = thread::spawn(move || {
+        let mut received = Vec::new();
+        for _ in 0..2 {
+            let mut request = upstream
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.method(), &tiny_http::Method::Delete);
+            assert_eq!(request.url(), route);
+            let framed = request.headers().iter().any(|header| {
+                header.field.equiv("Content-Length") || header.field.equiv("Transfer-Encoding")
+            });
+            let mut body = Vec::new();
+            request.as_reader().read_to_end(&mut body).unwrap();
+            received.push((framed, body));
+            request.respond(Response::from_string("deleted")).unwrap();
+        }
+        received
+    });
+    let proxy = ProxyProcess::start(&format!("http://{address}"), &[]);
+    let response = ureq::delete(proxy.url(route))
+        .header("Content-Type", "application/json")
+        .force_send_body()
+        .send(raw.as_slice())
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(!response.headers().contains_key("x-tokenfold-status"));
+    assert_eq!(body_text(response), "deleted");
+    let response = ureq::delete(proxy.url(route)).call().unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(body_text(response), "deleted");
+    assert_eq!(
+        provider.join().unwrap(),
+        [(true, raw.to_vec()), (false, Vec::new())]
+    );
+}
+
+#[test]
 fn unrelated_routes_can_redact_chat_shaped_json_without_minifying_it() {
     let key = "sk-proj-synthetic_passthrough_never_a_key";
     let raw = serde_json::to_string_pretty(&serde_json::json!({

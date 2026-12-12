@@ -2539,6 +2539,11 @@ fn send_upstream(
         Method::Post => upstream_request(agent.post(url), headers, deadline, direct).send(body),
         Method::Put => upstream_request(agent.put(url), headers, deadline, direct).send(body),
         Method::Patch => upstream_request(agent.patch(url), headers, deadline, direct).send(body),
+        Method::Delete if !body.is_empty() => {
+            upstream_request(agent.delete(url), headers, deadline, direct)
+                .force_send_body()
+                .send(body)
+        }
         Method::Delete => upstream_request(agent.delete(url), headers, deadline, direct).call(),
         Method::Head => upstream_request(agent.head(url), headers, deadline, direct).call(),
         Method::Options => upstream_request(agent.options(url), headers, deadline, direct).call(),
