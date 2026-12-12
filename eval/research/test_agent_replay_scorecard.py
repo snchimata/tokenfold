@@ -1,5 +1,8 @@
 """Deterministic report-contract tests; no third-party proxy or provider needed."""
 import http.client
+import json
+import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -37,15 +40,62 @@ class ReplayScorecard(unittest.TestCase):
         compared = replay.compare(left, right, cases)
         self.assertEqual(compared["rows"][0]["forwarded_byte_delta"], 0)
         self.assertIsNone(compared["token_counts"])
+        tokenizer = {"backend": "tiktoken", "encoding": "o200k_base", "cli_sha256": "e" * 64}
+        left["tokenizer"], right["tokenizer"] = dict(tokenizer), dict(tokenizer)
+        for a, b in zip(left["rows"], right["rows"]):
+            a.update(input_tokens=10, forwarded_tokens=10)
+            b.update(input_tokens=10, forwarded_tokens=10)
+        matched = replay.compare(left, right, cases)
+        self.assertEqual(matched["token_counts"], tokenizer)
+        self.assertEqual(matched["rows"][0]["forwarded_token_delta"], 0)
+        right["tokenizer"]["cli_sha256"] = "f" * 64
+        unmatched = replay.compare(left, right, cases)
+        self.assertIsNone(unmatched["token_counts"])
+        self.assertIsNone(unmatched["rows"][0]["forwarded_token_delta"])
+        right["tokenizer"] = dict(tokenizer)
+        right["rows"][0].update(input_tokens=9, forwarded_tokens=9)
+        with self.assertRaisesRegex(ValueError, "inconsistent exact"):
+            replay.compare(left, right, cases)
+        right["rows"][0].update(input_tokens=10, forwarded_tokens=10)
         right["rows"][1]["prior_prefix_equal"] = False
         failed = replay.compare(left, right, cases)["rows"]
         self.assertTrue(all(row["forwarded_byte_delta"] is None
+                            for row in failed if row["case"] == "claude"))
+        self.assertTrue(all(row["forwarded_token_delta"] is None
                             for row in failed if row["case"] == "claude"))
         self.assertTrue(all(row["forwarded_byte_delta"] == 0
                             for row in failed if row["case"] == "codex"))
         right["rows"][0]["input_sha256"] = "f" * 64
         with self.assertRaisesRegex(ValueError, "pinned fixture"):
             replay.compare(left, right, cases)
+
+    def test_rejects_estimated_or_non_plain_text_counter_receipt(self):
+        receipt = {"kind": "text", "mode": "observe", "exact": True, "tokens_before": 5,
+                   "receipt": {"format": "plain_text", "original_tokens": 5,
+                               "estimator": {"backend": "tiktoken", "model": "o200k_base",
+                                             "is_exact": True}}}
+        self.assertEqual(replay.exact_input_tokens(receipt, 15), 5)
+        for key, value in (("model", "cl100k_base"), ("backend", "heuristic"), ("is_exact", False)):
+            with self.subTest(key=key), patch.dict(receipt["receipt"]["estimator"], {key: value}):
+                with self.assertRaisesRegex(ValueError, "exact plain-text"):
+                    replay.exact_input_tokens(receipt, 15)
+        with patch.dict(receipt["receipt"], {"format": "json"}):
+            with self.assertRaisesRegex(ValueError, "exact plain-text"):
+                replay.exact_input_tokens(receipt, 15)
+
+    def test_counter_receives_unchanged_utf8_bytes_and_bounds_its_output(self):
+        wire = '{"note":  "caf\u00e9"}\r\n'.encode()
+        receipt = {"kind": "text", "mode": "observe", "exact": True, "tokens_before": 5,
+                   "receipt": {"format": "plain_text", "original_tokens": 5,
+                               "estimator": {"backend": "tiktoken", "model": "o200k_base",
+                                             "is_exact": True}}}
+        command = [str(Path(sys.executable).resolve()), "-c",
+                   f"import sys; assert sys.stdin.buffer.read() == {wire!r}; print({json.dumps(receipt)!r})"]
+        with tempfile.TemporaryDirectory() as scratch:
+            self.assertEqual(replay.count_body(command, scratch, os.environ, wire), 5)
+            command[-1] = f"import sys; sys.stdin.buffer.read(); print('x' * {replay.MAX_REPORT})"
+            with self.assertRaisesRegex(ValueError, "receipt limit"):
+                replay.count_body(command, scratch, os.environ, wire)
 
     def test_oversize_and_duplicate_evidence_are_refused(self):
         with tempfile.TemporaryDirectory() as scratch:

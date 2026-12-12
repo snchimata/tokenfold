@@ -390,6 +390,20 @@ test("release publication only sees assets checked by the allowlist", () => {
   assert.match(publish, /files: release\/\*/);
 });
 
+test("manual release rehearsal executes the verified native installer pair on five hosts", () => {
+  const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const smoke = release.split("\n  native-installer-rehearsal:")[1]?.split(/\n  [a-z][a-z0-9-]*:/)[0];
+  assert.ok(smoke, "missing manual native installer rehearsal");
+  assert.match(smoke, /if: github\.event_name == 'workflow_dispatch'/);
+  assert.match(smoke, /needs: \[rehearse-release\]/);
+  for (const runner of ["windows-latest", "macos-15-intel", "macos-15", "ubuntu-latest", "ubuntu-24.04-arm"]) {
+    assert.ok(smoke.includes(runner), "missing native runner " + runner);
+  }
+  assert.match(smoke, /name: tokenfold-\$\{\{ matrix\.target \}\}/);
+  assert.match(smoke, /smoke-native-install\.py artifact/);
+  assert.doesNotMatch(smoke, /cargo build|attestations: write|id-token: write|contents: write/);
+});
+
 test("manual release rehearsal validates native container images without pushing", () => {
   const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
   const smoke = release.split("\n  container-rehearsal:")[1]?.split(/\n  [a-z][a-z0-9-]*:/)[0];

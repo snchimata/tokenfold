@@ -28,6 +28,8 @@ MAX_BODY = 64 * 1024
 MAX_REPORT = 16 * 1024
 MAX_RESULT = 32 * 1024
 TIMEOUT = 4
+COUNTER_TIMEOUT = 8
+ESTIMATOR = {"backend": "tiktoken", "model": "o200k_base", "is_exact": True}
 REPLY = b'{"echo":true}'
 
 
@@ -148,7 +150,7 @@ def tokenfold_proxy(binary, upstream_port):
                 reader.join(timeout=1)
 
 
-def replay(port, captures, cases):
+def replay(port, captures, cases, counter_inputs=None):
     rows = []
     for case in cases:
         previous = None
@@ -175,6 +177,8 @@ def replay(port, captures, cases):
                 static, prior, previous = prefix_checks(case["static"], previous, actual)
             else:
                 previous = None
+            if counter_inputs is not None:
+                counter_inputs.append((body, actual))
             rows.append({"case": case["id"], "turn": turn, "route": case["route"],
                          "input_sha256": digest(body), "input_bytes": len(body),
                          "forwarded_sha256": digest(actual) if actual else None,
@@ -187,6 +191,77 @@ def pinned(value, digits):
     return isinstance(value, str) and re.fullmatch(rf"[a-f0-9]{{{digits}}}", value)
 
 
+def pinned_artifact(path, expected):
+    artifact = path.resolve(strict=True)
+    if not artifact.is_file() or not pinned(expected, 64):
+        raise ValueError("artifact must be a local file with a pinned SHA-256")
+    with artifact.open("rb") as stream:
+        sha = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            sha.update(chunk)
+    if sha.hexdigest() != expected:
+        raise ValueError("artifact does not match pinned SHA-256")
+    return artifact
+
+
+def exact_input_tokens(report, input_size):
+    if isinstance(report, dict):
+        receipt = report.get("receipt")
+        count = report.get("tokens_before")
+        if (isinstance(receipt, dict) and report.get("mode") == "observe"
+            and report.get("kind") == "text" and report.get("exact") is True
+            and receipt.get("format") == "plain_text" and receipt.get("estimator") == ESTIMATOR
+            and receipt["estimator"]["is_exact"] is True
+            and type(count) is int and 1 <= count <= input_size
+            and type(receipt.get("original_tokens")) is int and receipt["original_tokens"] == count):
+            return count
+    raise ValueError("counter did not return an exact plain-text o200k_base input receipt")
+
+
+def count_body(command, cwd, env, body):
+    # Feed bytes unchanged; limit the child output while it is running.
+    with subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as child:
+        result = Queue(maxsize=1)
+
+        def send():
+            with suppress(BrokenPipeError), child.stdin:
+                child.stdin.write(body)
+
+        writer = Thread(target=send, daemon=True)
+        reader = Thread(target=lambda: result.put(child.stdout.read(MAX_REPORT + 1)), daemon=True)
+        writer.start()
+        reader.start()
+        try:
+            output = result.get(timeout=COUNTER_TIMEOUT)
+            if len(output) > MAX_REPORT or child.wait(timeout=1) != 0:
+                raise ValueError("exact tokenizer CLI failed or exceeded its receipt limit")
+        except (Empty, subprocess.TimeoutExpired):
+            raise ValueError("exact tokenizer CLI timed out") from None
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+            writer.join()
+            reader.join()
+    return exact_input_tokens(json.loads(output), len(body))
+
+
+def add_token_counts(report, binary, sha256, bodies):
+    with tempfile.TemporaryDirectory(prefix="tokenfold-scorecard-counter-") as cwd:
+        config = Path(cwd) / "empty.toml"
+        config.touch()
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("TOKENFOLD_")}
+        command = [str(binary), "simulate", "--config", str(config), "--format", "text", "--model", "gpt-4o", "-"]
+        counts = {}
+        for row, (body, forwarded) in zip(report["rows"], bodies):
+            for field, data in (("input_tokens", body), ("forwarded_tokens", forwarded)):
+                if data is not None and data not in counts:
+                    counts[data] = count_body(command, cwd, env, data)
+                row[field] = counts.get(data)
+    report["tokenizer"] = {"backend": ESTIMATOR["backend"], "encoding": ESTIMATOR["model"], "cli_sha256": sha256}
+
+
 def make_report(implementation, revision, sha256, rows, setup):
     return {"schema": "tokenfold.agent-replay.v1", "implementation": implementation, "revision": revision,
             "artifact_sha256": sha256, "setup": setup, "rows": rows}
@@ -194,6 +269,14 @@ def make_report(implementation, revision, sha256, rows, setup):
 
 def validate_report(report, cases):
     fields = {"schema", "implementation", "revision", "artifact_sha256", "setup", "rows"}
+    counted = isinstance(report, dict) and "tokenizer" in report
+    if counted:
+        fields.add("tokenizer")
+        tokenizer = report["tokenizer"]
+        if (not isinstance(tokenizer, dict) or tokenizer.keys() != {"backend", "encoding", "cli_sha256"}
+            or tokenizer["backend"] != ESTIMATOR["backend"] or tokenizer["encoding"] != ESTIMATOR["model"]
+            or not pinned(tokenizer["cli_sha256"], 64)):
+            raise ValueError("invalid exact tokenizer provenance")
     if (not isinstance(report, dict) or report.keys() != fields or report["schema"] != "tokenfold.agent-replay.v1"
         or not isinstance(report["implementation"], str) or not re.fullmatch(r"[a-z0-9_-]{1,32}", report["implementation"])
         or not pinned(report["revision"], 40) or not pinned(report["artifact_sha256"], 64)
@@ -207,6 +290,8 @@ def validate_report(report, cases):
     input_fields = ("case", "turn", "route", "input_sha256", "input_bytes")
     output_fields = {"forwarded_sha256", "forwarded_bytes", "response_ok", "static_prefix_equal",
                      "prior_prefix_equal", "loopback_ms"}
+    if counted:
+        output_fields.update(("input_tokens", "forwarded_tokens"))
     for row, pin in zip(rows, expected):
         if (not isinstance(row, dict) or row.keys() != set(input_fields) | output_fields
             or type(row["turn"]) is not int or type(row["input_bytes"]) is not int
@@ -223,11 +308,28 @@ def validate_report(report, cases):
             or (size is not None and (type(size) is not int or not 1 <= size <= MAX_BODY or not pinned(sha, 64)
                                       or type(row["static_prefix_equal"]) is not bool))):
             raise ValueError("invalid capture measurement")
+        if counted:
+            a, b = row["input_tokens"], row["forwarded_tokens"]
+            if (type(a) is not int or not 1 <= a <= row["input_bytes"]
+                or (size is None and b is not None)
+                or (size is not None and (type(b) is not int or not 1 <= b <= size))
+                or (row["input_sha256"] == sha and a != b)):
+                raise ValueError("invalid exact token counts")
 
 
 def compare(left, right, cases):
     validate_report(left, cases)
     validate_report(right, cases)
+    tokenizer = left.get("tokenizer")
+    matched = tokenizer is not None and tokenizer == right.get("tokenizer")
+    if matched:
+        counts = {}
+        for arm in (left, right):
+            for row in arm["rows"]:
+                for side in ("input", "forwarded"):
+                    sha, n = row[f"{side}_sha256"], row[f"{side}_tokens"]
+                    if sha is not None and counts.setdefault(sha, n) != n:
+                        raise ValueError("inconsistent exact counts for identical bytes")
     failed = {row["case"] for arm in (left, right) for row in arm["rows"]
               if row["forwarded_bytes"] is None or not row["response_ok"] or not row["static_prefix_equal"]
               or (row["turn"] > 1 and row["prior_prefix_equal"] is not True)}
@@ -235,11 +337,13 @@ def compare(left, right, cases):
     for a, b in zip(left["rows"], right["rows"]):
         comparable = a["case"] not in failed
         rows.append({"case": a["case"], "turn": a["turn"], "left": a, "right": b, "comparable": comparable,
-                     "forwarded_byte_delta": a["forwarded_bytes"] - b["forwarded_bytes"] if comparable else None})
+                     "forwarded_byte_delta": a["forwarded_bytes"] - b["forwarded_bytes"] if comparable else None,
+                     "forwarded_token_delta": (a["forwarded_tokens"] - b["forwarded_tokens"]
+                                               if comparable and matched else None)})
     return {"schema": "tokenfold.agent-replay-comparison.v1",
             "left": {k: v for k, v in left.items() if k != "rows"},
             "right": {k: v for k, v in right.items() if k != "rows"},
-            "rows": rows, "token_counts": None, "provider_cache_hits": None, "model_quality": None}
+            "rows": rows, "token_counts": tokenizer if matched else None, "provider_cache_hits": None, "model_quality": None}
 
 
 def read_report(path):
@@ -259,15 +363,11 @@ def read_report(path):
 def capture(args, cases):
     if not pinned(args.revision, 40) or not pinned(args.sha256, 64):
         raise ValueError("capture requires a full lowercase revision and SHA-256")
-    artifact = args.artifact.resolve(strict=True)
-    if not artifact.is_file():
-        raise ValueError("artifact must be a local file")
-    with artifact.open("rb") as stream:
-        sha = hashlib.sha256()
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            sha.update(chunk)
-    if sha.hexdigest() != args.sha256:
-        raise ValueError("artifact does not match pinned SHA-256")
+    artifact = pinned_artifact(args.artifact, args.sha256)
+    if (args.tokenizer_cli is None) != (args.tokenizer_sha256 is None):
+        raise ValueError("provide both the tokenizer CLI and its pinned SHA-256")
+    counter_inputs = [] if args.tokenizer_cli else None
+    counter = pinned_artifact(args.tokenizer_cli, args.tokenizer_sha256) if args.tokenizer_cli else None
     if not re.fullmatch(r"[a-z0-9_-]{1,32}", args.implementation):
         raise ValueError("implementation must be a short ASCII label")
     external = args.proxy_port is not None
@@ -280,12 +380,14 @@ def capture(args, cases):
         raise ValueError("only the Tokenfold launch is managed; use isolated external capture otherwise")
     with fake_upstream(args.upstream_port or 0) as (upstream, captures):
         if external:
-            rows = replay(args.proxy_port, captures, cases)
+            rows = replay(args.proxy_port, captures, cases, counter_inputs)
         else:
             with tokenfold_proxy(artifact, upstream) as port:
-                rows = replay(port, captures, cases)
+                rows = replay(port, captures, cases, counter_inputs)
     setup = "isolated_external" if external else "managed_tokenfold"
     report = make_report(args.implementation, args.revision, args.sha256, rows, setup)
+    if counter is not None:
+        add_token_counts(report, counter, args.tokenizer_sha256, counter_inputs)
     validate_report(report, cases)
     return report
 
@@ -300,6 +402,8 @@ def main():
     record.add_argument("--sha256", required=True)
     record.add_argument("--proxy-port", type=int)
     record.add_argument("--upstream-port", type=int)
+    record.add_argument("--tokenizer-cli", type=Path, help="local Tokenfold CLI with exact o200k_base receipt")
+    record.add_argument("--tokenizer-sha256", help="require this exact CLI binary SHA-256")
     cmp = commands.add_parser("compare")
     cmp.add_argument("left", type=Path)
     cmp.add_argument("right", type=Path)

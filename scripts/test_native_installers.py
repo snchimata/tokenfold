@@ -96,13 +96,14 @@ class NativeInstallers(unittest.TestCase):
         if not self.runners:
             self.skipTest("no supported installer shell")
 
-    def run_case(self, runner, work, *, corrupt=None, tag=TAG, arch="x86_64", system="Linux", again=False, race=False):
+    def run_case(self, runner, work, *, corrupt=None, tag=TAG, release_tag=TAG,
+                 arch="x86_64", system="Linux", again=False, race=False):
         shell, command, target, ext = runner
         work.mkdir(exist_ok=True)
-        remote = work / "remote"
+        remote = work / f"remote-{release_tag}"
         remote.mkdir(exist_ok=True)
         archive = remote / f"tokenfold-{target}.tar.gz"
-        prefix = b"" if ext else b"#!/bin/sh\n"
+        prefix = (b"" if ext else b"#!/bin/sh\n") + release_tag.encode("ascii") + b"\n"
         binaries = {f"tokenfold{ext}": prefix + b"fixture CLI\x00\x01",
                     f"tokenfold-proxy{ext}": prefix + b"fixture proxy\x00\x02"}
         if not again:
@@ -132,16 +133,16 @@ class NativeInstallers(unittest.TestCase):
                 row = row.rstrip() + " extra-column\n"
             (remote / "SHA256SUMS").write_text(row * (2 if corrupt == "duplicate" else 1), encoding="ascii")
         destination = work / "install"
-        env = {**os.environ, "FIXTURE_REMOTE": remote.as_posix(), "FIXTURE_BASE": BASE,
+        env = {**os.environ, "FIXTURE_REMOTE": remote.as_posix(), "FIXTURE_BASE": BASE.replace(TAG, release_tag),
                "TAR_OPTIONS": "--invalid-ambient-installer-option",
                "FIXTURE_ARCHIVE": archive.name, "FIXTURE_TARGET": destination.as_posix(),
-               "FIXTURE_TAG": TAG, "FIXTURE_INPUT_TAG": tag, "FIXTURE_ARCH": arch, "FIXTURE_SYSTEM": system,
+               "FIXTURE_TAG": release_tag, "FIXTURE_INPUT_TAG": tag, "FIXTURE_ARCH": arch, "FIXTURE_SYSTEM": system,
                "FIXTURE_ATTEST_RESULT": "1" if corrupt == "attestation" else "0",
                "FIXTURE_CURL_VERSION": "8.3.0" if corrupt == "curl" else "8.4.0",
                "FIXTURE_PUBLISH_RACE": "1" if race else "0",
                "FIXTURE_INSTALLER": (ROOT / f"install.{shell}").as_posix()}
         result = subprocess.run(command, env=env, cwd=work, capture_output=True, text=True, timeout=30)
-        return result, destination / TAG, binaries
+        return result, destination / release_tag, binaries
 
     def test_installs_exact_pair_and_does_not_clobber_existing_files(self):
         for runner in self.runners:
@@ -159,6 +160,24 @@ class NativeInstallers(unittest.TestCase):
                 self.assertNotEqual(refused.returncode, 0, refused.stdout)
                 self.assertEqual((destination / "user-file").read_text(), "keep me")
                 self.assertEqual({p.name: p.read_bytes() for p in destination.iterdir() if p.name in binaries}, binaries)
+
+    def test_version_upgrade_preserves_the_previous_pair(self):
+        previous = "v0.6.2"
+        for runner in self.runners:
+            with self.subTest(shell=runner[0]):
+                work = self.root / f"{runner[0]}-upgrade"
+                old_install, old_root, old_bytes = self.run_case(
+                    runner, work, tag=previous, release_tag=previous)
+                self.assertEqual(old_install.returncode, 0, old_install.stderr)
+                failure, failed_root, _ = self.run_case(runner, work, corrupt="hash")
+                self.assertNotEqual(failure.returncode, 0, failure.stdout)
+                self.assertFalse(failed_root.exists())
+                upgrade, new_root, new_bytes = self.run_case(runner, work)
+                self.assertEqual(upgrade.returncode, 0, upgrade.stderr)
+                self.assertNotEqual(old_bytes, new_bytes)
+                self.assertEqual({p.name: p.read_bytes() for p in old_root.iterdir()}, old_bytes)
+                self.assertEqual({p.name: p.read_bytes() for p in new_root.iterdir()}, new_bytes)
+                self.assertEqual({p.name for p in old_root.parent.iterdir()}, {previous, TAG})
 
     def test_refuses_unverified_or_unexpected_assets_without_installing(self):
         errors = {"hash": "SHA-256", "duplicate": "checksum", "row": "checksum", "extra": "archive",

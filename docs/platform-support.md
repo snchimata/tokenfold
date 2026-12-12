@@ -30,6 +30,20 @@ Sources: [SDK installed-artifact workflow](../.github/workflows/sdk-artifacts.ym
 [musl SDK workflow](../.github/workflows/sdk-musl.yml), and
 [release workflow](../.github/workflows/release.yml).
 
+## Native installer rehearsal
+
+A manual Release workflow run executes both installers against same-run
+archives on the five native targets. It verifies the archive and both binary
+digests, runs the installed pair, and checks that reinstalling the exact
+version preserves its bytes and timestamps. Using a new version directory
+rather than overwriting an older installation leaves the previous version
+available; the offline upgrade contract verifies this with fixture archives.
+
+Rehearsal uses local download and attestation doubles. It does not publish or
+qualify a registry package, release attestation, or upgrade from a published
+version. Those checks require the actual tagged artifacts and previous
+installations.
+
 ## Standalone dependency licenses
 
 Each `tokenfold-sboms.tar.gz` bundle contains one CycloneDX inventory per

@@ -119,13 +119,31 @@ transport and prefix checks**. Failed rows remain visible. A JSON value
 preserved with different wire bytes can fail this intentionally strict
 prefix oracle.
 
-Those numbers are raw forwarded bytes, not token counts. A token comparison
-needs both captures measured with the same pinned tokenizer; this tool
-reports tokens as unavailable. Single loopback timings include cold startup
-effects and are not percentiles or production latency. Prefix equality is
-not a live provider cache hit. There is no billing, downstream task quality,
-or overall winner assertion, and this is not the historical generic JSON
-benchmark above.
+Byte counts do not imply token counts. To add exact raw-body token counts,
+append both flags to each capture command:
+
+```sh
+--tokenizer-cli /absolute/path/to/tokenfold \
+--tokenizer-sha256 EXPECTED_64_HEX_TOKENFOLD_CLI_SHA256
+```
+
+Use the **same pinned Tokenfold CLI binary** for both arms, including when
+the proxy under test is not Tokenfold. The counter runs only after all
+replay timings are recorded. It measures the complete original UTF-8 bodies
+verbatim via local plain-text `simulate --format text --model gpt-4o`, checking
+the receipt for exact bundled `tiktoken/o200k_base` input counts. It never uses
+a projected compressed count, a vendor estimate, or a provider API. Bodies
+stay in memory and travel only through the local CLI's stdin; the report still
+contains no payload. The optional command fails rather than adding estimates
+or mismatched receipts. Reports captured without these flags remain readable
+and comparable in bytes. Token deltas are withheld when the counter pins differ,
+either arm lacks counts, or either arm fails the session's transport/prefix
+checks. These are raw-body text tokens, not provider message accounting.
+
+Single loopback timings include cold startup effects and are not percentiles
+or production latency. Prefix equality is not a live provider cache hit. There
+is no billing, downstream task quality, or overall winner assertion, and this
+is not the historical generic JSON benchmark above.
 
 ```sh
 python3 eval/research/test_agent_replay_scorecard.py
