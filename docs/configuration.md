@@ -28,38 +28,32 @@ over the default paths under these roots.
 
 ## Claude Code Bash output hook
 
-To opt in on Claude Code 2.1.139 or later, merge this entry into your project's
-`.claude/settings.local.json`. Replace the example path with the absolute path
-to the native `tokenfold` executable (`tokenfold.exe` on Windows), not a shell
-wrapper. Setup is manual: `tokenfold init --agent claude-code` currently
-installs only the MCP entry. Remove this hook entry to turn it off.
+To opt in on Claude Code 2.1.139 or later, run these in a trusted project:
 
-```json
-{
-  "hooks": {
-    "PostToolUse": [
-      {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "/absolute/path/to/tokenfold",
-            "args": ["hook", "claude-posttool"],
-            "timeout": 2
-          }
-        ]
-      }
-    ]
-  }
-}
+```sh
+tokenfold init --agent claude-code --output-hook --dry-run
+tokenfold init --agent claude-code --output-hook
+tokenfold uninit --agent claude-code --output-hook
 ```
+
+This edits only `.claude/settings.local.json`, with the absolute path to the
+native Tokenfold executable. It does not change MCP or global configuration.
+The preview creates no files. Undo restores the original settings bytes, or
+removes the file if Tokenfold created it. If the file changed after setup, undo
+refuses and keeps the recovery copy. `uninit --all` removes owned hook and MCP
+settings as separate transactions, not one atomic operation. A manual hook
+is not adopted or removed by Tokenfold. The journal supports recovery after
+process interruption, not a power-loss guarantee. Do not edit or replace
+the settings or their directories concurrently with install or undo.
 
 The [PostToolUse hook](https://code.claude.com/docs/en/hooks#posttooluse-decision-control)
 folds only supported Bash text stdout when it can recover the original bytes
 exactly. It leaves stderr and the other result fields alone. Unsupported,
 secret-matching, or oversized events are unchanged; the hook does not log,
-store, or send their contents. It relies on Claude Code to deliver the fresh
-callback, not on replay detection. Input is capped at 256 KiB, with a 250 ms
+store, or send their contents. This is not redaction: Claude Code or its host
+may already have observed the original output before the callback. Freshness
+relies on Claude Code delivering the callback, not on replay detection.
+Input is capped at 256 KiB, with a 250 ms
 cooperative budget for optional work. That budget cannot interrupt blocked
 stdin or stdout; the host's `timeout` limits the hook invocation.
 

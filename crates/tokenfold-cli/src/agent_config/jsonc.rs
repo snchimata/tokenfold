@@ -3,6 +3,7 @@ use std::ops::Range;
 
 use serde_json::value::RawValue;
 use tokenfold_core::TokenFoldError;
+use tokenfold_core::safety::parse_unambiguous_json;
 
 use super::{MANAGED, config_error};
 
@@ -89,6 +90,64 @@ impl<'a> Config<'a> {
         }
         Some(output)
     }
+}
+
+pub(super) fn insert_hook(source: &[u8], command: &str) -> Result<Vec<u8>, TokenFoldError> {
+    let (normalized, trailing) = normalize(source)?;
+    let document = parse_unambiguous_json(&normalized)
+        .map_err(|_| config_error("invalid or ambiguous Claude hook settings JSON/JSONC"))?;
+    if !document.is_object() {
+        return Err(config_error("Claude hook settings must be a JSON object"));
+    }
+    let root = space(&normalized, 0);
+    let (container, prefix, suffix, end): (usize, &[u8], &[u8], u8) =
+        match member(&normalized, &trailing, root, "hooks")? {
+            None => (root, b"\"hooks\":{\"PostToolUse\":[", b"]}", b'}'),
+            Some(_) if !document["hooks"].is_object() => {
+                return Err(config_error("Claude hook settings hooks must be an object"));
+            }
+            Some(hooks) => {
+                match member(&normalized, &trailing, hooks.value.start, "PostToolUse")? {
+                    None => (hooks.value.start, b"\"PostToolUse\":[", b"]", b'}'),
+                    Some(post) => {
+                        let Some(groups) = document["hooks"]["PostToolUse"].as_array() else {
+                            return Err(config_error("Claude PostToolUse hooks must be an array"));
+                        };
+                        let args = serde_json::json!(["hook", "claude-posttool"]);
+                        if groups.iter().any(|group| {
+                            group["hooks"].as_array().is_some_and(|hooks| {
+                                hooks
+                                    .iter()
+                                    .any(|hook| hook["type"] == "command" && hook["args"] == args)
+                            })
+                        }) {
+                            return Err(config_error(
+                                "an existing Claude output hook is not owned by this installation",
+                            ));
+                        }
+                        (post.value.start, b"", b"", b']')
+                    }
+                }
+            }
+        };
+    let group = serde_json::json!({
+        "matcher": "Bash",
+        "hooks": [{"type":"command", "command": command, "args":["hook","claude-posttool"], "timeout":2}],
+    });
+    let mut edit = prefix.to_vec();
+    serde_json::to_writer(&mut edit, &group)
+        .map_err(|_| config_error("could not encode the Claude output hook"))?;
+    edit.extend_from_slice(suffix);
+    let start = container + 1;
+    if normalized[space(&normalized, start)] != end {
+        edit.push(b',');
+    }
+    let mut installed = source.to_vec();
+    installed.splice(start..start, edit);
+    let (normalized, _) = normalize(&installed)?;
+    parse_unambiguous_json(&normalized)
+        .map_err(|_| config_error("could not verify installed Claude hook settings"))?;
+    Ok(installed)
 }
 
 fn member(

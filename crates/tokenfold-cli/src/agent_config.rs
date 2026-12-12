@@ -12,6 +12,25 @@ use self::jsonc::Config;
 const MANAGED: &[u8] = br#"{"command":"tokenfold","args":["mcp","serve"],"env":{}}"#;
 const MAX_FILE: u64 = 4 * 1024 * 1024;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Integration {
+    Mcp,
+    ClaudeOutputHook,
+}
+
+impl Integration {
+    pub(super) fn path(self, project: &Path) -> PathBuf {
+        match self {
+            Self::Mcp => project.join(".mcp.json"),
+            Self::ClaudeOutputHook => project.join(".claude").join("settings.local.json"),
+        }
+    }
+
+    fn hook(self) -> bool {
+        self == Self::ClaudeOutputHook
+    }
+}
+
 fn config_error(message: &str) -> TokenFoldError {
     TokenFoldError::ConfigError(message.into())
 }
@@ -49,27 +68,35 @@ struct State {
 }
 
 impl State {
-    fn for_path(path: &Path) -> Result<Self, TokenFoldError> {
+    fn for_path(path: &Path, integration: Integration) -> Result<Self, TokenFoldError> {
         let root = data_dir();
         if !root.is_absolute() {
             return Err(config_error(
                 "agent config requires an absolute Tokenfold data root",
             ));
         }
-        let canonical = fs::canonicalize(
-            path.parent()
-                .ok_or_else(|| config_error("agent config requires a project directory"))?,
-        )?
-        .join(
-            path.file_name()
-                .ok_or_else(|| config_error("missing agent config filename"))?,
-        );
+        let project = path
+            .parent()
+            .and_then(|parent| {
+                if integration.hook() {
+                    parent.parent()
+                } else {
+                    Some(parent)
+                }
+            })
+            .ok_or_else(|| config_error("agent config requires a project directory"))?;
+        let canonical = integration.path(&fs::canonicalize(project)?);
         let key = hex_sha256(canonical.as_os_str().as_encoded_bytes());
         let dir = root.join("agent-config").join(key);
+        let mut staging_name = path
+            .file_name()
+            .ok_or_else(|| config_error("missing agent config filename"))?
+            .to_os_string();
+        staging_name.push(".tokenfold-stage");
         Ok(Self {
             manifest: dir.join("install.json"),
             backup: dir.join("original"),
-            stage: path.with_file_name(".mcp.json.tokenfold-stage"),
+            stage: path.with_file_name(staging_name),
             dir,
         })
     }
@@ -128,10 +155,10 @@ impl State {
     }
 
     fn finish(&self) -> Result<(), TokenFoldError> {
-        // Keep the journal until the backup and any target staging file are gone.
+        // A blocked staging path must not strand the journal without its backup.
         discard(&self.stage)?;
-        discard(&self.backup)?;
         discard(&self.backup.with_extension("stage"))?;
+        discard(&self.backup)?;
         discard(&self.manifest)
     }
 }
@@ -145,8 +172,21 @@ pub(super) fn is_configured(path: &Path) -> Result<bool, TokenFoldError> {
         .is_some_and(|doc| doc.entry.is_some()))
 }
 
-pub(super) fn install(path: &Path, dry_run: bool) -> Result<bool, TokenFoldError> {
-    let state = State::for_path(path)?;
+pub(super) fn owns_hook(path: &Path) -> Result<bool, TokenFoldError> {
+    let state = State::for_path(path, Integration::ClaudeOutputHook)?;
+    state.check_directory(true)?;
+    Ok(state.read_manifest()?.is_some())
+}
+
+pub(super) fn install(
+    path: &Path,
+    integration: Integration,
+    dry_run: bool,
+) -> Result<bool, TokenFoldError> {
+    let state = State::for_path(path, integration)?;
+    if integration.hook() {
+        check_hook_paths(path, &state.stage)?;
+    }
     let _lock = if dry_run {
         // The preview is a read-only snapshot, not a guarantee that a later install can lock or write.
         state.check_directory(true)?;
@@ -155,9 +195,49 @@ pub(super) fn install(path: &Path, dry_run: bool) -> Result<bool, TokenFoldError
     } else {
         Some(state.lock()?)
     };
+    if integration.hook() && !dry_run {
+        check_hook_paths(path, &state.stage)?;
+    }
     let current = read(path)?;
     let journal = state.read_manifest()?;
-    let Some(installed) = candidate(current.as_deref())? else {
+    let candidate = if integration.hook() {
+        if let Some(manifest) = journal.as_ref() {
+            if current
+                .as_deref()
+                .is_some_and(|bytes| hex_sha256(bytes) == manifest.installed)
+            {
+                if !manifest.original.matches(read(&state.backup)?.as_deref()) {
+                    return Err(config_error(
+                        "Claude hook backup does not match the original",
+                    ));
+                }
+                if !dry_run {
+                    discard(&state.stage)?;
+                }
+                return Ok(false);
+            }
+            if !manifest.original.matches(current.as_deref()) {
+                return Err(config_error(
+                    "owned Claude hook settings changed; no settings changed",
+                ));
+            }
+        }
+        let executable = std::env::current_exe()?;
+        let command = executable
+            .to_str()
+            .filter(|command| executable.is_absolute() && !command.contains("${"))
+            .ok_or_else(|| config_error("Claude hook requires a plain absolute executable path"))?;
+        let bytes = jsonc::insert_hook(current.as_deref().unwrap_or(b"{}"), command)?;
+        if bytes.len() as u64 > MAX_FILE {
+            return Err(config_error(
+                "installed Claude hook settings would exceed the size limit",
+            ));
+        }
+        Some(bytes)
+    } else {
+        candidate(current.as_deref())?
+    };
+    let Some(installed) = candidate else {
         if let Some(manifest) = journal
             && current
                 .as_deref()
@@ -240,15 +320,40 @@ pub(super) fn install(path: &Path, dry_run: bool) -> Result<bool, TokenFoldError
             Some(path),
         )?;
     }
+    if integration.hook() && !check_hook_paths(path, &state.stage)? {
+        let parent = path.parent().expect("hook settings have a parent");
+        #[cfg(unix)]
+        let created = {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(parent)
+        };
+        #[cfg(not(unix))]
+        let created = fs::create_dir(parent);
+        match created {
+            Ok(()) => (),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error.into()),
+        }
+        check_hook_paths(path, &state.stage)?;
+    }
     publish(path, &state.stage, current.as_deref(), &installed, None)?;
     Ok(true)
 }
 
-pub(super) fn uninstall(path: &Path) -> Result<bool, TokenFoldError> {
-    let state = State::for_path(path)?;
+pub(super) fn uninstall(path: &Path, integration: Integration) -> Result<bool, TokenFoldError> {
+    let state = State::for_path(path, integration)?;
+    if integration.hook() {
+        check_hook_paths(path, &state.stage)?;
+    }
     let _lock = state.lock()?;
+    if integration.hook() {
+        check_hook_paths(path, &state.stage)?;
+    }
     let current = read(path)?;
     let Some(manifest) = state.read_manifest()? else {
+        if integration.hook() {
+            return Ok(false);
+        }
         if current
             .as_deref()
             .map(Config::parse)
@@ -261,6 +366,9 @@ pub(super) fn uninstall(path: &Path) -> Result<bool, TokenFoldError> {
         }
         return Ok(false);
     };
+    if integration.hook() {
+        regular(&state.backup.with_extension("stage"))?;
+    }
     let backup = read(&state.backup)?;
     if backup.is_some() && !manifest.original.matches(backup.as_deref()) {
         return Err(config_error("MCP backup does not match the original"));
@@ -269,12 +377,20 @@ pub(super) fn uninstall(path: &Path) -> Result<bool, TokenFoldError> {
         state.finish()?;
         return Ok(false);
     }
+    let installed = current
+        .as_deref()
+        .is_some_and(|bytes| hex_sha256(bytes) == manifest.installed);
+    if integration.hook() && !installed {
+        return Err(config_error(
+            "owned Claude hook settings changed; keeping recovery files",
+        ));
+    }
     let Some(bytes) = current.as_deref() else {
         return Err(config_error(
             "installed MCP config is missing; keeping recovery files",
         ));
     };
-    if hex_sha256(bytes) == manifest.installed {
+    if installed {
         match (&manifest.original, &backup) {
             (Original::Absent, _) => {
                 unchanged(path, Some(bytes))?;
@@ -340,6 +456,47 @@ fn regular(path: &Path) -> Result<bool, TokenFoldError> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
     }
+}
+
+fn check_hook_paths(path: &Path, stage: &Path) -> Result<bool, TokenFoldError> {
+    fn check(path: &Path, directory: bool) -> Result<bool, TokenFoldError> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                #[cfg(windows)]
+                let reparse = {
+                    use std::os::windows::fs::MetadataExt;
+                    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                };
+                #[cfg(not(windows))]
+                let reparse = metadata.file_type().is_symlink();
+                let file_type = metadata.file_type();
+                if !reparse
+                    && (if directory {
+                        file_type.is_dir()
+                    } else {
+                        file_type.is_file()
+                    })
+                {
+                    Ok(true)
+                } else {
+                    Err(config_error(
+                        "Claude hook settings require regular files and an ordinary .claude directory",
+                    ))
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    let parent = path.parent().expect("hook settings have a parent");
+    if !check(parent, true)? {
+        return Ok(false);
+    }
+    check(path, false)?;
+    check(stage, false)?;
+    Ok(true)
 }
 
 fn discard(path: &Path) -> Result<(), TokenFoldError> {

@@ -221,6 +221,9 @@ enum Command {
         agent: String,
         #[arg(long)]
         dry_run: bool,
+        /// Install the project-local Claude Code Bash output hook instead of MCP.
+        #[arg(long)]
+        output_hook: bool,
     },
     /// Remove a durable agent/host integration.
     #[command(hide = true)]
@@ -230,6 +233,9 @@ enum Command {
         /// Remove supported integrations owned by Tokenfold in this project.
         #[arg(long)]
         all: bool,
+        /// Remove the owned Claude Code Bash output hook instead of MCP.
+        #[arg(long, conflicts_with = "all")]
+        output_hook: bool,
     },
     /// Verify estimator availability, config validity, and host integration status.
     #[command(hide = true)]
@@ -548,10 +554,21 @@ fn main() {
             rtk_capture_raw,
         ),
         Command::Benchmark { fixtures, format } => cmd_benchmark(&global, fixtures, format),
-        Command::Init { agent, dry_run } => cmd_init(&global, agent, dry_run),
-        Command::Uninit { agent, .. } => {
-            cmd_uninit(&global, agent.unwrap_or_else(|| "claude-code".into()))
-        }
+        Command::Init {
+            agent,
+            dry_run,
+            output_hook,
+        } => cmd_init(&global, agent, dry_run, output_hook),
+        Command::Uninit {
+            agent,
+            all,
+            output_hook,
+        } => cmd_uninit(
+            &global,
+            agent.unwrap_or_else(|| "claude-code".into()),
+            all,
+            output_hook,
+        ),
         Command::Doctor { agent } => cmd_doctor(&global, agent),
         Command::Retrieve {
             reference,
@@ -2094,12 +2111,23 @@ fn cmd_benchmark(
     Ok(0)
 }
 
-fn cmd_init(global: &GlobalFlags, agent: String, dry_run: bool) -> Result<i32, TokenFoldError> {
+fn cmd_init(
+    global: &GlobalFlags,
+    agent: String,
+    dry_run: bool,
+    output_hook: bool,
+) -> Result<i32, TokenFoldError> {
+    use agent_config::Integration;
     if !matches!(agent.as_str(), "claude" | "claude-code") {
         return unsupported_agent(global, &agent, dry_run, false);
     }
-    let path = std::env::current_dir()?.join(".mcp.json");
-    let changed = agent_config::install(&path, dry_run)?;
+    let (integration, change) = if output_hook {
+        (Integration::ClaudeOutputHook, ["+ hooks.PostToolUse"])
+    } else {
+        (Integration::Mcp, ["+ mcpServers.tokenfold"])
+    };
+    let path = integration.path(&std::env::current_dir()?);
+    let changed = agent_config::install(&path, integration, dry_run)?;
     let message = if dry_run {
         format!("would configure tokenfold in {}", path.display())
     } else {
@@ -2108,32 +2136,55 @@ fn cmd_init(global: &GlobalFlags, agent: String, dry_run: bool) -> Result<i32, T
     if global.json {
         println!(
             "{}",
-            serde_json::json!({ "agent": agent, "supported": true, "dry_run": dry_run, "path": path, "message": message, "changes": if changed { &["+ mcpServers.tokenfold"][..] } else { &[] } })
+            serde_json::json!({ "agent": agent, "supported": true, "dry_run": dry_run, "path": path, "message": message, "changes": if changed { &change[..] } else { &[] } })
         );
     } else {
         println!("{message}");
         if dry_run && changed {
-            println!("+ mcpServers.tokenfold");
+            println!("{}", change[0]);
         }
     }
     Ok(0)
 }
 
-fn cmd_uninit(global: &GlobalFlags, agent: String) -> Result<i32, TokenFoldError> {
+fn cmd_uninit(
+    global: &GlobalFlags,
+    agent: String,
+    all: bool,
+    output_hook: bool,
+) -> Result<i32, TokenFoldError> {
+    use agent_config::Integration;
     if !matches!(agent.as_str(), "claude" | "claude-code") {
         return unsupported_agent(global, &agent, false, true);
     }
-    let path = std::env::current_dir()?.join(".mcp.json");
-    let removed = agent_config::uninstall(&path)?;
-    let message = if removed {
-        format!("removed tokenfold from {}", path.display())
+    let project = std::env::current_dir()?;
+    let hook = Integration::ClaudeOutputHook;
+    let hook_path = hook.path(&project);
+    let removed_extra_hook =
+        all && agent_config::owns_hook(&hook_path)? && agent_config::uninstall(&hook_path, hook)?;
+    let integration = if output_hook { hook } else { Integration::Mcp };
+    let path = integration.path(&project);
+    let removed = agent_config::uninstall(&path, integration)?;
+    let reported_path = if removed_extra_hook && !removed {
+        &hook_path
+    } else {
+        &path
+    };
+    let message = if removed && removed_extra_hook {
+        format!(
+            "removed tokenfold from {} and {}",
+            path.display(),
+            hook_path.display()
+        )
+    } else if removed || removed_extra_hook {
+        format!("removed tokenfold from {}", reported_path.display())
     } else {
         format!("tokenfold was not configured in {}", path.display())
     };
     if global.json {
         println!(
             "{}",
-            serde_json::json!({ "agent": agent, "supported": true, "removed": removed, "path": path, "message": message })
+            serde_json::json!({ "agent": agent, "supported": true, "removed": removed || removed_extra_hook, "path": reported_path, "message": message })
         );
     } else {
         println!("{message}");
