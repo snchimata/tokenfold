@@ -14,7 +14,7 @@ use super::signals::{
 };
 
 pub(crate) const TRANSFORM_ID: &str = "log_select";
-pub(crate) const TRANSFORM_VERSION: &str = "1.3.0";
+pub(crate) const TRANSFORM_VERSION: &str = "1.4.0";
 
 fn log_identity(line: &str) -> bool {
     line.strip_prefix("Cargo build session: cb-")
@@ -37,6 +37,20 @@ fn cargo_progress(line: &str) -> bool {
                 && version.as_bytes().first().is_some_and(u8::is_ascii_digit)
         })
         || line.starts_with("Finished ") && line.contains(" profile")
+}
+
+fn python_group_sibling(next: &str, closing: &str) -> bool {
+    let indent = |line: &str| line.len() - line.trim_start_matches(' ').len();
+    let sibling_indent = indent(next);
+    (2..indent(closing)).contains(&sibling_indent)
+        && sibling_indent.is_multiple_of(2)
+        && next[sibling_indent..]
+            .trim_end()
+            .strip_prefix("+---------------- ")
+            .and_then(|rest| rest.strip_suffix(" ----------------"))
+            .is_some_and(|branch| {
+                branch == "..." || !branch.is_empty() && branch.bytes().all(|b| b.is_ascii_digit())
+            })
 }
 
 pub(crate) fn plan_selection(
@@ -78,6 +92,7 @@ pub(crate) fn select_spans(
     let mut available = limit;
     let mut in_diagnostic = false;
     let mut in_python_trace = false;
+    let mut in_python_group = false;
     let mut lines = text.split_inclusive('\n').peekable();
     while let Some(line) = lines.next() {
         if expired() {
@@ -86,9 +101,25 @@ pub(crate) fn select_spans(
         let signal = log_signal(line);
         let trimmed = line.trim();
         let identity = whole_build_log && log_identity(trimmed);
+        // ExceptionGroup gutters delimit the trace without admitting unrelated indented progress.
+        let group_line = whole_build_log
+            && line.starts_with(' ')
+            && (trimmed == "+ Exception Group Traceback (most recent call last):"
+                || in_python_group
+                    && (trimmed == "|"
+                        || trimmed.starts_with("| ")
+                        || trimmed.starts_with("+---")
+                        || trimmed.starts_with("+-+---")));
+        // The last nested branch can close the outer group at a deeper indentation.
+        in_python_group = group_line
+            && (trimmed != "+------------------------------------"
+                || lines
+                    .peek()
+                    .is_some_and(|next| python_group_sibling(next, line)));
         let continuation = (in_diagnostic || in_python_trace) && diagnostic_continuation(line);
         let trace_tail = in_python_trace && !continuation && python_trace_tail(trimmed);
-        let keep = trace_tail
+        let keep = group_line
+            || trace_tail
             || match signal {
                 LogSignal::Diagnostic | LogSignal::TraceStart | LogSignal::Summary => true,
                 LogSignal::Other => {
@@ -110,10 +141,11 @@ pub(crate) fn select_spans(
                 }
             };
         in_python_trace = whole_build_log
+            && !group_line
             && (signal == LogSignal::TraceStart
                 && super::logs::strip_timestamp(trimmed).starts_with(PYTHON_TRACEBACK_HEADER)
                 || in_python_trace && !trace_tail && (continuation || trimmed.is_empty()));
-        in_diagnostic = keep && !identity && signal != LogSignal::Summary;
+        in_diagnostic = keep && !group_line && !identity && signal != LogSignal::Summary;
         if keep {
             remaining = remaining.checked_sub(line.len())?;
             available = available.checked_sub(1)?;
@@ -516,6 +548,87 @@ mod tests {
         );
 
         assert_wire_savings_and_restore(&input, &plan);
+    }
+
+    // Python's traceback.format_exception output, using fixture paths and CRLF.
+    const PYTHON_EXCEPTION_GROUP: &str = concat!(
+        "  + Exception Group Traceback (most recent call last):\r\n",
+        "  |   File \"tests/test_inventory.py\", line 16, in test_reserve_batch\r\n",
+        "  |   File \"inventory.py\", line 13, in reserve_batch\r\n",
+        "  | ExceptionGroup: inventory worker failures (3 sub-exceptions)\r\n",
+        "  +-+---------------- 1 ----------------\r\n",
+        "    | Traceback (most recent call last):\r\n",
+        "    |   File \"inventory.py\", line 9, in reserve_batch\r\n",
+        "    |   File \"inventory.py\", line 4, in reserve_row\r\n",
+        "    | ValueError: inventory fixture row unavailable\r\n",
+        "    +---------------- 2 ----------------\r\n",
+        "    | ExceptionGroup: follow-up checks (2 sub-exceptions)\r\n",
+        "    +-+---------------- 1 ----------------\r\n",
+        "      | TypeError: invalid quantity\r\n",
+        "      +---------------- 2 ----------------\r\n",
+        "      | LookupError: missing warehouse\r\n",
+        "      +------------------------------------\r\n",
+        "    +---------------- 3 ----------------\r\n",
+        "    | ExceptionGroup: backup checks (2 sub-exceptions)\r\n",
+        "    +-+---------------- 1 ----------------\r\n",
+        "      | LookupError: no backup batch\r\n",
+        "      +---------------- 2 ----------------\r\n",
+        "      | OSError: could not read backup\r\n",
+        "      +------------------------------------\r\n",
+    );
+
+    #[test]
+    fn keeps_the_complete_pytest_exception_group_on_line_67() {
+        let header = "================== test session starts ==================\r\n";
+        let summary = "================== 1 failed, 974 passed ==================\r\n";
+        let progress = "    | Worker progress outside the traceback\r\n";
+        let filler = "tests/test_inventory.py::test_available_stock PASSED [worker gw4]\r\n";
+        let after = 1000 - 66 - PYTHON_EXCEPTION_GROUP.lines().count() - 2;
+        let input = format!(
+            "{header}{}{PYTHON_EXCEPTION_GROUP}{progress}{}{summary}",
+            filler.repeat(65),
+            filler.repeat(after)
+        );
+        assert_eq!(input.lines().count(), 1000);
+        assert_eq!(input.lines().nth(66), PYTHON_EXCEPTION_GROUP.lines().next());
+        assert_eq!(
+            crate::router::detect(input.as_bytes()),
+            crate::router::ContentKind::BuildLog
+        );
+
+        let plan = plan_selection(&input, "", input.len() * 3 / 10, "sdk", None, || false)
+            .expect("the build log can be selected");
+        let frame: serde_json::Value = serde_json::from_slice(&plan.wire).unwrap();
+        let kept: Vec<_> = frame[TEXT_FRAME_KEY]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert!(
+            kept.iter()
+                .any(|part| part.contains(PYTHON_EXCEPTION_GROUP)),
+            "the entire exception group, including nested leaves and gutters, must stay inline"
+        );
+        assert!(
+            kept.iter().all(|part| !part.contains(progress)),
+            "pipe-prefixed progress after the last gutter is not part of the trace"
+        );
+        assert_wire_savings_and_restore(&input, &plan);
+    }
+
+    #[test]
+    fn mixed_log_fragments_do_not_promote_pytest_exception_group_lookalikes() {
+        let summary = "================== 1 failed, 1 passed ==================\r\n";
+        let input =
+            format!("Copy this sample into the guide:\r\n{PYTHON_EXCEPTION_GROUP}{summary}");
+        let (spans, _) = select_spans(&input, "", input.len(), None, false, &|| false).unwrap();
+        let visible: String = spans
+            .into_iter()
+            .filter(|span| span.keep)
+            .map(|span| &input[span.range])
+            .collect();
+        assert_eq!(visible, summary);
     }
 
     fn assert_wire_savings_and_restore(input: &str, plan: &ReversibleTextPlan) {
