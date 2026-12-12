@@ -49,7 +49,8 @@ pub fn minify_json(input: &[u8]) -> Result<Vec<u8>, JsonMinifyError> {
 
 /// With a budget, abandon a long scan before starting validation. A completed
 /// scan is not a valid candidate until the original bytes pass the strict parser.
-pub(crate) fn minify_json_checked(
+#[doc(hidden)]
+pub fn minify_json_checked(
     input: &[u8],
     mut expired: impl FnMut() -> bool,
 ) -> Result<Option<Vec<u8>>, JsonMinifyError> {

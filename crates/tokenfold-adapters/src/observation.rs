@@ -78,6 +78,7 @@ use crate::tools::{
 use crate::{AdapterFormat, verify_shape_parity_until};
 
 pub(crate) mod block_dedup;
+mod gemini_replay;
 mod provider;
 mod roles;
 mod wire;
@@ -963,57 +964,8 @@ pub fn compress_observations_with_pin_since(
         ));
     };
     let new_pin = existing.is_none();
-    let pin = existing.unwrap_or_else(|| {
-        let mut disabled = compression.disabled.clone();
-        disabled.sort_unstable();
-        disabled.dedup();
-        ObservationPin {
-            preset: compression.preset,
-            representation: compression.representation,
-            target_tokens: compression.target_tokens,
-            reserve_output_tokens: compression.reserve_output_tokens,
-            thresholds: compression.thresholds,
-            roles: compression.role_policy,
-            disabled,
-            min_content_bytes: policy.min_content_tokens,
-        }
-    });
-    let mut effective = compression.clone();
-    effective.preset = pin.preset;
-    effective.representation = pin.representation;
-    effective.target_tokens = pin.target_tokens;
-    effective.reserve_output_tokens = effective
-        .reserve_output_tokens
-        .max(pin.reserve_output_tokens);
-    effective.thresholds.min_unit_tokens = effective
-        .thresholds
-        .min_unit_tokens
-        .max(pin.thresholds.min_unit_tokens);
-    effective.thresholds.min_lossy_tokens = effective
-        .thresholds
-        .min_lossy_tokens
-        .max(pin.thresholds.min_lossy_tokens);
-    effective.thresholds.min_items = effective.thresholds.min_items.max(pin.thresholds.min_items);
-    effective.thresholds.shell_lossy_min_chars = effective
-        .thresholds
-        .shell_lossy_min_chars
-        .max(pin.thresholds.shell_lossy_min_chars);
-    // A previous policy is not permission to re-enable a now-forbidden rewrite.
-    effective.role_policy.compress_system &= pin.roles.compress_system;
-    effective.role_policy.compress_user_messages &= pin.roles.compress_user_messages;
-    effective.role_policy.frozen_prefix_messages = effective
-        .role_policy
-        .frozen_prefix_messages
-        .max(pin.roles.frozen_prefix_messages);
-    for disabled in &pin.disabled {
-        if !effective.disabled.contains(disabled) {
-            effective.disabled.push(disabled.clone())
-        }
-    }
-    let observation = ObservationPolicy {
-        enabled: policy.enabled,
-        min_content_tokens: policy.min_content_tokens.max(pin.min_content_bytes),
-    };
+    let pin = existing.unwrap_or_else(|| observation_pin(policy, compression));
+    let (observation, effective) = apply_observation_pin(policy, compression, &pin);
     let (outcome, _) = observe_since(
         format,
         payload,
@@ -1051,6 +1003,66 @@ pub fn compress_observations_with_pin_since(
     }
     let digest = tokenfold_core::features::snapshot(&effective).feature_digest;
     Ok((outcome, Some((digest, observation.min_content_tokens))))
+}
+
+fn observation_pin(policy: &ObservationPolicy, compression: &CompressionPolicy) -> ObservationPin {
+    let mut disabled = compression.disabled.clone();
+    disabled.sort_unstable();
+    disabled.dedup();
+    ObservationPin {
+        preset: compression.preset,
+        representation: compression.representation,
+        target_tokens: compression.target_tokens,
+        reserve_output_tokens: compression.reserve_output_tokens,
+        thresholds: compression.thresholds,
+        roles: compression.role_policy,
+        disabled,
+        min_content_bytes: policy.min_content_tokens,
+    }
+}
+
+fn apply_observation_pin(
+    policy: &ObservationPolicy,
+    compression: &CompressionPolicy,
+    pin: &ObservationPin,
+) -> (ObservationPolicy, CompressionPolicy) {
+    let mut effective = compression.clone();
+    effective.preset = pin.preset;
+    effective.representation = pin.representation;
+    effective.target_tokens = pin.target_tokens;
+    effective.reserve_output_tokens = effective
+        .reserve_output_tokens
+        .max(pin.reserve_output_tokens);
+    effective.thresholds.min_unit_tokens = effective
+        .thresholds
+        .min_unit_tokens
+        .max(pin.thresholds.min_unit_tokens);
+    effective.thresholds.min_lossy_tokens = effective
+        .thresholds
+        .min_lossy_tokens
+        .max(pin.thresholds.min_lossy_tokens);
+    effective.thresholds.min_items = effective.thresholds.min_items.max(pin.thresholds.min_items);
+    effective.thresholds.shell_lossy_min_chars = effective
+        .thresholds
+        .shell_lossy_min_chars
+        .max(pin.thresholds.shell_lossy_min_chars);
+    // A previous policy is not permission to re-enable a now-forbidden rewrite.
+    effective.role_policy.compress_system &= pin.roles.compress_system;
+    effective.role_policy.compress_user_messages &= pin.roles.compress_user_messages;
+    effective.role_policy.frozen_prefix_messages = effective
+        .role_policy
+        .frozen_prefix_messages
+        .max(pin.roles.frozen_prefix_messages);
+    for disabled in &pin.disabled {
+        if !effective.disabled.contains(disabled) {
+            effective.disabled.push(disabled.clone())
+        }
+    }
+    let observation = ObservationPolicy {
+        enabled: policy.enabled,
+        min_content_tokens: policy.min_content_tokens.max(pin.min_content_bytes),
+    };
+    (observation, effective)
 }
 
 /// Like [`compress_observations_in_session`], but also measures selected wire spans for a receipt.
@@ -1124,6 +1136,10 @@ pub fn compress_gemini_observations_since(
 pub fn gemini_protected_parts(body: &[u8]) -> Option<Vec<(usize, usize, &str)>> {
     provider::gemini_protected_parts(body)
 }
+
+/// Verify and commit an explicit Gemini lineage before publishing stable bytes.
+#[doc(hidden)]
+pub use gemini_replay::compress_gemini_stable_since;
 
 fn observe_with_receipts(
     format: AdapterFormat,

@@ -10814,6 +10814,180 @@ fn p20_gemini_stays_byte_identical_without_both_token_mode_and_route_label() {
 }
 
 #[test]
+fn p20_gemini_stable_replays_original_exchange_prefix_across_proxy_restart() {
+    const SESSION: &str = "stable-gemini-session-fixture";
+    const CREDENTIAL: &str = "stable-gemini-loopback-key-fixture";
+    const BEFORE: &str =
+        r#"{ "system_instruction":{"parts":[{"text":"keep\/\u0061"}]}, "contents":["#;
+    const AFTER: &str = r#"], "cachedContent":"cachedContents\/fixture" }"#;
+    const OLD_SIGNATURE: &str = r#"old-signed\/\u0062"#;
+    const NEW_SIGNATURE: &str = r#"new-signed\/\u0063"#;
+    let exchange = |id: &str, signature: &str, result: &str| {
+        r#"{"role":"model","parts":[{"functionCall":{"id":"CALL_SLOT","name":"lookup","args":{ "number":1e+02 }},"thoughtSignature":"SIGNATURE_SLOT"}]},{"role":"user","parts":[{"functionResponse":{"id":"CALL_SLOT","name":"lookup","response":RESPONSE_SLOT}}]}"#
+            .replace("CALL_SLOT", id)
+            .replace("SIGNATURE_SLOT", signature)
+            .replace("RESPONSE_SLOT", result)
+    };
+    let pad = "\r\n  \t".repeat(72);
+    let old_raw = exchange(
+        "fixture_call_a",
+        OLD_SIGNATURE,
+        &format!(r#"{{{pad}"value" : "old\/result"}}"#),
+    );
+    let new_raw = exchange(
+        "fixture_call_b",
+        NEW_SIGNATURE,
+        &format!(r#"{{{pad}"value" : "fresh\/result"}}"#),
+    );
+    let old_folded = exchange(
+        "fixture_call_a",
+        OLD_SIGNATURE,
+        r#"{"value":"old\/result"}"#,
+    );
+    let new_folded = exchange(
+        "fixture_call_b",
+        NEW_SIGNATURE,
+        r#"{"value":"fresh\/result"}"#,
+    );
+    let baseline = format!("{BEFORE}{old_raw}{AFTER}");
+    let advanced = format!("{BEFORE}{old_raw},{new_raw}{AFTER}");
+    let (upstream, received) = spawn_echo_upstream_for(3);
+    let root = unique_temp_path("stable_gemini_restart");
+    let ledger = root.join("commitments.json");
+    let exclusions = root.join("protected-tool.toml");
+    let start = |config: Option<&Path>| {
+        let mut args = vec![
+            "--no-env-proxy",
+            "--upstream-provider",
+            "gemini",
+            "--cache-mode",
+            "stable",
+            "--workers",
+            "1",
+            "--retrieval-backend",
+            "memory",
+            "--max-compress-bytes",
+            "4096",
+            "--observation-ledger-path",
+            ledger.to_str().unwrap(),
+        ];
+        if let Some(config) = config {
+            args.extend(["--config", config.to_str().unwrap()]);
+        }
+        ProxyProcess::start(&format!("http://{upstream}"), &args)
+    };
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
+        .into();
+    let send = |proxy: &ProxyProcess, raw: &str, bypass: bool| {
+        let request = client
+            .post(proxy.url(P20_GENERATE))
+            .header("Content-Type", "application/json")
+            .header("X-TokenFold-Session-Id", SESSION)
+            .header("X-Goog-Api-Key", CREDENTIAL);
+        let request = if bypass {
+            request.header("X-TokenFold-Bypass", "true")
+        } else {
+            request
+        };
+        request.send(raw.as_bytes()).unwrap()
+    };
+    let forward = |proxy: &ProxyProcess, raw: &str| {
+        assert_eq!(body_text(send(proxy, raw, false)), r#"{"echo":true}"#);
+        received.lock().unwrap().clone()
+    };
+
+    let proxy = start(None);
+    let first = forward(&proxy, &baseline);
+    drop(proxy);
+    let durable_before_restart = std::fs::read(&ledger).ok();
+    let proxy = start(None);
+    // The native signature has the same decoded value in the first case, but its wire changed.
+    for (context, drifted) in [
+        (
+            "signature spelling",
+            advanced.replacen(OLD_SIGNATURE, r#"old-signed\/b"#, 1),
+        ),
+        ("call arguments", advanced.replacen("1e+02", "2e+02", 1)),
+    ] {
+        assert_ne!(drifted, advanced);
+        let refused = send(&proxy, &drifted, false);
+        assert_eq!(
+            refused.status(),
+            409,
+            "changed prior {context} must be refused"
+        );
+        assert_eq!(
+            *received.lock().unwrap(),
+            first,
+            "changed prior {context} reached the provider"
+        );
+        assert_eq!(
+            std::fs::read(&ledger).ok(),
+            durable_before_restart,
+            "changed prior {context} altered the committed frontier"
+        );
+    }
+    let second = forward(&proxy, &advanced);
+    let big = format!(
+        r#"{BEFORE}{old_raw},{new_raw},{{"role":"user","parts":[{{"text":"{}"}}]}}{AFTER}"#,
+        "x".repeat(4096)
+    );
+    let refused = send(&proxy, &big, false);
+    assert_eq!(
+        refused.status(),
+        409,
+        "must not bypass replay after crossing the cap"
+    );
+    assert_eq!(
+        *received.lock().unwrap(),
+        second,
+        "refused growth reached the provider"
+    );
+    assert_eq!(body_text(send(&proxy, &advanced, true)), r#"{"echo":true}"#);
+    assert_eq!(
+        *received.lock().unwrap(),
+        advanced.as_bytes(),
+        "explicit bypass opts out of replay"
+    );
+    drop(proxy);
+    std::fs::write(&exclusions, "[policy]\nexclude_tools = ['lookup']\n").unwrap();
+    let proxy = start(Some(&exclusions));
+    assert_eq!(
+        send(&proxy, &advanced, false).status(),
+        409,
+        "old raw replay may not rewrite a newly excluded tool"
+    );
+    drop(proxy);
+    for path in [&ledger, &ledger.with_extension("ledger-lock"), &exclusions] {
+        if path.is_file() {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    std::fs::remove_dir(&root).unwrap();
+
+    let expected_first = format!("{BEFORE}{old_folded}{AFTER}");
+    assert_eq!(
+        first,
+        expected_first.as_bytes(),
+        "first rewrite must be non-vacuous"
+    );
+    let snapshot = durable_before_restart.expect("first rewrite was not durably committed");
+    let snapshot = String::from_utf8(snapshot).unwrap();
+    for private in ["old-signed", "old\\/result", SESSION, CREDENTIAL] {
+        assert!(!snapshot.contains(private), "ledger carried private bytes");
+    }
+    let prior = first.strip_suffix(AFTER.as_bytes()).unwrap();
+    let tail = second
+        .strip_prefix(prior)
+        .expect("previous upstream wire prefix changed");
+    assert_eq!(tail, format!(",{new_folded}{AFTER}").as_bytes());
+}
+
+#[test]
 fn p20_gemini_refuses_secret_shaped_signature_without_egress_or_echo() {
     let (body, _) = p20_gemini_request();
     assert_p20_secret_refused(p20_secret_canaries().map(|canary| {

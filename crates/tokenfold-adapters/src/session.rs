@@ -152,6 +152,17 @@ pub(crate) struct ObservationPin {
     pub(crate) min_content_bytes: usize,
 }
 
+enum CommitMode<'a> {
+    Ordinary,
+    Required,
+    Pinned(&'a ObservationPin),
+    Replay {
+        expected: &'a BTreeSet<String>,
+        replacement: &'a BTreeSet<String>,
+        pin: &'a ObservationPin,
+    },
+}
+
 #[derive(Debug, Default)]
 struct State {
     /// SHA-256 session key -> the digests this session has already been sent.
@@ -274,7 +285,7 @@ impl SessionLedger {
     /// that has never been seen is created here; that is what makes the *next*
     /// request `Trusted`.
     pub fn commit(&self, session_id: Option<&str>, emitted: &[String], now: Instant) {
-        self.commit_inner(session_id, emitted, now, None, None, false);
+        self.commit_inner(session_id, emitted, now, None, CommitMode::Ordinary);
     }
 
     // Checks the deadline before publication. Individual filesystem calls are synchronous.
@@ -290,8 +301,7 @@ impl SessionLedger {
             emitted,
             now,
             Some(expires_with_headroom),
-            None,
-            false,
+            CommitMode::Ordinary,
         )
     }
 
@@ -302,7 +312,13 @@ impl SessionLedger {
         now: Instant,
         deadline: Option<&dyn Fn(Duration) -> bool>,
     ) -> bool {
-        self.commit_inner(Some(session_id), emitted, now, deadline, None, true)
+        self.commit_inner(
+            Some(session_id),
+            emitted,
+            now,
+            deadline,
+            CommitMode::Required,
+        )
     }
 
     /// Read a live pin without renewing its lifetime. None is an unavailable read,
@@ -342,7 +358,76 @@ impl SessionLedger {
         now: Instant,
         deadline: Option<&dyn Fn(Duration) -> bool>,
     ) -> bool {
-        self.commit_inner(session_id, emitted, now, deadline, Some(pin), false)
+        self.commit_inner(session_id, emitted, now, deadline, CommitMode::Pinned(pin))
+    }
+
+    pub(crate) fn replay_snapshot(
+        &self,
+        session_id: &str,
+        now: Instant,
+        expired: &dyn Fn() -> bool,
+    ) -> Option<(BTreeSet<String>, Option<ObservationPin>)> {
+        if self.ttl.is_zero() {
+            return None;
+        }
+        let id = session_key(Some(session_id))?;
+        let state = self.state.try_lock().ok()?;
+        if state.persistence_failed || expired() {
+            return None;
+        }
+        Some(self.live_digests(&state, &id, now).map_or_else(
+            || (BTreeSet::new(), None),
+            |digests| (digests.clone(), state.pins.get(&id).cloned()),
+        ))
+    }
+
+    #[doc(hidden)]
+    pub fn replay_has_live_commitment(&self, session_id: &str, now: Instant) -> Option<bool> {
+        let id = session_key(Some(session_id))?;
+        let state = self.state.try_lock().ok()?;
+        if state.persistence_failed {
+            return None;
+        }
+        Some(
+            self.live_digests(&state, &id, now)
+                .is_some_and(|digests| !digests.is_empty()),
+        )
+    }
+
+    pub(crate) fn replay_snapshot_matches(
+        &self,
+        session_id: &str,
+        expected: &BTreeSet<String>,
+        now: Instant,
+    ) -> bool {
+        let Some(id) = session_key(Some(session_id)) else {
+            return false;
+        };
+        self.state.try_lock().is_ok_and(|state| {
+            !state.persistence_failed && self.live_digests(&state, &id, now) == Some(expected)
+        })
+    }
+
+    pub(crate) fn commit_replay(
+        &self,
+        session_id: &str,
+        expected: &BTreeSet<String>,
+        replacement: &BTreeSet<String>,
+        pin: &ObservationPin,
+        now: Instant,
+        deadline: Option<&dyn Fn(Duration) -> bool>,
+    ) -> bool {
+        self.commit_inner(
+            Some(session_id),
+            &[],
+            now,
+            deadline,
+            CommitMode::Replay {
+                expected,
+                replacement,
+                pin,
+            },
+        )
     }
 
     fn commit_inner(
@@ -351,9 +436,26 @@ impl SessionLedger {
         emitted: &[String],
         now: Instant,
         deadline: Option<&dyn Fn(Duration) -> bool>,
-        proposal: Option<&ObservationPin>,
-        required: bool,
+        mode: CommitMode<'_>,
     ) -> bool {
+        let (proposal, required, replay) = match mode {
+            CommitMode::Ordinary => (None, false, None),
+            CommitMode::Required => (None, true, None),
+            CommitMode::Pinned(pin) => (Some(pin), false, None),
+            CommitMode::Replay {
+                expected,
+                replacement,
+                pin,
+            } => {
+                if self.ttl.is_zero()
+                    || replacement.is_empty()
+                    || replacement.len() > MAX_COMMITMENTS
+                {
+                    return false;
+                }
+                (Some(pin), true, Some((expected, replacement)))
+            }
+        };
         let expires_with_headroom = |headroom| deadline.is_some_and(|check| check(headroom));
         let expired = || expires_with_headroom(Duration::ZERO);
         if expired() {
@@ -383,7 +485,7 @@ impl SessionLedger {
             }
         }
         if (state.persistence_failed && (proposal.is_some() || required))
-            || (required && (self.max_sessions == 0 || emitted.is_empty()))
+            || (required && (self.max_sessions == 0 || (emitted.is_empty() && replay.is_none())))
         {
             return false;
         }
@@ -398,6 +500,11 @@ impl SessionLedger {
             return true;
         }
         let existing = self.live_digests(&state, &id, now);
+        if let Some((expected, _)) = replay
+            && !existing.map_or_else(|| expected.is_empty(), |current| current == expected)
+        {
+            return false;
+        }
         let live_pin = existing.and_then(|_| state.pins.get(&id));
         if let (Some(current), Some(proposed)) = (live_pin, proposal)
             && current != proposed
@@ -407,11 +514,14 @@ impl SessionLedger {
         }
         // A no-op replay of a known digest-only session must not migrate its
         // snapshot or refresh its TTL. It can pin on its next actual rewrite.
-        if emitted.is_empty() && existing.is_some() {
+        if replay.is_none() && emitted.is_empty() && existing.is_some() {
             return true;
         }
         let pin = live_pin.or(proposal).cloned();
-        let mut digests = existing.cloned().unwrap_or_default();
+        let mut digests = match replay {
+            Some((_, replacement)) => replacement.clone(),
+            None => existing.cloned().unwrap_or_default(),
+        };
         let evicted = if existing.is_none()
             && state.committed.len().saturating_sub(stale.len()) >= self.max_sessions
         {
@@ -782,6 +892,62 @@ impl Persistence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contextual_replay_commit_has_one_concurrent_winner_and_does_not_partially_fill_capacity() {
+        let ledger = SessionLedger::new(Duration::from_secs(60), 2);
+        let pin = ObservationPin {
+            preset: Preset::Balanced,
+            representation: Some(Representation::Json),
+            target_tokens: None,
+            reserve_output_tokens: 0,
+            thresholds: SizeThresholds::default(),
+            roles: RolePolicy::default(),
+            disabled: Vec::new(),
+            min_content_bytes: 0,
+        };
+        let now = Instant::now();
+        let scope = "gemini-test";
+        let baseline = BTreeSet::from([hex_sha256(b"frontier-1")]);
+        let disabled = SessionLedger::new(Duration::ZERO, 2);
+        assert!(disabled.replay_snapshot(scope, now, &|| false).is_none());
+        assert!(!disabled.commit_replay(scope, &BTreeSet::new(), &baseline, &pin, now, None));
+        assert!(ledger.commit_replay(scope, &BTreeSet::new(), &baseline, &pin, now, None));
+        let over_capacity = (0..=MAX_COMMITMENTS)
+            .map(|slot| hex_sha256(slot.to_string().as_bytes()))
+            .collect();
+        assert!(!ledger.commit_replay(scope, &baseline, &over_capacity, &pin, now, None));
+        assert_eq!(
+            ledger.replay_snapshot(scope, now, &|| false).unwrap().0,
+            baseline
+        );
+
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|threads| {
+            let (ledger, pin, barrier, expected) = (&ledger, &pin, &barrier, &baseline);
+            let contender = |label: &'static [u8]| {
+                threads.spawn(move || {
+                    barrier.wait();
+                    let next = BTreeSet::from([hex_sha256(label)]);
+                    (
+                        ledger.commit_replay(scope, expected, &next, pin, now, None),
+                        next,
+                    )
+                })
+            };
+            let one = contender(b"frontier-a");
+            let two = contender(b"frontier-b");
+            let [(won_a, a), (won_b, b)] = [one.join().unwrap(), two.join().unwrap()];
+            assert_ne!(won_a, won_b);
+            let winner = if won_a { a } else { b };
+            assert_eq!(
+                ledger.replay_snapshot(scope, now, &|| false).unwrap().0,
+                winner
+            );
+            assert!(!ledger.replay_snapshot_matches(scope, expected, now));
+            assert!(ledger.replay_snapshot_matches(scope, &winner, now));
+        });
+    }
 
     #[test]
     fn first_observation_pin_wins_and_is_evicted_with_its_commitments() {

@@ -1306,16 +1306,31 @@ cannot be reused, but expiration is not secure erasure of an old snapshot.
 
 ### Gemini native forwarding
 
-For a trusted Gemini upstream, combine `--cache-mode token` with
-`--upstream-provider gemini` for the default upstream or `provider=gemini` in
-the operator's `--route` entry. The request and upstream paths must both be
-native `POST /v1beta/models/<model>:generateContent` or `:streamGenerateContent`
-paths. A matching path alone, unlabelled routes, and default stable mode do
-not change the request body. Vertex is not covered.
+For a trusted Gemini upstream, use `--upstream-provider gemini` for the
+default upstream or `provider=gemini` in the operator's `--route` entry.
+The request and upstream paths must both be native
+`POST /v1beta/models/<model>:generateContent` or `:streamGenerateContent`
+paths. A matching path alone never enables rewriting. Vertex is not covered.
 
-Only the response JSON in the latest completely matched function-call exchange
-can have whitespace removed. Earlier results, role text, media and signed
-parts are kept byte-for-byte. During opted-in rewriting, Tokenfold rejects
+With `--cache-mode token`, only the latest completely matched tool exchange
+is eligible. The default stable mode also requires an explicit
+`X-TokenFold-Session-Id` and one unambiguous upstream credential. Stable replay
+is scoped to the routed destination, model, operation, query and credentials.
+For a live session, later calls must append to the prior `contents` and keep
+other wire bytes unchanged. If Tokenfold cannot establish the prior wire
+prefix, including when the request grows past the compression limit, it
+returns a local `409` instead of sending incompatible history. A request
+bypass, host `--no-compress`, or Observe mode opts out; no continuity is
+claimed across that gap. Start a new session to establish a fresh baseline.
+Without a session, stable mode passes the body through. Only fingerprints
+are kept in the bounded session ledger. Expiry, eviction, or an in-memory
+restart without the optional ledger starts a new, unqualified history; this
+does not prove a provider cache hit.
+
+Only function-response JSON can have whitespace removed; replay applies only
+the exact edit previously proved at that position. Unknown earlier results,
+role text, media and signed parts are kept byte-for-byte. During opted-in
+rewriting, Tokenfold rejects
 requests locally if it cannot prove the protected parts unambiguously, detects
 a secret in one, or would have to change one to mask a secret. Gemini does
 not publish reversible originals. Local savings are estimated; the model

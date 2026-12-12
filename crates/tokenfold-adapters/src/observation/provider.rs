@@ -611,13 +611,14 @@ pub(super) fn responses_role_units<'a>(
     }
 }
 
-struct RawGemini<'a> {
-    contents: Vec<RawGeminiTurn<'a>>,
+pub(super) struct RawGemini<'a> {
+    pub(super) contents_wire: &'a str,
+    pub(super) contents: Vec<RawGeminiTurn<'a>>,
     system_instruction: Option<RawGeminiTurn<'a>>,
 }
 
 impl<'a> RawGemini<'a> {
-    fn read(input: &'a str, expired: &dyn Fn() -> bool) -> Option<Self> {
+    pub(super) fn read(input: &'a str, expired: &dyn Fn() -> bool) -> Option<Self> {
         let [contents, camel_system, snake_system] = wire::object(
             input,
             ["contents", "systemInstruction", "system_instruction"],
@@ -627,7 +628,8 @@ impl<'a> RawGemini<'a> {
             return None;
         }
         let system = camel_system.or(snake_system);
-        let contents = wire::array(contents?, expired, |turn| {
+        let contents_wire = contents?;
+        let contents = wire::array(contents_wire, expired, |turn| {
             RawGeminiTurn::read(turn, expired)
         })?;
         let system_instruction = match system {
@@ -635,14 +637,16 @@ impl<'a> RawGemini<'a> {
             None => None,
         };
         Some(Self {
+            contents_wire,
             contents,
             system_instruction,
         })
     }
 }
 
-struct RawGeminiTurn<'a> {
-    parts: Vec<RawGeminiPart<'a>>,
+pub(super) struct RawGeminiTurn<'a> {
+    pub(super) wire: &'a str,
+    pub(super) parts: Vec<RawGeminiPart<'a>>,
 }
 
 impl<'a> RawGeminiTurn<'a> {
@@ -677,14 +681,14 @@ impl<'a> RawGeminiTurn<'a> {
                 .then_some(part),
             })
         })?;
-        Some(Self { parts })
+        Some(Self { wire: input, parts })
     }
 }
 
-struct RawGeminiPart<'a> {
-    response: Option<&'a str>,
+pub(super) struct RawGeminiPart<'a> {
+    pub(super) response: Option<&'a str>,
     text: Option<&'a str>,
-    protected: Option<&'a str>,
+    pub(super) protected: Option<&'a str>,
 }
 
 pub(super) fn gemini_protected_parts(body: &[u8]) -> Option<Vec<(usize, usize, &str)>> {

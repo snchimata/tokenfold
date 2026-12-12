@@ -21,8 +21,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 use tokenfold_adapters::observation::{
-    Disposition, compress_gemini_observations_since, compress_observations_with_pin_since,
-    gemini_protected_parts, observation_policy_revision, plan_reversible_forwarding_in_session,
+    Disposition, compress_gemini_observations_since, compress_gemini_stable_since,
+    compress_observations_with_pin_since, gemini_protected_parts, observation_policy_revision,
+    plan_reversible_forwarding_in_session,
 };
 use tokenfold_adapters::session::{SessionLedger, provider_lineage_anchor};
 use tokenfold_adapters::{AdapterFormat, ObservationPolicy};
@@ -69,6 +70,7 @@ type BodyReader = Box<dyn Read>;
 const MAX_BUFFERED_RESPONSE_BYTES: usize = 1024 * 1024;
 const ANTHROPIC_MESSAGES_ROUTE: &str = "/v1/messages";
 const GEMINI_CONFLICT: (u16, &str) = (422, "cannot safely rewrite protected Gemini thought parts");
+const GEMINI_REPLAY_CONFLICT: &str = "Gemini stable prefix could not be verified or committed";
 // Raising the accepted body limit must not raise the application's explicit post-refusal drain.
 const MAX_REFUSAL_DRAIN_BYTES: usize = 10_000_000;
 
@@ -1565,6 +1567,54 @@ fn scoped_provider_hash(mut scope: Vec<u8>, route_header_scope: Option<&str>) ->
     hex_sha256(&scope)
 }
 
+fn gemini_replay_scope(
+    upstream: &crate::upstream::Upstream,
+    uri: &Uri,
+    headers: &[Header],
+) -> Option<String> {
+    let id = single_policy_header(headers, "X-TokenFold-Session-Id")
+        .ok()??
+        .trim();
+    if id.is_empty() || id.len() > 4096 || id.chars().any(char::is_control) {
+        return None;
+    }
+    let query = uri.query().unwrap_or_default();
+    if query.contains(';') {
+        return None;
+    }
+    let mut query_auth = false;
+    for pair in query.split('&') {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let name = decode_query_component(name)?;
+        if name.eq_ignore_ascii_case("key") || name.eq_ignore_ascii_case("access_token") {
+            if query_auth || decode_query_component(value)?.trim().is_empty() {
+                return None;
+            }
+            query_auth = true;
+        }
+    }
+    let credentials = if query_auth {
+        if provider_auth_kind(headers) != AuthKind::None {
+            return None;
+        }
+        provider_scope_headers(headers)?
+    } else {
+        lineage_credential_scope(headers)?
+    };
+    let scope = serde_json::to_vec(&(
+        "gemini-stable:1",
+        upstream.fingerprint(),
+        uri.to_string(),
+        id,
+        credentials,
+    ))
+    .ok()?;
+    Some(format!(
+        "\0gemini-replay:{}",
+        scoped_provider_hash(scope, upstream.route_header_scope())
+    ))
+}
+
 fn automatic_lineage(
     metadata: &RequestMetadata,
     uri: &Uri,
@@ -1679,13 +1729,45 @@ fn handle_passthrough(
         Ok(bypassed) => bypassed,
         Err(message) => return error_response(400, &message),
     };
-    // Gemini's newest-only selector cannot re-derive a prior rewritten prefix. Require token
-    // mode and a label from operator configuration, not a body field or merely a matching path.
-    let gemini_model = (!config.stable_cache
-        && upstream.provider_label.as_deref() == Some("gemini")
+    let oversized = body.len() > config.max_compress_bytes;
+    let native_gemini = (upstream.provider_label.as_deref() == Some("gemini")
         && uri.path() == path)
         .then(|| gemini_generation_model(&method, path))
         .flatten();
+    let stable_gemini = if config.stable_cache
+        && native_gemini.is_some()
+        && config.compress
+        && !config.observe
+        && !bypassed
+        && header_value(headers, "X-TokenFold-Session-Id").is_some()
+    {
+        let Some(scope) = gemini_replay_scope(upstream, &uri, headers) else {
+            return error_response(
+                400,
+                "Gemini stable replay requires an unambiguous session and credential",
+            );
+        };
+        Some(scope)
+    } else {
+        None
+    };
+    let stable_gemini = if let Some(scope) = stable_gemini.as_deref()
+        && (encoded || oversized || !single_json)
+    {
+        // Resolve history independently of body admission. Never forward an unproved older wire
+        // because the growing conversation just crossed the size/encoding/media gate.
+        if config
+            .sessions
+            .replay_has_live_commitment(scope, Instant::now())
+            != Some(false)
+        {
+            return error_response(409, GEMINI_REPLAY_CONFLICT);
+        }
+        None
+    } else {
+        stable_gemini
+    };
+    let gemini_model = native_gemini.filter(|_| !config.stable_cache || stable_gemini.is_some());
     let adapter = gemini_model
         .map(|_| AdapterFormat::GeminiGenerateContent)
         .or_else(|| provider_adapter(&method, route));
@@ -1703,7 +1785,6 @@ fn handle_passthrough(
     let inspection_clock = inspection_limit.map(|_| &inspection_expired as &dyn Fn() -> bool);
     // Both opaque and large bodies skip even the metadata parse. The compression cap does not
     // reject an already admitted body, and the forwarded bytes must stay untouched.
-    let oversized = body.len() > config.max_compress_bytes;
     let can_compress_json = config.compress
         && !encoded
         && !bypassed
@@ -1794,6 +1875,9 @@ fn handle_passthrough(
     } else {
         invalid_json.then_some("invalid_json")
     };
+    if stable_gemini.is_some() && skip_reason.is_some() {
+        return error_response(409, GEMINI_REPLAY_CONFLICT);
+    }
 
     let ledger = config.analytics.store();
     let estimated_before = ByteHeuristicEstimator.count_bytes(&body);
@@ -1906,26 +1990,45 @@ fn handle_passthrough(
                 let session = session_id
                     .filter(|_| !config.observe)
                     .map(|id| (&config.sessions, Some(id)));
-                let outcome = recover_compression(config, || {
-                    if let Some(model) = gemini_model {
-                        return compress_gemini_observations_since(
-                            model,
+                let outcome = if let Some((id, model)) = stable_gemini.as_deref().zip(gemini_model)
+                {
+                    let Some(Some((outcome, digest, threshold))) =
+                        recover_compression(config, || {
+                            compress_gemini_stable_since(
+                                model,
+                                &forward_body,
+                                &config.observations,
+                                &policy,
+                                (&config.sessions, id),
+                                started,
+                            )
+                        })
+                    else {
+                        return error_response(409, GEMINI_REPLAY_CONFLICT);
+                    };
+                    Some(Ok((outcome, Some((digest, threshold)))))
+                } else {
+                    recover_compression(config, || {
+                        if let Some(model) = gemini_model {
+                            return compress_gemini_observations_since(
+                                model,
+                                &forward_body,
+                                &config.observations,
+                                &policy,
+                                started,
+                            )
+                            .map(|outcome| (outcome, None));
+                        }
+                        compress_observations_with_pin_since(
+                            format,
                             &forward_body,
                             &config.observations,
                             &policy,
+                            session,
                             started,
                         )
-                        .map(|outcome| (outcome, None));
-                    }
-                    compress_observations_with_pin_since(
-                        format,
-                        &forward_body,
-                        &config.observations,
-                        &policy,
-                        session,
-                        started,
-                    )
-                })
+                    })
+                }
                 .map(|result| {
                     result.map(|(outcome, effective)| {
                         effective_observation = effective;
@@ -1977,6 +2080,8 @@ fn handle_passthrough(
                     Some(Err(_)) => eprintln!("observation error, forwarding baseline"),
                     None => compression_panicked = true,
                 }
+            } else if stable_gemini.is_some() {
+                return error_response(409, GEMINI_REPLAY_CONFLICT);
             }
         } else if has_provider_body && (legacy_format.is_some() || contains_secret(&forward_body)) {
             let protect_thinking =
