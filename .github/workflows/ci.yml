@@ -389,6 +389,7 @@ jobs:
       - uses: taiki-e/install-action@cargo-deny
       - run: cargo audit
       - run: cargo deny check advisories bans licenses sources
+      - run: bash scripts/check-sdk-dependency-boundary.sh
       # This repo publishes to crates.io, PyPI, npm and GitHub Releases, so a
       # leaked token is a four-registry problem. Scans full history, not just
       # the diff, and is blocking on push to main like the rest of this job.

@@ -21,6 +21,8 @@ def dependency_commands(python, device):
 
 
 def provision(bundle, manifest_sha256, device, config_out, approved_by, scratch_root):
+    if os.environ.get('TOKENFOLD_OFFLINE') == '1':
+        raise PermissionError('TOKENFOLD_OFFLINE=1 forbids Select dependency provisioning')
     output=Path(config_out)
     scratch=Path(scratch_root)
     if not output.is_absolute() or not scratch.is_absolute() or not scratch.is_dir() or not approved_by.strip():

@@ -37,6 +37,17 @@ from tokenfold_select_runtime.integrity import source_digest, validate_approval
 from tokenfold_select_runtime.provision import atomic_approval, provision
 
 class ApprovalTests(unittest.TestCase):
+    def test_offline_provisioning_refuses_before_setup_or_file_creation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.dict('os.environ', {'TOKENFOLD_OFFLINE': '1'}), \
+                    patch('tokenfold_select_runtime.provision.inspect_bundle',
+                          side_effect=AssertionError('offline provisioning must not read the bundle')), \
+                    patch('subprocess.run', side_effect=AssertionError('offline provisioning must not run pip')):
+                with self.assertRaisesRegex(PermissionError, 'TOKENFOLD_OFFLINE=1'):
+                    provision(root, 'a' * 64, 'cpu', root / 'approval.json', 'human', root)
+            self.assertEqual(list(root.iterdir()), [])
+
     def test_atomic_approval_never_overwrites(self):
         with tempfile.TemporaryDirectory() as directory:
             path=Path(directory)/'approval.json'
@@ -171,6 +182,8 @@ class BundleIntegrityTests(unittest.TestCase):
     def test_model_manifest_geometry_and_source_pins_fail_closed(self):
         from tokenfold_select_runtime.ettin import inspect_bundle,PROFILE,LIMITS
         import hashlib
+        import os
+        import subprocess
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)
             config=dict(architectures=['ModernBertModel'],hidden_size=768,num_hidden_layers=22,max_position_embeddings=7999,vocab_size=50368)
@@ -180,10 +193,40 @@ class BundleIntegrityTests(unittest.TestCase):
                 (root/name).write_bytes(raw);pins[name]=dict(bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest())
             manifest=dict(kind='tokenfold-select-v3-ettin-joint-development-bundle-v1',profile=PROFILE,limits=LIMITS,base_model=dict(repository='cross-encoder/ettin-reranker-150m-v1',revision='025501c4e0f9bbeb4c5b198318e0089ff061cc14'),architecture='EttinJointGroupMeanNonlinear-v1',trained_group_cap=24,qualification=False,publication_authorized=False,revision=pins['model.safetensors']['sha256'],files=pins)
             raw=json.dumps(manifest).encode();(root/'ettin-manifest.json').write_bytes(raw);pin=hashlib.sha256(raw).hexdigest()
-            self.assertEqual(inspect_bundle(root,pin),manifest)
+            reads = []
+            open_path = Path.open
+            def record_read(path, *args, **kwargs):
+                if path.name in {'config.json', 'ettin-manifest.json'}:
+                    reads.append(path.name)
+                return open_path(path, *args, **kwargs)
+            with patch.object(Path, 'open', record_read):
+                self.assertEqual(inspect_bundle(root,pin),manifest)
+            self.assertCountEqual(reads, ['ettin-manifest.json', 'config.json'])
             with self.assertRaises(ValueError):inspect_bundle(root,'0'*64)
+            artifact = root / 'approved-python'
+            artifact.write_bytes(b'pinned fixture, not an executable')
+            source = Path(worker.__file__).resolve().parent
+            approval = root / 'approval.json'
+            approval.write_text(json.dumps(dict(
+                python_executable=str(artifact), python_sha256=hashlib.sha256(artifact.read_bytes()).hexdigest(),
+                runtime_source=str(source), runtime_source_sha256=source_digest(), runtime_version=__version__,
+                bundle=str(root), manifest_sha256=pin, revision=manifest['revision'], device='cpu', precision='fp32',
+                approved_by='human', scratch_root=str(root), startup_timeout_ms=120000,
+                inference_timeout_ms=5000, cleanup_timeout_ms=1000,
+            )), encoding='utf8')
+            def verify():
+                return subprocess.run([sys.executable, '-B', '-m', 'tokenfold_select_runtime',
+                    'verify', str(approval)], cwd=source.parent, timeout=5, capture_output=True,
+                    text=True, env=dict(os.environ, TOKENFOLD_OFFLINE='1'))
+            verified = verify()
+            self.assertEqual(verified.returncode, 0, verified.stderr)
+            self.assertEqual(verified.stdout.strip(), 'Select approval pins verified; runtime not qualified.')
             (root/'model.safetensors').write_bytes(b'changed')
             with self.assertRaisesRegex(ValueError,'ettin_bundle_file_pin_mismatch'):inspect_bundle(root,pin)
+            refused = verify()
+            self.assertEqual(refused.returncode, 1)
+            self.assertEqual(refused.stdout, '')
+            self.assertEqual(refused.stderr.strip(), 'Select approval could not be verified.')
 
 
 class ProvisionBootstrapIsolationTests(unittest.TestCase):

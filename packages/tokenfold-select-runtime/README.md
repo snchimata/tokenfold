@@ -17,6 +17,8 @@ python -m tokenfold_select_runtime provision --bundle /absolute/bundle --manifes
 Only this command may fetch dependencies. It reserves a dedicated environment next
 to the config, installs exact CPU or CUDA (`--device cuda:0`) package pins and
 atomically publishes approval without overwriting an existing approval/environment.
+With `TOKENFOLD_OFFLINE=1`, provisioning refuses before reading the bundle or
+creating the environment. The flag does not disable already approved local inference.
 Even ensurepip bootstrap uses the same isolated, sanitized, deadline-bounded setup
 path; setup never mutates the calling process environment.
 Failed setup leaves the reserved environment unapproved; use a new destination.
@@ -30,6 +32,18 @@ startup rechecks executable/source/manifest, and the offline worker checks compl
 model files/geometry and exact package versions before inference. Dependency wheel
 installation and functionality on a newly provisioned platform require their own
 evidence; this repository's existing-environment functional probes are not that proof.
+
+To check a staged approval against this installed runtime and the pinned local
+executable and bundle, without running that executable or loading ML libraries:
+
+```sh
+python -B -m tokenfold_select_runtime verify /absolute/select-runtime.json
+```
+
+Use trusted, regular files on a local filesystem. This checks integrity, not the
+approver's identity, installed dependency versions, or scoring quality. An upgrade
+that changes pinned runtime source invalidates the existing approval; keep the
+original pinned installation or approve a new one.
 
 ## Native lifecycle
 

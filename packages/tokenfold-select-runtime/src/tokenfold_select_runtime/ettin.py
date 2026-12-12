@@ -4,13 +4,14 @@ No downloads, trainer imports, base-weight loading, generation or CPU fallback.
 512-group/multiwindow admission is an experimental inference policy, not evidence
 that the development fit covered those shapes. Existing v2 APIs are unchanged.
 """
+import hashlib
 import importlib.metadata
 import json
 import os
 from pathlib import Path
 import re
 
-from .integrity import sha
+from .integrity import bounded_bytes, sha
 from .protocol import RESPONSE_BYTES, decode, encode_response, validate_request
 
 PROFILE = 'ettin7999-whole-group-query-repeat-v1'
@@ -32,9 +33,12 @@ def inspect_bundle(directory, manifest_sha256):
         raise ValueError('absolute_bundle_and_exact_manifest_pin_required')
     root = root.resolve(strict=True)
     path = root / 'ettin-manifest.json'
-    if not path.resolve(strict=True).is_relative_to(root) or sha(path, 65536) != manifest_sha256:
+    if not path.resolve(strict=True).is_relative_to(root):
         raise ValueError('ettin_manifest_pin_mismatch')
-    manifest = decode(path.read_bytes())
+    raw = bounded_bytes(path, 65536)
+    if hashlib.sha256(raw).hexdigest() != manifest_sha256:
+        raise ValueError('ettin_manifest_pin_mismatch')
+    manifest = decode(raw)
     if (not isinstance(manifest, dict)
             or manifest.get('kind') != 'tokenfold-select-v3-ettin-joint-development-bundle-v1'
             or manifest.get('profile') != PROFILE or manifest.get('limits') != LIMITS
@@ -46,17 +50,27 @@ def inspect_bundle(directory, manifest_sha256):
             or not isinstance(manifest.get('revision'), str) or not re.fullmatch('[0-9a-f]{64}', manifest['revision'])
             or not isinstance(manifest.get('files'), dict) or set(manifest['files']) != set(CAPS)):
         raise ValueError('exact_unqualified_ettin_bundle_profile_required')
+    config_raw = b''
     for name, cap in CAPS.items():
         path = root / name
         pin = manifest['files'][name]
         if (not path.resolve(strict=True).is_relative_to(root) or not isinstance(pin, dict)
                 or set(pin) != {'bytes', 'sha256'}
                 or type(pin['bytes']) is not int or not 0 < pin['bytes'] <= cap
-                or path.stat().st_size != pin['bytes'] or sha(path, cap) != pin['sha256']):
+                or path.stat().st_size != pin['bytes']):
+            raise ValueError('ettin_bundle_file_pin_mismatch')
+        if name == 'config.json':
+            config_raw = bounded_bytes(path, cap)
+            digest = hashlib.sha256(config_raw).hexdigest()
+            if len(config_raw) != pin['bytes']:
+                raise ValueError('ettin_bundle_file_pin_mismatch')
+        else:
+            digest = sha(path, cap)
+        if digest != pin['sha256']:
             raise ValueError('ettin_bundle_file_pin_mismatch')
     if manifest['files']['model.safetensors']['sha256'] != manifest['revision']:
         raise ValueError('checkpoint_revision_mismatch')
-    config = decode((root / 'config.json').read_bytes())
+    config = decode(config_raw)
     if (not isinstance(config, dict) or config.get('architectures') != ['ModernBertModel'] or config.get('hidden_size') != 768
             or config.get('num_hidden_layers') != 22 or config.get('max_position_embeddings') != CONTEXT
             or config.get('vocab_size') != 50368):
