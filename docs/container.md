@@ -23,6 +23,11 @@ both version strings, size, TLS behavior and health on the target runtime.
 Release image provenance and both supported architectures require separate
 qualification; use an immutable image digest when available.
 
+The manual release rehearsal includes local-only image smoke jobs on native
+amd64 and arm64 runners. They use the same run's verified paired archives, not
+another Cargo build, and do not push an image. Passing those jobs does not
+verify provider TLS or attest a published OCI image.
+
 To run the local image with Compose or Podman Compose:
 
 ```sh

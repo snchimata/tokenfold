@@ -194,6 +194,41 @@ jobs:
           version=$(python3 -c 'import tomllib; print(tomllib.loads(open("Cargo.toml", encoding="utf-8").read())["workspace"]["package"]["version"])')
           python3 scripts/stage-release-assets.py "$version" dist release
 
+  container-rehearsal:
+    if: github.event_name == 'workflow_dispatch'
+    needs: [rehearse-release]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, target: x86_64-unknown-linux-musl, arch: amd64, machine: "Advanced Micro Devices X86-64"}
+          - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, arch: arm64, machine: AArch64}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: tokenfold-${{ matrix.target }}
+          path: artifact
+      - name: Verify same-run release binaries and build a local image
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+          MACHINE: ${{ matrix.machine }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 scripts/prepare-container-context.py artifact "$TARGET" "$RUNNER_TEMP/image-context"
+          version=$(python3 -c 'import tomllib; print(tomllib.loads(open("Cargo.toml", encoding="utf-8").read())["workspace"]["package"]["version"])')
+          bash scripts/smoke-container.sh "$RUNNER_TEMP/image-context" "$ARCH" "$version" "$MACHINE"
+
   publish-github-release:
     name: publish-github-release
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created && github.repository == 'snchimata/tokenfold'

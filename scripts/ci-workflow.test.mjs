@@ -368,6 +368,33 @@ test("release publication only sees assets checked by the allowlist", () => {
   assert.match(publish, /files: release\/\*/);
 });
 
+test("manual release rehearsal validates native container images without pushing", () => {
+  const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const smoke = release.split("\n  container-rehearsal:")[1]?.split(/\n  [a-z][a-z0-9-]*:/)[0];
+  assert.ok(smoke, "missing manual container rehearsal");
+  assert.match(smoke, /if: github\.event_name == 'workflow_dispatch'/);
+  assert.match(smoke, /needs: \[rehearse-release\]/);
+  assert.match(smoke, /ubuntu-24\.04-arm/);
+  assert.match(smoke, /x86_64-unknown-linux-musl/);
+  assert.match(smoke, /aarch64-unknown-linux-musl/);
+  assert.match(smoke, /name: tokenfold-\$\{\{ matrix\.target \}\}/);
+  assert.match(smoke, /prepare-container-context\.py/);
+  assert.match(smoke, /smoke-container\.sh/);
+  assert.doesNotMatch(smoke, /cargo build|docker push|attestations: write|id-token: write|contents: write/);
+  const prepare = readFileSync(new URL("./prepare-container-context.py", import.meta.url), "utf8");
+  assert.match(prepare, /release\.read_sha256_sidecar/);
+  assert.match(prepare, /release\.verify_cli_archive/);
+  const runner = readFileSync(new URL("./smoke-container.sh", import.meta.url), "utf8");
+  assert.match(runner, /docker build --platform/);
+  assert.match(runner, /--healthcheck/);
+  assert.match(runner, /X-TokenFold-Proxy-Token/);
+  assert.match(runner, /program_headers=\$\(readelf -l "\$context\/\$binary"\)/);
+  assert.doesNotMatch(runner, /readelf -l [^\n]*\|\s*grep/);
+  assert.match(runner, /dynamic_section=\$\(readelf -d "\$context\/\$binary"\)/);
+  assert.match(runner, /grep -Fq '\(NEEDED\)' <<< "\$dynamic_section"/);
+  assert.doesNotMatch(runner, /docker (?:push|login)|cargo build/);
+});
+
 test("only new canonical release tags attest the five exact staged CLI/proxy archives", () => {
   const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
   const start = release.indexOf("\n  publish-github-release:");
