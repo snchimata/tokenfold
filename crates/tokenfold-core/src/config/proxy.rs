@@ -14,10 +14,11 @@ use crate::{Preset, Representation};
 pub const DEFAULT_MAX_COMPRESS_BYTES: usize = 256 * 1024;
 const DEFAULT_MAX_BODY_BYTES: usize = 100 * 1024 * 1024;
 pub const DEFAULT_UPSTREAM_TIMEOUT_SECS: u64 = 300;
+const CLAUDE_LAUNCH_UPSTREAM_TIMEOUT_SECS: u64 = 660;
 pub const DEFAULT_UPSTREAM_POOL_MAX_IDLE: u16 = 10;
 pub const DEFAULT_UPSTREAM_POOL_MAX_IDLE_PER_HOST: u16 = 3;
-pub const UPSTREAM_PROVIDER_LABELS: [&str; 4] =
-    ["ollama", "vllm", "llama.cpp", "openai-compatible"];
+pub const UPSTREAM_PROVIDER_LABELS: [&str; 5] =
+    ["ollama", "vllm", "llama.cpp", "openai-compatible", "gemini"];
 
 /// HTTP proxy that compresses provider-shaped JSON requests before forwarding them upstream.
 /// Deliberately a separate binary rather than a `tokenfold` subcommand, so the HTTP server and
@@ -40,7 +41,7 @@ pub struct ProxyArgs {
     /// Default upstream base URL (e.g. <https://api.openai.com>), fixed at process start.
     #[arg(long)]
     pub upstream: Option<String>,
-    /// Optional default provider label: ollama, vllm, llama.cpp or openai-compatible.
+    /// Optional default provider label: ollama, vllm, llama.cpp, openai-compatible or gemini.
     #[arg(long)]
     pub upstream_provider: Option<String>,
     /// Trusted path route, `PREFIX=URL[,name=N][,provider=LABEL]` (repeatable).
@@ -253,10 +254,18 @@ impl ProxyArgs {
             && self.upstream_pool_max_idle_per_host == DEFAULT_UPSTREAM_POOL_MAX_IDLE_PER_HOST
     }
 
-    /// Launcher reuse supports only the standard upstream deadlines, pool and retries.
+    fn launcher_exchange_default_secs(&self) -> u64 {
+        if self.client_usage == "uncompressed" {
+            CLAUDE_LAUNCH_UPSTREAM_TIMEOUT_SECS
+        } else {
+            DEFAULT_UPSTREAM_TIMEOUT_SECS
+        }
+    }
+
+    /// Launcher reuse supports only the upstream transport defaults for its usage mode.
     pub fn uses_default_upstream_transport(&self) -> bool {
         self.uses_default_upstream_pool()
-            && self.upstream_timeout_secs == DEFAULT_UPSTREAM_TIMEOUT_SECS
+            && self.upstream_timeout_secs == self.launcher_exchange_default_secs()
             && self.connect_timeout_secs.is_none()
             && self.response_timeout_secs.is_none()
             && self.stream_timeout_secs.is_none()
@@ -559,6 +568,10 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
     let mut args = ProxyArgs::try_parse_from(effective).map_err(|_| {
         ProxyArgsError::config("invalid proxy option from [proxy] or TOKENFOLD_PROXY_*; see --help")
     })?;
+    if args.launch_stdio && sources["upstream_timeout_secs"] == ProxySource::Default {
+        // Leave room for a ten-minute Claude stream plus the rest of its exchange.
+        args.upstream_timeout_secs = args.launcher_exchange_default_secs();
+    }
     args.config = loaded;
     if args.stateless && args.log_file.is_some() {
         return Err(invalid_value(
@@ -853,6 +866,97 @@ mod tests {
                     ErrorKind::ValueValidation
                 );
             }
+        }
+    }
+
+    #[test]
+    fn claude_owned_proxy_defaults_to_a_longer_exchange_without_overriding_host_limits() {
+        const CHILD: &str = "TOKENFOLD_TEST_CLAUDE_EXCHANGE_TIMEOUT";
+        const TIMEOUT: &str = "TOKENFOLD_PROXY_UPSTREAM_TIMEOUT_SECS";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let config = PathBuf::from(path);
+            let resolve = |mode: &str, owned, extra: &[&str]| {
+                let mut argv = vec![
+                    OsString::from("tokenfold-proxy"),
+                    "--config".into(),
+                    config.as_os_str().to_owned(),
+                    "--client-usage".into(),
+                    mode.into(),
+                ];
+                if owned {
+                    argv.push("--launch-stdio".into());
+                }
+                argv.extend(extra.iter().copied().map(OsString::from));
+                let resolved = resolve_proxy_args(argv).unwrap();
+                assert_eq!(resolved.args.stream_timeout_secs, Some(9));
+                (
+                    resolved.args.upstream_timeout_secs,
+                    resolved.sources["upstream_timeout_secs"],
+                )
+            };
+            if std::env::var_os(TIMEOUT).is_some() {
+                assert_eq!(
+                    resolve("uncompressed", true, &[]),
+                    (330, ProxySource::Environment)
+                );
+                assert_eq!(
+                    resolve("uncompressed", true, &["--upstream-timeout-secs=340"]),
+                    (340, ProxySource::Flag)
+                );
+            } else {
+                assert_eq!(resolve("provider", false, &[]), (300, ProxySource::Default));
+                assert_eq!(resolve("provider", true, &[]), (300, ProxySource::Default));
+                assert_eq!(
+                    resolve("uncompressed", false, &[]),
+                    (300, ProxySource::Default)
+                );
+                assert_eq!(
+                    resolve("uncompressed", true, &[]),
+                    (660, ProxySource::Default)
+                );
+                std::fs::write(
+                    &config,
+                    "[proxy]\nstream_timeout_secs = 9\nupstream_timeout_secs = 300\n",
+                )
+                .unwrap();
+                assert_eq!(
+                    resolve("uncompressed", true, &[]),
+                    (300, ProxySource::ConfigFile)
+                );
+            }
+            return;
+        }
+
+        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let config = std::env::temp_dir().join(format!(
+            "tokenfold-test-claude-timeout-{}-{stamp}.toml",
+            std::process::id()
+        ));
+        for timeout in [None, Some("330")] {
+            let settings = if timeout.is_some() {
+                "[proxy]\nstream_timeout_secs = 9\nupstream_timeout_secs = 300\n"
+            } else {
+                "[proxy]\nstream_timeout_secs = 9\n"
+            };
+            std::fs::write(&config, settings).unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", "config::proxy::tests::claude_owned_proxy_defaults_to_a_longer_exchange_without_overriding_host_limits"])
+                .env(CHILD, &config)
+                .env_remove("TOKENFOLD_PROXY_STREAM_TIMEOUT_SECS")
+                .env_remove(TIMEOUT);
+            if let Some(timeout) = timeout {
+                child.env(TIMEOUT, timeout);
+            }
+            let output = child.output().unwrap();
+            std::fs::remove_file(&config).unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
         }
     }
 }

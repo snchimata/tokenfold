@@ -618,7 +618,15 @@ struct RawGemini<'a> {
 
 impl<'a> RawGemini<'a> {
     fn read(input: &'a str, expired: &dyn Fn() -> bool) -> Option<Self> {
-        let [contents, system] = wire::object(input, ["contents", "systemInstruction"], expired)?;
+        let [contents, camel_system, snake_system] = wire::object(
+            input,
+            ["contents", "systemInstruction", "system_instruction"],
+            expired,
+        )?;
+        if camel_system.is_some() && snake_system.is_some() {
+            return None;
+        }
+        let system = camel_system.or(snake_system);
         let contents = wire::array(contents?, expired, |turn| {
             RawGeminiTurn::read(turn, expired)
         })?;
@@ -641,8 +649,18 @@ impl<'a> RawGeminiTurn<'a> {
     fn read(input: &'a str, expired: &dyn Fn() -> bool) -> Option<Self> {
         let [_, parts] = wire::object(input, ["role", "parts"], expired)?;
         let parts = wire::array(parts?, expired, |part| {
-            let [call, result, text] =
-                wire::object(part, ["functionCall", "functionResponse", "text"], expired)?;
+            let [call, result, text, signature, snake_signature, thought] = wire::object(
+                part,
+                [
+                    "functionCall",
+                    "functionResponse",
+                    "text",
+                    "thoughtSignature",
+                    "thought_signature",
+                    "thought",
+                ],
+                expired,
+            )?;
             if let Some(call) = call {
                 wire::object(call, ["name", "id", "response"], expired)?;
             }
@@ -650,7 +668,14 @@ impl<'a> RawGeminiTurn<'a> {
                 Some(result) => wire::object(result, ["name", "id", "response"], expired)?[2],
                 None => None,
             };
-            Some(RawGeminiPart { response, text })
+            Some(RawGeminiPart {
+                response,
+                text,
+                protected: (signature.is_some()
+                    || snake_signature.is_some()
+                    || thought == Some("true"))
+                .then_some(part),
+            })
         })?;
         Some(Self { parts })
     }
@@ -659,6 +684,30 @@ impl<'a> RawGeminiTurn<'a> {
 struct RawGeminiPart<'a> {
     response: Option<&'a str>,
     text: Option<&'a str>,
+    protected: Option<&'a str>,
+}
+
+pub(super) fn gemini_protected_parts(body: &[u8]) -> Option<Vec<(usize, usize, &str)>> {
+    // A last-wins parse could hide an escaped secret in a duplicate key inside a thought part.
+    let document = tokenfold_core::safety::parse_unambiguous_json(body).ok()?;
+    if document.get("systemInstruction").is_some() && document.get("system_instruction").is_some() {
+        return None;
+    }
+    let raw = RawGemini::read(std::str::from_utf8(body).ok()?, &|| false)?;
+    Some(
+        raw.contents
+            .iter()
+            .chain(raw.system_instruction.iter())
+            .enumerate()
+            .flat_map(|(turn, entry)| {
+                entry
+                    .parts
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(index, part)| Some((turn, index, part.protected?)))
+            })
+            .collect(),
+    )
 }
 
 fn function_key(function: &Value) -> Option<(Option<&str>, &str)> {
@@ -752,6 +801,7 @@ fn gemini_latest_exchange<'a>(
         if let Some(function) = part.get("functionResponse") {
             if expired()
                 || !exclusive_function_part(part, "functionResponse")
+                || raw.protected.is_some()
                 || !calls.remove(&function_key(function)?)
             {
                 return None;

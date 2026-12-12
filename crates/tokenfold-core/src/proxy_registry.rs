@@ -14,7 +14,7 @@ use crate::{Preset, paths};
 pub const MAX_RECORD_BYTES: u64 = 4096;
 
 /// Revision of the eligibility checks used by both launcher and publisher.
-pub const LAUNCH_REUSE_CONTRACT: u8 = 3;
+pub const LAUNCH_REUSE_CONTRACT: u8 = 4;
 
 /// Internal marker for an owned proxy restricted to the launcher's Codex bearer.
 pub const LAUNCH_CODEX_API_ENV: &str = "TOKENFOLD_LAUNCH_CODEX_API";

@@ -2367,7 +2367,7 @@ fn registers_the_actual_bound_proxy_and_client_usage_under_the_explicit_data_roo
     assert_eq!(record["service"], "tokenfold-proxy");
     assert_eq!(record["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(record["reusable"], true);
-    assert_eq!(record["reuse_contract"], 3);
+    assert_eq!(record["reuse_contract"], 4);
     assert_eq!(record["uncompressed_client_usage"], true);
     assert_eq!(
         record["upstream_sha256"],
@@ -2732,6 +2732,35 @@ fn custom_transport_or_lifetime_proxies_do_not_offer_launcher_reuse() {
     }
     std::fs::remove_file(attempt_log.with_extension("jsonl.lock")).unwrap();
     std::fs::remove_file(attempt_log).unwrap();
+}
+
+#[test]
+fn proxy_offers_launcher_reuse_only_at_the_matching_exchange_default() {
+    use tokenfold_core::proxy_registry::{LAUNCH_REUSE_CONTRACT, ProxyIdentity};
+
+    for (usage, seconds, reusable) in [
+        ("uncompressed", "300", false),
+        ("uncompressed", "660", true),
+        ("provider", "300", true),
+        ("provider", "660", false),
+    ] {
+        let proxy = ProxyProcess::start(
+            "https://example.invalid",
+            &["--client-usage", usage, "--upstream-timeout-secs", seconds],
+        );
+        let health: ProxyIdentity =
+            serde_json::from_str(&body_text(ureq::get(proxy.url("/health")).call().unwrap()))
+                .unwrap();
+        assert!(health.registered);
+        assert_eq!(
+            health.reusable, reusable,
+            "usage={usage}, seconds={seconds}"
+        );
+        assert_eq!(
+            health.reuse_contract,
+            reusable.then_some(LAUNCH_REUSE_CONTRACT)
+        );
+    }
 }
 
 #[test]
@@ -10625,6 +10654,266 @@ fn claude_and_gemini_local_usage_is_estimated_but_provider_usage_is_untouched() 
         assert!(event.local_before_tokens.is_some());
         assert_eq!(event.provider_usage.unwrap().prompt_tokens, Some(12));
     }
+}
+
+const P20_MODEL: &str = "gemini-unregistered-p20-fixture";
+const P20_GENERATE: &str =
+    "/v1beta/models/gemini-unregistered-p20-fixture:generateContent?fixture=kept";
+const P20_USAGE: &str = r#"{ "usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":7,"cachedContentTokenCount":0,"thoughtsTokenCount":3,"toolUsePromptTokenCount":5,"totalTokenCount":26}, "responseId":"keep\/\u0062" }"#;
+
+fn p20_gemini_request() -> (String, String) {
+    let template = r#"{
+      "model":"gpt-4o",
+      "contents":[
+        { "role":"model", "parts":[{"functionCall":{"id":"earlier","name":"query","args":{}},"thoughtSignature":"earlier\/\u0061"}] },
+        { "role":"user", "parts":[{"functionResponse":{"id":"earlier","name":"query","response":{  "status" : "older\/response"  }}}] },
+        { "role":"model", "parts":[{"functionCall":{"id":"latest","name":"query","args":{ "number":1e+02 }},"thoughtSignature":"latest\/\u0062"}] },
+        { "role":"user", "parts":[{"functionResponse":{"id":"latest","name":"query","response":LATEST_UNIT}}, {"text":"Keep  exactly"}] }
+      ],
+      "systemInstruction":{"parts":[{"text":"system\/\u0063"}]},
+      "cachedContent":"cachedContents\/opaque"
+    }"#;
+    let unit = r#"{"output":{"number":1e+02,"escaped":"\u0061\/b"}}"#;
+    let pretty_unit = format!("{{{}{}}}", "\r\n  \t".repeat(72), &unit[1..unit.len() - 1]);
+    (
+        template.replace("LATEST_UNIT", &pretty_unit),
+        template.replace("LATEST_UNIT", unit),
+    )
+}
+
+fn p20_echo(upstream: tiny_http::Server, expected: Vec<String>) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        for body in expected {
+            let mut request = upstream
+                .recv_timeout(Duration::from_secs(6))
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.method().as_str(), "POST");
+            assert_eq!(request.url(), P20_GENERATE);
+            assert!(
+                !request
+                    .headers()
+                    .iter()
+                    .any(|header| header.field.equiv("X-TokenFold-Store-Originals"))
+            );
+            let mut received = Vec::new();
+            request.as_reader().read_to_end(&mut received).unwrap();
+            assert_eq!(received, body.as_bytes());
+            request
+                .respond(
+                    Response::from_string(P20_USAGE).with_header(
+                        Header::from_bytes("Content-Type", "application/json").unwrap(),
+                    ),
+                )
+                .unwrap();
+        }
+    })
+}
+
+#[test]
+fn p20_gemini_token_opt_in_rewrites_only_latest_unsigned_result_and_keeps_usage() {
+    let (original, expected) = p20_gemini_request();
+    assert!(expected.len() < original.len());
+    let signed = original.replace(
+        r#"{"functionResponse":{"id":"latest""#,
+        r#"{"thoughtSignature":"signed\/latest","functionResponse":{"id":"latest""#,
+    );
+    assert_ne!(signed, original);
+    let snake = original.replace("\"systemInstruction\"", "\"system_instruction\"");
+    let snake_expected = expected.replace("\"systemInstruction\"", "\"system_instruction\"");
+    assert_ne!(snake, original);
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", upstream.server_addr());
+    let route = format!("/v1beta={url},name=google,provider=gemini");
+    let storage = unique_temp_path("p20_no_reversible_store");
+    let proxy = ProxyProcess::start(
+        &url,
+        &[
+            "--no-env-proxy",
+            "--route",
+            &route,
+            "--cache-mode",
+            "token",
+            "--fidelity",
+            "reversible",
+            "--retrieval-store-path",
+            storage.to_str().unwrap(),
+        ],
+    );
+    let provider = p20_echo(upstream, vec![expected, signed.clone(), snake_expected]);
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
+        .into();
+    for input in [original, signed, snake] {
+        let response = client
+            .post(proxy.url(P20_GENERATE))
+            .header("Content-Type", "application/json")
+            .header("X-TokenFold-Store-Originals", "true")
+            .send(input.as_bytes())
+            .unwrap();
+        assert_eq!(body_text(response), P20_USAGE);
+    }
+    provider.join().unwrap();
+    let events = wait_for_events(&proxy, 3);
+    assert_eq!(events.len(), 3);
+    let event = &events[0];
+    assert_eq!(event.provider_label.as_deref(), Some("gemini"));
+    assert_eq!(
+        event.model,
+        Some(ModelResolution::Unknown {
+            requested: P20_MODEL.into()
+        })
+    );
+    assert!(event.local_before_tokens.unwrap() > event.local_after_tokens.unwrap());
+    assert!(!event.estimator.as_ref().unwrap().is_exact);
+    assert_eq!(event.usage_disposition, UsageDisposition::Reported);
+    let usage = event.provider_usage.unwrap();
+    assert_eq!(
+        (
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.total_tokens
+        ),
+        (Some(11), Some(7), Some(26))
+    );
+    assert!(
+        !storage.exists(),
+        "Gemini cannot publish reversible originals"
+    );
+}
+
+#[test]
+fn p20_gemini_stays_byte_identical_without_both_token_mode_and_route_label() {
+    let (body, _) = p20_gemini_request();
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", upstream.server_addr());
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
+        .into();
+    let stable = ProxyProcess::start(&url, &["--no-env-proxy", "--upstream-provider", "gemini"]);
+    let unlabelled = ProxyProcess::start(&url, &["--no-env-proxy", "--cache-mode", "token"]);
+    let provider = p20_echo(upstream, vec![body.clone(), body.clone()]);
+    for proxy in [&stable, &unlabelled] {
+        let response = client
+            .post(proxy.url(P20_GENERATE))
+            .header("Content-Type", "application/json")
+            .send(body.as_bytes())
+            .unwrap();
+        assert_eq!(body_text(response), P20_USAGE);
+        let events = wait_for_events(proxy, 1);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].usage_disposition, UsageDisposition::Reported);
+    }
+    provider.join().unwrap();
+}
+
+#[test]
+fn p20_gemini_refuses_secret_shaped_signature_without_egress_or_echo() {
+    let (body, _) = p20_gemini_request();
+    assert_p20_secret_refused(p20_secret_canaries().map(|canary| {
+        let request = body.replace(r#"latest\/\u0062"#, canary);
+        assert_ne!(request, body);
+        request
+    }));
+}
+
+const P20_CAMEL_SYSTEM: &str = r#""systemInstruction":{"parts":[{"text":"system\/\u0063"}]}"#;
+
+fn p20_secret_canaries() -> [&'static str; 2] {
+    [
+        "sk-proj-synthetic_example-project-key",
+        r#"\u0073k-proj-synthetic_example-project-key"#,
+    ]
+}
+
+fn p20_snake_system_signature(signature: &str) -> String {
+    format!(
+        r#""system_instruction":{{"parts":[{{"text":"private thought","thought":true,"thought_signature":"{signature}"}}]}}"#
+    )
+}
+
+#[test]
+fn p20_gemini_refuses_secret_in_snake_case_system_instruction() {
+    let (body, _) = p20_gemini_request();
+    assert_p20_secret_refused(p20_secret_canaries().map(|canary| {
+        let request = body.replace(P20_CAMEL_SYSTEM, &p20_snake_system_signature(canary));
+        assert_ne!(request, body);
+        request
+    }));
+}
+
+#[test]
+fn p20_gemini_refuses_masking_with_ambiguous_system_instruction_aliases() {
+    let (body, _) = p20_gemini_request();
+    let dual = |signature: &str| {
+        let both = format!(
+            "{P20_CAMEL_SYSTEM},{}",
+            p20_snake_system_signature(signature)
+        );
+        let request = body.replace(P20_CAMEL_SYSTEM, &both);
+        assert_ne!(request, body);
+        request
+    };
+    let mut requests = p20_secret_canaries().map(dual).to_vec();
+    requests.push(dual("benign-signature").replace("Keep  exactly", p20_secret_canaries()[0]));
+    assert_p20_secret_refused(requests);
+}
+
+#[test]
+fn p20_gemini_refuses_escaped_protected_secret_when_shape_proof_fails() {
+    let (body, _) = p20_gemini_request();
+    let escaped = p20_secret_canaries()[1];
+    let contents = format!(
+        r#""\u0063ontents":[{{"role":"model","parts":[{{"text":"private thought","thoughtSignature":"{escaped}"}}]}}],"contents":["#
+    );
+    let signature =
+        format!(r#""thoughtSignature":"{escaped}","thought\u0053ignature":"benign-signature""#);
+    let duplicate_contents = body.replacen(r#""contents":["#, &contents, 1);
+    let duplicate_signature =
+        body.replacen(r#""thoughtSignature":"latest\/\u0062""#, &signature, 1);
+    assert_ne!(duplicate_contents, body);
+    assert_ne!(duplicate_signature, body);
+    assert_p20_secret_refused([duplicate_contents, duplicate_signature]);
+}
+
+fn assert_p20_secret_refused(requests: impl IntoIterator<Item = String>) {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(
+        &format!("http://{}", upstream.server_addr()),
+        &[
+            "--no-env-proxy",
+            "--upstream-provider",
+            "gemini",
+            "--cache-mode",
+            "token",
+        ],
+    );
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(4)))
+        .build()
+        .into();
+    for request in requests {
+        let response = client
+            .post(proxy.url(P20_GENERATE))
+            .header("Content-Type", "application/json")
+            .send(request.as_bytes())
+            .unwrap();
+        assert_eq!(response.status(), 422);
+        assert!(!body_text(response).contains("synthetic_example"));
+    }
+    assert!(!proxy.stderr_snapshot().contains("synthetic_example"));
+    assert!(
+        upstream
+            .recv_timeout(Duration::from_millis(100))
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

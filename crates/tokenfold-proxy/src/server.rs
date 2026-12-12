@@ -21,8 +21,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 use tokenfold_adapters::observation::{
-    Disposition, compress_observations_with_pin_since, observation_policy_revision,
-    plan_reversible_forwarding_in_session,
+    Disposition, compress_gemini_observations_since, compress_observations_with_pin_since,
+    gemini_protected_parts, observation_policy_revision, plan_reversible_forwarding_in_session,
 };
 use tokenfold_adapters::session::{SessionLedger, provider_lineage_anchor};
 use tokenfold_adapters::{AdapterFormat, ObservationPolicy};
@@ -32,7 +32,7 @@ use tokenfold_core::config::{
 };
 use tokenfold_core::measurement::{
     AuthKind, CompletionState, EventSink, MeasurementEvent, MeasurementReader, MeasurementSpec,
-    UsageDisposition, format_event_line, opaque_id, resolve_model,
+    ModelResolution, UsageDisposition, format_event_line, opaque_id, resolve_model,
 };
 use tokenfold_core::proxy_registry::ProxyIdentity;
 use tokenfold_core::report::{
@@ -58,7 +58,9 @@ use crate::{
     control::Metrics,
     guard,
     receipt_store::{Receipt, ReceiptStore},
-    routes::{Routes, count_generation_path, gemini_generation, provider_adapter},
+    routes::{
+        Routes, count_generation_path, gemini_generation, gemini_generation_model, provider_adapter,
+    },
     thinking,
     upstream::should_forward_header,
 };
@@ -66,6 +68,7 @@ use crate::{
 type BodyReader = Box<dyn Read>;
 const MAX_BUFFERED_RESPONSE_BYTES: usize = 1024 * 1024;
 const ANTHROPIC_MESSAGES_ROUTE: &str = "/v1/messages";
+const GEMINI_CONFLICT: (u16, &str) = (422, "cannot safely rewrite protected Gemini thought parts");
 // Raising the accepted body limit must not raise the application's explicit post-refusal drain.
 const MAX_REFUSAL_DRAIN_BYTES: usize = 10_000_000;
 
@@ -1144,6 +1147,23 @@ fn original_storage_requested(headers: &[Header]) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("true"))
 }
 
+fn forwarding_compression_builder(
+    config: &ProxyConfig,
+    preset: Preset,
+    target: Option<usize>,
+    adapter: Option<AdapterFormat>,
+) -> CompressionPolicyBuilder {
+    let builder = compression_builder(config, preset, target);
+    if adapter == Some(AdapterFormat::GeminiGenerateContent) {
+        builder.role_policy(tokenfold_core::budget::RolePolicy {
+            frozen_prefix_messages: config.role_policy.frozen_prefix_messages,
+            ..Default::default()
+        })
+    } else {
+        builder
+    }
+}
+
 fn legacy_input_format(adapter: Option<AdapterFormat>) -> Option<InputFormat> {
     match adapter {
         Some(AdapterFormat::OpenAiChat) => Some(InputFormat::OpenAiJson),
@@ -1186,7 +1206,10 @@ fn forwarding_feature_digest(
     storage_requested: bool,
     effective_observation: Option<(&str, usize)>,
 ) -> String {
-    let reversible = config.reversible_forwarding && storage_requested && !config.observe;
+    let reversible = adapter != Some(AdapterFormat::GeminiGenerateContent)
+        && config.reversible_forwarding
+        && storage_requested
+        && !config.observe;
     let effective_observation = effective_observation.filter(|_| !reversible);
     let (mode, observation) = if !config.compress {
         ("disabled", None)
@@ -1198,6 +1221,7 @@ fn forwarding_feature_digest(
         let revision = match format {
             AdapterFormat::AnthropicMessages => format!("anthropic:{revision}"),
             AdapterFormat::OpenAiResponses => format!("responses:{revision}"),
+            AdapterFormat::GeminiGenerateContent => format!("gemini:{revision}"),
             _ => revision.to_owned(),
         };
         (
@@ -1224,9 +1248,10 @@ fn forwarding_feature_digest(
         mode,
         "reversible_observation" | "reversible_token_observation"
     );
-    let mut builder = compression_builder(config, preset, target).store_originals(
-        (mode == "compression" && storage_requested && !config.observe) || reversible_mode,
-    );
+    let mut builder = forwarding_compression_builder(config, preset, target, adapter)
+        .store_originals(
+            (mode == "compression" && storage_requested && !config.observe) || reversible_mode,
+        );
     if reversible_mode {
         builder = builder
             .fidelity(Fidelity::Reversible)
@@ -1394,6 +1419,7 @@ fn prepare_reversible_forwarding(
 struct RequestMetadata {
     has_messages: bool,
     has_responses_input: bool,
+    has_gemini_contents: bool,
     model: Option<String>,
     anchor: Option<(&'static str, String)>,
     // Retain the admitted document and whether lineage parsing proved it unambiguous.
@@ -1404,6 +1430,8 @@ impl RequestMetadata {
     fn has_body_for(&self, adapter: Option<AdapterFormat>) -> bool {
         if adapter == Some(AdapterFormat::OpenAiResponses) {
             self.has_responses_input
+        } else if adapter == Some(AdapterFormat::GeminiGenerateContent) {
+            self.has_gemini_contents
         } else {
             self.has_messages
         }
@@ -1461,6 +1489,9 @@ fn inspect_request_metadata(
             .as_array()
             .is_some_and(|items| !items.is_empty()),
         has_responses_input: value["input"].is_array() || value["input"].is_string(),
+        has_gemini_contents: value["contents"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty()),
         model,
         anchor,
         cache_document: check_cache_layout.then_some((value, unambiguous)),
@@ -1584,6 +1615,13 @@ fn provider_baseline(
     {
         return Err(thinking::CONFLICT);
     }
+    if adapter == Some(AdapterFormat::GeminiGenerateContent)
+        && safe.redacted_count > 0
+        && !matches!((gemini_protected_parts(body), gemini_protected_parts(&safe.bytes)),
+            (Some(before), Some(after)) if before == after)
+    {
+        return Err(GEMINI_CONFLICT);
+    }
     Ok(safe)
 }
 
@@ -1629,6 +1667,11 @@ fn handle_passthrough(
     let content_type = header_value(headers, "content-type")
         .unwrap_or("")
         .to_ascii_lowercase();
+    let media_type = content_type.split(';').next().unwrap_or("").trim();
+    let single_json = media_type == "application/json"
+        || media_type
+            .split_once('/')
+            .is_some_and(|(_, subtype)| subtype.ends_with("+json"));
     let encoded = headers.iter().any(|header| {
         header.field.equiv("Content-Encoding") && has_content_coding(header.value.as_str())
     });
@@ -1636,7 +1679,16 @@ fn handle_passthrough(
         Ok(bypassed) => bypassed,
         Err(message) => return error_response(400, &message),
     };
-    let adapter = provider_adapter(&method, route);
+    // Gemini's newest-only selector cannot re-derive a prior rewritten prefix. Require token
+    // mode and a label from operator configuration, not a body field or merely a matching path.
+    let gemini_model = (!config.stable_cache
+        && upstream.provider_label.as_deref() == Some("gemini")
+        && uri.path() == path)
+        .then(|| gemini_generation_model(&method, path))
+        .flatten();
+    let adapter = gemini_model
+        .map(|_| AdapterFormat::GeminiGenerateContent)
+        .or_else(|| provider_adapter(&method, route));
     let legacy_format = legacy_input_format(adapter);
     let observation_route = observation_format(config, adapter);
     // Include request metadata inspection and any mandatory baseline work in the
@@ -1652,8 +1704,26 @@ fn handle_passthrough(
     // Both opaque and large bodies skip even the metadata parse. The compression cap does not
     // reject an already admitted body, and the forwarded bytes must stay untouched.
     let oversized = body.len() > config.max_compress_bytes;
-    let can_compress_json =
-        config.compress && !encoded && !bypassed && !oversized && content_type.contains("json");
+    let can_compress_json = config.compress
+        && !encoded
+        && !bypassed
+        && !oversized
+        && if gemini_model.is_some() {
+            single_json
+        } else {
+            content_type.contains("json")
+        };
+    if gemini_model.is_some()
+        && can_compress_json
+        && !config.observe
+        && gemini_protected_parts(&body).is_none_or(|parts| {
+            parts
+                .into_iter()
+                .any(|(_, _, raw)| thinking::raw_contains_secret(raw))
+        })
+    {
+        return error_response(GEMINI_CONFLICT.0, GEMINI_CONFLICT.1);
+    }
     let explicit_session = header_value(headers, "x-tokenfold-session-id");
     let credential_scope = if config.stable_cache
         && can_compress_json
@@ -1710,11 +1780,6 @@ fn handle_passthrough(
         .ok()
         .and_then(Option::as_ref)
         .is_some_and(|metadata| metadata.has_body_for(adapter));
-    let media_type = content_type.split(';').next().unwrap_or("").trim();
-    let single_json = media_type == "application/json"
-        || media_type
-            .split_once('/')
-            .is_some_and(|(_, subtype)| subtype.ends_with("+json"));
     let invalid_json =
         can_compress_json && single_json && !body.is_empty() && original_metadata.is_err();
     let inspection_timed_out = can_compress_json && matches!(&original_metadata, Ok(None));
@@ -1785,8 +1850,9 @@ fn handle_passthrough(
                     Err((status, message)) => return error_response(status, message),
                 }
             }
-            let mut builder = compression_builder(config, preset, target_tokens)
-                .preview(config.observe || count_only);
+            let mut builder =
+                forwarding_compression_builder(config, preset, target_tokens, adapter)
+                    .preview(config.observe || count_only);
             let namespace = retrieval_namespace_header(headers);
             let allowed = authorized_namespaces_from_env();
             let namespace_allowed = allowed.is_empty() || allowed.contains(&namespace);
@@ -1796,6 +1862,7 @@ fn handle_passthrough(
                     .retrieval_store_handle(Arc::clone(&config.retrieval_store));
             }
             if skip_reason.is_none()
+                && gemini_model.is_none()
                 && config.reversible_forwarding
                 && !config.observe
                 && !observation_redacted
@@ -1840,6 +1907,16 @@ fn handle_passthrough(
                     .filter(|_| !config.observe)
                     .map(|id| (&config.sessions, Some(id)));
                 let outcome = recover_compression(config, || {
+                    if let Some(model) = gemini_model {
+                        return compress_gemini_observations_since(
+                            model,
+                            &forward_body,
+                            &config.observations,
+                            &policy,
+                            started,
+                        )
+                        .map(|outcome| (outcome, None));
+                    }
                     compress_observations_with_pin_since(
                         format,
                         &forward_body,
@@ -2049,11 +2126,20 @@ fn handle_passthrough(
     let mut spec = measurement_spec(
         &request_id,
         headers,
-        metadata.model.as_deref(),
+        if gemini_model.is_some() {
+            None
+        } else {
+            metadata.model.as_deref()
+        },
         report.as_ref(),
         transform_micros,
         observation.as_ref(),
     );
+    if let Some(model) = gemini_model.filter(|model| metadata_is_safe(model)) {
+        spec.model = Some(ModelResolution::Unknown {
+            requested: model.into(),
+        });
+    }
     spec.feature_digest = Some(feature_digest.clone());
     spec.provider_label = upstream.provider_label.clone();
     if config.observe {
@@ -2095,6 +2181,7 @@ fn handle_passthrough(
                         "openai_json"
                     }
                     Some(AdapterFormat::AnthropicMessages) => "anthropic_json",
+                    Some(AdapterFormat::GeminiGenerateContent) => "gemini_json",
                     _ => "passthrough",
                 }
                 .into(),
@@ -2131,8 +2218,20 @@ fn handle_passthrough(
             record.savings_pct = 0.0;
         }
         record.surface = "proxy".into();
-        record.route = Some(provider_route(route).into());
-        record.model = metadata.model.as_deref().and_then(ledger_model);
+        if gemini_model.is_some() {
+            record.route = Some(
+                if path.ends_with(":streamGenerateContent") {
+                    "/v1beta/models/{model}:streamGenerateContent"
+                } else {
+                    "/v1beta/models/{model}:generateContent"
+                }
+                .into(),
+            );
+            record.model = Some("gemini".into());
+        } else {
+            record.route = Some(provider_route(route).into());
+            record.model = metadata.model.as_deref().and_then(ledger_model);
+        }
         ProxyLedgerAttempt {
             store,
             record,

@@ -453,8 +453,8 @@ the route via `compress_gemini_observations_with_receipts`. For Gemini,
 `context_tokens` is the independent input limit: a valid output reserve does
 not subtract from it. If the reserve exceeds `max_output_tokens` or a hard
 target cannot be verified from the local estimate, the adapter keeps the
-baseline. No generation parameters are modified, and this does not enable
-Gemini forwarding in the proxy.
+baseline. No generation parameters are modified. Proxy forwarding uses its
+separate [Gemini route opt-in](#gemini-native-forwarding).
 
 For OpenAI-compatible local requests that name
 `HuggingFaceTB/SmolLM2-135M-Instruct`, an opt-in Rust build can use the
@@ -848,8 +848,9 @@ not eligible for launcher reuse.
 ### Upstream timeouts
 
 `--upstream-timeout-secs` caps the whole upstream exchange, including response
-streaming (300 seconds by default). Further optional phase limits can expire
-first:
+streaming. The default is 300 seconds for standalone proxies and Codex, and 660
+seconds for a proxy started by `tokenfold launch claude`. An explicit setting
+still wins. Further optional phase limits can expire first:
 
 | Flag | Phase |
 | --- | --- |
@@ -860,9 +861,10 @@ first:
 Each accepts 1–86400 seconds and the standard proxy env and TOML spellings.
 A timeout before response delivery returns HTTP 504. A timeout after streaming
 has begun ends the stream and records a timed-out attempt without rewriting
-its status. A proxy with custom upstream timeouts is not offered for automatic
-launcher reuse. A launch configured with custom timeouts also won't borrow a
-proxy with the default timeouts.
+its status. Automatic launcher reuse requires the matching default exchange
+cap and no custom phase limits. To offer a standalone proxy for Claude reuse,
+configure `--client-usage uncompressed --upstream-timeout-secs 660` and leave
+the other reuse settings at their defaults.
 
 ### Upstream retries
 
@@ -1027,8 +1029,8 @@ already sends `/v1/chat/completions` or `/v1/models`.
 | [vLLM](https://docs.vllm.ai/en/stable/getting_started/quickstart/) | `tokenfold-proxy --bind 127.0.0.1:8765 --upstream http://127.0.0.1:8000 --upstream-provider vllm` |
 | [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) | `tokenfold-proxy --bind 127.0.0.1:8765 --upstream http://127.0.0.1:9931 --upstream-provider llama.cpp` |
 
-The optional provider label only appears as `provider_label` in forwarding
-measurements; it does not change protocol detection or infer token usage. Use
+These local backend labels only appear as `provider_label` in forwarding
+measurements; they do not change protocol detection or infer token usage. Use
 `--upstream-provider openai-compatible` for another compatible backend, or set
 the default label in `[proxy].upstream_provider` or `TOKENFOLD_PROXY_UPSTREAM_PROVIDER`.
 For a named route, set `provider=LABEL` in the route entry. An exact-origin
@@ -1243,15 +1245,6 @@ local byte-based estimate, not an exact provider token count. Unrelated routes
 and look-alike paths do not enable optional compression. Mandatory masking
 remains separate from route selection.
 
-For incoming Gemini-style `POST /v1beta/models/<model>:generateContent` and
-`:streamGenerateContent` paths, the proxy also reads usage from successful JSON
-objects or SSE streams (`?alt=sse`). The path selects accounting; it does not
-verify the upstream provider or enable request rewrites. Vertex paths and JSON
-array streams are not covered. SSE usage requires a single JSON `data` line per
-event followed by a blank line (LF or CRLF). The latest usage snapshot must
-supply an explicit `totalTokenCount`; Tokenfold never derives it from other
-counters. Cache-read and reasoning counts are recorded only when reported.
-
 For recurring agent tasks, see [how to keep the prompt layout stable](cache-layout.md).
 
 On Responses routes, eligible text in function and custom tool outputs can be
@@ -1310,6 +1303,30 @@ dedicated private directory. The disk snapshot contains compressed tool-result
 text, not entire requests; it can still contain sensitive data. Recognized
 secrets are excluded. Timed requests perform no cache file I/O. Expired entries
 cannot be reused, but expiration is not secure erasure of an old snapshot.
+
+### Gemini native forwarding
+
+For a trusted Gemini upstream, combine `--cache-mode token` with
+`--upstream-provider gemini` for the default upstream or `provider=gemini` in
+the operator's `--route` entry. The request and upstream paths must both be
+native `POST /v1beta/models/<model>:generateContent` or `:streamGenerateContent`
+paths. A matching path alone, unlabelled routes, and default stable mode do
+not change the request body. Vertex is not covered.
+
+Only the response JSON in the latest completely matched function-call exchange
+can have whitespace removed. Earlier results, role text, media and signed
+parts are kept byte-for-byte. During opted-in rewriting, Tokenfold rejects
+requests locally if it cannot prove the protected parts unambiguously, detects
+a secret in one, or would have to change one to mask a secret. Gemini does
+not publish reversible originals. Local savings are estimated; the model
+comes from the path, not the JSON body.
+
+Native Gemini response accounting is separate and also works without opting
+into rewriting. Successful JSON-object or SSE responses (`?alt=sse`) stay
+byte-for-byte unchanged. SSE usage requires one JSON `data` line per event
+and a blank line (LF or CRLF). Tokenfold uses an explicit `totalTokenCount`
+from the latest snapshot, never a derived total. Cache-read and reasoning
+counts are recorded only when reported. JSON-array streams are not covered.
 
 ### Anthropic cache layout diagnostics
 

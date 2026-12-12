@@ -21,6 +21,14 @@ pub(crate) fn has_protected_blocks(body: &[u8]) -> bool {
 }
 
 pub(crate) fn local_redaction_conflict(body: &[u8]) -> bool {
+    blocks(body).map_or(true, |blocks| {
+        blocks
+            .into_iter()
+            .any(|(_, _, raw)| raw_contains_secret(raw))
+    })
+}
+
+pub(crate) fn raw_contains_secret(raw: &str) -> bool {
     use serde_json::Value;
 
     fn decoded_secret(value: &Value) -> bool {
@@ -34,13 +42,9 @@ pub(crate) fn local_redaction_conflict(body: &[u8]) -> bool {
         }
     }
 
-    blocks(body).map_or(true, |blocks| {
-        blocks.into_iter().any(|(_, _, raw)| {
-            contains_secret(raw.as_bytes())
-                || (raw.contains('\\')
-                    && serde_json::from_str(raw).map_or(true, |value| decoded_secret(&value)))
-        })
-    })
+    contains_secret(raw.as_bytes())
+        || (raw.contains('\\')
+            && serde_json::from_str(raw).map_or(true, |value| decoded_secret(&value)))
 }
 
 pub(crate) fn unchanged(before: &[u8], after: &[u8]) -> bool {

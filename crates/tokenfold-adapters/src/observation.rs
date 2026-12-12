@@ -90,7 +90,9 @@ pub const OBSERVATION_POLICY_REVISION: &str = "1.5";
 pub fn observation_policy_revision(format: AdapterFormat) -> &'static str {
     if matches!(
         format,
-        AdapterFormat::OpenAiChat | AdapterFormat::OpenAiResponses
+        AdapterFormat::OpenAiChat
+            | AdapterFormat::OpenAiResponses
+            | AdapterFormat::GeminiGenerateContent
     ) {
         "1.6"
     } else {
@@ -1088,6 +1090,41 @@ pub fn compress_gemini_observations_with_receipts(
     )
 }
 
+/// Internal lossless forwarding path; Gemini only selects the newest exchange, with no session replay.
+#[doc(hidden)]
+pub fn compress_gemini_observations_since(
+    model: &str,
+    payload: &[u8],
+    policy: &ObservationPolicy,
+    compression: &CompressionPolicy,
+    start: Instant,
+) -> Result<ObservationOutcome, TokenFoldError> {
+    observe_since(
+        AdapterFormat::GeminiGenerateContent,
+        payload,
+        policy,
+        compression,
+        None,
+        ObservationScope {
+            start,
+            receipts: &mut UnitReceipts::default(),
+            known_baseline: None,
+            parsed: None,
+            gemini_model: Some(model),
+            sdk: None,
+            pin: None,
+            deferred_replay: None,
+        },
+    )
+    .map(|(outcome, _)| outcome)
+}
+
+/// Raw positions and bytes of signed or thought-bearing Gemini parts, before any provider edit.
+#[doc(hidden)]
+pub fn gemini_protected_parts(body: &[u8]) -> Option<Vec<(usize, usize, &str)>> {
+    provider::gemini_protected_parts(body)
+}
+
 fn observe_with_receipts(
     format: AdapterFormat,
     payload: &[u8],
@@ -1838,7 +1875,9 @@ fn observe_since(
 
     let baseline = match parsed {
         Some(baseline) => baseline,
-        None => match if compression.deadline_ms.is_some() {
+        None => match if format == AdapterFormat::GeminiGenerateContent {
+            tokenfold_core::safety::parse_unambiguous_json_checked(payload, expired)
+        } else if compression.deadline_ms.is_some() {
             parse_json_checked(payload, expired)
         } else {
             serde_json::from_slice(payload).map(Some)
@@ -1875,8 +1914,15 @@ fn observe_since(
         None
     };
     let selected = token_estimator::for_request_model(model, model_format);
-    let estimator =
-        known_baseline.map_or(&selected as &dyn TokenEstimator, |(estimator, _)| estimator);
+    let unknown_native_gemini = gemini_model.is_some() && model.is_none();
+    let estimator = known_baseline.map_or(
+        if unknown_native_gemini {
+            &ByteHeuristicEstimator as &dyn TokenEstimator
+        } else {
+            &selected
+        },
+        |(estimator, _)| estimator,
+    );
     let count = |bytes: &[u8]| candidate_count(estimator, compression, start, bytes);
     let reserved_target = model.and_then(|model| model.reserved_input_target(compression));
     if reserved_target == Some(0) {
@@ -1908,7 +1954,7 @@ fn observe_since(
     let prepares_for_selection = target_may_skip || minimum != 0;
     let prepare_counting = || {
         let ms = compression.deadline_ms.filter(|&ms| ms > 0)?;
-        if known_baseline.is_some() {
+        if known_baseline.is_some() || unknown_native_gemini {
             return None;
         }
         let remaining = Duration::from_millis(ms).saturating_sub(start.elapsed());

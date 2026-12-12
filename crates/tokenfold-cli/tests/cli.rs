@@ -651,7 +651,7 @@ fn launch_reuse_checks(
         "service": "tokenfold-proxy", "version": env!("CARGO_PKG_VERSION"),
         "preset": "balanced", "pid": std::process::id(), "instance_id": "independent-fixture",
         "upstream_sha256": tokenfold_core::retrieval_store::hex_sha256(b"https://api.anthropic.com"),
-        "registered": true, "reusable": true, "reuse_contract": 3, "uncompressed_client_usage": true,
+        "registered": true, "reusable": true, "reuse_contract": tokenfold_core::proxy_registry::LAUNCH_REUSE_CONTRACT, "uncompressed_client_usage": true,
     });
     let health = Arc::new(Mutex::new(identity.clone()));
     let stopping = Arc::new(AtomicBool::new(false));
@@ -702,7 +702,7 @@ fn launch_reuse_checks(
         std::fs::remove_file(ended).unwrap();
     }
     // An old process can have the same package version and matching live health.
-    let legacy = [None, Some(1), Some(2)].map(|contract| {
+    let legacy = [None, Some(1), Some(2), Some(3)].map(|contract| {
         let mut legacy = identity.clone();
         if let Some(contract) = contract {
             legacy["reuse_contract"] = serde_json::json!(contract);
@@ -723,7 +723,7 @@ fn launch_reuse_checks(
 
     let config = data.join("custom-proxy.toml");
     let custom = [
-        "[proxy]\nupstream_timeout_secs = 660",
+        "[proxy]\nupstream_timeout_secs = 300",
         "[proxy]\nconnect_timeout_secs = 4",
         "[proxy]\nresponse_timeout_secs = 5",
         "[proxy]\nstream_timeout_secs = 6",
