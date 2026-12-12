@@ -187,9 +187,18 @@ _OPAQUE_PART_FIELDS = {
 
 
 def _opaque_tool_shape(body, protocol):
-    # Only classify a single non-JSON numeric text part; native validates its call linkage.
+    # Only classify one non-JSON text part; native validates its call linkage.
     def fields(value):
         return type(value) is dict and all(type(key) is str for key in value)
+
+    def opaque_atom(value):
+        kind = type(value)
+        if kind is int:
+            return abs(value) > 2**53 - 1
+        if kind is float:
+            return not isfinite(value) or (value.is_integer() and abs(value) > 2**53 - 1)
+        # Never inspect typed values or mask an invalid member of a JSON container.
+        return value is not None and kind is not str and kind is not bool and kind is not list and kind is not dict
 
     def opaque_part(parts, expected_kind="text"):
         if type(parts) is not list:
@@ -197,10 +206,7 @@ def _opaque_tool_shape(body, protocol):
         for j, part in enumerate(parts):
             if not fields(part) or type(kind := part.get("type")) is not str or kind != expected_kind:
                 continue
-            value = part.get("text")
-            if ((type(value) is int and abs(value) > 2**53 - 1)
-                    or (type(value) is float
-                        and (not isfinite(value) or (value.is_integer() and abs(value) > 2**53 - 1)))):
+            if opaque_atom(part.get("text")):
                 copy = parts.copy()
                 copy[j] = {**part, "text": None}
                 return copy, j
@@ -352,8 +358,8 @@ class Tokenfold:
     def prepare(self, value: JsonValue, **options: Unpack[PrepareOptions]) -> Decision[str]:
         hook = _receipt_hook(options.pop("on_receipt", self._on_receipt))
         counter = _counter_hook(options.pop("counter", self._counter))
-        kind, field = ("text", "text") if isinstance(value, str) else ("json", "value")
         source = _wire(value, path_errors=True)
+        kind, field = ("text", "text") if type(value) is str else ("json", "value")
         opts = _wire(options, "bad_option")
         wire = f'{{"input":{{"kind":"{kind}","{field}":{source}}},"options":{opts}}}'
         result = self._prepare(wire, False, counter)

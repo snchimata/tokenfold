@@ -1,5 +1,7 @@
 import json
 import os
+from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 import subprocess
 import sys
@@ -224,6 +226,117 @@ class TestSdkFacade(unittest.TestCase):
                         self.assertEqual(error.exception.code, "not_json")
             self.assertEqual(len(receipts), 2)
             self.assertFalse(counted)
+            self.assertEqual(set(Path(root).rglob("*")), before)
+
+    def test_typed_opaque_tool_text_is_private_and_requires_exact_provider_slot(self):
+        seen, wires, counted = [], [], []
+
+        class PoisonMeta(type):
+            def __eq__(self, other):
+                seen.append("type comparison")
+                raise AssertionError("opaque type must not be compared")
+
+        class Poison(metaclass=PoisonMeta):
+            def __getattribute__(self, name):
+                seen.append("attribute")
+                raise AssertionError("opaque object must not be inspected")
+
+            def __repr__(self):
+                seen.append("render")
+                raise AssertionError("opaque object must not be rendered")
+
+            __str__ = __repr__
+
+            def __iter__(self):
+                seen.append("iteration")
+                raise AssertionError("opaque object must not be traversed")
+
+        def body(protocol, value):
+            kind = "input_text" if protocol == "openai_responses" else "text"
+            parts = [{"type": kind, "text": '{"kept":true}'}, {"type": kind, "text": value}]
+            if protocol == "openai_responses":
+                return {"model": "gpt-4o", "input": [
+                    {"type": "function_call", "call_id": "one", "name": "lookup", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "one", "output": parts},
+                ]}
+            if protocol == "anthropic_messages":
+                return {"model": "claude-sonnet-4-6", "max_tokens": 256, "messages": [
+                    {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "one", "name": "lookup", "input": {}},
+                    ]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "one", "content": parts},
+                    ]},
+                ]}
+            return {"model": "gpt-4o", "messages": [
+                {"role": "assistant", "tool_calls": [{"id": "one", "type": "function",
+                    "function": {"name": "lookup", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "one", "content": parts},
+            ]}
+
+        prepare_wire = Tokenfold._prepare
+
+        def record_wire(client, wire, request, counter):
+            wires.append((wire, request, counter is None))
+            return prepare_wire(client, wire, request, counter)
+
+        def counter(action):
+            counted.append(action)
+            raise AssertionError("opaque request must not be counted")
+
+        values = [
+            ("datetime", datetime(2042, 3, 19, 4, 5, 6), "2042-03-19"),
+            ("Decimal", Decimal("119927.713458"), "119927.713458"),
+            ("bytes", b"payload-fixture-never-rendered", "payload-fixture-never-rendered"),
+            ("typed object", Poison(), None),
+        ]
+        routes = [
+            ("openai_chat", "opaque_chat_part", [1, 1]),
+            ("anthropic_messages", "opaque_anthropic_part", [1, 0, 1]),
+            ("openai_responses", "opaque_responses_part", [1, 1]),
+        ]
+        with TemporaryDirectory() as root, Tokenfold(store=True, data_dir=root) as tf:
+            before = set(Path(root).rglob("*"))
+            with patch.object(Tokenfold, "_prepare", record_wire):
+                for protocol, field, slot in routes:
+                    for label, value, canary in values:
+                        with self.subTest(protocol=protocol, value=label):
+                            request = body(protocol, value)
+                            decision = tf.prepare_request(request, protocol=protocol, counter=counter)
+                            self.assertIs(decision.output, request)
+                            self.assertFalse(decision.changed)
+                            self.assertEqual(decision.reason, "not_json")
+                            self.assertEqual(decision.receipt["sdk_accounting"]["output"],
+                                             {"tokens": None, "basis": "unavailable"})
+                            wire, is_request, counter_disabled = wires[-1]
+                            self.assertTrue(is_request and counter_disabled)
+                            projected = json.loads(wire)
+                            self.assertEqual(projected[field], slot)
+                            self.assertEqual(json.loads(projected["request"]), body(protocol, None))
+                            if canary is not None:
+                                self.assertNotIn(canary, wire)
+                                self.assertNotIn(canary, str(decision.receipt))
+
+                    with self.assertRaises(BudgetError) as required:
+                        tf.prepare_request(body(protocol, Poison()), protocol=protocol, counter=counter,
+                                           target_tokens=100, require_target=True)
+                    self.assertEqual(required.exception.code, "unknown")
+                    for invalid in [
+                        body(protocol, {"nested": Poison()}),
+                        {**body(protocol, None), "metadata": Poison()},
+                        {**body(protocol, b"opaque"), "metadata": Poison()},
+                    ]:
+                        wire_count = len(wires)
+                        with self.assertRaises(InputError) as refused:
+                            tf.prepare_request(invalid, protocol=protocol, counter=counter)
+                        self.assertEqual(refused.exception.code, "not_json")
+                        self.assertEqual(len(wires), wire_count)
+                for _, value, _ in values:
+                    with self.assertRaises(InputError) as standalone:
+                        tf.prepare(value)
+                    self.assertEqual(standalone.exception.code, "not_json")
+            self.assertEqual(seen, [])
+            self.assertEqual(counted, [])
             self.assertEqual(set(Path(root).rglob("*")), before)
 
     def test_format_hints_do_not_treat_business_objects_as_provider_requests(self):
