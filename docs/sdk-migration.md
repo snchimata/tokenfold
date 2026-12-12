@@ -31,6 +31,25 @@ Per-call options override client defaults, which override file defaults.
 Compressor allowlists and disables from config remain restrictions. Config
 does not enable storage or authorize a change in fidelity.
 
+Use `tokenfold.doctor()` in Python or `await doctor()` in Node to diagnose local
+setup. The client method also checks its explicitly configured store. The report
+includes native and runtime versions, discoverable provider package versions,
+the live SDK off switch, and checks for the data directory, store, tokenizer,
+and existing `ledger.db` lock under the data directory. This does not enable
+SDK analytics or read configured CLI analytics settings. Select is reported as
+not configured. No provider code or worker is run, and the SDK marks proxy,
+TLS, and agent checks `not_run` with reason `cli_only`.
+
+Run these checks with trusted paths and ancestor directories. A missing
+directory is not created; each existing data or store directory is checked with
+one empty file opened with exclusive creation and then removed. Ledger checks
+do not open relative paths, create locks, or follow a linked ledger or lock
+file. They skip a lock whose file identity cannot be verified. The report
+contains no paths or raw errors. `tokenfold doctor --json` adds shared checks
+under `local` without changing its existing fields. That section uses only
+trusted configuration (explicit flag, environment, or user config); legacy
+fields still report local project config discovery.
+
 A positive SDK deadline limits optional preparation. An unchanged fallback
 must still pass mandatory safety checks. A very small input can finish
 those checks after the optional deadline; if admission cannot be verified,

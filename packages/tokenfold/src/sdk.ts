@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
 import { addAbortListener } from 'node:events';
+import { lstat, open } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { types as nodeTypes } from 'node:util';
 import { native, type NativeCancellation, type NativeSdkClient } from './native.js';
 import { InvalidInputError } from './errors.js';
@@ -20,6 +22,39 @@ type CountReply = readonly [number | null, CountBasis];
 export type CounterHook = ((input: CountInput) => CountReply | Promise<CountReply>) & { readonly id?: string };
 type CountAction = { action: 'done' } | (CountInput & { action: 'count'; candidate_id: number });
 interface CountedReply { wire: string; hookErrors: number }
+export interface DoctorCheck {
+  readonly status: 'ok' | 'failed' | 'warning' | 'not_run';
+  readonly reason?: string;
+}
+export interface DoctorReport {
+  readonly native_version: string;
+  readonly platform: { readonly os: string; readonly arch: string };
+  readonly runtime: { readonly name: 'node'; readonly version: string };
+  readonly provider_sdks: Readonly<Partial<Record<'openai' | 'anthropic', string>>>;
+  readonly sdk_off: boolean;
+  readonly checks: Readonly<Record<string, DoctorCheck>>;
+}
+
+async function doctorPackageVersion(name: 'openai' | '@anthropic-ai/sdk'): Promise<string | undefined> {
+  try {
+    // Optional, exported package metadata only; never load provider code or search for manifests.
+    const path = createRequire(import.meta.url).resolve(`${name}/package.json`);
+    const metadata = await lstat(path);
+    if (!metadata.isFile() || metadata.size > 16 * 1024) return;
+    const file = await open(path, 'r');
+    try {
+      const buffer = Buffer.alloc(metadata.size + 1);
+      const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+      if (bytesRead !== metadata.size) return;
+      const document: unknown = JSON.parse(buffer.toString('utf8', 0, bytesRead));
+      if (typeof document !== 'object' || document === null) return;
+      if (Object.getOwnPropertyDescriptor(document, 'name')?.value !== name) return;
+      const version: unknown = Object.getOwnPropertyDescriptor(document, 'version')?.value;
+      return typeof version === 'string' && version.length <= 64 ? version : undefined;
+    } finally { await file.close(); }
+  } catch { return undefined; }
+}
+
 export interface Policy {
   deadlineMs?: number;
   /** Reserves output headroom in direct prepareRequest calls only. */
@@ -553,6 +588,15 @@ export class Tokenfold {
   stats(): Stats {
     return freeze({ ...reply<Stats>(this.#client.statsJson()), hook_errors: this.#hookErrors, unwrapped_calls: 0 });
   }
+  async doctor(): Promise<DoctorReport> {
+    const [openai, anthropic] = await Promise.all([
+      doctorPackageVersion('openai'), doctorPackageVersion('@anthropic-ai/sdk'),
+    ]);
+    const provider_sdks = { ...(openai === undefined ? {} : { openai }),
+      ...(anthropic === undefined ? {} : { anthropic }) };
+    const facts = wire({ runtime: { name: 'node', version: process.versions.node }, provider_sdks }, 'bad_option');
+    return freeze(JSON.parse(await this.#client.doctorJson(facts)) as DoctorReport);
+  }
   close(): void { this.#client.close(); }
 }
 
@@ -574,3 +618,4 @@ export function retrieveTool(protocol: Protocol): JsonObject {
   return JSON.parse(tool) as JsonObject;
 }
 export function stats(): Stats { return root().stats(); }
+export async function doctor(): Promise<DoctorReport> { return root().doctor(); }

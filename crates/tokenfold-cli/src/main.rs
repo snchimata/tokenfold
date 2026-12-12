@@ -2217,11 +2217,9 @@ fn unsupported_agent(
 fn cmd_doctor(global: &GlobalFlags, agent: Option<String>) -> Result<i32, TokenFoldError> {
     let tiktoken_available = TiktokenEstimator::o200k_base().is_ok();
     let proxies = proxy_discovery::discover();
-    let (config_path, config_error) =
-        match config::resolve(&CliOverrides::default(), global.config.as_deref()) {
-            Ok(r) => (r.config_path, None),
-            Err(e) => (None, Some(e.to_string())),
-        };
+    let resolved = config::resolve(&CliOverrides::default(), global.config.as_deref());
+    let config_path = resolved.as_ref().ok().and_then(|r| r.config_path.as_ref());
+    let config_error = resolved.as_ref().err().map(ToString::to_string);
 
     // Additive RTK health. RTK is optional, so `missing` is a warning, never a failure.
     let rtk = rtk::doctor_probe();
@@ -2243,14 +2241,36 @@ fn cmd_doctor(global: &GlobalFlags, agent: Option<String>) -> Result<i32, TokenF
     });
 
     if global.json {
+        // Project config is useful to display but cannot authorize probing files.
+        let trusted = config::resolve_trusted(global.config.as_deref()).ok();
+        let effective = trusted.as_ref();
+        let store = effective.and_then(|config| {
+            RetrievalStore::open(
+                &config.retrieval_backend,
+                "sha256",
+                config.retrieval_store_path.clone(),
+            )
+            .ok()
+        });
+        let default_ledger = tokenfold_core::stats::LedgerStore::default_path();
+        let ledger = effective.map_or(default_ledger.as_path(), |config| {
+            config.analytics_ledger_path.as_path()
+        });
+        let local = tokenfold_adapters::checks::local(
+            &tokenfold_core::paths::data_dir(),
+            store.as_ref(),
+            ledger,
+            tiktoken_available,
+        );
         println!(
             "{}",
             serde_json::json!({
                 "estimator": { "tiktoken_available": tiktoken_available },
-                "config_path": config_path.as_ref().map(|p| p.display().to_string()),
+                "config_path": config_path.map(|p| p.display().to_string()),
                 "config_error": config_error,
                 "agent": agent_status,
                 "proxies": proxies,
+                "local": local,
                 "rtk": {
                     "status": rtk.status,
                     "path": rtk.path,

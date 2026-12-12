@@ -2157,6 +2157,119 @@ fn doctor_reports_estimator_and_config_status() {
 }
 
 #[test]
+fn doctor_reports_shared_data_dir_failure_without_disclosing_the_path() {
+    let root = unique_temp_dir("doctor_root_private_canary");
+    std::fs::create_dir(&root).unwrap();
+    let data = root.join("private-data-root-is-a-file");
+    std::fs::write(&data, b"unchanged").unwrap();
+    let out = Command::new(bin())
+        .current_dir(&root)
+        .env("TOKENFOLD_DATA_DIR", &data)
+        .env("TOKENFOLD_CONFIG_DIR", &root)
+        .env_remove("TOKENFOLD_CONFIG")
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(value["estimator"]["tiktoken_available"].is_boolean());
+    assert!(value["proxies"].is_array());
+    assert!(value["rtk"].is_object());
+    assert_eq!(
+        value["local"]["checks"]["data_dir"],
+        serde_json::json!({"status":"failed","reason":"not_directory"}),
+    );
+    assert!(
+        !value["local"]
+            .to_string()
+            .contains("private-data-root-is-a-file")
+    );
+    assert_eq!(std::fs::read(&data).unwrap(), b"unchanged");
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    std::fs::remove_file(data).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn doctor_does_not_take_probe_paths_from_auto_discovered_project_config() {
+    let root = unique_temp_dir("doctor_trusted_probe_paths");
+    let project = root.join("project");
+    let host = root.join("host");
+    let store = host.join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::create_dir(&project).unwrap();
+    let project_store = project.join("private-project-store-canary");
+    let project_ledger = project.join("private-project-ledger-canary.db");
+    let trusted_ledger = host.join("trusted.db");
+    std::fs::write(&project_store, b"do not probe this path").unwrap();
+    std::fs::write(project_ledger.with_extension("db.lock"), b"do not lock").unwrap();
+    let project_config = project.join("tokenfold.toml");
+    std::fs::write(
+        &project_config,
+        format!("[retrieval]\nstore_path = {project_store:?}\n[analytics]\nledger_db = {project_ledger:?}\n"),
+    ).unwrap();
+    std::fs::write(
+        host.join("config.toml"),
+        format!(
+            "[retrieval]\nstore_path = {store:?}\n[analytics]\nledger_db = {trusted_ledger:?}\n"
+        ),
+    )
+    .unwrap();
+    let doctor = |explicit, ledger: Option<&str>| {
+        let mut child = Command::new(bin());
+        child
+            .current_dir(&project)
+            .env("TOKENFOLD_CONFIG_DIR", &host)
+            .env("TOKENFOLD_DATA_DIR", &host)
+            .env_remove("TOKENFOLD_CONFIG")
+            .env_remove("TOKENFOLD_RETRIEVAL_BACKEND")
+            .env_remove("TOKENFOLD_RETRIEVAL_STORE_PATH")
+            .env_remove("TOKENFOLD_ANALYTICS_LEDGER_DB");
+        if explicit {
+            child.arg("--config").arg(&project_config);
+        }
+        if let Some(ledger) = ledger {
+            child.env("TOKENFOLD_ANALYTICS_LEDGER_DB", ledger);
+        }
+        let out = child.args(["doctor", "--json"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let discovered = doctor(false, None);
+    assert_eq!(discovered["config_path"], "tokenfold.toml");
+    assert_eq!(
+        discovered["local"]["checks"]["store"],
+        serde_json::json!({"status":"ok"})
+    );
+    assert_eq!(
+        discovered["local"]["checks"]["ledger_lock"],
+        serde_json::json!({"status":"not_run","reason":"not_created"})
+    );
+    assert!(!discovered["local"].to_string().contains("private-project"));
+
+    let selected = doctor(true, None);
+    assert_eq!(
+        selected["local"]["checks"]["store"],
+        serde_json::json!({"status":"failed","reason":"not_directory"})
+    );
+    assert_eq!(
+        selected["local"]["checks"]["ledger_lock"],
+        serde_json::json!({"status":"ok"})
+    );
+    let relative = doctor(false, Some("private-project-ledger-canary.db"));
+    assert_eq!(
+        relative["local"]["checks"]["ledger_lock"],
+        serde_json::json!({"status":"not_run","reason":"path_unavailable"})
+    );
+    assert_eq!(
+        std::fs::read(project_ledger.with_extension("db.lock")).unwrap(),
+        b"do not lock"
+    );
+    assert_eq!(std::fs::read_dir(&store).unwrap().count(), 0);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn doctor_discovers_only_verified_local_proxies() {
     use std::sync::Arc;
 

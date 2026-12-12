@@ -1,4 +1,4 @@
-import { prepare, prepareRequest, restore, Tokenfold, type CounterHook, type Decision, type FormatHint, type JsonObject } from 'tokenfold';
+import { doctor, prepare, prepareRequest, restore, Tokenfold, type CounterHook, type Decision, type DoctorReport, type FormatHint, type JsonObject } from 'tokenfold';
 import { count, detect, parseReport, type CompressionReport, type TokenCount } from 'tokenfold/lowlevel';
 
 const text: Promise<Decision<string>> = prepare('text', { targetTokens: 20 });
@@ -9,6 +9,8 @@ const request = { model: 'gpt-4o', messages: [] as object[] };
 const provider: Promise<Decision<typeof request>> = prepareRequest(request, { protocol: 'openai_chat' });
 const counter: CounterHook = async input => [input.payload.length, 'exact'];
 const client = new Tokenfold({ counter, fidelity: 'lossy', allowUnrecoverable: true });
+const local: Promise<DoctorReport> = doctor();
+const clientLocal: Promise<DoctorReport> = client.doctor();
 const configured: Tokenfold = Tokenfold.fromConfig('tokenfold.toml', { targetTokens: 20 });
 const precise: Promise<Decision<typeof request>> = client.prepareRequest(request, {
   protocol: 'openai_chat', signal: new AbortController().signal,
@@ -28,4 +30,4 @@ prepare({}, { representation: 'xml' });
 prepareRequest('text', { protocol: 'openai_chat' });
 // @ts-expect-error accounting views are immutable
 client.stats().calls = 0;
-void [text, hinted, data, provider, precise, label, restored, tokens, digest, wrong, parseReport, configured];
+void [text, hinted, data, provider, precise, label, restored, tokens, digest, wrong, parseReport, configured, local, clientLocal];

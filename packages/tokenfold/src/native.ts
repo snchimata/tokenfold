@@ -21,6 +21,7 @@ export interface NativeSdkClient {
   beginPrepare(wire: string, counterId: string, request: boolean): Promise<NativeSdkPreparation>;
   restoreJson(wire: string): Promise<string>;
   statsJson(): string;
+  doctorJson(facts: string): Promise<string>;
   close(): void;
 }
 interface NativeSdkPreparation {

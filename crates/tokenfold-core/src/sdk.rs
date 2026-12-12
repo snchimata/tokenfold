@@ -264,8 +264,13 @@ fn serialize_reply(result: Result<impl Serialize, ErrorData>) -> serde_json::Res
     }
 }
 
+#[doc(hidden)]
+pub fn sdk_off() -> bool {
+    std::env::var_os("TOKENFOLD_SDK_OFF").is_some_and(|value| value == "1")
+}
+
 fn effective_mode(requested: SupportMode) -> (SupportMode, bool) {
-    let off = std::env::var_os("TOKENFOLD_SDK_OFF").is_some_and(|value| value == "1");
+    let off = sdk_off();
     (
         if off {
             SupportMode::Passthrough

@@ -23,6 +23,7 @@
 //! framework name, so the framework/agent layers above stay out of this crate's surface until
 //! they emit a shape of their own.
 
+pub mod checks;
 pub mod dedup;
 pub mod fit_request;
 pub mod manifest;

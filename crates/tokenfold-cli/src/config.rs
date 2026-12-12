@@ -243,6 +243,11 @@ pub fn resolve(
     resolve_loaded(overrides, cfg, config_path, from_project)
 }
 
+pub fn resolve_trusted(explicit_config: Option<&Path>) -> Result<Effective, TokenFoldError> {
+    let cfg = load_host_config::<RawConfig>(explicit_config)?;
+    resolve_loaded(&CliOverrides::default(), cfg, None, false).map(|resolved| resolved.effective)
+}
+
 fn resolve_loaded(
     overrides: &CliOverrides,
     cfg: RawConfig,

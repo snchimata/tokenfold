@@ -12,7 +12,7 @@ from math import isfinite
 from os import PathLike, fspath
 from threading import Lock
 from types import MappingProxyType
-from typing import Generic, Literal, Self, TypedDict, TypeVar, Unpack, cast
+from typing import Generic, Literal, NotRequired, Self, TypedDict, TypeVar, Unpack, cast
 from uuid import uuid4
 
 from . import _native
@@ -69,6 +69,36 @@ class CountInput:
 
 
 CounterHook = Callable[[CountInput], tuple[int | None, CountBasis]]
+
+
+class DoctorCheck(TypedDict):
+    status: Literal["ok", "failed", "warning", "not_run"]
+    reason: NotRequired[str]
+
+
+class DoctorReport(TypedDict):
+    native_version: str
+    platform: dict[str, str]
+    runtime: dict[str, str]
+    provider_sdks: dict[str, str]
+    sdk_off: bool
+    checks: dict[str, DoctorCheck]
+
+
+def _doctor_facts() -> str:
+    from importlib.metadata import version
+    from platform import python_version
+
+    providers = {}
+    for name in ("openai", "anthropic"):
+        try:
+            installed = version(name)
+        except Exception:
+            continue  # Missing or unreadable optional package metadata.
+        if type(installed) is str and len(installed) <= 64:
+            providers[name] = installed
+    return json.dumps({"runtime": {"name": "python", "version": python_version()},
+                       "provider_sdks": providers})
 
 
 class Policy(TypedDict, total=False):
@@ -559,6 +589,10 @@ class Tokenfold:
             stats["skips"][reason] = stats["skips"].get(reason, 0) + count
         return Stats(**stats)
 
+    def doctor(self) -> DoctorReport:
+        """Report local setup without contacting providers or starting tools."""
+        return cast(DoctorReport, _reply(self._client.doctor_json(_doctor_facts())))
+
     def close(self) -> None:
         self._client.close()
 
@@ -592,6 +626,10 @@ def prepare_request(body: T, *, protocol: Protocol,
 
 def restore(text_or_ref: str, **options: Unpack[RestoreOptions]) -> str:
     return _default_client().restore(text_or_ref, **options)
+
+
+def doctor() -> DoctorReport:
+    return _default_client().doctor()
 
 
 def retrieve_tool(protocol: Protocol) -> dict[str, JsonValue]:

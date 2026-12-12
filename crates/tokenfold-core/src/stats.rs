@@ -671,6 +671,38 @@ impl LedgerStore {
         Ok((path, LedgerLock(lock)))
     }
 
+    /// Check the writer's existing lock without creating or reading a ledger.
+    /// The caller must select a trusted absolute path with trusted ancestor directories.
+    #[doc(hidden)]
+    pub fn try_existing_lock(&self) -> io::Result<Option<bool>> {
+        if !self.path.is_absolute() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        match fs::symlink_metadata(&self.path) {
+            Ok(metadata) if ordinary_probe_file(&metadata) => (),
+            Ok(_) => return Err(io::ErrorKind::Unsupported.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        // Unlike the writer, a diagnostic must not follow a linked ledger to a different lock.
+        let sidecar = ledger_sidecar(&self.path, ".lock");
+        let before = match fs::symlink_metadata(&sidecar) {
+            Ok(metadata) if ordinary_probe_file(&metadata) => metadata,
+            Ok(_) => return Err(io::ErrorKind::InvalidInput.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let file = open_probe_lock(&sidecar, &before)?;
+        match file.try_lock() {
+            Ok(()) => {
+                file.unlock()?;
+                Ok(Some(true))
+            }
+            Err(fs::TryLockError::WouldBlock) => Ok(Some(false)),
+            Err(fs::TryLockError::Error(error)) => Err(error),
+        }
+    }
+
     fn open_lock(&self) -> io::Result<(PathBuf, File)> {
         let path = match fs::canonicalize(&self.path) {
             Ok(path) => path,
@@ -694,6 +726,67 @@ impl LedgerStore {
             .open(ledger_sidecar(&path, ".lock"))?;
         Ok((path, lock))
     }
+}
+
+fn ordinary_probe_file(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    metadata.is_file()
+}
+
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )
+))]
+fn open_probe_lock(path: &Path, before: &fs::Metadata) -> io::Result<File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    // Platform O_NOFOLLOW | O_NONBLOCK: never follow a swapped leaf or wait on a FIFO.
+    #[cfg(target_os = "macos")]
+    const FLAGS: i32 = 0x100 | 0x4;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    const FLAGS: i32 = 0x8000 | 0x800;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const FLAGS: i32 = 0x20000 | 0x800;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(FLAGS)
+        .open(path)?;
+    let opened = file.metadata()?;
+    if !opened.is_file()
+        || opened.nlink() != 1
+        || (opened.dev(), opened.ino()) != (before.dev(), before.ino())
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn open_probe_lock(path: &Path, _before: &fs::Metadata) -> io::Result<File> {
+    windows_ledger_security::open_probe_lock(path)
+}
+
+#[cfg(not(any(
+    windows,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )
+)))]
+fn open_probe_lock(_path: &Path, _before: &fs::Metadata) -> io::Result<File> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 fn ledger_sidecar(path: &Path, suffix: &str) -> PathBuf {
@@ -797,8 +890,10 @@ pub use windows_ledger_security::copy as copy_file_security;
 #[cfg(windows)]
 mod windows_ledger_security {
     use std::ffi::c_void;
+    use std::fs::{File, OpenOptions};
     use std::io;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use std::path::Path;
     use std::ptr::null_mut;
 
@@ -839,6 +934,47 @@ mod windows_ledger_security {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn LocalFree(memory: *mut c_void) -> *mut c_void;
+        fn GetFileInformationByHandle(file: *mut c_void, info: *mut HandleInfo) -> i32;
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct HandleInfo {
+        attributes: u32,
+        times: [u32; 6],
+        volume: u32,
+        size: [u32; 2],
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+
+    fn lock_identity(file: &File) -> io::Result<(u32, u32, u32)> {
+        if !super::ordinary_probe_file(&file.metadata()?) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut info = HandleInfo::default();
+        // SAFETY: The File owns the live handle, and info has the Win32 handle information layout.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if info.links != 1 || (info.index_high, info.index_low) == (0, 0) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        Ok((info.volume, info.index_high, info.index_low))
+    }
+
+    pub(super) fn open_probe_lock(path: &Path) -> io::Result<File> {
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let mut options = OpenOptions::new();
+        options.read(true).custom_flags(OPEN_REPARSE_POINT);
+        let before = options.open(path)?;
+        let identity = lock_identity(&before)?;
+        let file = options.write(true).open(path)?;
+        if lock_identity(&file)? != identity {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(file)
     }
 
     struct SecurityDescriptor {
@@ -1513,6 +1649,50 @@ mod tests {
                 store.gc(90).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn existing_ledger_lock_probe_never_creates_or_rewrites_state() {
+        let path = temp_ledger_path("doctor_lock");
+        let store = LedgerStore::new(&path);
+        let sidecar = ledger_sidecar(&path, ".lock");
+        assert_eq!(store.try_existing_lock().unwrap(), None);
+        assert!(!path.exists());
+        assert!(!sidecar.exists());
+
+        fs::write(&sidecar, b"existing marker").unwrap();
+        let (_, held) = store.lock().unwrap();
+        assert_eq!(store.try_existing_lock().unwrap(), Some(false));
+        drop(held);
+        assert_eq!(store.try_existing_lock().unwrap(), Some(true));
+        assert!(!path.exists());
+        assert_eq!(fs::read(&sidecar).unwrap(), b"existing marker");
+
+        let alias = ledger_sidecar(&path, ".linked-lock");
+        fs::hard_link(&sidecar, &alias).unwrap();
+        assert!(store.try_existing_lock().is_err());
+        assert_eq!(fs::read(&alias).unwrap(), b"existing marker");
+        fs::remove_file(alias).unwrap();
+        fs::remove_file(&sidecar).unwrap();
+
+        #[cfg(unix)]
+        {
+            let target = ledger_sidecar(&path, ".unrelated");
+            fs::write(&target, b"unchanged").unwrap();
+            std::os::unix::fs::symlink(&target, &sidecar).unwrap();
+            assert!(store.try_existing_lock().is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"unchanged");
+            fs::remove_file(&sidecar).unwrap();
+            fs::remove_file(target).unwrap();
+        }
+
+        fs::create_dir(&sidecar).unwrap();
+        assert_eq!(
+            store.try_existing_lock().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(sidecar.is_dir());
+        fs::remove_dir(sidecar).unwrap();
     }
 
     #[test]

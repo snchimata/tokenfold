@@ -189,6 +189,16 @@ impl NativeSdkClient {
         self.0.stats_json().map_err(|_| error("InternalError"))
     }
 
+    #[napi(js_name = "doctorJson")]
+    pub fn doctor_json(&self, facts: String) -> AsyncTask<SdkClientTask> {
+        AsyncTask::new(SdkClientTask(
+            Arc::clone(&self.0),
+            facts,
+            |client, facts, _| tokenfold_adapters::checks::sdk_json(client, facts),
+            None,
+        ))
+    }
+
     #[napi]
     pub fn close(&self) {
         self.0.close();

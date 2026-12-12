@@ -17,6 +17,30 @@ from tokenfold.lowlevel import detect
 
 
 class TestSdkFacade(unittest.TestCase):
+    def test_doctor_reports_private_local_checks_and_the_live_off_switch(self):
+        with TemporaryDirectory() as root:
+            data = Path(root) / "private-data-root-is-a-file"
+            data.write_bytes(b"unchanged")
+            with patch.dict(os.environ, {"TOKENFOLD_DATA_DIR": str(data), "TOKENFOLD_SDK_OFF": "1"}):
+                report = tokenfold.doctor()
+                self.assertEqual(report["checks"]["data_dir"], {"status": "failed", "reason": "not_directory"})
+                self.assertTrue(report["sdk_off"])
+                self.assertEqual(report["runtime"]["name"], "python")
+                self.assertTrue(report["runtime"]["version"])
+                self.assertTrue(report["native_version"])
+                for key in ("proxy", "tls", "agent"):
+                    self.assertEqual(report["checks"][key], {"status": "not_run", "reason": "cli_only"})
+                self.assertNotIn(data.name, json.dumps(report))
+                with patch.dict(os.environ, {"TOKENFOLD_SDK_OFF": "0"}):
+                    self.assertFalse(tokenfold.doctor()["sdk_off"])
+                    with Tokenfold(store=True, data_dir=root) as tf:
+                        local = tf.doctor()
+                        self.assertFalse(local["sdk_off"])
+                        self.assertEqual(local["checks"]["data_dir"], {"status": "ok"})
+                        self.assertEqual(local["checks"]["store"], {"status": "not_run", "reason": "not_created"})
+            self.assertEqual(list(Path(root).iterdir()), [data])
+            self.assertEqual(data.read_bytes(), b"unchanged")
+
     def test_explicit_provider_restore_expands_line_blocks_without_retrieval(self):
         repeated = "".join(f"Dispatch {i} reconciled the latest inventory manifest.\r\n" for i in range(24))
         protocol = "openai_chat"

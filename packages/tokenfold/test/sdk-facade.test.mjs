@@ -12,6 +12,46 @@ import * as sdk from '../dist/sdk.js';
 import { native } from '../dist/native.js';
 import { InputError, Tokenfold, UnavailableError, prepare } from '../dist/sdk.js';
 
+test('doctor asynchronously reports private local checks and the live off switch', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tokenfold-doctor-'));
+  const data = join(dir, 'private-data-root-is-a-file');
+  writeFileSync(data, 'unchanged');
+  const original = { TOKENFOLD_DATA_DIR: process.env.TOKENFOLD_DATA_DIR, TOKENFOLD_SDK_OFF: process.env.TOKENFOLD_SDK_OFF };
+  try {
+    process.env.TOKENFOLD_DATA_DIR = data;
+    process.env.TOKENFOLD_SDK_OFF = '1';
+    const pending = root.doctor();
+    assert.ok(pending instanceof Promise);
+    const report = await pending;
+    assert.deepEqual(report.checks.data_dir, { status: 'failed', reason: 'not_directory' });
+    assert.equal(report.sdk_off, true);
+    assert.equal(report.runtime.name, 'node');
+    assert.ok(report.runtime.version);
+    assert.ok(report.native_version);
+    for (const key of ['proxy', 'tls', 'agent']) {
+      assert.deepEqual(report.checks[key], { status: 'not_run', reason: 'cli_only' });
+    }
+    assert.ok(!JSON.stringify(report).includes('private-data-root-is-a-file'));
+    process.env.TOKENFOLD_SDK_OFF = '0';
+    assert.equal((await root.doctor()).sdk_off, false);
+    const tf = new root.Tokenfold({ store: true, dataDir: dir });
+    try {
+      const local = await tf.doctor();
+      assert.equal(local.sdk_off, false);
+      assert.deepEqual(local.checks.data_dir, { status: 'ok' });
+      assert.deepEqual(local.checks.store, { status: 'not_run', reason: 'not_created' });
+    } finally { tf.close(); }
+    assert.deepEqual(readdirSync(dir), ['private-data-root-is-a-file']);
+    assert.equal(readFileSync(data, 'utf8'), 'unchanged');
+  } finally {
+    for (const [key, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('public Chat tool text-part arrays patch only eligible text', async () => {
   const tf = new root.Tokenfold({ policy: { deadlineMs: 3000 } });
   const options = { protocol: 'openai_chat' };

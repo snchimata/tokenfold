@@ -659,6 +659,11 @@ impl SdkClient {
             .map_err(|_| InternalError::new_err("native stats failed"))
     }
 
+    fn doctor_json(&self, py: Python<'_>, facts: String) -> PyResult<String> {
+        py.detach(|| tokenfold_adapters::checks::sdk_json(&self.0, &facts))
+            .map_err(|_| InternalError::new_err("native doctor failed"))
+    }
+
     fn close(&self) {
         self.0.close();
     }

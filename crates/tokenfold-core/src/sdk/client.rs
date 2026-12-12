@@ -319,6 +319,11 @@ impl SdkClient {
         self.closed.store(true, Ordering::Release);
     }
 
+    #[doc(hidden)]
+    pub fn doctor_store(&self) -> Option<&crate::retrieval_store::RetrievalStore> {
+        self.store.as_ref().map(|(_, store)| store.as_ref())
+    }
+
     pub fn prepare_json(&self, wire: &str) -> serde_json::Result<String> {
         self.prepare_json_until(wire, None)
     }
