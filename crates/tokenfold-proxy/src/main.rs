@@ -26,7 +26,7 @@ use tokenfold_core::config::proxy::{
 };
 use tokenfold_core::config::{AnalyticsSettings, CompressorControls, RetrievalRetention};
 use tokenfold_core::proxy_registry::{
-    LAUNCH_CODEX_API_ENV, ProxyIdentity, ProxyRegistration, ProxyRun,
+    LAUNCH_CODEX_API_ENV, LAUNCH_REUSE_CONTRACT, ProxyIdentity, ProxyRegistration, ProxyRun,
 };
 use tokenfold_core::retrieval_store::RetrievalStore;
 
@@ -195,7 +195,7 @@ fn main() {
     }
     let workers = cli.worker_count();
     let queue_capacity = cli.effective_queue_capacity();
-    let default_body_limit = cli.uses_default_body_limit();
+    let default_forwarding_limits = cli.uses_default_forwarding_limits();
     let default_upstream_transport = cli.uses_default_upstream_transport();
     let session_ttl = Duration::from_secs(cli.observation_session_ttl_secs);
     let sessions = match cli.observation_ledger_path {
@@ -286,9 +286,10 @@ fn main() {
         && !ambient_egress
         && cli.cache_mode == "stable"
         && cli.fidelity == "lossless"
-        && default_body_limit
+        && default_forwarding_limits
         && default_upstream_transport
         && (default_uses_tls || direct_loopback);
+    identity.reuse_contract = identity.reusable.then_some(LAUNCH_REUSE_CONTRACT);
     let tool_policy = host_policy.tool_policy().unwrap_or_else(|error| {
         eprintln!("error: {error}");
         std::process::exit(error.exit_code());

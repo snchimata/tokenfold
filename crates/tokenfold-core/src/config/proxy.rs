@@ -216,6 +216,11 @@ impl ProxyArgs {
         self.max_body_bytes == DEFAULT_MAX_BODY_BYTES
     }
 
+    /// Reuse must also preserve the cap that decides whether a body is inspected and redacted.
+    pub fn uses_default_forwarding_limits(&self) -> bool {
+        self.uses_default_body_limit() && self.max_compress_bytes == DEFAULT_MAX_COMPRESS_BYTES
+    }
+
     pub fn worker_count(&self) -> usize {
         self.workers.map(usize::from).unwrap_or_else(|| {
             std::thread::available_parallelism()

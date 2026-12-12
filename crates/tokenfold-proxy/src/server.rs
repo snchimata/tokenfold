@@ -454,6 +454,9 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
                 "upstream_sha256": config.identity.upstream_sha256, "registered": config.identity.registered,
                 "reusable": config.identity.reusable
             });
+            if let Some(contract) = config.identity.reuse_contract {
+                health["reuse_contract"] = json!(contract);
+            }
             if config.identity.uncompressed_client_usage {
                 health["uncompressed_client_usage"] = json!(true);
             }

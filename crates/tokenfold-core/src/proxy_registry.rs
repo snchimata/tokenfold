@@ -13,6 +13,9 @@ use crate::{Preset, paths};
 /// Maximum size of local registry records and identity responses.
 pub const MAX_RECORD_BYTES: u64 = 4096;
 
+/// Revision of the eligibility checks used by both launcher and publisher.
+pub const LAUNCH_REUSE_CONTRACT: u8 = 1;
+
 /// Internal marker for an owned proxy restricted to the launcher's Codex bearer.
 pub const LAUNCH_CODEX_API_ENV: &str = "TOKENFOLD_LAUNCH_CODEX_API";
 
@@ -28,6 +31,9 @@ pub struct ProxyIdentity {
     /// Old records and parent-owned or otherwise incompatible proxies cannot be borrowed.
     #[serde(default)]
     pub reusable: bool,
+    /// Missing on proxies that cannot attest the current reuse checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reuse_contract: Option<u8>,
     /// A launcher must not borrow a proxy with different client compaction accounting.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub uncompressed_client_usage: bool,
@@ -53,6 +59,7 @@ impl ProxyIdentity {
             upstream_sha256,
             registered,
             reusable: false,
+            reuse_contract: None,
             uncompressed_client_usage: false,
             codex_api_key_only: false,
         }

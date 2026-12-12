@@ -2358,6 +2358,7 @@ fn registers_the_actual_bound_proxy_and_client_usage_under_the_explicit_data_roo
     assert_eq!(record["service"], "tokenfold-proxy");
     assert_eq!(record["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(record["reusable"], true);
+    assert_eq!(record["reuse_contract"], 1);
     assert_eq!(record["uncompressed_client_usage"], true);
     assert_eq!(
         record["upstream_sha256"],
@@ -2376,6 +2377,7 @@ fn registers_the_actual_bound_proxy_and_client_usage_under_the_explicit_data_roo
         "instance_id",
         "upstream_sha256",
         "reusable",
+        "reuse_contract",
         "uncompressed_client_usage",
     ] {
         assert_eq!(health[key], record[key], "{key}");
@@ -2701,6 +2703,8 @@ fn custom_transport_or_lifetime_proxies_do_not_offer_launcher_reuse() {
         ["--retry-max-attempts", "1"],
         ["--max-body-bytes", "67108864"],
         ["--max-body-bytes", "134217728"],
+        ["--max-compress-bytes", "0"],
+        ["--max-compress-bytes", "524288"],
         ["--disable", "json_minify"],
         ["--compressors", "json_minify"],
         ["--http-proxy", "http://127.0.0.1:1"],
@@ -7691,6 +7695,37 @@ fn compression_size_cap_forwards_admitted_chunked_bytes_without_inspection() {
     drop(proxy);
     std::fs::remove_file(&ledger).unwrap();
     std::fs::remove_file(ledger.with_extension("db.lock")).unwrap();
+}
+
+#[test]
+fn compression_size_cap_zero_preserves_bytes_that_default_redacts() {
+    let (addr, captured) = spawn_echo_upstream_for(2);
+    let upstream = format!("http://{addr}");
+    let key = "sk-proj-synthetic_passthrough_never_a_key";
+    let input = serde_json::json!({
+        "model": "claude-sonnet-4-6",
+        "messages": [{"role": "user", "content": key}],
+    })
+    .to_string();
+
+    let send = |proxy: &ProxyProcess| {
+        ureq::post(proxy.url("/v1/messages"))
+            .header("Content-Type", "application/json")
+            .send(input.as_bytes())
+            .unwrap()
+    };
+    let default = ProxyProcess::start(&upstream, &[]);
+    assert_eq!(send(&default).status(), 200);
+    assert_eq!(
+        captured.lock().unwrap().as_slice(),
+        input.replace(key, "[REDACTED:api_key]").as_bytes()
+    );
+
+    let zero = ProxyProcess::start(&upstream, &["--max-compress-bytes", "0"]);
+    let response = send(&zero);
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["x-tokenfold-skip-reason"], "oversized");
+    assert_eq!(captured.lock().unwrap().as_slice(), input.as_bytes());
 }
 
 #[test]

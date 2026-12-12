@@ -575,7 +575,7 @@ fn launch_reuse_checks(
         "service": "tokenfold-proxy", "version": env!("CARGO_PKG_VERSION"),
         "preset": "balanced", "pid": std::process::id(), "instance_id": "independent-fixture",
         "upstream_sha256": tokenfold_core::retrieval_store::hex_sha256(b"https://api.anthropic.com"),
-        "registered": true, "reusable": true, "uncompressed_client_usage": true,
+        "registered": true, "reusable": true, "reuse_contract": 1, "uncompressed_client_usage": true,
     });
     let health = Arc::new(Mutex::new(identity.clone()));
     let stopping = Arc::new(AtomicBool::new(false));
@@ -625,6 +625,19 @@ fn launch_reuse_checks(
     if stateless_created {
         std::fs::remove_file(ended).unwrap();
     }
+    // An old process can have the same package version and matching live health.
+    let mut legacy = identity.clone();
+    legacy.as_object_mut().unwrap().remove("reuse_contract");
+    *health.lock().unwrap() = legacy.clone();
+    publish(&legacy);
+    let legacy_launch = run(env!("CARGO_PKG_VERSION"), 0, false, None);
+    let legacy_owned = ended.exists();
+    if legacy_owned {
+        std::fs::remove_file(ended).unwrap();
+    }
+    *health.lock().unwrap() = identity.clone();
+    publish(&identity);
+
     let config = data.join("custom-proxy.toml");
     let custom = [
         "[proxy]\nupstream_timeout_secs = 660",
@@ -634,6 +647,8 @@ fn launch_reuse_checks(
         "[proxy]\nretry_max_attempts = 1",
         "[proxy]\nmax_body_bytes = 67108864",
         "[proxy]\nmax_body_bytes = 134217728",
+        "[proxy]\nmax_compress_bytes = 0",
+        "[proxy]\nmax_compress_bytes = 524288",
         "[proxy]\ndisable = [\"json_minify\"]",
         "[proxy]\ncompressors = []",
         "[compression]\ndisabled = [\"json_minify\"]",
@@ -687,6 +702,9 @@ fn launch_reuse_checks(
     assert_eq!(fresh.status.code(), Some(47), "{fresh:?}");
     assert!(stateless_created);
     assert!(!String::from_utf8_lossy(&fresh.stdout).contains(&expected));
+    assert_eq!(legacy_launch.status.code(), Some(47), "{legacy_launch:?}");
+    assert!(legacy_owned, "borrowed a proxy with no reuse contract");
+    assert!(!String::from_utf8_lossy(&legacy_launch.stdout).contains(&expected));
     for (setting, output, owned) in custom {
         assert_eq!(output.status.code(), Some(47), "{setting}: {output:?}");
         assert!(

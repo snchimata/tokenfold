@@ -5,7 +5,7 @@ use std::time::Duration;
 use tokenfold_core::config::CompressorControls;
 use tokenfold_core::config::proxy::{ProxySource, proxy_preset, resolve_proxy_args};
 use tokenfold_core::proxy_registry::{
-    MAX_RECORD_BYTES, ProxyIdentity, read_held_run, registered_ports,
+    LAUNCH_REUSE_CONTRACT, MAX_RECORD_BYTES, ProxyIdentity, read_held_run, registered_ports,
 };
 use tokenfold_core::retrieval_store::hex_sha256;
 
@@ -29,7 +29,7 @@ pub(super) fn find(port: u16, upstream: &str, options: &[OsString]) -> Option<So
         || args.observe
         || args.http_proxy.is_some()
         || args.no_env_proxy
-        || !args.uses_default_body_limit()
+        || !args.uses_default_forwarding_limits()
         || !args.uses_default_upstream_transport()
         || ureq::Proxy::try_from_env().is_some_and(|proxy| ambient_proxy_applies(upstream, &proxy))
         || args.cache_mode != "stable"
@@ -69,6 +69,7 @@ pub(super) fn find(port: u16, upstream: &str, options: &[OsString]) -> Option<So
             let id = &run.identity;
             run.bind.ip() == Ipv4Addr::LOCALHOST
                 && id.reusable
+                && id.reuse_contract == Some(LAUNCH_REUSE_CONTRACT)
                 && id.service == "tokenfold-proxy"
                 && id.version == env!("CARGO_PKG_VERSION")
                 && id.preset == preset

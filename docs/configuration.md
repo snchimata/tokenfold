@@ -468,6 +468,10 @@ not opt into experimental or pruning behavior. A disable always wins, and
 `compressors = []` in config or MCP runs no optional compressor.
 Effective compressor restrictions disable automatic launcher reuse, so a launch
 cannot silently inherit different controls from an existing proxy.
+New launchers require the current reuse contract revision in both the proxy's run
+record and `/health`, even when the package versions match. Older launchers retain
+their previous behavior. Update both binaries and restart the proxy to use the
+new check.
 
 Known IDs: `json_minify`, `json_field_fold`, `json_value_dict`,
 `schema_compaction`, `log_field_fold`, `log_compaction`, `diff_compaction`, and
