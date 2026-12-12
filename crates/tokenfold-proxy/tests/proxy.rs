@@ -2344,6 +2344,8 @@ fn registers_the_actual_bound_proxy_and_client_usage_under_the_explicit_data_roo
             "memory",
             "--client-usage",
             "uncompressed",
+            "--upstream-timeout-secs",
+            "660",
         ],
         &[
             ("TOKENFOLD_DATA_DIR", root.to_str().unwrap()),
