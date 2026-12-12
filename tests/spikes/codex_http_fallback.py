@@ -97,6 +97,15 @@ def run_interactive(command, cwd, env, answer, interrupt=False):
         process.close(force=True)
 
 
+def assert_exec_http_fallback(stderr, endpoint):
+    # An early refusal need not reach the proxy worker's access log.
+    websocket = f"ws://{endpoint.removeprefix('http://')}/v1/responses"
+    expected = f"failed to connect to websocket: HTTP error: 426 Upgrade Required, url: {websocket}"
+    assert any(line.rstrip().endswith(expected) for line in stderr.splitlines()), (
+        f"Codex did not observe a local 426 at {websocket}: {stderr[-2500:]}"
+    )
+
+
 def probe(codex, tokenfold, launcher=False, interactive=False):
     prompts = ["review", PROMPTS[1]] if launcher else PROMPTS
     events = []
@@ -237,16 +246,22 @@ def probe(codex, tokenfold, launcher=False, interactive=False):
                         except subprocess.TimeoutExpired as error:
                             raise AssertionError(f"Codex probe timed out: {events}, {error.stdout!r}, {error.stderr!r}") from None
                     if launcher:
-                        assert "GET /v1/responses -> 426 " in result.stderr, result.stderr
                         bound = re.search(r"tokenfold-proxy listening on 127\.0\.0\.1:(\d+)", result.stderr)
                         assert bound, result.stderr
+                        if interactive:
+                            assert "GET /v1/responses -> 426 " in result.stderr, result.stderr
+                        else:
+                            assert_exec_http_fallback(result.stderr, f"http://127.0.0.1:{bound[1]}")
                         with socket.socket() as check:
                             check.settimeout(1)
                             assert check.connect_ex(("127.0.0.1", int(bound[1]))) != 0, "owned proxy outlived launcher"
                         assert not (Path(temp) / "tokenfold/run").exists(), "stateless launcher wrote a run registry"
                     elif tokenfold:
-                        proxy_log.seek(0)
-                        assert any(line.startswith("GET /v1/responses -> 426 ") for line in proxy_log), "Codex did not negotiate a local 426"
+                        if interactive:
+                            proxy_log.seek(0)
+                            assert any(line.startswith("GET /v1/responses -> 426 ") for line in proxy_log), "Codex did not negotiate a local 426"
+                        else:
+                            assert_exec_http_fallback(result.stderr, endpoint)
                 assert result.returncode == 0, f"exit {result.returncode}: {result.stdout[-2500:]}\n{result.stderr[-2500:]}\n{events}"
                 assert ANSWER in result.stdout, result.stdout[-2500:]
                 assert tuple(range(i + 1)) in received_prompts[before_prompts:], received_prompts
