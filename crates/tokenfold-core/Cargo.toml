@@ -28,6 +28,7 @@ proptest = { workspace = true }
 [features]
 default = ["tiktoken"]
 tiktoken = ["dep:tiktoken-rs"]
+compact-tokenizers = ["tiktoken"]
 hf-tokenizer = ["dep:tokenizers"]
 proxy-config = ["dep:clap"]
 

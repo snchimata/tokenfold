@@ -6,6 +6,8 @@ use crate::input::InputFormat;
 use crate::models::{ModelSpec, ModelTokenizer};
 use crate::report::EstimatorInfo;
 
+#[cfg(feature = "compact-tokenizers")]
+mod compact_bpe;
 #[cfg(feature = "hf-tokenizer")]
 mod huggingface;
 #[cfg(any(feature = "tiktoken", feature = "hf-tokenizer"))]
@@ -348,12 +350,18 @@ pub struct TiktokenEstimator {
 #[cfg(feature = "tiktoken")]
 impl TiktokenEstimator {
     pub fn o200k_base() -> Result<Self, crate::errors::TokenFoldError> {
+        #[cfg(feature = "compact-tokenizers")]
+        let bpe = compact_bpe::o200k_base()?;
+        #[cfg(not(feature = "compact-tokenizers"))]
         let bpe = tiktoken_rs::o200k_base()
             .map_err(|e| crate::errors::TokenFoldError::EstimatorError(e.to_string()))?;
         Ok(Self::with_bpe("o200k_base", bpe))
     }
 
     pub fn cl100k_base() -> Result<Self, crate::errors::TokenFoldError> {
+        #[cfg(feature = "compact-tokenizers")]
+        let bpe = compact_bpe::cl100k_base()?;
+        #[cfg(not(feature = "compact-tokenizers"))]
         let bpe = tiktoken_rs::cl100k_base()
             .map_err(|e| crate::errors::TokenFoldError::EstimatorError(e.to_string()))?;
         Ok(Self::with_bpe("cl100k_base", bpe))
