@@ -1,14 +1,32 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { createHash } from 'node:crypto';
+import { closeSync, constants, copyFileSync, fstatSync, mkdtempSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync, renameSync, rmSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 
 const root=resolve(import.meta.dirname,'../../..');
 const facade=join(root,'packages/tokenfold');
 const version=JSON.parse(readFileSync(join(facade,'package.json'))).version;
+
+// Optional locally supplied official npm tarball. Never resolve its version from a registry.
+function officialOpenAIArtifact(path) {
+  if (path === undefined) return undefined;
+  assert.ok(isAbsolute(path), 'TOKENFOLD_TEST_OPENAI_TARBALL must be an absolute path');
+  const file=openSync(path,constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const stat=fstatSync(file);
+    assert.ok(stat.isFile() && stat.size===3_879_633, 'expected the pinned openai@7.74.0 tarball');
+    const bytes=Buffer.alloc(stat.size);
+    assert.equal(readSync(file,bytes,0,bytes.length,0),bytes.length,'incomplete OpenAI tarball');
+    assert.equal(createHash('sha512').update(bytes).digest('base64'),
+      'oXCaHYpjeG8YjWS6IwO885iX3895x+b7Dfbo2McTyuhMVjPJVvhy8ptjk3jlVYjRE8Pw6Z19UoDhtLfimzrQww==',
+      'openai@7.74.0 tarball integrity mismatch');
+    return bytes;
+  } finally { closeSync(file); }
+}
 test('native manifests are synchronized, select the correct Linux libc and never compile on install',()=>{
   const pkg=JSON.parse(readFileSync(join(facade,'package.json')));
   for(const platform of ['darwin-x64','darwin-arm64','linux-x64','linux-arm64','linux-x64-musl','linux-arm64-musl','win32-x64']){
@@ -26,6 +44,7 @@ test('native manifests are synchronized, select the correct Linux libc and never
   assert.equal(pkg.scripts.install,undefined);assert.equal(pkg.scripts.postinstall,undefined);
 });
 test('fresh packed install outside checkout: public SDK, CLI launcher, missing addon and installed types', {timeout:120000},()=>{
+  const openai=officialOpenAIArtifact(process.env.TOKENFOLD_TEST_OPENAI_TARBALL);
   const temp=mkdtempSync(join(tmpdir(),'tokenfold-native-install-'));
   try {
     const npm=process.env.npm_execpath ?? join(dirname(process.execPath),'node_modules/npm/bin/npm-cli.js');
@@ -43,7 +62,27 @@ test('fresh packed install outside checkout: public SDK, CLI launcher, missing a
     assert.ok(sdkPack.files.some(f=>f.path==='dist/index.d.ts'));
     const install=join(temp,'installed');mkdirSync(install);
     writeFileSync(join(install,'package.json'),JSON.stringify({private:true,type:'module'}));
-    call(['install','--offline','--no-audit','--no-fund','--omit=optional',join(temp,nativePack.filename),join(temp,sdkPack.filename)],install);
+    const archives=[join(temp,nativePack.filename),join(temp,sdkPack.filename)];
+    if (openai) {
+      const tarball=join(temp,'openai-7.74.0.tgz');
+      writeFileSync(tarball,openai,{flag:'wx'});
+      archives.push(tarball);
+    }
+    call(['install','--offline','--no-audit','--no-fund','--omit=optional',...(openai ? ['--ignore-scripts'] : []),...archives],install);
+    if (openai) {
+      const named='sdk-wrap-openai.official.mjs';
+      copyFileSync(join(facade,'test',named),join(install,named));
+      const env={PATH:'',HOME:install,USERPROFILE:install,TMPDIR:install,TEMP:install,TMP:install,
+        TOKENFOLD_DATA_DIR:join(install,'data'),TOKENFOLD_CONFIG_DIR:join(install,'config'),TOKENFOLD_SDK_OFF:'0'};
+      if (process.env.SystemRoot) env.SystemRoot=process.env.SystemRoot;
+      const output=execFileSync(process.execPath,['--test-reporter=tap','--permission',`--allow-fs-read=${install}`,'--allow-addons',named],{
+        cwd:install,env,encoding:'utf8',timeout:15_000,
+      });
+      assert.match(output,/^# tests 7$/m);
+      assert.match(output,/^# pass 7$/m);
+      assert.match(output,/^# fail 0$/m);
+      console.log('installed official openai@7.74.0: 7 injected transport cases passed');
+    }
     const script=join(install,'smoke.mjs');
     writeFileSync(join(install,'tokenfold.toml'),'[compression]\nformat = "text"\n');
     const runtimeURL=pathToFileURL(join(facade,'test/runtime-fixture.mjs')).href;

@@ -64,6 +64,14 @@ for selection and selection plus one pinned exact count of the concatenated
 kept text. The limits are under 1 ms and 2 ms, respectively. This checks the
 planner and its count pass, not the full provider request or held-out QA.
 
+To test the packed Node SDK against the official OpenAI client without live
+calls, set `TOKENFOLD_TEST_OPENAI_TARBALL` to the absolute path of the pinned
+[OpenAI 7.74.0 npm archive](https://registry.npmjs.org/openai/-/openai-7.74.0.tgz),
+then run the usual `npm test` from `packages/tokenfold` with the native artifacts
+already built. The optional test checks archive integrity before installing it
+offline and supplies a fake transport. No API key is needed. The default suite
+does not need or fetch this archive.
+
 ## Cutting a release
 
 Release commits go through a PR like everything else.
