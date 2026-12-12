@@ -14,10 +14,11 @@ does not publish a wheel, npm package, or provider integration.
 | `tokenfold/cli` | Run the installed `tokenfold` executable; the JS subpath is gone |
 
 Node uses camelCase, for example `prepareRequest`, `targetTokens`, and
-`requireTarget`. Core functions do not send requests. In Beta 1, Python can wrap
-covered OpenAI or Anthropic clients; Node callers use `prepareRequest` before
-sending the returned request. Node wrapping and other integrations are later
-milestones.
+`requireTarget`. Core functions do not send requests. Python supports wrappers
+for covered OpenAI and Anthropic clients. This branch also includes Node
+wrappers for OpenAI and Anthropic; their covered methods are listed below.
+For other surfaces, call `prepareRequest` explicitly before sending the
+returned request.
 
 Regular SDK calls and client constructors do not read a config file. Use
 `Tokenfold.from_config()` in Python or `Tokenfold.fromConfig()` in Node to opt
@@ -196,8 +197,32 @@ expired deadlines and calls made with `TOKENFOLD_SDK_OFF=1`. The projection
 limit does not bound the size or enumeration time of the caller's whole object.
 Other helpers (including parsing and convenience
 stream helpers) are not rewritten. The wrapper only supports lossless JSON,
-not target fitting, counter or receipt hooks, or Gemini and Anthropic clients;
-use `prepareRequest` for those other preparation paths.
+not target fitting or counter or receipt hooks. Use `prepareRequest` for
+explicit preparation.
+
+### Wrap an Anthropic client in Node.js
+
+```js
+import Anthropic from '@anthropic-ai/sdk';
+import { wrap } from 'tokenfold';
+
+const client = wrap(new Anthropic());
+```
+
+Use the original `messages.create` API with or without `stream: true`, or
+`messages.stream` for the provider's stream helper. The wrapper returns
+Anthropic's own promise or stream handle unchanged. Configure authentication,
+transport, and retries on the original client. Beta, parse, batch, and
+token-counting helpers are not wrapped.
+
+Only eligible linked tool results in the final user message can change. Prior
+messages, signed thinking, opaque content, IDs and unrelated fields are
+left untouched. The wrapper forwards the original request unchanged if the
+latest user turn includes a cache marker or the request has top-level automatic
+cache control. If you've already sent the final user message, set
+`policy: { frozenPrefixMessages: n }` to include it in the protected prefix.
+The same size, shape and lossless-only limits apply as for OpenAI. Choose
+`protocol: 'anthropic_messages'` to select this wrapper explicitly.
 
 ### Prepare explicit Gemini requests
 

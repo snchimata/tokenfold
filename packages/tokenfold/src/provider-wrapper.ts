@@ -1,8 +1,8 @@
 import { types } from 'node:util';
 
-export type OpenAIProtocol = 'openai_chat' | 'openai_responses';
+export type WrapperProtocol = 'openai_chat' | 'openai_responses' | 'anthropic_messages';
 type Patch = { path: string; text: string };
-type Plan = (protocol: OpenAIProtocol, request: string) => readonly Patch[];
+type Plan = (protocol: WrapperProtocol, request: string) => readonly Patch[];
 const INLINE_BYTES = 32 * 1024;
 const MAX_ARRAY_ITEMS = 1024;
 const MAX_OBJECT_SLOTS = 256;
@@ -26,7 +26,7 @@ function field(object: object, key: string): unknown {
 }
 
 /** Only send selector fields and eligible tool text across the native boundary. */
-function project(body: object, protocol: OpenAIProtocol) {
+function project(body: object, protocol: WrapperProtocol) {
   let left = INLINE_BYTES;
   const spend = (n: number) => { left -= n; if (left < 0) throw Error(); };
   const text = new Map<string, string>();
@@ -39,13 +39,13 @@ function project(body: object, protocol: OpenAIProtocol) {
     spend(keys.length * 2);
     return Object.fromEntries(keys.map(key => [key, scalar(field(value, key))]));
   };
-  const list = (value: unknown, path: string, map: (item: object, path: string) => object) => {
+  const list = (value: unknown, path: string, map: (item: object, path: string, index: number) => object) => {
     if (!array(value) || value.length > MAX_ARRAY_ITEMS) throw Error();
     spend(value.length * 2);
     return Array.from({ length: value.length }, (_, index) => {
       const item = field(value, String(index));
       if (!plain(item)) throw Error();
-      return map(item, `${path}/${index}`);
+      return map(item, `${path}/${index}`, index);
     });
   };
   const leaf = (value: unknown, path: string) => {
@@ -69,7 +69,45 @@ function project(body: object, protocol: OpenAIProtocol) {
       conversation: plain(conversation) ? fields(conversation, 'id') : scalar(conversation),
     }),
   };
-  const skeleton = protocol === 'openai_chat' ? {
+  const anthropic = () => {
+    // Automatic cache placement (or an opaque marker) may freeze the latest tool result.
+    if (Object.hasOwn(body, 'cache_control')) throw Error();
+    const messages = field(body, 'messages');
+    if (!array(messages)) throw Error();
+    const latest = messages.length - 1;
+    return list(messages, '/messages', (message, path, index) => {
+      const shape = fields(message, 'role');
+      const assistant = index === latest - 1 && shape.role === 'assistant';
+      const user = index === latest && shape.role === 'user';
+      if (!assistant && !user) return shape;
+      if (user && Object.hasOwn(message, 'cache_control')) throw Error();
+      const content = field(message, 'content');
+      if (!array(content)) return shape;
+      const guard = (block: object) => {
+        if (Object.hasOwn(block, 'cache_control') || Object.hasOwn(block, 'signature')) throw Error();
+      };
+      return { ...shape, content: list(content, `${path}/content`, (block, prefix) => {
+        if (user) guard(block);
+        const { type } = fields(block, 'type');
+        if (assistant && type === 'tool_use') return { type, ...fields(block, 'id', 'name') };
+        if (!user || type !== 'tool_result') return { type };
+        const error = field(block, 'is_error');
+        if (error !== undefined && error !== false) throw Error();
+        const value = field(block, 'content');
+        const resultPath = `${prefix}/content`;
+        return {
+          type, ...fields(block, 'tool_use_id'), is_error: error,
+          content: typeof value === 'string' ? leaf(value, resultPath) : list(value, resultPath, (part, slot) => {
+            guard(part);
+            const { type } = fields(part, 'type');
+            return type === 'text' ? { type, text: leaf(field(part, 'text'), `${slot}/text`) } : { type };
+          }),
+        };
+      }) };
+    });
+  };
+  const skeleton = protocol === 'anthropic_messages' ? { ...head, messages: anthropic() } :
+    protocol === 'openai_chat' ? {
     ...head,
     messages: list(field(body, 'messages'), '/messages', (item, path) => {
       const shape = fields(item, 'role', 'tool_call_id');
@@ -176,33 +214,44 @@ function overlay<T extends object>(target: T, entries: Record<string, unknown>):
   } });
 }
 
-/** Returns undefined for non-OpenAI shapes; does not patch the caller's client. */
-export function openAIWrapper<T extends object>(client: T, plan: Plan, only?: OpenAIProtocol): T | undefined {
+/** Returns undefined for unsupported client shapes; does not patch the caller's client. */
+export function providerWrapper<T extends object>(client: T, plan: Plan, only?: WrapperProtocol): T | undefined {
   if (!object(client)) return;
-  function intercept(resource: unknown, protocol: OpenAIProtocol) {
+  function intercept(resource: unknown, protocol: WrapperProtocol, methods: readonly string[] = ['create']) {
     if (!object(resource)) return;
-    const method = methodSlot(resource, 'create');
-    if (typeof method !== 'function') return;
-    return overlay(resource, { create: function (...args: unknown[]) {
-      if (process.env.TOKENFOLD_SDK_OFF !== '1' && args.length <= 2 && plain(args[0]) &&
-          !Object.hasOwn(Object.prototype, 'toJSON') && !Object.hasOwn(Array.prototype, 'toJSON')) {
-        try {
-          const options = args[1];
-          if (options === undefined || (plain(options) && !Object.hasOwn(options, 'body'))) {
-            const signal = plain(options) ? field(options, 'signal') : undefined;
-            if (signal === undefined || !signalAborted.call(signal)) {
-              const { request, text } = project(args[0], protocol);
-              if (text.size) {
-                checkCopyWidths(args[0], text.keys());
-                args[0] = apply(args[0], plan(protocol, request), text);
+    const entries: Record<string, unknown> = {};
+    for (const name of methods) {
+      const method = methodSlot(resource, name);
+      if (typeof method !== 'function') {
+        if (name === 'create') return;
+        continue;
+      }
+      entries[name] = function (...args: unknown[]) {
+        if (process.env.TOKENFOLD_SDK_OFF !== '1' && args.length <= 2 && plain(args[0]) &&
+            !Object.hasOwn(Object.prototype, 'toJSON') && !Object.hasOwn(Array.prototype, 'toJSON')) {
+          try {
+            const options = args[1];
+            if (options === undefined || (plain(options) && !Object.hasOwn(options, 'body'))) {
+              const signal = plain(options) ? field(options, 'signal') : undefined;
+              if (signal === undefined || !signalAborted.call(signal)) {
+                const { request, text } = project(args[0], protocol);
+                if (text.size) {
+                  checkCopyWidths(args[0], text.keys());
+                  args[0] = apply(args[0], plan(protocol, request), text);
+                }
               }
             }
-          }
-        } catch { /* If projection or preparation is unavailable, forward the original call. */ }
-      }
-      // Never await the provider or replace its APIPromise / stream with a standard Promise.
-      return Reflect.apply(method, resource, args);
-    } });
+          } catch { /* If projection or preparation is unavailable, forward the original call. */ }
+        }
+        // Never await the provider or replace its APIPromise / stream with a standard Promise.
+        return Reflect.apply(method, resource, args);
+      };
+    }
+    return overlay(resource, entries);
+  }
+  if (only === 'anthropic_messages') {
+    const messages = intercept(methodSlot(client, 'messages'), only, ['create', 'stream']);
+    return messages && overlay(client, { messages });
   }
   const entries: Record<string, unknown> = {};
   if (only !== 'openai_responses') {
@@ -214,5 +263,6 @@ export function openAIWrapper<T extends object>(client: T, plan: Plan, only?: Op
     const responses = intercept(methodSlot(client, 'responses'), 'openai_responses');
     if (responses) entries.responses = responses;
   }
-  return Object.keys(entries).length ? overlay(client, entries) : undefined;
+  if (Object.keys(entries).length) return overlay(client, entries);
+  return only === undefined ? providerWrapper(client, plan, 'anthropic_messages') : undefined;
 }

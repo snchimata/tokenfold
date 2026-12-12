@@ -9,6 +9,16 @@ const request = { model: 'gpt-4o', messages: [] as object[] };
 const provider: Promise<Decision<typeof request>> = prepareRequest(request, { protocol: 'openai_chat' });
 declare const openAI: { responses: { create(body: { model: string }): Promise<string> & { asResponse(): Promise<Response> } } };
 const nativeResponse: Promise<Response> = wrap(openAI).responses.create({ model: 'gpt-4o' }).asResponse();
+declare const anthropic: { messages: {
+  create(body: { stream: true }): Promise<AsyncIterable<string>> & { asResponse(): Promise<Response> };
+  create(body: { stream?: false }): Promise<{ id: string }> & { asResponse(): Promise<Response> };
+  stream(body: { model: string }): { finalMessage(): Promise<{ id: string }> };
+} };
+const wrappedAnthropic = wrap(anthropic, { protocol: 'anthropic_messages' });
+const anthropicStream: Promise<AsyncIterable<string>> = wrappedAnthropic.messages.create({ stream: true });
+const anthropicMessage: Promise<{ id: string }> = wrappedAnthropic.messages.create({});
+const anthropicFinal: Promise<{ id: string }> = wrappedAnthropic.messages.stream({ model: 'claude' }).finalMessage();
+void [anthropicStream, anthropicMessage, anthropicFinal];
 // @ts-expect-error Gemini wrappers are not exposed
 wrap(openAI, { protocol: 'gemini_generate' });
 const counter: CounterHook = async input => [input.payload.length, 'exact'];
