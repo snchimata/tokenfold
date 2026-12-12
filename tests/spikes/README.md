@@ -94,3 +94,32 @@ the `named-client-loopback` label before the next normal PR CI event. The job
 uses that run's CLI and proxy binaries, checksum-pinned native clients, and an
 isolated loopback network. It records offline launcher evidence only; it does
 not use provider credentials or publish anything.
+
+## Sealed Vertex HTTPS transport qualification
+
+Run manually on Linux or WSL 2 with unprivileged user/network namespaces,
+`ip`, `setpriv`, OpenSSL, and Python 3. Use the absolute native proxy path
+and its expected SHA-256 from the already-verified build or release manifest.
+The probe does not build or fetch the proxy.
+
+```sh
+proxy=/absolute/path/to/tokenfold-proxy
+sha256=REPLACE_WITH_VERIFIED_PROXY_SHA256
+parent_netns="$(readlink /proc/self/ns/net)"
+timeout 35s unshare -Urn -- sh -eu -c '
+  ip link set lo up
+  exec setpriv --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all -- \
+    python3 -B tests/spikes/vertex_https_loopback.py --parent-netns "$1" --proxy "$2" --sha256 "$3"
+' vertex-fixture "$parent_netns" "$proxy" "$sha256"
+```
+
+The probe refuses to open a listener outside a separate loopback-only
+namespace with no default route and no capabilities. It uses two inert POSTs
+against the same fictional Vertex resource, one selecting the configured
+route by name and one using its literal path prefix. A fixed local CONNECT
+receiver never resolves or dials the authority. Its temporary CA is trusted
+only by this proxy process. The receiver verifies TLS SNI and that the
+synthetic route credential appears inside TLS only; request and response
+bytes must match. No real Vertex region, external DNS, system trust changes,
+or provider calls are involved. This qualifies positive HTTP/TLS transport,
+not live IAM, streaming, rewrites, or route refusal.
