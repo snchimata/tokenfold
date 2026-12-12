@@ -286,6 +286,24 @@ Works out-of-the-box with any client or framework that accepts a custom base URL
 
 Starting with 0.7, GitHub Releases provide a checksummed `tokenfold-<target>.tar.gz`
 with both executables. Verify the archive against the release's `SHA256SUMS`.
+For a release with published archive attestations, use the installer from the same
+explicit tag: `bash ./install.sh v0.7.0` on Linux or macOS, or
+`& .\install.ps1 -Tag v0.7.0` on Windows x64 (replace the tag with your release).
+They require curl 8.4 or later and system tar, and verify the archive SHA-256
+before unpacking. If a supported GitHub CLI is
+installed, they also require its [archive attestation verification](https://cli.github.com/manual/gh_attestation_verify)
+to pass for that tag and release workflow; without `gh`, the warning means only
+the checksum was verified. A failed attestation is never ignored.
+
+The installers print the versioned directory containing both executables and do
+not edit `PATH`, shell profiles, or existing installs. Use trusted private install
+and temporary directories (`TMPDIR` on Unix, `TEMP` on Windows) with trusted
+ancestors. Installing identical bytes again is a no-op; a directory with different
+or unmanaged files is left alone. On Unix, installations of the same version
+are serialized by an empty lock directory. If interrupted, remove that directory
+only after confirming no installer is active. Do not edit the install root
+concurrently with installation.
+
 Python and Node packages are distributed through PyPI and npm; the native npm
 build artifacts are not duplicated on the GitHub release page. To install the
 proxy through npm, install the matching
