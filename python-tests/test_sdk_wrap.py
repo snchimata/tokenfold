@@ -76,6 +76,10 @@ class TestWrapperShapes(unittest.TestCase):
         with self.subTest("scalar"):
             self.assertIsNone(projection.scalar(value))
             self.assertEqual(seen, [])
+        with self.subTest("opaque tool text"):
+            self.assertIsNone(projection.text_parts(value, "text"))
+            self.assertTrue(projection.omitted_non_json)
+            self.assertEqual(seen, [])
         seen.clear()
         with self.subTest("sequence"):
             self.assertIsNone(projection.sequence(value, lambda item: item))
@@ -285,19 +289,23 @@ class TestProviderWrappers(unittest.TestCase):
             {"type": "text", "text": "cached", "prompt_cache_breakpoint": None},
             {"type": "input_audio", "text": "not text content", "input_audio": object()},
             {"type": "text", "text": False},
+            {"type": "text", "text": None},
         ):
             with self.subTest(part=part):
-                source = SyncChat()
+                source, receipts = SyncChat(), []
                 args = chat_args([{"type": "text", "text": ORIGINAL}, part])
                 with Tokenfold(policy={"deadline_ms": 3000}) as tf:
-                    sent = tf.wrap(source).chat.completions.create(**args)
+                    sent = tf.wrap(source, on_receipt=receipts.append).chat.completions.create(**args)
+                    self.assertNotIn("not_json", tf.stats().skips)
                 self.assertIs(sent["messages"], args["messages"])
                 self.assertEqual(len(source.sent), 1)
+                self.assertFalse(any("not_json" in item["message"] for item in receipts[0]["warnings"]))
 
     def test_non_json_tool_text_keeps_its_group_without_blocking_an_independent_group(self):
         opaque = 16_234_567_890_123_456_789
+        raw_bytes = b"private-opaque-wrapper-byte-fixture"
         entry = {"type": "text", "text": opaque}
-        args = chat_args([{"type": "text", "text": ORIGINAL}, entry])
+        args = chat_args([{"type": "text", "text": ORIGINAL}, entry, {"type": "text", "text": raw_bytes}])
         sibling = chat_args()
         sibling["messages"][1]["tool_calls"][0]["id"] = "two"
         sibling["messages"][2]["tool_call_id"] = "two"
@@ -316,21 +324,54 @@ class TestProviderWrappers(unittest.TestCase):
 
             tf._client = Spy()
             sent = tf.wrap(source, on_receipt=receipts.append).chat.completions.create(**args)
+            stats = tf.stats()
 
         self.assertEqual(len(source.sent), 1)
         self.assertIs(source.sent[0], sent)
         self.assertIs(sent["messages"][2], args["messages"][2])
         self.assertIs(sent["messages"][2]["content"][1], entry)
         self.assertIs(entry["text"], opaque)
+        self.assertIs(sent["messages"][2]["content"][2]["text"], raw_bytes)
         self.assertEqual(sent["messages"][5]["content"], PATCHED)
         self.assertEqual(args["messages"][5]["content"], ORIGINAL)
         wire, = wires
         projection = json.loads(json.loads(wire)["request"])
         self.assertIsNone(projection["messages"][2]["content"][1]["text"])
+        self.assertIsNone(projection["messages"][2]["content"][2]["text"])
         receipt, = receipts
-        self.assertNotIn(str(opaque), wire + json.dumps(receipt, default=dict))
+        diagnostics = wire + json.dumps(receipt, default=dict)
+        self.assertNotIn(str(opaque), diagnostics)
+        self.assertNotIn(raw_bytes.decode(), diagnostics)
         self.assertEqual(receipt["sdk_accounting"]["counter_id"], "tokenfold:wrapper-skeleton")
         self.assertEqual([unit["path"] for unit in receipt["units"]], ["/messages/5/content"])
+        self.assertEqual([item for item in receipt["warnings"] if "not_json" in item["message"]], [{
+            "code": "safety_downgrade", "severity": "info", "transform": None,
+            "message": "Omitted non-JSON tool text from the wrapper projection (not_json).",
+        }])
+        self.assertEqual((stats.calls, stats.changed, stats.skips.get("not_json")), (1, 1, 1))
+
+    def test_stats_does_not_attach_a_new_projection_skip_to_an_older_native_snapshot(self):
+        source = SyncChat()
+        with Tokenfold() as tf:
+            native = tf._client
+            wrapped = tf.wrap(source)
+
+            class Spy:
+                def __getattr__(self, name):
+                    return getattr(native, name)
+
+                def stats_json(self):
+                    snapshot = native.stats_json()
+                    if not source.sent:
+                        wrapped.chat.completions.create(**chat_args(2**60))
+                    return snapshot
+
+            tf._client = Spy()
+            first = tf.stats()
+            self.assertEqual(first.calls, 0)
+            self.assertNotIn("not_json", first.skips)
+            second = tf.stats()
+            self.assertEqual((second.calls, second.skips.get("not_json")), (1, 1))
 
     def test_chat_tool_part_mutation_during_native_preparation_discards_patch(self):
         for change in ({"prompt_cache_breakpoint": object()}, {"type": "input_audio"}):

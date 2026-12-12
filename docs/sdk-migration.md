@@ -50,6 +50,14 @@ check does not validate the provider's complete request schema.
 Node SDK JSON inputs must use plain arrays and records; Proxies and Array
 subclasses are rejected before their serialization hooks can run.
 
+Python wrappers keep unsupported non-JSON scalars and typed values, such as
+non-finite numbers or bytes, unchanged in provider tool results. When a local
+projection omits such a value, the receipt reports an informational warning and
+`stats().skips["not_json"]` counts the call once. This diagnostic does not inspect
+nested values inside plain lists or dictionaries supplied as text. Independent
+eligible tool groups can still be prepared; the warning does not verify
+provider linkage or count the opaque text.
+
 By default, SDK provider calls use the bundled model registry. Naming a model
 in the request does not load local overrides. The explicit SDK `model` option
 can still select a trusted profile from the configured `models.toml`.

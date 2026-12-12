@@ -187,6 +187,16 @@ _OPAQUE_PART_FIELDS = {
 _MAX_OPAQUE_SLOTS = 16
 
 
+def _opaque_tool_atom(value):
+    kind = type(value)
+    if kind is int:
+        return not -(2**53 - 1) <= value <= 2**53 - 1
+    if kind is float:
+        return not isfinite(value) or (value.is_integer() and abs(value) > 2**53 - 1)
+    # Never inspect typed values or mask an invalid member of a JSON container.
+    return value is not None and kind is not str and kind is not bool and kind is not list and kind is not dict
+
+
 def _opaque_tool_shape(body, protocol):
     # Only project known tool text slots; native validates every affected exchange.
     paths = []
@@ -194,18 +204,9 @@ def _opaque_tool_shape(body, protocol):
     def fields(value):
         return type(value) is dict and all(type(key) is str for key in value)
 
-    def opaque_atom(value):
-        kind = type(value)
-        if kind is int:
-            return abs(value) > 2**53 - 1
-        if kind is float:
-            return not isfinite(value) or (value.is_integer() and abs(value) > 2**53 - 1)
-        # Never inspect typed values or mask an invalid member of a JSON container.
-        return value is not None and kind is not str and kind is not bool and kind is not list and kind is not dict
-
     def opaque_part(parts, expected_kind="text"):
         if type(parts) is not list:
-            if not opaque_atom(parts):
+            if not _opaque_tool_atom(parts):
                 return None
             if len(paths) == _MAX_OPAQUE_SLOTS:
                 raise InputError("not_json", "too many opaque tool text slots")
@@ -214,7 +215,7 @@ def _opaque_tool_shape(body, protocol):
         for j, part in enumerate(parts):
             if not fields(part) or type(kind := part.get("type")) is not str or kind != expected_kind:
                 continue
-            if opaque_atom(part.get("text")):
+            if _opaque_tool_atom(part.get("text")):
                 if len(paths) + len(edits) == _MAX_OPAQUE_SLOTS:
                     raise InputError("not_json", "too many opaque tool text slots")
                 edits.append((j, {**part, "text": None}))
@@ -371,6 +372,7 @@ class Tokenfold:
                 raise UnavailableError("needs_store", "this operation needs a store") from None
             raise InputError("bad_option", "invalid SDK client options") from None
         self._wrap_skips: dict[str, int] = {}
+        self._wrap_bypass_calls = 0
         self._hook_errors = 0
         self._unwrapped_calls = 0
         self._unwrapped_entries: set[str] = set()
@@ -494,9 +496,10 @@ class Tokenfold:
             self._notify(hook, result["receipt"])
         return result
 
-    def _count_wrap_skip(self, reason: str) -> None:
+    def _count_wrap_skip(self, reason: str, *, bypass: bool = True) -> None:
         with self._wrap_lock:
             self._wrap_skips[reason] = self._wrap_skips.get(reason, 0) + 1
+            self._wrap_bypass_calls += bypass
 
     def _count_unwrapped(self, name: str) -> None:
         with self._wrap_lock:
@@ -510,13 +513,17 @@ class Tokenfold:
             pass  # Diagnostics must not prevent the provider call.
 
     def stats(self) -> Stats:
-        stats = _reply(self._client.stats_json())
+        # A projection skip follows the native call it describes.
         with self._wrap_lock:
-            stats["hook_errors"] = self._hook_errors
-            stats["unwrapped_calls"] = self._unwrapped_calls
-            stats["calls"] += sum(self._wrap_skips.values())
-            for reason, count in self._wrap_skips.items():
-                stats["skips"][reason] = stats["skips"].get(reason, 0) + count
+            hook_errors = self._hook_errors
+            unwrapped_calls = self._unwrapped_calls
+            bypass_calls = self._wrap_bypass_calls
+            wrap_skips = self._wrap_skips.copy()
+        stats = _reply(self._client.stats_json())
+        stats.update(hook_errors=hook_errors, unwrapped_calls=unwrapped_calls)
+        stats["calls"] += bypass_calls
+        for reason, count in wrap_skips.items():
+            stats["skips"][reason] = stats["skips"].get(reason, 0) + count
         return Stats(**stats)
 
     def close(self) -> None:

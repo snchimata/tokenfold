@@ -5,7 +5,7 @@ from functools import wraps
 from inspect import getattr_static, iscoroutinefunction, unwrap
 import json
 
-from ._sdk import InputError, _reply, _wire, retrieve_tool
+from ._sdk import InputError, _opaque_tool_atom, _reply, _wire, retrieve_tool
 
 
 _INLINE_BYTES = 32 * 1024
@@ -52,6 +52,7 @@ class _Projection:
     def __init__(self, cap, retrieve_schema=None):
         self.remaining = cap
         self.retrieve_schema = retrieve_schema
+        self.omitted_non_json = False
 
     def spend(self, size):
         if self.remaining is not None:
@@ -90,10 +91,12 @@ class _Projection:
         def text(value):
             # Keep the slot for selection, but never serialize non-text values.
             if type(value) is not str:
+                if not user and not self.omitted_non_json:
+                    self.omitted_non_json = _opaque_tool_atom(value)
                 return None
             return self.scalar(value[:4096] if user else value)
 
-        if type(value) is str:
+        if type(value) is not list and type(value) is not tuple:
             return text(value)
 
         def project(part):
@@ -261,7 +264,8 @@ def _method(method, protocol, options, native, skip, notify, template):
 
     def prepare(kwargs, cap):
         try:
-            baseline = _Projection(cap, retrieve_schema).request(protocol, kwargs)
+            projection = _Projection(cap, retrieve_schema)
+            baseline = projection.request(protocol, kwargs)
             source = _wire(baseline)
             if cap is not None and len(source.encode("utf-8")) > cap:
                 raise _InlineCap
@@ -276,7 +280,15 @@ def _method(method, protocol, options, native, skip, notify, template):
             # Native preparation can release the GIL; a sibling may no longer be eligible.
             if patches and _Projection(cap, retrieve_schema).request(protocol, kwargs) != baseline:
                 return kwargs, "preparation_failed"
-            return _apply(kwargs, baseline, patches, cap), reply["receipt"]
+            prepared = _apply(kwargs, baseline, patches, cap)
+            receipt = reply["receipt"]
+            if projection.omitted_non_json:
+                receipt["warnings"].append({
+                    "code": "safety_downgrade", "severity": "info", "transform": None,
+                    "message": "Omitted non-JSON tool text from the wrapper projection (not_json).",
+                })
+                skip("not_json", bypass=False)
+            return prepared, receipt
         except Exception:
             return kwargs, "preparation_failed"
 
