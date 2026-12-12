@@ -197,7 +197,20 @@ mod tests {
                     )
                     .unwrap();
                 } else {
-                    write!(socket, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{json}\r\n0\r\n\r\n", json.len()).unwrap();
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                        .unwrap();
+                    // The probe can reject the complete head before reading any chunks.
+                    let body = format!("{:x}\r\n{json}\r\n0\r\n\r\n", json.len());
+                    if let Err(error) = socket.write_all(body.as_bytes()) {
+                        assert!(
+                            matches!(
+                                error.kind(),
+                                ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+                            ),
+                            "{error}"
+                        );
+                    }
                 }
                 // Test the framing, not whether an immediate TCP close delivers it.
                 wait.recv_timeout(Duration::from_secs(2)).unwrap();
