@@ -1389,9 +1389,7 @@ fn prepare_provider_request(
         last_assistant: last_assistant.filter(|_| !sdk_surface),
         recent_from,
         analysis_intent,
-        originals: Vec::new(),
-        protected_rows_preserved: false,
-        quality: None,
+        ..SdkTools::default()
     });
     let mut receipts = UnitReceipts {
         route: Some(route),
@@ -1585,6 +1583,7 @@ struct SdkTools<'a> {
     originals: Vec<DroppedItem>,
     protected_rows_preserved: bool,
     quality: Option<tokenfold_core::report::QualityReport>,
+    retained_items: Option<usize>,
 }
 
 struct ObservationScope<'a, 'policy> {
@@ -2043,7 +2042,7 @@ fn observe_since(
             format,
             payload,
             &eligible,
-            (&lossless, role_policy.as_ref()),
+            (&lossless, role_policy.as_ref(), &baseline),
             start,
             expired,
             (
@@ -2075,7 +2074,7 @@ fn observe_since(
             format,
             payload,
             &eligible,
-            (&lossless, role_policy.as_ref()),
+            (&lossless, role_policy.as_ref(), &baseline),
             start,
             expired,
             (estimator, receipts, None, None),
@@ -2910,13 +2909,71 @@ struct VerifiedCandidate {
     edited_chat_results: usize,
 }
 
+#[derive(Clone, Copy)]
+enum PartCap {
+    Unscoped,
+    Limited(usize),
+    LosslessOnly,
+}
+
+struct CappedPart<'a> {
+    bytes: Vec<u8>,
+    edit: UnitEdit,
+    draft: SdkTools<'a>,
+    inline: usize,
+}
+
+fn json_result_part<'a>(item: &'a Eligible<'_>) -> Option<(&'a str, usize)> {
+    if item.role != "tool" || item.object || item.format != InputFormat::Json {
+        return None;
+    }
+    // Chat /messages/i/content, Anthropic /messages/i/content/j/content,
+    // or Responses /input/i/output. Distinct calls can reuse a tool name.
+    let (parent, part) = item.path.strip_suffix("/text")?.rsplit_once('/')?;
+    (parent.ends_with("/content") || parent.ends_with("/output"))
+        .then_some((parent, part.parse().ok()?))
+}
+
+fn plan_capped_parts<'a>(
+    indexes: &[usize],
+    cap: usize,
+    mut plan: impl FnMut(usize, usize) -> Result<Option<CappedPart<'a>>, String>,
+) -> Result<Option<Vec<CappedPart<'a>>>, String> {
+    // Reserve slots for rows the existing planner cannot omit before offering
+    // any part room for optional rows.
+    let mut parts = Vec::with_capacity(indexes.len());
+    let mut required = 0usize;
+    for &index in indexes {
+        let Some(part) = plan(index, 0)? else {
+            return Ok(None);
+        };
+        required = required.saturating_add(part.inline);
+        parts.push(part);
+    }
+    let mut remaining = cap.saturating_sub(required);
+    for (&index, part) in indexes.iter().zip(&mut parts) {
+        if remaining == 0 {
+            break;
+        }
+        let limit = part.inline.saturating_add(remaining);
+        if let Some(candidate) = plan(index, limit)?
+            && candidate.inline >= part.inline
+            && candidate.inline <= limit
+        {
+            remaining -= candidate.inline - part.inline;
+            *part = candidate;
+        }
+    }
+    Ok(Some(parts))
+}
+
 /// Builds and fully verifies the candidate, returning its serialized bytes or the reason it was
 /// rejected.
 fn build_candidate(
     format: AdapterFormat,
     payload: &[u8],
     eligible: &[Eligible<'_>],
-    policies: (&CompressionPolicy, Option<&CompressionPolicy>),
+    policies: (&CompressionPolicy, Option<&CompressionPolicy>, &Value),
     start: Instant,
     expired: impl Fn() -> bool,
     (estimator, receipts, mut sdk, recompression): (
@@ -2935,8 +2992,121 @@ fn build_candidate(
         .0
         .validate()
         .map_err(|_| "invalid observation compression policy")?;
+    let mut capped_parts = HashMap::new();
+    let mut cap_elapsed = HashMap::<usize, Duration>::new();
+    if let Some(source) = sdk.as_deref()
+        && let Some(pruning) = source
+            .pruning
+            .filter(|policy| !policy.tool_pruning.is_empty())
+    {
+        let mut groups = HashMap::<&str, (usize, Vec<(usize, usize)>)>::new();
+        for (index, item) in eligible.iter().enumerate() {
+            if expired() {
+                return Err("deadline".into());
+            }
+            if let Some((path, part)) = json_result_part(item)
+                && let Some(cap) = item
+                    .tool
+                    .and_then(|name| pruning.tool_pruning.get(name))
+                    .and_then(|limits| limits.max_items)
+            {
+                groups
+                    .entry(path)
+                    .or_insert_with(|| (cap, Vec::new()))
+                    .1
+                    .push((part, index));
+            }
+        }
+        // Process results in wire order so a bounded request is deterministic.
+        for item in eligible {
+            let Some((path, _)) = json_result_part(item) else {
+                continue;
+            };
+            let Some((cap, parts)) = groups.remove(path) else {
+                continue;
+            };
+            let kind = if format == AdapterFormat::OpenAiResponses {
+                "input_text"
+            } else {
+                "text"
+            };
+            let original = policies.2.pointer(path).ok_or("unknown tool result path")?;
+            let selected: HashSet<_> = parts.iter().map(|&(part, _)| part).collect();
+            let mut fixed = Some(0usize);
+            for (index, text) in result_text_parts(original, kind) {
+                if expired() {
+                    return Err("deadline".into());
+                }
+                if !index.is_some_and(|index| selected.contains(&index)) {
+                    fixed = fixed
+                        .zip(text.and_then(|text| {
+                            pipeline::sdk_prunable_items(text.as_bytes(), pruning, &expired)
+                        }))
+                        .map(|(fixed, inline)| fixed.saturating_add(inline));
+                }
+            }
+            if fixed == Some(0) && parts.len() < 2 {
+                continue;
+            }
+            let indexes: Vec<_> = parts.into_iter().map(|(_, index)| index).collect();
+            let Some(part_cap) = fixed.and_then(|fixed| cap.checked_sub(fixed)) else {
+                capped_parts.extend(indexes.into_iter().map(|index| (index, None)));
+                continue;
+            };
+            let parts = plan_capped_parts(&indexes, part_cap, |index, limit| {
+                let item = &eligible[index];
+                let began = receipts.route.map(|_| Instant::now());
+                let mut draft = SdkTools {
+                    guard_numbers: source.guard_numbers,
+                    reversible: source.reversible,
+                    pruning: source.pruning,
+                    prose: source.prose,
+                    last_assistant: source.last_assistant,
+                    recent_from: source.recent_from,
+                    analysis_intent: source.analysis_intent,
+                    ..SdkTools::default()
+                };
+                let mut bytes = Vec::new();
+                let edit = splice_unit(
+                    item,
+                    (policies.0, policies.1, Some(&mut draft)),
+                    start,
+                    &expired,
+                    &mut bytes,
+                    &mut Vec::new(),
+                    (estimator, None, PartCap::Limited(limit)),
+                )?;
+                let inline = match edit {
+                    UnitEdit::Pruned(Fidelity::Reversible) => draft.retained_items.or_else(|| {
+                        let text = tokenfold_core::transforms::json::read_json_checked::<String>(
+                            &bytes, &expired,
+                        )
+                        .ok()??;
+                        pipeline::sdk_prunable_items(text.as_bytes(), pruning, &expired)
+                    }),
+                    UnitEdit::Pruned(_) => draft.retained_items,
+                    _ => pipeline::sdk_prunable_items(item.content.as_bytes(), pruning, &expired),
+                };
+                if let Some(began) = began {
+                    *cap_elapsed.entry(index).or_default() += began.elapsed();
+                }
+                Ok(inline.map(|inline| CappedPart {
+                    bytes,
+                    edit,
+                    draft,
+                    inline,
+                }))
+            })?;
+            if let Some(parts) = parts {
+                capped_parts.extend(indexes.into_iter().zip(parts.into_iter().map(Some)));
+            } else {
+                // Unverified parts must not let siblings spend the cap independently.
+                capped_parts.extend(indexes.into_iter().map(|index| (index, None)));
+            }
+        }
+    }
     let mut cursor = 0;
-    for item in eligible {
+    for (index, item) in eligible.iter().enumerate() {
         // The proxy keeps its legacy all-or-nothing batch; the SDK can leave results inline.
         if expired() {
             return Err("deadline".into());
@@ -2955,15 +3125,37 @@ fn build_candidate(
         cursor = offset + content.len();
         let unit_start = receipts.route.map(|_| Instant::now());
         let candidate_start = candidate.len();
-        let result = splice_unit(
-            item,
-            (policies.0, policies.1, sdk.as_deref_mut()),
-            start,
-            &expired,
-            &mut candidate,
-            &mut role_replacements,
-            (estimator, recompression),
-        );
+        let result = match capped_parts.remove(&index) {
+            Some(Some(part)) => {
+                let sdk = sdk
+                    .as_deref_mut()
+                    .expect("capped parts require an SDK policy");
+                sdk.originals.extend(part.draft.originals);
+                sdk.protected_rows_preserved |= part.draft.protected_rows_preserved;
+                if part.draft.quality.is_some() {
+                    sdk.quality = part.draft.quality;
+                }
+                candidate.extend_from_slice(&part.bytes);
+                Ok(part.edit)
+            }
+            grouped => splice_unit(
+                item,
+                (policies.0, policies.1, sdk.as_deref_mut()),
+                start,
+                &expired,
+                &mut candidate,
+                &mut role_replacements,
+                (
+                    estimator,
+                    recompression,
+                    if grouped.is_some() {
+                        PartCap::LosslessOnly
+                    } else {
+                        PartCap::Unscoped
+                    },
+                ),
+            ),
+        };
         if let Some(unit_start) = unit_start
             && !result.as_ref().is_err_and(|reason| reason == "deadline")
             && !expired()
@@ -2972,7 +3164,7 @@ fn build_candidate(
                     item,
                     &candidate[candidate_start..],
                     &result,
-                    unit_start.elapsed(),
+                    unit_start.elapsed() + cap_elapsed.remove(&index).unwrap_or_default(),
                     |bytes| candidate_count(estimator, policies.0, start, bytes),
                 )
                 .is_none()
@@ -3053,7 +3245,7 @@ fn splice_unit(
     expired: impl Fn() -> bool,
     candidate: &mut Vec<u8>,
     role_replacements: &mut Vec<String>,
-    (estimator, recompression): (&dyn TokenEstimator, RecompressionScope<'_>),
+    (estimator, recompression, part_cap): (&dyn TokenEstimator, RecompressionScope<'_>, PartCap),
 ) -> Result<UnitEdit, String> {
     let wire = item.wire.as_bytes();
     if item.role == "tool" && item.tool.is_some_and(is_retrieve_name) {
@@ -3217,9 +3409,13 @@ fn splice_unit(
                 None
             };
         }
-        if let Some(pruning) = pruning.filter(|_| after_assistant && omission_blocked.is_none()) {
+        if let Some(pruning) = pruning.filter(|_| {
+            after_assistant
+                && omission_blocked.is_none()
+                && !matches!(part_cap, PartCap::LosslessOnly)
+        }) {
             let (replacement, protected_rows) =
-                prune_tool_result(item, pruning, start, estimator, sdk)?;
+                prune_tool_result(item, pruning, start, estimator, sdk, part_cap)?;
             sdk.protected_rows_preserved |= protected_rows;
             if let Some(replacement) = replacement {
                 candidate.extend_from_slice(&replacement);
@@ -3347,8 +3543,15 @@ fn prune_tool_result(
     start: Instant,
     estimator: &dyn TokenEstimator,
     sdk: &mut SdkTools<'_>,
+    part_cap: PartCap,
 ) -> Result<(Option<Vec<u8>>, bool), String> {
-    let scoped = item.tool.and_then(|name| policy.for_tool_pruning(name));
+    let cap = match part_cap {
+        PartCap::Limited(cap) => Some(cap),
+        _ => None,
+    };
+    let scoped = item
+        .tool
+        .and_then(|name| policy.for_tool_pruning(name, cap));
     let policy = scoped.as_ref().unwrap_or(policy);
     let mut originals = Vec::new();
     let Ok(output) = pipeline::plan_sdk_pruning(
@@ -3388,6 +3591,12 @@ fn prune_tool_result(
             .zip(count(&wire))
             .is_some_and(|(before, after)| after < before)
     {
+        sdk.retained_items = output
+            .report
+            .pruning
+            .as_ref()
+            .filter(|report| report.applied)
+            .map(|report| report.retained_items);
         if !sdk.reversible
             || originals
                 .iter()
@@ -3613,7 +3822,7 @@ mod tests {
             },
             &mut output,
             &mut Vec::new(),
-            (&ByteHeuristicEstimator, None),
+            (&ByteHeuristicEstimator, None, PartCap::Unscoped),
         );
         assert_eq!(result.err().as_deref(), Some("deadline"));
         assert!(output.is_empty());
@@ -3658,7 +3867,7 @@ mod tests {
                 AdapterFormat::OpenAiChat,
                 body.as_bytes(),
                 &selected,
-                (&policy, None),
+                (&policy, None, &Value::Null),
                 Instant::now(),
                 || {
                     checks.set(checks.get() + 1);

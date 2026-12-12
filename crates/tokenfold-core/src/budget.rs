@@ -277,7 +277,7 @@ pub enum TaskScope {
 impl CompressionPolicy {
     /// Derive a preview policy for a matched tool, after the adapter has checked protections.
     #[doc(hidden)]
-    pub fn for_tool_pruning(&self, name: &str) -> Option<Self> {
+    pub fn for_tool_pruning(&self, name: &str, cap: Option<usize>) -> Option<Self> {
         let limits = self.tool_pruning.get(name)?;
         self.pruning.as_ref()?;
         let mut scoped = self.clone();
@@ -285,7 +285,7 @@ impl CompressionPolicy {
             scoped.pruning.as_mut()?.keep_ratio = Some(ratio);
             scoped.lossy_ratio = ratio;
         }
-        scoped.pruning_max_items = limits.max_items;
+        scoped.pruning_max_items = cap.or(limits.max_items);
         Some(scoped)
     }
 

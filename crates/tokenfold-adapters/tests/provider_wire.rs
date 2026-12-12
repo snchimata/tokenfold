@@ -817,6 +817,182 @@ fn native_per_tool_caps_and_ratios_override_defaults_without_dropping_protected_
 }
 
 #[test]
+fn native_per_tool_cap_is_shared_by_all_text_parts_of_each_result() {
+    let mut rows = reversible_rows();
+    rows["rows"][7]["status"] = json!("error");
+    let multipart = json!([
+        {"type":"text","text":reversible_rows().to_string()},
+        {"type":"text","text":rows.to_string()}
+    ]);
+    let body = json!({
+        "model":"fixture",
+        "messages":[
+            {"role":"assistant","tool_calls":[
+                {"id":"a","type":"function","function":{"name":"queue","arguments":"{}"}},
+                {"id":"b","type":"function","function":{"name":"queue","arguments":"{}"}}
+            ]},
+            {"role":"tool","tool_call_id":"a","content":multipart.clone()},
+            {"role":"tool","tool_call_id":"b","content":multipart}
+        ]
+    });
+    let reply = native_request(
+        "openai_chat",
+        &body.to_string(),
+        json!({
+            "fidelity":"lossy",
+            "allow_unrecoverable":true,
+            "policy":{"keep_ratio":1.0,"tools":{"queue":{"max_items":4}}}
+        }),
+    );
+    assert_eq!(reply["changed"], true, "{reply}");
+    let mut envelope: Value = serde_json::from_str(reply["output"].as_str().unwrap()).unwrap();
+    for index in [1, 2] {
+        let parts = envelope["messages"][index]["content"]
+            .as_array_mut()
+            .unwrap();
+        assert_eq!(parts.len(), 2);
+        let mut count = 0;
+        for (part, item) in parts.iter_mut().enumerate() {
+            let source = &body["messages"][index]["content"][part]["text"];
+            let original: Value = serde_json::from_str(source.as_str().unwrap()).unwrap();
+            let reduced: Value = serde_json::from_str(item["text"].as_str().unwrap()).unwrap();
+            let kept = reduced["rows"].as_array().unwrap();
+            assert!(
+                kept.iter()
+                    .all(|row| original["rows"].as_array().unwrap().contains(row))
+            );
+            if part == 1 {
+                assert!(kept.contains(&rows["rows"][7]));
+            }
+            count += kept.len();
+            item["text"] = source.clone();
+        }
+        assert_eq!(
+            count, 4,
+            "apply the cap to result {index}, not each part or tool name"
+        );
+    }
+    assert_eq!(envelope, body);
+}
+
+#[test]
+fn multipart_cap_accounts_for_json_below_the_unit_minimum() {
+    let large = reversible_rows().to_string();
+    let small = r#"{"rows":[1,2,3,4,5,6]}"#;
+    let first = json!([{"type":"text","text":small},{"type":"text","text":large}]);
+    let body = json!({
+        "model":"fixture",
+        "messages":[
+            {"role":"assistant","tool_calls":[
+                {"id":"a","type":"function","function":{"name":"queue","arguments":"{}"}},
+                {"id":"b","type":"function","function":{"name":"queue","arguments":"{}"}}
+            ]},
+            {"role":"tool","tool_call_id":"a","content":first},
+            {"role":"tool","tool_call_id":"b","content":large}
+        ]
+    });
+    let reply = native_request(
+        "openai_chat",
+        &body.to_string(),
+        json!({
+            "fidelity":"lossy",
+            "allow_unrecoverable":true,
+            "policy":{"keep_ratio":1.0,"min_unit_tokens":100,"tools":{"queue":{"max_items":4}}}
+        }),
+    );
+    let envelope: Value = serde_json::from_str(reply["output"].as_str().unwrap()).unwrap();
+    assert_eq!(envelope["messages"][1], body["messages"][1]);
+    let second = envelope["messages"][2]["content"].as_str().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(second).unwrap()["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4,
+        "a fixed sibling in the first result must not veto the next same-name result"
+    );
+}
+
+#[test]
+fn reversible_multipart_caps_publish_only_emitted_rows_for_each_provider() {
+    use tokenfold_core::retrieval_store::{RetrievalOutcome, RetrievalStore};
+
+    let mut first = reversible_rows();
+    for row in first["rows"].as_array_mut().unwrap() {
+        row["source"] = json!("first");
+    }
+    let mut second = reversible_rows();
+    second["rows"][7]["status"] = json!("error");
+    let originals = [first.to_string(), second.to_string()];
+    for (fixture, (protocol, path, kind)) in FIXTURES.iter().zip([
+        ("openai_chat", "/messages/2/content", "text"),
+        (
+            "anthropic_messages",
+            "/messages/2/content/0/content",
+            "text",
+        ),
+        ("openai_responses", "/input/2/output", "input_text"),
+    ]) {
+        let single = fixture.render("a", "a", &fixture.wire(&originals[0]));
+        let mut body: Value = serde_json::from_str(&single).unwrap();
+        *body.pointer_mut(path).unwrap() = json!([
+            {"type":kind,"text":originals[0]},
+            {"type":kind,"text":originals[1]}
+        ]);
+        let body = catalog_prefix(&body.to_string(), &retrieve_catalog(protocol));
+        let root = std::env::temp_dir().join(format!(
+            "tokenfold-multipart-cap-{}-{protocol}",
+            std::process::id()
+        ));
+        let store = json!({"namespace":"cap","data_dir":root});
+        let mut wire = reversible_wire(protocol, &body, &store);
+        wire["options"]["policy"] = json!({"keep_ratio":1.0,"tools":{"queue":{"max_items":4}}});
+        let reply = native_wire(&wire);
+        assert_eq!(
+            reply["receipt"]["retrieval"]["marker_count"], 36,
+            "{protocol}"
+        );
+        let envelope: Value = serde_json::from_str(reply["output"].as_str().unwrap()).unwrap();
+        let reader = RetrievalStore::filesystem(root.join("retrieve"));
+        let parts = envelope.pointer(path).unwrap().as_array().unwrap();
+        assert_eq!(parts.len(), 2, "{protocol}");
+        let mut inline = 0;
+        for (index, part) in parts.iter().enumerate() {
+            let text = part["text"].as_str().unwrap();
+            let visible: Value = serde_json::from_str(text).unwrap();
+            for row in visible["rows"].as_array().unwrap() {
+                if row.get("$tf_ref").is_none() {
+                    inline += 1;
+                    let hash = hex_sha256(&serde_json::to_vec(row).unwrap());
+                    assert!(
+                        matches!(reader.retrieve(&hash, "cap"), RetrievalOutcome::Missing),
+                        "{protocol}: an inline row was published from a discarded proposal"
+                    );
+                }
+            }
+            if index == 1 {
+                assert!(
+                    visible["rows"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&second["rows"][7])
+                );
+            }
+            let restored =
+                tokenfold_core::sdk::restore_json(&json!({"text":text,"store":store}).to_string())
+                    .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&restored).unwrap()["output"],
+                originals[index],
+                "{protocol}",
+            );
+        }
+        assert_eq!(inline, 4, "{protocol}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn trusted_tool_limits_apply_and_reversible_caps_restore_exact_rows() {
     use tokenfold_adapters::sdk::{SdkClient, client_prepare_request_json};
 

@@ -441,6 +441,30 @@ pub fn plan_sdk_pruning(
     )
 }
 
+/// Count the Core pruner's eligible slots in provider tool text.
+#[doc(hidden)]
+pub fn sdk_prunable_items(
+    bytes: &[u8],
+    policy: &CompressionPolicy,
+    mut expired: impl FnMut() -> bool,
+) -> Option<usize> {
+    let mut first = None;
+    for chunk in bytes.chunks(4096) {
+        if expired() {
+            return None;
+        }
+        first = chunk.iter().find(|byte| !byte.is_ascii_whitespace());
+        if first.is_some() {
+            break;
+        }
+    }
+    if !matches!(first, Some(b'{' | b'[')) {
+        return Some(0);
+    }
+    let value = crate::safety::parse_unambiguous_json_checked(bytes, &mut expired).ok()??;
+    transforms::json_prune::eligible_item_count(&value, policy.thresholds.min_items, &mut expired)
+}
+
 /// Compress an inner unit with the owning request's estimator and deadline origin.
 pub fn compress_since_with_estimator(
     input: CompressionInput,

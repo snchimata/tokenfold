@@ -430,7 +430,18 @@ pub(crate) fn prune_with_counts(
     let min_items = min_items.max(MIN_ARRAY_LEN);
 
     let mut arrays = Vec::new();
-    collect_eligible_arrays(&value, String::new(), String::new(), &mut arrays, min_items);
+    if collect_eligible_arrays(
+        &value,
+        String::new(),
+        String::new(),
+        &mut arrays,
+        min_items,
+        &mut || counter.expired(),
+    )
+    .is_none()
+    {
+        return Ok(PruneAttempt::Uncounted);
+    }
     if arrays.is_empty() {
         return Ok(PruneAttempt::Unchanged);
     }
@@ -920,7 +931,11 @@ fn collect_eligible_arrays<'a>(
     pointer: String,
     out: &mut Vec<EligibleArray<'a>>,
     min_items: usize,
-) {
+    expired: &mut impl FnMut() -> bool,
+) -> Option<()> {
+    if expired() {
+        return None;
+    }
     match value {
         Value::Array(items) if items.len() >= min_items => {
             out.push(EligibleArray {
@@ -937,7 +952,8 @@ fn collect_eligible_arrays<'a>(
                     format!("{pointer}/{index}"),
                     out,
                     min_items,
-                );
+                    expired,
+                )?;
             }
         }
         Value::Object(map) => {
@@ -950,11 +966,30 @@ fn collect_eligible_arrays<'a>(
                     format!("{pointer}/{escaped}"),
                     out,
                     min_items,
-                );
+                    expired,
+                )?;
             }
         }
         _ => {}
     }
+    Some(())
+}
+
+pub(crate) fn eligible_item_count(
+    value: &Value,
+    minimum: usize,
+    expired: &mut impl FnMut() -> bool,
+) -> Option<usize> {
+    let mut arrays = Vec::new();
+    collect_eligible_arrays(
+        value,
+        String::new(),
+        String::new(),
+        &mut arrays,
+        minimum.max(MIN_ARRAY_LEN),
+        expired,
+    )?;
+    Some(arrays.iter().map(|array| array.items.len()).sum())
 }
 
 /// Mirror of [`collect_eligible_arrays`]'s traversal, consuming `preserved_array`/`kept_mask`/
@@ -2278,7 +2313,9 @@ mod tests {
             String::new(),
             &mut arrays,
             MIN_ARRAY_LEN,
-        );
+            &mut || false,
+        )
+        .unwrap();
         assert_eq!(
             arrays.len(),
             1,
@@ -2450,7 +2487,9 @@ mod tests {
             String::new(),
             &mut arrays,
             MIN_ARRAY_LEN,
-        );
+            &mut || false,
+        )
+        .unwrap();
         let mut paths: Vec<&str> = arrays.iter().map(|a| a.path.as_str()).collect();
         paths.sort_unstable();
         assert_eq!(paths, vec!["a", "b.c"]);
