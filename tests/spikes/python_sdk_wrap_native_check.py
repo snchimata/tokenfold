@@ -1,10 +1,12 @@
 """Official provider SDK wrapper compatibility with pinned mock transports."""
 
 import asyncio
+import json
 import os
 import unittest
 from importlib.metadata import distribution, version
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import anthropic
 import httpx2
@@ -12,7 +14,7 @@ import openai
 import tokenfold
 
 from python_provider_wrap_check import BASE, KEY, ORIGINAL, PATCHED, chat, fake_transport, messages, responses
-from tokenfold import InputError, Tokenfold, _native
+from tokenfold import InputError, RETRIEVE_TOOL_NAME, Tokenfold, _native
 
 
 def verify_installed_wheel():
@@ -78,6 +80,68 @@ class SyncNativeWrap(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         prewarm()
+
+    def test_openai_reversible_tool_loop_returns_the_exact_requested_row(self):
+        rows = [{"id": i, "note": "fixture tool detail, " * 35} for i in range(20)]
+        original = json.dumps({"rows": rows}, separators=(",", ":"))
+        args = chat_turn()
+        args["messages"][1]["content"] = original
+        args["tools"].append(Tokenfold.retrieve_tool("openai_chat"))
+        call_id = "retrieve-fixture"
+        expected_rows = []
+        requests = []
+
+        def provider(request):
+            self.assertEqual(request.url.host, "provider.invalid")
+            self.assertTrue(request.url.path.endswith("/chat/completions"))
+            body = json.loads(request.content)
+            requests.append(body)
+            self.assertEqual(body["tools"], args["tools"])
+            if len(requests) == 1:
+                marker_rows = json.loads(body["messages"][1]["content"])["rows"]
+                indexed = [(index, row) for index, row in enumerate(marker_rows) if "$tf_ref" in row]
+                self.assertTrue(indexed, "the provider must see a committed row reference")
+                index, marker = indexed[0]
+                expected_rows.append(json.dumps(rows[index], separators=(",", ":")))
+                message = {"role": "assistant", "content": None, "tool_calls": [{
+                    "id": call_id, "type": "function", "function": {
+                        "name": RETRIEVE_TOOL_NAME,
+                        "arguments": json.dumps({"ref": json.dumps(marker), "query": None}),
+                    },
+                }]}
+                finish_reason = "tool_calls"
+            else:
+                self.assertEqual(len(requests), 2, "the wrapper must not run the tool loop itself")
+                self.assertEqual(body["messages"][-1], {
+                    "role": "tool", "tool_call_id": call_id, "content": expected_rows[0],
+                })
+                message = {"role": "assistant", "content": "exact original received"}
+                finish_reason = "stop"
+            return httpx2.Response(200, json={
+                "id": f"chat_fixture_{len(requests)}", "object": "chat.completion", "created": 1,
+                "model": "gpt-4o", "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+            })
+
+        with TemporaryDirectory() as path, Tokenfold(store=True, data_dir=path) as tf:
+            with httpx2.Client(transport=httpx2.MockTransport(provider), trust_env=False) as http:
+                source = openai.OpenAI(api_key=KEY, base_url=BASE, http_client=http, max_retries=0)
+                send = tf.wrap(source, fidelity="reversible",
+                               policy={"keep_ratio": 0.1, "deadline_ms": 3000}).chat.completions.create
+                [call] = send(**args).choices[0].message.tool_calls
+                self.assertEqual(len(requests), 1)
+                self.assertEqual((call.id, call.function.name), (call_id, RETRIEVE_TOOL_NAME))
+                retrieval = json.loads(call.function.arguments)
+                restored = tf.restore(retrieval["ref"], query=retrieval["query"])
+                self.assertEqual(restored.encode(), expected_rows[0].encode())
+                self.assertEqual(args["messages"][1]["content"], original)
+                continuation = [*args["messages"], {"role": "assistant", "tool_calls": [{
+                    "id": call.id, "type": "function", "function": {
+                        "name": call.function.name, "arguments": call.function.arguments,
+                    },
+                }]}, {"role": "tool", "tool_call_id": call.id, "content": restored}]
+                done = send(**{**args, "messages": continuation})
+                self.assertEqual(done.choices[0].message.content, "exact original received")
+            self.assertEqual((tf.stats().calls, len(requests)), (2, 2))
 
     def test_openai_and_azure_keep_provider_types_and_reprepare_only_each_method(self):
         for client_type, extra in [(openai.OpenAI, {}), (openai.AzureOpenAI, {"api_version": "2024-10-21"})]:
