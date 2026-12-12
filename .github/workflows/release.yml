@@ -6,12 +6,8 @@ name: Release
 # reconciliation). Does NOT run `cargo publish` to crates.io: publishing a crate is a one-way
 # door, so it stays a manual step until explicitly wanted.
 #
-# ponytail: no signing key exists yet (the cross-compile / release-runner strategy, key management
-# included, is still an open decision), so this produces SHA-256 checksums only, not detached
-# signatures. Add a signing step (e.g. `cosign` / `minisign`) once a key management approach is
-# picked; until then the release notes must say "checksummed, not signed."
-#
-# Pushing a `v*.*.*` tag builds and publishes the matching GitHub Release.
+# Creating a `v*.*.*` tag in the canonical repository builds and publishes the matching release.
+# The publish job attests the staged CLI/proxy archives; no detached signatures are uploaded.
 # A manual run validates the same artifact set without publishing it.
 
 on:
@@ -200,15 +196,22 @@ jobs:
 
   publish-github-release:
     name: publish-github-release
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created && github.repository == 'snchimata/tokenfold'
     needs: [cross-compile, sbom, sdk-artifacts, appimage, bench-regression]
     runs-on: ubuntu-latest
+    concurrency:
+      group: github-release-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       actions: read
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6, including security backports
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
       - name: Verify and stage allowed release assets
@@ -229,10 +232,50 @@ jobs:
             *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
             *)   echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
           esac
-      - uses: softprops/action-gh-release@v3
+      - name: Refuse to publish an existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${GH_TOKEN:?missing release API token}"
+          # The authenticated list includes drafts, unlike the published tag lookup.
+          if ! gh api --hostname github.com --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            python3 -c '
+          import json, sys
+          try:
+              pages = json.load(sys.stdin)
+          except ValueError:
+              sys.exit(1)
+          if not isinstance(pages, list) or not pages:
+              sys.exit(1)
+          for page in pages:
+              if not isinstance(page, list):
+                  sys.exit(1)
+              for release in page:
+                  if not isinstance(release, dict) or not isinstance(release.get("tag_name"), str):
+                      sys.exit(1)
+                  if release["tag_name"] == sys.argv[1]:
+                      sys.exit(1)
+          ' "$GITHUB_REF_NAME"; then
+            echo '::error::Release already exists or its absence could not be verified. Investigate manually without changing the tag.' >&2
+            exit 1
+          fi
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            release/tokenfold-x86_64-apple-darwin.tar.gz
+            release/tokenfold-aarch64-apple-darwin.tar.gz
+            release/tokenfold-x86_64-unknown-linux-musl.tar.gz
+            release/tokenfold-aarch64-unknown-linux-musl.tar.gz
+            release/tokenfold-x86_64-pc-windows-msvc.tar.gz
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           files: release/*
-          body: Download the CLI and proxy in your platform archive. Check archives and AppImages against `SHA256SUMS`; these files are not signed.
+          body: >-
+            Download the CLI and proxy in your platform archive. Check downloads against `SHA256SUMS`.
+            The five CLI/proxy archives also have GitHub build provenance attestations; verify with
+            [`gh attestation verify`](https://cli.github.com/manual/gh_attestation_verify).
           prerelease: ${{ steps.release-channel.outputs.prerelease }}
           generate_release_notes: true
           fail_on_unmatched_files: true

@@ -368,6 +368,56 @@ test("release publication only sees assets checked by the allowlist", () => {
   assert.match(publish, /files: release\/\*/);
 });
 
+test("only new canonical release tags attest the five exact staged CLI/proxy archives", () => {
+  const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const start = release.indexOf("\n  publish-github-release:");
+  const publish = release.slice(start);
+  const others = release.slice(0, start);
+  assert.match(publish, /^    if: github\.event_name == 'push' && github\.ref_type == 'tag' && github\.event\.created && github\.repository == 'snchimata\/tokenfold'$/m);
+  assert.doesNotMatch(others, /actions\/attest@|id-token: write|attestations: write/);
+  assert.match(publish, /^    permissions:\n      actions: read\n      contents: write\n      id-token: write\n      attestations: write\n    steps:$/m);
+  assert.match(publish, /uses: actions\/checkout@[a-f0-9]{40}[^\n]*\n        with:\n          persist-credentials: false/);
+  assert.deepEqual([...publish.matchAll(/uses: ([^@]+)@[a-f0-9]{40}\b/g)].map(m => m[1]),
+    ["actions/checkout", "actions/download-artifact", "actions/attest", "softprops/action-gh-release"]);
+
+  const attest = publish.match(/- uses: actions\/attest@[a-f0-9]{40}[^\n]*\n        with:\n          subject-path: \|\n((?: {12}[^\n]+\n)+)(?=      - uses: softprops\/action-gh-release)/);
+  const targets = [...release.matchAll(/^\s+- target: (\S+)$/gm)].map(m => m[1]);
+  assert.equal(targets.length, 5);
+  assert.ok(attest, "the publish step must immediately follow attesting explicit staged paths");
+  assert.deepEqual(attest[1].trim().split(/\s+/).sort(), targets.map(target => `release/tokenfold-${target}.tar.gz`).sort());
+  assert.ok(publish.indexOf("stage-release-assets.py") < attest.index);
+  assert.doesNotMatch(publish, /continue-on-error|always\(\)|bundle-path|push-to-registry/);
+});
+
+test("existing releases and unproved absence block attestation and upload", () => {
+  const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const publish = release.slice(release.indexOf("\n  publish-github-release:"));
+  assert.match(publish, /^    concurrency:\n      group: github-release-\$\{\{ github\.ref \}\}\n      cancel-in-progress: false$/m);
+  const preflight = publish.match(/- name: Refuse to publish an existing release\n        env:\n          GH_TOKEN: \$\{\{ github\.token \}\}\n        shell: bash\n        run: \|\n((?: {10}[^\n]*\n)+)/);
+  assert.ok(preflight, "missing fail-closed release preflight with a step-local token");
+  assert.ok(publish.indexOf("stage-release-assets.py") < preflight.index);
+  assert.ok(preflight.index < publish.indexOf("actions/attest@"));
+  assert.match(preflight[1], /set -euo pipefail\n +: "\$\{GH_TOKEN:\?missing release API token\}"/);
+  assert.match(preflight[1], /if ! gh api --hostname github\.com --paginate --slurp "repos\/\$GITHUB_REPOSITORY\/releases\?per_page=100" \|\n +python3 -c/);
+  assert.match(preflight[1], /' "\$GITHUB_REF_NAME"; then\n +echo .*\n +exit 1\n +fi/);
+
+  const validator = preflight[1].match(/python3 -c '\n([\s\S]*?)\n {10}' "\$GITHUB_REF_NAME"/)[1].replace(/^ {10}/gm, "");
+  for (const [label, body, allowed] of [
+    ["no releases", "[[]]", true],
+    ["different tag", '[[{"tag_name":"v0.7.0+build-other"}]]', true],
+    ["published match", '[[{"tag_name":"v0.7.0+build","draft":false}]]', false],
+    ["draft match on later page", '[[],[{"tag_name":"v0.7.0+build","draft":true}]]', false],
+    ["missing pages", "[]", false],
+    ["invalid shape", '[[{"message":"not found"}]]', false],
+    ["malformed JSON", "[[]", false],
+  ]) {
+    const result = spawnSync(process.platform === "win32" ? "python" : "python3",
+      ["-c", validator, "v0.7.0+build"], { input: body, encoding: "utf8", timeout: 5_000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, allowed ? 0 : 1, `${label}: ${result.stderr}`);
+  }
+});
+
 test("manual release staging uses the same build artifacts without GitHub write access", () => {
   const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
   assert.match(release, /^  workflow_dispatch:$/m);

@@ -161,6 +161,13 @@ Release tags are protected against deletion and force-moves: a published tag is
 immutable, because `publish-packages.yml` builds registry artifacts from the
 release it produced.
 
+The Release workflow serializes automated publishers for the same tag. Before
+attesting or uploading, it refuses if that tag already has a GitHub Release,
+including a draft or partial release, or if absence cannot be verified. Do not
+publish the same tag outside the workflow while it runs. A failed partial
+release needs manual investigation and recovery using the original verified
+artifacts; do not rerun to replace assets, delete the tag, or move it.
+
 The npm addon tarballs are copied unchanged from the pinned Release run; keep
 its receipt for retries. The Release workflow retains these Actions artifacts
 for 30 days. An expired or missing artifact is an error, not a reason to rebuild
