@@ -244,17 +244,11 @@ mod tests {
         (input, exact)
     }
 
-    #[test]
-    fn thousand_search_hits_keep_all_literals_within_thirty_lines_and_restore() {
+    fn assert_exact_search_selection(input: &str, literals: &[String], plan: &ReversibleTextPlan) {
         use crate::retrieval_store::{
             RetrievalOutcome, RetrievalStore, TEXT_FRAME_KEY, resolve_markers,
         };
 
-        let (input, literals) = thousand_hits(12);
-        let plan = plan_selection(&input, "needle key", input.len() / 4, "mine", None, || {
-            false
-        })
-        .expect("feasible exact matches should compress");
         let frame: serde_json::Value = serde_json::from_slice(&plan.wire).unwrap();
         let visible = frame[TEXT_FRAME_KEY]
             .as_array()
@@ -264,13 +258,13 @@ mod tests {
             .collect::<String>();
         for literal in literals {
             assert!(
-                visible.contains(&literal),
+                visible.contains(literal.as_str()),
                 "missing literal row {literal:?}"
             );
         }
         assert!(visible.lines().count() <= 30);
         let store = RetrievalStore::memory();
-        for item in plan.originals {
+        for item in &plan.originals {
             assert_eq!(
                 store.store(&item.bytes, "mine", None).unwrap().hash,
                 item.hash
@@ -282,6 +276,16 @@ mod tests {
             panic!("expected exact search restore");
         };
         assert_eq!(restored.bytes, input.as_bytes());
+    }
+
+    #[test]
+    fn thousand_search_hits_keep_all_literals_within_thirty_lines_and_restore() {
+        let (input, literals) = thousand_hits(12);
+        let plan = plan_selection(&input, "needle key", input.len() / 4, "mine", None, || {
+            false
+        })
+        .expect("feasible exact matches should compress");
+        assert_exact_search_selection(&input, &literals, &plan);
     }
 
     #[test]
@@ -330,14 +334,16 @@ mod tests {
     fn search_selection_latency_for_thousand_hits() {
         use std::time::{Duration, Instant};
 
-        let (input, _) = thousand_hits(12);
+        let (input, literals) = thousand_hits(12);
         let run = || {
             plan_selection(&input, "needle key", input.len() / 4, "mine", None, || {
                 false
             })
             .expect("feasible exact matches should compress")
         };
-        for _ in 0..3 {
+        let expected = run();
+        assert_exact_search_selection(&input, &literals, &expected);
+        for _ in 0..2 {
             std::hint::black_box(run());
         }
         let mut samples = [Duration::ZERO; 21];
@@ -345,6 +351,7 @@ mod tests {
             let start = Instant::now();
             let output = run();
             *elapsed = start.elapsed();
+            assert_eq!(output.wire, expected.wire, "C16 rendered frame drifted");
             std::hint::black_box(output);
         }
         samples.sort_unstable();

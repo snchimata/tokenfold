@@ -264,6 +264,9 @@ jobs:
       - name: C13 exact 1,000-row JSON preview
         if: ${{ !cancelled() }}
         run: cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c13-preview
+      - name: C16 exact 1,000-hit reversible search planner
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --profile bench -j 1 -p tokenfold-core --lib search_selection_latency_for_thousand_hits -- --ignored --nocapture
 
   # CI gate policy: advisory on merge; deterministic-bootstrap scorer (no live LLM judge
   # / API key needed yet — see eval/tasks/FIXTURES.md), so this can safely run on every PR too.

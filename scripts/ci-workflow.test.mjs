@@ -103,6 +103,14 @@ test("the C13 no-write preview runs only in the advisory main benchmark lane", (
   assert.equal((workflow.match(/--c13-preview\b/g) ?? []).length, 1);
 });
 
+test("the C16 reversible search planner runs in the advisory main benchmark lane", () => {
+  const bench = job("bench-smoke");
+  assert.match(workflow, /^  push:\n    branches: \[main\]$/m);
+  assert.match(bench, /^    if: github\.event_name == 'push'\n    continue-on-error: true$/m);
+  assert.match(bench, /--c13-preview\n      - name: C16 exact 1,000-hit reversible search planner\n        if: \$\{\{ !cancelled\(\) \}\}\n        run: cargo test --locked --profile bench -j 1 -p tokenfold-core --lib search_selection_latency_for_thousand_hits -- --ignored --nocapture$/m);
+  assert.equal((workflow.match(/search_selection_latency_for_thousand_hits\b/g) ?? []).length, 1);
+});
+
 test("required test, platform, binding, safety and fidelity lanes remain", () => {
   for (const id of ["contextdoctor", "lint", "test", "windows-smoke", "sdk-artifacts", "node-api", "coverage", "golden-cross-platform", "security", "bench-smoke", "fidelity-smoke", "eval-harness"]) job(id);
   assert.match(job("lint"), /cargo fmt --all --check/);
