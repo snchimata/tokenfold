@@ -20,6 +20,7 @@ export interface NativeSdkClient {
   prepareRequestJson(wire: string, cancellation?: NativeCancellation): Promise<string>;
   beginPrepare(wire: string, counterId: string, request: boolean): Promise<NativeSdkPreparation>;
   restoreJson(wire: string): Promise<string>;
+  handoffJson(wire: string): Promise<string>;
   statsJson(): string;
   doctorJson(facts: string): Promise<string>;
   close(): void;

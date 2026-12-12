@@ -1,4 +1,4 @@
-import { doctor, prepare, prepareRequest, restore, Tokenfold, type CounterHook, type Decision, type DoctorReport, type FormatHint, type JsonObject } from 'tokenfold';
+import { doctor, prepare, prepareRequest, restore, Tokenfold, type CounterHook, type Decision, type DoctorReport, type FormatHint, type JsonObject, type JsonValue, type SavedContext } from 'tokenfold';
 import { count, detect, parseReport, type CompressionReport, type TokenCount } from 'tokenfold/lowlevel';
 
 const text: Promise<Decision<string>> = prepare('text', { targetTokens: 20 });
@@ -12,6 +12,12 @@ const client = new Tokenfold({ counter, fidelity: 'lossy', allowUnrecoverable: t
 const local: Promise<DoctorReport> = doctor();
 const clientLocal: Promise<DoctorReport> = client.doctor();
 const configured: Tokenfold = Tokenfold.fromConfig('tokenfold.toml', { targetTokens: 20 });
+const saved: Promise<SavedContext> = client.save({ task: [1] }, { key: 'next', ttl: 30 });
+const loaded: Promise<JsonValue> = client.load('next');
+const keys: Promise<string[]> = client.keys();
+const deleted: Promise<boolean> = client.delete('next');
+// @ts-expect-error save only accepts JSON values
+client.save({ val: 1n });
 const precise: Promise<Decision<typeof request>> = client.prepareRequest(request, {
   protocol: 'openai_chat', signal: new AbortController().signal,
   policy: { compressSystem: true, minUnitTokens: 20, reserveOutputTokens: 4096 },
@@ -30,4 +36,4 @@ prepare({}, { representation: 'xml' });
 prepareRequest('text', { protocol: 'openai_chat' });
 // @ts-expect-error accounting views are immutable
 client.stats().calls = 0;
-void [text, hinted, data, provider, precise, label, restored, tokens, digest, wrong, parseReport, configured, local, clientLocal];
+void [text, hinted, data, provider, precise, label, restored, tokens, digest, wrong, parseReport, configured, local, clientLocal, saved, loaded, keys, deleted];

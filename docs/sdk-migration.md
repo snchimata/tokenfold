@@ -31,6 +31,61 @@ Per-call options override client defaults, which override file defaults.
 Compressor allowlists and disables from config remain restrictions. Config
 does not enable storage or authorize a change in fidelity.
 
+### Pass context between local processes
+
+SharedContext is client-only. Open both processes with `store=True` in Python
+or `store: true` in Node, the same `namespace`, and the same trusted absolute
+`data_dir` / `dataDir` (or the same default user data directory). Do not put
+the store in a shared or externally writable directory.
+
+```python
+from tokenfold import Tokenfold
+
+with Tokenfold(store=True, namespace="inventory") as tf:
+    saved = tf.save({"parts": ["bolt", "washer"]}, key="next-task", ttl=120)
+    assert tf.load(saved["key"]) == {"parts": ["bolt", "washer"]}
+    assert tf.keys() == ["next-task"]
+    assert tf.delete("next-task")
+```
+
+```js
+import { Tokenfold } from 'tokenfold';
+
+const tf = new Tokenfold({ store: true, namespace: 'inventory' });
+try {
+  const { key } = await tf.save({ parts: ['bolt', 'washer'] }, { key: 'next-task', ttl: 120 });
+  const value = await tf.load(key);
+  console.log(value.parts, await tf.keys());
+  await tf.delete(key);
+} finally {
+  tf.close();
+}
+```
+
+`save` returns a `key` and the compact text `output`; strings stay strings and
+are not parsed as JSON. Omit `key` to generate one. A supplied key is
+case-sensitive, 1–64 ASCII letters, digits, hyphens or underscores; saving
+again with the same key atomically replaces its value. A key is not a secret
+or an authorization token. `load` takes a handoff key, not a retrieval
+marker. Missing keys and expired entries raise `MissingError` (`not_found` or
+`expired`). `keys()` lists live keys without their values; `delete()` removes
+the stored original and reports whether it existed. None of these calls
+contacts a provider. If `TOKENFOLD_SDK_OFF=1`, handoff calls raise
+`UnavailableError(code="env_off")` without touching the store.
+
+These methods provide exact handoff and a compact view, not a compressor
+preset. Use `prepare` separately to optimize context intended for a model.
+
+TTL is in whole seconds (1–604800, default 7 days). Expired values are not
+returned but can remain on disk until deleted or reclaimed when the namespace
+is full. Each namespace holds up to 128 entries of at most 1 MiB of compact
+JSON each; saving a new key at capacity reclaims an expired entry or raises
+`RefusedError(code="store_full")`. Recognized secret-shaped keys or data
+are refused before writing (`secret_detected`); screen any sensitive data
+before saving rather than relying on pattern detection.
+
+### Local setup and preparation
+
 Use `tokenfold.doctor()` in Python or `await doctor()` in Node to diagnose local
 setup. The client method also checks its explicitly configured store. The report
 includes native and runtime versions, discoverable provider package versions,

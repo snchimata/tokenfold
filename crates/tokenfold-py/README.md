@@ -27,4 +27,9 @@ Use `tokenfold.lowlevel` for detection, local counts, and report parsing.
 The SDK does not read config files by default. Use `Tokenfold.from_config()`
 to opt in to CLI config discovery, or pass a specific TOML path. This does not
 enable storage.
+
+With `Tokenfold(store=True, namespace=...)`, use `save`, `load`, `keys`, and
+`delete` to pass exact local context to another process using the same store
+and namespace.
+
 See the [0.7 migration guide](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration.md).

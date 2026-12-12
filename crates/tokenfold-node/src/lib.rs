@@ -184,6 +184,16 @@ impl NativeSdkClient {
         ))
     }
 
+    #[napi(js_name = "handoffJson")]
+    pub fn handoff_json(&self, wire: String) -> AsyncTask<SdkClientTask> {
+        AsyncTask::new(SdkClientTask(
+            Arc::clone(&self.0),
+            wire,
+            |client, wire, _| client.handoff_json(wire),
+            None,
+        ))
+    }
+
     #[napi(js_name = "statsJson")]
     pub fn stats_json(&self) -> Result<String> {
         self.0.stats_json().map_err(|_| error("InternalError"))

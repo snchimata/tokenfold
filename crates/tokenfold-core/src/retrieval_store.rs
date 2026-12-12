@@ -26,6 +26,7 @@ use sha2::{Digest, Sha256};
 use crate::errors::TokenFoldError;
 use crate::transforms::redaction;
 
+pub(crate) mod handoff;
 mod query;
 mod restore;
 pub use query::RetrievalQuery;
@@ -1366,15 +1367,18 @@ fn unique_sidecar(path: &Path, label: &str) -> PathBuf {
 
 fn stage_file(path: &Path, bytes: &[u8]) -> Result<PathBuf, TokenFoldError> {
     let temp = unique_sidecar(path, "tmp");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)?;
+    write_stage(&temp, bytes, OpenOptions::new())?;
+    Ok(temp)
+}
+
+fn write_stage(path: &Path, bytes: &[u8], mut options: OpenOptions) -> Result<(), TokenFoldError> {
+    let mut file = options.write(true).create_new(true).open(path)?;
     if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_all()) {
-        std::fs::remove_file(&temp).ok();
+        drop(file);
+        std::fs::remove_file(path).ok();
         return Err(error.into());
     }
-    Ok(temp)
+    Ok(())
 }
 
 fn publish_file(temp: &Path, destination: &Path) -> Result<(), TokenFoldError> {

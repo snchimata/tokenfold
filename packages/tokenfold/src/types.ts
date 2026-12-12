@@ -89,7 +89,19 @@ export function hasOpaqueToolBrand(value: object): boolean {
   return nodeTypes.isDate(value) || nodeTypes.isUint8Array(value);
 }
 /** Reject JSON coercions before serialization; native code owns source limits and policy. */
-export function json(value: unknown, pathErrors = false): string {
+export interface JsonLimits { readonly maxUnits: number; readonly preserveNegativeZero?: boolean }
+export class JsonBudgetExceeded extends Error {}
+
+export function json(value: unknown, pathErrors = false, limits?: JsonLimits): string {
+  let remaining = limits?.maxUnits ?? 0;
+  let budgetError: JsonBudgetExceeded | undefined;
+  const charge = (units: number) => {
+    if ((remaining -= units) < 0) {
+      budgetError = new JsonBudgetExceeded();
+      throw budgetError;
+    }
+  };
+  let negativeZero = false;
   const active = new Set<object>();
   const path: Array<[number, boolean]> = [];
   let diagnostic: InvalidInputError | undefined;
@@ -99,12 +111,18 @@ export function json(value: unknown, pathErrors = false): string {
     diagnostic = new InvalidInputError(`${kind}${where}`);
     throw diagnostic;
   };
-  const walk = (v: unknown, depth: number): void => {
+  const walk = (v: unknown, depth: number, arrayIndex = false): void => {
     if (depth > (pathErrors ? 64 : 70)) invalid('invalid JSON depth');
-    if (v === null || typeof v === 'boolean') return;
-    if (typeof v === 'string') { if (!v.isWellFormed()) invalid('invalid Unicode string'); return; }
+    if (v === null || typeof v === 'boolean') { if (limits) charge(4); return; }
+    if (typeof v === 'string') {
+      if (limits && !arrayIndex) charge(v.length + 2);
+      if (!v.isWellFormed()) invalid('invalid Unicode string');
+      return;
+    }
     if (typeof v === 'number') {
+      if (limits) charge(1);
       if (!Number.isFinite(v)) invalid('non-finite number');
+      if (limits?.preserveNegativeZero && Object.is(v, -0)) negativeZero = true;
       if (Number.isInteger(v) && !Number.isSafeInteger(v)) invalid('unsafe integer');
       return;
     }
@@ -117,13 +135,15 @@ export function json(value: unknown, pathErrors = false): string {
       invalid('unsupported object');
     }
     active.add(v);
+    if (limits) charge(2 + (array ? Math.max(0, v.length - 1) : 0));
     let index = 0;
     for (const key of Reflect.ownKeys(v)) {
       if (array && key === 'length') continue;
       if (pathErrors) path.push([index++, !array]);
       const descriptor = Object.getOwnPropertyDescriptor(v, key);
       if (typeof key !== 'string' || !descriptor?.enumerable || !('value' in descriptor)) return invalid('invalid JSON property');
-      walk(key, depth); walk(descriptor.value, depth + 1);
+      if (limits && !array) charge(1);
+      walk(key, depth, array); walk(descriptor.value, depth + 1);
       if (pathErrors) path.pop();
     }
     if (array && (Object.keys(v).length !== v.length || !Object.keys(v).every((key,i) => key === String(i)))) invalid('sparse JSON array');
@@ -134,13 +154,22 @@ export function json(value: unknown, pathErrors = false): string {
     if (Object.getPrototypeOf(Array.prototype) !== Object.prototype ||
         hasJsonHook(Object.prototype) || hasJsonHook(Array.prototype)) invalid('unsupported JSON serializer hook');
     walk(value, 0);
-    return JSON.stringify(value);
+    return negativeZero ? stringifyExact(value as JsonValue) : JSON.stringify(value);
   }
   catch (error) {
-    if (pathErrors && diagnostic && error === diagnostic) throw diagnostic;
+    if ((budgetError && error === budgetError) || (pathErrors && diagnostic && error === diagnostic)) throw error;
     throw new InvalidInputError('invalid JSON input');
   }
 }
+// JSON.stringify turns negative zero into positive zero. Only use the alternate encoder
+// on a graph the ordinary validator just admitted, and only when losing that sign matters.
+function stringifyExact(value: JsonValue): string {
+  if (Object.is(value, -0)) return '-0.0';
+  if (!value || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stringifyExact).join(',')}]`;
+  return `{${Object.entries(value).map(([key, child]) => `${JSON.stringify(key)}:${stringifyExact(child)}`).join(',')}}`;
+}
+
 export function tokenCount(value: unknown): TokenCount {
   if (!value || typeof value !== 'object') throw new AccountingError('invalid token count');
   const {tokens, basis} = value as TokenCount;

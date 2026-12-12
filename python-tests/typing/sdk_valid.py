@@ -1,6 +1,6 @@
 from pathlib import Path
 from typing import Literal, assert_type
-from tokenfold import CountInput, Decision, DoctorReport, FormatHint, JsonObject, Tokenfold, doctor, prepare, prepare_request, restore
+from tokenfold import CountInput, Decision, DoctorReport, FormatHint, JsonObject, JsonValue, SavedContext, Tokenfold, doctor, prepare, prepare_request, restore
 from tokenfold.lowlevel import TokenCount, count, detect
 
 assert_type(prepare("text", target_tokens=10), Decision[str])
@@ -27,3 +27,8 @@ assert_type(client.prepare_request(body, protocol="openai_chat",
                                            "reserve_output_tokens": 4096}).output,
             JsonObject)
 assert_type(client.wrap(object()), object)
+
+assert_type(client.save({"task": [1]}, key="next", ttl=30), SavedContext)
+assert_type(client.load("next"), JsonValue)
+assert_type(client.keys(), list[str])
+assert_type(client.delete("next"), bool)

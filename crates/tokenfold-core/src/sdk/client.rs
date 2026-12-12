@@ -427,6 +427,35 @@ impl SdkClient {
         }))
     }
 
+    pub fn handoff_json(&self, wire: &str) -> serde_json::Result<String> {
+        serialize_reply((|| {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(ErrorData::new(Code::Closed));
+            }
+            if super::sdk_off() {
+                return Err(ErrorData::new(Code::EnvOff));
+            }
+            // Bound input before parsing; the compact original has its own tighter cap.
+            if wire.len() > crate::retrieval_store::handoff::MAX_VALUE_BYTES + 1024 {
+                return Err(ErrorData::new(Code::TooLarge));
+            }
+            let bad_option = |_| ErrorData::new(Code::BadOption);
+            let input =
+                crate::safety::parse_unambiguous_json(wire.as_bytes()).map_err(bad_option)?;
+            let call: super::handoff::Call =
+                serde_json::from_value(input).map_err(|_| ErrorData::new(Code::BadOption))?;
+            call.execute(self.store.as_ref()).map_err(|code| {
+                let mut error = ErrorData::new(code);
+                error.message = match code {
+                    Code::SecretDetected => "refusing to store secret-bearing handoff data",
+                    Code::TooLarge => "handoff input exceeds the byte limit",
+                    _ => error.message,
+                };
+                error
+            })
+        })())
+    }
+
     pub fn stats_json(&self) -> serde_json::Result<String> {
         #[derive(Serialize)]
         struct Snapshot<'a> {

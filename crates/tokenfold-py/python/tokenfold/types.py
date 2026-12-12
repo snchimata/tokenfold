@@ -17,8 +17,12 @@ AccountingScope: TypeAlias = Literal["rendered_text", "provider_request"]
 FitReason: TypeAlias = Literal["selection_disabled", "runtime_unavailable", "no_optional_groups", "required_over_budget", "unsupported_selection", "selection_limit", "scorer_failure", "scorer_timeout", "scorer_queue_timeout", "scorer_response_invalid", "no_valid_fit", "no_gain", "unknown_accounting", "estimated_fit"]
 
 
-def _json(value: object, *, path_errors: bool = False) -> str:
-    """Reject coercion and cycles before JSON encoding; source bounds are native-owned."""
+class _JsonBudgetExceeded(Exception):
+    pass
+
+
+def _json(value: object, *, path_errors: bool = False, max_units: int | None = None) -> str:
+    """Reject coercion and cycles before JSON encoding; native code owns the exact byte limit."""
     active: set[int] = set()
     path: list[tuple[int, bool]] = []
 
@@ -28,6 +32,15 @@ def _json(value: object, *, path_errors: bool = False) -> str:
         # Object member positions, unlike keys or types supplied by the caller, are safe to log.
         location = "$" + "".join(f"[member {index}]" if member else f"[{index}]" for index, member in path)
         return InvalidInputError(f"{detail or message} at {location}")
+
+    bounded = max_units is not None
+    remaining = 0 if max_units is None else max_units
+
+    def charge(units: int) -> None:
+        nonlocal remaining
+        remaining -= units
+        if remaining < 0:
+            raise _JsonBudgetExceeded()
 
     def check_text(text: str) -> None:
         if not text.isascii():
@@ -40,12 +53,18 @@ def _json(value: object, *, path_errors: bool = False) -> str:
         if depth > 64:
             raise invalid("JSON depth exceeds 64")
         if type(item) is str:
+            if bounded:
+                charge(len(item) + 2)
             if path_errors:
                 check_text(item)
             return
         if item is None or type(item) is bool:
+            if bounded:
+                charge(4)
             return
         if type(item) is int or type(item) is float:
+            if bounded:
+                charge(1)
             if path_errors and type(item) is int and abs(item) > 2**53 - 1:
                 raise invalid("unsafe JSON number", "unsafe integer")
             if not math.isfinite(item):
@@ -59,12 +78,16 @@ def _json(value: object, *, path_errors: bool = False) -> str:
         if id(item) in active:
             raise invalid("invalid JSON value or cycle", "cyclic object")
         active.add(id(item))
+        if bounded:
+            charge(2 + max(0, len(item) - 1))
         if type(item) is dict:
             for index, (key, child) in enumerate(item.items()):
                 if path_errors:
                     path.append((index, True))
                 if type(key) is not str:
                     raise invalid("JSON keys must be strings")
+                if bounded:
+                    charge(len(key) + 3)
                 if path_errors:
                     check_text(key)
                 walk(child, depth + 1)

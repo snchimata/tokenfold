@@ -653,6 +653,11 @@ impl SdkClient {
             .map_err(|_| InternalError::new_err("native restore failed"))
     }
 
+    fn handoff_json(&self, py: Python<'_>, wire: String) -> PyResult<String> {
+        py.detach(|| self.0.handoff_json(&wire))
+            .map_err(|_| InternalError::new_err("native handoff failed"))
+    }
+
     fn stats_json(&self) -> PyResult<String> {
         self.0
             .stats_json()

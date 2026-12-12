@@ -26,5 +26,10 @@ still ships as the `tokenfold` executable; `tokenfold/cli` is not a JS import.
 Linux x64 and arm64 use distinct native packages for glibc and musl. On Alpine,
 the SDK loads the matching `@tokenfold/native-linux-*-musl` addon; it never
 falls back to a glibc addon or the CLI.
+
+With `new Tokenfold({ store: true, namespace })`, use the async `save`,
+`load`, `keys`, and `delete` methods to pass exact local context to another
+process using the same store and namespace.
+
 See the [0.7 migration guide](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration.md)
 or [0.6 notes](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration-0.6.md).

@@ -21,6 +21,7 @@ use crate::{
 };
 
 mod client;
+mod handoff;
 mod restore;
 mod stepped;
 mod wrapper;
@@ -155,6 +156,9 @@ enum Code {
     BadOption,
     NotJson,
     NeedsStore,
+    StoreUnavailable,
+    StoreFull,
+    EnvOff,
     NamespaceDenied,
     TooLarge,
     Expired,
@@ -184,6 +188,18 @@ impl ErrorData {
             Code::BadOption => ("input_error", "invalid or unsupported SDK option"),
             Code::NotJson => ("input_error", "input is not supported JSON"),
             Code::NeedsStore => ("unavailable_error", "this operation needs a store"),
+            Code::StoreUnavailable => (
+                "unavailable_error",
+                "the local handoff store is unavailable",
+            ),
+            Code::StoreFull => (
+                "refused_error",
+                "the handoff namespace has reached its entry cap",
+            ),
+            Code::EnvOff => (
+                "unavailable_error",
+                "the SDK off switch disables local handoff",
+            ),
             Code::NamespaceDenied => ("refused_error", "retrieval namespace is not authorized"),
             Code::TooLarge => ("refused_error", "restored output exceeds the byte limit"),
             Code::Expired => ("missing_error", "the stored original expired"),

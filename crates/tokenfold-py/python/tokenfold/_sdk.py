@@ -18,7 +18,7 @@ from uuid import uuid4
 from . import _native
 from .accounting import TokenCount
 from .errors import InvalidInputError
-from .types import AccountingScope, CountBasis, JsonValue, _json
+from .types import AccountingScope, CountBasis, JsonValue, _JsonBudgetExceeded, _json
 
 Mode = Literal["optimize", "observe", "passthrough"]
 Fidelity = Literal["lossless", "reversible", "lossy"]
@@ -149,6 +149,11 @@ class PrepareOptions(RequestOptions, total=False):
     query: str | None
 
 
+class SavedContext(TypedDict):
+    key: str
+    output: str
+
+
 class RestoreOptions(TypedDict, total=False):
     query: str | None
     protocol: Protocol
@@ -234,9 +239,12 @@ class Stats:
     unwrapped_calls: int
 
 
-def _wire(value: object, code: str = "not_json", *, path_errors: bool = False) -> str:
+def _wire(value: object, code: str = "not_json", *, path_errors: bool = False,
+          max_units: int | None = None) -> str:
     try:
-        return _json(value, path_errors=path_errors)
+        return _json(value, path_errors=path_errors, max_units=max_units)
+    except _JsonBudgetExceeded:
+        raise RefusedError("too_large", "handoff input exceeds the byte limit") from None
     except InvalidInputError as error:
         raise InputError(code, str(error)) from None
 
@@ -247,6 +255,8 @@ _OPAQUE_PART_FIELDS = {
     "openai_responses": "opaque_responses_part",
 }
 _MAX_OPAQUE_SLOTS = 16
+_MAX_HANDOFF_JSON_UNITS = 1024 * 1024
+_MAX_HANDOFF_OPTION_UNITS = 1024
 
 
 def _opaque_tool_atom(value):
@@ -515,6 +525,27 @@ class Tokenfold:
             raise InputError("bad_option", "invalid restore options")
         wire = _wire({"text": text_or_ref, **options})
         return cast(str, _reply(self._client.restore_json(wire))["output"])
+
+    def save(self, value: JsonValue, *, key: str | None = None, ttl: int | None = None) -> SavedContext:
+        """Save a local value and return its handoff key and compact text."""
+        source = _wire(value, path_errors=True, max_units=_MAX_HANDOFF_JSON_UNITS)
+        params = _wire({"key": key, "ttl": ttl}, "bad_option", max_units=_MAX_HANDOFF_OPTION_UNITS)
+        call = f'{{"op":"save","value":{source},{params[1:]}'
+        return cast(SavedContext, _reply(self._client.handoff_json(call)))
+
+    def load(self, key: str) -> JsonValue:
+        """Return the original value or raise MissingError for an absent or expired key."""
+        call = _wire({"op": "load", "key": key}, "bad_option", max_units=_MAX_HANDOFF_OPTION_UNITS)
+        return cast(JsonValue, _reply(self._client.handoff_json(call))["value"])
+
+    def keys(self) -> list[str]:
+        """List the live handoff keys in this client's namespace."""
+        return cast(list[str], _reply(self._client.handoff_json('{"op":"keys"}'))["keys"])
+
+    def delete(self, key: str) -> bool:
+        """Remove the original; return False when its key is absent."""
+        call = _wire({"op": "delete", "key": key}, "bad_option", max_units=_MAX_HANDOFF_OPTION_UNITS)
+        return cast(bool, _reply(self._client.handoff_json(call))["deleted"])
 
     @staticmethod
     def retrieve_tool(protocol: Protocol) -> dict[str, JsonValue]:

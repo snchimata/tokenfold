@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 import { types as nodeTypes } from 'node:util';
 import { native, type NativeCancellation, type NativeSdkClient } from './native.js';
 import { InvalidInputError } from './errors.js';
-import { freeze, hasOpaqueToolBrand, json, tokenCount, type AccountingScope, type CountBasis, type JsonObject, type JsonValue, type TokenCount } from './types.js';
+import { freeze, hasOpaqueToolBrand, json, JsonBudgetExceeded, tokenCount, type AccountingScope, type CountBasis, type JsonLimits, type JsonObject, type JsonValue, type TokenCount } from './types.js';
 
 type Mode = 'optimize' | 'observe' | 'passthrough';
 type Fidelity = 'lossless' | 'reversible' | 'lossy';
@@ -98,6 +98,16 @@ export interface PrepareOptions {
   signal?: AbortSignal;
 }
 export interface RequestOptions extends Omit<PrepareOptions, 'format' | 'query'> { protocol: Protocol }
+export interface SaveOptions {
+  readonly key?: string;
+  readonly ttl?: number;
+}
+
+export interface SavedContext {
+  readonly key: string;
+  readonly output: string;
+}
+
 export interface RestoreOptions {
   query?: string | null;
   /** Expand line-block references in a complete serialized provider request. */
@@ -208,15 +218,16 @@ function reply<T>(source: string, notify?: (receipt: JsonObject) => JsonObject, 
   }
   return value as T;
 }
-function wire(value: unknown, code = 'not_json', pathErrors = false): string {
-  try { return json(value, pathErrors); }
+function wire(value: unknown, code = 'not_json', pathErrors = false, limits?: JsonLimits): string {
+  try { return json(value, pathErrors, limits); }
   catch (error) {
+    if (error instanceof JsonBudgetExceeded) throw new RefusedError('too_large', 'handoff input exceeds the byte limit');
     if (pathErrors && error instanceof InvalidInputError) throw new InputError(code, error.message);
     throw new InputError(code, code === 'not_json' ? 'invalid JSON input' : 'invalid SDK options');
   }
 }
-function optionObject(value: unknown): Record<string, unknown> {
-  const snapshot: unknown = JSON.parse(wire(value, 'bad_option'));
+function optionObject(value: unknown, limits?: JsonLimits): Record<string, unknown> {
+  const snapshot: unknown = JSON.parse(wire(value, 'bad_option', false, limits));
   if (snapshot === null || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
     throw new InputError('bad_option', 'invalid SDK options');
   }
@@ -434,6 +445,10 @@ function decision<T>(fields: Decision<T>): Decision<T> {
   return fields;
 }
 
+// Lower bounds on JSON encoding prevent shared host objects from expanding unboundedly.
+const HANDOFF_VALUE_LIMIT = { maxUnits: 1024 * 1024, preserveNegativeZero: true } as const;
+const HANDOFF_OPTIONS_LIMIT = { maxUnits: 1024 } as const;
+
 export class Tokenfold {
   readonly #client: NativeSdkClient;
   readonly #onReceipt: ReceiptHook | null;
@@ -581,6 +596,32 @@ export class Tokenfold {
     }
     const result = await this.#client.restoreJson(wire({ text: textOrRef, ...params }));
     return reply<{ output: string }>(result).output;
+  }
+
+  /** Save a local value and return its handoff key and compact text. */
+  async save(value: JsonValue, options: SaveOptions = {}): Promise<SavedContext> {
+    const source = wire(value, 'not_json', true, HANDOFF_VALUE_LIMIT);
+    const params = optionObject(options, HANDOFF_OPTIONS_LIMIT);
+    if (Object.keys(params).some(key => key !== 'key' && key !== 'ttl')) {
+      throw new InputError('bad_option', 'invalid save options');
+    }
+    const header = JSON.stringify({ op: 'save', ...params });
+    return reply<SavedContext>(await this.#client.handoffJson(`${header.slice(0, -1)},"value":${source}}`));
+  }
+
+  /** Return the original value; throws MissingError for an absent or expired key. */
+  async load(key: string): Promise<JsonValue> {
+    return reply<{ value: JsonValue }>(await this.#client.handoffJson(wire({ op: 'load', key }, 'bad_option', false, HANDOFF_OPTIONS_LIMIT))).value;
+  }
+
+  /** List the live handoff keys in this client's namespace. */
+  async keys(): Promise<string[]> {
+    return reply<{ keys: string[] }>(await this.#client.handoffJson('{"op":"keys"}')).keys;
+  }
+
+  /** Remove the original; return false when its key is absent. */
+  async delete(key: string): Promise<boolean> {
+    return reply<{ deleted: boolean }>(await this.#client.handoffJson(wire({ op: 'delete', key }, 'bad_option', false, HANDOFF_OPTIONS_LIMIT))).deleted;
   }
 
   retrieveTool(protocol: Protocol): JsonObject { return retrieveTool(protocol); }

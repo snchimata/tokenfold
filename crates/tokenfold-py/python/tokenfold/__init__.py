@@ -21,6 +21,7 @@ from ._sdk import (
     RefusedError as RefusedError,
     RequestOptions as RequestOptions,
     RestoreOptions as RestoreOptions,
+    SavedContext as SavedContext,
     Stats as Stats,
     Tokenfold as Tokenfold,
     TokenfoldError as TokenfoldError,
