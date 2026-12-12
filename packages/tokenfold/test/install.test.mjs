@@ -71,6 +71,16 @@ test('fresh packed install outside checkout: public SDK, CLI launcher, missing a
       TOKENFOLD_DATA_DIR:join(temp,'data'),TOKENFOLD_CONFIG_DIR:join(temp,'config'),TOKENFOLD_SDK_OFF:'0'};
     const output=execFileSync(process.execPath,[script],{cwd:install,env:cleanEnv,encoding:'utf8'});
     assert.equal(JSON.parse(output).core,true);
+    const installedPackage=join(install,'node_modules/tokenfold');
+    const nodeSection=readFileSync(join(root,'README.md'),'utf8').split('### TypeScript / Node.js')[1]?.split('\n### ')[0];
+    for (const [readme,text] of [['root README',nodeSection],
+      ['npm README',readFileSync(join(installedPackage,'README.md'),'utf8')]]) {
+      const snippet=text?.match(/^```js\r?\n([\s\S]*?)^```/m)?.[1];
+      assert.ok(snippet,`${readme} must include its Node quickstart`);
+      const result=execFileSync(process.execPath,['--input-type=module','-e',snippet],
+        {cwd:install,env:cleanEnv,encoding:'utf8'});
+      assert.deepEqual(JSON.parse(result),{answer:42},readme);
+    }
     copyFileSync(join(root,'examples/sdk_fit.mjs'),join(install,'example.mjs'));
     execFileSync(process.execPath,['example.mjs'],{cwd:install,env:cleanEnv,stdio:'pipe'});
     for (const name of ['quickstart.mjs','openai_payload.json','api_response.json']) {
@@ -78,7 +88,6 @@ test('fresh packed install outside checkout: public SDK, CLI launcher, missing a
     }
     const quickstart=execFileSync(process.execPath,['quickstart.mjs'],{cwd:install,env:cleanEnv,encoding:'utf8'});
     assert.match(quickstart,/== explicit folded ==/);
-    const installedPackage=join(install,'node_modules/tokenfold');
     const launcher=join(installedPackage,'bin/tokenfold.js');
     const cli=execFileSync(process.execPath,[launcher,'--version'],{
       cwd:install,env:{...cleanEnv,TOKENFOLD_BINARY_PATH:process.env.TOKENFOLD_TEST_BINARY},encoding:'utf8',
