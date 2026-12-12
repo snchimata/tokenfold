@@ -79,7 +79,8 @@ class StageAssets(unittest.TestCase):
         self.write_checksum(path)
         self.expected.add(filename)
 
-    def write_bundle(self, *, version=VERSION, bad_checksum=False, inaccurate_licenses=False):
+    def write_bundle(self, *, version=VERSION, bad_checksum=False, inaccurate_licenses=False,
+                     duplicate_index_field=False):
         bundle = self.dist / "sbom/tokenfold-sboms.tar.gz"
         inventories = []
         with tarfile.open(bundle, "w:gz") as archive:
@@ -107,14 +108,17 @@ class StageAssets(unittest.TestCase):
                     add(file, data)
                     digest = "0" * 64 if bad_checksum else hashlib.sha256(data).hexdigest()
                     inventories.append({"binary": binary, "target": target, "file": file, "sha256": digest})
-            add("index.json", json.dumps({
+            index = json.dumps({
                 "version": version, "inventories": inventories,
                 "third_party_licenses": [{
                     "name": "fixture-dep", "version": "1.2.3", "purl": "pkg:cargo/fixture-dep@1.2.3",
                     "declared": [{"expression": "MIT" if inaccurate_licenses else "MIT OR Apache-2.0"}],
                     "inventories": sorted(entry["file"] for entry in inventories),
                 }],
-            }).encode())
+            })
+            if duplicate_index_field:
+                index = '{"version": "misleading", ' + index[1:]
+            add("index.json", index.encode())
 
     def asset(self, folder, name, *, checksum=False, public=True):
         path = self.dist / folder / name
@@ -218,6 +222,10 @@ class StageAssets(unittest.TestCase):
         sidecar.write_text(original)
         sidecar.with_suffix("").write_text("wrong bytes")
         self.assert_refused("checksum")
+
+    def test_rejects_duplicate_sbom_index_keys(self):
+        self.write_bundle(duplicate_index_field=True)
+        self.assert_refused("duplicate JSON key")
 
     def test_rejects_corrupt_wrong_version_or_mismatched_sbom_bundle(self):
         (self.dist / "sbom/tokenfold-sboms.tar.gz").write_text("not a gzip archive")

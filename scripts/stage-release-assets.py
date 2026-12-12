@@ -1,7 +1,6 @@
 """Validate the public asset inventory before giving files to GitHub Releases."""
 import gzip
 import hashlib
-import json
 from pathlib import Path
 import re
 import shutil
@@ -9,7 +8,7 @@ import sys
 import tarfile
 import zlib
 
-from release_sboms import MAX_DOCUMENT_BYTES, decode_inventory, third_party_licenses
+from release_sboms import MAX_DOCUMENT_BYTES, decode_inventory, decode_json, third_party_licenses
 
 
 # Keep in sync with the CLI release matrix. Both GNU and musl npm addons stay
@@ -70,7 +69,7 @@ def verify_sboms(path: Path, version: str) -> None:
             ):
                 raise ValueError("unexpected SBOM bundle members")
             with archive.extractfile("index.json") as entry:
-                index = json.load(entry)
+                index = decode_json(entry.read(), "SBOM index")
             if index["version"] != version:
                 raise ValueError(f"SBOM bundle version does not match {version}")
             entries = index["inventories"]
@@ -88,7 +87,7 @@ def verify_sboms(path: Path, version: str) -> None:
                 documents[name] = decode_inventory(raw, *expected[name], version, name)
             if index.get("third_party_licenses") != third_party_licenses(documents):
                 raise ValueError("license report does not match the bundled SBOMs")
-    except (tarfile.TarError, EOFError, AttributeError, KeyError, TypeError, json.JSONDecodeError) as error:
+    except (tarfile.TarError, EOFError, AttributeError, KeyError, TypeError, ValueError) as error:
         raise ValueError(f"invalid SBOM bundle: {error}") from error
 
 

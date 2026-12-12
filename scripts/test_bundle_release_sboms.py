@@ -78,6 +78,32 @@ class BundleSboms(unittest.TestCase):
         self.assertIn(proxy.name, result.stderr)
         self.assertFalse(self.bundle.exists())
 
+    def test_rejects_ambiguous_declarations_before_writing_bundle(self):
+        proxy = next((self.root / "crates/tokenfold-proxy").glob("*.cdx.json"))
+        inventory = proxy.read_text()
+        for declaration in (
+            '{}',
+            '[{"expression": "MIT", "license": {"id": "Apache-2.0"}}]',
+            '[{"license": {"id": "MIT", "name": "Apache License"}}]',
+            '[{"expression": "MIT", "expression": "Apache-2.0"}]',
+        ):
+            with self.subTest(declaration=declaration):
+                proxy.write_text(inventory.replace('[{"expression": "MIT OR Apache-2.0"}]', declaration))
+                result = self.run_bundle()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("invalid declared license" if declaration.count('"expression"') < 2
+                              else "duplicate JSON key", result.stderr)
+                self.assertFalse(self.bundle.exists())
+
+    def test_rejects_unrecognized_local_packages_with_tokenfold_prefix(self):
+        proxy = next((self.root / "crates/tokenfold-proxy").glob("*.cdx.json"))
+        proxy.write_text(proxy.read_text().replace("fixture-dep", "tokenfold-external").replace(
+            "tokenfold-external@1.2.3", "tokenfold-external@1.2.3?download_url=file://../external"))
+        result = self.run_bundle()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unexpected non-workspace local package", result.stderr)
+        self.assertFalse(self.bundle.exists())
+
     def test_refuses_same_binary_under_the_wrong_target_filename(self):
         directory = self.root / "crates/tokenfold-proxy"
         linux, windows = (directory / f"tokenfold-proxy_bin_{target}.cdx.json" for target in TARGETS)

@@ -4,12 +4,30 @@ from urllib.parse import parse_qs
 
 
 MAX_DOCUMENT_BYTES = 8 * 1024 * 1024
+# Local package identities for the standalone binary SBOMs; keep in sync with Cargo.toml.
+WORKSPACE_PACKAGES = frozenset(
+    f"tokenfold-{suffix}" for suffix in (
+        "adapters", "admin", "cli", "core", "image", "learn", "node", "output", "proxy", "py", "rag"
+    )
+)
+
+
+def decode_json(raw, context):
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate JSON key {key!r} in {context}")
+            result[key] = value
+        return result
+
+    return json.loads(raw, object_pairs_hook=unique_object)
 
 
 def decode_inventory(raw, binary, target, version, context):
     if len(raw) > MAX_DOCUMENT_BYTES:
         raise ValueError(f"oversized SBOM: {context}")
-    doc = json.loads(raw)
+    doc = decode_json(raw, context)
     metadata = doc.get("metadata", {})
     root = metadata.get("component", {})
     if (doc.get("bomFormat"), root.get("type"), root.get("name"), root.get("version")) != (
@@ -24,14 +42,21 @@ def decode_inventory(raw, binary, target, version, context):
 
 
 def declared_choices(component, inventory):
+    def one_field(data, fields):
+        keys = data.keys() & fields if isinstance(data, dict) else ()
+        if len(keys) != 1:
+            raise ValueError(f"invalid declared license in {inventory}")
+        key, = keys
+        return key, data[key]
+
+    declarations = component.get("licenses", [])
+    if not isinstance(declarations, list):
+        raise ValueError(f"invalid declared license list in {inventory}")
     choices = []
-    for choice in component.get("licenses", []):
-        if "expression" in choice:
-            kind, value = "expression", choice["expression"]
-        else:
-            license_data = choice.get("license", {})
-            kind = "id" if "id" in license_data else "name"
-            value = license_data.get(kind)
+    for declaration in declarations:
+        kind, value = one_field(declaration, {"expression", "license"})
+        if kind == "license":
+            kind, value = one_field(value, {"id", "name"})
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"invalid declared license in {inventory}")
         choices.append((kind, value))
@@ -47,7 +72,7 @@ def third_party_licenses(documents):
                 raise ValueError(f"missing package identity in {inventory}")
             _, _, qualifiers = purl.partition("?")
             local = any(url.startswith("file:") for url in parse_qs(qualifiers).get("download_url", []))
-            if local and name.startswith("tokenfold-") and purl.startswith(f"pkg:cargo/{name}@"):
+            if local and name in WORKSPACE_PACKAGES and purl.startswith(f"pkg:cargo/{name}@{version}?"):
                 continue  # Cargo represents the Tokenfold workspace dependencies as local packages.
             if local:
                 raise ValueError(f"unexpected non-workspace local package in {inventory}")
