@@ -961,6 +961,49 @@ test('typed JSON uses the shared number baseline and restores text digits', asyn
   assert.equal(await sdk.restore(folded.output), text);
 });
 
+test('direct provider preparation rejects Proxy and subclass hooks before serialization', async t => {
+  const tf = new Tokenfold();
+  const options = { protocol: 'openai_chat', policy: { deadlineMs: 0 } };
+  const body = { model: 'gpt-4o', messages: [] };
+  try {
+    await t.test('root and nested objects cannot invoke Proxy traps', async () => {
+      const seen = [];
+      const protectedObject = value => new Proxy(value, {
+        getPrototypeOf() {
+          seen.push('prototype lookup');
+          throw new Error('private prototype trap');
+        },
+        ownKeys() {
+          seen.push('key enumeration');
+          throw new Error('private key trap');
+        },
+      });
+      for (const request of [protectedObject(body), { ...body, metadata: protectedObject({}) }]) {
+        await assert.rejects(tf.prepareRequest(request, options), { name: 'InputError', code: 'not_json' });
+      }
+      assert.deepEqual(seen, []);
+    });
+
+    await t.test('an array subclass cannot run inherited toJSON', async () => {
+      const seen = [];
+      class Messages extends Array {
+        toJSON() {
+          seen.push('custom JSON');
+          throw new Error('private serialization hook');
+        }
+      }
+      await assert.rejects(tf.prepareRequest({ ...body, messages: new Messages() }, options),
+        { name: 'InputError', code: 'not_json' });
+      assert.deepEqual(seen, []);
+    });
+
+    await t.test('ordinary arrays and null-prototype records remain supported', async () => {
+      const request = Object.assign(Object.create(null), { ...body, metadata: { valid: [1, null] } });
+      assert.equal((await tf.prepareRequest(request, options)).output, request);
+    });
+  } finally { tf.close(); }
+});
+
 test('typed JSON error reports a position without user keys, values or traps', async () => {
   for (const [bad, label] of [[NaN, 'non-finite number'], [Infinity, 'non-finite number'],
     [2 ** 53, 'unsafe integer'], [999n, 'bigint'], ['\ud800', 'invalid Unicode string']]) {

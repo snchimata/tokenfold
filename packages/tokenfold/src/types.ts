@@ -99,11 +99,11 @@ export function json(value: unknown, pathErrors = false): string {
       return;
     }
     if (typeof v !== 'object' || v === null) return invalid(`unsupported ${typeof v}`);
-    if (pathErrors && nodeTypes.isProxy(v)) invalid('unsupported object');
+    if (nodeTypes.isProxy(v)) invalid('unsupported object');
     if (active.has(v)) invalid('cyclic object');
     const array = Array.isArray(v);
     const proto = Object.getPrototypeOf(v);
-    if (array ? pathErrors && proto !== Array.prototype : proto !== Object.prototype && proto !== null) {
+    if (array ? proto !== Array.prototype : proto !== Object.prototype && proto !== null) {
       invalid('unsupported object');
     }
     active.add(v);

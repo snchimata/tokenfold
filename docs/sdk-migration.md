@@ -45,6 +45,8 @@ Python also supports an unsupported typed value at that single text slot, such
 as `datetime`, `Decimal`, or `bytes`, without inspecting or rendering it.
 Other non-JSON shapes may still be rejected, as is unverified tool linkage. This
 check does not validate the provider's complete request schema.
+Node SDK JSON inputs must use plain arrays and records; Proxies and Array
+subclasses are rejected before their serialization hooks can run.
 
 By default, SDK provider calls use the bundled model registry. Naming a model
 in the request does not load local overrides. The explicit SDK `model` option
