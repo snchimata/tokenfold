@@ -1,7 +1,37 @@
 use std::path::{Path, PathBuf};
 
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
+use serde::Serialize;
 use tokenfold_core::TokenFoldError;
+
+pub(super) const PROFILE_PORT: u16 = 8787;
+
+#[derive(Clone, Copy, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Profile {
+    Claude,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct ActiveProfile {
+    pub(super) registry: PathBuf,
+    pub(super) pid: u32,
+    pub(super) unit_sha256: String,
+}
+
+pub(super) fn active_profile(profile: Profile) -> Option<ActiveProfile> {
+    #[cfg(target_os = "linux")]
+    return linux::manager()
+        .ok()?
+        .active_profile(profile)
+        .ok()
+        .flatten();
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = profile;
+        None
+    }
+}
 
 #[derive(Subcommand)]
 pub(super) enum Action {
@@ -16,6 +46,9 @@ pub(super) enum Action {
         /// Absolute path to the trusted tokenfold-proxy executable.
         #[arg(long)]
         proxy: PathBuf,
+        /// Install an isolated service for explicit warm joins by Claude Code.
+        #[arg(long, value_enum)]
+        profile: Option<Profile>,
     },
     Start,
     Stop,
@@ -27,7 +60,7 @@ pub(super) enum Action {
 impl Action {
     fn installation_proxy(&self) -> Option<&Path> {
         match self {
-            Self::Install { proxy } | Self::Ensure { proxy } => Some(proxy),
+            Self::Install { proxy } | Self::Ensure { proxy, .. } => Some(proxy),
             _ => None,
         }
     }
@@ -56,17 +89,20 @@ mod linux {
     use serde::Serialize;
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, Read, Write};
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, symlink};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, symlink};
     use std::process::Command;
 
     const UNIT: &str = "tokenfold.service";
     const HEADER: &str = "# Tokenfold managed unit v1\n[Unit]\nDescription=Tokenfold loopback proxy\n\n[Service]\nType=exec\nExecStart=\"";
     const ARG: &str = "\" --config \"";
-    const FOOTER: &str = "\" --bind 127.0.0.1:8787\nRestart=on-failure\nRestartSec=2s\n\n[Install]\nWantedBy=default.target\n";
+    const BIND: &str = "\" --bind 127.0.0.1:8787";
+    const CLAUDE_PROFILE: &str = " --upstream https://api.anthropic.com --client-usage uncompressed --preset balanced\nEnvironment=\"TOKENFOLD_DATA_DIR=";
+    const FOOTER: &str =
+        "\nRestart=on-failure\nRestartSec=2s\n\n[Install]\nWantedBy=default.target\n";
     const SHOW: &[&str] = &[
         "show",
         "--all",
-        "--property=LoadState,ActiveState,FragmentPath,DropInPaths,NeedDaemonReload",
+        "--property=LoadState,ActiveState,FragmentPath,DropInPaths,NeedDaemonReload,MainPID",
         UNIT,
     ];
     const MAX_UNIT: usize = 4096;
@@ -82,18 +118,7 @@ mod linux {
         config: Option<&Path>,
         json: bool,
     ) -> Result<i32, TokenFoldError> {
-        let uid = fs::metadata("/proc/self")?.uid();
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|value| PathBuf::from(value).join(".config")))
-            .ok_or_else(|| {
-                problem("set an absolute HOME or XDG_CONFIG_HOME to manage a user service")
-            })?;
-        let mut service = Service {
-            paths: Paths::new(base, uid)?,
-            run: systemctl,
-        };
+        let mut service = manager()?;
         let state = service.handle(action, proxy, config)?;
         if json {
             println!("{}", crate::json_pretty(&state)?);
@@ -104,6 +129,23 @@ mod linux {
             );
         }
         Ok(0)
+    }
+
+    type UserManager = Service<fn(&[&str]) -> Result<String, TokenFoldError>>;
+
+    pub(super) fn manager() -> Result<UserManager, TokenFoldError> {
+        let uid = fs::metadata("/proc/self")?.uid();
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|value| PathBuf::from(value).join(".config")))
+            .ok_or_else(|| {
+                problem("set an absolute HOME or XDG_CONFIG_HOME to manage a user service")
+            })?;
+        Ok(Service {
+            paths: Paths::new(base, uid)?,
+            run: systemctl,
+        })
     }
 
     fn systemctl(args: &[&str]) -> Result<String, TokenFoldError> {
@@ -185,6 +227,36 @@ mod linux {
                 ));
             }
             Ok(())
+        }
+
+        fn profile_data(
+            &self,
+            base: &Path,
+            profile: Profile,
+            create: bool,
+        ) -> Result<PathBuf, TokenFoldError> {
+            self.checked_directory(base)?;
+            let parent = base.join("services");
+            let name = match profile {
+                Profile::Claude => "claude",
+            };
+            let data = parent.join(name);
+            for path in [&parent, &data] {
+                if create && optional_metadata(path)?.is_none() {
+                    match fs::DirBuilder::new().mode(0o700).create(path) {
+                        Ok(()) => (),
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                self.checked_directory(path)?;
+            }
+            if fs::symlink_metadata(&data)?.mode() & 0o077 != 0 || safe_unit_path(&data).is_none() {
+                return Err(problem(
+                    "service profile data requires a private, literal directory",
+                ));
+            }
+            Ok(data)
         }
 
         fn read_unit(&self) -> Result<Option<String>, TokenFoldError> {
@@ -293,15 +365,23 @@ mod linux {
             })
     }
 
-    fn unit_paths(body: &str) -> Option<(&Path, &Path)> {
-        let (proxy, config) = body
+    fn unit_paths(body: &str) -> Option<(&Path, &Path, Option<&Path>)> {
+        let (proxy, rest) = body
             .strip_prefix(HEADER)?
             .strip_suffix(FOOTER)?
             .split_once(ARG)?;
+        let (config, tail) = rest.split_once(BIND)?;
         let (proxy, config) = (Path::new(proxy), Path::new(config));
         safe_unit_path(proxy)?;
         safe_unit_path(config)?;
-        Some((proxy, config))
+        let data = if tail.is_empty() {
+            None
+        } else {
+            let path = Path::new(tail.strip_prefix(CLAUDE_PROFILE)?.strip_suffix('"')?);
+            safe_unit_path(path)?;
+            Some(path)
+        };
+        Some((proxy, config, data))
     }
 
     fn trusted_file(input: &Path, uid: u32, executable: bool) -> Result<PathBuf, TokenFoldError> {
@@ -329,6 +409,8 @@ mod linux {
     pub(super) struct State {
         pub(super) state: &'static str,
         enabled: bool,
+        #[serde(skip)]
+        pid: Option<u32>,
     }
 
     pub(super) struct Service<R> {
@@ -339,7 +421,7 @@ mod linux {
     impl<R: FnMut(&[&str]) -> Result<String, TokenFoldError>> Service<R> {
         fn inspect(&mut self, owned: bool, enabled: bool) -> Result<State, TokenFoldError> {
             let output = (self.run)(SHOW)?;
-            let mut values = [None; 5];
+            let mut values = [None; 6];
             for line in output.lines() {
                 let (key, value) = line
                     .split_once('=')
@@ -350,6 +432,7 @@ mod linux {
                     "FragmentPath" => &mut values[2],
                     "DropInPaths" => &mut values[3],
                     "NeedDaemonReload" => &mut values[4],
+                    "MainPID" => &mut values[5],
                     _ => continue,
                 };
                 if slot.replace(value).is_some() {
@@ -362,6 +445,7 @@ mod linux {
                 Some(fragment),
                 Some(""),
                 Some(reload),
+                pid,
             ] = values
             else {
                 return Err(problem(FOREIGN));
@@ -387,7 +471,56 @@ mod linux {
                 }
                 _ => return Err(problem(FOREIGN)),
             };
-            Ok(State { state, enabled })
+            let pid = pid
+                .and_then(|value| value.parse().ok())
+                .filter(|pid| *pid != 0);
+            Ok(State {
+                state,
+                enabled,
+                pid,
+            })
+        }
+
+        pub(super) fn active_profile(
+            &mut self,
+            profile: Profile,
+        ) -> Result<Option<ActiveProfile>, TokenFoldError> {
+            self.active_profile_in(profile, &tokenfold_core::paths::data_dir())
+        }
+
+        pub(super) fn active_profile_in(
+            &mut self,
+            profile: Profile,
+            data_base: &Path,
+        ) -> Result<Option<ActiveProfile>, TokenFoldError> {
+            self.paths.directories(false)?;
+            let Some(owned) = self.paths.read_unit()? else {
+                return Ok(None);
+            };
+            let (proxy, config, Some(installed)) =
+                unit_paths(&owned).ok_or_else(|| problem(FOREIGN))?
+            else {
+                return Ok(None);
+            };
+            let data = self.paths.profile_data(data_base, profile, false)?;
+            if installed != data
+                || !self.paths.enabled()?
+                || trusted_file(proxy, self.paths.uid, true)? != proxy
+                || trusted_file(config, self.paths.uid, false)? != config
+            {
+                return Ok(None);
+            }
+            let registry = data.join("run");
+            self.paths.checked_directory(&registry)?;
+            let state = self.inspect(true, true)?;
+            Ok(state
+                .pid
+                .filter(|_| state.state == "active")
+                .map(|pid| ActiveProfile {
+                    registry,
+                    pid,
+                    unit_sha256: tokenfold_core::retrieval_store::hex_sha256(owned.as_bytes()),
+                }))
         }
 
         pub(super) fn handle(
@@ -395,6 +528,16 @@ mod linux {
             action: &Action,
             proxy: Option<&Path>,
             config: Option<&Path>,
+        ) -> Result<State, TokenFoldError> {
+            self.handle_in(action, proxy, config, &tokenfold_core::paths::data_dir())
+        }
+
+        pub(super) fn handle_in(
+            &mut self,
+            action: &Action,
+            proxy: Option<&Path>,
+            config: Option<&Path>,
+            data_base: &Path,
         ) -> Result<State, TokenFoldError> {
             self.paths.directories(false)?;
             let owned = self.paths.read_unit()?;
@@ -410,7 +553,8 @@ mod linux {
                         config.ok_or_else(|| {
                             problem("service install requires an explicit trusted --config")
                         })?,
-                        matches!(action, Action::Ensure { .. }),
+                        action,
+                        data_base,
                         owned.as_deref(),
                         &state,
                     );
@@ -435,8 +579,9 @@ mod linux {
                 ));
             }
             if args != "stop" {
-                let (proxy, config) = unit_paths(owned.as_deref().ok_or_else(|| problem(FOREIGN))?)
-                    .ok_or_else(|| problem(FOREIGN))?;
+                let (proxy, config, _) =
+                    unit_paths(owned.as_deref().ok_or_else(|| problem(FOREIGN))?)
+                        .ok_or_else(|| problem(FOREIGN))?;
                 if trusted_file(proxy, self.paths.uid, true)? != proxy
                     || trusted_file(config, self.paths.uid, false)? != config
                 {
@@ -453,7 +598,8 @@ mod linux {
             &mut self,
             proxy: &Path,
             config: &Path,
-            start: bool,
+            action: &Action,
+            data_base: &Path,
             owned: Option<&str>,
             state: &State,
         ) -> Result<State, TokenFoldError> {
@@ -463,11 +609,30 @@ mod linux {
                 safe_unit_path(&proxy).ok_or_else(|| problem("invalid service proxy path"))?;
             let config =
                 safe_unit_path(&config).ok_or_else(|| problem("invalid service config path"))?;
-            let body = format!("{HEADER}{proxy}{ARG}{config}{FOOTER}");
+            let start = matches!(action, Action::Ensure { .. });
+            let profile = match action {
+                Action::Ensure { profile, .. } => *profile,
+                _ => None,
+            };
+
+            let mut body = format!("{HEADER}{proxy}{ARG}{config}{BIND}");
+            if matches!(profile, Some(Profile::Claude)) {
+                let data = data_base.join("services/claude");
+                body.push_str(CLAUDE_PROFILE);
+                body.push_str(
+                    safe_unit_path(&data)
+                        .ok_or_else(|| problem("invalid service profile data path"))?,
+                );
+                body.push('"');
+            }
+            body.push_str(FOOTER);
             if body.len() > MAX_UNIT || owned.is_some_and(|old| old != body) {
                 return Err(problem(
                     "service differs from this configuration; uninstall before reinstalling",
                 ));
+            }
+            if let Some(profile) = profile {
+                self.paths.profile_data(data_base, profile, true)?;
             }
             self.paths.directories(true)?;
             let mut created_unit = false;
@@ -532,7 +697,7 @@ mod linux {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::linux::{Paths, Service};
-    use super::{Action, Path, PathBuf, TokenFoldError};
+    use super::{Action, Path, PathBuf, Profile, TokenFoldError};
     use std::cell::{Cell, RefCell};
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -614,6 +779,7 @@ mod tests {
         assert_eq!(fs::read_link(&enable).unwrap(), unit);
         let ensure = Action::Ensure {
             proxy: proxy.clone(),
+            profile: None,
         };
         service
             .handle(&ensure, Some(&proxy), Some(&config))
@@ -720,6 +886,91 @@ mod tests {
         drops.set("/foreign/override.conf");
         assert!(service.handle(&Action::Uninstall, None, None).is_err());
         assert!(unit.exists());
+    }
+
+    #[test]
+    fn profile_ensure_owns_private_data_and_exposes_only_the_active_manager_pid() {
+        let root = Scratch::new();
+        let base = root.0.join("data");
+        fs::create_dir(&base).unwrap();
+        let paths =
+            Paths::new(root.0.join("config"), fs::metadata(&root.0).unwrap().uid()).unwrap();
+        let unit = paths.unit.clone();
+        let proxy = root.0.join("proxy");
+        let config = root.0.join("trusted config.toml");
+        fs::write(&proxy, "test binary").unwrap();
+        fs::set_permissions(&proxy, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&config, "[proxy]\n").unwrap();
+
+        let active = Cell::new(false);
+        let drops = Cell::new("");
+        let starts = Cell::new(0);
+        let run = |args: &[&str]| match args[0] {
+            "show" => Ok(format!(
+                "{}MainPID={}\n",
+                fake_show(
+                    unit.is_file().then_some(unit.as_path()),
+                    active.get(),
+                    drops.get()
+                ),
+                if active.get() { 8080 } else { 0 },
+            )),
+            "start" => {
+                starts.set(starts.get() + 1);
+                active.set(true);
+                Ok(String::new())
+            }
+            "stop" => {
+                active.set(false);
+                Ok(String::new())
+            }
+            "daemon-reload" => Ok(String::new()),
+            _ => panic!("unexpected systemd operation"),
+        };
+        let mut service = Service { paths, run };
+        let ensure = Action::Ensure {
+            proxy: proxy.clone(),
+            profile: Some(Profile::Claude),
+        };
+        for _ in 0..2 {
+            let state = service
+                .handle_in(&ensure, Some(&proxy), Some(&config), &base)
+                .unwrap();
+            assert_eq!(state.state, "active");
+        }
+        assert_eq!(starts.get(), 1);
+        let data = base.join("services/claude");
+        assert_eq!(fs::metadata(&data).unwrap().mode() & 0o777, 0o700);
+        let body = fs::read_to_string(&unit).unwrap();
+        assert!(body.contains(
+            "--upstream https://api.anthropic.com --client-usage uncompressed --preset balanced"
+        ));
+        assert!(body.contains(&format!(
+            "Environment=\"TOKENFOLD_DATA_DIR={}\"",
+            data.display()
+        )));
+        assert!(!base.join("run").exists());
+        let registry = data.join("run");
+        fs::create_dir(&registry).unwrap();
+        let verified = service
+            .active_profile_in(Profile::Claude, &base)
+            .unwrap()
+            .unwrap();
+        assert_eq!(verified.registry, registry);
+        assert_eq!(verified.pid, 8080);
+        assert_eq!(starts.get(), 1, "joining must not start or mutate a unit");
+        assert!(service.active_profile_in(Profile::Claude, &data).is_err());
+        drops.set("/unknown/drop-in.conf");
+        assert!(service.active_profile_in(Profile::Claude, &base).is_err());
+        drops.set("");
+        service
+            .handle_in(&Action::Uninstall, None, None, &base)
+            .unwrap();
+        assert!(!unit.exists());
+        assert!(
+            registry.is_dir(),
+            "uninstall must leave the profile's state alone"
+        );
     }
 
     fn fake_show(path: Option<&Path>, active: bool, dropins: &str) -> String {

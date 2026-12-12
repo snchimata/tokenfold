@@ -1,10 +1,11 @@
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use tokenfold_core::Preset;
 use tokenfold_core::proxy_registry::{
-    MAX_RECORD_BYTES, ProxyIdentity, ProxyRun, read_held_run, registered_ports,
+    MAX_RECORD_BYTES, ProxyIdentity, ProxyRun, read_held_run, read_held_run_in, registered_ports,
 };
 
 #[derive(serde::Serialize)]
@@ -38,6 +39,11 @@ pub(super) fn still_serving(run: &ProxyRun, timeout: Duration) -> bool {
     health(run.bind, timeout).as_ref() == Some(&run.identity)
         // Reject a record replaced, or unlocked, during the health request.
         && read_held_run(run.bind.port()).as_ref() == Some(run)
+}
+
+pub(super) fn still_serving_in(root: &Path, run: &ProxyRun, timeout: Duration) -> bool {
+    health(run.bind, timeout).as_ref() == Some(&run.identity)
+        && read_held_run_in(root, run.bind.port()).as_ref() == Some(run)
 }
 
 fn health(addr: SocketAddr, timeout: Duration) -> Option<ProxyIdentity> {

@@ -184,12 +184,18 @@ pub(super) fn codex_http_proxy(command: &mut Command, base: &str, no_proxy: &str
     command.env("NO_PROXY", no_proxy).env("no_proxy", no_proxy);
 }
 
+pub(super) enum ProxyMode {
+    Automatic,
+    Stateless,
+    Service(crate::service::Profile),
+}
+
 pub(super) fn run(
     agent: super::Agent,
     config: Option<&Path>,
     upstream: &str,
     port: u16,
-    stateless: bool,
+    mode: ProxyMode,
     terminal: Option<super::terminal::TerminalState>,
     prepare_agent: impl FnOnce(SocketAddr) -> Command,
 ) -> Result<i32, TokenFoldError> {
@@ -225,13 +231,20 @@ pub(super) fn run(
     if upstream.starts_with("http://") {
         options.push("--insecure-upstream".into());
     }
+    let stateless = matches!(mode, ProxyMode::Stateless);
     if stateless {
         options.push("--stateless".into());
     }
-    let borrowed = if stateless {
-        None
-    } else {
-        super::reuse::find(port, upstream, &options)
+    let borrowed = match mode {
+        ProxyMode::Stateless => None,
+        ProxyMode::Automatic => super::reuse::find(port, upstream, &options),
+        ProxyMode::Service(profile) => {
+            Some(super::reuse::find_service(profile).ok_or_else(|| {
+                super::invalid(
+                    "the matching Claude service is not ready; run service ensure --profile claude",
+                )
+            })?)
+        }
     };
     if interrupted.load(Ordering::SeqCst) {
         return Ok(130);

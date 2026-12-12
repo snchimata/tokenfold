@@ -99,7 +99,16 @@ pub fn registered_ports() -> Vec<u16> {
 /// Read only a regular, size-limited record with a held registration lock.
 /// This is local discovery, not authentication: callers must check the live endpoint too.
 pub fn read_held_run(port: u16) -> Option<ProxyRun> {
-    let path = paths::proxy_run_dir()?.join(format!("proxy-{port}.json"));
+    read_held_run_in(&paths::proxy_run_dir()?, port)
+}
+
+/// Read a held record from an explicitly selected absolute registry directory.
+#[doc(hidden)]
+pub fn read_held_run_in(root: &Path, port: u16) -> Option<ProxyRun> {
+    if !root.is_absolute() || port == 0 {
+        return None;
+    }
+    let path = root.join(format!("proxy-{port}.json"));
     let lock_path = path.with_extension("lock");
     for file in [&path, &lock_path] {
         if !fs::symlink_metadata(file).ok()?.file_type().is_file() {
@@ -207,11 +216,15 @@ mod tests {
         let before = fs::read(&path).unwrap();
         let record: ProxyRun = serde_json::from_slice(&before).unwrap();
         assert_eq!(record.identity, first);
+        assert_eq!(read_held_run_in(&root, addr.port()), Some(record));
+        assert!(read_held_run_in(&root.join("different-profile"), addr.port()).is_none());
+        assert!(read_held_run_in(Path::new("relative"), addr.port()).is_none());
         let second = ProxyIdentity::new("fixture", Preset::Aggressive, "second".into(), true);
         assert!(ProxyRegistration::publish_in(&root, addr, &second).is_err());
         assert_eq!(fs::read(&path).unwrap(), before);
         drop(owner);
         assert!(!path.exists());
+        assert!(read_held_run_in(&root, addr.port()).is_none());
         let owner = ProxyRegistration::publish_in(&root, addr, &second).unwrap();
         let record: ProxyRun = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(record.identity, second);

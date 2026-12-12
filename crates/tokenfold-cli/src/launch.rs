@@ -10,6 +10,7 @@ use serde::Serialize;
 use tokenfold_core::TokenFoldError;
 use tokenfold_core::transforms::redaction::contains_secret;
 
+pub(super) const CLAUDE_UPSTREAM: &str = "https://api.anthropic.com";
 const CLAUDE_CLIENT_USAGE: &str = "uncompressed";
 const CODEX_VERSION: &str = "0.147.0";
 const QUIET_ENV: [(&str, &str); 6] = [
@@ -47,7 +48,7 @@ const TARGETS: [Target<'static>; 2] = [
     Target {
         agent: Agent::Claude,
         routing: Routing::Env,
-        upstream: "https://api.anthropic.com",
+        upstream: CLAUDE_UPSTREAM,
         recorded_version: "2.1.178",
     },
     Target {
@@ -63,7 +64,7 @@ pub(crate) struct LaunchArgs {
     #[arg(value_enum, required_unless_present = "list")]
     agent: Option<Agent>,
     /// List known routing targets without inspecting installed agents or configuration.
-    #[arg(long, conflicts_with_all = ["agent", "dry_run", "one_million", "model", "tool_search", "upstream", "stateless", "quiet_env", "forwarded"])]
+    #[arg(long, conflicts_with_all = ["agent", "dry_run", "one_million", "model", "tool_search", "upstream", "stateless", "service_profile", "quiet_env", "forwarded"])]
     list: bool,
     /// Show managed routing without starting a process or changing files.
     #[arg(long)]
@@ -86,6 +87,9 @@ pub(crate) struct LaunchArgs {
     /// Keep the launcher-owned proxy's state in memory instead of writing a run record.
     #[arg(long)]
     stateless: bool,
+    /// Require an already running matching Linux service and never start a fallback.
+    #[arg(long, value_enum, conflicts_with_all = ["stateless", "upstream"])]
+    service_profile: Option<crate::service::Profile>,
     #[arg(last = true, value_name = "ARGS")]
     forwarded: Vec<OsString>,
 }
@@ -100,6 +104,8 @@ struct Preview<'a> {
     forwarded_arg_count: usize,
     stateless: bool,
     client_usage: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_profile: Option<crate::service::Profile>,
 }
 
 pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, TokenFoldError> {
@@ -114,7 +120,23 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
         env.extend(QUIET_ENV.map(|(name, value)| (name, value.to_owned())));
     }
     let mut argv = Vec::new();
-    let port = port()?;
+    let mut port = port()?;
+    if args.service_profile.is_some() {
+        if agent != Agent::Claude
+            || config.is_some()
+            || (port != 0 && port != crate::service::PROFILE_PORT)
+        {
+            return Err(invalid(
+                "the Claude service profile requires launch claude and its managed config and port",
+            ));
+        }
+        if !args.dry_run && !cfg!(target_os = "linux") {
+            return Err(invalid(
+                "joining a service profile currently requires Linux",
+            ));
+        }
+        port = crate::service::PROFILE_PORT;
+    }
     let stateless = args.stateless || agent == Agent::Codex;
     let local = format!("http://127.0.0.1:{port}");
     match agent {
@@ -179,7 +201,7 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
                 config,
                 &upstream,
                 port,
-                stateless,
+                runtime::ProxyMode::Stateless,
                 terminal,
                 |address| {
                     let local = format!("http://{address}");
@@ -195,7 +217,12 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
         }
         let mut child = runtime::claude_command()?;
         child.args(&argv).args(&args.forwarded).envs(env);
-        return runtime::run(agent, config, &upstream, port, stateless, None, |address| {
+        let mode = match args.service_profile {
+            Some(profile) => runtime::ProxyMode::Service(profile),
+            None if stateless => runtime::ProxyMode::Stateless,
+            None => runtime::ProxyMode::Automatic,
+        };
+        return runtime::run(agent, config, &upstream, port, mode, None, |address| {
             child.env("ANTHROPIC_BASE_URL", format!("http://{address}"));
             child
         });
@@ -211,6 +238,7 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
             argv,
             files: [],
             forwarded_arg_count: args.forwarded.len(),
+            service_profile: args.service_profile,
             stateless,
             client_usage: if agent == Agent::Claude {
                 CLAUDE_CLIENT_USAGE

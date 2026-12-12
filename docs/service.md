@@ -39,3 +39,41 @@ This command currently requires Linux and `/usr/bin/systemctl`. macOS,
 Windows, and container service managers are not supported. The local tests
 exercise file ownership and lifecycle with a fake manager; they do not qualify
 real service startup, logout behavior, or restart timing on a host.
+
+## Opt in to a persistent Claude Code profile
+
+Use the same trusted absolute proxy and config paths as above. The normal
+Tokenfold data root (set by `TOKENFOLD_DATA_DIR` or chosen from your user data
+directory) must already exist as an ordinary directory owned by you and not
+writable by others.
+
+```sh
+tokenfold service ensure --profile claude \
+  --proxy "$HOME/.local/bin/tokenfold-proxy" \
+  --config "$HOME/.config/tokenfold/tokenfold.toml"
+tokenfold launch claude --service-profile claude
+```
+
+This profile uses the same one managed unit, but pins the balanced preset,
+Claude client accounting and the HTTPS Anthropic origin. It keeps its run
+registry and default state under the private `services/claude` subdirectory of
+your normal Tokenfold data root; normal launch discovery does not search it.
+Use the same normal data root when managing or joining the profile. Uninstall
+does not remove profile data. Changing between a standalone unit and this
+profile requires uninstalling the existing unit first.
+
+An explicit warm launch adopts the existing service configuration, checks that
+the manager's PID owns the live registered loopback proxy, and never starts a
+fallback. It refuses a stopped or not-yet-ready service, a different manager
+unit or data root, or a proxy whose reuse settings differ. Custom route
+credentials, gateway/TLS options, and explicit attempt/receipt logs are not
+supported for warm reuse. The service still uses existing native proxy
+admission, and Claude continues to supply its own provider credentials. Restart
+the managed service after trusted config changes. The launcher never starts,
+restarts, or stops it; `service ensure` reports manager state, not readiness.
+
+This profile supports Claude Code only, not Codex, custom `--upstream`,
+`--config`, `--stateless`, or a different `TOKENFOLD_PORT` on warm launch.
+`--dry-run` previews routing without accessing the manager. The isolated
+profile subdirectory is not a supported substitute for selecting the service
+with `--service-profile`.

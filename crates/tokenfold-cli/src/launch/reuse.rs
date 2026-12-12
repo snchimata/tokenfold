@@ -1,13 +1,17 @@
 use std::ffi::OsString;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::Path;
 use std::time::Duration;
 
-use tokenfold_core::config::CompressorControls;
 use tokenfold_core::config::proxy::{ProxySource, proxy_preset, resolve_proxy_args};
-use tokenfold_core::proxy_registry::{LAUNCH_REUSE_CONTRACT, read_held_run, registered_ports};
+use tokenfold_core::proxy_registry::{
+    LAUNCH_REUSE_CONTRACT, ProxyRun, read_held_run, read_held_run_in, registered_ports,
+};
 use tokenfold_core::retrieval_store::hex_sha256;
+use tokenfold_core::{Preset, config::CompressorControls};
 
-use crate::proxy_discovery::still_serving;
+use crate::proxy_discovery::{still_serving, still_serving_in};
+use crate::service::{ActiveProfile, PROFILE_PORT, Profile, active_profile};
 
 pub(super) fn find(port: u16, upstream: &str, options: &[OsString]) -> Option<SocketAddr> {
     let resolved = resolve_proxy_args(
@@ -74,6 +78,42 @@ pub(super) fn find(port: u16, upstream: &str, options: &[OsString]) -> Option<So
         })
         .take(4)
         .find_map(|run| still_serving(&run, Duration::from_secs(1)).then_some(run.bind))
+}
+
+pub(super) fn find_service(profile: Profile) -> Option<SocketAddr> {
+    join_profile(
+        || active_profile(profile),
+        |root| read_held_run_in(root, PROFILE_PORT),
+        |root, run| still_serving_in(root, run, Duration::from_secs(1)),
+    )
+}
+
+fn join_profile(
+    mut profile: impl FnMut() -> Option<ActiveProfile>,
+    read: impl FnOnce(&Path) -> Option<ProxyRun>,
+    verify: impl FnOnce(&Path, &ProxyRun) -> bool,
+) -> Option<SocketAddr> {
+    let service = profile()?;
+    let run = read(&service.registry)?;
+    let id = &run.identity;
+    if run.bind != SocketAddr::from((Ipv4Addr::LOCALHOST, PROFILE_PORT))
+        || !id.registered
+        || !id.reusable
+        || id.reuse_contract != Some(LAUNCH_REUSE_CONTRACT)
+        || id.service != "tokenfold-proxy"
+        || id.version != env!("CARGO_PKG_VERSION")
+        || id.preset != Preset::Balanced
+        || id.pid != service.pid
+        || id.instance_id.is_empty()
+        || !id.uncompressed_client_usage
+        || id.codex_api_key_only
+        || id.upstream_sha256 != hex_sha256(super::CLAUDE_UPSTREAM.as_bytes())
+        || !verify(&service.registry, &run)
+        || profile().as_ref() != Some(&service)
+    {
+        return None;
+    }
+    Some(run.bind)
 }
 
 /// Match the pinned proxy client's environment decision without linking its transport.
@@ -145,6 +185,80 @@ fn bypasses_proxy(host: &str, rules: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_reuse_requires_same_namespace_manager_pid_and_full_health_verification() {
+        use crate::service::ActiveProfile;
+        use std::path::PathBuf;
+        use tokenfold_core::{
+            Preset,
+            proxy_registry::{ProxyIdentity, ProxyRun},
+        };
+
+        let profile = ActiveProfile {
+            registry: PathBuf::from("isolated-registry"),
+            pid: 42,
+            unit_sha256: "trusted".into(),
+        };
+        let mut run = ProxyRun {
+            bind: "127.0.0.1:8787".parse().unwrap(),
+            identity: ProxyIdentity::new(
+                env!("CARGO_PKG_VERSION"),
+                Preset::Balanced,
+                hex_sha256(super::super::CLAUDE_UPSTREAM.as_bytes()),
+                true,
+            ),
+        };
+        run.identity.pid = 42;
+        run.identity.uncompressed_client_usage = true;
+        run.identity.reusable = true;
+        run.identity.reuse_contract = Some(LAUNCH_REUSE_CONTRACT);
+        let verified =
+            |root: &std::path::Path, actual: &ProxyRun| root == profile.registry && actual == &run;
+        let read = |root: &std::path::Path| {
+            (root == profile.registry).then(|| ProxyRun {
+                bind: run.bind,
+                identity: run.identity.clone(),
+            })
+        };
+        assert_eq!(
+            join_profile(|| Some(profile.clone()), read, verified),
+            Some(run.bind)
+        );
+        assert!(join_profile(|| Some(profile.clone()), read, |_, _| false).is_none());
+        let mut attempts = 0;
+        assert!(
+            join_profile(
+                || {
+                    attempts += 1;
+                    Some(ActiveProfile {
+                        registry: profile.registry.clone(),
+                        pid: 41 + attempts,
+                        unit_sha256: profile.unit_sha256.clone(),
+                    })
+                },
+                read,
+                verified
+            )
+            .is_none()
+        );
+        let mut unexpected = false;
+        assert!(
+            join_profile(
+                || Some(ActiveProfile {
+                    pid: 7,
+                    ..profile.clone()
+                }),
+                read,
+                |_, _| {
+                    unexpected = true;
+                    true
+                }
+            )
+            .is_none()
+        );
+        assert!(!unexpected);
+    }
 
     #[test]
     fn ambient_gateway_only_blocks_reuse_where_it_affects_egress() {
