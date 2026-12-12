@@ -32,8 +32,8 @@ pub(crate) fn plan(
     if (expired)() || planner.originals.is_empty() {
         return None;
     }
-    let bytes = serde_json::to_vec(&value).ok()?;
-    (!(expired)()).then_some((bytes, planner.originals))
+    let bytes = super::json::write_json_checked(&value, expired).ok()??;
+    Some((bytes, planner.originals))
 }
 
 struct Planner<'a> {
@@ -135,5 +135,49 @@ impl Planner<'_> {
             producer: EvidenceProducer::JsonStringOffload,
         });
         Some(marker)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn final_offload_serialization_polls_before_releasing_the_proposal() {
+        let opaque = "v8.4~Q_n-38:".repeat(420);
+        let input = |detail: &str| serde_json::json!({"rows": [{"status": "error", "detail": detail}], "artifact": opaque});
+        let polls = Cell::new(0);
+        let count_polls = || {
+            polls.set(polls.get() + 1);
+            false
+        };
+        plan(input("short"), None, 0.1, "test", &count_polls).unwrap();
+        let small_budget = polls.get();
+
+        // The failure row is not traversed. Only the final JSON write grows.
+        let detail = r#"keep "quoted" detail \ "#.repeat(1024);
+        let (wire, originals) = plan(input(&detail), None, 0.1, "test", &|| false).unwrap();
+        let mut expected = input(&detail);
+        expected["artifact"] = marker_json(&hex_sha256(&originals[0].bytes), "test");
+        assert_eq!(wire, serde_json::to_vec(&expected).unwrap());
+        assert_eq!(originals.len(), 1);
+
+        polls.set(0);
+        let expire_after_small_proposal = || {
+            polls.set(polls.get() + 1);
+            polls.get() > small_budget
+        };
+        assert!(
+            plan(
+                input(&detail),
+                None,
+                0.1,
+                "test",
+                &expire_after_small_proposal,
+            )
+            .is_none(),
+            "the longer serialization must poll again and discard all staged evidence"
+        );
     }
 }
