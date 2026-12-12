@@ -12,7 +12,9 @@ name = "tokenfold-proxy"
 path = "src/main.rs"
 
 [dependencies]
-chunked_transfer = "1.5"
+actix-http = { version = "=3.22.5", default-features = false }
+actix-codec = "0.5"
+bytes = "1"
 httpdate = "1"
 tokenfold-core = { path = "../tokenfold-core", version = "0.6.2", features = ["proxy-config"] }
 tokenfold-adapters = { path = "../tokenfold-adapters", version = "0.6.2" }
@@ -20,7 +22,9 @@ serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = { workspace = true }
 subtle = "2.6"
+# Existing application-level headers and response readers are independent of the inbound server.
 tiny_http = "0.12"
+tokio = { version = "1", features = ["io-util", "net", "rt", "macros", "sync", "time"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 # The proxy merges these root sources for ureq instead of replacing them with a custom bundle.
 rustls = { version = "0.23", default-features = false }
@@ -38,3 +42,4 @@ rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
 rcgen = "0.14"
+tokio = { version = "1", features = ["test-util"] }

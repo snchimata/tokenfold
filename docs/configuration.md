@@ -818,6 +818,21 @@ Set `--workers` to override it, including `--workers 1` for constrained hosts.
 The pending queue defaults to twice the effective worker count; set
 `--queue-capacity` to override it.
 
+The inbound listener completes one request and response at a time on each
+HTTP/1.x connection. Its open-connection cap is the number of workers plus the
+configured queue capacity plus 16 slots of additional headroom. An idle
+connection closes after 10 seconds; an incomplete request head may receive
+408 at that deadline. An admitted request can wait up to 30 seconds for a
+worker and then has 60 seconds to upload its body. These limits are separate
+from the compression deadline and upstream timeouts. A blocked client write
+has a 30-second deadline; this does not cap an active stream's duration.
+
+The listener handles `Expect: 100-continue` locally and does not forward it
+after accepting and reading the body. A refusal with an unread upload sends the response and
+closes the connection; it does not wait for the complete declared body.
+On HTTP/1.1, malformed or missing `Host` can be rejected by the parser
+with an empty 400; a syntactically valid but disallowed host still gets 421.
+
 The upstream pool retains at most 10 idle connections in total and 3 per
 endpoint by default. `--upstream-pool-max-idle` and
 `--upstream-pool-max-idle-per-host` accept 0–256; a zero for either disables

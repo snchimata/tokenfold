@@ -65,17 +65,12 @@ pub(crate) fn prepare(path: &Path) -> io::Result<PathBuf> {
     Ok(run.join(name))
 }
 
-pub(crate) fn listen(
-    path: &Path,
-) -> Result<tiny_http::Server, Box<dyn std::error::Error + Send + Sync>> {
+pub(crate) fn listen(path: &Path) -> io::Result<crate::ingress::Listener> {
     // The verified 0700 parent blocks traversal before chmod, without changing the process umask.
     // Bind never replaces an existing inode. Only clean up after a successful bind of our own.
     let listener = UnixListener::bind(path)?;
-    let server = fs::set_permissions(path, Permissions::from_mode(0o600))
-        .map_err(Into::into)
-        .and_then(|()| tiny_http::Server::from_listener(listener, None));
-    if server.is_err() {
-        let _ = fs::remove_file(path);
-    }
-    server
+    let path = crate::ingress::SocketPath(path.to_owned());
+    fs::set_permissions(&path.0, Permissions::from_mode(0o600))?;
+    listener.set_nonblocking(true)?;
+    Ok(crate::ingress::Listener::Unix(listener, path))
 }
