@@ -188,7 +188,25 @@ pub fn provider_baseline(
     policy: &CompressionPolicy,
     start: Instant,
 ) -> Result<CompressionOutput, TokenFoldError> {
-    compress_configured(input, policy, CompressionPath::ProviderBaseline(start))
+    provider_baseline_with_openai_route(input, policy, start, None)
+}
+
+/// Use the adapter-selected OpenAI route when describing audio in the baseline.
+#[doc(hidden)]
+pub fn provider_baseline_with_openai_route(
+    input: CompressionInput,
+    policy: &CompressionPolicy,
+    start: Instant,
+    openai_responses: Option<bool>,
+) -> Result<CompressionOutput, TokenFoldError> {
+    compress_configured(
+        input,
+        policy,
+        CompressionPath::ProviderBaseline {
+            start,
+            openai_responses,
+        },
+    )
 }
 
 /// Replace a provider baseline with independently verified, smaller wire bytes.
@@ -215,8 +233,13 @@ pub fn commit_provider_candidate(output: &mut CompressionOutput, bytes: Vec<u8>,
 enum CompressionPath {
     Detect(InputFormat, Option<Instant>),
     Declared,
-    ProviderBaseline(Instant),
-    RedactOnly { check_json: bool },
+    ProviderBaseline {
+        start: Instant,
+        openai_responses: Option<bool>,
+    },
+    RedactOnly {
+        check_json: bool,
+    },
 }
 
 struct Deadline {
@@ -433,7 +456,7 @@ fn compress_inner(
     let requested_policy = policy;
     let start = match path {
         CompressionPath::Detect(_, start) => start,
-        CompressionPath::ProviderBaseline(start) => Some(start),
+        CompressionPath::ProviderBaseline { start, .. } => Some(start),
         _ => None,
     };
     let deadline = Deadline::new(policy.deadline_ms, start);
@@ -508,20 +531,20 @@ fn compress_inner(
         }
         _ => None,
     };
-    let protect_workflow = if !redact_only && !matches!(path, CompressionPath::ProviderBaseline(_))
-    {
-        let mut expired = timed_toon.then(|| deadline.json_tree_expired());
-        crate::router::has_literals_or_decoded_workflow_tags(
-            &input.bytes,
-            json.as_ref(),
-            expired
-                .as_mut()
-                .map(|check| check as &mut dyn FnMut() -> bool),
-        )
-        .ok_or_else(toon_deadline_error)?
-    } else {
-        false
-    };
+    let protect_workflow =
+        if !redact_only && !matches!(path, CompressionPath::ProviderBaseline { .. }) {
+            let mut expired = timed_toon.then(|| deadline.json_tree_expired());
+            crate::router::has_literals_or_decoded_workflow_tags(
+                &input.bytes,
+                json.as_ref(),
+                expired
+                    .as_mut()
+                    .map(|check| check as &mut dyn FnMut() -> bool),
+            )
+            .ok_or_else(toon_deadline_error)?
+        } else {
+            false
+        };
     if protect_workflow && policy.encoding == crate::codec::OutputEncoding::Toon {
         return Err(TokenFoldError::InvalidInput(
             "TOON cannot preserve the wire bytes of workflow-tagged content".into(),
@@ -557,8 +580,12 @@ fn compress_inner(
         }
         _ => estimator.info(),
     };
-    let passthrough = json.as_ref().map_or_else(Vec::new, |body| {
-        crate::provider_media::audio_passthrough(body, input.format)
+    let passthrough = json.as_ref().map_or_else(Vec::new, |body| match path {
+        CompressionPath::ProviderBaseline {
+            openai_responses: Some(responses),
+            ..
+        } => crate::provider_media::openai_audio_passthrough(body, responses),
+        _ => crate::provider_media::audio_passthrough(body, input.format),
     });
     let preserve_audio = !passthrough.is_empty();
     // A text counter can size the envelope but cannot certify the provider's audio tokens.
@@ -900,7 +927,7 @@ fn apply_transforms(
     // (CompressionPolicyBuilder::build rejects that).
     let check_envelope = match path {
         CompressionPath::RedactOnly { check_json } => check_json,
-        CompressionPath::ProviderBaseline(_) => true,
+        CompressionPath::ProviderBaseline { .. } => true,
         _ => {
             policy.deadline_ms.is_some()
                 || matches!(
@@ -949,7 +976,7 @@ fn apply_transforms(
     // legitimately alter protected content that itself contained a secret, so later
     // transforms are held to "survives redaction", not "survives the original bytes".
     // Core has no provider wire spans; only the adapter can rewrite outside a frozen prefix.
-    let provider_baseline = matches!(path, CompressionPath::ProviderBaseline(_))
+    let provider_baseline = matches!(path, CompressionPath::ProviderBaseline { .. })
         || (policy.role_policy.frozen_prefix_messages != 0
             && matches!(
                 input.format,

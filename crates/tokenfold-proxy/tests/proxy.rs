@@ -3046,6 +3046,29 @@ fn compress_route_explicit_shape_selects_each_provider_without_forwarding() {
             fixture["name"]
         );
     }
+    let responses_audio = r#"{"model":"gpt-4o","messages":[],"input":[
+        {"type":"message","role":"user","content":[
+            { "type":"input_audio", "input_audio":{"data":"QQ\u003d\u003d","format":"wav"} }
+        ]}
+    ]}"#;
+    let (status, result) = submit(serde_json::json!({
+        "shape": "openai_responses",
+        "content": responses_audio,
+        "target_tokens": 4000
+    }));
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["content"], responses_audio);
+    assert_eq!(
+        result["report"]["passthrough"],
+        serde_json::json!([{
+            "kind":"audio",
+            "path":"/input/0/content/0",
+            "token_count":{"basis":"unavailable","tokens":null}
+        }]),
+        "the local baseline must use the explicit Responses shape before budget admission"
+    );
+    assert_eq!(result["report"]["estimator"]["is_exact"], false);
+
     let (status, result) = submit(serde_json::json!({
         "shape": "openai_chat", "messages": [{"role":"user","content":"keep this"}]
     }));

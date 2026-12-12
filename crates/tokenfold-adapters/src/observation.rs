@@ -393,10 +393,16 @@ pub fn compress_local_in_session_with_shape(
             policy.store_originals = false;
             policy
         });
-    let mut output = pipeline::provider_baseline(
+    let openai_responses = match format {
+        AdapterFormat::OpenAiChat => Some(false),
+        AdapterFormat::OpenAiResponses => Some(true),
+        _ => None,
+    };
+    let mut output = pipeline::provider_baseline_with_openai_route(
         input,
         redacted_baseline.as_ref().unwrap_or(compression),
         start,
+        openai_responses,
     )?;
     if guarded_provider || explicit_reversible_provider {
         tokenfold_core::sdk::stamp_provider_digest(&mut output.report, protocol);
