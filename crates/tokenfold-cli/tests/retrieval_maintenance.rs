@@ -1,18 +1,21 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use tokenfold_core::retrieval_store::{RetrievalOutcome, RetrievalStore};
 
 fn scratch() -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
     let root = std::env::temp_dir().join(format!(
-        "tokenfold-retrieval-maintenance-{}-{}",
+        "tokenfold-retrieval-maintenance-{}-{}-{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos(),
+        NEXT.fetch_add(1, Ordering::Relaxed),
     ));
     std::fs::create_dir(&root).unwrap();
     root
