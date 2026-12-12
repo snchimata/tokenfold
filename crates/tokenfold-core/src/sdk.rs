@@ -1003,6 +1003,12 @@ fn finish_until(
         if protected_rows {
             fallback.warnings.push(Warning::row_preservation());
         }
+        fallback.warnings.extend(
+            report
+                .warnings
+                .into_iter()
+                .filter(Warning::is_invalid_tool_json),
+        );
         // A refused write changes the outcome, not the policy or provider that was evaluated.
         fallback.feature_digest = report.feature_digest;
         fallback.passthrough = report.passthrough;
@@ -1081,6 +1087,7 @@ pub struct ProviderPreparation {
     pub reverted_units: usize,
     pub originals: Vec<json_prune::DroppedItem>,
     pub protected_rows_preserved: bool,
+    pub invalid_tool_json: bool,
     pub quality: Option<crate::report::QualityReport>,
 }
 
@@ -1342,6 +1349,9 @@ fn plan_provider_call(
     report.passthrough = preparation.passthrough;
     if preparation.protected_rows_preserved {
         report.warnings.push(Warning::row_preservation());
+    }
+    if preparation.invalid_tool_json {
+        report.warnings.push(Warning::invalid_tool_json());
     }
     stamp_provider_digest(&mut report, &protocol);
     // Retain only reason codes when observe or a fallback suppresses unit receipts.

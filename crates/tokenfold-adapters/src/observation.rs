@@ -43,6 +43,7 @@
 //! already works, so a candidate that cannot be proven safe is never emitted.
 
 use serde_json::Value;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -196,6 +197,7 @@ struct UnitReceipts {
     route: Option<&'static str>,
     units: Vec<UnitReport>,
     passthrough: Vec<tokenfold_core::report::PassthroughMedia>,
+    invalid_tool_json: Option<Cell<bool>>,
 }
 
 type RecompressionScope<'a> = Option<(&'a crate::recompression_cache::RecompressionCache, &'a str)>;
@@ -1183,6 +1185,7 @@ fn prepare_provider_request(
         reverted_units: 0,
         originals: Vec::new(),
         protected_rows_preserved: false,
+        invalid_tool_json: false,
         quality: None,
     };
     let reversible = policy.fidelity == Some(Fidelity::Reversible);
@@ -1351,6 +1354,7 @@ fn prepare_provider_request(
         reverted_units: 0,
         originals: Vec::new(),
         protected_rows_preserved: false,
+        invalid_tool_json: false,
         quality: None,
     };
     if mode == SupportMode::Passthrough {
@@ -1414,6 +1418,7 @@ fn prepare_provider_request(
     });
     let mut receipts = UnitReceipts {
         route: Some(route),
+        invalid_tool_json: wrapper.then(Cell::default),
         ..Default::default()
     };
     let (outcome, tokens) = observe_since(
@@ -1491,6 +1496,8 @@ fn prepare_provider_request(
         prepared.reason = Some("no_retrieve_tool");
     }
     prepared.reverted_units = receipts.reverted_count();
+    prepared.invalid_tool_json = prepared.reason != Some("deadline")
+        && receipts.invalid_tool_json.is_some_and(|seen| seen.get());
     prepared.units = receipts.units;
     Ok(prepared)
 }
@@ -1853,6 +1860,7 @@ fn observe_since(
         allow_tool_prose,
         allow_tool_logs,
         allow_tool_diffs,
+        invalid_tool_json: receipts.invalid_tool_json.as_ref(),
     };
     let Ok(raw_wire) = std::str::from_utf8(payload) else {
         return Ok(keep(Disposition::NotAChatRequest));
@@ -1923,6 +1931,7 @@ fn observe_since(
                         guard_numbers,
                         allow_tool_prose,
                         allow_tool_diffs,
+                        invalid_tool_json: selection.invalid_tool_json,
                     },
                 )
             }
@@ -2281,6 +2290,7 @@ struct ChatEligibility<'a> {
     guard_numbers: bool,
     allow_tool_prose: bool,
     allow_tool_diffs: bool,
+    invalid_tool_json: Option<&'a Cell<bool>>,
 }
 
 fn is_excluded_tool(tool: Option<&str>, additional: &BTreeSet<String>) -> bool {
@@ -2372,6 +2382,7 @@ fn eligible_results<'a>(
         guard_numbers,
         allow_tool_prose,
         allow_tool_diffs,
+        invalid_tool_json,
     }: ChatEligibility<'_>,
 ) -> Vec<Eligible<'a>> {
     let mut eligible = Vec::new();
@@ -2452,6 +2463,7 @@ fn eligible_results<'a>(
                         allow_tool_diffs,
                         compression.mixed_sections_enabled(),
                         compression.cross_turn_dedup_enabled(),
+                        invalid_tool_json,
                     ) else {
                         continue;
                     };
@@ -2613,6 +2625,7 @@ fn anthropic_group<'a>(
             if expired() || skip(content) {
                 return None;
             }
+            let invalid = Cell::new(false);
             let format = tool_result_format(
                 content,
                 policy,
@@ -2623,7 +2636,28 @@ fn anthropic_group<'a>(
                 selection.allow_tool_diffs,
                 selection.compression.mixed_sections_enabled(),
                 selection.compression.cross_turn_dedup_enabled(),
-            )?;
+                selection
+                    .invalid_tool_json
+                    .filter(|seen| !seen.get())
+                    .map(|_| &invalid),
+            );
+            if invalid.get()
+                && results[index + 1..].iter().all(|result| {
+                    !expired()
+                        && result
+                            .get("is_error")
+                            .is_none_or(|value| value.as_bool() == Some(false))
+                        && result["tool_use_id"]
+                            .as_str()
+                            .is_some_and(|id| ids.remove(id).is_some())
+                })
+            {
+                selection
+                    .invalid_tool_json
+                    .expect("diagnostic enabled")
+                    .set(true);
+            }
+            let format = format?;
             let wire = match part {
                 Some(index) => parts.get(index)?.text?,
                 None => raw,
@@ -2987,27 +3021,6 @@ fn is_eligible(content: &str, policy: &ObservationPolicy, expired: &dyn Fn() -> 
     )
 }
 
-fn is_eligible_result(
-    content: &str,
-    policy: &ObservationPolicy,
-    expired: &dyn Fn() -> bool,
-    guard_numbers: bool,
-) -> bool {
-    // Even when serde cannot parse the magnitude as f64, the SDK can identify the
-    // original unit solely to emit an inline receipt. Do not widen proxy selection.
-    is_eligible(content, policy, expired)
-        || (guard_numbers
-            && content.len() >= policy.min_content_tokens
-            && matches!(
-                content.as_bytes().trim_ascii_start().first(),
-                Some(b'{' | b'[')
-            )
-            && tokenfold_core::transforms::json::has_out_of_range_integer(
-                content.as_bytes(),
-                expired,
-            ) == Some(true))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn tool_result_format(
     content: &str,
@@ -3019,12 +3032,45 @@ fn tool_result_format(
     allow_tool_diffs: bool,
     allow_mixed: bool,
     allow_block_dedup: bool,
+    invalid_tool_json: Option<&Cell<bool>>,
 ) -> Option<InputFormat> {
     use tokenfold_core::router::{self, ContentKind};
 
-    if is_eligible_result(content, policy, expired, guard_numbers) {
+    let bytes = content.as_bytes();
+    let mut invalid_body = false;
+    let parsed = if bytes.is_empty() || bytes.len() < policy.min_content_tokens {
+        Ok(None)
+    } else if invalid_tool_json.is_some_and(|seen| !seen.get())
+        && !expired()
+        && router::plausible_json_container(&bytes[..bytes.len().min(4096)])
+    {
+        tokenfold_core::safety::parse_unambiguous_tool_json_checked(
+            bytes,
+            expired,
+            &mut invalid_body,
+        )
+    } else {
+        parse_unambiguous_json_checked(bytes, expired)
+    };
+    // The ordinary number guard still takes precedence over a JSON diagnostic.
+    if matches!(parsed, Ok(Some(Value::Object(_) | Value::Array(_))))
+        || (guard_numbers
+            && bytes.len() >= policy.min_content_tokens
+            && matches!(bytes.trim_ascii_start().first(), Some(b'{' | b'['))
+            && tokenfold_core::transforms::json::has_out_of_range_integer(bytes, expired)
+                == Some(true))
+    {
         return Some(InputFormat::Json);
     }
+    let note_invalid = || {
+        if invalid_body
+            && parsed.is_err()
+            && !expired()
+            && let Some(seen) = invalid_tool_json
+        {
+            seen.set(true);
+        }
+    };
     if !(allow_tool_prose
         || allow_tool_logs
         || allow_tool_diffs
@@ -3033,6 +3079,7 @@ fn tool_result_format(
         || content.len() < policy.min_content_tokens
         || expired()
     {
+        note_invalid();
         return None;
     }
     // Classify the lead-in; the compressor and exact inverse still see the whole result.
@@ -3047,7 +3094,7 @@ fn tool_result_format(
     {
         return Some(InputFormat::PlainText);
     }
-    match kind {
+    let format = match kind {
         ContentKind::Diff
             if allow_tool_diffs
                 && !matches!(
@@ -3082,7 +3129,11 @@ fn tool_result_format(
             Some(InputFormat::PlainText)
         }
         _ => None,
+    };
+    if format.is_none() {
+        note_invalid();
     }
+    format
 }
 
 struct VerifiedCandidate {
@@ -3870,6 +3921,7 @@ mod tests {
             allow_tool_prose: false,
             allow_tool_logs: false,
             allow_tool_diffs: false,
+            invalid_tool_json: None,
             skip: &|_| false,
             expired: &|| {
                 polls.set(polls.get() + 1);
@@ -3906,6 +3958,7 @@ mod tests {
                 allow_tool_prose: false,
                 allow_tool_logs: false,
                 allow_tool_diffs: false,
+                invalid_tool_json: None,
                 skip: &|_| false,
                 expired: &|| {
                     polls.set(polls.get() + 1);

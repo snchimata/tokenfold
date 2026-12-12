@@ -215,6 +215,31 @@ class TestProviderWrappers(unittest.TestCase):
     def setUpClass(cls):
         _native.count("encoding", "o200k_base", "text", "rendered_text", '"prewarm"')
 
+    def test_truncated_tool_json_warns_without_blocking_an_independent_group(self):
+        private = "private truncated tool content"
+        for text, expected in [
+            ("[INFO] Ordinary tool status, not a JSON document.", []),
+            ('{"private": "' + private + '", "items": [1,2,', [("safety_downgrade", "warn", None)]),
+        ]:
+            with self.subTest(invalid=bool(expected)):
+                args, sibling = chat_args(text), chat_args()
+                sibling["messages"][1]["tool_calls"][0]["id"] = "two"
+                sibling["messages"][2]["tool_call_id"] = "two"
+                args["messages"].extend(sibling["messages"])
+                source, receipts = SyncChat(), []
+                with Tokenfold(policy={"deadline_ms": 3000}) as tf:
+                    sent = tf.wrap(source, on_receipt=receipts.append).chat.completions.create(**args)
+
+                self.assertEqual(len(source.sent), 1)
+                self.assertIs(sent["messages"][2], args["messages"][2])
+                self.assertEqual(sent["messages"][2]["content"], text)
+                self.assertEqual(sent["messages"][5]["content"], PATCHED)
+                self.assertEqual(args["messages"][5]["content"], ORIGINAL)
+                receipt, = receipts
+                self.assertNotIn(private, str(receipt))
+                self.assertEqual([(w["code"], w["severity"], w["transform"])
+                                  for w in receipt["warnings"] if "invalid_json" in w["message"]], expected)
+
     def test_reversible_wrapper_counts_an_unchanged_secret_unit_without_logging_it(self):
         canary = "ghp_" + "Ab3" * 12
         args = chat_args(json.dumps({"value": canary}))

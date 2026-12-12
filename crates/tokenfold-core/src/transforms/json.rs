@@ -143,7 +143,15 @@ pub fn parse_json_checked(
 #[doc(hidden)]
 pub fn read_json_checked<T: serde::de::DeserializeOwned>(
     input: &[u8],
+    expired: impl FnMut() -> bool,
+) -> serde_json::Result<Option<T>> {
+    read_json_document_checked(input, expired, None)
+}
+
+pub(crate) fn read_json_document_checked<T: serde::de::DeserializeOwned>(
+    input: &[u8],
     mut expired: impl FnMut() -> bool,
+    invalid_body: Option<&mut bool>,
 ) -> serde_json::Result<Option<T>> {
     if expired() {
         return Ok(None);
@@ -151,13 +159,24 @@ pub fn read_json_checked<T: serde::de::DeserializeOwned>(
     // Keep the slice parser for small units. The reader lets serde stop between
     // chunks in larger units, including inside one long string or number.
     let parsed = if input.len() <= SCAN_CHUNK_BYTES {
-        serde_json::from_slice(input)
+        match invalid_body {
+            Some(invalid) => {
+                parse_json_document(serde_json::Deserializer::from_slice(input), invalid)
+            }
+            None => serde_json::from_slice(input),
+        }
     } else {
-        serde_json::from_reader(CheckedReader {
+        let reader = CheckedReader {
             input,
             until_poll: SCAN_CHUNK_BYTES,
             expired: &mut expired,
-        })
+        };
+        match invalid_body {
+            Some(invalid) => {
+                parse_json_document(serde_json::Deserializer::from_reader(reader), invalid)
+            }
+            None => serde_json::from_reader(reader),
+        }
     };
     if expired()
         || parsed
@@ -167,6 +186,18 @@ pub fn read_json_checked<T: serde::de::DeserializeOwned>(
         return Ok(None);
     }
     parsed.map(Some)
+}
+
+fn parse_json_document<'de, R: serde_json::de::Read<'de>, T: serde::Deserialize<'de>>(
+    mut deserializer: serde_json::Deserializer<R>,
+    invalid_body: &mut bool,
+) -> serde_json::Result<T> {
+    let value = T::deserialize(&mut deserializer).inspect_err(|error| {
+        *invalid_body = error.is_eof() || error.is_syntax();
+    })?;
+    // A complete first value with trailing text can be NDJSON or mixed output.
+    deserializer.end()?;
+    Ok(value)
 }
 
 pub(crate) fn write_json_checked(

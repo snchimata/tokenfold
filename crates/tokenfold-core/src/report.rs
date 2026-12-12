@@ -465,6 +465,22 @@ pub struct Warning {
 }
 
 impl Warning {
+    const INVALID_TOOL_JSON_MESSAGE: &str =
+        "Kept malformed JSON tool-result text unchanged (invalid_json).";
+
+    pub(crate) fn invalid_tool_json() -> Self {
+        Self {
+            code: WarningCode::SafetyDowngrade,
+            severity: Severity::Warn,
+            transform: None,
+            message: Self::INVALID_TOOL_JSON_MESSAGE.into(),
+        }
+    }
+
+    pub(crate) fn is_invalid_tool_json(&self) -> bool {
+        self.code == WarningCode::SafetyDowngrade && self.message == Self::INVALID_TOOL_JSON_MESSAGE
+    }
+
     const ROW_PRESERVATION_MESSAGE: &str =
         "Kept a JSON array unchanged because pruning would remove a protected row.";
 

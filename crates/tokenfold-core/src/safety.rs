@@ -28,6 +28,20 @@ pub fn parse_unambiguous_json_checked(
         .map(|value| value.map(|v| v.0))
 }
 
+#[doc(hidden)]
+pub fn parse_unambiguous_tool_json_checked(
+    bytes: &[u8],
+    expired: impl FnMut() -> bool,
+    invalid_body: &mut bool,
+) -> serde_json::Result<Option<Value>> {
+    crate::transforms::json::read_json_document_checked::<UniqueValue>(
+        bytes,
+        expired,
+        Some(invalid_body),
+    )
+    .map(|value| value.map(|v| v.0))
+}
+
 // serde_json::Value silently keeps the last duplicate key; which is not an unambiguous observation.
 struct UniqueValue(Value);
 impl<'de> Deserialize<'de> for UniqueValue {

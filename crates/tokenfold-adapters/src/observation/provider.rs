@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{is_responses_tool_output, responses_output_type_for_call};
 use serde_json::Value;
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tokenfold_core::InputFormat;
 use tokenfold_core::safety::{json_matches_minified_checked, parse_unambiguous_json_checked};
@@ -156,14 +157,22 @@ pub(super) fn responses_units<'a>(
     let mut group = Vec::new();
     let mut group_counts = HashMap::<usize, usize>::new();
     let mut eligible_group = true;
+    let invalid_json_group = Cell::new(false);
+    let mut invalid_tool_json = false;
     for (index, (item, raw)) in items.iter().zip(input).enumerate() {
         if expired() {
             return Vec::new();
         }
         if !is_responses_tool_output(item) {
-            if eligible_group && links.complete(&group_counts, || false) {
-                selected.append(&mut group);
+            if (eligible_group || invalid_json_group.get())
+                && links.complete(&group_counts, || !eligible_group && expired())
+            {
+                if eligible_group {
+                    selected.append(&mut group);
+                }
+                invalid_tool_json |= invalid_json_group.get();
             }
+            invalid_json_group.set(false);
             group.clear();
             group_counts.clear();
             eligible_group = true;
@@ -199,8 +208,17 @@ pub(super) fn responses_units<'a>(
         eligible_group &= !selection.excludes_tool(tool);
         eligible_group &= !protects_file_read(tool, arguments, compression, expired);
         if eligible_group {
-            let units =
-                response_item_units(item, &raw, (index, tool, mcp), selection, guard_numbers);
+            let diagnostic =
+                (link.is_some() && selection.invalid_tool_json.is_some() && !invalid_tool_json)
+                    .then_some(&invalid_json_group);
+            let units = response_item_units(
+                item,
+                &raw,
+                (index, tool, mcp),
+                selection,
+                guard_numbers,
+                diagnostic,
+            );
             if let Some(mut units) = units {
                 group.append(&mut units);
             } else {
@@ -208,8 +226,16 @@ pub(super) fn responses_units<'a>(
             }
         }
     }
-    if eligible_group && links.complete(&group_counts, || false) {
-        selected.append(&mut group);
+    if (eligible_group || invalid_json_group.get())
+        && links.complete(&group_counts, || !eligible_group && expired())
+    {
+        if eligible_group {
+            selected.append(&mut group);
+        }
+        invalid_tool_json |= invalid_json_group.get();
+    }
+    if invalid_tool_json && let Some(seen) = selection.invalid_tool_json {
+        seen.set(true);
     }
     selected
 }
@@ -283,6 +309,7 @@ fn response_item_units<'a>(
     (index, tool, mcp): (usize, Option<&'a str>, bool),
     selection: &Selection<'_>,
     guard_numbers: bool,
+    invalid_tool_json: Option<&Cell<bool>>,
 ) -> Option<Vec<Eligible<'a>>> {
     let Selection {
         observation: policy,
@@ -334,6 +361,7 @@ fn response_item_units<'a>(
                     allow_tool_diffs,
                     selection.compression.mixed_sections_enabled(),
                     selection.compression.cross_turn_dedup_enabled(),
+                    invalid_tool_json,
                 )?
             };
             let wire = match part {

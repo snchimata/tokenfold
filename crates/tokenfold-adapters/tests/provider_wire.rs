@@ -390,6 +390,108 @@ fn wrapper_projects_only_committed_tool_text_paths() {
 }
 
 #[test]
+fn wrapper_warns_only_for_linked_malformed_tool_json_and_preserves_independent_patches() {
+    let _ = configured_estimator().count_bytes(b"prewarm");
+    let client = tokenfold_adapters::sdk::SdkClient::open("{}").unwrap();
+    let compact = r#"{"rows":[1,2,3,4,5]}"#;
+    let valid = r#"{ "rows" : [ 1, 2, 3, 4, 5 ] }"#;
+    let truncated = r#"{"private tool content":[1,2,"#;
+    let cases = [
+        (truncated, true, true),
+        (r#"{"private tool content":bad}"#, true, true),
+        ("[INFO] ordinary text", true, false),
+        ("{\"first\":1}\n{\"second\":2}", true, false),
+        (r#"{"duplicate":0,"duplicate":1}"#, true, false),
+        (truncated, false, false),
+    ];
+    for (protocol, key, path) in [
+        ("openai_chat", "messages", "/messages/3/content"),
+        (
+            "anthropic_messages",
+            "messages",
+            "/messages/3/content/0/content",
+        ),
+        ("openai_responses", "input", "/input/3/output"),
+    ] {
+        for (text, linked, invalid) in cases {
+            let first_result = if linked { "first" } else { "orphan" };
+            let items: Vec<_> = [("first", first_result, text), ("second", "second", valid)]
+                .into_iter()
+                .flat_map(|(id, result_id, text)| match protocol {
+                    "openai_chat" => [
+                        json!({"role":"assistant","tool_calls":[{"id":id,"type":"function","function":{"name":"lookup","arguments":"{}"}}]}),
+                        json!({"role":"tool","tool_call_id":result_id,"content":text}),
+                    ],
+                    "anthropic_messages" => [
+                        json!({"role":"assistant","content":[{"type":"tool_use","id":id,"name":"lookup","input":{}}]}),
+                        json!({"role":"user","content":[{"type":"tool_result","tool_use_id":result_id,"content":text}]}),
+                    ],
+                    _ => [
+                        json!({"type":"function_call","call_id":id,"name":"lookup","arguments":"{}"}),
+                        json!({"type":"function_call_output","call_id":result_id,"output":text}),
+                    ],
+                })
+                .collect();
+            let request = json!({"model":"fixture", key:items}).to_string();
+            let call = json!({"protocol":protocol,"request":request,
+                              "options":{"policy":{"deadline_ms":3000}}});
+            let wire =
+                tokenfold_adapters::sdk::client_prepare_wrapper_json(&client, &call.to_string())
+                    .unwrap();
+            let reply: Value = serde_json::from_str(&wire).unwrap();
+            let patches = if !linked && protocol == "openai_responses" {
+                json!([]) // An unresolved result refuses local Responses selection.
+            } else {
+                json!([{"path":path,"text":compact}])
+            };
+            assert_eq!(reply["patches"], patches, "{protocol}: {reply}");
+            let warnings: Vec<_> = reply["receipt"]["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|warning| {
+                    warning["message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains("invalid_json"))
+                })
+                .collect();
+            assert_eq!(warnings.len(), usize::from(invalid), "{protocol}: {reply}");
+            if invalid {
+                assert_eq!(
+                    *warnings[0],
+                    json!({"code":"safety_downgrade","severity":"warn","transform":null,
+                     "message":"Kept malformed JSON tool-result text unchanged (invalid_json)."})
+                );
+            }
+            assert!(!wire.contains("private tool content"));
+        }
+    }
+}
+
+#[test]
+fn malformed_tool_json_diagnosis_distinguishes_expiry_inside_the_document() {
+    use tokenfold_core::safety::parse_unambiguous_tool_json_checked;
+
+    let text = format!(r#"{{"value":"{}"#, "x".repeat(3 * 4096));
+    let mut polls = 0;
+    let mut invalid = false;
+    let parsed = parse_unambiguous_tool_json_checked(
+        text.as_bytes(),
+        || {
+            polls += 1;
+            polls >= 2
+        },
+        &mut invalid,
+    );
+    assert!(parsed.unwrap().is_none());
+    assert!(!invalid);
+
+    let parsed = parse_unambiguous_tool_json_checked(text.as_bytes(), || false, &mut invalid);
+    assert!(parsed.unwrap_err().is_eof());
+    assert!(invalid);
+}
+
+#[test]
 fn wrapper_rejects_explicit_non_wrapper_options_before_touching_requests() {
     let client = tokenfold_adapters::sdk::SdkClient::open("{}").unwrap();
     for (options, code) in [

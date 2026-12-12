@@ -121,24 +121,27 @@ pub(crate) fn is_generic_json_container_checked(
 pub fn json_is_invalid(format: InputFormat, bytes: &[u8]) -> bool {
     let is_candidate = match format {
         InputFormat::Json | InputFormat::OpenAiJson | InputFormat::AnthropicJson => true,
-        InputFormat::Auto => match bytes.trim_ascii_start() {
-            [b'{', rest @ ..] => {
-                matches!(rest.trim_ascii_start().first(), None | Some(b'"' | b'}'))
-            }
-            [b'[', rest @ ..] => {
-                let rest = rest.trim_ascii_start();
-                matches!(rest.first(), None | Some(b'{' | b'[' | b'"' | b']'))
-                    || (rest.contains(&b',') || !rest.contains(&b']'))
-                        && rest
-                            .split(|b| b.is_ascii_whitespace() || matches!(b, b',' | b']'))
-                            .next()
-                            .is_some_and(|value| serde_json::from_slice::<JsonShape>(value).is_ok())
-            }
-            _ => false,
-        },
+        InputFormat::Auto => plausible_json_container(bytes),
         _ => false,
     };
     is_candidate && validate_json(bytes).is_err()
+}
+
+#[doc(hidden)]
+pub fn plausible_json_container(bytes: &[u8]) -> bool {
+    match bytes.trim_ascii_start() {
+        [b'{', rest @ ..] => matches!(rest.trim_ascii_start().first(), None | Some(b'"' | b'}')),
+        [b'[', rest @ ..] => {
+            let rest = rest.trim_ascii_start();
+            matches!(rest.first(), None | Some(b'{' | b'[' | b'"' | b']'))
+                || (rest.contains(&b',') || !rest.contains(&b']'))
+                    && rest
+                        .split(|b| b.is_ascii_whitespace() || matches!(b, b',' | b']'))
+                        .next()
+                        .is_some_and(|value| serde_json::from_slice::<JsonShape>(value).is_ok())
+        }
+        _ => false,
+    }
 }
 
 pub(crate) fn validate_json(bytes: &[u8]) -> Result<(), serde_json::Error> {

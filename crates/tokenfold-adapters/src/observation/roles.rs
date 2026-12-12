@@ -6,6 +6,7 @@ use super::{
 };
 use crate::AdapterFormat;
 use serde_json::Value;
+use std::cell::Cell;
 use tokenfold_core::router::{ContentKind, detect};
 use tokenfold_core::{CompressionPolicy, InputFormat};
 
@@ -17,6 +18,7 @@ pub(super) struct Selection<'a> {
     pub allow_tool_prose: bool,
     pub allow_tool_logs: bool,
     pub allow_tool_diffs: bool,
+    pub invalid_tool_json: Option<&'a Cell<bool>>,
 }
 
 impl Selection<'_> {
