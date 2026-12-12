@@ -52,6 +52,23 @@ class SyncResponses(SyncChat):
 
 
 class TestWrapperShapes(unittest.TestCase):
+    def test_unwrapped_helpers_keep_their_log_category_separate_from_sdk_skips(self):
+        class ChatWithEmbeddings(SyncChat):
+            def __init__(self, sent=None):
+                super().__init__(sent)
+                self.embeddings = SimpleNamespace(create=self.send)
+
+        with Tokenfold() as tf, patch.dict("os.environ", {"TOKENFOLD_SDK_OFF": "1"}):
+            wrapped = tf.wrap(ChatWithEmbeddings())
+            with self.assertLogs("tokenfold._sdk", "DEBUG") as helpers:
+                for _ in range(2):
+                    wrapped.embeddings.create(input="private helper input")
+            with self.assertLogs("tokenfold", "DEBUG") as skips:
+                wrapped.chat.completions.create(**chat_args())
+            self.assertEqual(tf.stats().unwrapped_calls, 2)
+        self.assertEqual(helpers.output, ["DEBUG:tokenfold._sdk:Passing through provider helper embeddings.create"])
+        self.assertEqual(skips.output, ["DEBUG:tokenfold:SDK preparation skipped: env_off"])
+
     def test_throwing_diagnostic_handler_does_not_prevent_wrapped_send(self):
         class BrokenHandler(logging.Handler):
             def emit(self, record):

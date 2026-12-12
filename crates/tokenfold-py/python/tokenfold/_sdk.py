@@ -27,6 +27,7 @@ RETRIEVE_TOOL_NAME = "tokenfold_retrieve"
 T = TypeVar("T")
 ReceiptHook = Callable[[Mapping[str, object]], None]
 _logger = getLogger("tokenfold")
+_helper_logger = getLogger(__name__)
 
 # Only terminal SDK reason codes are safe to publish, never receipt messages or paths.
 _DIAGNOSTIC_SKIPS = frozenset({
@@ -540,7 +541,7 @@ class Tokenfold:
                 return
             self._unwrapped_entries.add(name)
         try:
-            _logger.debug("Passing through provider helper %s", name)
+            _helper_logger.debug("Passing through provider helper %s", name)
         except Exception:
             pass  # Diagnostics must not prevent the provider call.
 
