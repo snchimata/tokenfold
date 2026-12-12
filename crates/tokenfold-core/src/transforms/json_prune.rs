@@ -439,17 +439,25 @@ pub(crate) fn prune_with_counts(
         .iter()
         .map(|a| is_preserved(&a.path, &options.preserve_paths))
         .collect();
-    let mut kept_mask: Vec<Vec<bool>> = arrays
-        .iter()
-        .zip(&preserved_array)
-        .map(|(array, &preserved)| {
-            array
-                .items
-                .iter()
-                .map(|item| preserved || has_structural_failure_signal(item))
-                .collect()
-        })
-        .collect();
+    let mut kept_mask = Vec::with_capacity(arrays.len());
+    for (array, &preserved) in arrays.iter().zip(&preserved_array) {
+        if preserved {
+            kept_mask.push(vec![true; array.items.len()]);
+            continue;
+        }
+        let mut kept = Vec::with_capacity(array.items.len());
+        for item in array.items {
+            if has_structural_failure_signal(item) {
+                kept.push(true);
+            } else {
+                let Some(nested_failure) = nested_failure_signal(item, &mut counter) else {
+                    return Ok(PruneAttempt::Uncounted);
+                };
+                kept.push(nested_failure);
+            }
+        }
+        kept_mask.push(kept);
+    }
     let query_scores = query.map(|ranking| ranking.scores(&arrays, &kept_mask));
     let mut markers: Vec<Vec<Option<Value>>> = arrays
         .iter()
@@ -1241,6 +1249,36 @@ pub(super) fn has_structural_failure_signal(item: &Value) -> bool {
     false
 }
 
+// Inner array rows cannot be selected separately, so protect the enclosing selectable row.
+fn nested_failure_signal(value: &Value, counter: &mut PruneCounter<'_>) -> Option<bool> {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                if counter.expired() {
+                    return None;
+                }
+                if has_structural_failure_signal(item) || nested_failure_signal(item, counter)? {
+                    return Some(true);
+                }
+            }
+        }
+        Value::Object(fields) => {
+            for (index, child) in fields.values().enumerate() {
+                if index.is_multiple_of(64) && counter.expired() {
+                    return None;
+                }
+                // Traverse object wrappers without interpreting their metadata as row signals.
+                if (child.is_array() || child.is_object()) && nested_failure_signal(child, counter)?
+                {
+                    return Some(true);
+                }
+            }
+        }
+        _ => {}
+    }
+    Some(false)
+}
+
 /// Coarse structural shape signature for the diversity allocator (design §4C): object items
 /// group by their sorted key set, everything else groups by its JSON type name.
 fn structural_fingerprint(item: &Value) -> String {
@@ -1547,6 +1585,98 @@ mod tests {
             .unwrap();
         let arr = outcome.json["items"].as_array().unwrap();
         assert_eq!(arr[10]["success"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn nested_failure_keeps_only_its_enclosing_batch_mandatory() {
+        use crate::retrieval_store::{RetrievalOutcome, RetrievalStore, resolve_markers};
+
+        let mut batches = (0..6)
+            .map(|id| {
+                serde_json::json!({
+                    "id": id,
+                    "metadata": {"status": "error"},
+                    "payload": {"records": [{"status": "ok", "detail": padding()}]}
+                })
+            })
+            .collect::<Vec<_>>();
+        batches[3]["payload"]["records"][0]["status"] = serde_json::json!("error");
+        let input = serde_json::to_vec(&serde_json::json!({"batches": batches})).unwrap();
+        let options = opts(0.0);
+        for remove in [false, true] {
+            let PruneAttempt::Selected(outcome, _) = prune_with_counts(
+                PruneInput::Raw(&input),
+                &options,
+                (0, None),
+                remove,
+                None,
+                None,
+                PruneCounter::Unbounded(&ByteHeuristicEstimator),
+            )
+            .unwrap() else {
+                panic!("healthy batches must remain droppable");
+            };
+            let live = outcome.json["batches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|batch| batch.get("$tf_ref").is_none());
+            assert!(
+                live.eq(std::iter::once(&batches[3])),
+                "the full nested failure must stay inline, but object metadata is not a row (remove={remove})"
+            );
+            assert_eq!(outcome.report.dropped_candidates, 5);
+            if !remove {
+                let store = RetrievalStore::memory();
+                for item in &outcome.dropped {
+                    store.store(&item.bytes, &options.namespace, None).unwrap();
+                }
+                let wire = serde_json::to_vec(&outcome.json).unwrap();
+                let RetrievalOutcome::Found(restored) = resolve_markers(
+                    &wire,
+                    Some(&store),
+                    &options.namespace,
+                    std::slice::from_ref(&options.namespace),
+                    None,
+                )
+                .unwrap() else {
+                    panic!("the original batch envelope must restore");
+                };
+                assert_eq!(restored.bytes, input);
+            }
+        }
+    }
+
+    #[test]
+    fn nested_failure_scan_honors_expiry_before_pricing_rows() {
+        let children = vec![serde_json::json!({"status": "ok"}); 64];
+        let mut batches = vec![serde_json::json!({"payload": {"records": children}})];
+        batches.extend((0..5).map(|id| serde_json::json!({"id": id, "detail": padding()})));
+        let priced = std::cell::Cell::new(0);
+        let estimator = ObserveCount(|bytes: &[u8]| {
+            priced.set(priced.get() + 1);
+            ByteHeuristicEstimator.count_bytes(bytes)
+        });
+        let mut polls = 0;
+        let outcome = prune_with_counts(
+            PruneInput::Admitted(serde_json::json!({"batches": batches})),
+            &opts(0.0),
+            (0, None),
+            true,
+            None,
+            None,
+            PruneCounter::Bounded(&estimator, &mut || {
+                polls += 1;
+                polls >= 16
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            priced.get(),
+            0,
+            "expiry inside the nested scan must beat pricing"
+        );
+        assert!(matches!(outcome, PruneAttempt::Uncounted));
     }
 
     #[test]
