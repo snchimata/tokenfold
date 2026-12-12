@@ -54,6 +54,36 @@ test('public Chat tool text-part arrays patch only eligible text', async () => {
   } finally { tf.close(); }
 });
 
+test('a tool-text patch preserves signed zero in unchanged provider objects', async () => {
+  const tf = new root.Tokenfold({ policy: { deadlineMs: 3000 } });
+  const options = { protocol: 'openai_chat' };
+  const metadata = { nested: [{ debit: -0, credit: 0 }] };
+  const sibling = { type: 'text', text: 'Keep this note.', vendor: { values: [-0, 0] } };
+  const original = '{ "rows" : [ 1, 2, 3, 4, 5 ] }';
+  const content = [{ type: 'text', text: original, vendor: metadata }, sibling];
+  const body = { model: 'gpt-4o', metadata, messages: [
+    { role: 'user', content: 'offline fixture' },
+    { role: 'assistant', tool_calls: [{ type: 'function', id: 'one', function: { name: 'lookup', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'one', content },
+  ] };
+  try {
+    const decision = await tf.prepareRequest(body, options);
+    assert.equal(decision.changed, true);
+    const [edited, kept] = decision.output.messages[2].content;
+    assert.equal(edited.text, '{"rows":[1,2,3,4,5]}');
+    assert.deepEqual([decision.output.metadata.nested[0].debit, kept.vendor.values[0]], [-0, -0]);
+    assert.deepEqual([decision.output.metadata.nested[0].credit, kept.vendor.values[1]], [0, 0]);
+    assert.equal(decision.output.metadata, metadata);
+    assert.equal(edited.vendor, metadata);
+    assert.equal(kept, sibling);
+    assert.equal(content[0].text, original);
+
+    const fixed = await tf.prepareRequest(decision.output, options);
+    assert.equal(fixed.changed, false);
+    assert.equal(fixed.output, decision.output);
+  } finally { tf.close(); }
+});
+
 test('non-JSON Chat tool text is kept without counting or writes', async () => {
   const opaque = 2n ** 63n;
   const body = { model: 'gpt-4o', messages: [

@@ -336,7 +336,7 @@ function opaqueToolPart(body: object, protocol: Protocol): { request: string; pa
 }
 
 function reuse(original: unknown, output: unknown): unknown {
-  if (Object.is(original, output)) return original;
+  if (Object.is(original, output) || (output === 0 && Object.is(original, -0))) return original;
   if (!original || !output || typeof original !== 'object' || typeof output !== 'object' ||
       Array.isArray(original) !== Array.isArray(output)) return output;
   const result = output as Record<string, unknown>;
