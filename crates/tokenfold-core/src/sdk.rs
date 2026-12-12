@@ -1102,9 +1102,9 @@ pub enum ProviderPayload<'a> {
 
 #[doc(hidden)]
 pub enum OpaqueToolPart {
-    Chat(usize, OpaqueTextSlots),
-    Anthropic(usize, usize, OpaqueTextSlots),
-    Responses(usize, OpaqueTextSlots),
+    Chat(BTreeMap<usize, OpaqueTextSlots>),
+    Anthropic(BTreeMap<(usize, usize), OpaqueTextSlots>),
+    Responses(BTreeMap<usize, OpaqueTextSlots>),
 }
 
 #[doc(hidden)]
@@ -1122,36 +1122,60 @@ fn opaque_manifest(protocol: &str, manifest: &Value) -> Option<OpaqueToolPart> {
         "anthropic_messages" => 3,
         _ => return None,
     };
-    let first = slots
-        .first()?
-        .as_array()
-        .filter(|slot| slot.len() == arity)?;
     let read_index = |value: &Value| usize::try_from(value.as_u64()?).ok();
-    let result = read_index(&first[0])?;
-    let block = if arity == 3 {
-        Some(read_index(&first[1])?)
-    } else {
-        None
-    };
-    let mut indices = Vec::with_capacity(slots.len());
+    let mut groups = BTreeMap::new();
     for slot in slots {
         let slot = slot.as_array().filter(|slot| slot.len() == arity)?;
-        if read_index(&slot[0])? != result
-            || block.is_some_and(|block| read_index(&slot[1]) != Some(block))
-        {
-            return None;
+        let item = read_index(&slot[0])?;
+        let block = if arity == 3 {
+            Some(read_index(&slot[1])?)
+        } else {
+            None
+        };
+        let last = &slot[arity - 1];
+        let part = if last.is_null() {
+            None
+        } else {
+            Some(read_index(last)?)
+        };
+        match groups.entry((item, block)) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(OpaqueTextSlots::Single(part));
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let index = part?;
+                let slots = entry.get_mut();
+                match slots {
+                    OpaqueTextSlots::Single(Some(first)) if *first != index => {
+                        *slots = OpaqueTextSlots::Indexed(vec![*first, index]);
+                    }
+                    OpaqueTextSlots::Indexed(indices) if !indices.contains(&index) => {
+                        indices.push(index)
+                    }
+                    _ => return None,
+                }
+            }
         }
-        let index = read_index(&slot[arity - 1])?;
-        if indices.contains(&index) {
-            return None;
-        }
-        indices.push(index);
     }
-    let slots = OpaqueTextSlots::Indexed(indices);
     match protocol {
-        "openai_chat" => Some(OpaqueToolPart::Chat(result, slots)),
-        "anthropic_messages" => Some(OpaqueToolPart::Anthropic(result, block?, slots)),
-        "openai_responses" => Some(OpaqueToolPart::Responses(result, slots)),
+        "openai_chat" => Some(OpaqueToolPart::Chat(
+            groups
+                .into_iter()
+                .map(|((item, _), slots)| (item, slots))
+                .collect(),
+        )),
+        "anthropic_messages" => Some(OpaqueToolPart::Anthropic(
+            groups
+                .into_iter()
+                .map(|((item, block), slots)| Some(((item, block?), slots)))
+                .collect::<Option<_>>()?,
+        )),
+        "openai_responses" => Some(OpaqueToolPart::Responses(
+            groups
+                .into_iter()
+                .map(|((item, _), slots)| (item, slots))
+                .collect(),
+        )),
         _ => None,
     }
 }
@@ -1233,18 +1257,16 @@ fn plan_provider_call(
         opaque_tool_slots,
     ) {
         (None, None, None, None) => None,
-        (Some((index, part)), None, None, None) => {
-            Some(OpaqueToolPart::Chat(index, OpaqueTextSlots::Single(part)))
-        }
+        (Some((index, part)), None, None, None) => Some(OpaqueToolPart::Chat(BTreeMap::from([(
+            index,
+            OpaqueTextSlots::Single(part),
+        )]))),
         (None, Some((index, result, part)), None, None) => Some(OpaqueToolPart::Anthropic(
-            index,
-            result,
-            OpaqueTextSlots::Single(part),
+            BTreeMap::from([((index, result), OpaqueTextSlots::Single(part))]),
         )),
-        (None, None, Some((index, part)), None) => Some(OpaqueToolPart::Responses(
-            index,
-            OpaqueTextSlots::Single(part),
-        )),
+        (None, None, Some((index, part)), None) => Some(OpaqueToolPart::Responses(BTreeMap::from(
+            [(index, OpaqueTextSlots::Single(part))],
+        ))),
         (None, None, None, Some(manifest)) => Some(
             opaque_manifest(&protocol, &manifest).ok_or_else(|| ErrorData::new(Code::BadOption))?,
         ),

@@ -413,12 +413,117 @@ class TestSdkFacade(unittest.TestCase):
                 two_results = body("openai_chat", [float("nan")])
                 call = two_results["messages"][0]["tool_calls"][0]
                 two_results["messages"][0]["tool_calls"].append({**call, "id": "two"})
-                two_results["messages"].append({"role": "tool", "tool_call_id": "two",
+                two_results["messages"].append({"role": "tool", "tool_call_id": "unlinked",
                                                 "content": [{"type": "text", "text": b"other result"}]})
                 with self.assertRaises(InputError) as refused:
                     tf.prepare_request(two_results, protocol="openai_chat", counter=counter)
                 self.assertEqual(refused.exception.code, "not_json")
             self.assertEqual(len(receipts), 3)
+            self.assertFalse(counted)
+            self.assertEqual(set(Path(root).rglob("*")), before)
+
+    def test_opaque_slots_span_linked_results_under_one_request_cap(self):
+        def body(protocol, scalar, second, third, final_id="three"):
+            def parts(kind, values):
+                return [{"type": kind, "text": value} for value in (None, *values)]
+
+            if protocol == "openai_responses":
+                return {"model": "gpt-4o", "input": [
+                    {"type": "function_call", "call_id": "one", "name": "lookup", "arguments": "{}"},
+                    {"type": "custom_tool_call", "call_id": "two", "name": "lookup", "input": "grammar"},
+                    {"type": "function_call_output", "call_id": "one", "output": scalar},
+                    {"type": "custom_tool_call_output", "call_id": "two", "output": parts("input_text", second)},
+                    {"type": "function_call", "call_id": "three", "name": "lookup", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": final_id, "output": parts("input_text", third)},
+                ]}
+            if protocol == "anthropic_messages":
+                def assistant(*ids):
+                    return {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": call_id, "name": "lookup", "input": {}} for call_id in ids
+                    ]}
+
+                def result(call_id, content):
+                    return {"type": "tool_result", "tool_use_id": call_id, "content": content}
+
+                return {"model": "claude-sonnet-4-6", "max_tokens": 256, "messages": [
+                    assistant("one", "two"),
+                    {"role": "user", "content": [result("one", scalar), result("two", parts("text", second))]},
+                    assistant("three"),
+                    {"role": "user", "content": [result(final_id, parts("text", third))]},
+                ]}
+
+            def assistant(*ids):
+                return {"role": "assistant", "tool_calls": [
+                    {"id": call_id, "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+                    for call_id in ids
+                ]}
+
+            return {"model": "gpt-4o", "messages": [
+                assistant("one", "two"),
+                {"role": "tool", "tool_call_id": "one", "content": scalar},
+                {"role": "tool", "tool_call_id": "two", "content": parts("text", second)},
+                assistant("three"),
+                {"role": "tool", "tool_call_id": final_id, "content": parts("text", third)},
+            ]}
+
+        prepare_wire = Tokenfold._prepare
+        wires, counted = [], []
+
+        def record_wire(client, wire, request, counter):
+            wires.append(json.loads(wire))
+            return prepare_wire(client, wire, request, counter)
+
+        def counter(action):
+            counted.append(action)
+            raise AssertionError("opaque request must not be counted")
+
+        with TemporaryDirectory() as root, Tokenfold(store=True, data_dir=root) as tf:
+            before = set(Path(root).rglob("*"))
+            with patch.object(Tokenfold, "_prepare", record_wire):
+                for protocol, first, second, third in [
+                    ("openai_chat", [1], [2], [4]),
+                    ("anthropic_messages", [1, 0], [1, 1], [3, 0]),
+                    ("openai_responses", [2], [3], [5]),
+                ]:
+                    with self.subTest(protocol=protocol):
+                        scalar, a, b = Decimal("19.43"), [b"opaque"] * 7, [float("nan")] * 8
+                        request = body(protocol, scalar, a, b)
+                        decision = tf.prepare_request(request, protocol=protocol, counter=counter)
+                        self.assertIs(decision.output, request)
+                        self.assertFalse(decision.changed)
+                        self.assertEqual(decision.reason, "not_json")
+                        self.assertEqual(decision.receipt["sdk_accounting"]["output"],
+                                         {"tokens": None, "basis": "unavailable"})
+                        slots = [
+                            [*first, None],
+                            *[[*second, part] for part in range(1, 8)],
+                            *[[*third, part] for part in range(1, 9)],
+                        ]
+                        self.assertEqual(wires[-1]["opaque_tool_slots"], slots)
+                        for slot, value in zip(slots, [scalar, *a, *b]):
+                            if protocol == "openai_responses":
+                                content = request["input"][slot[0]]["output"]
+                            elif protocol == "anthropic_messages":
+                                content = request["messages"][slot[0]]["content"][slot[1]]["content"]
+                            else:
+                                content = request["messages"][slot[0]]["content"]
+                            self.assertIs(content if slot[-1] is None else content[slot[-1]]["text"], value)
+                        self.assertEqual(json.loads(wires[-1]["request"]), body(protocol, None, [None] * 7, [None] * 8))
+                        with self.assertRaises(BudgetError) as hard:
+                            tf.prepare_request(request, protocol=protocol, counter=counter,
+                                               target_tokens=100, require_target=True)
+                        self.assertEqual(hard.exception.code, "unknown")
+
+                        wire_count = len(wires)
+                        with self.assertRaises(InputError) as cap:
+                            tf.prepare_request(body(protocol, b"opaque", [b"opaque"] * 8, [b"opaque"] * 8),
+                                               protocol=protocol, counter=counter)
+                        self.assertEqual(cap.exception.code, "not_json")
+                        self.assertEqual(len(wires), wire_count)
+                        with self.assertRaises(InputError) as broken:
+                            tf.prepare_request(body(protocol, b"opaque", [b"opaque"], [b"opaque"], "unlinked"),
+                                               protocol=protocol, counter=counter)
+                        self.assertEqual(broken.exception.code, "not_json")
             self.assertFalse(counted)
             self.assertEqual(set(Path(root).rglob("*")), before)
 

@@ -254,14 +254,19 @@ function opaqueNumber(value: unknown): boolean {
     (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))));
 }
 const MAX_OPAQUE_SLOTS = 16;
-function opaqueTextPart(parts: unknown, kind = 'text'): { content: object | null; indices: (number | null)[] } | undefined {
-  if (!plainArray(parts)) return opaqueNumber(parts) ? { content: null, indices: [null] } : undefined;
+function opaqueTextPart(parts: unknown, remaining: number, kind = 'text'): { content: object | null; indices: (number | null)[] } | undefined {
+  const overCap = () => new InputError('not_json', 'too many opaque tool text slots');
+  if (!plainArray(parts)) {
+    if (!opaqueNumber(parts)) return;
+    if (remaining === 0) throw overCap();
+    return { content: null, indices: [null] };
+  }
   const edits: Array<[number, object]> = [];
   for (let index = 0; index < parts.length; index++) {
     const part = ownValue(parts, String(index));
     if (!plainRecord(part) || ownValue(part, 'type') !== kind) continue;
     if (opaqueNumber(ownValue(part, 'text'))) {
-      if (edits.length === MAX_OPAQUE_SLOTS) return;
+      if (edits.length === remaining) throw overCap();
       edits.push([index, replaceSlot(part, 'text', null)]);
     }
   }
@@ -275,13 +280,10 @@ function opaqueToolPart(body: object, protocol: Protocol): { request: string; pa
   const contentKey = responses ? 'output' : 'content';
   const items = ownValue(body, itemKey);
   if (!plainArray(items)) return;
-  const shape = (item: object, content: object | null, index: number, parts: (number | null)[], result?: number) => {
-    const turn = replaceSlot(item, contentKey, content);
-    const projected = replaceSlot(body, itemKey, replaceSlot(items, String(index), turn));
-    const paths = parts.map<OpaquePartPath>(part => result === undefined ? [index, part] : [index, result, part]);
-    // Preserve descriptors and reject opaque values outside the one projected tool result.
-    try { return { request: wire(projected, 'not_json', true), paths }; }
-    catch { return; }
+  const paths: OpaquePartPath[] = [];
+  const itemEdits: Array<[number, object]> = [];
+  const claim = (index: number, indices: (number | null)[], result?: number) => {
+    for (const part of indices) paths.push(result === undefined ? [index, part] : [index, result, part]);
   };
   if (responses) {
     for (let i = 0; i < items.length; i++) {
@@ -289,33 +291,46 @@ function opaqueToolPart(body: object, protocol: Protocol): { request: string; pa
       if (!plainRecord(item)) continue;
       const kind = ownValue(item, 'type');
       if (kind !== 'function_call_output' && kind !== 'custom_tool_call_output') continue;
-      const part = opaqueTextPart(ownValue(item, 'output'), 'input_text');
-      if (part) return shape(item, part.content, i, part.indices);
-    }
-    return;
-  }
-  const anthropic = protocol === 'anthropic_messages';
-  const role = anthropic ? 'user' : 'tool';
-  for (let i = 0; i < items.length; i++) {
-    const message = ownValue(items, String(i));
-    if (!plainRecord(message) || ownValue(message, 'role') !== role) continue;
-    const content = ownValue(message, 'content');
-    if (!anthropic) {
-      const part = opaqueTextPart(content);
-      if (part) return shape(message, part.content, i, part.indices);
-      continue;
-    }
-    if (!plainArray(content)) continue;
-    for (let j = 0; j < content.length; j++) {
-      const result = ownValue(content, String(j));
-      if (!plainRecord(result) || ownValue(result, 'type') !== 'tool_result') continue;
-      const part = opaqueTextPart(ownValue(result, 'content'));
+      const part = opaqueTextPart(ownValue(item, 'output'), MAX_OPAQUE_SLOTS - paths.length, 'input_text');
       if (part) {
-        return shape(message, replaceSlot(content, String(j), replaceSlot(result, 'content', part.content)),
-          i, part.indices, j);
+        claim(i, part.indices);
+        itemEdits.push([i, replaceSlot(item, contentKey, part.content)]);
       }
     }
+  } else {
+    const anthropic = protocol === 'anthropic_messages';
+    const role = anthropic ? 'user' : 'tool';
+    for (let i = 0; i < items.length; i++) {
+      const message = ownValue(items, String(i));
+      if (!plainRecord(message) || ownValue(message, 'role') !== role) continue;
+      const content = ownValue(message, 'content');
+      if (!anthropic) {
+        const part = opaqueTextPart(content, MAX_OPAQUE_SLOTS - paths.length);
+        if (part) {
+          claim(i, part.indices);
+          itemEdits.push([i, replaceSlot(message, contentKey, part.content)]);
+        }
+        continue;
+      }
+      if (!plainArray(content)) continue;
+      const results: Array<[number, object]> = [];
+      for (let j = 0; j < content.length; j++) {
+        const result = ownValue(content, String(j));
+        if (!plainRecord(result) || ownValue(result, 'type') !== 'tool_result') continue;
+        const part = opaqueTextPart(ownValue(result, 'content'), MAX_OPAQUE_SLOTS - paths.length);
+        if (part) {
+          claim(i, part.indices, j);
+          results.push([j, replaceSlot(result, 'content', part.content)]);
+        }
+      }
+      if (results.length) itemEdits.push([i, replaceSlot(message, contentKey, replaceSlots(content, results))]);
+    }
   }
+  if (!paths.length) return;
+  const projected = replaceSlot(body, itemKey, replaceSlots(items, itemEdits));
+  // Preserve descriptors and reject any unsupported value outside the declared tool text slots.
+  try { return { request: wire(projected, 'not_json', true), paths }; }
+  catch { return; }
 }
 
 function reuse(original: unknown, output: unknown): unknown {

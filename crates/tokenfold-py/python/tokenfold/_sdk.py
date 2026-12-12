@@ -188,7 +188,9 @@ _MAX_OPAQUE_SLOTS = 16
 
 
 def _opaque_tool_shape(body, protocol):
-    # Only classify non-JSON text within one tool result; native validates linkage.
+    # Only project known tool text slots; native validates every affected exchange.
+    paths = []
+
     def fields(value):
         return type(value) is dict and all(type(key) is str for key in value)
 
@@ -203,14 +205,18 @@ def _opaque_tool_shape(body, protocol):
 
     def opaque_part(parts, expected_kind="text"):
         if type(parts) is not list:
-            return (None, [None]) if opaque_atom(parts) else None
+            if not opaque_atom(parts):
+                return None
+            if len(paths) == _MAX_OPAQUE_SLOTS:
+                raise InputError("not_json", "too many opaque tool text slots")
+            return None, [None]
         edits = []
         for j, part in enumerate(parts):
             if not fields(part) or type(kind := part.get("type")) is not str or kind != expected_kind:
                 continue
             if opaque_atom(part.get("text")):
-                if len(edits) == _MAX_OPAQUE_SLOTS:
-                    return None
+                if len(paths) + len(edits) == _MAX_OPAQUE_SLOTS:
+                    raise InputError("not_json", "too many opaque tool text slots")
                 edits.append((j, {**part, "text": None}))
         if not edits:
             return None
@@ -225,12 +231,7 @@ def _opaque_tool_shape(body, protocol):
     if not fields(body) or type(items := body.get(item_key)) is not list:
         return None
 
-    def shape(i, item, content, parts, result=None):
-        copy = items.copy()
-        copy[i] = {**item, content_key: content}
-        prefix = [i] if result is None else [i, result]
-        return {**body, item_key: copy}, [[*prefix, part] for part in parts]
-
+    item_edits = []
     if responses:
         for i, item in enumerate(items):
             if (not fields(item) or type(kind := item.get("type")) is not str
@@ -238,31 +239,42 @@ def _opaque_tool_shape(body, protocol):
                 continue
             if (projected := opaque_part(item.get("output"), "input_text")) is not None:
                 parts, indices = projected
-                return shape(i, item, parts, indices)
-        return None
-
-    anthropic = protocol == "anthropic_messages"
-    expected_role = "user" if anthropic else "tool"
-    for i, message in enumerate(items):
-        if not fields(message) or type(role := message.get("role")) is not str or role != expected_role:
-            continue
-        content = message.get("content")
-        if not anthropic:
-            if (projected := opaque_part(content)) is not None:
-                parts, indices = projected
-                return shape(i, message, parts, indices)
-            continue
-        if type(content) is not list:
-            continue
-        for j, result in enumerate(content):
-            if not fields(result) or type(kind := result.get("type")) is not str or kind != "tool_result":
+                paths.extend([i, part] for part in indices)
+                item_edits.append((i, {**item, content_key: parts}))
+    else:
+        anthropic = protocol == "anthropic_messages"
+        expected_role = "user" if anthropic else "tool"
+        for i, message in enumerate(items):
+            if not fields(message) or type(role := message.get("role")) is not str or role != expected_role:
                 continue
-            if (projected := opaque_part(result.get("content"))) is not None:
-                parts, indices = projected
-                results = content.copy()
-                results[j] = {**result, "content": parts}
-                return shape(i, message, results, indices, result=j)
-    return None
+            content = message.get("content")
+            if not anthropic:
+                if (projected := opaque_part(content)) is not None:
+                    parts, indices = projected
+                    paths.extend([i, part] for part in indices)
+                    item_edits.append((i, {**message, content_key: parts}))
+                continue
+            if type(content) is not list:
+                continue
+            results = None
+            for j, result in enumerate(content):
+                if not fields(result) or type(kind := result.get("type")) is not str or kind != "tool_result":
+                    continue
+                if (projected := opaque_part(result.get("content"))) is not None:
+                    parts, indices = projected
+                    paths.extend([i, j, part] for part in indices)
+                    if results is None:
+                        results = content.copy()
+                    results[j] = {**result, "content": parts}
+            if results is not None:
+                item_edits.append((i, {**message, content_key: results}))
+
+    if not paths:
+        return None
+    copy = items.copy()
+    for index, item in item_edits:
+        copy[index] = item
+    return {**body, item_key: copy}, paths
 
 
 def _reply(wire: str):

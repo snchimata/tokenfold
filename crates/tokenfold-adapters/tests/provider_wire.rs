@@ -3461,13 +3461,106 @@ fn opaque_tool_slots_are_unique_bounded_and_linked_to_one_result() {
     let two_results = json!({"messages":[
         {"role":"assistant","tool_calls":[{"id":"one"},{"id":"two"}]},
         {"role":"tool","tool_call_id":"one","content":[{"type":"text","text":null}]},
-        {"role":"tool","tool_call_id":"two","content":[{"type":"text","text":null}]}
+        {"role":"tool","tool_call_id":"unlinked","content":[{"type":"text","text":null}]}
     ]});
     let refused = native_wire(&json!({
         "protocol":"openai_chat","request":two_results.to_string(),"opaque_tool_slots":[[1,0],[2,0]]
     }));
     assert!(refused["error"].is_object(), "{refused}");
     assert!(refused.get("output").is_none());
+}
+
+#[test]
+fn opaque_tool_slots_verify_all_claimed_result_groups() {
+    let parts = |kind, count| Value::Array(vec![json!({"type":kind,"text":null}); count]);
+    for (protocol, first, second, third, broken_id, shape) in [
+        (
+            "openai_chat",
+            vec![1],
+            vec![2],
+            vec![4],
+            "/messages/4/tool_call_id",
+            json!({
+                "messages":[
+                    {"role":"assistant","tool_calls":[{"id":"one"},{"id":"two"}]},
+                    {"role":"tool","tool_call_id":"one","content":null},
+                    {"role":"tool","tool_call_id":"two","content":parts("text",7)},
+                    {"role":"assistant","tool_calls":[{"id":"three"}]},
+                    {"role":"tool","tool_call_id":"three","content":parts("text",8)}
+                ]
+            }),
+        ),
+        (
+            "anthropic_messages",
+            vec![1, 0],
+            vec![1, 1],
+            vec![3, 0],
+            "/messages/3/content/0/tool_use_id",
+            json!({
+                "messages":[
+                    {"role":"assistant","content":[{"type":"tool_use","id":"one"},{"type":"tool_use","id":"two"}]},
+                    {"role":"user","content":[
+                        {"type":"tool_result","tool_use_id":"one","content":null},
+                        {"type":"tool_result","tool_use_id":"two","content":parts("text",7)}
+                    ]},
+                    {"role":"assistant","content":[{"type":"tool_use","id":"three"}]},
+                    {"role":"user","content":[{"type":"tool_result","tool_use_id":"three","content":parts("text",8)}]}
+                ]
+            }),
+        ),
+        (
+            "openai_responses",
+            vec![2],
+            vec![3],
+            vec![5],
+            "/input/5/call_id",
+            json!({
+                "previous_response_id":"history","input":[
+                    {"type":"function_call","call_id":"one"},
+                    {"type":"custom_tool_call","call_id":"two","input":"grammar"},
+                    {"type":"function_call_output","call_id":"one","output":null},
+                    {"type":"custom_tool_call_output","call_id":"two","output":parts("input_text",7)},
+                    {"type":"function_call","call_id":"three"},
+                    {"type":"function_call_output","call_id":"three","output":parts("input_text",8)}
+                ]
+            }),
+        ),
+    ] {
+        let slot = |root: &[usize], part| {
+            let mut path: Vec<_> = root.iter().map(|&index| json!(index)).collect();
+            path.push(part);
+            Value::Array(path)
+        };
+        // Mix the wire order to make the proof independent of which result was claimed first.
+        let mut slots: Vec<_> = (0..8).map(|part| slot(&third, json!(part))).collect();
+        slots.push(slot(&first, Value::Null));
+        slots.extend((0..7).map(|part| slot(&second, json!(part))));
+        let call = |body: &Value, options| {
+            native_wire(&json!({
+                "protocol":protocol,"request":body.to_string(),"opaque_tool_slots":slots,"options":options
+            }))
+        };
+        let admitted = call(&shape, json!({}));
+        assert_eq!(admitted["reason"], "not_json", "{protocol}: {admitted}");
+        assert_eq!(admitted["output"], "");
+        assert_eq!(
+            admitted["receipt"]["sdk_accounting"]["output"],
+            json!({"tokens":null,"basis":"unavailable"})
+        );
+        assert!(admitted["receipt"]["retrieval"].is_null());
+        let hard = call(&shape, json!({"target_tokens":100,"require_target":true}));
+        assert_eq!(hard["error"]["code"], "unknown", "{protocol}: {hard}");
+        assert!(hard.get("output").is_none());
+
+        let mut invalid = shape;
+        *invalid.pointer_mut(broken_id).unwrap() = json!("unlinked");
+        let refused = call(&invalid, json!({}));
+        assert_eq!(
+            refused["error"]["code"], "not_json",
+            "{protocol}: {refused}"
+        );
+        assert!(refused.get("output").is_none());
+    }
 }
 
 #[test]

@@ -43,7 +43,7 @@
 //! already works, so a candidate that cannot be proven safe is never emitted.
 
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -1194,15 +1194,14 @@ fn prepare_provider_request(
     if let Some(part) = opaque {
         let admission_expired = || timed && expired();
         let linked = match (format, part) {
-            (AdapterFormat::OpenAiChat, OpaqueToolPart::Chat(message, slots)) => {
-                linked_opaque_chat_part(payload, message, &slots, &admission_expired)
+            (AdapterFormat::OpenAiChat, OpaqueToolPart::Chat(claims)) => {
+                linked_opaque_chat_parts(payload, &claims, &admission_expired)
             }
-            (
-                AdapterFormat::AnthropicMessages,
-                OpaqueToolPart::Anthropic(message, result, slots),
-            ) => linked_opaque_anthropic_part(payload, message, result, &slots, &admission_expired),
-            (AdapterFormat::OpenAiResponses, OpaqueToolPart::Responses(item, slots)) => {
-                provider::linked_opaque_responses_part(payload, item, &slots, &admission_expired)
+            (AdapterFormat::AnthropicMessages, OpaqueToolPart::Anthropic(claims)) => {
+                linked_opaque_anthropic_parts(payload, &claims, &admission_expired)
+            }
+            (AdapterFormat::OpenAiResponses, OpaqueToolPart::Responses(claims)) => {
+                provider::linked_opaque_responses_parts(payload, &claims, &admission_expired)
             }
             _ => false,
         };
@@ -2652,32 +2651,29 @@ fn anthropic_group<'a>(
     Some(units)
 }
 
-fn linked_opaque_anthropic_part(
+fn linked_opaque_anthropic_parts(
     payload: &[u8],
-    message: usize,
-    result: usize,
-    slots: &OpaqueTextSlots,
+    claims: &BTreeMap<(usize, usize), OpaqueTextSlots>,
     expired: &dyn Fn() -> bool,
 ) -> bool {
     let Ok(Some(wire)) = parse_unambiguous_json_checked(payload, expired) else {
         return false;
     };
-    let Some(pair) = message
-        .checked_sub(1)
-        .and_then(|previous| wire["messages"].as_array()?.get(previous..))
-        .and_then(|tail| tail.get(..2))
-    else {
-        return false;
-    };
-    let Some(AnthropicResults { results, mut ids }) =
-        anthropic_result_prefix(pair, expired, |_, _| true)
-    else {
-        return false;
-    };
-    results
-        .get(result)
-        .is_some_and(|result| opaque_text_slots(result.get("content"), slots, "text"))
-        && results.iter().all(|result| {
+    let mut pending = claims.iter().peekable();
+    while let Some((&(message, result), slots)) = pending.next() {
+        let Some(pair) = message
+            .checked_sub(1)
+            .and_then(|previous| wire["messages"].as_array()?.get(previous..))
+            .and_then(|tail| tail.get(..2))
+        else {
+            return false;
+        };
+        let Some(AnthropicResults { results, mut ids }) =
+            anthropic_result_prefix(pair, expired, |_, _| true)
+        else {
+            return false;
+        };
+        if !results.iter().all(|result| {
             !expired()
                 && result
                     .get("is_error")
@@ -2685,7 +2681,25 @@ fn linked_opaque_anthropic_part(
                 && result["tool_use_id"]
                     .as_str()
                     .is_some_and(|id| ids.remove(id).is_some())
-        })
+        }) {
+            return false;
+        }
+        let matches = |result: usize, slots| {
+            !expired()
+                && results
+                    .get(result)
+                    .is_some_and(|result| opaque_text_slots(result.get("content"), slots, "text"))
+        };
+        if !matches(result, slots) {
+            return false;
+        }
+        while let Some((&(_, result), slots)) = pending.next_if(|(coord, _)| coord.0 == message) {
+            if !matches(result, slots) {
+                return false;
+            }
+        }
+    }
+    !claims.is_empty() && !expired()
 }
 
 fn opaque_text_slots(content: Option<&Value>, slots: &OpaqueTextSlots, kind: &str) -> bool {
@@ -2871,10 +2885,9 @@ fn has_analysis_intent(text: &str) -> bool {
     .any(|word| verb.trim_end_matches([':', ',']).eq_ignore_ascii_case(word))
 }
 
-fn linked_opaque_chat_part(
+fn linked_opaque_chat_parts(
     payload: &[u8],
-    message: usize,
-    slots: &OpaqueTextSlots,
+    claims: &BTreeMap<usize, OpaqueTextSlots>,
     expired: &dyn Fn() -> bool,
 ) -> bool {
     let Ok(Some(wire)) = parse_unambiguous_json_checked(payload, expired) else {
@@ -2883,42 +2896,56 @@ fn linked_opaque_chat_part(
     let Some(messages) = wire["messages"].as_array() else {
         return false;
     };
-    let Some(result) = messages
-        .get(message)
-        .filter(|result| result["role"] == "tool")
-    else {
-        return false;
-    };
-    if !opaque_text_slots(result.get("content"), slots, "text") {
-        return false;
-    }
-    let mut start = message;
-    while start > 0 && messages[start - 1]["role"] == "tool" {
+    let mut pending = claims.iter().peekable();
+    let mut proven_through = 0;
+    while let Some((&message, slots)) = pending.next() {
+        if !messages.get(message).is_some_and(|result| {
+            result["role"] == "tool" && opaque_text_slots(result.get("content"), slots, "text")
+        }) {
+            return false;
+        }
+        let mut start = message;
+        while start > proven_through && messages[start - 1]["role"] == "tool" {
+            if expired() {
+                return false;
+            }
+            start -= 1;
+        }
         if expired() {
             return false;
         }
-        start -= 1;
+        let Some(calls) = preceding_tool_calls(messages, start) else {
+            return false;
+        };
+        // The declared call count bounds the candidate run; do not scan an arbitrary suffix.
+        let Some((group, tail)) = messages[start..].split_at_checked(calls.len()) else {
+            return false;
+        };
+        let mut ids = HashSet::new();
+        if message - start >= group.len()
+            || tail.first().is_some_and(|next| next["role"] == "tool")
+            || !calls.iter().zip(group).all(|(call, result)| {
+                !expired()
+                    && result["role"] == "tool"
+                    && call["id"].as_str().is_some_and(|id| {
+                        !id.is_empty()
+                            && ids.insert(id)
+                            && result["tool_call_id"].as_str() == Some(id)
+                    })
+            })
+        {
+            return false;
+        }
+        proven_through = start + group.len();
+        while let Some((&message, slots)) =
+            pending.next_if(|(message, _)| **message < proven_through)
+        {
+            if expired() || !opaque_text_slots(messages[message].get("content"), slots, "text") {
+                return false;
+            }
+        }
     }
-    if expired() {
-        return false;
-    }
-    let Some(calls) = preceding_tool_calls(messages, start) else {
-        return false;
-    };
-    // The declared call count bounds the candidate run; do not scan an arbitrary suffix.
-    let Some((group, tail)) = messages[start..].split_at_checked(calls.len()) else {
-        return false;
-    };
-    let mut ids = HashSet::new();
-    message - start < group.len()
-        && tail.first().is_none_or(|next| next["role"] != "tool")
-        && calls.iter().zip(group).all(|(call, result)| {
-            !expired()
-                && result["role"] == "tool"
-                && call["id"].as_str().is_some_and(|id| {
-                    !id.is_empty() && ids.insert(id) && result["tool_call_id"].as_str() == Some(id)
-                })
-        })
+    !claims.is_empty() && !expired()
 }
 
 fn preceding_tool_calls(messages: &[Value], result_start: usize) -> Option<&[Value]> {
@@ -4070,7 +4097,10 @@ mod tests {
                 "openai_chat",
                 ProviderPayload::Opaque {
                     shape,
-                    part: OpaqueToolPart::Chat(1, OpaqueTextSlots::Single(Some(0))),
+                    part: OpaqueToolPart::Chat(BTreeMap::from([(
+                        1,
+                        OpaqueTextSlots::Single(Some(0)),
+                    )])),
                 },
                 &CompressionPolicy::builder()
                     .deadline_ms(deadline)
@@ -4112,15 +4142,46 @@ mod tests {
             polls.set(polls.get() + 1);
             polls.get() > parsing_polls
         };
-        assert!(!linked_opaque_chat_part(
+        assert!(!linked_opaque_chat_parts(
             &shape,
-            1,
-            &OpaqueTextSlots::Single(Some(0)),
+            &BTreeMap::from([(1, OpaqueTextSlots::Single(Some(0)))]),
             &expired
         ));
         assert!(
             polls.get() > parsing_polls,
             "the deadline must be checked before inspecting the tool suffix"
+        );
+    }
+
+    #[test]
+    fn opaque_chat_proves_one_parallel_run_once_for_many_claims() {
+        let n = 128;
+        let calls: Vec<_> = (1..=n).map(|i| json!({"id":i.to_string()})).collect();
+        let mut messages = vec![json!({"role":"assistant","tool_calls":calls})];
+        messages.extend((1..=n).map(|i| {
+            json!({
+                "role":"tool","tool_call_id":i.to_string(),"content":[{"type":"text","text":null}]
+            })
+        }));
+        let shape = serde_json::to_vec(&json!({"messages":messages})).unwrap();
+        let claims: BTreeMap<_, _> = (n - 15..=n)
+            .map(|i| (i, OpaqueTextSlots::Single(Some(0))))
+            .collect();
+        let polls = std::cell::Cell::new(0);
+        let expired = || {
+            polls.set(polls.get() + 1);
+            false
+        };
+        assert!(
+            parse_unambiguous_json_checked(&shape, &expired)
+                .unwrap()
+                .is_some()
+        );
+        let parsing = polls.replace(0);
+        assert!(linked_opaque_chat_parts(&shape, &claims, &expired));
+        assert!(
+            polls.get() <= parsing + 2 * n + 3,
+            "parallel run was rescanned"
         );
     }
 
@@ -4148,13 +4209,8 @@ mod tests {
                 {"role":"user","content":user}
             ]}))
             .unwrap();
-            assert!(linked_opaque_anthropic_part(
-                &shape,
-                1,
-                0,
-                &OpaqueTextSlots::Single(Some(0)),
-                &|| false
-            ));
+            let claims = BTreeMap::from([((1, 0), OpaqueTextSlots::Single(Some(0)))]);
+            assert!(linked_opaque_anthropic_parts(&shape, &claims, &|| false));
             let polls = std::cell::Cell::new(0);
             assert!(
                 parse_unambiguous_json_checked(&shape, || {
@@ -4170,13 +4226,7 @@ mod tests {
                 polls.get() > parsing_polls + 2
             };
             assert!(
-                !linked_opaque_anthropic_part(
-                    &shape,
-                    1,
-                    0,
-                    &OpaqueTextSlots::Single(Some(0)),
-                    &expired
-                ),
+                !linked_opaque_anthropic_parts(&shape, &claims, &expired),
                 "must stop while inspecting {case}"
             );
         }

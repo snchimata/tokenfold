@@ -263,9 +263,103 @@ test('multiple opaque slots are bounded to one tool result', async () => {
     const twoResults = body('openai_chat', [NaN]);
     const first = twoResults.messages[0].tool_calls[0];
     twoResults.messages[0].tool_calls.push({ ...first, id: 'two' });
-    twoResults.messages.push({ role: 'tool', tool_call_id: 'two', content: [{ type: 'text', text: 1n }] });
+    twoResults.messages.push({ role: 'tool', tool_call_id: 'unlinked', content: [{ type: 'text', text: 1n }] });
     await assert.rejects(tf.prepareRequest(twoResults, { protocol: 'openai_chat', counter }), { code: 'not_json' });
     assert.equal(receipts.length, 3);
+    assert.deepEqual(counted, []);
+    assert.deepEqual(readdirSync(dataDir, { recursive: true }), before);
+  } finally {
+    proto.prepareRequestJson = original;
+    tf.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('opaque slots span linked results under one request cap', async () => {
+  const body = (protocol, scalar, second, third, finalId = 'three') => {
+    const parts = (type, values) => [null, ...values].map(text => ({ type, text }));
+    if (protocol === 'openai_responses') return { model: 'gpt-4o', input: [
+      { type: 'function_call', call_id: 'one', name: 'lookup', arguments: '{}' },
+      { type: 'custom_tool_call', call_id: 'two', name: 'lookup', input: 'grammar' },
+      { type: 'function_call_output', call_id: 'one', output: scalar },
+      { type: 'custom_tool_call_output', call_id: 'two', output: parts('input_text', second) },
+      { type: 'function_call', call_id: 'three', name: 'lookup', arguments: '{}' },
+      { type: 'function_call_output', call_id: finalId, output: parts('input_text', third) },
+    ] };
+    if (protocol === 'anthropic_messages') {
+      const assistant = (...ids) => ({ role: 'assistant', content: ids.map(id => (
+        { type: 'tool_use', id, name: 'lookup', input: {} })) });
+      const result = (tool_use_id, content) => ({ type: 'tool_result', tool_use_id, content });
+      return { model: 'claude-sonnet-4-6', max_tokens: 256, messages: [
+        assistant('one', 'two'),
+        { role: 'user', content: [result('one', scalar), result('two', parts('text', second))] },
+        assistant('three'),
+        { role: 'user', content: [result(finalId, parts('text', third))] },
+      ] };
+    }
+    const assistant = (...ids) => ({ role: 'assistant', tool_calls: ids.map(id => (
+      { id, type: 'function', function: { name: 'lookup', arguments: '{}' } })) });
+    return { model: 'gpt-4o', messages: [
+      assistant('one', 'two'),
+      { role: 'tool', tool_call_id: 'one', content: scalar },
+      { role: 'tool', tool_call_id: 'two', content: parts('text', second) },
+      assistant('three'),
+      { role: 'tool', tool_call_id: finalId, content: parts('text', third) },
+    ] };
+  };
+  const dataDir = mkdtempSync(join(tmpdir(), 'tokenfold-opaque-cross-result-'));
+  const tf = new root.Tokenfold({ store: true, dataDir });
+  const wires = [], counted = [];
+  const proto = native()._SdkClient.prototype;
+  const original = proto.prepareRequestJson;
+  const counter = action => {
+    counted.push(action);
+    throw new Error('opaque request must not be counted');
+  };
+  try {
+    proto.prepareRequestJson = function (wire, ...args) {
+      wires.push(JSON.parse(wire));
+      return original.call(this, wire, ...args);
+    };
+    const before = readdirSync(dataDir, { recursive: true });
+    for (const [protocol, first, second, third] of [
+      ['openai_chat', [1], [2], [4]],
+      ['anthropic_messages', [1, 0], [1, 1], [3, 0]],
+      ['openai_responses', [2], [3], [5]],
+    ]) {
+      const opts = { protocol, counter };
+      const scalar = 2n ** 63n, a = Array(7).fill(NaN), b = Array(8).fill(Infinity);
+      const request = body(protocol, scalar, a, b);
+      const decision = await tf.prepareRequest(request, opts);
+      assert.equal(decision.output, request);
+      assert.equal(decision.changed, false);
+      assert.equal(decision.reason, 'not_json');
+      assert.deepEqual(decision.receipt.sdk_accounting.output, { tokens: null, basis: 'unavailable' });
+      const slots = [
+        [...first, null],
+        ...Array.from({length: 7}, (_, index) => [...second, index + 1]),
+        ...Array.from({length: 8}, (_, index) => [...third, index + 1]),
+      ];
+      assert.deepEqual(wires.at(-1).opaque_tool_slots, slots);
+      const values = [scalar, ...a, ...b];
+      for (const [i, slot] of slots.entries()) {
+        const content = protocol === 'openai_responses' ? request.input[slot[0]].output :
+          protocol === 'anthropic_messages' ? request.messages[slot[0]].content[slot[1]].content :
+          request.messages[slot[0]].content;
+        const part = slot.at(-1);
+        assert.equal(part === null ? content : content[part].text, values[i]);
+      }
+      assert.deepEqual(JSON.parse(wires.at(-1).request), body(protocol, null, Array(7).fill(null), Array(8).fill(null)));
+      await assert.rejects(tf.prepareRequest(request, { ...opts, targetTokens: 100, requireTarget: true }),
+        err => err instanceof root.BudgetError && err.code === 'unknown');
+
+      const wireCount = wires.length;
+      await assert.rejects(tf.prepareRequest(body(protocol, 1n, Array(8).fill(NaN), Array(8).fill(NaN)), opts),
+        { code: 'not_json' });
+      assert.equal(wires.length, wireCount);
+      await assert.rejects(tf.prepareRequest(body(protocol, 1n, [NaN], [NaN], 'unlinked'), opts),
+        { code: 'not_json' });
+    }
     assert.deepEqual(counted, []);
     assert.deepEqual(readdirSync(dataDir, { recursive: true }), before);
   } finally {

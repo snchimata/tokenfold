@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{is_responses_tool_output, responses_output_type_for_call};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use tokenfold_core::InputFormat;
 use tokenfold_core::safety::{json_matches_minified_checked, parse_unambiguous_json_checked};
 use tokenfold_core::sdk::OpaqueTextSlots;
@@ -214,10 +214,9 @@ pub(super) fn responses_units<'a>(
     selected
 }
 
-pub(super) fn linked_opaque_responses_part(
+pub(super) fn linked_opaque_responses_parts(
     payload: &[u8],
-    target: usize,
-    slots: &OpaqueTextSlots,
+    claims: &BTreeMap<usize, OpaqueTextSlots>,
     expired: &dyn Fn() -> bool,
 ) -> bool {
     let Ok(Some(wire)) = parse_unambiguous_json_checked(payload, expired) else {
@@ -226,32 +225,26 @@ pub(super) fn linked_opaque_responses_part(
     let Some(items) = wire["input"].as_array() else {
         return false;
     };
-    if !items
-        .get(target)
-        .filter(|item| is_responses_tool_output(item))
-        .is_some_and(|item| opaque_text_slots(item.get("output"), slots, "input_text"))
-    {
-        return false;
-    }
-
     let server_context = responses_server_context(&wire);
     let mut links = ResponsesLinks::default();
     let mut counts = HashMap::new();
     let mut group_valid = true;
-    let mut contains_target = false;
-    let mut proved = false;
+    let mut claimed_run = false;
+    let mut pending = claims.iter().peekable();
     for (index, item) in items.iter().enumerate() {
         if expired() {
             return false;
         }
+        let slots = pending
+            .next_if(|(target, _)| **target == index)
+            .map(|(_, slots)| slots);
         if !is_responses_tool_output(item) {
-            if contains_target {
-                if !group_valid || !links.complete(&counts, expired) {
-                    return false;
-                }
-                proved = true;
+            if slots.is_some()
+                || (claimed_run && (!group_valid || !links.complete(&counts, expired)))
+            {
+                return false;
             }
-            contains_target = false;
+            claimed_run = false;
             group_valid = true;
             counts.clear();
             if links.record_non_output(item).is_none() {
@@ -259,22 +252,29 @@ pub(super) fn linked_opaque_responses_part(
             }
             continue;
         }
-        contains_target |= index == target;
+        if let Some(slots) = slots {
+            if !opaque_text_slots(item.get("output"), slots, "input_text") {
+                return false;
+            }
+            claimed_run = true;
+        }
         match links.link_output(item) {
             Some(Some((batch, call))) => {
                 *counts.entry(batch).or_default() += 1;
                 group_valid &= (item["status"].is_null() || item["status"] == "completed")
                     && (item["output"].is_string()
                         || item["output"].is_array()
-                        || (index == target && matches!(slots, OpaqueTextSlots::Single(None))))
+                        || matches!(slots, Some(OpaqueTextSlots::Single(None))))
                     && (call["type"] != "custom_tool_call" || call["input"].is_string());
             }
             Some(None) if server_context => group_valid = false,
             _ => return false,
         }
     }
-    let proved = proved || (contains_target && group_valid && links.complete(&counts, expired));
-    proved && !expired()
+    !claims.is_empty()
+        && pending.peek().is_none()
+        && (!claimed_run || (group_valid && links.complete(&counts, expired)))
+        && !expired()
 }
 
 fn response_item_units<'a>(
