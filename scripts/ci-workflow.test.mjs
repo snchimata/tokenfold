@@ -151,12 +151,42 @@ test("the C24 planner latency profile runs only in the main benchmark lane", () 
   assert.equal((workflow.match(/--c24/g) ?? []).length, 1);
 });
 
-test("the C13 no-write preview runs only in the advisory main benchmark lane", () => {
+test("the advisory main benchmark lane still runs the C13 no-write preview", () => {
   const bench = job("bench-smoke");
   assert.match(workflow, /^  push:\n    branches: \[main\]$/m);
   assert.match(bench, /^    if: github\.event_name == 'push'\n    continue-on-error: true$/m);
   assert.match(bench, /--c24\n      - name: C13 exact 1,000-row JSON preview\n        if: \$\{\{ !cancelled\(\) \}\}\n        run: cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c13-preview$/m);
-  assert.equal((workflow.match(/--c13-preview\b/g) ?? []).length, 1);
+  assert.equal((bench.match(/--c13-preview\b/g) ?? []).length, 1);
+});
+
+test("Core latency diagnostics run only the two existing bench profiles on labeled same-repo PRs", () => {
+  const diagnostics = job("core-latency-diagnostics");
+  assert.match(workflow, /^  pull_request:\n    branches: \[main\]\n\n/m);
+  assert.match(diagnostics, /github.event_name == 'pull_request' &&\s+github.event.pull_request.head.repo.full_name == github.repository &&\s+contains\(github.event.pull_request.labels\.\*\.name, 'core-latency-diagnostics'\)/);
+  assert.match(diagnostics, /permissions:\n      contents: read/);
+  assert.match(diagnostics, /persist-credentials: false/);
+  assert.doesNotMatch(diagnostics, /matrix:|continue-on-error:|pull_request_target/);
+  assert.deepEqual(
+    [...diagnostics.matchAll(/cargo bench (.*)/g)].map(([, args]) => args.replace(/\)"$/, "")),
+    ["--locked -j 1 -p tokenfold-core --bench compression_bench -- --deadline-probe",
+     "--locked -j 1 -p tokenfold-core --bench compression_bench -- --c13-preview"],
+  );
+  assert.match(diagnostics, /id: deadline_probe/);
+  assert.match(diagnostics, /!cancelled\(\) && \(steps.deadline_probe.outcome == 'success' \|\| steps.deadline_probe.outcome == 'failure'\)/);
+  assert.match(diagnostics, /within_tolerance/);
+  assert.match(diagnostics, /\$GITHUB_STEP_SUMMARY/);
+  assert.equal((workflow.match(/--c13-preview\b/g) ?? []).length, 2);
+});
+
+test("the C7 deadline diagnostic rejects incomplete probe data before summarizing timing", () => {
+  const diagnostics = job("core-latency-diagnostics");
+  const validation = diagnostics.match(/if ! jq -es '([\s\S]+?)' <<< "\$probe" >\/dev\/null; then\n[^\n]+\n\s+exit 1\n\s+fi\n\s+jq -er/);
+  assert.ok(validation, "malformed output must fail before the summary");
+  assert.match(validation[1], /length == 1/);
+  assert.match(validation[1], /\.deadline_ms == 25 and \.ceiling_ms == 27\.5/);
+  assert.match(validation[1], /type == "array" and[\s\S]+\(map\(\.layout\) \| sort\) ==\s+\["large_compact", "large_pretty", "large_pretty_redaction", "small_pretty"\]/);
+  assert.match(validation[1], /\.samples \| type == "array" and length == 3 and\s+all\(\.\[\]; \(\.elapsed_ms \| type == "number" and \. >= 0\)/);
+  assert.match(validation[1], /\(\.within_tolerance \| type\) == "boolean" and\s+\.within_tolerance == \(\.elapsed_ms <= \$limit\)/);
 });
 
 test("the C16 reversible search planner runs in the advisory main benchmark lane", () => {

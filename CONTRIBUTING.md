@@ -262,6 +262,25 @@ fail, without canceling the other runners. Check both outcomes on the tested
 commit. This does not qualify draining a rejected request with an unread body,
 and normal CI's framed-client tests do not substitute for the raw probes.
 
+### Opt-in Core latency diagnostics
+
+On a pull request from a branch in this repository, add the
+`core-latency-diagnostics` label before the next CI-triggering push or reopen.
+The label alone does not start a workflow. This optional, non-required job
+reuses one optimized Core benchmark build on a shared Ubuntu runner:
+
+- **C7 deadline:** Three warm measurements per layout (12 total), with a
+  25 ms deadline and 27.5 ms diagnostic ceiling. Misses are listed in the job
+  summary and warned about; correctness failures and incomplete probe reports
+  still fail the job.
+- **C13 reversible preview:** Nine warm measurements of the 1,000-row
+  no-store-write preview. The reported sample p95 is the maximum of those nine
+  observations; a value at or above 20 ms fails this optional job.
+
+These sparse shared-runner measurements do not qualify population p95, cold or
+SDK/transport latency, durable publication or restore, or GA. Keep those
+results separate from the preview diagnostics.
+
 
 ## Evaluation and human review
 

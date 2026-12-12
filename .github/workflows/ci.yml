@@ -119,6 +119,54 @@ jobs:
         if: ${{ !cancelled() && (steps.ordinary_close.outcome == 'success' || steps.ordinary_close.outcome == 'failure') }}
         run: cargo test --locked -j 1 -p tokenfold-proxy --test proxy retrieval_refusal_delivers_the_full_body_after_client_half_close -- --ignored --exact --nocapture --test-threads=1
 
+  core-latency-diagnostics:
+    name: core-latency-diagnostics (advisory)
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'core-latency-diagnostics')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: C7 Core deadline diagnostic (3 warm samples per layout)
+        id: deadline_probe
+        shell: bash
+        run: |
+          printf '%s\n' '### Advisory Core latency diagnostics' \
+            'Shared runner: C7 has three warm samples per layout (12 total); C13 has nine warm no-write samples (reported p95 is the sample maximum).' \
+            'Neither probe qualifies population p95, durable publication, or GA.' \
+            '' 'C7 samples exceeding the diagnostic ceiling:' >> "$GITHUB_STEP_SUMMARY"
+          probe="$(cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --deadline-probe)"
+          printf '%s\n' "$probe"
+          if ! jq -es 'length == 1 and (.[0] |
+            .deadline_ms == 25 and .ceiling_ms == 27.5 and
+            (.ceiling_ms as $limit | .cases | type == "array" and
+              (map(.layout) | sort) ==
+                ["large_compact", "large_pretty", "large_pretty_redaction", "small_pretty"] and
+              all(.[]; .samples | type == "array" and length == 3 and
+                all(.[]; (.elapsed_ms | type == "number" and . >= 0) and
+                  (.within_tolerance | type) == "boolean" and
+                  .within_tolerance == (.elapsed_ms <= $limit)))))' <<< "$probe" >/dev/null; then
+            echo '::error::Invalid or incomplete C7 deadline probe report; no timing verdict.'
+            exit 1
+          fi
+          jq -er '.ceiling_ms as $limit | .cases[] |
+            "- \(.layout): \([.samples[] | select(.within_tolerance == false)] | length) of \(.samples | length) above \($limit) ms"' \
+            <<< "$probe" >> "$GITHUB_STEP_SUMMARY"
+          misses="$(jq -er '[.cases[].samples[] | select(.within_tolerance == false)] | length' <<< "$probe")"
+          if (( misses > 0 )); then
+            echo "::warning::C7 had $misses samples above the deadline diagnostic ceiling. See the job summary."
+          fi
+      - name: C13 Core reversible preview (no store writes)
+        if: ${{ !cancelled() && (steps.deadline_probe.outcome == 'success' || steps.deadline_probe.outcome == 'failure') }}
+        run: cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c13-preview
+
   sdk-artifacts:
     uses: ./.github/workflows/sdk-artifacts.yml
 
