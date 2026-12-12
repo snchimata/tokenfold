@@ -1203,6 +1203,29 @@ fn inspect_reports_an_anthropic_system_date_without_echoing_the_prompt() {
 }
 
 #[test]
+fn inspect_reports_openai_chat_system_date_without_echoing_the_prompt() {
+    let output = run_stdin(
+        &["inspect", "-", "--format", "openai", "--receipt-format", "json", "--fidelity", "lossless"],
+        br#"{ "messages":[{"role":"system","content":"private canary snapshot 2024-02-29."}, {"role":"user","content":"Question"}] }"#,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let report =
+        tokenfold_core::report::CompressionReport::parse_versioned(&output.stdout).unwrap();
+    let cache = report
+        .cache
+        .expect("missing structured OpenAI Chat system-date assessment");
+    assert_eq!(cache.boundary_kind.as_deref(), Some("openai_chat_system"));
+    assert!(cache.prefix_byte_identical);
+    assert_eq!(cache.warnings.len(), 1);
+    assert_eq!(
+        cache.warnings[0].code,
+        tokenfold_core::report::WarningCode::SafetyDowngrade
+    );
+    let raw = String::from_utf8_lossy(&output.stdout);
+    assert!(!raw.contains("private canary") && !raw.contains("2024-02-29"));
+}
+
+#[test]
 fn text_receipt_includes_savings_percentage() {
     let input = concat!(
         env!("CARGO_MANIFEST_DIR"),

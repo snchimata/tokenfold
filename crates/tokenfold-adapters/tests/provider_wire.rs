@@ -3344,6 +3344,97 @@ fn anthropic_local_preview_reports_system_dates_without_editing_the_wire() {
 }
 
 #[test]
+fn openai_local_previews_report_date_drift_at_exact_raw_prefixes() {
+    use std::time::{Duration, Instant};
+    use tokenfold_adapters::observation::compress_local_in_session_with_shape;
+    use tokenfold_core::{CompressionInput, Fidelity, InputFormat, TokenFoldError};
+
+    let policy = |preview| {
+        CompressionPolicy::builder()
+            .fidelity(Fidelity::Lossless)
+            .preview(preview)
+            .build()
+            .unwrap()
+    };
+    let preview = policy(true);
+    let normal = policy(false);
+    let timed = CompressionPolicy::builder()
+        .fidelity(Fidelity::Lossless)
+        .preview(true)
+        .deadline_ms(25)
+        .build()
+        .unwrap();
+    for (format, boundary, prefix, suffix, outside_prefix, ambiguous) in [
+        (
+            AdapterFormat::OpenAiChat,
+            "openai_chat_system",
+            r#"{ "model":"gpt-4o", "messages":[{"role":"system","content":"private canary 2024\u002d02-29\/"}, {"role":"system", "content":"Keep these rules."}"#,
+            r#", {"role":"user","content":"Question"}] }"#,
+            r#"{"messages":[{"role":"user","content":"Snapshot 2024-02-29"},{"role":"system","content":"Not a leading prefix, 2024-02-29"}]}"#,
+            r#"{"messages":[{"role":"system","content":"Snapshot 2024-02-29","\u0063ontent":"shadowed"},{"role":"user","content":"Question"}]}"#,
+        ),
+        (
+            AdapterFormat::OpenAiResponses,
+            "openai_responses_instructions",
+            r#"{ "model":"gpt-4o", "instructions":"private canary 2024\u002d02-29\/""#,
+            r#", "input":[{"role":"user","content":"Question"}] }"#,
+            r#"{"instructions":"Static rules.","input":[{"role":"user","content":"Snapshot 2024-02-29"}]}"#,
+            r#"{"instructions":"Snapshot 2024-02-29","\u0069nstructions":"shadowed","input":[{"role":"user","content":"Question"}]}"#,
+        ),
+    ] {
+        let run = |raw: &str, policy: &CompressionPolicy, start| {
+            compress_local_in_session_with_shape(
+                CompressionInput {
+                    format: InputFormat::OpenAiJson,
+                    bytes: raw.as_bytes().to_vec(),
+                },
+                policy,
+                "/v1/compress",
+                None,
+                Some((format, start)),
+            )
+        };
+        let raw = format!("{prefix}{suffix}");
+        let output = run(&raw, &preview, Instant::now()).unwrap();
+        assert_eq!(output.bytes, raw.as_bytes());
+        let cache = output
+            .report
+            .cache
+            .expect("missing structured system-date assessment");
+        assert_eq!(cache.boundary_kind.as_deref(), Some(boundary));
+        assert_eq!(cache.protected_bytes, prefix.len());
+        assert!(cache.prefix_byte_identical);
+        assert_eq!(cache.warnings.len(), 1);
+        let evidence = serde_json::to_string(&cache).unwrap();
+        assert!(!evidence.contains("private canary") && !evidence.contains("2024-02-29"));
+
+        let oversized = format!(r#"{{"unused":"{}",{}"#, "x".repeat(64 * 1024), &raw[1..]);
+        for (unchanged, policy, start) in [
+            (outside_prefix, &preview, Instant::now()),
+            (oversized.as_str(), &preview, Instant::now()),
+            (raw.as_str(), &normal, Instant::now()),
+            (
+                raw.as_str(),
+                &timed,
+                Instant::now() - Duration::from_secs(1),
+            ),
+        ] {
+            let output = run(unchanged, policy, start).unwrap();
+            assert_eq!(output.bytes, unchanged.as_bytes());
+            assert!(
+                output.report.cache.is_none(),
+                "{boundary}: diagnostic should abstain"
+            );
+        }
+        match run(ambiguous, &preview, Instant::now()) {
+            Ok(output) => assert!(output.report.cache.is_none()),
+            Err(TokenFoldError::InvalidInput(_)) => {}
+            Err(error) => panic!("unexpected preview refusal: {error}"),
+        }
+    }
+}
+
+#[test]
 fn explicit_provider_preflight_time_counts_against_optional_compression() {
     use std::time::{Duration, Instant};
     use tokenfold_adapters::observation::compress_local_in_session_with_shape;

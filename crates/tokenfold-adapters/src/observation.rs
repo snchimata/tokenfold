@@ -333,14 +333,24 @@ pub fn compress_local_in_session_with_shape(
         || (None, Instant::now()),
         |(shape, started)| (Some(shape), started),
     );
-    // Keep only bounded, explicitly Anthropic preview inputs. Assess after existing preview work
+    // Keep only bounded, explicitly provider-shaped preview inputs. Assess after existing work
     // so the diagnostic never steers transform selection.
     const MAX_DRIFT_WIRE_BYTES: usize = 64 * 1024;
     let expired = || deadline_elapsed(compression, start);
+    let input_format = input.format;
     let original = (compression.is_preview()
-        && shape.map_or(input.format == InputFormat::AnthropicJson, |format| {
-            format == AdapterFormat::AnthropicMessages
-        })
+        && match shape {
+            Some(
+                AdapterFormat::AnthropicMessages
+                | AdapterFormat::OpenAiChat
+                | AdapterFormat::OpenAiResponses,
+            ) => true,
+            None => matches!(
+                input_format,
+                InputFormat::AnthropicJson | InputFormat::OpenAiJson
+            ),
+            _ => false,
+        }
         && input.bytes.len() <= MAX_DRIFT_WIRE_BYTES
         && !expired())
     .then(|| input.bytes.clone());
@@ -350,7 +360,8 @@ pub fn compress_local_in_session_with_shape(
         && !output.report.redaction_applied()
         && !expired()
     {
-        output.report.cache = system_date_report(&original, &output.bytes, &expired);
+        output.report.cache =
+            system_date_report(&original, &output.bytes, input_format, shape, &expired);
     }
     Ok(output)
 }
@@ -358,12 +369,62 @@ pub fn compress_local_in_session_with_shape(
 fn system_date_report(
     before: &[u8],
     after: &[u8],
+    input_format: InputFormat,
+    shape: Option<AdapterFormat>,
     expired: &dyn Fn() -> bool,
 ) -> Option<CacheReport> {
-    fn system_prefix<'a>(raw: &'a [u8], expired: &dyn Fn() -> bool) -> Option<&'a [u8]> {
+    fn system_prefix<'a>(
+        raw: &'a [u8],
+        document: &Value,
+        format: AdapterFormat,
+        require_date: bool,
+        expired: &dyn Fn() -> bool,
+    ) -> Option<&'a [u8]> {
         let text = std::str::from_utf8(raw).ok()?;
-        let [Some(system)] = wire::object(text, ["system"], expired)? else {
-            return None;
+        let system = match format {
+            AdapterFormat::AnthropicMessages => {
+                if !document["messages"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty())
+                    || (require_date && !system_has_iso_date(&document["system"], expired))
+                {
+                    return None;
+                }
+                wire::object(text, ["system"], expired)?[0]?
+            }
+            AdapterFormat::OpenAiChat => {
+                let mut count = 0;
+                let mut date = false;
+                for message in document["messages"].as_array()? {
+                    if expired() {
+                        return None;
+                    }
+                    if message["role"] != "system" {
+                        break;
+                    }
+                    count += 1;
+                    if require_date && !date {
+                        date = system_has_iso_date(&message["content"], expired);
+                    }
+                }
+                if count == 0 || (require_date && !date) {
+                    return None;
+                }
+                let [Some(messages)] = wire::object(text, ["messages"], expired)? else {
+                    return None;
+                };
+                *wire::array(messages, expired, Some)?.get(count - 1)?
+            }
+            AdapterFormat::OpenAiResponses => {
+                if !(document["input"].is_array() || document["input"].is_string())
+                    || !document["instructions"].is_string()
+                    || (require_date && !system_has_iso_date(&document["instructions"], expired))
+                {
+                    return None;
+                }
+                wire::object(text, ["instructions"], expired)?[0]?
+            }
+            _ => return None,
         };
         let end = (system.as_ptr() as usize)
             .checked_sub(text.as_ptr() as usize)?
@@ -372,22 +433,32 @@ fn system_date_report(
     }
 
     let document = parse_unambiguous_json_checked(before, expired).ok()??;
-    if !document["messages"]
-        .as_array()
-        .is_some_and(|items| !items.is_empty())
-        || !system_has_iso_date(&document["system"], expired)
-    {
-        return None;
-    }
-    let prefix = system_prefix(before, expired)?;
+    let format = match (shape, input_format) {
+        (Some(format), _) => format,
+        (None, InputFormat::AnthropicJson) => AdapterFormat::AnthropicMessages,
+        (None, InputFormat::OpenAiJson)
+            if document["messages"].is_null() && !document["input"].is_null() =>
+        {
+            AdapterFormat::OpenAiResponses
+        }
+        (None, InputFormat::OpenAiJson) => AdapterFormat::OpenAiChat,
+        _ => return None,
+    };
+    let boundary = match format {
+        AdapterFormat::AnthropicMessages => "anthropic_system",
+        AdapterFormat::OpenAiChat => "openai_chat_system",
+        AdapterFormat::OpenAiResponses => "openai_responses_instructions",
+        _ => return None,
+    };
+    let prefix = system_prefix(before, &document, format, true, expired)?;
     let identical = if before == after {
         true
     } else {
-        parse_unambiguous_json_checked(after, expired).ok()??;
-        prefix == system_prefix(after, expired)?
+        let after_document = parse_unambiguous_json_checked(after, expired).ok()??;
+        prefix == system_prefix(after, &after_document, format, false, expired)?
     };
     (!expired()).then_some(CacheReport {
-        boundary_kind: Some("anthropic_system".into()),
+        boundary_kind: Some(boundary.into()),
         protected_bytes: prefix.len(),
         prefix_byte_identical: identical,
         warnings: vec![Warning {
@@ -3976,18 +4047,13 @@ mod tests {
             br#"{"system":"Today is 2026-12-12","messages":[{"role":"user","content":"two"}]}"#;
         let ambiguous = br#"{"system":"Today is 2026-12-12","messages":[{"role":"user","content":"one","content":"two"}]}"#;
         let expired = || false;
+        let report = |after: &[u8]| {
+            system_date_report(before, after, InputFormat::AnthropicJson, None, &expired)
+        };
 
-        assert!(
-            !system_date_report(before, prefix_changed, &expired)
-                .unwrap()
-                .prefix_byte_identical
-        );
-        assert!(
-            system_date_report(before, suffix_changed, &expired)
-                .unwrap()
-                .prefix_byte_identical
-        );
-        assert!(system_date_report(before, ambiguous, &expired).is_none());
+        assert!(!report(prefix_changed).unwrap().prefix_byte_identical);
+        assert!(report(suffix_changed).unwrap().prefix_byte_identical);
+        assert!(report(ambiguous).is_none());
     }
 
     #[test]

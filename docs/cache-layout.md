@@ -63,13 +63,12 @@ stable-prefix hash, and the proxy's feature digest identifies compression
 policy, not the bytes of a replayed prefix. Stable-prefix diagnostics are
 separate from the behavior described here.
 
-For an explicitly declared Anthropic request, `tokenfold inspect --format
-anthropic --fidelity lossless --receipt-format json` also reports a system
-date as a potential cache-prefix risk. `cache` covers the observed wire bytes
-from the start of the input through the end of its top-level `system` value and
-compares them with the same boundary in the actual bytes returned by the
-preview, not hypothetical bytes from transformations it only simulates. The
-assessment doesn't expose the date, edit the request itself, or imply that
-the provider reused the cache. It adds a bounded scan and is omitted if the
-wire is ambiguous, redaction was applied, either body exceeds 64 KiB, or the
-deadline has elapsed.
+For an explicitly declared provider request, `tokenfold inspect --format
+anthropic --fidelity lossless --receipt-format json` (or `--format openai`)
+reports a calendar date in the system prefix as a potential cache risk.
+The `cache` assessment compares the raw bytes up to the end of Anthropic's
+top-level `system` value, Chat's last leading `system` message, or Responses'
+top-level `instructions` value. It compares against the bytes actually returned
+by the preview, not a hypothetical transform. It does not expose the date,
+edit the request, or imply provider cache reuse. The bounded scan abstains
+on ambiguous wire, after redaction or deadline, or if either body exceeds 64 KiB.
