@@ -10,8 +10,8 @@ downstream-quality thresholds defined below:
     (argument parsing, fixture loading, per-fixture scoring, aggregation,
     gate artifact shape, exit codes) using fixtures small enough to
     hand-verify. Runs on merge + release.
-  * `full-lossy-promotion` - the release-gate profile that decides whether
-    `log_compaction`/`diff_compaction` may leave `--experimental`. Adds an
+  * `full-lossy-promotion` - a deterministic regression profile for the
+    opt-in `log_compaction` and experimental `diff_compaction` paths. Adds an
     accuracy@ratio curve (bucketed by measured compression ratio), the
     ACON-style contrastive raw-passes/compressed-fails KPI, and
     critical-token needle-survival, across all four content types in
@@ -128,9 +128,8 @@ RATIO_BUCKETS = (
 SCRIPT_DIR = Path(__file__).resolve().parent
 FIXTURES_DIR = SCRIPT_DIR / "tasks" / "smoke"
 FULL_LOSSY_FIXTURES_DIR = SCRIPT_DIR / "tasks" / "full_lossy"
-# full-lossy-promotion only gates the two transforms still behind
-# --experimental; json_minify and schema_compaction were already promoted
-# in Phase 2 and aren't re-litigated here.
+# Cover both legacy lossy paths without changing their preset or promotion
+# status. This is not the downstream task fidelity gate for default transforms.
 FULL_LOSSY_TRANSFORMS = ("log_compaction", "diff_compaction")
 
 

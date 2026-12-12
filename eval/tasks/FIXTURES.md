@@ -62,9 +62,11 @@ Each fixture is a JSON object:
 
 16 hand-authored fixtures (`flp_001.json` – `flp_016.json`) backing the
 `full-lossy-promotion` gate profile: an accuracy@ratio
-sweep, the contrastive KPI, and critical-token needle-survival for the two
-transforms still behind `--experimental`, across all four content types in
-scope for that profile (command output, git diff, JSON, prose).
+sweep, the contrastive KPI, and critical-token needle-survival for
+`log_compaction` (explicit opt-in, excluded from presets) and
+`diff_compaction` (experimental). The historical profile name is unchanged;
+a pass is not permission to enable a transform by default. The fixture set
+covers command output, git diff, JSON, and prose.
 
 | `transform_id`    | Count | Content types (2 fixtures each: light/heavy ratio) | Fixtures        |
 |-------------------|-------|----------------------------------------------------|-----------------|
@@ -196,8 +198,8 @@ The full explanation has two parts:
    matches a recognized unified-diff prefix. This is a genuine property of
    the shipped transform, not a scorer artifact.
 
-Measured 2026-07-12 (after both the `per_variant` split and the fixture
-correction): `diff_compaction`'s default form (`task_scope=code_review`)
+Use the profile's `per_variant` results to examine both forms separately.
+Keep deterministic fixture results separate from held-out task fidelity.
 
 ## Fixture set: `eval/tasks/paired/`
 
