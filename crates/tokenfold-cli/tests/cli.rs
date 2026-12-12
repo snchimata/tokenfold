@@ -625,18 +625,21 @@ fn launch_reuse_checks(
     if stateless_created {
         std::fs::remove_file(ended).unwrap();
     }
-    let config = data.join("custom-transport.toml");
+    let config = data.join("custom-proxy.toml");
     let custom = [
-        "upstream_timeout_secs = 660",
-        "connect_timeout_secs = 4",
-        "response_timeout_secs = 5",
-        "stream_timeout_secs = 6",
-        "retry_max_attempts = 1",
-        "max_body_bytes = 67108864",
-        "max_body_bytes = 134217728",
+        "[proxy]\nupstream_timeout_secs = 660",
+        "[proxy]\nconnect_timeout_secs = 4",
+        "[proxy]\nresponse_timeout_secs = 5",
+        "[proxy]\nstream_timeout_secs = 6",
+        "[proxy]\nretry_max_attempts = 1",
+        "[proxy]\nmax_body_bytes = 67108864",
+        "[proxy]\nmax_body_bytes = 134217728",
+        "[proxy]\ndisable = [\"json_minify\"]",
+        "[proxy]\ncompressors = []",
+        "[compression]\ndisabled = [\"json_minify\"]",
     ]
     .map(|setting| {
-        std::fs::write(&config, format!("[proxy]\n{setting}\n")).unwrap();
+        std::fs::write(&config, setting).unwrap();
         let output = run(env!("CARGO_PKG_VERSION"), 0, false, Some(&config));
         let owned = ended.exists();
         if owned {

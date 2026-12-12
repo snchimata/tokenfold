@@ -2,7 +2,8 @@ use std::ffi::OsString;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use tokenfold_core::config::proxy::{proxy_preset, resolve_proxy_args};
+use tokenfold_core::config::CompressorControls;
+use tokenfold_core::config::proxy::{ProxySource, proxy_preset, resolve_proxy_args};
 use tokenfold_core::proxy_registry::{
     MAX_RECORD_BYTES, ProxyIdentity, read_held_run, registered_ports,
 };
@@ -34,6 +35,15 @@ pub(super) fn find(port: u16, upstream: &str, options: &[OsString]) -> Option<So
         || args.cache_mode != "stable"
         || args.fidelity != "lossless"
     {
+        return None;
+    }
+    let allow = (resolved.sources["compressors"] != ProxySource::Default)
+        .then_some(args.compressors.as_slice());
+    let disabled = CompressorControls::load_host(args.config.as_deref())
+        .ok()?
+        .resolve_allowlist(allow, &args.disable)
+        .ok()?;
+    if !disabled.is_empty() {
         return None;
     }
     let preset = proxy_preset(&args.preset, resolved.sources["preset"]).ok()?;

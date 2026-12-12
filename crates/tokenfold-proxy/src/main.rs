@@ -276,6 +276,7 @@ fn main() {
         && cli.idle_exit_secs.is_none()
         && !cli.no_compress
         && !cli.observe
+        && disabled_compressors.is_empty()
         && cli.route_headers.is_empty()
         && cli.upstream_provider.is_none()
         && cli.log_file.is_none()

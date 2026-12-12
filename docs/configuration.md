@@ -466,6 +466,8 @@ as arrays of strings, for example `{"compressors":["json_minify"]}`.
 An allowlist narrows the compressors selected by the preset and format; it does
 not opt into experimental or pruning behavior. A disable always wins, and
 `compressors = []` in config or MCP runs no optional compressor.
+Effective compressor restrictions disable automatic launcher reuse, so a launch
+cannot silently inherit different controls from an existing proxy.
 
 Known IDs: `json_minify`, `json_field_fold`, `json_value_dict`,
 `schema_compaction`, `log_field_fold`, `log_compaction`, `diff_compaction`, and
