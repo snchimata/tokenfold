@@ -783,6 +783,33 @@ and observe mode, and measures preparation rather than delivery or billing.
 Upstream retries do not count as new preparations. The only label is the fixed
 histogram bucket bound; scraping does not read the analytics ledger.
 
+### Passive provider quota
+
+`GET /quota` shows recent upstream rate-limit headers observed on OpenAI Chat
+Completions and Responses, and Anthropic Messages requests. It is available
+only to an actual loopback TCP peer, not over a Unix-domain socket or with a
+remote proxy token. The usual Host and Origin checks apply. Local TCP `/stats`
+also includes counts of current quota snapshots by header family; nonlocal and
+Unix-socket callers do not receive that field.
+
+The proxy observes only the final successful or 429 response, including for
+streaming requests, without delaying until the body ends. Headers still reach
+the caller unchanged. Snapshots are advisory: the proxy neither polls the
+provider nor enforces a quota, and these values are not usage or billing data.
+Missing, ambiguous or malformed fields are omitted; a reported zero is not
+missing. OpenAI resets are relative milliseconds at observation time;
+Anthropic resets are validated UTC timestamps. Use `age_seconds` to judge
+freshness; remaining counters do not tick down locally.
+
+Up to 64 snapshots are retained in memory for five minutes, with the oldest
+evicted first. Requests without a provable credential and model scope are not
+observed. Rows contain only the header family, validated quota fields, and age:
+no credentials, identifiers, upstream URL, model, or payload. Nothing is saved
+to disk. On a shared host, any local client admitted by the proxy can see these
+rows, including those from other credentials. A reverse proxy that connects
+over loopback makes its remote clients appear local; do not expose `/quota`
+or local `/stats` through such a proxy to untrusted users.
+
 ### Proxy workers and upstream connection pool
 
 The proxy defaults to twice the available CPU count, with 4–16 workers, to

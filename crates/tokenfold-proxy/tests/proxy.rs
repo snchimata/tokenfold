@@ -8551,6 +8551,279 @@ fn retrieve_post_route_rejects_a_body_with_no_reference() {
 // ---- /stats, /v1/retrieve/stats ----
 
 #[test]
+fn quota_tracks_verified_fields_per_credential_without_exposing_upstream_metadata() {
+    use serde_json::{Value, json};
+
+    const CHAT: &str = "/v1/chat/completions?quota-uri-canary=private";
+    const CLAUDE: &str = "/v1/messages?quota-uri-canary=private";
+    const OPENAI_A: &[(&str, &str)] = &[
+        ("x-ratelimit-limit-requests", "60"),
+        ("x-ratelimit-remaining-requests", "0"),
+        ("x-ratelimit-reset-requests", "6m0s"),
+        ("x-ratelimit-limit-tokens", "100"),
+        ("x-ratelimit-remaining-tokens", "101"),
+    ];
+    const OPENAI_B: &[(&str, &str)] = &[
+        ("x-ratelimit-limit-requests", "51"),
+        ("x-ratelimit-limit-requests", "52"),
+        ("x-ratelimit-remaining-requests", "49"),
+        ("x-ratelimit-reset-requests", "125ms"),
+        ("x-ratelimit-limit-tokens", "+100"),
+        ("x-ratelimit-limit-project-tokens", "600"),
+        ("x-ratelimit-remaining-project-tokens", "500"),
+    ];
+    const ANTHROPIC: &[(&str, &str)] = &[
+        ("anthropic-ratelimit-input-tokens-limit", "9000"),
+        ("anthropic-ratelimit-input-tokens-remaining", "0"),
+        (
+            "anthropic-ratelimit-input-tokens-reset",
+            "2026-12-12T07:15:00Z",
+        ),
+        ("anthropic-ratelimit-output-tokens-limit", "2000"),
+        (
+            "anthropic-ratelimit-output-tokens-reset",
+            "private-reset-canary",
+        ),
+        ("anthropic-workspace-id", "private-workspace-canary"),
+        ("Retry-After", "7"),
+    ];
+    const ANONYMOUS: &[(&str, &str)] = &[("x-ratelimit-remaining-requests", "999")];
+    const RESPONSE: &str = r#"{ "fixture":"keep\/response" }"#;
+    let cases = [
+        (
+            CHAT,
+            Some(("Authorization", "Bearer quota-credential-a")),
+            200,
+            OPENAI_A,
+        ),
+        (
+            CHAT,
+            Some(("Authorization", "Bearer quota-credential-b")),
+            200,
+            OPENAI_B,
+        ),
+        (
+            CLAUDE,
+            Some(("X-Api-Key", "quota-credential-c")),
+            429,
+            ANTHROPIC,
+        ),
+        (CHAT, None, 200, ANONYMOUS),
+    ];
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(
+        &format!("http://{}", upstream.server_addr()),
+        &["--no-env-proxy", "--no-compress"],
+    );
+    let provider = thread::spawn(move || {
+        for (path, credential, status, fields) in cases {
+            let mut request = upstream
+                .recv_timeout(Duration::from_secs(6))
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.url(), path);
+            if let Some((name, value)) = credential {
+                assert!(
+                    request
+                        .headers()
+                        .iter()
+                        .any(|field| field.field.equiv(name) && field.value.as_str() == value)
+                );
+            }
+            std::io::copy(request.as_reader(), &mut std::io::sink()).unwrap();
+            let mut response = Response::from_string(RESPONSE).with_status_code(StatusCode(status));
+            response.add_header(Header::from_bytes("Content-Type", "application/json").unwrap());
+            for &(name, value) in fields {
+                response.add_header(Header::from_bytes(name, value).unwrap());
+            }
+            request.respond(response).unwrap();
+        }
+    });
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
+        .into();
+    for (path, credential, status, _) in cases {
+        let request = client
+            .post(proxy.url(path))
+            .header("Content-Type", "application/json");
+        let request = if let Some((name, value)) = credential {
+            request.header(name, value)
+        } else {
+            request
+        };
+        let response = request.send(br#"{"model":"quota-model-canary","messages":[{"role":"user","content":"quota-body-canary"}]}"#).unwrap();
+        assert_eq!(response.status().as_u16(), status);
+        if status == 429 {
+            assert_eq!(response.headers()["retry-after"], "7");
+        }
+        assert_eq!(body_text(response), RESPONSE);
+    }
+    provider.join().unwrap();
+
+    let get_json = |path: &str| -> Value {
+        let response = client.get(proxy.url(path)).call().unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        assert_eq!(response.headers()["cache-control"], "no-store", "{path}");
+        let raw = body_text(response);
+        for private in [
+            "quota-credential",
+            "quota-uri-canary",
+            "private-workspace",
+            "private-reset",
+            "quota-model",
+            "quota-body",
+            "billing",
+            "estimated",
+        ] {
+            if matches!(private, "billing" | "estimated") && path == "/stats" {
+                continue;
+            }
+            assert!(
+                !raw.contains(private),
+                "disallowed quota metadata: {private}"
+            );
+        }
+        serde_json::from_str(&raw).unwrap()
+    };
+    let quota = get_json("/quota");
+    let rows = quota["snapshots"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let openai_a = rows
+        .iter()
+        .find(|row| row["requests"]["remaining"] == 0)
+        .unwrap();
+    assert_eq!(openai_a["family"], "openai");
+    assert_eq!(
+        openai_a["requests"],
+        json!({"limit":60,"remaining":0,"reset_after_ms":360_000})
+    );
+    assert_eq!(openai_a["tokens"], json!({"limit":100}));
+    let openai_b = rows
+        .iter()
+        .find(|row| row["requests"]["remaining"] == 49)
+        .unwrap();
+    assert_eq!(
+        openai_b["requests"],
+        json!({"remaining":49,"reset_after_ms":125})
+    );
+    assert!(openai_b.get("tokens").is_none());
+    assert_eq!(
+        openai_b["project_tokens"],
+        json!({"limit":600,"remaining":500})
+    );
+    let anthropic = rows
+        .iter()
+        .find(|row| row["family"] == "anthropic")
+        .unwrap();
+    assert_eq!(
+        anthropic["input_tokens"],
+        json!({"limit":9000,"remaining":0,"reset_at":"2026-12-12T07:15:00Z"})
+    );
+    assert_eq!(anthropic["output_tokens"], json!({"limit":2000}));
+    assert_eq!(
+        get_json("/stats")["quota"],
+        json!({"snapshots":3,"by_family":{"anthropic":1,"openai":2}})
+    );
+    assert_eq!(
+        client
+            .get(proxy.url("/quota"))
+            .header("Origin", "https://other.invalid")
+            .call()
+            .unwrap()
+            .status(),
+        403
+    );
+}
+
+#[test]
+fn quota_uses_terminal_retry_headers_and_observes_them_before_sse_eof() {
+    use serde_json::{Value, json};
+    const EARLY: &[u8] = b"data: {\"early\":true}\n\n";
+    const LATE: &[u8] = b"data: [DONE]\n\n";
+    const REQUEST: &[u8] =
+        br#"{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+    let origin = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(
+        &format!("http://{}", origin.server_addr()),
+        &[
+            "--no-env-proxy",
+            "--no-compress",
+            "--workers",
+            "2",
+            "--retry-max-attempts",
+            "1",
+        ],
+    );
+    let (send_end, release) = std::sync::mpsc::channel();
+    let provider = thread::spawn(move || {
+        let receive_post = || {
+            let mut request = origin
+                .recv_timeout(Duration::from_secs(6))
+                .unwrap()
+                .unwrap();
+            let mut body = Vec::new();
+            request.as_reader().read_to_end(&mut body).unwrap();
+            assert_eq!(body, REQUEST);
+            request.into_writer()
+        };
+        let mut first = receive_post();
+        first.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nX-RateLimit-Limit-Tokens: 999\r\nX-RateLimit-Remaining-Requests: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        first.flush().unwrap();
+        // Keep the first socket alive until the proxy reads the status and retries.
+        let mut second = receive_post();
+        drop(first);
+        second.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nX-RateLimit-Remaining-Requests: 8\r\n\r\n").unwrap();
+        for chunk in [EARLY, LATE] {
+            write!(second, "{:x}\r\n", chunk.len()).unwrap();
+            second.write_all(chunk).unwrap();
+            second.write_all(b"\r\n").unwrap();
+            second.flush().unwrap();
+            if chunk == EARLY && release.recv_timeout(Duration::from_secs(8)).is_err() {
+                return;
+            }
+        }
+        second.write_all(b"0\r\n\r\n").unwrap();
+        second.flush().unwrap();
+    });
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
+        .into();
+    let response = client
+        .post(proxy.url("/v1/chat/completions"))
+        .header("Authorization", "Bearer quota-sse-fixture-key")
+        .header("Content-Type", "application/json")
+        .send(REQUEST)
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["x-ratelimit-remaining-requests"], "8");
+    let mut stream = response.into_body().into_reader();
+    let mut early = vec![0; EARLY.len()];
+    stream.read_exact(&mut early).unwrap();
+    assert_eq!(early, EARLY);
+    let quota = client.get(proxy.url("/quota")).call().unwrap();
+    assert_eq!(quota.status(), 200, "quota must be visible before body EOF");
+    let quota: Value = serde_json::from_str(&body_text(quota)).unwrap();
+    let rows = quota["snapshots"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["requests"], json!({"remaining":8}));
+    assert!(
+        rows[0].get("tokens").is_none(),
+        "retry intermediate headers aren't observations"
+    );
+    send_end.send(()).unwrap();
+    let mut late = Vec::new();
+    stream.read_to_end(&mut late).unwrap();
+    assert_eq!(late, LATE);
+    provider.join().unwrap();
+}
+
+#[test]
 fn metrics_scrapes_report_cumulative_histograms_without_forwarding_or_counting_scrapes() {
     let (upstream, received) = spawn_echo_upstream();
     let mut flags = LEGACY_ENVELOPE.to_vec();

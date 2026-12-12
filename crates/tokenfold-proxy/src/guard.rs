@@ -99,7 +99,7 @@ impl Admission {
 
         // Only the listener can establish Unix locality; a TCP request still needs its actual peer.
         let local = match peer {
-            Some(peer) => peer.ip().to_canonical().is_loopback(),
+            Some(peer) => tcp_loopback(Some(peer)),
             None if unix_listener => true,
             None => return Err((401, "TCP peer could not be authenticated")),
         };
@@ -116,8 +116,15 @@ impl Admission {
         if control_route(path).is_some() && !same_origin(headers, &host) {
             return Err((403, "control routes require a same-origin request"));
         }
+        if path == "/quota" && !tcp_loopback(peer) {
+            return Err((403, "quota is available only on loopback TCP"));
+        }
         Ok(())
     }
+}
+
+pub(crate) fn tcp_loopback(peer: Option<SocketAddr>) -> bool {
+    peer.is_some_and(|peer| peer.ip().to_canonical().is_loopback())
 }
 
 struct ProxyToken([u8; 32]);
@@ -363,6 +370,36 @@ mod tests {
                 .unwrap_err()
                 .0,
             401
+        );
+    }
+
+    #[test]
+    fn quota_requires_an_actual_loopback_tcp_peer_even_with_the_proxy_token() {
+        let guard = Admission {
+            allowed_hosts: Vec::new(),
+            token: Some(ProxyToken::new(b"quota-test-proxy-token").unwrap()),
+            codex_key: None,
+            allow_unauthenticated: true,
+        };
+        let headers = [
+            Header::from_bytes("Host", "localhost").unwrap(),
+            Header::from_bytes(TOKEN_HEADER, "quota-test-proxy-token").unwrap(),
+            Header::from_bytes("X-Forwarded-For", "127.0.0.1").unwrap(),
+        ];
+        let remote = Some("192.0.2.1:3100".parse().unwrap());
+        let local = Some("[::ffff:127.0.0.1]:3100".parse().unwrap());
+        assert!(guard.check(&headers, remote, false, "/stats").is_ok());
+        assert!(guard.check(&headers, local, false, "/quota").is_ok());
+        assert_eq!(
+            guard
+                .check(&headers, remote, false, "/quota")
+                .unwrap_err()
+                .0,
+            403
+        );
+        assert_eq!(
+            guard.check(&headers, None, true, "/quota").unwrap_err().0,
+            403
         );
     }
 

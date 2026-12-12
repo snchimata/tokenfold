@@ -5,6 +5,7 @@ mod context_limit;
 mod control;
 mod guard;
 mod private_file;
+mod quota;
 mod receipt_store;
 mod routes;
 mod server;
@@ -383,6 +384,7 @@ fn main() {
         receipts,
         context_limits: context_limit::Limits::default(),
         metrics: control::Metrics::default(),
+        quota: quota::Quota::default(),
         idle_exit: cli.idle_exit_secs.map(Duration::from_secs),
         workers,
         queue_capacity,

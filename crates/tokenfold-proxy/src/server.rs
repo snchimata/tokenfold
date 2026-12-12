@@ -4,7 +4,7 @@
 //! through unbuffered, reject conflicting-framing (CL.TE/TE.CL) requests before any upstream
 //! call, and never log a credential header value. Alongside those provider-facing duties the
 //! proxy serves the tokenfold-native control routes `/v1/retrieve`, `/v1/retrieve/{hash}`,
-//! `/v1/retrieve/stats`, `/stats`, and `/metrics`.
+//! `/v1/retrieve/stats`, `/stats`, `/metrics`, and `/quota`.
 //!
 //! Deliberately still deferred (see `handle`'s route dispatch): `/stats-history`, `/dashboard`,
 //! `/stats/reset`, `/cache/clear`, and the `/admin/*`/`/debug/*` dev surfaces.
@@ -58,6 +58,7 @@ use crate::{
     cache_layout,
     control::Metrics,
     guard,
+    quota::{Family as QuotaFamily, Quota},
     receipt_store::{Receipt, ReceiptStore},
     routes::{
         Routes, count_generation_path, gemini_generation, gemini_generation_model, provider_adapter,
@@ -121,6 +122,7 @@ pub struct ProxyConfig {
     pub receipts: Option<ReceiptStore>,
     pub context_limits: crate::context_limit::Limits,
     pub metrics: Metrics,
+    pub(crate) quota: Quota,
     pub idle_exit: Option<Duration>,
     pub workers: usize,
     pub queue_capacity: usize,
@@ -390,12 +392,12 @@ fn handle(config: &ProxyConfig, mut request: Request, unix_listener: bool) -> u1
         }
     };
 
-    if let Err((status, message)) = config.admission.check(
-        &headers,
-        request.remote_addr().copied(),
-        unix_listener,
-        target.path(),
-    ) {
+    let peer = request.remote_addr().copied();
+    if let Err((status, message)) =
+        config
+            .admission
+            .check(&headers, peer, unix_listener, target.path())
+    {
         // Don't solicit a body for a request rejected by admission policy.
         // The transport may still drain unread data after sending the response.
         let (_, response) = error_response(status, message);
@@ -482,7 +484,12 @@ fn handle(config: &ProxyConfig, mut request: Request, unix_listener: bool) -> u1
         (Method::Get, p) if p.starts_with("/v1/retrieve/") => {
             handle_retrieve_get(config, &headers, p, &url)
         }
-        (Method::Get, "/stats") => handle_stats(config, &url),
+        (Method::Get, "/stats") => handle_stats(config, &url, guard::tcp_loopback(peer)),
+        (Method::Get, "/quota") => {
+            let (status, mut response) = json_response(200, &config.quota.report(Instant::now()));
+            response.add_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+            (status, response)
+        }
         (Method::Get, "/metrics") => {
             let (status, mut response) = text_response(200, &config.metrics.render());
             response.add_header(
@@ -1567,6 +1574,42 @@ fn scoped_provider_hash(mut scope: Vec<u8>, route_header_scope: Option<&str>) ->
     hex_sha256(&scope)
 }
 
+fn quota_scope(
+    headers: &[Header],
+    uri: &Uri,
+    body: &[u8],
+    route_header_scope: Option<&str>,
+) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct RequestModel<'a> {
+        #[serde(borrow)]
+        model: &'a serde_json::value::RawValue,
+    }
+
+    // Skip ambiguous or large input; raw borrowing avoids materializing the prompt. This is
+    // advisory only and never changes forwarding or supplies billing/token accounting.
+    if body.len() > 256 * 1024
+        || body.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{')
+    {
+        return None;
+    }
+    let credential = lineage_credential_scope(headers)?;
+    let model = serde_json::from_slice::<RequestModel<'_>>(body)
+        .ok()?
+        .model
+        .get();
+    if model.len() > 6 * 128 + 2 {
+        return None;
+    }
+    let model: String = serde_json::from_str(model).ok()?;
+    if model.is_empty() || !metadata_is_safe(&model) {
+        return None;
+    }
+    let scope =
+        serde_json::to_vec(&("provider-quota:1", uri.to_string(), model, credential)).ok()?;
+    Some(scoped_provider_hash(scope, route_header_scope))
+}
+
 fn gemini_replay_scope(
     upstream: &crate::upstream::Upstream,
     uri: &Uri,
@@ -2427,6 +2470,21 @@ fn handle_passthrough(
     });
     let (status, mut response) = match upstream_result {
         Ok(response) => {
+            if (response.status().is_success() || response.status().as_u16() == 429)
+                && let Some(family) = match provider_adapter(&method, path) {
+                    Some(AdapterFormat::OpenAiChat | AdapterFormat::OpenAiResponses) => {
+                        Some(QuotaFamily::OpenAi)
+                    }
+                    Some(AdapterFormat::AnthropicMessages) => Some(QuotaFamily::Anthropic),
+                    _ => None,
+                }
+            {
+                config
+                    .quota
+                    .observe(family, response.headers(), Instant::now(), || {
+                        quota_scope(headers, &uri, &forward_body, route_header_scope)
+                    });
+            }
             let applied_report = report.as_ref().filter(|_| !config.observe);
             if let Some(id) = accounting.trace_key.as_deref()
                 && config.receipts.is_some()
@@ -3267,7 +3325,7 @@ fn query_param(query: &str, name: &str) -> Option<String> {
     })
 }
 
-fn handle_stats(config: &ProxyConfig, url: &str) -> (u16, Response<BodyReader>) {
+fn handle_stats(config: &ProxyConfig, url: &str, loopback: bool) -> (u16, Response<BodyReader>) {
     let query = url.split_once('?').map(|(_, q)| q).unwrap_or("");
     let scope = query_param(query, "scope");
     let window = query_param(query, "window");
@@ -3297,7 +3355,14 @@ fn handle_stats(config: &ProxyConfig, url: &str) -> (u16, Response<BodyReader>) 
     }
     let mut value = serde_json::to_value(&summary).unwrap_or_default();
     value["feature_digest"] = host_feature_digest(config).into();
-    json_response(200, &value)
+    if loopback {
+        value["quota"] = config.quota.summary(Instant::now());
+    }
+    let (status, mut response) = json_response(200, &value);
+    if loopback {
+        response.add_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+    }
+    (status, response)
 }
 
 // ---- shared response/report helpers ----
@@ -3640,6 +3705,7 @@ mod response_tests {
                 receipts: None,
                 context_limits: crate::context_limit::Limits::default(),
                 metrics: Metrics::default(),
+                quota: Quota::default(),
                 identity: ProxyIdentity::new(
                     env!("CARGO_PKG_VERSION"),
                     Preset::Balanced,
