@@ -1196,7 +1196,7 @@ const FAILURE_LABELS: &[&str] = &["error", "failed", "failure", "fatal", "critic
 /// Value-aware structural failure-signal detection — typed field checks, never substring
 /// matching on serialized text (which would false-positive on e.g. `"error_count": 0` or
 /// `"failed": false`, since those strings literally contain the flagged word).
-fn has_structural_failure_signal(item: &Value) -> bool {
+pub(super) fn has_structural_failure_signal(item: &Value) -> bool {
     let Value::Object(map) = item else {
         return false;
     };

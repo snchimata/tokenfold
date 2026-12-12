@@ -1380,6 +1380,47 @@ fn reversible_sdk_offloads_large_nested_json_strings() {
 }
 
 #[test]
+fn reversible_json_offload_keeps_the_complete_typed_error_row_inline() {
+    use serde_json::{Value, json};
+
+    let root =
+        std::env::temp_dir().join(format!("tokenfold-sdk-error-leaf-{}", std::process::id()));
+    let failure = json!({
+        "id": 3,
+        "status": "error",
+        "detail": "v8.4~Q_n-38:".repeat(420)
+    });
+    let mut rows = (0..8)
+        .map(|id| json!({"id":id,"detail":"An ordinary successful inventory record. ".repeat(35)}))
+        .collect::<Vec<_>>();
+    rows[3] = failure.clone();
+    let source = json!({"rows":rows,"artifact":"v8.5~Q_n-39:".repeat(420)}).to_string();
+    let store = json!({"namespace":"sdk", "data_dir":root});
+    let reply = prepare_wire(&json!({
+        "input":{"kind":"text","text":source},
+        "store":store,
+        "options":{"format":"json","fidelity":"reversible","policy":{"keep_ratio":0.1}}
+    }));
+    let wire = reply["output"].as_str().unwrap();
+    let marked: Value = serde_json::from_str(wire).unwrap();
+    let restored = restore_wire(json!({"text":wire,"store":store}));
+    std::fs::remove_dir_all(root).unwrap();
+
+    assert!(
+        reply["receipt"]["pruning"]["pruned_items"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(marked["artifact"]["$tf_ref"]["hash"].is_string());
+    assert_eq!(restored["output"], source);
+    assert!(
+        marked["rows"][3] == failure,
+        "the complete typed error row, including its opaque diagnostic, must stay inline"
+    );
+}
+
+#[test]
 fn numeric_summary_keeps_precise_extrema_and_recovers_the_exact_array() {
     use serde_json::{Value, json};
 

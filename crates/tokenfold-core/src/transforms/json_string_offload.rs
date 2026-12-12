@@ -4,7 +4,9 @@ use std::fmt::Write;
 
 use serde_json::Value;
 
-use super::json_prune::{DroppedItem, EvidenceProducer, marker_json};
+use super::json_prune::{
+    DroppedItem, EvidenceProducer, has_structural_failure_signal, marker_json,
+};
 use crate::retrieval_store::{TEXT_FRAME_KEY, contains_inline_marker_checked, hex_sha256};
 use crate::router::{ContentKind, detect};
 
@@ -69,9 +71,12 @@ impl Planner<'_> {
             }
             Value::Array(items) => {
                 for (index, child) in items.iter_mut().enumerate() {
-                    write!(pointer, "/{index}").expect("writing into a String");
-                    self.walk(child, pointer);
-                    pointer.truncate(start);
+                    // Keep the diagnostic in a failure row inline, not behind a reference.
+                    if !has_structural_failure_signal(child) {
+                        write!(pointer, "/{index}").expect("writing into a String");
+                        self.walk(child, pointer);
+                        pointer.truncate(start);
+                    }
                     if (self.expired)() {
                         break;
                     }
