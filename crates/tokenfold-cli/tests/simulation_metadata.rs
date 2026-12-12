@@ -45,6 +45,77 @@ fn simulate(args: &[&str], input: &str) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+fn exact_sdk_projection(
+    input: &str,
+    format: &str,
+    representation: &str,
+    transform: &str,
+) -> (Value, Value) {
+    let config = std::env::temp_dir().join(format!(
+        "tokenfold-simulation-policy-{}-{:?}.toml",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    // Do not inherit a user SDK policy; the simulator gets the same file as the SDK.
+    std::fs::File::create_new(&config).unwrap();
+    let client =
+        tokenfold_adapters::sdk::SdkClient::open(&json!({"config_path": config}).to_string())
+            .unwrap();
+    let report = simulate(
+        &[
+            "--config",
+            config.to_str().unwrap(),
+            "--format",
+            format,
+            "--representation",
+            representation,
+            "--compressors",
+            transform,
+            "--model",
+            "gpt-4o",
+            "--deadline-ms",
+            "5000",
+        ],
+        input,
+    );
+    let sdk = |mode| -> Value {
+        let wire = json!({
+            "input": {"kind":"text", "text":input},
+            "options": {
+                "mode":mode, "format":format, "representation":representation,
+                "compressors":[transform], "model":"gpt-4o", "policy":{"deadline_ms":5000},
+            },
+        });
+        serde_json::from_str(&client.prepare_json(&wire.to_string()).unwrap()).unwrap()
+    };
+    let observed = sdk("observe");
+    let actual = sdk("optimize");
+    std::fs::remove_file(config).unwrap();
+
+    assert_eq!(report["exact"], true, "{transform}: {report}");
+    assert_eq!(observed["exact"], true);
+    assert_eq!(actual["exact"], true);
+    assert_eq!(observed["output"], input);
+    assert_eq!(observed["saved"], 0);
+    assert_eq!(report["reason"], observed["reason"]);
+    assert_eq!(report["tokens_before"], observed["tokens_before"]);
+    assert_eq!(
+        report["tokens_before"],
+        actual["receipt"]["original_tokens"]
+    );
+    assert_eq!(report["would_save"], observed["would_save"]);
+    assert_eq!(report["would_save"], actual["receipt"]["saved_tokens"]);
+    assert_eq!(
+        report["tokens_after"],
+        actual["receipt"]["compressed_tokens"]
+    );
+    assert_eq!(
+        report["receipt"]["compressed_tokens"],
+        observed["tokens_after"]
+    );
+    (report, actual)
+}
+
 #[test]
 fn exact_applied_json_whitespace_is_attributed_without_echoing_input() {
     let input = r#"{ "items" : [ 1, 2, 3, 4, 5 ], "description" : "private-canary" }"#;
@@ -209,19 +280,19 @@ fn isolated_lossless_fixtures_populate_only_their_waste_category() {
             include_str!("../../../tests/golden/log_field_fold/dispatch.in.txt").to_owned(),
         ),
     ] {
-        let report = simulate(
-            &[
-                "--format",
-                format,
-                "--representation",
-                representation,
-                "--compressors",
-                transform,
-            ],
-            &input,
-        );
+        let (report, actual) = exact_sdk_projection(&input, format, representation, transform);
         let saved = report["would_save"].as_u64().unwrap();
         assert!(saved > 0, "{category}: {report}");
+        assert_eq!(actual["changed"], true, "{category}: {actual}");
+        let applied: Vec<_> = actual["receipt"]["transforms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|stage| stage["status"] == "applied")
+            .collect();
+        assert_eq!(applied.len(), 1, "{category}: {actual}");
+        assert_eq!(applied[0]["id"], transform, "{category}");
+        assert_eq!(applied[0]["saved_tokens"], saved, "{category}");
         assert_eq!(
             report["waste"],
             json!({
@@ -234,17 +305,11 @@ fn isolated_lossless_fixtures_populate_only_their_waste_category() {
 
 #[test]
 fn an_unadopted_fold_reports_no_positive_waste() {
-    let report = simulate(
-        &[
-            "--format",
-            "json",
-            "--representation",
-            "folded",
-            "--compressors",
-            "json_field_fold",
-        ],
-        r#"[{"item":1},{"item":2},{"item":3}]"#,
-    );
+    let input = r#"[{"item":1},{"item":2},{"item":3}]"#;
+    let (report, actual) = exact_sdk_projection(input, "json", "folded", "json_field_fold");
+    assert_eq!(actual["changed"], false);
+    assert_eq!(actual["output"], input);
+    assert_eq!(report["tokens_after"], report["tokens_before"]);
     assert_eq!(report["would_save"], 0);
     assert_eq!(report["waste"], json!({}));
 }

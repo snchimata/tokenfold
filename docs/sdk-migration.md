@@ -57,6 +57,10 @@ pass `--config PATH` to opt into SDK policy settings from a local TOML file.
 Top-level `would_save` is the SDK Observe projection. Top-level `tokens_after`
 counts the candidate a matching optimize call would return; the nested
 `receipt` describes Observe itself, which leaves the original unchanged.
+For a deterministic comparison, prepare the same input form with SDK
+Optimize and match the format or protocol, representation, model/counter,
+compressor settings and effective policy. Compare the projection to the
+Optimize receipt's `compressed_tokens`, not to Observe's unchanged count.
 When projection is unavailable (for example, when the deadline expires),
 `tokens_after` is `null` and `exact` is false. Counts are local, not provider
 billing. When `TOKENFOLD_SDK_OFF=1`, the report describes passthrough and has
