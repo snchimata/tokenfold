@@ -17,7 +17,7 @@ import sys
 import tempfile
 from contextlib import contextmanager, suppress
 from threading import Thread
-from time import perf_counter
+from time import perf_counter, sleep
 
 from measure_proxy_compression_cap import find_port
 
@@ -360,6 +360,22 @@ def read_report(path):
     return json.loads(body, object_pairs_hook=unique)
 
 
+def wait_readyz(port):
+    deadline = perf_counter() + 30
+    while (remaining := deadline - perf_counter()) > 0:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=min(1, remaining))
+        try:
+            conn.request("GET", "/readyz")
+            if conn.getresponse().status == 200:
+                return
+        except (OSError, http.client.HTTPException):
+            pass
+        finally:
+            conn.close()
+        sleep(min(0.1, remaining))
+    raise ValueError("external proxy did not become ready on /readyz within 30 seconds")
+
+
 def capture(args, cases):
     if not pinned(args.revision, 40) or not pinned(args.sha256, 64):
         raise ValueError("capture requires a full lowercase revision and SHA-256")
@@ -376,10 +392,14 @@ def capture(args, cases):
         if (args.upstream_port is None or not 1024 <= args.proxy_port <= 65535
             or not 1024 <= args.upstream_port <= 65535 or args.proxy_port == args.upstream_port):
             raise ValueError("external capture requires distinct proxy and upstream ports in [1024,65535]")
+    elif args.wait_readyz:
+        raise ValueError("--wait-readyz requires external capture ports")
     elif args.implementation != "tokenfold" or args.upstream_port is not None:
         raise ValueError("only the Tokenfold launch is managed; use isolated external capture otherwise")
     with fake_upstream(args.upstream_port or 0) as (upstream, captures):
         if external:
+            if args.wait_readyz:
+                wait_readyz(args.proxy_port)
             rows = replay(args.proxy_port, captures, cases, counter_inputs)
         else:
             with tokenfold_proxy(artifact, upstream) as port:
@@ -402,6 +422,8 @@ def main():
     record.add_argument("--sha256", required=True)
     record.add_argument("--proxy-port", type=int)
     record.add_argument("--upstream-port", type=int)
+    record.add_argument("--wait-readyz", action="store_true",
+                        help="wait for external /readyz after the fake upstream listens")
     record.add_argument("--tokenizer-cli", type=Path, help="local Tokenfold CLI with exact o200k_base receipt")
     record.add_argument("--tokenizer-sha256", help="require this exact CLI binary SHA-256")
     cmp = commands.add_parser("compare")

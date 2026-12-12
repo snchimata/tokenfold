@@ -5,6 +5,8 @@ import os
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -117,6 +119,46 @@ class ReplayScorecard(unittest.TestCase):
             replay.socket, "if_nameindex", return_value=[(1, "lo")]
         ):
             replay.require_loopback_only()
+
+    def test_external_capture_waits_for_readyz_after_upstream_bind(self):
+        events = []
+        args = SimpleNamespace(implementation="headroom", revision="a" * 40,
+                               sha256="b" * 64, artifact=Path("local"),
+                               tokenizer_cli=None, tokenizer_sha256=None,
+                               proxy_port=8876, upstream_port=8877, wait_readyz=True)
+
+        @contextmanager
+        def upstream(port):
+            events.append(("bind", port))
+            yield port, None
+            events.append(("close", port))
+
+        def ready(port):
+            events.append(("readyz", port))
+
+        def run(port, *_):
+            events.append(("replay", port))
+            return []
+
+        with patch.multiple(replay, fake_upstream=upstream, wait_readyz=ready, replay=run,
+                            pinned_artifact=lambda *a: Path("local"),
+                            require_loopback_only=lambda: None, validate_report=lambda *a: None):
+            replay.capture(args, [])
+        self.assertEqual(events, [("bind", 8877), ("readyz", 8876), ("replay", 8876), ("close", 8877)])
+
+    def test_readyz_only_accepts_200_within_bound(self):
+        with patch.object(replay.http.client, "HTTPConnection") as connection, patch.object(
+            replay, "perf_counter", side_effect=(0, 0, 1, 2)
+        ), patch.object(replay, "sleep") as sleep:
+            call = connection.return_value
+            call.getresponse.side_effect = [SimpleNamespace(status=503), SimpleNamespace(status=200)]
+            replay.wait_readyz(8876)
+            call.request.assert_called_with("GET", "/readyz")
+            self.assertEqual(call.close.call_count, 2)
+            sleep.assert_called_once()
+        with patch.object(replay, "perf_counter", side_effect=(0, 31)):
+            with self.assertRaisesRegex(ValueError, "did not become ready"):
+                replay.wait_readyz(8876)
 
     def test_synthetic_upstream_keeps_connections_open_and_captures_wire(self):
         with replay.fake_upstream() as (port, captures):

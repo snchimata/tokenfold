@@ -92,12 +92,18 @@ external process. Record that provenance separately. If the isolated setup,
 the routes, or the synthetic upstream contract are not supported, report
 that scope as unavailable, not a win.
 
-Once the comparator is listening (stop it after the capture):
+After starting the comparator, run the capture (stop the comparator
+afterward). For Headroom, do not probe readiness before capture: `/readyz`
+checks the configured upstream. The `--wait-readyz` flag polls the external
+loopback proxy for up to 30 seconds **after** the fake upstream has bound.
+This gate is outside per-request timings and does not disable readiness
+checks or change the compression profile. Other comparators can omit the
+flag if they use a different readiness contract.
 
 ```sh
 python3 eval/research/agent_replay_scorecard.py capture --implementation headroom \
   --artifact "$local_comparator" --revision "$comparator_rev" --sha256 "$comparator_sha" \
-  --proxy-port 8876 --upstream-port 8877 > headroom-replay.json
+  --proxy-port 8876 --upstream-port 8877 --wait-readyz > headroom-replay.json
 python3 eval/research/agent_replay_scorecard.py compare tokenfold-replay.json headroom-replay.json
 ```
 
