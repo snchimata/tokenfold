@@ -46,8 +46,11 @@ system instructions would change the early part of the request on every wake.
   mandatory masking still applies.
 - The proxy does not move or insert Anthropic `cache_control` markers. Its
   [layout checker](configuration.md#anthropic-cache-layout-diagnostics) can warn
-  on stderr about a definite invalid layout. No warning does not mean the
-  provider accepted or reused the layout.
+  on stderr about a definite invalid layout or a calendar date in the system
+  prompt. These warnings do not change the selected request or policy and do
+  not replace normal request accounting. The detector does not interpret
+  billing headers. No warning does not mean the provider accepted or reused
+  the layout.
 
 ## Check actual cache use
 
@@ -69,6 +72,7 @@ reports a calendar date in the system prefix as a potential cache risk.
 The `cache` assessment compares the raw bytes up to the end of Anthropic's
 top-level `system` value, Chat's last leading `system` message, or Responses'
 top-level `instructions` value. It compares against the bytes actually returned
-by the preview, not a hypothetical transform. It does not expose the date,
-edit the request, or imply provider cache reuse. The bounded scan abstains
+by the preview, not a hypothetical transform. The advisory does not expose
+the date, steer the preview's selected bytes, or write a session commitment.
+It does not imply provider cache reuse. The bounded scan abstains
 on ambiguous wire, after redaction or deadline, or if either body exceeds 64 KiB.
