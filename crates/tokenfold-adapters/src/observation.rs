@@ -48,11 +48,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
+use tokenfold_core::cache_drift::system_has_iso_date;
 use tokenfold_core::codec::{DecodeFormat, OutputEncoding};
 use tokenfold_core::models::{self, ModelProvider};
 use tokenfold_core::pipeline;
 use tokenfold_core::provider_media;
-use tokenfold_core::report::{BypassReport, CompressionReport, PassthroughMedia, UnitReport};
+use tokenfold_core::report::{
+    BypassReport, CacheReport, CompressionReport, PassthroughMedia, Severity, UnitReport, Warning,
+    WarningCode,
+};
 use tokenfold_core::retrieval_store::hex_sha256;
 use tokenfold_core::safety::{parse_unambiguous_json, parse_unambiguous_json_checked};
 use tokenfold_core::sdk::{OpaqueTextSlots, OpaqueToolPart};
@@ -319,7 +323,7 @@ pub fn compress_local_in_session(
 /// Use a caller-validated provider shape and count its preflight time against optional work.
 #[doc(hidden)]
 pub fn compress_local_in_session_with_shape(
-    mut input: CompressionInput,
+    input: CompressionInput,
     compression: &CompressionPolicy,
     route: &'static str,
     session: Option<(&SessionLedger, &str)>,
@@ -329,6 +333,80 @@ pub fn compress_local_in_session_with_shape(
         || (None, Instant::now()),
         |(shape, started)| (Some(shape), started),
     );
+    // Keep only bounded, explicitly Anthropic preview inputs. Assess after existing preview work
+    // so the diagnostic never steers transform selection.
+    const MAX_DRIFT_WIRE_BYTES: usize = 64 * 1024;
+    let expired = || deadline_elapsed(compression, start);
+    let original = (compression.is_preview()
+        && shape.map_or(input.format == InputFormat::AnthropicJson, |format| {
+            format == AdapterFormat::AnthropicMessages
+        })
+        && input.bytes.len() <= MAX_DRIFT_WIRE_BYTES
+        && !expired())
+    .then(|| input.bytes.clone());
+    let mut output = compress_local_wire(input, compression, route, session, shape, start)?;
+    if let Some(original) = original
+        && output.bytes.len() <= MAX_DRIFT_WIRE_BYTES
+        && !output.report.redaction_applied()
+        && !expired()
+    {
+        output.report.cache = system_date_report(&original, &output.bytes, &expired);
+    }
+    Ok(output)
+}
+
+fn system_date_report(
+    before: &[u8],
+    after: &[u8],
+    expired: &dyn Fn() -> bool,
+) -> Option<CacheReport> {
+    fn system_prefix<'a>(raw: &'a [u8], expired: &dyn Fn() -> bool) -> Option<&'a [u8]> {
+        let text = std::str::from_utf8(raw).ok()?;
+        let [Some(system)] = wire::object(text, ["system"], expired)? else {
+            return None;
+        };
+        let end = (system.as_ptr() as usize)
+            .checked_sub(text.as_ptr() as usize)?
+            .checked_add(system.len())?;
+        raw.get(..end)
+    }
+
+    let document = parse_unambiguous_json_checked(before, expired).ok()??;
+    if !document["messages"]
+        .as_array()
+        .is_some_and(|items| !items.is_empty())
+        || !system_has_iso_date(&document["system"], expired)
+    {
+        return None;
+    }
+    let prefix = system_prefix(before, expired)?;
+    let identical = if before == after {
+        true
+    } else {
+        parse_unambiguous_json_checked(after, expired).ok()??;
+        prefix == system_prefix(after, expired)?
+    };
+    (!expired()).then_some(CacheReport {
+        boundary_kind: Some("anthropic_system".into()),
+        protected_bytes: prefix.len(),
+        prefix_byte_identical: identical,
+        warnings: vec![Warning {
+            code: WarningCode::SafetyDowngrade,
+            severity: Severity::Warn,
+            transform: None,
+            message: "A calendar date in the system prompt can cause cache-prefix drift.".into(),
+        }],
+    })
+}
+
+fn compress_local_wire(
+    mut input: CompressionInput,
+    compression: &CompressionPolicy,
+    route: &'static str,
+    session: Option<(&SessionLedger, &str)>,
+    shape: Option<AdapterFormat>,
+    start: Instant,
+) -> Result<CompressionOutput, TokenFoldError> {
     let roles = compression.role_policy;
     let explicit_provider = shape.is_some()
         || matches!(
@@ -3888,6 +3966,29 @@ fn proves_text_replacement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_date_report_compares_raw_prefix_not_decoded_text_or_suffix() {
+        let before =
+            br#"{"system":"Today is 2026-12-12","messages":[{"role":"user","content":"one"}]}"#;
+        let prefix_changed = br#"{"system":"Today is 2026\u002d12-12","messages":[{"role":"user","content":"one"}]}"#;
+        let suffix_changed =
+            br#"{"system":"Today is 2026-12-12","messages":[{"role":"user","content":"two"}]}"#;
+        let ambiguous = br#"{"system":"Today is 2026-12-12","messages":[{"role":"user","content":"one","content":"two"}]}"#;
+        let expired = || false;
+
+        assert!(
+            !system_date_report(before, prefix_changed, &expired)
+                .unwrap()
+                .prefix_byte_identical
+        );
+        assert!(
+            system_date_report(before, suffix_changed, &expired)
+                .unwrap()
+                .prefix_byte_identical
+        );
+        assert!(system_date_report(before, ambiguous, &expired).is_none());
+    }
 
     #[test]
     fn tool_result_readback_polls_inside_opaque_fields() {

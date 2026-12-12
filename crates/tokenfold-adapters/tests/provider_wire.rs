@@ -3266,6 +3266,84 @@ fn shared_provider_goldens_match_the_direct_adapter_and_native_receipt_units() {
 }
 
 #[test]
+fn anthropic_local_preview_reports_system_dates_without_editing_the_wire() {
+    use std::time::{Duration, Instant};
+    use tokenfold_adapters::observation::compress_local_in_session_with_shape;
+    use tokenfold_core::{CompressionInput, Fidelity, InputFormat, TokenFoldError};
+
+    let policy = CompressionPolicy::builder()
+        .fidelity(Fidelity::Lossless)
+        .preview(true)
+        .build()
+        .unwrap();
+    let run = |raw: &[u8], policy: &CompressionPolicy, start| {
+        compress_local_in_session_with_shape(
+            CompressionInput {
+                format: InputFormat::AnthropicJson,
+                bytes: raw.to_vec(),
+            },
+            policy,
+            "/v1/compress",
+            None,
+            Some((AdapterFormat::AnthropicMessages, start)),
+        )
+    };
+    for (raw, ambiguous) in [
+        (br#"{ "system":"Keep the queue rules.", "messages":[{"role":"user","content":"Snapshot 2024-02-29."}] }"#.as_slice(), false),
+        (br#"{ "system":"Snapshot 2024-02-30.", "messages":[{"role":"user","content":"Question"}] }"#, false),
+        (br#"{ "system":"Snapshot 2024-02-29.", "\u0073ystem":"Shadowed system", "messages":[{"role":"user","content":"Question"}] }"#, true),
+    ] {
+        match run(raw, &policy, Instant::now()) {
+            Ok(output) => {
+                assert_eq!(output.bytes, raw);
+                assert!(output.report.cache.is_none(), "unproved system-date report");
+            }
+            Err(TokenFoldError::InvalidInput(_)) if ambiguous => {}
+            Err(error) => panic!("unexpected preview refusal: {error}"),
+        }
+    }
+
+    let systems = [
+        r#""Snapshot date 2024\u002d02-29; keep\/wire.""#,
+        r#"[{ "type":"text", "text":"Snapshot date 2024-02-29; keep\/wire." }]"#,
+    ];
+    let prefix = format!(r#"{{ "model":"claude-sonnet-4-6", "system":{}"#, systems[0]);
+    let raw = format!(r#"{prefix}, "messages":[{{"role":"user","content":"Question"}}] }}"#);
+    let timed = CompressionPolicy::builder()
+        .fidelity(Fidelity::Lossless)
+        .preview(true)
+        .deadline_ms(25)
+        .build()
+        .unwrap();
+    let expired = run(
+        raw.as_bytes(),
+        &timed,
+        Instant::now() - Duration::from_secs(1),
+    )
+    .unwrap();
+    assert_eq!(expired.bytes, raw.as_bytes());
+    assert!(expired.report.cache.is_none());
+    assert_eq!(expired.report.bypass.unwrap().reason, "deadline");
+
+    for system in systems {
+        let prefix = format!(r#"{{ "model":"claude-sonnet-4-6", "system":{system}"#);
+        let raw = format!(r#"{prefix}, "messages":[{{"role":"user","content":"Question"}}] }}"#);
+        let output = run(raw.as_bytes(), &policy, Instant::now()).unwrap();
+        assert_eq!(output.bytes, raw.as_bytes());
+        let cache = output
+            .report
+            .cache
+            .expect("missing structured system-date assessment");
+        assert_eq!(cache.boundary_kind.as_deref(), Some("anthropic_system"));
+        assert_eq!(cache.protected_bytes, prefix.len());
+        assert!(cache.prefix_byte_identical);
+        assert_eq!(cache.warnings.len(), 1);
+        let evidence = serde_json::to_string(&cache).unwrap();
+        assert!(!evidence.contains("2024-02-29") && !evidence.contains("Snapshot date 2024"));
+    }
+}
+
+#[test]
 fn explicit_provider_preflight_time_counts_against_optional_compression() {
     use std::time::{Duration, Instant};
     use tokenfold_adapters::observation::compress_local_in_session_with_shape;

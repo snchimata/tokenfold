@@ -62,3 +62,14 @@ are not provider cache reads. See the
 stable-prefix hash, and the proxy's feature digest identifies compression
 policy, not the bytes of a replayed prefix. Stable-prefix diagnostics are
 separate from the behavior described here.
+
+For an explicitly declared Anthropic request, `tokenfold inspect --format
+anthropic --fidelity lossless --receipt-format json` also reports a system
+date as a potential cache-prefix risk. `cache` covers the observed wire bytes
+from the start of the input through the end of its top-level `system` value and
+compares them with the same boundary in the actual bytes returned by the
+preview, not hypothetical bytes from transformations it only simulates. The
+assessment doesn't expose the date, edit the request itself, or imply that
+the provider reused the cache. It adds a bounded scan and is omitted if the
+wire is ambiguous, redaction was applied, either body exceeds 64 KiB, or the
+deadline has elapsed.

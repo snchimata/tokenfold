@@ -1096,6 +1096,41 @@ fn folded_refuses_input_with_an_ambiguous_existing_dictionary_frame() {
 }
 
 #[test]
+fn inspect_reports_an_anthropic_system_date_without_echoing_the_prompt() {
+    let output = run_stdin(
+        &[
+            "inspect",
+            "-",
+            "--format",
+            "anthropic",
+            "--receipt-format",
+            "json",
+            "--fidelity",
+            "lossless",
+        ],
+        br#"{ "system":"private canary snapshot 2024-02-29.", "messages":[{"role":"user","content":"Question"}] }"#,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["cache"]["boundary_kind"], "anthropic_system");
+    assert_eq!(receipt["cache"]["prefix_byte_identical"], true);
+    assert_eq!(receipt["cache"]["warnings"].as_array().unwrap().len(), 1);
+    // The 2.x reader already knew `cache`, but rejects unknown warning codes inside it.
+    assert_eq!(receipt["cache"]["warnings"][0]["code"], "safety_downgrade");
+    let typed = tokenfold_core::report::CompressionReport::parse_versioned(&output.stdout).unwrap();
+    assert_eq!(
+        typed.cache.unwrap().warnings[0].code,
+        tokenfold_core::report::WarningCode::SafetyDowngrade
+    );
+    let raw = String::from_utf8_lossy(&output.stdout);
+    assert!(!raw.contains("private canary") && !raw.contains("2024-02-29"));
+}
+
+#[test]
 fn text_receipt_includes_savings_percentage() {
     let input = concat!(
         env!("CARGO_MANIFEST_DIR"),

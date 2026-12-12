@@ -1,5 +1,7 @@
 pub mod allocation;
 pub mod budget;
+#[doc(hidden)]
+pub mod cache_drift;
 pub mod codec;
 pub mod config;
 pub mod errors;
