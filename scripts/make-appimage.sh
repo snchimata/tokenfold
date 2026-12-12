@@ -46,7 +46,7 @@ printf '%s\n' "$compressed" | grep -q '"content":"hello"'
 
 # compression test: the documented 120-row uniform fixture must fold and save tokens
 receipt=$(mktemp)
-folded=$("$APPIMAGE" compress examples/toon_metrics.json --format json \
+folded=$("$APPIMAGE" compress examples/toon_metrics.json --format json --representation folded \
   --receipt-file "$receipt")
 jq '{status, original_tokens, compressed_tokens, saved_tokens, estimator}' "$receipt"
 jq -e '.status == "compressed" and .saved_tokens > 0 and .estimator.is_exact == true' "$receipt" >/dev/null

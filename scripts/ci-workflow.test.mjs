@@ -736,6 +736,7 @@ test("each AppImage keeps the CLI default, smokes the proxy and checks its embed
   assert.match(script, /quick-sharun "\$MAIN_BIN" \/usr\/bin\/tokenfold-proxy/);
   assert.match(script, /version_out=\$\("\$APPIMAGE" --version\)/);
   assert.match(script, /proxy_version=\$\("\$APPIMAGE" tokenfold-proxy --version\)/);
+  assert.match(script, /folded=\$\("\$APPIMAGE" compress examples\/toon_metrics\.json --format json --representation folded\b/);
   assert.match(script, /grep -qxF "tokenfold-proxy \$VERSION"/);
   assert.match(script, /pacman -Syu --noconfirm --needed .*\bbinutils\b/);
   assert.match(script, /update_section=\$\(LC_ALL=C readelf --string-dump=\.upd_info "\$APPIMAGE"\)/);
