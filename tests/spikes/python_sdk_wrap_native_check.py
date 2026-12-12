@@ -1,15 +1,30 @@
-"""Optional native wrapper integration with the existing pinned mock SDK transports."""
+"""Official provider SDK wrapper compatibility with pinned mock transports."""
 
 import asyncio
+import os
 import unittest
+from importlib.metadata import distribution, version
+from pathlib import Path
 
 import anthropic
 import httpx2
 import openai
+import tokenfold
 
 from python_provider_wrap_check import BASE, KEY, ORIGINAL, PATCHED, chat, fake_transport, messages, responses
-from tokenfold import _native
-from tokenfold._sdk import InputError, Tokenfold
+from tokenfold import InputError, Tokenfold, _native
+
+
+def verify_installed_wheel():
+    wheel = distribution("tokenfold")
+    installed_files = {wheel.locate_file(entry).resolve() for entry in wheel.files or () if entry.hash is not None}
+    if not wheel.read_text("WHEEL") or any(
+        Path(module.__file__).resolve() not in installed_files for module in (tokenfold, _native)
+    ):
+        raise RuntimeError("Expected the public Tokenfold package and native extension from the installed wheel")
+    print("Installed wheel compatibility: " + ", ".join(
+        f"{name}=={version(name)}" for name in ("tokenfold", "openai", "anthropic", "httpx2")
+    ), flush=True)
 
 
 def chat_turn():
@@ -259,4 +274,6 @@ class AsyncNativeWrap(unittest.IsolatedAsyncioTestCase):
 
 
 if __name__ == "__main__":
+    if os.environ.get("TOKENFOLD_TEST_INSTALLED_WHEEL") == "1":
+        verify_installed_wheel()
     unittest.main()

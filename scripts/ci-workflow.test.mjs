@@ -161,6 +161,26 @@ test("Python SDK artifact gates exercise the 3.11 floor and reuse the release wh
   assert.equal((wheels.match(/dist\/\*\.whl\s*\r?\n\s*python -m pytest/g) ?? []).length, 2);
 });
 
+test("one existing installed wheel lane verifies the pinned official Python provider SDKs", () => {
+  const sdk = readFileSync(new URL("../.github/workflows/sdk-artifacts.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const marker = "      - name: Verify installed Python provider wrappers\n";
+  const start = sdk.indexOf(marker);
+  const install = sdk.indexOf("      - name: Install current wheel, not checkout code\n");
+  assert.ok(install >= 0 && start > install && start < sdk.indexOf("\n  musl:"));
+  assert.equal(sdk.split(marker).length, 2);
+  const next = sdk.indexOf("\n      - ", start + marker.length);
+  const step = sdk.slice(start, next);
+  assert.match(step, /if: matrix\.platform\.target == 'x86_64-pc-windows-msvc' && matrix\.runtime\.python == '3\.13'/);
+  assert.match(step, /timeout-minutes: 5/);
+  assert.match(step, /TOKENFOLD_TEST_INSTALLED_WHEEL: '1'/);
+  assert.match(step, /python -m pip install -r tests\/spikes\/python-provider-wrap\.requirements\.txt\n +python tests\/spikes\/python_sdk_wrap_native_check\.py -v/);
+  assert.doesNotMatch(step, /continue-on-error|cargo|maturin/);
+  const pins = readFileSync(new URL("../tests/spikes/python-provider-wrap.requirements.txt", import.meta.url), "utf8");
+  for (const name of ["openai", "anthropic", "httpx2"]) {
+    assert.match(pins, new RegExp(`^${name}==\\d+\\.\\d+\\.\\d+\\s*$`, "m"));
+  }
+});
+
 test("SDK jobs use their installed Rust toolchain instead of a runner alias", () => {
   const sdk = readFileSync(new URL("../.github/workflows/sdk-artifacts.yml", import.meta.url), "utf8");
   const version = sdk.match(/^  RUSTUP_TOOLCHAIN: ([\d.]+)$/m)?.[1];
