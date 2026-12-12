@@ -388,7 +388,7 @@ impl RetrievalStore {
             .map(|markers| markers.expect("unlimited storage cannot expire"))
     }
 
-    /// Cooperatively checks expiry before publishing any entry under the store lock.
+    /// Cooperatively checks expiry between preparation entries and before publishing under the lock.
     /// A started atomic publication must finish as a unit. `None` means no originals
     /// were published because the deadline elapsed.
     pub fn store_batch_within_until(
@@ -479,31 +479,31 @@ impl RetrievalStore {
         if expired() {
             return Ok(None);
         }
-        let prepared: Vec<_> = entries
-            .iter()
-            .enumerate()
-            .map(|(index, (bytes, namespace, ttl_seconds))| {
-                validate_store_input(bytes, namespace)?;
-                let hash = hex_sha256(bytes);
-                let meta = EntryMeta {
-                    version: META_VERSION,
-                    stored_at_unix: now_unix(),
-                    ttl_seconds: *ttl_seconds,
-                    bytes: bytes.len(),
-                    leases: Vec::new(),
-                    strategies: strategy(index).into_iter().collect(),
-                    expired_removed_at: None,
-                };
-                let marker = RetrievalMarker {
-                    hash,
-                    alg: "sha256",
-                    namespace: (*namespace).to_string(),
-                    bytes: bytes.len(),
-                    ttl_seconds: *ttl_seconds,
-                };
-                Ok((bytes.to_vec(), meta, marker))
-            })
-            .collect::<Result<_, TokenFoldError>>()?;
+        let mut prepared = Vec::new();
+        for (index, (bytes, namespace, ttl_seconds)) in entries.iter().enumerate() {
+            if index != 0 && expired() {
+                return Ok(None);
+            }
+            validate_store_input(bytes, namespace)?;
+            let hash = hex_sha256(bytes);
+            let meta = EntryMeta {
+                version: META_VERSION,
+                stored_at_unix: now_unix(),
+                ttl_seconds: *ttl_seconds,
+                bytes: bytes.len(),
+                leases: Vec::new(),
+                strategies: strategy(index).into_iter().collect(),
+                expired_removed_at: None,
+            };
+            let marker = RetrievalMarker {
+                hash,
+                alg: "sha256",
+                namespace: (*namespace).to_string(),
+                bytes: bytes.len(),
+                ttl_seconds: *ttl_seconds,
+            };
+            prepared.push((bytes.to_vec(), meta, marker));
+        }
         if expired() {
             return Ok(None);
         }
@@ -2416,6 +2416,62 @@ mod tests {
         if root.exists() {
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn deadline_during_batch_preparation_stops_before_the_next_entry() {
+        let root = temp_root("deadline_during_batch_preparation");
+        let entries = [
+            (b"first public row".as_slice(), "default", None),
+            (b"second public row".as_slice(), "default", None),
+        ];
+        for store in [RetrievalStore::memory(), RetrievalStore::filesystem(&root)] {
+            let prepared = std::cell::Cell::new(0);
+            let result = store
+                .store_batch_with_entry_strategies_until(
+                    &entries,
+                    None,
+                    |_| {
+                        prepared.set(prepared.get() + 1);
+                        None
+                    },
+                    || prepared.get() != 0,
+                )
+                .unwrap();
+            assert!(result.is_none());
+            assert_eq!(prepared.get(), 1, "worked on another entry after expiry");
+            for (row, namespace, _) in entries {
+                assert_eq!(
+                    store.retrieve(&hex_sha256(row), namespace),
+                    RetrievalOutcome::Missing
+                );
+            }
+        }
+        assert!(!root.exists(), "preparation must not create the store");
+    }
+
+    #[test]
+    fn unexpired_batch_preparation_still_refuses_invalid_or_secret_entries() {
+        let root = temp_root("batch_preparation_refusal");
+        let first = b"a public row".as_slice();
+        let secret = b"AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE".as_slice();
+        for store in [RetrievalStore::memory(), RetrievalStore::filesystem(&root)] {
+            let invalid = [(first, "default", None), (first, "bad/name", None)];
+            assert!(matches!(
+                store.store_batch_within_until(&invalid, None, || false),
+                Err(TokenFoldError::InvalidInput(_))
+            ));
+            let unsafe_batch = [(first, "default", None), (secret, "default", None)];
+            assert!(matches!(
+                store.store_batch_within_until(&unsafe_batch, None, || false),
+                Err(TokenFoldError::SafetyViolation(_))
+            ));
+            assert_eq!(
+                store.retrieve(&hex_sha256(first), "default"),
+                RetrievalOutcome::Missing
+            );
+        }
+        assert!(!root.exists(), "refused batches must not create the store");
     }
 
     #[test]
