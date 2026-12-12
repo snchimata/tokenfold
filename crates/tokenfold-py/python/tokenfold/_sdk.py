@@ -184,10 +184,11 @@ _OPAQUE_PART_FIELDS = {
     "anthropic_messages": "opaque_anthropic_part",
     "openai_responses": "opaque_responses_part",
 }
+_MAX_OPAQUE_SLOTS = 16
 
 
 def _opaque_tool_shape(body, protocol):
-    # Only classify one non-JSON tool text slot; native validates its call linkage.
+    # Only classify non-JSON text within one tool result; native validates linkage.
     def fields(value):
         return type(value) is dict and all(type(key) is str for key in value)
 
@@ -202,15 +203,21 @@ def _opaque_tool_shape(body, protocol):
 
     def opaque_part(parts, expected_kind="text"):
         if type(parts) is not list:
-            return (None, None) if opaque_atom(parts) else None
+            return (None, [None]) if opaque_atom(parts) else None
+        edits = []
         for j, part in enumerate(parts):
             if not fields(part) or type(kind := part.get("type")) is not str or kind != expected_kind:
                 continue
             if opaque_atom(part.get("text")):
-                copy = parts.copy()
-                copy[j] = {**part, "text": None}
-                return copy, j
-        return None
+                if len(edits) == _MAX_OPAQUE_SLOTS:
+                    return None
+                edits.append((j, {**part, "text": None}))
+        if not edits:
+            return None
+        copy = parts.copy()
+        for index, part in edits:
+            copy[index] = part
+        return copy, [index for index, _ in edits]
 
     responses = protocol == "openai_responses"
     item_key = "input" if responses else "messages"
@@ -218,10 +225,11 @@ def _opaque_tool_shape(body, protocol):
     if not fields(body) or type(items := body.get(item_key)) is not list:
         return None
 
-    def shape(i, item, content, indices):
+    def shape(i, item, content, parts, result=None):
         copy = items.copy()
         copy[i] = {**item, content_key: content}
-        return {**body, item_key: copy}, [i, *indices]
+        prefix = [i] if result is None else [i, result]
+        return {**body, item_key: copy}, [[*prefix, part] for part in parts]
 
     if responses:
         for i, item in enumerate(items):
@@ -229,8 +237,8 @@ def _opaque_tool_shape(body, protocol):
                     or kind not in ("function_call_output", "custom_tool_call_output")):
                 continue
             if (projected := opaque_part(item.get("output"), "input_text")) is not None:
-                parts, part = projected
-                return shape(i, item, parts, [part])
+                parts, indices = projected
+                return shape(i, item, parts, indices)
         return None
 
     anthropic = protocol == "anthropic_messages"
@@ -241,8 +249,8 @@ def _opaque_tool_shape(body, protocol):
         content = message.get("content")
         if not anthropic:
             if (projected := opaque_part(content)) is not None:
-                parts, part = projected
-                return shape(i, message, parts, [part])
+                parts, indices = projected
+                return shape(i, message, parts, indices)
             continue
         if type(content) is not list:
             continue
@@ -250,10 +258,10 @@ def _opaque_tool_shape(body, protocol):
             if not fields(result) or type(kind := result.get("type")) is not str or kind != "tool_result":
                 continue
             if (projected := opaque_part(result.get("content"))) is not None:
-                parts, part = projected
+                parts, indices = projected
                 results = content.copy()
                 results[j] = {**result, "content": parts}
-                return shape(i, message, results, [j, part])
+                return shape(i, message, results, indices, result=j)
     return None
 
 
@@ -386,7 +394,10 @@ class Tokenfold:
             counter = None  # A structural projection is never a countable request.
         call: dict[str, object] = {"request": source, "protocol": protocol, "options": options}
         if opaque is not None:
-            call[_OPAQUE_PART_FIELDS[protocol]] = opaque
+            if len(opaque) == 1:
+                call[_OPAQUE_PART_FIELDS[protocol]] = opaque[0]
+            else:
+                call["opaque_tool_slots"] = opaque
         wire = _wire(call, "bad_option")
         result = self._completed_reply(self._prepare(wire, True, counter), hook)
         result["output"] = _reuse(body, json.loads(result["output"])) if opaque is None and result["changed"] else body

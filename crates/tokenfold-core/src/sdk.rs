@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::report::{
     BudgetReport, BypassReport, CompressionReport, EstimatorInfo, RetrievalReport, SupportMode,
@@ -1100,11 +1101,59 @@ pub enum ProviderPayload<'a> {
 }
 
 #[doc(hidden)]
-#[derive(Clone, Copy)]
 pub enum OpaqueToolPart {
-    Chat((usize, Option<usize>)),
-    Anthropic((usize, usize, Option<usize>)),
-    Responses((usize, Option<usize>)),
+    Chat(usize, OpaqueTextSlots),
+    Anthropic(usize, usize, OpaqueTextSlots),
+    Responses(usize, OpaqueTextSlots),
+}
+
+#[doc(hidden)]
+pub enum OpaqueTextSlots {
+    Single(Option<usize>),
+    Indexed(Vec<usize>),
+}
+
+fn opaque_manifest(protocol: &str, manifest: &Value) -> Option<OpaqueToolPart> {
+    let slots = manifest
+        .as_array()
+        .filter(|slots| (2..=16).contains(&slots.len()))?;
+    let arity = match protocol {
+        "openai_chat" | "openai_responses" => 2,
+        "anthropic_messages" => 3,
+        _ => return None,
+    };
+    let first = slots
+        .first()?
+        .as_array()
+        .filter(|slot| slot.len() == arity)?;
+    let read_index = |value: &Value| usize::try_from(value.as_u64()?).ok();
+    let result = read_index(&first[0])?;
+    let block = if arity == 3 {
+        Some(read_index(&first[1])?)
+    } else {
+        None
+    };
+    let mut indices = Vec::with_capacity(slots.len());
+    for slot in slots {
+        let slot = slot.as_array().filter(|slot| slot.len() == arity)?;
+        if read_index(&slot[0])? != result
+            || block.is_some_and(|block| read_index(&slot[1]) != Some(block))
+        {
+            return None;
+        }
+        let index = read_index(&slot[arity - 1])?;
+        if indices.contains(&index) {
+            return None;
+        }
+        indices.push(index);
+    }
+    let slots = OpaqueTextSlots::Indexed(indices);
+    match protocol {
+        "openai_chat" => Some(OpaqueToolPart::Chat(result, slots)),
+        "anthropic_messages" => Some(OpaqueToolPart::Anthropic(result, block?, slots)),
+        "openai_responses" => Some(OpaqueToolPart::Responses(result, slots)),
+        _ => None,
+    }
 }
 
 pub type ProviderAdapter = fn(
@@ -1141,12 +1190,14 @@ fn plan_provider(
 struct ProviderCall {
     protocol: String,
     request: String,
-    #[serde(default)]
-    opaque_chat_part: Option<(usize, Option<usize>)>,
-    #[serde(default)]
-    opaque_anthropic_part: Option<(usize, usize, Option<usize>)>,
-    #[serde(default)]
-    opaque_responses_part: Option<(usize, Option<usize>)>,
+    #[serde(default, deserialize_with = "present")]
+    opaque_chat_part: Option<Option<(usize, Option<usize>)>>,
+    #[serde(default, deserialize_with = "present")]
+    opaque_anthropic_part: Option<Option<(usize, usize, Option<usize>)>>,
+    #[serde(default, deserialize_with = "present")]
+    opaque_responses_part: Option<Option<(usize, Option<usize>)>>,
+    #[serde(default, deserialize_with = "present")]
+    opaque_tool_slots: Option<Value>,
     #[serde(default)]
     options: PrepareOptions,
     store: Option<restore::StoreOptions>,
@@ -1159,6 +1210,7 @@ fn plan_provider_call(
         opaque_chat_part,
         opaque_anthropic_part,
         opaque_responses_part,
+        opaque_tool_slots,
         options,
         store,
     }: ProviderCall,
@@ -1167,15 +1219,35 @@ fn plan_provider_call(
     client: Option<&SdkClient>,
     start: Instant,
 ) -> Result<Draft, ErrorData> {
+    if opaque_tool_slots.is_some()
+        && (opaque_chat_part.is_some()
+            || opaque_anthropic_part.is_some()
+            || opaque_responses_part.is_some())
+    {
+        return Err(ErrorData::new(Code::BadOption));
+    }
     let opaque = match (
-        opaque_chat_part,
-        opaque_anthropic_part,
-        opaque_responses_part,
+        opaque_chat_part.flatten(),
+        opaque_anthropic_part.flatten(),
+        opaque_responses_part.flatten(),
+        opaque_tool_slots,
     ) {
-        (None, None, None) => None,
-        (Some(part), None, None) => Some(OpaqueToolPart::Chat(part)),
-        (None, Some(part), None) => Some(OpaqueToolPart::Anthropic(part)),
-        (None, None, Some(part)) => Some(OpaqueToolPart::Responses(part)),
+        (None, None, None, None) => None,
+        (Some((index, part)), None, None, None) => {
+            Some(OpaqueToolPart::Chat(index, OpaqueTextSlots::Single(part)))
+        }
+        (None, Some((index, result, part)), None, None) => Some(OpaqueToolPart::Anthropic(
+            index,
+            result,
+            OpaqueTextSlots::Single(part),
+        )),
+        (None, None, Some((index, part)), None) => Some(OpaqueToolPart::Responses(
+            index,
+            OpaqueTextSlots::Single(part),
+        )),
+        (None, None, None, Some(manifest)) => Some(
+            opaque_manifest(&protocol, &manifest).ok_or_else(|| ErrorData::new(Code::BadOption))?,
+        ),
         _ => return Err(ErrorData::new(Code::BadOption)),
     };
     let shape_only = opaque.is_some();

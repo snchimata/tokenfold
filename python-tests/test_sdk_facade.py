@@ -339,6 +339,89 @@ class TestSdkFacade(unittest.TestCase):
             self.assertEqual(counted, [])
             self.assertEqual(set(Path(root).rglob("*")), before)
 
+    def test_multiple_opaque_slots_are_bounded_to_one_tool_result(self):
+        def body(protocol, values):
+            kind = "input_text" if protocol == "openai_responses" else "text"
+            parts = [{"type": kind, "text": value} for value in ('{"kept":true}', None, *values)]
+            if protocol == "openai_responses":
+                return {"model": "gpt-4o", "input": [
+                    {"type": "function_call", "call_id": "one", "name": "lookup", "arguments": "{}"},
+                    {"type": "custom_tool_call", "call_id": "two", "name": "lookup", "input": "grammar"},
+                    {"type": "function_call_output", "call_id": "one", "output": "ordinary"},
+                    {"type": "custom_tool_call_output", "call_id": "two", "output": parts},
+                ]}
+            if protocol == "anthropic_messages":
+                return {"model": "claude-sonnet-4-6", "max_tokens": 256, "messages": [
+                    {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "one", "name": "lookup", "input": {}},
+                    ]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "one", "content": parts},
+                    ]},
+                ]}
+            return {"model": "gpt-4o", "messages": [
+                {"role": "assistant", "tool_calls": [{"id": "one", "type": "function",
+                    "function": {"name": "lookup", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "one", "content": parts},
+            ]}
+
+        prepare_wire = Tokenfold._prepare
+        wires, counted, receipts = [], [], []
+        values = [float("nan"), b"private-opaque-fixture"] * 8
+
+        def record_wire(client, wire, request, counter):
+            wires.append((json.loads(wire), request, counter is None))
+            return prepare_wire(client, wire, request, counter)
+
+        def counter(action):
+            counted.append(action)
+            raise AssertionError("opaque request must not be counted")
+
+        with TemporaryDirectory() as root, Tokenfold(store=True, data_dir=root) as tf:
+            before = set(Path(root).rglob("*"))
+            with patch.object(Tokenfold, "_prepare", record_wire):
+                for protocol, prefix in [("openai_chat", [1]), ("anthropic_messages", [1, 0]),
+                                         ("openai_responses", [3])]:
+                    with self.subTest(protocol=protocol):
+                        request = body(protocol, values)
+                        decision = tf.prepare_request(request, protocol=protocol, counter=counter,
+                                                      on_receipt=receipts.append)
+                        self.assertIs(decision.output, request)
+                        self.assertFalse(decision.changed)
+                        self.assertEqual(decision.reason, "not_json")
+                        self.assertEqual(decision.receipt["sdk_accounting"]["output"],
+                                         {"tokens": None, "basis": "unavailable"})
+                        wire, provider, counter_disabled = wires[-1]
+                        self.assertTrue(provider and counter_disabled)
+                        self.assertEqual(wire["opaque_tool_slots"],
+                                         [[*prefix, part] for part in range(2, 18)])
+                        self.assertEqual(json.loads(wire["request"]), body(protocol, [None] * 16))
+                        with self.assertRaises(BudgetError) as required:
+                            tf.prepare_request(request, protocol=protocol, counter=counter,
+                                               target_tokens=100, require_target=True)
+                        self.assertEqual(required.exception.code, "unknown")
+                        wire_count = len(wires)
+                        for invalid in [
+                            body(protocol, [*values, float("nan")]),
+                            {**request, "metadata": b"unrelated opaque value"},
+                        ]:
+                            with self.assertRaises(InputError) as refused:
+                                tf.prepare_request(invalid, protocol=protocol, counter=counter)
+                            self.assertEqual(refused.exception.code, "not_json")
+                            self.assertEqual(len(wires), wire_count)
+
+                two_results = body("openai_chat", [float("nan")])
+                call = two_results["messages"][0]["tool_calls"][0]
+                two_results["messages"][0]["tool_calls"].append({**call, "id": "two"})
+                two_results["messages"].append({"role": "tool", "tool_call_id": "two",
+                                                "content": [{"type": "text", "text": b"other result"}]})
+                with self.assertRaises(InputError) as refused:
+                    tf.prepare_request(two_results, protocol="openai_chat", counter=counter)
+                self.assertEqual(refused.exception.code, "not_json")
+            self.assertEqual(len(receipts), 3)
+            self.assertFalse(counted)
+            self.assertEqual(set(Path(root).rglob("*")), before)
+
     def test_opaque_scalar_tool_text_keeps_the_request_without_count_or_storage(self):
         def chat(text, call_id="one"):
             return {"model": "gpt-4o", "messages": [

@@ -95,11 +95,11 @@ test('non-JSON Chat tool text is kept without counting or writes', async () => {
     await assert.rejects(tf.prepareRequest({ model: opaque, messages: [] }, options), { code: 'not_json' });
     const orphan = { ...body, messages: [{ ...body.messages[1], tool_call_id: 'unmatched' }] };
     await assert.rejects(tf.prepareRequest(orphan, options), { code: 'not_json' });
-    const two = { ...body, messages: [body.messages[0], { ...body.messages[1], content: [
+    const mixedInvalid = { ...body, messages: [body.messages[0], { ...body.messages[1], content: [
       { type: 'text', text: NaN },
-      { type: 'text', text: opaque },
+      { type: 'text', text: { nested: opaque } },
     ] }] };
-    await assert.rejects(tf.prepareRequest(two, options), { code: 'not_json' });
+    await assert.rejects(tf.prepareRequest(mixedInvalid, options), { code: 'not_json' });
   } finally { tf.close(); rmSync(dataDir, { recursive: true, force: true }); }
 });
 
@@ -205,6 +205,74 @@ test('non-JSON Responses tool text requires a complete local mixed batch', async
     assert.deepEqual(counted, []);
     assert.deepEqual(readdirSync(dataDir, { recursive: true }), before);
   } finally { tf.close(); rmSync(dataDir, { recursive: true, force: true }); }
+});
+
+test('multiple opaque slots are bounded to one tool result', async () => {
+  const body = (protocol, values) => {
+    const kind = protocol === 'openai_responses' ? 'input_text' : 'text';
+    const parts = ['{"kept":true}', null, ...values].map(text => ({ type: kind, text }));
+    if (protocol === 'openai_responses') return { model: 'gpt-4o', input: [
+      { type: 'function_call', call_id: 'one', name: 'lookup', arguments: '{}' },
+      { type: 'custom_tool_call', call_id: 'two', name: 'lookup', input: 'grammar' },
+      { type: 'function_call_output', call_id: 'one', output: 'ordinary' },
+      { type: 'custom_tool_call_output', call_id: 'two', output: parts },
+    ] };
+    if (protocol === 'anthropic_messages') return { model: 'claude-sonnet-4-6', max_tokens: 256, messages: [
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'one', name: 'lookup', input: {} }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'one', content: parts }] },
+    ] };
+    return { model: 'gpt-4o', messages: [
+      { role: 'assistant', tool_calls: [{ id: 'one', type: 'function', function: { name: 'lookup', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'one', content: parts },
+    ] };
+  };
+  const dataDir = mkdtempSync(join(tmpdir(), 'tokenfold-sdk-opaque-many-'));
+  const tf = new root.Tokenfold({ store: true, dataDir });
+  const wires = [], counted = [], receipts = [];
+  const values = Array.from({ length: 16 }, (_, i) => i % 2 ? 2n ** 63n : NaN);
+  const counter = action => {
+    counted.push(action);
+    throw new Error('opaque request must not be counted');
+  };
+  const proto = native()._SdkClient.prototype;
+  const original = proto.prepareRequestJson;
+  try {
+    proto.prepareRequestJson = function (wire, ...args) {
+      wires.push(JSON.parse(wire));
+      return original.call(this, wire, ...args);
+    };
+    const before = readdirSync(dataDir, { recursive: true });
+    for (const [protocol, prefix] of [['openai_chat', [1]], ['anthropic_messages', [1, 0]], ['openai_responses', [3]]]) {
+      const options = { protocol, counter };
+      const request = body(protocol, values);
+      const decision = await tf.prepareRequest(request, { ...options, onReceipt: receipt => receipts.push(receipt) });
+      assert.equal(decision.output, request);
+      assert.equal(decision.changed, false);
+      assert.equal(decision.reason, 'not_json');
+      assert.deepEqual(decision.receipt.sdk_accounting.output, { tokens: null, basis: 'unavailable' });
+      assert.deepEqual(wires.at(-1).opaque_tool_slots, values.map((_, index) => [...prefix, index + 2]));
+      assert.deepEqual(JSON.parse(wires.at(-1).request), body(protocol, Array(16).fill(null)));
+      await assert.rejects(tf.prepareRequest(request, { ...options, targetTokens: 100, requireTarget: true }),
+        err => err instanceof root.BudgetError && err.code === 'unknown');
+      const wireCount = wires.length;
+      for (const invalid of [body(protocol, [...values, Infinity]), { ...request, metadata: 1n }]) {
+        await assert.rejects(tf.prepareRequest(invalid, options), { code: 'not_json' });
+        assert.equal(wires.length, wireCount);
+      }
+    }
+    const twoResults = body('openai_chat', [NaN]);
+    const first = twoResults.messages[0].tool_calls[0];
+    twoResults.messages[0].tool_calls.push({ ...first, id: 'two' });
+    twoResults.messages.push({ role: 'tool', tool_call_id: 'two', content: [{ type: 'text', text: 1n }] });
+    await assert.rejects(tf.prepareRequest(twoResults, { protocol: 'openai_chat', counter }), { code: 'not_json' });
+    assert.equal(receipts.length, 3);
+    assert.deepEqual(counted, []);
+    assert.deepEqual(readdirSync(dataDir, { recursive: true }), before);
+  } finally {
+    proto.prepareRequestJson = original;
+    tf.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
 });
 
 test('opaque scalar tool text is kept without counting or writes', async () => {
@@ -1002,6 +1070,37 @@ test('direct provider preparation rejects Proxy and subclass hooks before serial
       assert.equal((await tf.prepareRequest(request, options)).output, request);
     });
   } finally { tf.close(); }
+});
+
+test('JSON admission does not run inherited toJSON hooks', async t => {
+  const script = `
+    import assert from 'node:assert/strict';
+    const { json } = await import(process.argv[1]);
+    const array = process.argv[2] === 'array getter';
+    const prototype = array ? Array.prototype : Object.prototype;
+    const saved = Object.getOwnPropertyDescriptor(prototype, 'toJSON');
+    const body = { messages: [] };
+    let calls = 0;
+    let refused;
+    try {
+      const hook = array
+        ? { get() { calls++; return () => null; } }
+        : { value() { calls++; return null; } };
+      Object.defineProperty(prototype, 'toJSON', { ...hook, configurable: true });
+      try { json(body); } catch (error) { refused = error; }
+    } finally {
+      if (saved) Object.defineProperty(prototype, 'toJSON', saved);
+      else delete prototype.toJSON;
+    }
+    assert.equal(calls, 0, 'no inherited serializer code may run');
+    assert.match(refused?.message ?? '', /invalid JSON input/);
+    assert.equal(json({ toJSON: 42, messages: [] }), '{"toJSON":42,"messages":[]}');
+  `;
+  for (const fixture of ['array getter', 'record method']) {
+    await t.test(fixture, () =>
+      execFileSync(process.execPath, ['--input-type=module', '-e', script,
+        new URL('../dist/types.js', import.meta.url).href, fixture]));
+  }
 });
 
 test('typed JSON error reports a position without user keys, values or traps', async () => {

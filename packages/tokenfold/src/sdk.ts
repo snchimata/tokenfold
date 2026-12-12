@@ -239,38 +239,48 @@ function ownValue(value: object, key: string): unknown {
   const descriptor = Object.getOwnPropertyDescriptor(value, key);
   return descriptor?.enumerable && 'value' in descriptor ? descriptor.value : undefined;
 }
-function replaceSlot(value: object, key: string, replacement: unknown): object {
+function replaceSlots(value: object, edits: ReadonlyArray<readonly [string | number, unknown]>): object {
   const descriptors = Object.getOwnPropertyDescriptors(value);
-  descriptors[key] = { ...descriptors[key], value: replacement };
+  for (const [key, replacement] of edits) {
+    descriptors[key] = { ...descriptors[key], value: replacement };
+  }
   return Object.defineProperties(Array.isArray(value) ? [] : Object.create(Object.getPrototypeOf(value)), descriptors);
+}
+function replaceSlot(value: object, key: string, replacement: unknown): object {
+  return replaceSlots(value, [[key, replacement]]);
 }
 function opaqueNumber(value: unknown): boolean {
   return typeof value === 'bigint' || (typeof value === 'number' &&
     (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))));
 }
-function opaqueTextPart(parts: unknown, kind = 'text'): { content: object | null; index: number | null } | undefined {
-  if (!plainArray(parts)) return opaqueNumber(parts) ? { content: null, index: null } : undefined;
+const MAX_OPAQUE_SLOTS = 16;
+function opaqueTextPart(parts: unknown, kind = 'text'): { content: object | null; indices: (number | null)[] } | undefined {
+  if (!plainArray(parts)) return opaqueNumber(parts) ? { content: null, indices: [null] } : undefined;
+  const edits: Array<[number, object]> = [];
   for (let index = 0; index < parts.length; index++) {
     const part = ownValue(parts, String(index));
     if (!plainRecord(part) || ownValue(part, 'type') !== kind) continue;
     if (opaqueNumber(ownValue(part, 'text'))) {
-      return { content: replaceSlot(parts, String(index), replaceSlot(part, 'text', null)), index };
+      if (edits.length === MAX_OPAQUE_SLOTS) return;
+      edits.push([index, replaceSlot(part, 'text', null)]);
     }
   }
+  if (edits.length) return { content: replaceSlots(parts, edits), indices: edits.map(([index]) => index) };
 }
 type OpaquePartPath = [number, number | null] | [number, number, number | null];
-function opaqueToolPart(body: object, protocol: Protocol): { request: string; path: OpaquePartPath } | undefined {
+function opaqueToolPart(body: object, protocol: Protocol): { request: string; paths: OpaquePartPath[] } | undefined {
   if (!plainRecord(body)) return;
   const responses = protocol === 'openai_responses';
   const itemKey = responses ? 'input' : 'messages';
   const contentKey = responses ? 'output' : 'content';
   const items = ownValue(body, itemKey);
   if (!plainArray(items)) return;
-  const shape = (item: object, content: object | null, path: OpaquePartPath) => {
+  const shape = (item: object, content: object | null, index: number, parts: (number | null)[], result?: number) => {
     const turn = replaceSlot(item, contentKey, content);
-    const projected = replaceSlot(body, itemKey, replaceSlot(items, String(path[0]), turn));
-    // Preserve descriptors and validate the rest of the request, including any second opaque value.
-    try { return { request: wire(projected, 'not_json', true), path }; }
+    const projected = replaceSlot(body, itemKey, replaceSlot(items, String(index), turn));
+    const paths = parts.map<OpaquePartPath>(part => result === undefined ? [index, part] : [index, result, part]);
+    // Preserve descriptors and reject opaque values outside the one projected tool result.
+    try { return { request: wire(projected, 'not_json', true), paths }; }
     catch { return; }
   };
   if (responses) {
@@ -280,7 +290,7 @@ function opaqueToolPart(body: object, protocol: Protocol): { request: string; pa
       const kind = ownValue(item, 'type');
       if (kind !== 'function_call_output' && kind !== 'custom_tool_call_output') continue;
       const part = opaqueTextPart(ownValue(item, 'output'), 'input_text');
-      if (part) return shape(item, part.content, [i, part.index]);
+      if (part) return shape(item, part.content, i, part.indices);
     }
     return;
   }
@@ -292,7 +302,7 @@ function opaqueToolPart(body: object, protocol: Protocol): { request: string; pa
     const content = ownValue(message, 'content');
     if (!anthropic) {
       const part = opaqueTextPart(content);
-      if (part) return shape(message, part.content, [i, part.index]);
+      if (part) return shape(message, part.content, i, part.indices);
       continue;
     }
     if (!plainArray(content)) continue;
@@ -302,7 +312,7 @@ function opaqueToolPart(body: object, protocol: Protocol): { request: string; pa
       const part = opaqueTextPart(ownValue(result, 'content'));
       if (part) {
         return shape(message, replaceSlot(content, String(j), replaceSlot(result, 'content', part.content)),
-          [i, j, part.index]);
+          i, part.indices, j);
       }
     }
   }
@@ -383,18 +393,20 @@ export class Tokenfold {
     const { options: { protocol, ...rest }, hook, counter, signal } = splitOptions(options, this.#onReceipt, this.#counter);
     if (signal) throwIfAborted.call(signal);
     let request: string;
-    let opaque: OpaquePartPath | undefined;
+    let opaque: OpaquePartPath[] | undefined;
     try { request = wire(body); }
     catch (error) {
       if (protocol !== 'openai_chat' && protocol !== 'anthropic_messages' && protocol !== 'openai_responses') throw error;
       const projected = opaqueToolPart(body, protocol);
       if (!projected) throw error;
-      ({ request, path: opaque } = projected);
+      ({ request, paths: opaque } = projected);
     }
+    const single = opaque?.length === 1 ? opaque[0] : undefined;
     const input = JSON.stringify({ request, protocol, options: nativeOptions(rest),
-      opaque_chat_part: protocol === 'openai_chat' ? opaque : undefined,
-      opaque_anthropic_part: protocol === 'anthropic_messages' ? opaque : undefined,
-      opaque_responses_part: protocol === 'openai_responses' ? opaque : undefined });
+      opaque_chat_part: protocol === 'openai_chat' ? single : undefined,
+      opaque_anthropic_part: protocol === 'anthropic_messages' ? single : undefined,
+      opaque_responses_part: protocol === 'openai_responses' ? single : undefined,
+      opaque_tool_slots: opaque && opaque.length > 1 ? opaque : undefined });
     const fields = await this.#prepare('prepareRequestJson', input, hook, opaque ? null : counter, signal);
     const output = !opaque && fields.changed ? reuse(body, JSON.parse(fields.output)) as B : body;
     return decision({ ...fields, output });

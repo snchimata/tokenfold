@@ -3353,6 +3353,124 @@ fn opaque_anthropic_tool_text_requires_a_linked_result_prefix() {
 }
 
 #[test]
+fn opaque_tool_slots_are_unique_bounded_and_linked_to_one_result() {
+    for (protocol, root, singular, path, field, kind, shape) in [
+        (
+            "openai_chat",
+            vec![1],
+            "opaque_chat_part",
+            "/messages/1",
+            "content",
+            "text",
+            json!({
+                "messages":[
+                    {"role":"assistant","tool_calls":[{"id":"one","function":{"name":"lookup"}}]},
+                    {"role":"tool","tool_call_id":"one"}
+                ]
+            }),
+        ),
+        (
+            "anthropic_messages",
+            vec![1, 0],
+            "opaque_anthropic_part",
+            "/messages/1/content/0",
+            "content",
+            "text",
+            json!({
+                "messages":[
+                    {"role":"assistant","content":[{"type":"tool_use","id":"one","name":"lookup","input":{}}]},
+                    {"role":"user","content":[{"type":"tool_result","tool_use_id":"one"}]}
+                ]
+            }),
+        ),
+        (
+            "openai_responses",
+            vec![3],
+            "opaque_responses_part",
+            "/input/3",
+            "output",
+            "input_text",
+            json!({
+                "input":[
+                    {"type":"function_call","call_id":"one","name":"lookup","arguments":"{}"},
+                    {"type":"custom_tool_call","call_id":"two","name":"lookup","input":"grammar"},
+                    {"type":"function_call_output","call_id":"one","output":"ordinary"},
+                    {"type":"custom_tool_call_output","call_id":"two","status":"completed"}
+                ]
+            }),
+        ),
+    ] {
+        let slot = |part| {
+            let mut path: Vec<_> = root.iter().map(|&index| json!(index)).collect();
+            path.push(part);
+            Value::Array(path)
+        };
+        let request = |count| {
+            let mut body = shape.clone();
+            body.pointer_mut(path).unwrap()[field] =
+                Value::Array(vec![json!({"type":kind,"text":null}); count]);
+            body
+        };
+        let wire = |body: &Value, slots: Value, options| json!({"protocol":protocol,"request":body.to_string(),"opaque_tool_slots":slots,"options":options});
+        let body = request(16);
+        let slots = json!((0..16).map(|part| slot(json!(part))).collect::<Vec<_>>());
+        let decision = native_wire(&wire(&body, slots.clone(), json!({})));
+        assert_eq!(decision["reason"], "not_json", "{protocol}: {decision}");
+        assert_eq!(decision["changed"], false);
+        assert_eq!(decision["output"], "");
+        assert_eq!(
+            decision["receipt"]["sdk_accounting"]["output"],
+            json!({"tokens":null,"basis":"unavailable"})
+        );
+        assert!(decision["receipt"]["retrieval"].is_null());
+        let hard = native_wire(&wire(
+            &body,
+            slots,
+            json!({"target_tokens":100,"require_target":true}),
+        ));
+        assert_eq!(hard["error"]["code"], "unknown", "{protocol}: {hard}");
+        assert!(hard.get("output").is_none());
+
+        let mut string = body.clone();
+        string.pointer_mut(path).unwrap()[field][1]["text"] = json!("ordinary");
+        let mut both = wire(&body, json!([slot(json!(0)), slot(json!(1))]), json!({}));
+        both[singular] = slot(json!(0));
+        let mut mixed_null = both.clone();
+        mixed_null[singular] = Value::Null;
+        for invalid in [
+            both,
+            mixed_null,
+            wire(&body, Value::Null, json!({})),
+            wire(&body, json!([]), json!({})),
+            wire(&body, json!([slot(json!(0)), slot(json!(0))]), json!({})),
+            wire(&body, json!([slot(Value::Null), slot(json!(1))]), json!({})),
+            wire(&body, json!([slot(json!(0)), slot(json!(16))]), json!({})),
+            wire(&string, json!([slot(json!(0)), slot(json!(1))]), json!({})),
+            wire(
+                &request(17),
+                json!((0..17).map(|part| slot(json!(part))).collect::<Vec<_>>()),
+                json!({}),
+            ),
+        ] {
+            let refused = native_wire(&invalid);
+            assert!(refused["error"].is_object(), "{protocol}: {refused}");
+            assert!(refused.get("output").is_none());
+        }
+    }
+
+    let two_results = json!({"messages":[
+        {"role":"assistant","tool_calls":[{"id":"one"},{"id":"two"}]},
+        {"role":"tool","tool_call_id":"one","content":[{"type":"text","text":null}]},
+        {"role":"tool","tool_call_id":"two","content":[{"type":"text","text":null}]}
+    ]});
+    let refused = native_wire(&json!({
+        "protocol":"openai_chat","request":two_results.to_string(),"opaque_tool_slots":[[1,0],[2,0]]
+    }));
+    assert!(refused["error"].is_object(), "{refused}");
+    assert!(refused.get("output").is_none());
+}
+
+#[test]
 fn opaque_scalar_tool_text_requires_a_present_null_slot() {
     let responses = json!({"model":"gpt-4o","previous_response_id":"history","input":[
         {"type":"function_call","call_id":"one","name":"lookup","arguments":"{}"},

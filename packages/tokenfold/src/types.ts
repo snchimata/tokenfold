@@ -78,6 +78,12 @@ export function freeze<T>(value: T): T {
   if (value && typeof value === 'object') { for (const child of Object.values(value)) freeze(child); Object.freeze(value); }
   return value;
 }
+function hasJsonHook(prototype: object): boolean {
+  const descriptor = Object.getOwnPropertyDescriptor(prototype, 'toJSON');
+  return descriptor !== undefined && (Object.hasOwn(descriptor, 'value')
+    ? typeof descriptor.value === 'function'
+    : descriptor.get !== undefined);
+}
 /** Reject JSON coercions before serialization; native code owns source limits and policy. */
 export function json(value: unknown, pathErrors = false): string {
   const active = new Set<object>();
@@ -119,7 +125,13 @@ export function json(value: unknown, pathErrors = false): string {
     if (array && (Object.keys(v).length !== v.length || !Object.keys(v).every((key,i) => key === String(i)))) invalid('sparse JSON array');
     active.delete(v);
   };
-  try { walk(value, 0); return JSON.stringify(value); }
+  try {
+    // JSON.stringify consults inherited toJSON even on a validated plain object.
+    if (Object.getPrototypeOf(Array.prototype) !== Object.prototype ||
+        hasJsonHook(Object.prototype) || hasJsonHook(Array.prototype)) invalid('unsupported JSON serializer hook');
+    walk(value, 0);
+    return JSON.stringify(value);
+  }
   catch (error) {
     if (pathErrors && diagnostic && error === diagnostic) throw diagnostic;
     throw new InvalidInputError('invalid JSON input');

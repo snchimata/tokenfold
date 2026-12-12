@@ -1,7 +1,7 @@
 //! Explicit Responses and GenerateContent selectors. Selection is independent of proxy routing.
 
 use super::{
-    Eligible, ObservationPolicy, RawBlock, is_eligible, opaque_text_slot, protects_file_read,
+    Eligible, ObservationPolicy, RawBlock, is_eligible, opaque_text_slots, protects_file_read,
     result_text_parts, roles::Selection, tool_result_format, wire,
 };
 use crate::{is_responses_tool_output, responses_output_type_for_call};
@@ -9,6 +9,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use tokenfold_core::InputFormat;
 use tokenfold_core::safety::{json_matches_minified_checked, parse_unambiguous_json_checked};
+use tokenfold_core::sdk::OpaqueTextSlots;
 
 struct RawResponses<'a> {
     input: Option<&'a str>,
@@ -215,7 +216,8 @@ pub(super) fn responses_units<'a>(
 
 pub(super) fn linked_opaque_responses_part(
     payload: &[u8],
-    (target, part): (usize, Option<usize>),
+    target: usize,
+    slots: &OpaqueTextSlots,
     expired: &dyn Fn() -> bool,
 ) -> bool {
     let Ok(Some(wire)) = parse_unambiguous_json_checked(payload, expired) else {
@@ -227,7 +229,7 @@ pub(super) fn linked_opaque_responses_part(
     if !items
         .get(target)
         .filter(|item| is_responses_tool_output(item))
-        .is_some_and(|item| opaque_text_slot(item.get("output"), part, "input_text"))
+        .is_some_and(|item| opaque_text_slots(item.get("output"), slots, "input_text"))
     {
         return false;
     }
@@ -264,7 +266,7 @@ pub(super) fn linked_opaque_responses_part(
                 group_valid &= (item["status"].is_null() || item["status"] == "completed")
                     && (item["output"].is_string()
                         || item["output"].is_array()
-                        || (index == target && part.is_none()))
+                        || (index == target && matches!(slots, OpaqueTextSlots::Single(None))))
                     && (call["type"] != "custom_tool_call" || call["input"].is_string());
             }
             Some(None) if server_context => group_valid = false,
