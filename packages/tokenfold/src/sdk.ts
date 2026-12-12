@@ -1,0 +1,621 @@
+import { randomUUID } from 'node:crypto';
+import { channel } from 'node:diagnostics_channel';
+import { addAbortListener } from 'node:events';
+import { lstat, open } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { types as nodeTypes } from 'node:util';
+import { native, type NativeCancellation, type NativeSdkClient } from './native.js';
+import { InvalidInputError } from './errors.js';
+import { freeze, hasOpaqueToolBrand, json, tokenCount, type AccountingScope, type CountBasis, type JsonObject, type JsonValue, type TokenCount } from './types.js';
+
+type Mode = 'optimize' | 'observe' | 'passthrough';
+type Fidelity = 'lossless' | 'reversible' | 'lossy';
+export type Protocol = 'openai_chat' | 'openai_responses' | 'anthropic_messages';
+export const RETRIEVE_TOOL_NAME = 'tokenfold_retrieve';
+export type ReceiptHook = (receipt: JsonObject & { readonly request_id: string }) => void;
+export interface CountInput {
+  readonly payload: string;
+  readonly scope: AccountingScope;
+  readonly purpose: 'original' | 'candidate';
+}
+type CountReply = readonly [number | null, CountBasis];
+export type CounterHook = ((input: CountInput) => CountReply | Promise<CountReply>) & { readonly id?: string };
+type CountAction = { action: 'done' } | (CountInput & { action: 'count'; candidate_id: number });
+interface CountedReply { wire: string; hookErrors: number }
+export interface DoctorCheck {
+  readonly status: 'ok' | 'failed' | 'warning' | 'not_run';
+  readonly reason?: string;
+}
+export interface DoctorReport {
+  readonly native_version: string;
+  readonly platform: { readonly os: string; readonly arch: string };
+  readonly runtime: { readonly name: 'node'; readonly version: string };
+  readonly provider_sdks: Readonly<Partial<Record<'openai' | 'anthropic', string>>>;
+  readonly sdk_off: boolean;
+  readonly checks: Readonly<Record<string, DoctorCheck>>;
+}
+
+async function doctorPackageVersion(name: 'openai' | '@anthropic-ai/sdk'): Promise<string | undefined> {
+  try {
+    // Optional, exported package metadata only; never load provider code or search for manifests.
+    const path = createRequire(import.meta.url).resolve(`${name}/package.json`);
+    const metadata = await lstat(path);
+    if (!metadata.isFile() || metadata.size > 16 * 1024) return;
+    const file = await open(path, 'r');
+    try {
+      const buffer = Buffer.alloc(metadata.size + 1);
+      const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+      if (bytesRead !== metadata.size) return;
+      const document: unknown = JSON.parse(buffer.toString('utf8', 0, bytesRead));
+      if (typeof document !== 'object' || document === null) return;
+      if (Object.getOwnPropertyDescriptor(document, 'name')?.value !== name) return;
+      const version: unknown = Object.getOwnPropertyDescriptor(document, 'version')?.value;
+      return typeof version === 'string' && version.length <= 64 ? version : undefined;
+    } finally { await file.close(); }
+  } catch { return undefined; }
+}
+
+export interface Policy {
+  deadlineMs?: number;
+  /** Reserves output headroom in direct prepareRequest calls only. */
+  reserveOutputTokens?: number;
+  keepRatio?: number;
+  frozenPrefixMessages?: number;
+  /** Keeps tool results in the newest user-led turns lossless. Defaults to zero. */
+  protectRecentTurns?: number;
+  /** Additional matched tool names whose result batches stay unchanged. */
+  excludeTools?: readonly string[];
+  /** Protect matched code and ambiguous file reads from pruning. Defaults to true. */
+  protectReads?: boolean;
+  /** Only changes eligible earlier user text in prepareRequest. */
+  compressUserMessages?: boolean;
+  /** Only changes eligible system text in prepareRequest. */
+  compressSystem?: boolean;
+  minUnitTokens?: number;
+  minLossyTokens?: number;
+  minItems?: number;
+  shellLossyMinChars?: number;
+}
+export type FormatHint = 'auto' | 'text' | 'json' | 'json_messages' | 'search' | 'build_log' |
+  'diff' | 'html' | 'table' | 'config' | 'prose' | 'git_status' | 'binary' |
+  `code:${'rust' | 'python' | 'javascript' | 'typescript' | 'shell' | 'go' | 'c' | 'cpp' | 'java' | 'csharp' | 'unknown'}`;
+export interface PrepareOptions {
+  mode?: Mode;
+  fidelity?: Fidelity;
+  allowUnrecoverable?: boolean;
+  representation?: 'json' | 'folded';
+  targetTokens?: number;
+  requireTarget?: boolean;
+  compressors?: readonly string[];
+  disable?: readonly string[];
+  preservePatterns?: readonly string[];
+  model?: string | null;
+  policy?: Policy;
+  format?: FormatHint;
+  query?: string | null;
+  onReceipt?: ReceiptHook | null;
+  counter?: CounterHook | null;
+  signal?: AbortSignal;
+}
+export interface RequestOptions extends Omit<PrepareOptions, 'format' | 'query'> { protocol: Protocol }
+export interface RestoreOptions {
+  query?: string | null;
+  /** Expand line-block references in a complete serialized provider request. */
+  protocol?: Protocol;
+}
+export interface ClientOptions extends Omit<PrepareOptions, 'signal'> {
+  store?: boolean;
+  namespace?: string;
+  dataDir?: string;
+}
+export interface Decision<T> {
+  readonly output: T;
+  readonly kind: string;
+  readonly mode: Mode;
+  readonly fidelity: Fidelity;
+  readonly changed: boolean;
+  readonly reason: string | null;
+  readonly tokens_before: number | null;
+  readonly tokens_after: number | null;
+  readonly saved: number | null;
+  readonly would_save: number | null;
+  readonly exact: boolean;
+  readonly budget_status: 'met' | 'unmet' | 'unknown' | null;
+  readonly receipt: JsonObject;
+}
+export interface Stats {
+  readonly calls: number;
+  readonly changed: number;
+  readonly tokens_before: number;
+  readonly tokens_after: number;
+  readonly saved: number;
+  readonly would_save: number;
+  readonly exact_calls: number;
+  readonly by_kind: Readonly<Record<string, number>>;
+  readonly by_tool: Readonly<Record<string, number>>;
+  readonly skips: Readonly<Record<string, number>>;
+  readonly retrieval: Readonly<{ hit: number; miss: number; expired: number }>;
+  readonly hook_errors: number;
+  readonly unwrapped_calls: number;
+}
+
+export class TokenfoldError extends Error {
+  constructor(readonly code: string, message: string, readonly retryable = false,
+              readonly receipt?: JsonObject) {
+    super(message);
+    this.name = new.target.name;
+  }
+}
+export class InputError extends TokenfoldError {}
+export class RefusedError extends TokenfoldError {}
+export class BudgetError extends TokenfoldError {}
+export class UnavailableError extends TokenfoldError {}
+export class MissingError extends TokenfoldError {}
+const errors = new Map([
+  ['input_error', InputError], ['refused_error', RefusedError], ['budget_error', BudgetError],
+  ['unavailable_error', UnavailableError], ['missing_error', MissingError],
+]);
+const signalAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted')!.get!;
+const signalReason = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'reason')!.get!;
+const throwIfAborted = AbortSignal.prototype.throwIfAborted;
+const skipDiagnostic = channel('tokenfold:sdk:skip');
+// Match only terminal SDK reason codes, never receipt messages or paths.
+const diagnosticSkips = new Set([
+  'already_compact', 'analysis_intent', 'candidate_reverted', 'count_unavailable',
+  'counter_growth', 'counter_unverified', 'deadline', 'env_off', 'invalid_json',
+  'model_limits_unknown', 'no_eligible_result', 'no_retrieve_tool', 'no_supported_units',
+  'no_verified_savings', 'not_json', 'output_reserve_exhausted', 'passthrough',
+  'protected_rows', 'recent_turn', 'restore_limit', 'retrieval_probe_unavailable',
+  'retrieval_replay', 'retrieve_loop_guard', 'retrieve_tool_overhead', 'secret_detected',
+  'store_unavailable', 'stored_original', 'target_already_met', 'unchanged', 'unit_rejected',
+  'unsafe_number', 'unsupported_protocol', 'workflow_tag',
+]);
+
+function publishPreparationSkips(fields: Decision<unknown>): void {
+  if (!skipDiagnostic.hasSubscribers) return;
+  const data = (owner: unknown, key: string): unknown => {
+    if (!owner || typeof owner !== 'object') return undefined;
+    const descriptor = Object.getOwnPropertyDescriptor(owner, key);
+    return descriptor && Object.hasOwn(descriptor, 'value') ? descriptor.value : undefined;
+  };
+  const reasons = new Set<string>();
+  const collect = (code: unknown) => {
+    if (typeof code === 'string' && diagnosticSkips.has(code)) reasons.add(code);
+  };
+  collect(data(fields, 'reason'));
+  const receipt = data(fields, 'receipt');
+  collect(data(data(receipt, 'bypass'), 'reason'));
+  const units = data(receipt, 'units');
+  if (Array.isArray(units)) for (const unit of units) collect(data(unit, 'skip_reason'));
+  for (const code of reasons) skipDiagnostic.publish(Object.freeze({ reason: code }));
+}
+
+interface ErrorData {
+  code: string;
+  class: string;
+  message: string;
+  retryable: boolean;
+  receipt?: JsonObject;
+}
+function reply<T>(source: string, notify?: (receipt: JsonObject) => JsonObject, signal?: AbortSignal): T {
+  const value = JSON.parse(source) as T | { error: ErrorData };
+  if (typeof value === 'object' && value !== null && 'error' in value) {
+    const error = value.error as ErrorData;
+    if (error.code === 'cancelled' && signal) throwIfAborted.call(signal);
+    const ErrorType = errors.get(error.class) ?? TokenfoldError;
+    const receipt = error.receipt && notify ? notify(error.receipt) : freeze(error.receipt);
+    throw new ErrorType(error.code, error.message, error.retryable, receipt);
+  }
+  return value as T;
+}
+function wire(value: unknown, code = 'not_json', pathErrors = false): string {
+  try { return json(value, pathErrors); }
+  catch (error) {
+    if (pathErrors && error instanceof InvalidInputError) throw new InputError(code, error.message);
+    throw new InputError(code, code === 'not_json' ? 'invalid JSON input' : 'invalid SDK options');
+  }
+}
+function optionObject(value: unknown): Record<string, unknown> {
+  const snapshot: unknown = JSON.parse(wire(value, 'bad_option'));
+  if (snapshot === null || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+    throw new InputError('bad_option', 'invalid SDK options');
+  }
+  return snapshot as Record<string, unknown>;
+}
+function splitOptions(value: PrepareOptions, inherited: ReceiptHook | null = null,
+                      inheritedCounter: CounterHook | null = null, allowSignal = true) {
+  if (nodeTypes.isProxy(value)) throw new InputError('bad_option', 'invalid SDK options');
+  const hookSlot = value && Object.getOwnPropertyDescriptor(value, 'onReceipt');
+  const signalSlot = value && Object.getOwnPropertyDescriptor(value, 'signal');
+  const counterSlot = value && Object.getOwnPropertyDescriptor(value, 'counter');
+  if (!hookSlot && !signalSlot && !counterSlot) {
+    return { options: optionObject(value), hook: inherited, counter: inheritedCounter, signal: undefined };
+  }
+  if (hookSlot && (!hookSlot.enumerable || !('value' in hookSlot) ||
+      (hookSlot.value !== null && typeof hookSlot.value !== 'function'))) {
+    throw new InputError('bad_option', 'onReceipt must be a callable or null');
+  }
+  if (counterSlot && (!counterSlot.enumerable || !('value' in counterSlot) ||
+      (counterSlot.value !== null && typeof counterSlot.value !== 'function'))) {
+    throw new InputError('bad_option', 'counter must be a callable or null');
+  }
+  const signal = signalSlot?.value as AbortSignal | undefined;
+  if (signalSlot) {
+    try {
+      if (!allowSignal || !signalSlot.enumerable || !('value' in signalSlot) || nodeTypes.isProxy(signal)) throw Error();
+      if (signal !== undefined) signalAborted.call(signal); // Reject forged prototypes without running getters.
+    } catch { throw new InputError('bad_option', 'signal must be a call-level AbortSignal'); }
+  }
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  delete descriptors.onReceipt;
+  delete descriptors.signal;
+  delete descriptors.counter;
+  const options = optionObject(Object.create(Object.getPrototypeOf(value), descriptors));
+  const hook = hookSlot ? hookSlot.value as ReceiptHook | null : inherited;
+  const counter = counterSlot ? counterSlot.value as CounterHook | null : inheritedCounter;
+  return { options, hook, counter, signal };
+}
+
+function counterIdentity(counter: CounterHook): string {
+  try {
+    const id = counter.id ?? (counter.name || 'anonymous');
+    if (typeof id === 'string' && id.isWellFormed()) return id;
+  } catch { /* Hook properties are user code. */ }
+  throw new InputError('bad_option', 'invalid counter id');
+}
+function rename(options: Record<string, unknown>, names: Record<string, string>) {
+  return Object.fromEntries(Object.entries(options).map(([key, value]) => {
+    if (Object.hasOwn(names, key)) {
+      const next = names[key]!;
+      if (Object.hasOwn(options, next)) throw new InputError('bad_option', 'duplicate SDK option');
+      return [next, value];
+    }
+    return [key, value];
+  }));
+}
+function nativeOptions(options: Record<string, unknown>) {
+  if (Object.hasOwn(options, 'policy')) {
+    options.policy = rename(optionObject(options.policy), {
+      deadlineMs: 'deadline_ms', keepRatio: 'keep_ratio', frozenPrefixMessages: 'frozen_prefix_messages',
+      excludeTools: 'exclude_tools', protectReads: 'protect_reads',
+      protectRecentTurns: 'protect_recent_turns',
+      reserveOutputTokens: 'reserve_output_tokens',
+      compressUserMessages: 'compress_user_messages', compressSystem: 'compress_system',
+      minUnitTokens: 'min_unit_tokens', minLossyTokens: 'min_lossy_tokens', minItems: 'min_items',
+      shellLossyMinChars: 'shell_lossy_min_chars',
+    });
+  }
+  return rename(options, {
+    targetTokens: 'target_tokens', requireTarget: 'require_target', preservePatterns: 'preserve_patterns',
+    allowUnrecoverable: 'allow_unrecoverable',
+  });
+}
+
+function plainRecord(value: unknown): value is object {
+  if (!value || typeof value !== 'object' || nodeTypes.isProxy(value) || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+function plainArray(value: unknown): value is unknown[] {
+  if (nodeTypes.isProxy(value) || !Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype) return false;
+  // Bound the scan by actual own properties, not a sparse array's declared length.
+  const keys = Object.keys(value);
+  return keys.length === value.length && keys.every((key, index) => key === String(index));
+}
+function ownValue(value: object, key: string): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(value, key);
+  return descriptor?.enumerable && 'value' in descriptor ? descriptor.value : undefined;
+}
+function replaceSlots(value: object, edits: ReadonlyArray<readonly [string | number, unknown]>): object {
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  for (const [key, replacement] of edits) {
+    descriptors[key] = { ...descriptors[key], value: replacement };
+  }
+  return Object.defineProperties(Array.isArray(value) ? [] : Object.create(Object.getPrototypeOf(value)), descriptors);
+}
+function replaceSlot(value: object, key: string, replacement: unknown): object {
+  return replaceSlots(value, [[key, replacement]]);
+}
+function opaqueToolValue(value: unknown): boolean {
+  if (typeof value === 'bigint' || (typeof value === 'number' &&
+      (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))))) return true;
+  // These brands do not use properties, prototypes, or coercion on the opaque leaf.
+  return value !== null && typeof value === 'object' && !nodeTypes.isProxy(value) && hasOpaqueToolBrand(value);
+}
+const MAX_OPAQUE_SLOTS = 16;
+function opaqueTextPart(parts: unknown, remaining: number, kind = 'text'): { content: object | null; indices: (number | null)[] } | undefined {
+  const overCap = () => new InputError('not_json', 'too many opaque tool text slots');
+  if (!plainArray(parts)) {
+    if (!opaqueToolValue(parts)) return;
+    if (remaining === 0) throw overCap();
+    return { content: null, indices: [null] };
+  }
+  const edits: Array<[number, object]> = [];
+  for (let index = 0; index < parts.length; index++) {
+    const part = ownValue(parts, String(index));
+    if (!plainRecord(part) || ownValue(part, 'type') !== kind) continue;
+    if (opaqueToolValue(ownValue(part, 'text'))) {
+      if (edits.length === remaining) throw overCap();
+      edits.push([index, replaceSlot(part, 'text', null)]);
+    }
+  }
+  if (edits.length) return { content: replaceSlots(parts, edits), indices: edits.map(([index]) => index) };
+}
+type OpaquePartPath = [number, number | null] | [number, number, number | null];
+function opaqueToolPart(body: object, protocol: Protocol): { request: string; paths: OpaquePartPath[] } | undefined {
+  if (!plainRecord(body)) return;
+  const responses = protocol === 'openai_responses';
+  const itemKey = responses ? 'input' : 'messages';
+  const contentKey = responses ? 'output' : 'content';
+  const items = ownValue(body, itemKey);
+  if (!plainArray(items)) return;
+  const paths: OpaquePartPath[] = [];
+  const itemEdits: Array<[number, object]> = [];
+  const claim = (index: number, indices: (number | null)[], result?: number) => {
+    for (const part of indices) paths.push(result === undefined ? [index, part] : [index, result, part]);
+  };
+  if (responses) {
+    for (let i = 0; i < items.length; i++) {
+      const item = ownValue(items, String(i));
+      if (!plainRecord(item)) continue;
+      const kind = ownValue(item, 'type');
+      if (kind !== 'function_call_output' && kind !== 'custom_tool_call_output') continue;
+      const part = opaqueTextPart(ownValue(item, 'output'), MAX_OPAQUE_SLOTS - paths.length, 'input_text');
+      if (part) {
+        claim(i, part.indices);
+        itemEdits.push([i, replaceSlot(item, contentKey, part.content)]);
+      }
+    }
+  } else {
+    const anthropic = protocol === 'anthropic_messages';
+    const role = anthropic ? 'user' : 'tool';
+    for (let i = 0; i < items.length; i++) {
+      const message = ownValue(items, String(i));
+      if (!plainRecord(message) || ownValue(message, 'role') !== role) continue;
+      const content = ownValue(message, 'content');
+      if (!anthropic) {
+        const part = opaqueTextPart(content, MAX_OPAQUE_SLOTS - paths.length);
+        if (part) {
+          claim(i, part.indices);
+          itemEdits.push([i, replaceSlot(message, contentKey, part.content)]);
+        }
+        continue;
+      }
+      if (!plainArray(content)) continue;
+      const results: Array<[number, object]> = [];
+      for (let j = 0; j < content.length; j++) {
+        const result = ownValue(content, String(j));
+        if (!plainRecord(result) || ownValue(result, 'type') !== 'tool_result') continue;
+        const part = opaqueTextPart(ownValue(result, 'content'), MAX_OPAQUE_SLOTS - paths.length);
+        if (part) {
+          claim(i, part.indices, j);
+          results.push([j, replaceSlot(result, 'content', part.content)]);
+        }
+      }
+      if (results.length) itemEdits.push([i, replaceSlot(message, contentKey, replaceSlots(content, results))]);
+    }
+  }
+  if (!paths.length) return;
+  const projected = replaceSlot(body, itemKey, replaceSlots(items, itemEdits));
+  // Preserve descriptors and reject any unsupported value outside the declared tool text slots.
+  try { return { request: wire(projected, 'not_json', true), paths }; }
+  catch { return; }
+}
+
+function reuse(original: unknown, output: unknown): unknown {
+  if (Object.is(original, output) || (output === 0 && Object.is(original, -0))) return original;
+  if (!original || !output || typeof original !== 'object' || typeof output !== 'object' ||
+      Array.isArray(original) !== Array.isArray(output)) return output;
+  const result = output as Record<string, unknown>;
+  const keys = Object.keys(result);
+  let same = keys.length === Object.keys(original).length;
+  for (const key of keys) {
+    const slot = Object.getOwnPropertyDescriptor(original, key);
+    if (!slot || !('value' in slot)) { same = false; continue; }
+    result[key] = reuse(slot.value, result[key]);
+    same &&= Object.is(result[key], slot.value);
+  }
+  if (same) return original;
+  if (Object.getPrototypeOf(original) === null) Object.setPrototypeOf(result, null);
+  return result;
+}
+
+function decision<T>(fields: Decision<T>): Decision<T> {
+  if (!Object.isFrozen(fields.receipt)) freeze(fields.receipt);
+  Object.defineProperty(fields, 'toString', { value: () => {
+    const { changed, exact, fidelity, kind, reason, tokens_before: before, tokens_after: after } = fields;
+    const count = before === null || after === null ? 'unknown local token count' :
+      `${changed ? `${before} -> ${after}` : after} local tokens (${exact ? 'exact' : 'estimated'})`;
+    return `${kind}: ${count}, ${changed ? fidelity : `unchanged (${reason ?? 'kept'})`}`;
+  } });
+  // Freezing the output graph would also freeze untouched caller-owned objects.
+  Object.freeze(fields);
+  publishPreparationSkips(fields);
+  return fields;
+}
+
+export class Tokenfold {
+  readonly #client: NativeSdkClient;
+  readonly #onReceipt: ReceiptHook | null;
+  readonly #counter: CounterHook | null;
+  #hookErrors = 0;
+
+  /** Opt in to CLI config discovery or load an explicitly named TOML file. */
+  static fromConfig(path: string | null = null, options: ClientOptions = {}): Tokenfold {
+    return new Tokenfold(options, path);
+  }
+
+  constructor(options: ClientOptions = {}, configPath?: string | null) {
+    if (configPath !== undefined && configPath !== null &&
+        (typeof configPath !== 'string' || !configPath || !configPath.isWellFormed())) {
+      throw new InputError('bad_option', 'invalid SDK config path');
+    }
+    const { options: { store = false, namespace, dataDir, ...defaults }, hook, counter } = splitOptions(options, null, null, false);
+    this.#onReceipt = hook;
+    this.#counter = counter;
+    const config = JSON.stringify({ store, namespace, data_dir: dataDir, config_path: configPath,
+      defaults: nativeOptions(defaults) });
+    const Client = native()._SdkClient;
+    try { this.#client = new Client(config); }
+    catch (err) {
+      // The native constructor returns a code, not prose.
+      if (err instanceof Error && err.message === 'needs_store') {
+        throw new UnavailableError('needs_store', 'this operation needs a store');
+      }
+      throw new InputError('bad_option', 'invalid SDK client options');
+    }
+  }
+
+  async prepare(value: JsonValue, options: PrepareOptions = {}): Promise<Decision<string>> {
+    const { options: settings, hook, counter, signal } = splitOptions(options, this.#onReceipt, this.#counter);
+    if (signal) throwIfAborted.call(signal);
+    const source = wire(value, 'not_json', true);
+    const input = typeof value === 'string' ? `{"kind":"text","text":${source}}` : `{"kind":"json","value":${source}}`;
+    const opts = JSON.stringify(nativeOptions(settings));
+    return decision(await this.#prepare('prepareJson', `{"input":${input},"options":${opts}}`, hook, counter, signal));
+  }
+
+  async prepareRequest<B extends object>(body: B, options: RequestOptions): Promise<Decision<B>> {
+    const { options: { protocol, ...rest }, hook, counter, signal } = splitOptions(options, this.#onReceipt, this.#counter);
+    if (signal) throwIfAborted.call(signal);
+    let request: string;
+    let opaque: OpaquePartPath[] | undefined;
+    try { request = wire(body); }
+    catch (error) {
+      if (protocol !== 'openai_chat' && protocol !== 'anthropic_messages' && protocol !== 'openai_responses') throw error;
+      const projected = opaqueToolPart(body, protocol);
+      if (!projected) throw error;
+      ({ request, paths: opaque } = projected);
+    }
+    const single = opaque?.length === 1 ? opaque[0] : undefined;
+    const input = JSON.stringify({ request, protocol, options: nativeOptions(rest),
+      opaque_chat_part: protocol === 'openai_chat' ? single : undefined,
+      opaque_anthropic_part: protocol === 'anthropic_messages' ? single : undefined,
+      opaque_responses_part: protocol === 'openai_responses' ? single : undefined,
+      opaque_tool_slots: opaque && opaque.length > 1 ? opaque : undefined });
+    const fields = await this.#prepare('prepareRequestJson', input, hook, opaque ? null : counter, signal);
+    const output = !opaque && fields.changed ? reuse(body, JSON.parse(fields.output)) as B : body;
+    return decision({ ...fields, output });
+  }
+
+  async #prepare(method: 'prepareJson' | 'prepareRequestJson', wire: string, hook: ReceiptHook | null,
+                 counter: CounterHook | null, signal?: AbortSignal): Promise<Decision<string>> {
+    const run = (cancel?: NativeCancellation) => counter
+      ? this.#countedPrepare(wire, method === 'prepareRequestJson', counter, cancel, signal)
+      : this.#client[method](wire, cancel);
+    const complete = (result: string | CountedReply) => {
+      if (typeof result === 'string') return this.#completedReply(result, hook, signal);
+      this.#hookErrors += result.hookErrors;
+      return this.#completedReply(result.wire, hook, signal);
+    };
+    if (!signal) return complete(await run());
+    throwIfAborted.call(signal);
+    const cancel = new (native().NativeCancellation)();
+    const stopped = Promise.withResolvers<never>();
+    const subscription = addAbortListener(signal, () => {
+      if (cancel.cancelPreparation()) stopped.reject(signalReason.call(signal));
+    });
+    try {
+      // Only native can say that cancellation won before an irreversible publication.
+      const result = await Promise.race([run(cancel), stopped.promise]);
+      return complete(result);
+    } finally { subscription[Symbol.dispose](); }
+  }
+
+  async #countedPrepare(wire: string, request: boolean, counter: CounterHook, cancel?: NativeCancellation,
+                        signal?: AbortSignal): Promise<CountedReply> {
+    const counter_id = counterIdentity(counter);
+    if (signal) throwIfAborted.call(signal);
+    const session = await this.#client.beginPrepare(wire, counter_id, request).catch(() => {
+      throw new InputError('bad_option', 'invalid counter id');
+    });
+    if (signal) throwIfAborted.call(signal);
+    let action = JSON.parse(await session.action()) as CountAction;
+    let hookErrors = 0;
+    while (action.action === 'count') {
+      if (signal) throwIfAborted.call(signal);
+      let count: TokenCount;
+      try {
+        if (counterIdentity(counter) !== counter_id) throw Error();
+        if (signal) throwIfAborted.call(signal);
+        const raw = await counter(Object.freeze({ payload: action.payload, scope: action.scope, purpose: action.purpose }));
+        if (signal) throwIfAborted.call(signal);
+        if (!Array.isArray(raw) || nodeTypes.isProxy(raw) || raw.length !== 2 || counterIdentity(counter) !== counter_id) {
+          throw Error();
+        }
+        count = tokenCount({ tokens: raw[0], basis: raw[1] });
+      } catch {
+        if (signal) throwIfAborted.call(signal);
+        hookErrors++;
+        count = { tokens: null, basis: 'unavailable' };
+      }
+      if (signal) throwIfAborted.call(signal);
+      action = JSON.parse(await session.step(JSON.stringify({ candidate_id: action.candidate_id, counter_id, ...count }))) as CountAction;
+    }
+    if (signal) throwIfAborted.call(signal);
+    return { wire: await session.finish(cancel), hookErrors };
+  }
+
+  #completedReply(wire: string, hook: ReceiptHook | null, signal?: AbortSignal): Decision<string> {
+    if (!hook) return reply<Decision<string>>(wire, undefined, signal);
+    const notify = (receipt: JsonObject) => {
+      let snapshot = receipt;
+      const failed = () => { this.#hookErrors++; };
+      try {
+        const request_id = typeof receipt.request_id === 'string' && receipt.request_id || randomUUID();
+        const correlated = freeze({ ...receipt, request_id });
+        snapshot = correlated;
+        const result = hook(correlated) as unknown;
+        if (nodeTypes.isPromise(result)) Promise.prototype.then.call(result, undefined, failed);
+      } catch { failed(); }
+      return snapshot;
+    };
+    const result = reply<Decision<string>>(wire, notify, signal);
+    return { ...result, receipt: notify(result.receipt) };
+  }
+
+  async restore(textOrRef: string, options: RestoreOptions = {}): Promise<string> {
+    const params = optionObject(options);
+    if (Object.keys(params).some(key => key !== 'query' && key !== 'protocol')) {
+      throw new InputError('bad_option', 'invalid restore options');
+    }
+    const result = await this.#client.restoreJson(wire({ text: textOrRef, ...params }));
+    return reply<{ output: string }>(result).output;
+  }
+
+  retrieveTool(protocol: Protocol): JsonObject { return retrieveTool(protocol); }
+
+  stats(): Stats {
+    return freeze({ ...reply<Stats>(this.#client.statsJson()), hook_errors: this.#hookErrors, unwrapped_calls: 0 });
+  }
+  async doctor(): Promise<DoctorReport> {
+    const [openai, anthropic] = await Promise.all([
+      doctorPackageVersion('openai'), doctorPackageVersion('@anthropic-ai/sdk'),
+    ]);
+    const provider_sdks = { ...(openai === undefined ? {} : { openai }),
+      ...(anthropic === undefined ? {} : { anthropic }) };
+    const facts = wire({ runtime: { name: 'node', version: process.versions.node }, provider_sdks }, 'bad_option');
+    return freeze(JSON.parse(await this.#client.doctorJson(facts)) as DoctorReport);
+  }
+  close(): void { this.#client.close(); }
+}
+
+let defaultClient: Tokenfold | undefined;
+function root(): Tokenfold { return defaultClient ??= new Tokenfold(); }
+
+export async function prepare(value: JsonValue, options?: PrepareOptions): Promise<Decision<string>> {
+  return root().prepare(value, options);
+}
+export async function prepareRequest<B extends object>(body: B, options: RequestOptions): Promise<Decision<B>> {
+  return root().prepareRequest(body, options);
+}
+export async function restore(textOrRef: string, options?: RestoreOptions): Promise<string> {
+  return root().restore(textOrRef, options);
+}
+export function retrieveTool(protocol: Protocol): JsonObject {
+  const tool = typeof protocol === 'string' ? native()._sdkRetrieveToolJson(protocol) : null;
+  if (tool == null) throw new InputError('bad_option', 'unsupported retrieval tool protocol');
+  return JSON.parse(tool) as JsonObject;
+}
+export function stats(): Stats { return root().stats(); }
+export async function doctor(): Promise<DoctorReport> { return root().doctor(); }

@@ -1,0 +1,103 @@
+{
+  "agent": "Codex CLI 0.147.0",
+  "route": "/v1/responses",
+  "history_key": "input",
+  "envelope": {
+    "model": "gpt-5.2-codex",
+    "instructions": "Synthetic replay fixture. Keep tool results readable."
+  },
+  "appended": [
+    [
+      {
+        "type": "message",
+        "id": "msg_01a2576a-5e20-7df2-91d5-40a7e42c0620",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Call the fixture queue tool twice, first for alpha and then for bravo; then say Fixture complete."
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "type": "tool_search_call",
+        "id": "ts_fixture",
+        "call_id": "call_fixture_search",
+        "status": "completed",
+        "execution": "client",
+        "arguments": {
+          "query": "fixture queue synthetic",
+          "limit": 1
+        }
+      },
+      {
+        "type": "tool_search_output",
+        "id": "fixture_recorded_0",
+        "call_id": "call_fixture_search",
+        "status": "completed",
+        "execution": "client",
+        "tools": [
+          {
+            "type": "namespace",
+            "name": "mcp__fixture",
+            "description": "Tools in the mcp__fixture namespace.",
+            "tools": [
+              {
+                "type": "function",
+                "name": "queue",
+                "description": "Return the synthetic fixture queue.",
+                "strict": false,
+                "defer_loading": true,
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "name"
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "type": "function_call",
+        "id": "fc_1",
+        "name": "queue",
+        "namespace": "mcp__fixture",
+        "arguments": "{\"name\": \"alpha\"}",
+        "call_id": "call_fixture_queue_000000000000000000000001"
+      },
+      {
+        "type": "function_call_output",
+        "id": "fixture_recorded_1",
+        "call_id": "call_fixture_queue_000000000000000000000001",
+        "output": "Wall time: 0.0006 seconds\nOutput:\n[{\"type\":\"text\",\"text\":\"{\\n  \\\"name\\\": \\\"alpha\\\",\\n  \\\"jobs\\\": [\\n    {\\n      \\\"id\\\": 0,\\n      \\\"worker\\\": \\\"fixture\\\",\\n      \\\"ready\\\": true,\\n      \\\"tags\\\": [\\n        \\\"local\\\",\\n        \\\"synthetic\\\"\\n      ]\\n    },\\n    {\\n      \\\"id\\\": 1,\\n      \\\"worker\\\": \\\"fixture\\\",\\n      \\\"ready\\\": true,\\n      \\\"tags\\\": [\\n        \\\"local\\\",\\n        \\\"synthetic\\\"\\n      ]\\n    },\\n    {\\n      \\\"id\\\": 2,\\n      \\\"worker\\\": \\\"fixture\\\",\\n      \\\"ready\\\": true,\\n      \\\"tags\\\": [\\n        \\\"local\\\",\\n        \\\"synthetic\\\"\\n      ]\\n    },\\n    {\\n      \\\"id\\\": 3,\\n      \\\"worker\\\": \\\"fixture\\\",\\n      \\\"ready\\\": true,\\n      \\\"tags\\\": [\\n        \\\"local\\\",\\n        \\\"synthetic\\\"\\n      ]\\n    },\\n    {\\n      \\\"id\\\": 4,\\n      \\\"worker\\\": \\\"fixture\\\",\\n      \\\"ready\\\": true,\\n      \\\"tags\\\": [\\n        \\\"local\\\",\\n        \\\"synthetic\\\"\\n      ]\\n    },\\n    {\\n      \\\"id\\\": 5,\\n      \\\"worker\\\": \\\"fixture\\\",\\n      \\\"ready\\\": true,\\n      \\\"tags\\\": [\\n        \\\"local\\\",\\n        \\\"synthetic\\\"\\n      ]\\n    },\\n    {\\n      \\\"id\\\": 6,\\n      \\\"worker\\\": \\\"fixture\\\",\\n      \\\"ready\\\": true,\\n      \\\"tags\\\": [\\n        \\\"local\\\",\\n        \\\"synthetic\\\"\\n      ]\\n    },\\n    {\\n      \\\"id\\\": 7,\\n      \\\"worker\\\": \\\"fixture\\\",\\n      \\\"ready\\\": true,\\n      \\\"tags\\\": [\\n        \\\"local\\\",\\n        \\\"synthetic\\\"\\n      ]\\n    },\\n    {\\n      \\\"id\\\": 8,\\n      \\\"worker\\\": \\\"fixture\\\",\\n      \\\"ready\\\": true,\\n      \\\"tags\\\": [\\n        \\\"local\\\",\\n        \\\"synthetic\\\"\\n      ]\\n    },\\n    {\\n      \\\"id\\\": 9,\\n      \\\"worker\\\": \\\"fixture\\\",\\n      \\\"ready\\\": true,\\n      \\\"tags\\\": [\\n        \\\"local\\\",\\n        \\\"synthetic\\\"\\n      ]\\n    },\\n    {\\n      \\\"id\\\": 10,\\n      \\\"worker\\\": \\\"fixture\\\",\\n      \\\"ready\\\": true,\\n      \\\"tags\\\": [\\n        \\\"local\\\",\\n        \\\"synthetic\\\"\\n      ]\\n    },\\n    {\\n      \\\"id\\\": 11,\\n      \\\"worker\\\": \\\"fixture\\\",\\n      \\\"ready\\\": true,\\n      \\\"tags\\\": [\\n        \\\"local\\\",\\n        \\\"synthetic\\\"\\n      ]\\n    }\\n  ]\\n}\"}]"
+      }
+    ],
+    [
+      {
+        "type": "function_call",
+        "id": "fc_2",
+        "name": "queue",
+        "namespace": "mcp__fixture",
+        "arguments": "{\"name\": \"bravo\"}",
+        "call_id": "call_fixture_queue_000000000000000000000002"
+      },
+      {
+        "type": "function_call_output",
+        "id": "fixture_recorded_2",
+        "call_id": "call_fixture_queue_000000000000000000000002",
+        "output": "Wall time: 0.0005 seconds\nOutput:\n[{\"type\":\"text\",\"text\":\"{\\n  \\\"name\\\": \\\"bravo\\\",\\n  \\\"jobs\\\": [\\n    {\\n      \\\"id\\\": 0,\\n      \\\"worker\\\": \\\"fixture\\\",\\n      \\\"ready\\\": true,\\n      \\\"tags\\\": [\\n        \\\"local\\\",\\n        \\\"synthetic\\\"\\n      ]\\n    },\\n    {\\n      \\\"id\\\": 1,\\n      \\\"worker\\\": \\\"fixture\\\",\\n      \\\"ready\\\": true,\\n      \\\"tags\\\": [\\n        \\\"local\\\",\\n        \\\"synthetic\\\"\\n      ]\\n    },\\n    {\\n      \\\"id\\\": 2,\\n      \\\"worker\\\": \\\"fixture\\\",\\n      \\\"ready\\\": true,\\n      \\\"tags\\\": [\\n        \\\"local\\\",\\n        \\\"synthetic\\\"\\n      ]\\n    },\\n    {\\n      \\\"id\\\": 3,\\n      \\\"worker\\\": \\\"fixture\\\",\\n      \\\"ready\\\": true,\\n      \\\"tags\\\": [\\n        \\\"local\\\",\\n        \\\"synthetic\\\"\\n      ]\\n    },\\n    {\\n      \\\"id\\\": 4,\\n      \\\"worker\\\": \\\"fixture\\\",\\n      \\\"ready\\\": true,\\n      \\\"tags\\\": [\\n        \\\"local\\\",\\n        \\\"synthetic\\\"\\n      ]\\n    },\\n    {\\n      \\\"id\\\": 5,\\n      \\\"worker\\\": \\\"fixture\\\",\\n      \\\"ready\\\": true,\\n      \\\"tags\\\": [\\n        \\\"local\\\",\\n        \\\"synthetic\\\"\\n      ]\\n    },\\n    {\\n      \\\"id\\\": 6,\\n      \\\"worker\\\": \\\"fixture\\\",\\n      \\\"ready\\\": true,\\n      \\\"tags\\\": [\\n        \\\"local\\\",\\n        \\\"synthetic\\\"\\n      ]\\n    },\\n    {\\n      \\\"id\\\": 7,\\n      \\\"worker\\\": \\\"fixture\\\",\\n      \\\"ready\\\": true,\\n      \\\"tags\\\": [\\n        \\\"local\\\",\\n        \\\"synthetic\\\"\\n      ]\\n    },\\n    {\\n      \\\"id\\\": 8,\\n      \\\"worker\\\": \\\"fixture\\\",\\n      \\\"ready\\\": true,\\n      \\\"tags\\\": [\\n        \\\"local\\\",\\n        \\\"synthetic\\\"\\n      ]\\n    },\\n    {\\n      \\\"id\\\": 9,\\n      \\\"worker\\\": \\\"fixture\\\",\\n      \\\"ready\\\": true,\\n      \\\"tags\\\": [\\n        \\\"local\\\",\\n        \\\"synthetic\\\"\\n      ]\\n    },\\n    {\\n      \\\"id\\\": 10,\\n      \\\"worker\\\": \\\"fixture\\\",\\n      \\\"ready\\\": true,\\n      \\\"tags\\\": [\\n        \\\"local\\\",\\n        \\\"synthetic\\\"\\n      ]\\n    },\\n    {\\n      \\\"id\\\": 11,\\n      \\\"worker\\\": \\\"fixture\\\",\\n      \\\"ready\\\": true,\\n      \\\"tags\\\": [\\n        \\\"local\\\",\\n        \\\"synthetic\\\"\\n      ]\\n    }\\n  ]\\n}\"}]"
+      }
+    ]
+  ]
+}

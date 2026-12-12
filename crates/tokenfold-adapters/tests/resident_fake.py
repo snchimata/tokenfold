@@ -43,7 +43,10 @@ while True:
         send(id,'ready',dict(phase='admitted'))
         if query=='cold_load': time.sleep(1.2)
         send(id,'ready',dict(phase='loaded'))
-        (root/'active').write_text(query)
+        # Other processes use existence as the readiness signal; publish complete contents.
+        pending=root/'active.pending'
+        pending.write_text(query)
+        pending.replace(root/'active')
         if query=='hold': time.sleep(60)
         if query=='inference_timeout': time.sleep(2)
         pairs=[[g['id'],float('nan') if query=='nan' else 1.25] for g in body['groups']]

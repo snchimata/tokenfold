@@ -1,0 +1,4 @@
+-r python-provider-wrap.requirements.txt
+langchain-core==1.9.2
+langchain-openai==1.8.8
+langchain-anthropic==1.9.0

@@ -89,7 +89,89 @@ jobs:
         with:
           key: ${{ runner.os }}-${{ runner.arch }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - run: cargo test -p tokenfold-cli -p tokenfold-proxy --locked
+      - run: cargo test -p tokenfold-core -p tokenfold-adapters -p tokenfold-cli -p tokenfold-proxy --locked
+      - name: Pinned tokenizer reference
+        run: cargo test -p tokenfold-core --locked --features hf-tokenizer --test model_tokenizers -j 1
+
+  raw-transport-qualification:
+    name: raw-transport-qualification (${{ matrix.os }})
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'raw-transport-qualification')
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify complete 404 and 413 replies on ordinary close
+        id: ordinary_close
+        run: cargo test --locked -j 1 -p tokenfold-proxy --test proxy retrieval_errors_deliver_full_bodies_on_raw_connection_close -- --ignored --exact --nocapture --test-threads=1
+      - name: Verify complete 403 reply on client send-half-close
+        if: ${{ !cancelled() && (steps.ordinary_close.outcome == 'success' || steps.ordinary_close.outcome == 'failure') }}
+        run: cargo test --locked -j 1 -p tokenfold-proxy --test proxy retrieval_refusal_delivers_the_full_body_after_client_half_close -- --ignored --exact --nocapture --test-threads=1
+
+  core-latency-diagnostics:
+    name: core-latency-diagnostics (advisory)
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'core-latency-diagnostics')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: C7 Core deadline diagnostic (3 warm samples per layout)
+        id: deadline_probe
+        shell: bash
+        run: |
+          printf '%s\n' '### Advisory Core latency diagnostics' \
+            'Shared runner: C7 has three warm samples per layout (12 total); C13 has nine warm no-write samples (reported p95 is the sample maximum).' \
+            'Neither probe qualifies population p95, durable publication, or GA.' \
+            '' 'C7 samples exceeding the diagnostic ceiling:' >> "$GITHUB_STEP_SUMMARY"
+          probe="$(cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --deadline-probe)"
+          printf '%s\n' "$probe"
+          if ! jq -es 'length == 1 and (.[0] |
+            .deadline_ms == 25 and .ceiling_ms == 27.5 and
+            (.ceiling_ms as $limit | .cases | type == "array" and
+              (map(.layout) | sort) ==
+                ["large_compact", "large_pretty", "large_pretty_redaction", "small_pretty"] and
+              all(.[]; .samples | type == "array" and length == 3 and
+                all(.[]; (.elapsed_ms | type == "number" and . >= 0) and
+                  (.within_tolerance | type) == "boolean" and
+                  .within_tolerance == (.elapsed_ms <= $limit)))))' <<< "$probe" >/dev/null; then
+            echo '::error::Invalid or incomplete C7 deadline probe report; no timing verdict.'
+            exit 1
+          fi
+          jq -er '.ceiling_ms as $limit | .cases[] |
+            "- \(.layout): \([.samples[] | select(.within_tolerance == false)] | length) of \(.samples | length) above \($limit) ms"' \
+            <<< "$probe" >> "$GITHUB_STEP_SUMMARY"
+          misses="$(jq -er '[.cases[].samples[] | select(.within_tolerance == false)] | length' <<< "$probe")"
+          if (( misses > 0 )); then
+            echo "::warning::C7 had $misses samples above the deadline diagnostic ceiling. See the job summary."
+          fi
+      - name: C13 Core reversible preview (no store writes)
+        if: ${{ !cancelled() && (steps.deadline_probe.outcome == 'success' || steps.deadline_probe.outcome == 'failure') }}
+        run: cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c13-preview
+      - name: C10 exact 2 MB JSON diagnostic (21 warm samples)
+        if: ${{ !cancelled() && (steps.deadline_probe.outcome == 'success' || steps.deadline_probe.outcome == 'failure') }}
+        run: |
+          printf '%s\n' '' 'C10: seed 42, 21 warm samples; exact output and counts, p95 latency, and peak live allocation including input (not RSS).' \
+            'This shared-runner candidate sample does not qualify RC or GA.' >> "$GITHUB_STEP_SUMMARY"
+          cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c10 42
 
   sdk-artifacts:
     uses: ./.github/workflows/sdk-artifacts.yml
@@ -114,6 +196,84 @@ jobs:
             target/release/tokenfold-proxy
           if-no-files-found: error
           retention-days: 1
+
+  named-client-loopback:
+    name: named-client-loopback
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'named-client-loopback')
+    needs: linux-binaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-binaries
+          path: target/release
+      - name: Qualify pinned stock launchers against the same-run candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 022
+          stage=$(mktemp -d "$RUNNER_TEMP/named-client.XXXXXXXX")
+          chmod 0755 "$stage"
+          mkdir -p "$stage/codex" "$stage/tokenfold" "$stage/tests/spikes" "$stage/tests/fixtures/agent-replay"
+          install -m 0755 target/release/{tokenfold,tokenfold-proxy} "$stage/tokenfold/"
+          install -m 0644 tests/spikes/{claude_compaction_loopback,claude_stream_loopback,codex_http_fallback}.py "$stage/tests/spikes/"
+          install -m 0644 tests/fixtures/agent-replay/claude-compaction.json "$stage/tests/fixtures/agent-replay/"
+          printf 'Candidate checkout: %s\n' "$(git rev-parse HEAD)"
+          sha256sum "$stage/tokenfold/"{tokenfold,tokenfold-proxy}
+
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            'https://downloads.claude.ai/claude-code-releases/2.1.178/linux-x64/claude' -o "$stage/claude"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            'https://github.com/openai/codex/releases/download/rust-v0.147.0/codex-package-x86_64-unknown-linux-musl.tar.gz' -o "$stage/codex.tar.gz"
+          # Anthropic's versioned manifest and the Codex rust-v0.147.0 release asset digest.
+          (
+            cd "$stage"
+            sha256sum -c <<'CHECKSUMS'
+          17ed1a983a49404c4673de286419a8fd6617c92440a2e0f789bcc413a3b14de1  claude
+          bd758d53d56e41dc65e045f4589df79a038ed197a011adcb52a258e6ad64cfda  codex.tar.gz
+          CHECKSUMS
+          )
+          chmod 0755 "$stage/claude"
+          tar -xzf "$stage/codex.tar.gz" --no-same-owner --no-same-permissions -C "$stage/codex"
+          test -x "$stage/codex/bin/codex"
+
+          # The clients run only after the new namespace is verified. Hide host runtime sockets
+          # in /run and /tmp, and make the staged binaries and fixtures read-only in the probe.
+          sudo -n unshare --net --mount --propagation private -- bash -euo pipefail -c '
+            ip link set lo up
+            ip -j link show | jq -e '\''map(.ifname) == ["lo"]'\''
+            ipv4=$(ip -4 route show default)
+            ipv6=$(ip -6 route show default)
+            test -z "$ipv4$ipv6"
+            mount -t tmpfs -o nosuid,nodev,noexec,mode=0755 tmpfs /run
+            mount -t tmpfs -o nosuid,nodev,mode=1777 tmpfs /tmp
+            mkdir /tmp/fixture
+            mount --bind "$1" /tmp/fixture
+            mount -o remount,bind,ro,nosuid,nodev /tmp/fixture
+            install -d -o nobody -g nogroup -m 0700 /tmp/home
+            cd /tmp/fixture
+            exec setpriv --reuid=nobody --regid=nogroup --clear-groups \
+              --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs \
+              env -i PATH=/usr/bin:/bin HOME=/tmp/home TMPDIR=/tmp bash -eus
+          ' _ "$stage" <<'PROBES'
+          test "$(id -u)" != 0
+          test "$(./codex/bin/codex --version)" = 'codex-cli 0.147.0'
+          python3 -B tests/spikes/claude_compaction_loopback.py \
+            --claude "$PWD/claude" --tokenfold "$PWD/tokenfold/tokenfold"
+          python3 -B tests/spikes/codex_http_fallback.py \
+            --codex "$PWD/codex/bin/codex" --tokenfold "$PWD/tokenfold/tokenfold" --launcher
+          python3 -B tests/spikes/claude_stream_loopback.py \
+            --claude "$PWD/claude" --tokenfold "$PWD/tokenfold/tokenfold" --seconds 602
+          PROBES
 
   node-api:
     name: node-api (Node ${{ matrix.node }})
@@ -175,11 +335,15 @@ jobs:
 
   golden-cross-platform:
     name: golden-cross-platform
-    timeout-minutes: 10
+    # The Intel lane can still be running healthy proxy tests at 20 minutes after a cold build.
+    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 25 || matrix.os == 'macos-15' && 15 || 10 }}
     strategy:
+      fail-fast: false
       matrix:
         os: [macos-15, macos-15-intel, ubuntu-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_TEST_DEBUG: ${{ startsWith(matrix.os, 'macos-') && 'line-tables-only' || 'full' }}
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -188,6 +352,11 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo test --workspace --locked -- golden
+      - name: Pinned tokenizer reference
+        run: cargo test -p tokenfold-core --locked --features hf-tokenizer --test model_tokenizers -j 1
+      - name: Alpha 1 proxy, ledger and schema tests
+        if: runner.os == 'macOS'
+        run: cargo test -p tokenfold-core -p tokenfold-adapters -p tokenfold-cli -p tokenfold-proxy --locked
 
   # Exercises the release SBOM step on every PR without publishing anything.
   sbom-smoke:
@@ -197,7 +366,10 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo install cargo-cyclonedx --locked
+      - run: python3 scripts/test_stage_release_assets.py
+      - run: python3 scripts/test_bundle_release_sboms.py
+      - run: python3 scripts/test_native_addon_handoff.py
+      - run: cargo install cargo-cyclonedx --version 0.5.9 --locked
       - run: bash scripts/sbom-per-target.sh
 
   # CI gate policy: blocking on pull requests and on push to main.
@@ -226,8 +398,7 @@ jobs:
           GITLEAKS_ENABLE_UPLOAD_ARTIFACT: false
           GITLEAKS_ENABLE_SUMMARY: true
 
-  # CI gate policy: advisory on merge (gross-regression check only; bench-regression on a
-  # dedicated runner is the release-blocking gate — see release.yml).
+  # Shared-runner timings are advisory and collected only on pushes to main.
   bench-smoke:
     name: bench-smoke
     timeout-minutes: 10
@@ -242,6 +413,18 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo bench --workspace --locked
+      - name: C10 exact 2 MB JSON qualification
+        if: ${{ !cancelled() }}
+        run: cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c10 42
+      - name: C24 exact 10k prose planner
+        if: ${{ !cancelled() }}
+        run: cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c24
+      - name: C13 exact 1,000-row JSON preview
+        if: ${{ !cancelled() }}
+        run: cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c13-preview
+      - name: C16 exact 1,000-hit reversible search planner
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --profile bench -j 1 -p tokenfold-core --lib search_selection_latency_for_thousand_hits -- --ignored --nocapture
 
   # CI gate policy: advisory on merge; deterministic-bootstrap scorer (no live LLM judge
   # / API key needed yet — see eval/tasks/FIXTURES.md), so this can safely run on every PR too.

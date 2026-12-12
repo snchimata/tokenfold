@@ -19,7 +19,7 @@ crate-type = ["cdylib", "rlib"]
 tokenfold-core = { version = "0.6.2", path = "../tokenfold-core" }
 serde_json = { workspace = true }
 tokenfold-adapters = { version = "0.6.2", path = "../tokenfold-adapters" }
-pyo3 = { version = "0.29.0", features = ["abi3-py312"] }
+pyo3 = { version = "0.29.0", features = ["abi3-py311"] }
 
 [features]
 # pyo3's "extension-module" feature must stay OFF for plain `cargo build`/`cargo test

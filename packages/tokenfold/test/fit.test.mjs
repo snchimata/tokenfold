@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
-import * as tf from '../dist/index.js';
+import * as tf from '../dist/_legacy.js';
 
 const fixture = name => JSON.parse(readFileSync(new URL(`../../../tests/fixtures/sdk-fit/${name}.json`, import.meta.url)));
 test('native fitting API replaces the CLI primary entry', () => {
@@ -64,9 +64,24 @@ test('snapshots are owned and provider message groups default optional', async (
 });
 test('receipt reader validates wire only and defensive round trips', async () => {
   const r = (await tf.fit('text',{targetTokens:20})).receipt;
+  assert.match(r.featureDigest, /^[0-9a-f]{64}$/);
+  assert.equal(r.toJSON().feature_digest, r.featureDigest);
+  const archived = r.toJSON(); delete archived.feature_digest;
+  assert.equal(tf.Receipt.fromJSON(archived).featureDigest, undefined);
+  assert.deepEqual(tf.Receipt.fromJSON(archived).toJSON(), archived);
   const wire = r.toJSON(); wire.target_tokens = 0;
   assert.equal(r.targetTokens,20);
   for(const value of [r,{...r.toJSON(),schema_version:'2.0'},{...r.toJSON(),budgetStatus:'met'},{...r.toJSON(),final_tokens:-1}]) assert.throws(()=>tf.Receipt.fromJSON(value),tf.InvalidInputError);
+});
+test('a context folding opt-in is tracked before selecting any group', async () => {
+  const context = representation => ({kind:'context',query:'q',groups:[
+    {id:'data',content:{kind:'json_data',value:{a:1},representation}}
+  ]});
+  const options = {targetTokens:100};
+  const json = (await tf.fit(context('json'),options)).receipt;
+  const folded = (await tf.fit(context('folded'),options)).receipt;
+  assert.deepEqual(folded.coreTransforms, json.coreTransforms);
+  assert.notEqual(folded.featureDigest, json.featureDigest);
 });
 test('closed clients, explicit selection config and already-aborted signals', async () => {
   for (const options of [{maxPendingScores:true},{maxPendingScores:129},{scoreWaitTimeoutMs:0},{select:{config:'none'}}]) assert.throws(()=>new tf.Tokenfold(options),tf.ConfigError);

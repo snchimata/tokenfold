@@ -1,0 +1,17 @@
+[
+  {
+    "name": "observe-compact-typed-data",
+    "call": {"input":{"kind":"json","value":{"items":[1,2,3]}},"options":{"mode":"observe"}},
+    "expected": {"output":"{\"items\":[1,2,3]}","mode":"observe","changed":false,"reason":"observed","saved":0,"would_save":0}
+  },
+  {
+    "name": "passthrough-preserves-wire",
+    "call": {"input":{"kind":"text","text":"{ \"items\" : [ 1, 2 ] }"},"options":{"mode":"passthrough"}},
+    "expected": {"output":"{ \"items\" : [ 1, 2 ] }","mode":"passthrough","changed":false,"reason":"passthrough","saved":0,"would_save":null}
+  },
+  {
+    "name": "expired-observation-has-no-projection",
+    "call": {"input":{"kind":"text","text":"{ \"items\" : [ 1, 2 ] }"},"options":{"mode":"observe","policy":{"deadline_ms":0}}},
+    "expected": {"output":"{ \"items\" : [ 1, 2 ] }","mode":"observe","changed":false,"reason":"deadline","saved":0,"would_save":null}
+  }
+]

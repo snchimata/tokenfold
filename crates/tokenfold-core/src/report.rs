@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::status::Status;
+use crate::{Fidelity, status::Status};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CompressionReport {
@@ -31,35 +31,93 @@ pub struct CompressionReport {
     pub bypass: Option<BypassReport>,
     pub command: Option<CommandReport>,
     pub ledger: Option<LedgerReport>,
+    /// Authorized fidelity, independent of whether a reduction was actually applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fidelity: Option<Fidelity>,
+    /// Portable fingerprint of the requested feature policy, independent of applied transforms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_digest: Option<String>,
+    /// Explicit non-optimizing SDK result. Absent on unchanged 0.6 receipt paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<SupportMode>,
+    /// Candidate savings, separate from the accounting of bytes actually returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub would_save: Option<usize>,
+    /// Host accounting for the original and returned text, or explicit unavailability
+    /// when the SDK cannot complete native counting. An unavailable estimator means the
+    /// required numeric receipt fields are placeholders, not measured token counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdk_accounting: Option<SdkAccounting>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub units: Vec<UnitReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverted_units: Option<usize>,
+    /// Opaque provider media kept inline; these are not edited units.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passthrough: Vec<PassthroughMedia>,
     pub transforms: Vec<TransformReport>,
     pub warnings: Vec<Warning>,
 }
 
 impl CompressionReport {
-    /// Reads a receipt, refusing any `schema_version` this build does not understand.
+    /// Whether pruning kept at least one array inline to protect a matching row.
+    pub fn protected_rows_preserved(&self) -> bool {
+        self.warnings.iter().any(Warning::is_row_preservation)
+    }
+
+    /// True if mandatory masking changed the original payload.
+    #[doc(hidden)]
+    pub fn redaction_applied(&self) -> bool {
+        self.transforms.iter().any(|entry| {
+            entry.id == crate::modes::REDACTION_ID && entry.status == TransformStatus::Applied
+        })
+    }
+
+    /// Whether this report can establish that a required input budget was met.
+    pub fn meets_exact_target(&self) -> bool {
+        self.estimator.is_exact
+            && self
+                .budget
+                .as_ref()
+                .is_some_and(|budget| budget.status == BudgetStatus::Met)
+    }
+
+    /// Reads archived 1.0 receipts and the additive 2.x family.
     ///
     /// This is the versioned reader. Plain `serde_json::from_slice` is still available and still
     /// used on paths where the bytes came from this process, but a receipt from disk or from a
-    /// network must go through here: an unrecognized version is a hard error, never a best-effort
-    /// parse that could surface a missing number as a real one.
+    /// network must go through here: other major versions and malformed versions are refused.
     pub fn parse_versioned(bytes: &[u8]) -> Result<Self, ReportParseError> {
         let mut value: serde_json::Value =
             serde_json::from_slice(bytes).map_err(|_| ReportParseError::Malformed)?;
         let version = value
             .get("schema_version")
             .and_then(serde_json::Value::as_str)
-            .ok_or(ReportParseError::Malformed)?
-            .to_string();
-        if !SUPPORTED_SCHEMA_VERSIONS.contains(&version.as_str()) {
-            return Err(ReportParseError::UnsupportedVersion { got: version });
+            .ok_or(ReportParseError::Malformed)?;
+        if version != "1.0"
+            && !version.strip_prefix("2.").is_some_and(|minor| {
+                !minor.is_empty() && minor.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        {
+            return Err(ReportParseError::UnsupportedVersion {
+                got: version.to_owned(),
+            });
         }
         // A known older shape is normalized here rather than refused: refusing a receipt we have
-        // shipped and documented would make every archived receipt unreadable. An *unknown*
-        // version is still refused, because we cannot know what it means.
+        // shipped and documented would make every archived receipt unreadable.
         if version == "1.0" {
             value = upgrade_v1_receipt(value);
         }
-        serde_json::from_value(value).map_err(|_| ReportParseError::Malformed)
+        let report: Self =
+            serde_json::from_value(value).map_err(|_| ReportParseError::Malformed)?;
+        if !report
+            .feature_digest
+            .as_deref()
+            .is_none_or(crate::features::is_digest)
+        {
+            return Err(ReportParseError::Malformed);
+        }
+        Ok(report)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -106,22 +164,86 @@ impl CompressionReport {
             bypass: None,
             command: None,
             ledger: None,
+            fidelity: None,
+            feature_digest: None,
+            mode: None,
+            would_save: None,
+            sdk_accounting: None,
+            passthrough: Vec::new(),
+            units: Vec::new(),
+            reverted_units: None,
             transforms,
             warnings,
         }
     }
 }
 
-/// The schema version this build writes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportMode {
+    #[default]
+    Optimize,
+    Observe,
+    Passthrough,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SdkAccounting {
+    pub counter_id: String,
+    pub original: crate::fit::TokenCount,
+    pub output: crate::fit::TokenCount,
+    pub target_tokens: Option<u64>,
+    pub require_target: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub would_save: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PassthroughMedia {
+    pub kind: String,
+    pub path: String,
+    pub token_count: crate::fit::TokenCount,
+}
+
+/// A selected provider JSON span. Counts and hashes describe its encoded wire value.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnitReport {
+    pub path: String,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    pub kind: String,
+    pub route: String,
+    pub tokens_before: usize,
+    pub tokens_after: usize,
+    pub sha256_before: String,
+    pub sha256_after: String,
+    /// Fidelity of an adopted prune; lossless edits carry a separate proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fidelity: Option<Fidelity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lossless_proof: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_reason: Option<String>,
+    pub elapsed_micros: u64,
+}
+
+/// The schema version this build writes without provider-unit diagnostics.
 pub const CURRENT_SCHEMA_VERSION: &str = "2.0";
 
-/// Receipt schema versions this build can read.
-///
-/// A reader must know which versions it understands *before* it starts handing numbers to a
-/// caller. Accepting an unknown version and parsing it best-effort is how an unavailable value
-/// quietly turns into a plausible-looking zero: v3 might make `original_tokens` optional, and a
-/// reader that "handled" the absence would report `0` rather than admitting it does not know.
-pub const SUPPORTED_SCHEMA_VERSIONS: &[&str] = &["1.0", "2.0"];
+/// The additive writer version for receipts with provider-unit diagnostics.
+pub const UNIT_SCHEMA_VERSION: &str = "2.1";
+
+/// The additive writer version for receipts with an explicit fidelity policy.
+pub const FIDELITY_SCHEMA_VERSION: &str = "2.2";
+
+/// Published receipt schema baselines. The reader also accepts additive 2.x versions.
+pub const SUPPORTED_SCHEMA_VERSIONS: &[&str] = &[
+    "1.0",
+    CURRENT_SCHEMA_VERSION,
+    UNIT_SCHEMA_VERSION,
+    FIDELITY_SCHEMA_VERSION,
+];
 
 /// Why a receipt could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,8 +263,7 @@ impl std::fmt::Display for ReportParseError {
             ReportParseError::Malformed => write!(f, "not a valid compression report"),
             ReportParseError::UnsupportedVersion { got } => write!(
                 f,
-                "unsupported compression report schema_version {got:?}; this build reads {:?}",
-                SUPPORTED_SCHEMA_VERSIONS
+                "unsupported compression report schema_version {got:?}; this build reads 1.0 and 2.x"
             ),
         }
     }
@@ -163,8 +284,9 @@ fn upgrade_v1_receipt(mut value: serde_json::Value) -> serde_json::Value {
     let Some(object) = value.as_object_mut() else {
         return value;
     };
+    let legacy_mode = object.remove("mode");
     if !object.contains_key("preset")
-        && let Some(mode) = object.remove("mode")
+        && let Some(mode) = legacy_mode
     {
         object.insert("preset".to_string(), mode);
     }
@@ -340,6 +462,40 @@ pub struct Warning {
     pub severity: Severity,
     pub transform: Option<String>,
     pub message: String,
+}
+
+impl Warning {
+    const INVALID_TOOL_JSON_MESSAGE: &str =
+        "Kept malformed JSON tool-result text unchanged (invalid_json).";
+
+    pub(crate) fn invalid_tool_json() -> Self {
+        Self {
+            code: WarningCode::SafetyDowngrade,
+            severity: Severity::Warn,
+            transform: None,
+            message: Self::INVALID_TOOL_JSON_MESSAGE.into(),
+        }
+    }
+
+    pub(crate) fn is_invalid_tool_json(&self) -> bool {
+        self.code == WarningCode::SafetyDowngrade && self.message == Self::INVALID_TOOL_JSON_MESSAGE
+    }
+
+    const ROW_PRESERVATION_MESSAGE: &str =
+        "Kept a JSON array unchanged because pruning would remove a protected row.";
+
+    pub(crate) fn row_preservation() -> Self {
+        Self {
+            code: WarningCode::SafetyDowngrade,
+            severity: Severity::Warn,
+            transform: Some(crate::transforms::json_prune::TRANSFORM_ID.into()),
+            message: Self::ROW_PRESERVATION_MESSAGE.into(),
+        }
+    }
+
+    pub(crate) fn is_row_preservation(&self) -> bool {
+        self.code == WarningCode::SafetyDowngrade && self.message == Self::ROW_PRESERVATION_MESSAGE
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -552,17 +708,173 @@ mod tests {
             "../../../tests/fixtures/compression_report_v2.schema.json"
         ))
         .unwrap();
+        assert_eq!(schema["additionalProperties"], false);
         let expected_keys = expected.as_object().unwrap().keys().collect::<Vec<_>>();
         let schema_keys = schema["properties"]
             .as_object()
             .unwrap()
             .keys()
+            .filter(|key| key.as_str() != "feature_digest")
             .collect::<Vec<_>>();
         assert_eq!(schema_keys, expected_keys);
         assert_eq!(
             schema["required"].as_array().unwrap().len(),
             expected_keys.len()
         );
+    }
+
+    #[test]
+    fn canonical_v2_1_writer_fixture_round_trips_with_strict_unit_fields() {
+        let bytes = include_bytes!("../../../tests/fixtures/compression_report_v2_1_writer.json");
+        let expected: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        let report = CompressionReport::parse_versioned(bytes).unwrap();
+        assert_eq!(report.reverted_units, Some(1));
+        assert_eq!(
+            report.units[0].lossless_proof.as_deref(),
+            Some("json_roundtrip")
+        );
+        assert_eq!(report.units[1].sha256_before, report.units[1].sha256_after);
+        assert_eq!(serde_json::to_value(report).unwrap(), expected);
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/compression_report_v2_1.schema.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            schema["properties"]["schema_version"]["const"],
+            UNIT_SCHEMA_VERSION
+        );
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(
+            schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .filter(|key| key.as_str() != "feature_digest")
+                .collect::<Vec<_>>(),
+            expected.as_object().unwrap().keys().collect::<Vec<_>>(),
+        );
+        let unit_schema = &schema["$defs"]["unit"];
+        assert_eq!(unit_schema["additionalProperties"], false);
+        for unit in expected["units"].as_array().unwrap() {
+            for name in unit.as_object().unwrap().keys() {
+                assert!(unit_schema["properties"].get(name).is_some(), "{name}");
+            }
+            for name in unit_schema["required"].as_array().unwrap() {
+                assert!(unit.get(name.as_str().unwrap()).is_some(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn versioned_report_rejects_noncanonical_feature_digests() {
+        let bytes = include_bytes!("../../../tests/fixtures/compression_report_v2_2_writer.json");
+        let mut wire: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        for invalid in ["a".repeat(63), "A".repeat(64), "g".repeat(64)] {
+            wire["feature_digest"] = invalid.into();
+            assert!(matches!(
+                CompressionReport::parse_versioned(&serde_json::to_vec(&wire).unwrap()),
+                Err(ReportParseError::Malformed)
+            ));
+        }
+    }
+
+    #[test]
+    fn canonical_v2_2_writer_round_trips_with_fidelity_and_optional_units() {
+        let bytes = include_bytes!("../../../tests/fixtures/compression_report_v2_2_writer.json");
+        let mut expected: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        let report = CompressionReport::parse_versioned(bytes).unwrap();
+        assert_eq!(report.schema_version, FIDELITY_SCHEMA_VERSION);
+        assert_eq!(report.fidelity, Some(Fidelity::Lossless));
+        assert_eq!(report.feature_digest.as_deref().unwrap().len(), 64);
+        assert_eq!(serde_json::to_value(report).unwrap(), expected);
+
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/compression_report_v2_2.schema.json"
+        ))
+        .unwrap();
+        assert_eq!(schema["additionalProperties"], false);
+        let props = schema["properties"].as_object().unwrap();
+        assert_eq!(props["schema_version"]["const"], FIDELITY_SCHEMA_VERSION);
+        assert_eq!(
+            props
+                .keys()
+                .filter(|key| !matches!(
+                    key.as_str(),
+                    "mode" | "would_save" | "sdk_accounting" | "passthrough"
+                ))
+                .collect::<Vec<_>>(),
+            expected.as_object().unwrap().keys().collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            props["mode"]["enum"],
+            serde_json::json!(["optimize", "observe", "passthrough"])
+        );
+        assert_eq!(
+            schema["dependentRequired"]["would_save"],
+            serde_json::json!(["mode"])
+        );
+        let mut mode_fixture = expected.clone();
+        mode_fixture["mode"] = "observe".into();
+        mode_fixture["would_save"] = 0.into();
+        let observed =
+            CompressionReport::parse_versioned(&serde_json::to_vec(&mode_fixture).unwrap())
+                .unwrap();
+        assert_eq!(observed.mode, Some(SupportMode::Observe));
+        assert_eq!(observed.would_save, Some(0));
+        assert_eq!(serde_json::to_value(observed).unwrap(), mode_fixture);
+        let mut audio_fixture = expected.clone();
+        audio_fixture["estimator"]["is_exact"] = false.into();
+        audio_fixture["passthrough"] = serde_json::json!([{
+            "kind":"audio", "path":"/messages/1/content/0", "token_count":{"tokens":null,"basis":"unavailable"}
+        }]);
+        let audio =
+            CompressionReport::parse_versioned(&serde_json::to_vec(&audio_fixture).unwrap())
+                .unwrap();
+        assert_eq!(
+            audio.passthrough[0].token_count,
+            crate::fit::TokenCount::unavailable()
+        );
+        assert_eq!(serde_json::to_value(audio).unwrap(), audio_fixture);
+        for field in ["units", "reverted_units"] {
+            expected.as_object_mut().unwrap().shift_remove(field);
+        }
+        expected
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("feature_digest");
+        let ordinary =
+            CompressionReport::parse_versioned(&serde_json::to_vec(&expected).unwrap()).unwrap();
+        assert!(ordinary.feature_digest.is_none());
+        assert_eq!(serde_json::to_value(ordinary).unwrap(), expected);
+        for required in schema["required"].as_array().unwrap() {
+            assert!(expected.get(required.as_str().unwrap()).is_some());
+        }
+        assert!(
+            schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("fidelity"))
+        );
+        let serialized = [Fidelity::Lossless, Fidelity::Reversible, Fidelity::Lossy]
+            .map(|mode| serde_json::to_value(mode).unwrap());
+        assert_eq!(props["fidelity"]["enum"].as_array().unwrap(), &serialized);
+        assert_eq!(
+            schema["$defs"]["unit"]["properties"]["fidelity"]["enum"],
+            serde_json::json!(&serialized[1..])
+        );
+    }
+
+    #[test]
+    fn archived_v1_mode_is_not_read_as_a_current_support_level() {
+        let mut fixture: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../tests/fixtures/compression_report_v1.json"
+        ))
+        .unwrap();
+        fixture["preset"] = "aggressive".into();
+        let report =
+            CompressionReport::parse_versioned(&serde_json::to_vec(&fixture).unwrap()).unwrap();
+        assert_eq!(report.preset, "aggressive");
+        assert_eq!(report.mode, None);
     }
 
     // --- EP-02: the versioned reader, old receipts, and unavailable values --------
@@ -712,6 +1024,41 @@ mod tests {
                 CompressionReport::parse_versioned(&bytes).is_ok(),
                 "{version:?} is listed as supported but the reader rejected it"
             );
+        }
+    }
+
+    #[test]
+    fn v2_family_receipts_read_fixed_fields_and_ignore_additions() {
+        let fixtures: &[(&[u8], &str, usize)] = &[
+            (
+                include_bytes!("../../../tests/fixtures/compression_report_v2.json"),
+                "2.0",
+                28,
+            ),
+            (
+                include_bytes!("../../../tests/fixtures/compression_report_v2_1.json"),
+                "2.1",
+                19,
+            ),
+            (
+                include_bytes!("../../../tests/fixtures/compression_report_v2_9.json"),
+                "2.9",
+                27,
+            ),
+        ];
+        for &(data, version, tokens) in fixtures {
+            let report = CompressionReport::parse_versioned(data).unwrap();
+            assert_eq!(report.schema_version, version);
+            assert_eq!(report.compressed_tokens, tokens);
+            assert!(report.estimator.is_exact);
+        }
+        let future = include_str!("../../../tests/fixtures/compression_report_v2_9.json");
+        for version in ["1.9", "2.", "2.9.0", "2.9\\n", "3.0"] {
+            let invalid = future.replace("2.9", version);
+            assert!(matches!(
+                CompressionReport::parse_versioned(invalid.as_bytes()),
+                Err(ReportParseError::UnsupportedVersion { .. })
+            ));
         }
     }
 }

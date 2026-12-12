@@ -6,16 +6,17 @@ name: Release
 # reconciliation). Does NOT run `cargo publish` to crates.io: publishing a crate is a one-way
 # door, so it stays a manual step until explicitly wanted.
 #
-# ponytail: no signing key exists yet (the cross-compile / release-runner strategy, key management
-# included, is still an open decision), so this produces SHA-256 checksums only, not detached
-# signatures. Add a signing step (e.g. `cosign` / `minisign`) once a key management approach is
-# picked; until then the release notes must say "checksummed, not signed."
-#
-# Pushing a `v*.*.*` tag builds and publishes the matching GitHub Release.
+# Creating a `v*.*.*` tag in the canonical repository builds and publishes the matching release.
+# The publish job attests the staged CLI/proxy archives; no detached signatures are uploaded.
+# A manual run validates the same artifact set without publishing it.
 
 on:
   push:
     tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -23,6 +24,8 @@ env:
 jobs:
   sdk-artifacts:
     uses: ./.github/workflows/sdk-artifacts.yml
+    with:
+      native_artifact_retention_days: ${{ github.event_name == 'push' && 30 || 1 }}
 
   lint:
     name: lint
@@ -33,6 +36,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - name: Verify tag matches Cargo version
+        if: github.event_name == 'push'
         run: |
           version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
           test "$GITHUB_REF_NAME" = "v$version"
@@ -75,6 +79,7 @@ jobs:
   # a signal to investigate, not an automatic release blocker, until a dedicated runner exists.
   bench-regression:
     name: bench-regression
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
@@ -91,7 +96,7 @@ jobs:
 
   cross-compile:
     name: cross-compile (${{ matrix.target }})
-    needs: [lint, test, security, golden-cross-platform, bench-regression, fidelity-smoke]
+    needs: [lint, test, security, golden-cross-platform, fidelity-smoke]
     strategy:
       matrix:
         include:
@@ -119,64 +124,193 @@ jobs:
       - if: matrix.cross
         run: cargo install cross --locked
       - if: matrix.cross
-        run: cross build --release --locked --target ${{ matrix.target }} -p tokenfold-cli
+        run: cross build --release --locked --target ${{ matrix.target }} -p tokenfold-cli -p tokenfold-proxy
       - if: ${{ !matrix.cross }}
-        run: cargo build --release --locked --target ${{ matrix.target }} -p tokenfold-cli
+        run: cargo build --release --locked --target ${{ matrix.target }} -p tokenfold-cli -p tokenfold-proxy
       - name: package
         shell: bash
         run: |
           set -euo pipefail
-          bin=tokenfold
+          target="${{ matrix.target }}"
           ext=""
-          if [[ "${{ matrix.target }}" == *windows* ]]; then ext=".exe"; fi
-          out="tokenfold-${{ matrix.target }}${ext}"
-          cp "target/${{ matrix.target }}/release/${bin}${ext}" "$out"
-          sha256sum "$out" > "$out.sha256" 2>/dev/null || shasum -a 256 "$out" > "$out.sha256"
+          if [[ "$target" == *windows* ]]; then ext=".exe"; fi
+          mkdir release-assets
+          build="target/$target/release"
+          # Keep an internal reference binary to verify the packaged CLI byte for byte.
+          cp "$build/tokenfold$ext" "release-assets/tokenfold-$target$ext"
+          checksum() {
+            if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi
+          }
+          # Pin the proxy before archiving it without uploading another copy of the binary.
+          (cd "$build" && checksum "tokenfold-proxy$ext") > "release-assets/tokenfold-proxy-$target$ext.sha256"
+          tar -czf "release-assets/tokenfold-$target.tar.gz" -C "$build" "tokenfold$ext" "tokenfold-proxy$ext"
+          cd release-assets
+          for asset in "tokenfold-$target$ext" "tokenfold-$target.tar.gz"; do
+            checksum "$asset" > "$asset.sha256"
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: tokenfold-${{ matrix.target }}
-          path: |
-            tokenfold-${{ matrix.target }}*
-            !*.d
+          path: release-assets/*
+          if-no-files-found: error
 
   sbom:
     name: sbom
-    needs: [lint, test, security, golden-cross-platform, bench-regression, fidelity-smoke]
+    needs: [lint, test, security, golden-cross-platform, fidelity-smoke]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo install cargo-cyclonedx --locked
-      - name: one SBOM per released binary target
+      - run: cargo install cargo-cyclonedx --version 0.5.9 --locked
+      - name: Bundle CLI and proxy SBOMs by target
         run: bash scripts/sbom-per-target.sh
       - uses: actions/upload-artifact@v7
         with:
           name: sbom
-          path: "**/*.cdx.json"
+          path: target/release-sboms/tokenfold-sboms.tar.gz
+          if-no-files-found: error
 
   appimage:
     name: appimage (anylinux-${{ matrix.arch }})
-    needs: [lint, test, security, golden-cross-platform, bench-regression, fidelity-smoke]
+    needs: [lint, test, security, golden-cross-platform, fidelity-smoke]
     uses: ./.github/workflows/appimage-build.yml
 
-  publish-github-release:
-    name: publish-github-release
+  rehearse-release:
+    if: github.event_name == 'workflow_dispatch'
     needs: [cross-compile, sbom, sdk-artifacts, appimage]
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           path: dist
-      - name: flatten artifacts
+      - name: Verify and stage allowed release assets without publishing
+        shell: bash
         run: |
-          mkdir -p release
-          find dist -type f -exec cp {} release/ \;
-          ls -la release
-      - uses: softprops/action-gh-release@v3
+          version=$(python3 -c 'import tomllib; print(tomllib.loads(open("Cargo.toml", encoding="utf-8").read())["workspace"]["package"]["version"])')
+          python3 scripts/stage-release-assets.py "$version" dist release
+
+  container-rehearsal:
+    if: github.event_name == 'workflow_dispatch'
+    needs: [rehearse-release]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, target: x86_64-unknown-linux-musl, arch: amd64, machine: "Advanced Micro Devices X86-64"}
+          - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, arch: arm64, machine: AArch64}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: tokenfold-${{ matrix.target }}
+          path: artifact
+      - name: Verify same-run release binaries and build a local image
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+          MACHINE: ${{ matrix.machine }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 scripts/prepare-container-context.py artifact "$TARGET" "$RUNNER_TEMP/image-context"
+          version=$(python3 -c 'import tomllib; print(tomllib.loads(open("Cargo.toml", encoding="utf-8").read())["workspace"]["package"]["version"])')
+          bash scripts/smoke-container.sh "$RUNNER_TEMP/image-context" "$ARCH" "$version" "$MACHINE"
+
+  publish-github-release:
+    name: publish-github-release
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created && github.repository == 'snchimata/tokenfold'
+    needs: [cross-compile, sbom, sdk-artifacts, appimage, bench-regression]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: github-release-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6, including security backports
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+      - name: Verify and stage allowed release assets
+        run: python3 scripts/stage-release-assets.py "${GITHUB_REF_NAME#v}" dist release
+      - name: Record the npm addon handoff receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" > release-artifacts.json
+          receipt=$(python3 scripts/native-addon-handoff.py pin "$GITHUB_RUN_ID" release-artifacts.json)
+          printf 'npm addon handoff for `%s`: `%s`\n' "$GITHUB_REF_NAME" "$receipt" >> "$GITHUB_STEP_SUMMARY"
+      - name: Detect a prerelease tag
+        id: release-channel
+        shell: bash
+        run: |
+          case "${GITHUB_REF_NAME%%+*}" in
+            *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
+            *)   echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+      - name: Refuse to publish an existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${GH_TOKEN:?missing release API token}"
+          # The authenticated list includes drafts, unlike the published tag lookup.
+          if ! gh api --hostname github.com --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            python3 -c '
+          import json, sys
+          try:
+              pages = json.load(sys.stdin)
+          except ValueError:
+              sys.exit(1)
+          if not isinstance(pages, list) or not pages:
+              sys.exit(1)
+          for page in pages:
+              if not isinstance(page, list):
+                  sys.exit(1)
+              for release in page:
+                  if not isinstance(release, dict) or not isinstance(release.get("tag_name"), str):
+                      sys.exit(1)
+                  if release["tag_name"] == sys.argv[1]:
+                      sys.exit(1)
+          ' "$GITHUB_REF_NAME"; then
+            echo '::error::Release already exists or its absence could not be verified. Investigate manually without changing the tag.' >&2
+            exit 1
+          fi
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            release/tokenfold-x86_64-apple-darwin.tar.gz
+            release/tokenfold-aarch64-apple-darwin.tar.gz
+            release/tokenfold-x86_64-unknown-linux-musl.tar.gz
+            release/tokenfold-aarch64-unknown-linux-musl.tar.gz
+            release/tokenfold-x86_64-pc-windows-msvc.tar.gz
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           files: release/*
-          body: SHA-256 checksummed; not signed.
+          body: >-
+            Download the CLI and proxy in your platform archive. Check downloads against `SHA256SUMS`.
+            The five CLI/proxy archives also have GitHub build provenance attestations; verify with
+            [`gh attestation verify`](https://cli.github.com/manual/gh_attestation_verify).
+          prerelease: ${{ steps.release-channel.outputs.prerelease }}
           generate_release_notes: true
           fail_on_unmatched_files: true

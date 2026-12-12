@@ -30,10 +30,10 @@ jobs:
         uses: pkgforge-dev/anylinux-setup-action@b2d1ce4216f71162e00ae58fa11ee9aeb723d0d5 # v5
       - name: Make AppImage
         run: /bin/sh ./scripts/make-appimage.sh
-      - name: Checksum AppImage
+      - name: Checksum AppImage and updater metadata
         run: |
           cd dist
-          for f in *.AppImage; do
+          for f in *.AppImage *.AppImage.zsync; do
             sha256sum "$f" > "$f.sha256"
           done
       - uses: actions/upload-artifact@v7

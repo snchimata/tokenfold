@@ -11,6 +11,7 @@ keywords = ["llm", "tokenizer", "compression", "tiktoken", "token-optimization"]
 categories = ["compression", "text-processing"]
 
 [dependencies]
+clap = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -19,6 +20,7 @@ sha2 = { workspace = true }
 toon-format = { workspace = true }
 toml = { workspace = true }
 tiktoken-rs = { workspace = true, optional = true }
+tokenizers = { version = "=0.23.2", default-features = false, features = ["onig"], optional = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
@@ -26,9 +28,15 @@ proptest = { workspace = true }
 [features]
 default = ["tiktoken"]
 tiktoken = ["dep:tiktoken-rs"]
+hf-tokenizer = ["dep:tokenizers"]
+proxy-config = ["dep:clap"]
 
 [[bench]]
 name = "compression_bench"
+harness = false
+
+[[bench]]
+name = "detector_bench"
 harness = false
 
 # The example lives in the repo-root examples/ folder, beside the Python, Node, and

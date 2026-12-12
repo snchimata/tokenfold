@@ -1,7 +1,9 @@
 """Run with the freshly installed lightweight runtime; no source-path fallback."""
 import builtins
 import importlib.metadata
+from pathlib import Path
 import sys
+import tomllib
 
 original = builtins.__import__
 
@@ -20,7 +22,10 @@ sys.addaudithook(offline)
 import tokenfold_select_runtime as runtime
 
 distribution = importlib.metadata.distribution("tokenfold-select-runtime")
-assert runtime.__version__ == distribution.version == "0.6.2"
+manifest = Path(__file__).resolve().parents[1] / "packages/tokenfold-select-runtime/pyproject.toml"
+with manifest.open("rb") as source:
+    expected_version = tomllib.load(source)["project"]["version"]
+assert runtime.__version__ == distribution.version == expected_version
 assert "site-packages" in runtime.__file__
 assert not distribution.requires
 assert distribution.metadata["Requires-Python"] == ">=3.12"

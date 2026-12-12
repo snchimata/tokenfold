@@ -1,0 +1,67 @@
+# Container image
+
+The container image is built from already-verified, static musl release binaries.
+The runtime is `scratch`, uses UID and GID 65532, and stores local state in
+`/data`. The proxy has bundled public TLS roots; mount a separately trusted CA
+bundle if your upstream or outbound proxy needs one. No container image has
+been published or qualified by the presence of this recipe alone.
+
+For a local build, make a **private** staging directory containing only the two
+verified binaries for the same Linux architecture and an empty data directory:
+
+```sh
+mkdir -p "$stage/data"
+cp /path/to/verified/tokenfold /path/to/verified/tokenfold-proxy "$stage/"
+touch "$stage/data/.keep"
+docker build --platform linux/amd64 -f Dockerfile -t tokenfold:local "$stage"
+```
+
+Use `linux/arm64` instead for the arm64 binaries. Do not use an unverified
+archive or mix architectures. The image recipe does
+not download or validate the executables. After building, check its architecture,
+both version strings, size, TLS behavior and health on the target runtime.
+Release image provenance and both supported architectures require separate
+qualification; use an immutable image digest when available.
+
+The manual release rehearsal includes local-only image smoke jobs on native
+amd64 and arm64 runners. They use the same run's verified paired archives, not
+another Cargo build, and do not push an image. Passing those jobs does not
+verify provider TLS or attest a published OCI image.
+
+To run the local image with Compose or Podman Compose:
+
+```sh
+export TOKENFOLD_IMAGE=tokenfold:local
+export TOKENFOLD_PROXY_TOKEN='replace-with-a-long-random-secret'
+export TOKENFOLD_PROXY_UPSTREAM='https://api.openai.com'
+docker compose -f examples/docker-compose.yml up -d
+```
+
+Choose the HTTPS provider origin you intend to use. The token must contain
+1–1024 visible ASCII characters without spaces; generate a long random token.
+The example publishes `127.0.0.1:8787` on the host and uses a named volume
+for `/data`. The container must bind `0.0.0.0:8787` for port forwarding, so
+the proxy requires `TOKENFOLD_PROXY_TOKEN` on non-loopback requests. Clients
+send it as `X-TokenFold-Proxy-Token`, not as the provider's `Authorization`
+header. Other containers on the same network can reach the proxy; treat the
+network and token as sensitive. Some runtimes or forwarding setups may make
+connections appear loopback to the proxy, bypassing its remote-peer token check;
+verify the effective peer and authorization behavior before exposing the port.
+Environment variables are visible to container
+administrators. Protect the data volume and avoid publishing the port to an
+untrusted network. Existing volumes must be writable by UID 65532.
+
+The Host guard accepts loopback names by default. A client using the Compose
+service name as its HTTP Host must explicitly allow that name. If needed, add
+this `command` to the service (preserving both bind flags):
+
+```yaml
+command: ["--bind", "0.0.0.0:8787", "--allow-non-loopback-bind", "--allowed-host", "tokenfold"]
+```
+
+Allow only the actual trusted hostname. This does not relax the token check.
+
+The image healthcheck probes the local proxy at port 8787 and needs no token.
+If you override the bind or port, also override the healthcheck to match. To
+view the CLI version, override the image entrypoint with
+`--entrypoint /usr/local/bin/tokenfold` and pass `--version`.

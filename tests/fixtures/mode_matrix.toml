@@ -22,7 +22,7 @@ applicable_formats = ["openai_json", "anthropic_json", "json"]
 
 [[transforms]]
 id = "json_field_fold"
-version = "1.0.0"
+version = "1.1.0"
 # v0.2: reversible columnar fold of arrays of homogeneous objects. Lossless (round-trip
 # gated in the pipeline), so max_ratio is unrestricted; out of Conservative like
 # log_compaction; runs only on generic `json` data, never on OpenAI/Anthropic bodies.
@@ -31,6 +31,19 @@ balanced_enabled = true
 aggressive_enabled = true
 experimental = false
 max_ratio_conservative = 0.0
+max_ratio_balanced = 1.0
+max_ratio_aggressive = 1.0
+task_scopes = ["all"]
+applicable_formats = ["json"]
+
+[[transforms]]
+id = "scalar_array_fold"
+version = "1.0.0"
+conservative_enabled = false
+balanced_enabled = false
+aggressive_enabled = false
+experimental = false
+max_ratio_conservative = 1.0
 max_ratio_balanced = 1.0
 max_ratio_aggressive = 1.0
 task_scopes = ["all"]
@@ -65,12 +78,91 @@ task_scopes = ["all"]
 applicable_formats = ["openai_json", "anthropic_json"]
 
 [[transforms]]
-id = "log_field_fold"
+id = "search_fold"
 version = "1.0.0"
+# Opt-in lossless search path folding; not enabled by any preset.
+conservative_enabled = false
+balanced_enabled = false
+aggressive_enabled = false
+experimental = false
+max_ratio_conservative = 1.0
+max_ratio_balanced = 1.0
+max_ratio_aggressive = 1.0
+task_scopes = ["all"]
+applicable_formats = ["plain_text", "command_output"]
+
+[[transforms]]
+id = "path_fold"
+version = "1.0.0"
+conservative_enabled = false
+balanced_enabled = false
+aggressive_enabled = false
+experimental = false
+max_ratio_conservative = 1.0
+max_ratio_balanced = 1.0
+max_ratio_aggressive = 1.0
+task_scopes = ["all"]
+applicable_formats = ["plain_text", "command_output"]
+
+[[transforms]]
+id = "stanza_runs"
+version = "1.0.0"
+conservative_enabled = false
+balanced_enabled = false
+aggressive_enabled = false
+experimental = false
+max_ratio_conservative = 1.0
+max_ratio_balanced = 1.0
+max_ratio_aggressive = 1.0
+task_scopes = ["all"]
+applicable_formats = ["plain_text", "command_output"]
+
+[[transforms]]
+id = "line_runs"
+version = "1.0.0"
+conservative_enabled = false
+balanced_enabled = false
+aggressive_enabled = false
+experimental = false
+max_ratio_conservative = 1.0
+max_ratio_balanced = 1.0
+max_ratio_aggressive = 1.0
+task_scopes = ["all"]
+applicable_formats = ["plain_text", "command_output"]
+
+[[transforms]]
+id = "mixed_sections"
+version = "1.1.0"
+conservative_enabled = false
+balanced_enabled = false
+aggressive_enabled = false
+experimental = false
+max_ratio_conservative = 1.0
+max_ratio_balanced = 1.0
+max_ratio_aggressive = 1.0
+task_scopes = ["all"]
+applicable_formats = ["plain_text", "command_output"]
+
+[[transforms]]
+id = "terminal_cleanup"
+version = "1.0.0"
+conservative_enabled = false
+balanced_enabled = false
+aggressive_enabled = false
+experimental = false
+max_ratio_conservative = 1.0
+max_ratio_balanced = 1.0
+max_ratio_aggressive = 1.0
+task_scopes = ["all"]
+applicable_formats = ["command_output"]
+
+[[transforms]]
+id = "log_field_fold"
+version = "1.1.0"
 # v0.4: reversible columnar fold of templated log lines (log-line analogue of json_field_fold —
 # emit each shared line skeleton once + per-line captured fields). Lossless (round-trip gated), so
-# max_ratio is unrestricted; out of Conservative; ships behind --experimental until its fidelity
-# gate is green; runs before the lossy log_compaction on plaintext/command-output logs.
+# max_ratio is unrestricted; out of Conservative; runs before lossy log_compaction.
+# Aggressive tries two-line inputs; Balanced keeps the three-line minimum.
 conservative_enabled = false
 balanced_enabled = true
 aggressive_enabled = true

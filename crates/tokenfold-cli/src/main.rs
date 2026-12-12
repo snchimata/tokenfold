@@ -1,19 +1,31 @@
+mod agent_config;
 mod args;
 mod config;
 mod diff;
 mod format;
+mod hook;
+mod launch;
 mod mcp;
+mod proxy_discovery;
 mod render;
 mod rtk;
 mod select_cmd;
 mod stats_cmd;
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use clap::{Parser, Subcommand};
-use tokenfold_core::report::{CommandReport, EstimatorInfo, PipelineReport, PipelineStageReport};
+use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
+use tokenfold_core::report::{
+    CommandReport, PipelineReport, PipelineStageReport, RetrievalReport, TransformStatus,
+};
+use tokenfold_core::retrieval_store::{
+    RetrievalMarker, RetrievalQuery, RetrievalStore, RetrievalStrategy,
+};
 use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TiktokenEstimator, TokenEstimator};
-use tokenfold_core::{CompressionInput, CompressionPolicy, InputFormat, TokenFoldError};
+use tokenfold_core::{
+    CompressionInput, CompressionPolicy, Fidelity, InputFormat, Representation, TokenFoldError,
+};
 
 use args::{DecodeFormatArg, EncodingArg, Input, PresetArg, ReceiptFormatArg, TaskScopeArg};
 use config::CliOverrides;
@@ -48,20 +60,52 @@ struct Cli {
     task_scope: Option<TaskScopeArg>,
     #[arg(long = "enable", global = true, value_delimiter = ',', hide = true)]
     enable: Vec<String>,
+    /// Restrict optional compressors to these comma-separated IDs.
+    #[arg(long, global = true, value_delimiter = ',')]
+    compressors: Vec<String>,
+    /// Disable these optional compressors, even if allowlisted.
+    #[arg(long, global = true, value_delimiter = ',')]
+    disable: Vec<String>,
+    /// Keep JSON values directly readable (default), or explicitly fold JSON rows into columns.
+    #[arg(long, global = true)]
+    representation: Option<Representation>,
     #[arg(long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
+    /// How long a newly stored original is retrievable, in seconds.
+    #[arg(long, global = true)]
+    retrieval_ttl_secs: Option<u64>,
     #[arg(long = "no-truncate", global = true, hide = true)]
     no_truncate: bool,
     #[command(subcommand)]
     cmd: Command,
 }
 
+#[derive(clap::Args, Default)]
+struct FidelityArgs {
+    /// Authorized compression fidelity (default: lossless).
+    #[arg(long)]
+    fidelity: Option<Fidelity>,
+    /// Explicitly authorize dropping data without a restore marker.
+    #[arg(long)]
+    allow_unrecoverable: bool,
+    /// Keep an entire JSON array inline if pruning would remove a row matching this regex.
+    #[arg(long = "preserve-pattern")]
+    preserve_patterns: Vec<String>,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Experimental whole-group context selection with an optional approved local scorer.
     Select(select_cmd::SelectArgs),
+    /// Print the detected content kind without rewriting the input.
+    Detect {
+        #[arg(default_value = "-")]
+        input: Input,
+    },
     /// Dry-run preview of achievable savings (previews per-transform even with no target).
     Inspect {
+        #[command(flatten)]
+        fidelity: FidelityArgs,
         #[arg(default_value = "-")]
         input: Input,
         #[arg(long)]
@@ -76,9 +120,9 @@ enum Command {
         encoding: Option<EncodingArg>,
         #[arg(long)]
         prune: bool,
-        #[arg(long, requires = "prune")]
+        #[arg(long)]
         keep_ratio: Option<f64>,
-        #[arg(long, requires = "prune")]
+        #[arg(long)]
         preserve: Vec<String>,
         #[arg(long)]
         retrieval_store: Option<PathBuf>,
@@ -93,6 +137,8 @@ enum Command {
     },
     /// Compress; payload -> stdout, receipt -> stderr.
     Compress {
+        #[command(flatten)]
+        fidelity: FidelityArgs,
         #[arg(default_value = "-")]
         input: Input,
         #[arg(short, long)]
@@ -111,14 +157,14 @@ enum Command {
         #[arg(long)]
         prune: bool,
         /// Token-weighted lower retention boundary across eligible candidates (0.0 < R <= 1.0).
-        #[arg(long = "keep-ratio", requires = "prune")]
+        #[arg(long = "keep-ratio")]
         keep_ratio: Option<f64>,
         /// Dot-separated path (e.g. `items` or `data.results`) whose array must never be
-        /// pruned; repeatable. Requires `--prune`. Pruning never looks inside an array it's
+        /// pruned; repeatable. Requires a pruning fidelity. Pruning never looks inside an array it's
         /// already decided to consider, so a path naming something INSIDE another prunable
         /// array (e.g. `groups.users` when `groups` itself has 2+ items) protects the nearest
         /// enclosing array (`groups`) rather than matching nothing.
-        #[arg(long = "preserve", requires = "prune")]
+        #[arg(long = "preserve")]
         preserve: Vec<String>,
         #[arg(long)]
         retrieval_store: Option<PathBuf>,
@@ -129,7 +175,7 @@ enum Command {
         #[arg(long, default_value = "json")]
         receipt_format: ReceiptFormatArg,
     },
-    /// Reverse TOON and self-describing Tokenfold frames.
+    /// Reverse TOON, Tokenfold frames, and line-block references in provider requests.
     Decode {
         #[arg(default_value = "-")]
         input: Input,
@@ -175,12 +221,21 @@ enum Command {
         agent: String,
         #[arg(long)]
         dry_run: bool,
+        /// Install the project-local Claude Code Bash output hook instead of MCP.
+        #[arg(long)]
+        output_hook: bool,
     },
     /// Remove a durable agent/host integration.
     #[command(hide = true)]
     Uninit {
+        #[arg(long, required_unless_present = "all", conflicts_with = "all")]
+        agent: Option<String>,
+        /// Remove supported integrations owned by Tokenfold in this project.
         #[arg(long)]
-        agent: String,
+        all: bool,
+        /// Remove the owned Claude Code Bash output hook instead of MCP.
+        #[arg(long, conflicts_with = "all")]
+        output_hook: bool,
     },
     /// Verify estimator availability, config validity, and host integration status.
     #[command(hide = true)]
@@ -189,15 +244,19 @@ enum Command {
         agent: Option<String>,
     },
     /// Model Context Protocol server surface.
-    #[command(hide = true)]
     Mcp {
         #[command(subcommand)]
         action: McpAction,
     },
+    /// Process native agent hook events.
+    Hook {
+        #[command(subcommand)]
+        action: HookAction,
+    },
     /// Restore an original payload stored by `--store-originals` or recoverable lossy pruning.
     Retrieve {
         /// A raw SHA-256 hash, legacy `[tokenfold:retrieve ...]` marker, serialized JSON
-        /// `$tf_ref` marker, or `CompressionReport` path (reports without a hash are rejected).
+        /// `$tf_ref` marker, a `CompressionReport` path, or `gc` to collect the local store.
         reference: String,
         /// Namespace to look the hash up under; defaults to the resolved `[retrieval]`
         /// namespace, or the marker's embedded namespace when present.
@@ -205,8 +264,21 @@ enum Command {
         retrieval_namespace: Option<String>,
         #[arg(long = "retrieval-store")]
         retrieval_store: Option<PathBuf>,
+        /// Require a case-insensitive whole-word match without truncating the original.
+        #[arg(long)]
+        query: Option<String>,
         #[arg(short, long)]
         output: Option<PathBuf>,
+    },
+    /// Inspect effective host settings without starting a service.
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+    /// Inspect which compression features the resolved policy permits.
+    Features {
+        #[command(subcommand)]
+        action: FeaturesAction,
     },
     /// Aggregate ad-hoc `CompressionReport` JSON files and/or the local ledger.
     #[command(hide = true)]
@@ -265,12 +337,53 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// Launch a coding agent through a local proxy, or preview its route.
+    Launch(launch::LaunchArgs),
+    #[command(external_subcommand)]
+    External(Vec<OsString>),
+}
+
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// Show effective local and proxy settings and their sources, without sensitive values.
+    Show(config::show::ShowArgs),
+}
+
+#[derive(Subcommand)]
+enum FeaturesAction {
+    /// Show the feature registry, reasons and portable policy digest.
+    Status {
+        #[command(flatten)]
+        fidelity: FidelityArgs,
+        #[arg(long)]
+        preset: Option<PresetArg>,
+        #[arg(long)]
+        target_tokens: Option<usize>,
+        #[arg(long)]
+        require_target: bool,
+        #[arg(long)]
+        prune: bool,
+        #[arg(long)]
+        keep_ratio: Option<f64>,
+        #[arg(long)]
+        preserve: Vec<String>,
+        #[arg(long)]
+        encoding: Option<EncodingArg>,
+        #[arg(long)]
+        retrieval_namespace: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
 enum McpAction {
     /// Start the MCP stdio server: newline-delimited JSON-RPC 2.0, blocking until stdin closes.
     Serve,
+}
+
+#[derive(Subcommand)]
+enum HookAction {
+    /// Fold eligible Bash output from one Claude Code PostToolUse event on stdin.
+    ClaudePosttool,
 }
 
 #[derive(Subcommand)]
@@ -294,7 +407,12 @@ struct GlobalFlags {
     experimental: bool,
     task_scope: Option<TaskScopeArg>,
     enable: Vec<String>,
+    compressors: Vec<String>,
+    disable: Vec<String>,
+    representation: Representation,
+    representation_explicit: bool,
     config: Option<PathBuf>,
+    retrieval_ttl_secs: Option<u64>,
     no_truncate: bool,
 }
 
@@ -307,7 +425,12 @@ impl GlobalFlags {
             experimental: cli.experimental,
             task_scope: cli.task_scope,
             enable: cli.enable.clone(),
+            compressors: cli.compressors.clone(),
+            disable: cli.disable.clone(),
+            representation: cli.representation.unwrap_or_default(),
+            representation_explicit: cli.representation.is_some(),
             config: cli.config.clone(),
+            retrieval_ttl_secs: cli.retrieval_ttl_secs,
             no_truncate: cli.no_truncate,
         }
     }
@@ -315,9 +438,32 @@ impl GlobalFlags {
 
 fn main() {
     let cli = Cli::parse();
+    if let Err(err) =
+        tokenfold_core::config::CompressorControls::validate_flags(&cli.compressors, &cli.disable)
+            .and_then(|()| {
+                tokenfold_core::config::CompressorControls::validate_flags(&cli.enable, &[])
+            })
+    {
+        if matches!(
+            &cli.cmd,
+            Command::Config {
+                action: ConfigAction::Show(_)
+            }
+        ) {
+            eprintln!("error: invalid compressor flag for config show");
+        } else {
+            eprintln!("error: {err}");
+        }
+        std::process::exit(err.exit_code());
+    }
     let global = GlobalFlags::from_cli(&cli);
     let result = match cli.cmd {
+        Command::Detect { input } => read_input(&input, "detect").map(|bytes| {
+            println!("{}", tokenfold_core::router::detect(&bytes));
+            0
+        }),
         Command::Inspect {
+            fidelity,
             input,
             format,
             target_tokens,
@@ -334,6 +480,7 @@ fn main() {
             list_transforms,
         } => cmd_inspect(
             &global,
+            fidelity,
             input,
             format,
             target_tokens,
@@ -350,6 +497,7 @@ fn main() {
             list_transforms,
         ),
         Command::Compress {
+            fidelity,
             input,
             output,
             format,
@@ -366,6 +514,7 @@ fn main() {
             receipt_format,
         } => cmd_compress(
             &global,
+            fidelity,
             input,
             output,
             format,
@@ -405,24 +554,50 @@ fn main() {
             rtk_capture_raw,
         ),
         Command::Benchmark { fixtures, format } => cmd_benchmark(&global, fixtures, format),
-        Command::Init { agent, dry_run } => cmd_init(&global, agent, dry_run),
-        Command::Uninit { agent } => cmd_uninit(&global, agent),
+        Command::Init {
+            agent,
+            dry_run,
+            output_hook,
+        } => cmd_init(&global, agent, dry_run, output_hook),
+        Command::Uninit {
+            agent,
+            all,
+            output_hook,
+        } => cmd_uninit(
+            &global,
+            agent.unwrap_or_else(|| "claude-code".into()),
+            all,
+            output_hook,
+        ),
         Command::Doctor { agent } => cmd_doctor(&global, agent),
         Command::Retrieve {
             reference,
             retrieval_namespace,
             retrieval_store,
+            query,
             output,
         } => cmd_retrieve(
             &global,
             reference,
             retrieval_namespace,
             retrieval_store,
+            query,
             output,
         ),
+        Command::Config {
+            action: ConfigAction::Show(args),
+        } => config::show::run(&global, args),
+        Command::Features { action } => cmd_features(&global, action),
         Command::Mcp {
             action: McpAction::Serve,
-        } => mcp::serve(),
+        } => mcp::serve(
+            global.config.as_deref(),
+            &overrides_for(&global, None, None, None, false, None),
+            global.representation,
+        ),
+        Command::Hook {
+            action: HookAction::ClaudePosttool,
+        } => Ok(hook::claude_posttool()),
         Command::Stats {
             report_globs,
             csv,
@@ -439,6 +614,8 @@ fn main() {
             ratio,
         } => cmd_output_savings(&global, baseline, shaped, ratio),
         Command::Learn { apply } => cmd_learn(&global, apply),
+        Command::Launch(args) => launch::run(args, global.config.as_deref()),
+        Command::External(argv) => Ok(run_extension(&argv)),
     };
     match result {
         Ok(code) => std::process::exit(code),
@@ -449,13 +626,87 @@ fn main() {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn run_extension(argv: &[OsString]) -> i32 {
+    let (name, args) = argv
+        .split_first()
+        .expect("Clap supplies the subcommand name");
+    let Some(name) = name.to_str().filter(|name| {
+        name.as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    }) else {
+        Cli::command()
+            .error(
+                ErrorKind::InvalidSubcommand,
+                "invalid extension command name",
+            )
+            .exit();
+    };
+    let Some(path) = find_extension(name) else {
+        Cli::command()
+            .error(
+                ErrorKind::InvalidSubcommand,
+                format!("unrecognized subcommand '{name}'"),
+            )
+            .exit();
+    };
+    let mut child = std::process::Command::new(path);
+    child.args(args);
+    // Replacing this process on Unix also preserves termination by signal.
+    #[cfg(unix)]
+    let error = {
+        use std::os::unix::process::CommandExt;
+        child.exec()
+    };
+    #[cfg(not(unix))]
+    let error = match child.status() {
+        Ok(status) => return status.code().unwrap_or(1),
+        Err(error) => error,
+    };
+    eprintln!("error: could not start extension '{name}': {error}");
+    126
+}
+
+fn find_extension(name: &str) -> Option<PathBuf> {
+    // An explicit .exe on Windows avoids Command's implicit batch-file shell quoting.
+    let filename = format!("tokenfold-{name}{}", std::env::consts::EXE_SUFFIX);
+    find_on_path(&filename)
+}
+
+fn find_on_path(filename: &str) -> Option<PathBuf> {
+    let search = std::env::var_os("PATH")?;
+    std::env::split_paths(&search)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .find_map(|dir| {
+            let dir = if dir.is_absolute() {
+                dir
+            } else {
+                std::env::current_dir().ok()?.join(dir)
+            };
+            let candidate = dir.join(filename);
+            if !candidate.is_absolute() {
+                return None;
+            }
+            let meta = candidate.metadata().ok()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o111 == 0 {
+                    return None;
+                }
+            }
+            meta.is_file().then_some(candidate)
+        })
+}
+
 fn overrides_for(
     global: &GlobalFlags,
     preset: Option<PresetArg>,
     target_tokens: Option<usize>,
     format: Option<FormatArg>,
-    disable: Vec<String>,
     store_originals: bool,
     retrieve_namespace: Option<String>,
 ) -> CliOverrides {
@@ -463,7 +714,8 @@ fn overrides_for(
         preset,
         target_tokens,
         format,
-        disable,
+        compressors: global.compressors.clone(),
+        disable: global.disable.clone(),
         json: global.json,
         no_color: global.no_color,
         quiet: global.quiet,
@@ -472,6 +724,7 @@ fn overrides_for(
         enable: global.enable.clone(),
         store_originals,
         retrieve_namespace,
+        retrieval_ttl_seconds: global.retrieval_ttl_secs,
     }
 }
 
@@ -507,12 +760,24 @@ fn build_policy(
     preview: bool,
     encoding: Option<EncodingArg>,
     retrieval_store: Option<PathBuf>,
+    representation: Representation,
+    args: FidelityArgs,
+    require_target: bool,
 ) -> Result<CompressionPolicy, TokenFoldError> {
     let mut builder = CompressionPolicy::builder()
+        .representation(representation)
+        .require_target(require_target)
         .preview(preview)
         .preset(effective.preset)
         .task_scope(effective.task_scope)
         .preserve_latest_user_message(effective.preserve_latest_user_message)
+        .thresholds(effective.thresholds)
+        .reserve_output_tokens(effective.reserve_output_tokens)
+        .role_policy(effective.role_policy)
+        .excluded_tools(effective.tool_policy.excluded_tools.clone())
+        .protect_reads(effective.tool_policy.protect_reads.unwrap_or(true))
+        .protect_recent_turns(effective.tool_policy.protect_recent_turns)
+        .tool_pruning(effective.tool_policy.pruning.clone())
         .experimental(effective.experimental)
         .store_originals(effective.retrieval_store_originals)
         .retrieval_namespace(effective.retrieval_namespace.clone())
@@ -529,14 +794,57 @@ fn build_policy(
     if let Some(t) = effective.target_tokens {
         builder = builder.target_tokens(t);
     }
+    if let Some(deadline_ms) = effective.deadline_ms {
+        builder = builder.deadline_ms(deadline_ms);
+    }
     for id in &effective.disabled {
         builder = builder.disable(id.clone());
     }
     for id in &effective.enable {
         builder = builder.enable(id.clone());
     }
+    let fidelity = args.fidelity.unwrap_or(if prune {
+        Fidelity::Reversible
+    } else {
+        Fidelity::Lossless
+    });
+    if prune && fidelity != Fidelity::Reversible {
+        return Err(TokenFoldError::ConfigError(
+            "--prune is an alias for reversible fidelity".into(),
+        ));
+    }
+    if fidelity == Fidelity::Lossless && (keep_ratio.is_some() || !preserve.is_empty()) {
+        return Err(TokenFoldError::ConfigError(
+            "keep-ratio and preserve require a pruning fidelity".into(),
+        ));
+    }
+    let keep_ratio = if fidelity == Fidelity::Lossless {
+        None
+    } else {
+        keep_ratio.or(effective.default_keep_ratio).or_else(|| {
+            (effective.target_tokens.is_none() && !effective.tool_policy.pruning.is_empty())
+                .then_some(1.0)
+        })
+    };
+    validate_compression_request(effective.target_tokens, require_target, prune, keep_ratio)?;
+    let prune = prune
+        || (fidelity != Fidelity::Lossless
+            && (keep_ratio.is_some() || effective.target_tokens.is_some() || !preserve.is_empty()));
+    builder = builder
+        .fidelity(fidelity)
+        .allow_unrecoverable(args.allow_unrecoverable)
+        .preserve_patterns(&args.preserve_patterns)?;
     if prune {
-        builder = builder.store_originals(true);
+        if fidelity == Fidelity::Reversible
+            && !effective.retrieval_authorized_namespaces.is_empty()
+            && !effective
+                .retrieval_authorized_namespaces
+                .contains(&effective.retrieval_namespace)
+        {
+            return Err(TokenFoldError::ConfigError(
+                "pruning namespace is unauthorized".into(),
+            ));
+        }
         builder = builder.pruning(tokenfold_core::PruningPolicy {
             keep_ratio,
             preserve_paths: preserve.to_vec(),
@@ -545,14 +853,6 @@ fn build_policy(
         });
     }
     builder.build()
-}
-
-fn resolve_format(
-    effective_format: Option<InputFormat>,
-    bytes: &[u8],
-    from_wrap: bool,
-) -> InputFormat {
-    effective_format.unwrap_or_else(|| format::detect_format(bytes, from_wrap))
 }
 
 fn write_payload(output: Option<&std::path::Path>, bytes: &[u8]) -> Result<(), TokenFoldError> {
@@ -617,12 +917,12 @@ fn validate_compression_request(
     }
     if require_target && target_tokens.is_none() {
         return Err(TokenFoldError::ConfigError(
-            "--require-target requires --target-tokens".to_string(),
+            "--require-target requires a target token budget".to_string(),
         ));
     }
     if prune && target_tokens.is_none() && keep_ratio.is_none() {
         return Err(TokenFoldError::ConfigError(
-            "--prune requires --target-tokens or --keep-ratio".to_string(),
+            "--prune requires a target token budget or keep ratio".to_string(),
         ));
     }
     if let Some(ratio) = keep_ratio
@@ -653,6 +953,16 @@ fn receipt_bytes(
             report.output_encoding,
         ).into_bytes(),
     };
+    if matches!(format, ReceiptFormatArg::Text)
+        && let Some(fidelity) = report.fidelity
+    {
+        bytes.extend_from_slice(format!("\nfidelity: {fidelity}").as_bytes());
+    }
+    if matches!(format, ReceiptFormatArg::Text)
+        && let Some(digest) = &report.feature_digest
+    {
+        bytes.extend_from_slice(format!("\nfeature_digest: {digest}").as_bytes());
+    }
     bytes.push(b'\n');
     Ok(bytes)
 }
@@ -675,19 +985,10 @@ fn emit_receipt(
     Ok(())
 }
 
-fn hard_target_unmet(report: &tokenfold_core::report::CompressionReport) -> bool {
-    use tokenfold_core::report::BudgetStatus;
-    report.budget.as_ref().is_some_and(|budget| {
-        matches!(
-            budget.status,
-            BudgetStatus::BestEffort | BudgetStatus::Unreachable
-        )
-    })
-}
-
 #[allow(clippy::too_many_arguments)]
 fn cmd_inspect(
     global: &GlobalFlags,
+    fidelity: FidelityArgs,
     input: Input,
     format: Option<FormatArg>,
     target_tokens: Option<usize>,
@@ -712,13 +1013,11 @@ fn cmd_inspect(
         }
         return Ok(0);
     }
-    validate_compression_request(target_tokens, require_target, prune, keep_ratio)?;
     let overrides = overrides_for(
         global,
         preset,
         target_tokens,
         format,
-        Vec::new(),
         false,
         retrieval_namespace,
     );
@@ -731,15 +1030,18 @@ fn cmd_inspect(
         true,
         encoding,
         retrieval_store,
+        global.representation,
+        fidelity,
+        require_target,
     )?;
     let bytes = read_input(&input, "input")?;
-    let resolved_format = resolve_format(resolved.effective.format, &bytes, false);
-    let output = tokenfold_core::compress(
+    let output = tokenfold_adapters::observation::compress_local(
         CompressionInput {
-            format: resolved_format,
+            format: resolved.effective.format.unwrap_or(InputFormat::Auto),
             bytes,
         },
         &policy,
+        "cli",
     )?;
     emit_receipt(
         &output.report,
@@ -747,7 +1049,7 @@ fn cmd_inspect(
         receipt_file.as_deref(),
         true,
     )?;
-    Ok(if require_target && hard_target_unmet(&output.report) {
+    Ok(if require_target && !output.report.meets_exact_target() {
         7
     } else {
         0
@@ -757,6 +1059,7 @@ fn cmd_inspect(
 #[allow(clippy::too_many_arguments)]
 fn cmd_compress(
     global: &GlobalFlags,
+    fidelity: FidelityArgs,
     input: Input,
     output_path: Option<PathBuf>,
     format: Option<FormatArg>,
@@ -772,13 +1075,11 @@ fn cmd_compress(
     receipt_file: Option<PathBuf>,
     receipt_format: ReceiptFormatArg,
 ) -> Result<i32, TokenFoldError> {
-    validate_compression_request(target_tokens, require_target, prune, keep_ratio)?;
     let overrides = overrides_for(
         global,
         preset,
         target_tokens,
         format,
-        Vec::new(),
         false,
         retrieval_namespace,
     );
@@ -791,28 +1092,43 @@ fn cmd_compress(
         false,
         encoding,
         retrieval_store,
+        global.representation,
+        fidelity,
+        require_target,
     )?;
+    maintain_ledger(&resolved.effective);
     let bytes = read_input(&input, "input")?;
-    let resolved_format = resolve_format(resolved.effective.format, &bytes, false);
-    let output = tokenfold_core::compress(
+    let output = tokenfold_adapters::observation::compress_local(
         CompressionInput {
-            format: resolved_format,
+            format: resolved.effective.format.unwrap_or(InputFormat::Auto),
             bytes,
         },
         &policy,
+        "cli",
     )?;
 
-    if require_target && hard_target_unmet(&output.report) {
+    if require_target && !output.report.meets_exact_target() {
         emit_receipt(
             &output.report,
             receipt_format,
             receipt_file.as_deref(),
             false,
         )?;
+        let reason = if output.report.estimator.is_exact {
+            "budget unmet"
+        } else {
+            "budget cannot be verified with an estimated token count"
+        };
         eprintln!(
-            "tokenfold: budget unmet: achieved {} tokens; target {}. Output suppressed (--require-target).",
+            "tokenfold: {reason}: counted {} tokens; target {}. Output suppressed (--require-target).",
             output.report.compressed_tokens,
-            target_tokens.expect("validated above"),
+            output
+                .report
+                .budget
+                .as_ref()
+                .and_then(|budget| budget.target_tokens)
+                .or(target_tokens)
+                .expect("validated above"),
         );
         return Ok(7);
     }
@@ -837,8 +1153,24 @@ fn cmd_decode(
     output: Option<PathBuf>,
     from: DecodeFormatArg,
 ) -> Result<i32, TokenFoldError> {
+    use tokenfold_adapters::AdapterFormat;
+    use tokenfold_core::DecodeFormat;
+
     let bytes = read_input(&input, "encoded input")?;
-    let decoded = tokenfold_core::decode(&bytes, from.to_core())?;
+    let provider = |format| {
+        tokenfold_adapters::dedup::expand_line_blocks(format, &bytes).map_err(|error| {
+            TokenFoldError::InvalidInput(format!("cannot expand provider line blocks: {error:?}"))
+        })
+    };
+    let decoded = match from {
+        DecodeFormatArg::Auto => tokenfold_core::decode(&bytes, DecodeFormat::Auto),
+        DecodeFormatArg::Json => tokenfold_core::decode(&bytes, DecodeFormat::Json),
+        DecodeFormatArg::Toon => tokenfold_core::decode(&bytes, DecodeFormat::Toon),
+        DecodeFormatArg::Text => tokenfold_core::decode(&bytes, DecodeFormat::Text),
+        DecodeFormatArg::OpenAiChat => provider(AdapterFormat::OpenAiChat),
+        DecodeFormatArg::OpenAiResponses => provider(AdapterFormat::OpenAiResponses),
+        DecodeFormatArg::AnthropicMessages => provider(AdapterFormat::AnthropicMessages),
+    }?;
     write_payload(output.as_deref(), &decoded)?;
     Ok(0)
 }
@@ -918,7 +1250,7 @@ fn cmd_output_savings(
 }
 
 fn cmd_learn(global: &GlobalFlags, apply: bool) -> Result<i32, TokenFoldError> {
-    let overrides = overrides_for(global, None, None, None, Vec::new(), false, None);
+    let overrides = overrides_for(global, None, None, None, false, None);
     let resolved = config::resolve(&overrides, global.config.as_deref())?;
 
     let records = if resolved.effective.analytics_enabled {
@@ -1035,18 +1367,6 @@ fn apply_mode_change(
     Ok(())
 }
 
-/// Builds a token estimator matching `info`, so per-stage token counts use the same backend as
-/// `compress()` (a precondition for reporting `total_saved_tokens`).
-fn estimator_for(info: &EstimatorInfo) -> Box<dyn TokenEstimator> {
-    if info.backend != "tiktoken" {
-        return Box::new(ByteHeuristicEstimator);
-    }
-    match TiktokenEstimator::o200k_base() {
-        Ok(e) => Box::new(e),
-        Err(_) => Box::new(ByteHeuristicEstimator),
-    }
-}
-
 /// `(combined_output, exit_code, duration_ms, stdout_bytes, stderr_bytes)` from a wrapped child.
 type ChildRun = (Vec<u8>, Option<i32>, u64, usize, usize);
 
@@ -1070,6 +1390,94 @@ fn run_child(program: &str, args: &[String]) -> Result<ChildRun, TokenFoldError>
         child_output.stdout.len(),
         child_output.stderr.len(),
     ))
+}
+
+fn is_git_status(program: &str, args: &[String]) -> bool {
+    if !Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("git") || name.eq_ignore_ascii_case("git.exe")
+        })
+    {
+        return false;
+    }
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+            | "--super-prefix" => {
+                args.next();
+            }
+            "status" => return true,
+            arg if !arg.starts_with('-') => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn stored_wrap_truncation(
+    raw: &[u8],
+    mut candidate: Vec<u8>,
+    config: &config::Effective,
+    expired: impl Fn() -> bool,
+) -> Option<(Vec<u8>, RetrievalMarker)> {
+    let namespace = &config.retrieval_namespace;
+    let ttl = config
+        .retrieval_ttl_seconds
+        .unwrap_or(tokenfold_core::retrieval_store::DEFAULT_TTL_SECONDS);
+    if config.retrieval_backend != "filesystem"
+        || ttl < tokenfold_core::budget::MIN_LOSSY_TTL_SECONDS
+        || (!config.retrieval_authorized_namespaces.is_empty()
+            && !config.retrieval_authorized_namespaces.contains(namespace))
+        || config
+            .retrieval_max_restore_bytes
+            .is_some_and(|limit| raw.len() > limit)
+        || candidate.len() >= raw.len()
+    {
+        return None;
+    }
+    let hash = tokenfold_core::retrieval_store::hex_sha256(raw);
+    let marker = format!(
+        "[tokenfold:retrieve hash={hash} alg=sha256 namespace={namespace} bytes={} ttl={ttl}]\n",
+        raw.len()
+    );
+    if tokenfold_core::transforms::redaction::contains_secret(marker.as_bytes()) {
+        return None;
+    }
+    if !candidate.is_empty() && !candidate.ends_with(b"\n") {
+        candidate.push(b'\n');
+    }
+    candidate.extend_from_slice(marker.as_bytes());
+    if tokenfold_core::pipeline::wrap_candidate_baseline_tokens(
+        raw,
+        &candidate,
+        InputFormat::CommandOutput,
+        &expired,
+    )
+    .is_none()
+        || expired()
+    {
+        return None;
+    }
+    let store = RetrievalStore::filesystem(
+        config
+            .retrieval_store_path
+            .clone()
+            .unwrap_or_else(tokenfold_core::retrieval_store::default_store_path),
+    );
+    // The store screens the entire raw original before creating any files, including the omitted bytes.
+    let marker = store
+        .store_batch_with_strategy_until(
+            &[(raw, namespace.as_str(), Some(ttl))],
+            config.retrieval_max_store_bytes,
+            Some(&RetrievalStrategy::new("wrap_truncation", "1.0.0")),
+            expired,
+        )
+        .ok()??
+        .pop()?;
+    Some((candidate, marker))
 }
 
 /// Inputs to [`build_pipeline_report`]. Grouped into a struct because there are too many for a
@@ -1104,8 +1512,8 @@ fn build_pipeline_report(p: BuildPipeline) -> PipelineReport {
     let report = p.report;
 
     // --- RTK stage ---
-    // When RTK ran there is no tokenfold filter between it and compress(), so RTK's output *is*
-    // the compress input; tokens == report.original_tokens.
+    // The effective result of the RTK stage is the input to compression; after
+    // a rollback this is the captured original rather than RTK's filtered output.
     let (rtk_output_bytes, rtk_output_tokens) = if p.rtk_ran {
         (Some(p.compress_input_bytes), Some(report.original_tokens))
     } else {
@@ -1215,19 +1623,35 @@ fn cmd_wrap(
             "wrap requires a command after `--`, e.g. `tokenfold wrap -- git diff`".to_string(),
         ));
     };
+    let preserve_git_status = is_git_status(program, args);
 
     let overrides = overrides_for(
         global,
         None,
         None,
         None,
-        Vec::new(),
         store_originals,
         retrieve_namespace,
     );
     let resolved = config::resolve(&overrides, global.config.as_deref())?;
     validate_enable_requires_experimental(&resolved.effective)?;
-    let policy = build_policy(&resolved.effective, false, None, &[], false, None, None)?;
+    let mut policy = build_policy(
+        &resolved.effective,
+        false,
+        None,
+        &[],
+        false,
+        None,
+        None,
+        global.representation,
+        FidelityArgs::default(),
+        false,
+    )?;
+    let wrap_limit = std::time::Duration::from_millis(policy.deadline_ms.unwrap_or(250));
+    policy.deadline_ms = Some(wrap_limit.as_millis() as u64);
+    policy.store_originals &= !resolved.project_retrieval_settings;
+    let feature_digest = tokenfold_core::features::snapshot(&policy).feature_digest;
+    maintain_ledger(&resolved.effective);
 
     // --- Stage 1: acquire command output, RTK-composed or direct. ---
     // RTK preflight runs *before* the child. If RTK is missing/incompatible we fail open
@@ -1240,32 +1664,83 @@ fn cmd_wrap(
     let mut rtk_stage_status = "not_applicable".to_string();
     let mut rtk_bypass_reason: Option<String> = None;
 
-    let (raw, child_exit_code, duration_ms, stdout_bytes, stderr_bytes) = if use_rtk {
-        match rtk::preflight() {
-            rtk::Preflight::Ready { path, version } => {
-                let run = rtk::run(&path, &version, &argv, rtk_capture_raw)?;
-                rtk_ran = true;
-                rtk_version = Some(run.version.clone());
-                rtk_duration_ms = Some(run.duration_ms);
-                rtk_raw_capture = run.raw_capture;
-                rtk_stage_status = run.stage_status.clone();
-                let n = run.output.len();
-                (run.output, run.exit_code, run.duration_ms as u64, n, 0)
+    let (mut raw, child_exit_code, duration_ms, mut stdout_bytes, stderr_bytes) =
+        if use_rtk && !preserve_git_status {
+            match rtk::preflight() {
+                rtk::Preflight::Ready { path, version } => {
+                    let run = rtk::run(&path, &version, &argv, rtk_capture_raw)?;
+                    rtk_ran = true;
+                    rtk_version = Some(run.version.clone());
+                    rtk_duration_ms = Some(run.duration_ms);
+                    rtk_raw_capture = run.raw_capture;
+                    rtk_stage_status = run.stage_status.clone();
+                    if !rtk_capture_raw {
+                        rtk_bypass_reason = Some(
+                            "pre-RTK output was not captured; external rewrite not verified".into(),
+                        );
+                    }
+                    let n = run.output.len();
+                    (run.output, run.exit_code, run.duration_ms as u64, n, 0)
+                }
+                rtk::Preflight::FailOpen { status, note } => {
+                    rtk_stage_status = status;
+                    rtk_bypass_reason = Some(note);
+                    run_child(program, args)?
+                }
             }
-            rtk::Preflight::FailOpen { status, note } => {
-                rtk_stage_status = status;
-                rtk_bypass_reason = Some(note);
-                run_child(program, args)?
-            }
+        } else {
+            run_child(program, args)?
+        };
+
+    let requested_format = resolved.effective.format.unwrap_or(InputFormat::Auto);
+    if !matches!(
+        requested_format,
+        InputFormat::Auto | InputFormat::OpenAiJson | InputFormat::AnthropicJson
+    ) || !raw.trim_ascii_start().starts_with(b"{")
+    {
+        // Core needs the default counter even on fallback; first load is not optional work.
+        tokenfold_core::pipeline::configured_estimator();
+    }
+    let budget_start = std::time::Instant::now();
+    let remaining = || wrap_limit.saturating_sub(budget_start.elapsed());
+    let mut rtk_baseline_tokens = None;
+    let mut rtk_never_worse_reverted = false;
+    if let Some(capture) = rtk_raw_capture
+        .as_ref()
+        .filter(|capture| capture.completeness == "complete")
+    {
+        let reason = if tokenfold_core::router::json_is_invalid(requested_format, &capture.bytes) {
+            Some("invalid JSON in complete RTK raw capture")
+        } else if tokenfold_core::router::has_workflow_tags(&capture.bytes) {
+            Some("workflow tag in complete RTK raw capture")
+        } else if capture.bytes != raw {
+            rtk_baseline_tokens = tokenfold_core::pipeline::wrap_candidate_baseline_tokens(
+                &capture.bytes,
+                &raw,
+                requested_format,
+                || remaining().is_zero(),
+            );
+            rtk_never_worse_reverted = rtk_baseline_tokens.is_none() || remaining().is_zero();
+            rtk_never_worse_reverted
+                .then_some("RTK rewrite grew or could not be verified within budget")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            raw.clone_from(&capture.bytes);
+            stdout_bytes = raw.len();
+            rtk_stage_status = "rolled_back".into();
+            rtk_bypass_reason = Some(reason.into());
         }
-    } else {
-        run_child(program, args)?
-    };
+    }
+    let protect_workflow = tokenfold_core::router::has_workflow_tags(&raw);
+    let invalid_json =
+        !preserve_git_status && tokenfold_core::router::json_is_invalid(requested_format, &raw);
 
     // Check for a trusted filter pack matching the invoked argv *before* the generic
     // compress() pipeline runs. Composition choice (a command filter may run either before
     // or alongside generic log_compaction): the filter stage-pipeline runs first, its own
-    // never_worse guard ensures it never hands compress() anything worse than the true raw
+    // candidate guard ensures it never hands compress() growth over the true raw
     // bytes, and its (possibly reduced) output is simply what compress() then sees as its
     // input â€” no special bypass path in `pipeline.rs`. One side effect of this choice:
     // `CompressionReport.original_tokens`/`saved_tokens` reflect the post-filter input to
@@ -1276,9 +1751,27 @@ fn cmd_wrap(
     // filtering, so tokenfold's overlapping filter pack is skipped. Mandatory redaction,
     // generic compression, safety rollback, and the compress-level never_worse guard still run
     // (they live inside compress()).
-    let (pipeline_input, filter_pack_id, filter_version, filter_never_worse_reverted) = if rtk_ran {
+    let mut truncation_attempted = false;
+    let mut wrap_marker = None;
+    let thresholds = policy.thresholds;
+    let (pipeline_input, filter_pack_id, filter_version, filter_never_worse_reverted) = if rtk_ran
+        || preserve_git_status
+        || protect_workflow
+        || invalid_json
+        || remaining().is_zero()
+    {
         (raw.clone(), None, None, false)
     } else {
+        let mut raw_tokens = None;
+        let mut enough_tokens = |minimum: usize| {
+            minimum == 0
+                || raw_tokens
+                    .get_or_insert_with(|| {
+                        tokenfold_core::pipeline::configured_estimator()
+                            .count_bytes_until(&raw, &mut || remaining().is_zero())
+                    })
+                    .is_some_and(|tokens| tokens >= minimum)
+        };
         let filter_match = tokenfold_core::filters::resolve_matching_filter(
             &tokenfold_core::filters::FilterLookup {
                 argv: &argv,
@@ -1291,34 +1784,124 @@ fn cmd_wrap(
             },
         );
         match &filter_match {
-            Some(matched) => {
-                let filtered = matched.filter.apply(&raw)?;
-                let guarded = tokenfold_core::filters::never_worse(&raw, &filtered);
+            Some(matched)
+                if !remaining().is_zero()
+                    && enough_tokens(thresholds.min_unit_tokens)
+                    && (!matched.filter.stages.iter().any(|stage| {
+                        use tokenfold_core::filters::Stage;
+                        matches!(
+                            stage,
+                            Stage::MaxLines { .. }
+                                | Stage::Truncate { .. }
+                                | Stage::Head { .. }
+                                | Stage::Tail { .. }
+                        )
+                    }) || (enough_tokens(thresholds.min_lossy_tokens)
+                        && thresholds.shell_size_allowed(&raw)))
+                    && !remaining().is_zero() =>
+            {
+                let (filtered, truncated) = matched
+                    .filter
+                    .apply_with_truncation_until(&raw, || remaining().is_zero())?
+                    .unwrap_or_else(|| (raw.clone(), false));
+                truncation_attempted = truncated;
+                let (bytes, reverted) = if truncated {
+                    let stored = if policy.store_originals && !remaining().is_zero() {
+                        stored_wrap_truncation(&raw, filtered, &resolved.effective, || {
+                            remaining().is_zero()
+                        })
+                    } else {
+                        None
+                    };
+                    match stored {
+                        Some((bytes, marker)) => {
+                            wrap_marker = Some(marker);
+                            (bytes, false)
+                        }
+                        None => (raw.clone(), false),
+                    }
+                } else {
+                    let verified = raw != filtered
+                        && tokenfold_core::pipeline::wrap_candidate_baseline_tokens(
+                            &raw,
+                            &filtered,
+                            requested_format,
+                            || remaining().is_zero(),
+                        )
+                        .is_some();
+                    if verified && !remaining().is_zero() {
+                        (filtered, false)
+                    } else {
+                        (raw.clone(), true)
+                    }
+                };
                 (
-                    guarded.bytes,
+                    bytes,
                     Some(matched.pack_id.clone()),
                     Some(matched.filter.version.clone()),
-                    !guarded.used_filtered,
+                    reverted,
                 )
             }
-            None => (raw.clone(), None, None, false),
+            _ => (raw.clone(), None, None, false),
         }
     };
 
-    let resolved_format = resolve_format(resolved.effective.format, &pipeline_input, true);
+    let preserve_output = preserve_git_status || truncation_attempted || invalid_json;
+    let format = if invalid_json {
+        InputFormat::CommandOutput
+    } else if preserve_output {
+        // Pass the full fallback, or the marked truncation, through mandatory redaction only.
+        policy.disabled.extend(
+            tokenfold_core::modes::ALL_ENTRIES
+                .iter()
+                .map(|entry| entry.transform_id.as_str().to_owned()),
+        );
+        if truncation_attempted {
+            policy.store_originals = false;
+        }
+        InputFormat::CommandOutput
+    } else {
+        requested_format
+    };
+    let compress_input_bytes = pipeline_input.len();
     let compression_input = CompressionInput {
-        format: resolved_format,
+        format,
         bytes: pipeline_input.clone(),
     };
     let compress_start = std::time::Instant::now();
-    let mut output = tokenfold_core::compress(compression_input, &policy)?;
+    let mut output = if invalid_json {
+        tokenfold_core::pipeline::compress_invalid_json(compression_input, &policy, "wrap")
+    } else {
+        tokenfold_core::pipeline::compress_wrapped(compression_input, &policy, budget_start)
+    }?;
+    output.report.feature_digest = Some(feature_digest);
     let compress_ms = compress_start.elapsed().as_secs_f64() * 1000.0;
-
-    let compress_never_worse = output.report.compressed_tokens > output.report.original_tokens;
-    if compress_never_worse {
-        output.bytes = pipeline_input.clone();
+    let deadline_elapsed = || remaining().is_zero();
+    if !invalid_json && deadline_elapsed() && !preserve_git_status {
+        tokenfold_core::pipeline::note_deadline(&mut output.report);
     }
-    let never_worse_applied = filter_never_worse_reverted || compress_never_worse;
+
+    let redaction_applied =
+        output.report.transforms.iter().any(|entry| {
+            entry.id == "secret_redaction" && entry.status == TransformStatus::Applied
+        });
+    let compress_never_worse =
+        !redaction_applied && output.report.compressed_tokens > output.report.original_tokens;
+    if compress_never_worse || (preserve_output && !redaction_applied) {
+        output.bytes = pipeline_input;
+    }
+    if let Some(marker) = &wrap_marker {
+        output.report.retrieval = Some(RetrievalReport {
+            store_namespace: marker.namespace.clone(),
+            hash_algorithm: marker.alg.into(),
+            marker_count: 1,
+            ttl_seconds: marker.ttl_seconds,
+            persisted_original_bytes: marker.bytes,
+            skipped_original_bytes: 0,
+        });
+    }
+    let never_worse_applied =
+        filter_never_worse_reverted || compress_never_worse || rtk_never_worse_reverted;
 
     // --- Stage 2 accounting: CCR raw-capture ingestion. ---
     // The transient tee file was already deleted by rtk::run's RAII guard once its bytes were
@@ -1331,22 +1914,53 @@ fn cmd_wrap(
     let mut raw_stored = false;
     if let Some(cap) = &rtk_raw_capture {
         if cap.completeness == "complete" {
-            let est = estimator_for(&output.report.estimator);
             raw_input_bytes = Some(cap.bytes.len());
-            raw_input_tokens = Some(est.count_bytes(&cap.bytes));
+            raw_input_tokens = if cap.bytes == raw {
+                Some(output.report.original_tokens)
+            } else {
+                rtk_baseline_tokens
+            };
+        }
+        if invalid_json {
+            rtk_bypass_reason
+                .get_or_insert_with(|| "raw capture not persisted after invalid JSON".into());
+        } else if rtk_stage_status == "rolled_back" {
+            // The complete capture is already the Core input; no duplicate RTK evidence is needed.
+        } else if deadline_elapsed()
+            || output
+                .report
+                .bypass
+                .as_ref()
+                .is_some_and(|bypass| bypass.reason == "deadline")
+        {
+            tokenfold_core::pipeline::note_deadline(&mut output.report);
+            rtk_bypass_reason = Some("raw capture not persisted after compression deadline".into());
+        } else if cap.completeness == "complete" {
             let store = tokenfold_core::retrieval_store::RetrievalStore::open(
                 &resolved.effective.retrieval_backend,
                 "sha256",
                 resolved.effective.retrieval_store_path.clone(),
             )?;
-            match store.store(
-                &cap.bytes,
-                &resolved.effective.retrieval_namespace,
-                resolved.effective.retrieval_ttl_seconds,
+            match store.store_batch_within_until(
+                &[(
+                    &cap.bytes,
+                    &resolved.effective.retrieval_namespace,
+                    resolved.effective.retrieval_ttl_seconds,
+                )],
+                None,
+                deadline_elapsed,
             ) {
-                Ok(marker) => {
+                Ok(Some(mut markers)) => {
                     raw_stored = true;
-                    rtk_evidence_ref = Some(marker.hash);
+                    rtk_evidence_ref = markers.pop().map(|marker| marker.hash);
+                    if deadline_elapsed() {
+                        tokenfold_core::pipeline::note_deadline(&mut output.report);
+                    }
+                }
+                Ok(None) => {
+                    tokenfold_core::pipeline::note_deadline(&mut output.report);
+                    rtk_bypass_reason =
+                        Some("raw capture not persisted after compression deadline".into());
                 }
                 Err(TokenFoldError::SafetyViolation(_)) => {
                     // Never persisted; the receipt labels the pre-RTK stage unrecoverable.
@@ -1384,9 +1998,9 @@ fn cmd_wrap(
             // What compress() actually sees: post-RTK bytes on the RTK path, post-filter bytes on
             // the fail-open path (pipeline_input == raw.clone() when rtk ran). The true pre-filter
             // raw byte count stays visible via CommandReport.raw_output_bytes.
-            compress_input_bytes: pipeline_input.len(),
+            compress_input_bytes,
             final_output_bytes,
-            store_originals,
+            store_originals: store_originals && !invalid_json,
             compress_ms,
             report: &output.report,
         });
@@ -1406,7 +2020,13 @@ fn cmd_wrap(
         filter_pack_id,
         filter_version,
         never_worse_applied,
-        bypass_reason: None,
+        bypass_reason: if invalid_json {
+            Some("invalid_json".into())
+        } else if let Some(bypass) = &output.report.bypass {
+            Some(bypass.reason.clone())
+        } else {
+            (truncation_attempted && wrap_marker.is_none()).then(|| "truncation_not_stored".into())
+        },
     });
 
     write_payload(None, &output.bytes)?;
@@ -1440,18 +2060,18 @@ fn cmd_benchmark(
             "benchmark requires at least one fixture path".to_string(),
         ));
     }
-    let policy = CompressionPolicy::builder().build()?;
+    let policy = CompressionPolicy::builder()
+        .representation(global.representation)
+        .fidelity(Fidelity::Lossless)
+        .build()?;
 
     let mut rows = Vec::new();
     for path in &fixtures {
         let bytes = std::fs::read(path)?;
-        let resolved_format = format
-            .map(FormatArg::to_input_format)
-            .unwrap_or_else(|| format::detect_format(&bytes, false));
         let start = std::time::Instant::now();
         let output = tokenfold_core::compress(
             CompressionInput {
-                format: resolved_format,
+                format: format.map_or(InputFormat::Auto, FormatArg::to_input_format),
                 bytes,
             },
             &policy,
@@ -1491,33 +2111,23 @@ fn cmd_benchmark(
     Ok(0)
 }
 
-fn cmd_init(global: &GlobalFlags, agent: String, dry_run: bool) -> Result<i32, TokenFoldError> {
+fn cmd_init(
+    global: &GlobalFlags,
+    agent: String,
+    dry_run: bool,
+    output_hook: bool,
+) -> Result<i32, TokenFoldError> {
+    use agent_config::Integration;
     if !matches!(agent.as_str(), "claude" | "claude-code") {
         return unsupported_agent(global, &agent, dry_run, false);
     }
-    let path = std::env::current_dir()?.join(".mcp.json");
-    let mut config = read_mcp_config(&path)?;
-    let root = config.as_object_mut().ok_or_else(|| {
-        TokenFoldError::InternalError("validated MCP config stopped being an object".to_string())
-    })?;
-    root.entry("mcpServers")
-        .or_insert_with(|| serde_json::json!({}));
-    let servers = config["mcpServers"].as_object_mut().ok_or_else(|| {
-        TokenFoldError::ConfigError(format!(
-            "{}: mcpServers must be a JSON object",
-            path.display()
-        ))
-    })?;
-    servers.insert(
-        "tokenfold".to_string(),
-        serde_json::json!({"command": "tokenfold", "args": ["mcp", "serve"], "env": {}}),
-    );
-    if !dry_run {
-        let bytes = serde_json::to_vec_pretty(&config).map_err(|e| {
-            TokenFoldError::InternalError(format!("failed to serialize MCP config: {e}"))
-        })?;
-        std::fs::write(&path, bytes)?;
-    }
+    let (integration, change) = if output_hook {
+        (Integration::ClaudeOutputHook, ["+ hooks.PostToolUse"])
+    } else {
+        (Integration::Mcp, ["+ mcpServers.tokenfold"])
+    };
+    let path = integration.path(&std::env::current_dir()?);
+    let changed = agent_config::install(&path, integration, dry_run)?;
     let message = if dry_run {
         format!("would configure tokenfold in {}", path.display())
     } else {
@@ -1526,62 +2136,60 @@ fn cmd_init(global: &GlobalFlags, agent: String, dry_run: bool) -> Result<i32, T
     if global.json {
         println!(
             "{}",
-            serde_json::json!({ "agent": agent, "supported": true, "dry_run": dry_run, "path": path, "message": message })
+            serde_json::json!({ "agent": agent, "supported": true, "dry_run": dry_run, "path": path, "message": message, "changes": if changed { &change[..] } else { &[] } })
         );
     } else {
         println!("{message}");
+        if dry_run && changed {
+            println!("{}", change[0]);
+        }
     }
     Ok(0)
 }
 
-fn cmd_uninit(global: &GlobalFlags, agent: String) -> Result<i32, TokenFoldError> {
+fn cmd_uninit(
+    global: &GlobalFlags,
+    agent: String,
+    all: bool,
+    output_hook: bool,
+) -> Result<i32, TokenFoldError> {
+    use agent_config::Integration;
     if !matches!(agent.as_str(), "claude" | "claude-code") {
         return unsupported_agent(global, &agent, false, true);
     }
-    let path = std::env::current_dir()?.join(".mcp.json");
-    let mut config = read_mcp_config(&path)?;
-    let removed = config
-        .get_mut("mcpServers")
-        .and_then(serde_json::Value::as_object_mut)
-        .and_then(|servers| servers.remove("tokenfold"))
-        .is_some();
-    if removed {
-        let bytes = serde_json::to_vec_pretty(&config).map_err(|e| {
-            TokenFoldError::InternalError(format!("failed to serialize MCP config: {e}"))
-        })?;
-        std::fs::write(&path, bytes)?;
-    }
-    let message = if removed {
-        format!("removed tokenfold from {}", path.display())
+    let project = std::env::current_dir()?;
+    let hook = Integration::ClaudeOutputHook;
+    let hook_path = hook.path(&project);
+    let removed_extra_hook =
+        all && agent_config::owns_hook(&hook_path)? && agent_config::uninstall(&hook_path, hook)?;
+    let integration = if output_hook { hook } else { Integration::Mcp };
+    let path = integration.path(&project);
+    let removed = agent_config::uninstall(&path, integration)?;
+    let reported_path = if removed_extra_hook && !removed {
+        &hook_path
+    } else {
+        &path
+    };
+    let message = if removed && removed_extra_hook {
+        format!(
+            "removed tokenfold from {} and {}",
+            path.display(),
+            hook_path.display()
+        )
+    } else if removed || removed_extra_hook {
+        format!("removed tokenfold from {}", reported_path.display())
     } else {
         format!("tokenfold was not configured in {}", path.display())
     };
     if global.json {
         println!(
             "{}",
-            serde_json::json!({ "agent": agent, "supported": true, "removed": removed, "path": path, "message": message })
+            serde_json::json!({ "agent": agent, "supported": true, "removed": removed || removed_extra_hook, "path": reported_path, "message": message })
         );
     } else {
         println!("{message}");
     }
     Ok(0)
-}
-
-fn read_mcp_config(path: &Path) -> Result<serde_json::Value, TokenFoldError> {
-    if !path.exists() {
-        return Ok(serde_json::json!({}));
-    }
-    let bytes = std::fs::read(path)?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
-        TokenFoldError::ConfigError(format!("invalid MCP config at {}: {e}", path.display()))
-    })?;
-    if !value.is_object() {
-        return Err(TokenFoldError::ConfigError(format!(
-            "invalid MCP config at {}: root must be a JSON object",
-            path.display()
-        )));
-    }
-    Ok(value)
 }
 
 fn unsupported_agent(
@@ -1608,11 +2216,10 @@ fn unsupported_agent(
 
 fn cmd_doctor(global: &GlobalFlags, agent: Option<String>) -> Result<i32, TokenFoldError> {
     let tiktoken_available = TiktokenEstimator::o200k_base().is_ok();
-    let (config_path, config_error) =
-        match config::resolve(&CliOverrides::default(), global.config.as_deref()) {
-            Ok(r) => (r.config_path, None),
-            Err(e) => (None, Some(e.to_string())),
-        };
+    let proxies = proxy_discovery::discover();
+    let resolved = config::resolve(&CliOverrides::default(), global.config.as_deref());
+    let config_path = resolved.as_ref().ok().and_then(|r| r.config_path.as_ref());
+    let config_error = resolved.as_ref().err().map(ToString::to_string);
 
     // Additive RTK health. RTK is optional, so `missing` is a warning, never a failure.
     let rtk = rtk::doctor_probe();
@@ -1624,9 +2231,7 @@ fn cmd_doctor(global: &GlobalFlags, agent: Option<String>) -> Result<i32, TokenF
         let configured = supported
             && path
                 .as_ref()
-                .and_then(|path| read_mcp_config(path).ok())
-                .and_then(|value| value.pointer("/mcpServers/tokenfold").cloned())
-                .is_some();
+                .is_some_and(|path| agent_config::is_configured(path).unwrap_or(false));
         serde_json::json!({
             "name": name,
             "supported": supported,
@@ -1636,13 +2241,36 @@ fn cmd_doctor(global: &GlobalFlags, agent: Option<String>) -> Result<i32, TokenF
     });
 
     if global.json {
+        // Project config is useful to display but cannot authorize probing files.
+        let trusted = config::resolve_trusted(global.config.as_deref()).ok();
+        let effective = trusted.as_ref();
+        let store = effective.and_then(|config| {
+            RetrievalStore::open(
+                &config.retrieval_backend,
+                "sha256",
+                config.retrieval_store_path.clone(),
+            )
+            .ok()
+        });
+        let default_ledger = tokenfold_core::stats::LedgerStore::default_path();
+        let ledger = effective.map_or(default_ledger.as_path(), |config| {
+            config.analytics_ledger_path.as_path()
+        });
+        let local = tokenfold_adapters::checks::local(
+            &tokenfold_core::paths::data_dir(),
+            store.as_ref(),
+            ledger,
+            tiktoken_available,
+        );
         println!(
             "{}",
             serde_json::json!({
                 "estimator": { "tiktoken_available": tiktoken_available },
-                "config_path": config_path.as_ref().map(|p| p.display().to_string()),
+                "config_path": config_path.map(|p| p.display().to_string()),
                 "config_error": config_error,
                 "agent": agent_status,
+                "proxies": proxies,
+                "local": local,
                 "rtk": {
                     "status": rtk.status,
                     "path": rtk.path,
@@ -1669,6 +2297,17 @@ fn cmd_doctor(global: &GlobalFlags, agent: Option<String>) -> Result<i32, TokenF
         }
         if let Some(e) = &config_error {
             println!("  config error: {e}");
+        }
+        if proxies.is_empty() {
+            println!("  proxy: no verified local proxies");
+        }
+        for proxy in proxies {
+            let version = if proxy.version_matches {
+                "same version as CLI"
+            } else {
+                "different version from CLI"
+            };
+            println!("  proxy: {} ({:?}; {version})", proxy.bind, proxy.preset);
         }
         if let Some(a) = &agent {
             let status = agent_status.as_ref();
@@ -1697,16 +2336,103 @@ fn cmd_doctor(global: &GlobalFlags, agent: Option<String>) -> Result<i32, TokenF
     Ok(if config_error.is_some() { 5 } else { 0 })
 }
 
+fn cmd_features(global: &GlobalFlags, action: FeaturesAction) -> Result<i32, TokenFoldError> {
+    let FeaturesAction::Status {
+        fidelity,
+        preset,
+        target_tokens,
+        require_target,
+        prune,
+        keep_ratio,
+        preserve,
+        encoding,
+        retrieval_namespace,
+    } = action;
+    let overrides = overrides_for(
+        global,
+        preset,
+        target_tokens,
+        None,
+        false,
+        retrieval_namespace,
+    );
+    let resolved = config::resolve(&overrides, global.config.as_deref())?;
+    let policy = build_policy(
+        &resolved.effective,
+        prune,
+        keep_ratio,
+        &preserve,
+        false,
+        encoding,
+        None,
+        global.representation,
+        fidelity,
+        require_target,
+    )?;
+    let snapshot = tokenfold_core::features::snapshot(&policy);
+    if global.json {
+        println!("{}", json_pretty(&snapshot)?);
+    } else {
+        println!("Feature digest: {}", snapshot.feature_digest);
+        for feature in snapshot.features {
+            let state = if feature.enabled { "on" } else { "off" };
+            println!("{:<20} {state:<3} {:?}", feature.id, feature.reason);
+        }
+    }
+    Ok(0)
+}
+
 /// `tokenfold retrieve <hash-or-marker-or-report-path>`.
 fn cmd_retrieve(
     global: &GlobalFlags,
     reference: String,
     namespace_flag: Option<String>,
     retrieval_store: Option<PathBuf>,
+    query: Option<String>,
     output: Option<PathBuf>,
 ) -> Result<i32, TokenFoldError> {
-    let overrides = overrides_for(global, None, None, None, Vec::new(), false, None);
+    let overrides = overrides_for(global, None, None, None, false, None);
     let resolved = config::resolve(&overrides, global.config.as_deref())?;
+    let open_store = || {
+        RetrievalStore::open(
+            &resolved.effective.retrieval_backend,
+            "sha256",
+            retrieval_store
+                .clone()
+                .or_else(|| resolved.effective.retrieval_store_path.clone()),
+        )
+    };
+    if reference == "gc" {
+        if query.is_some() {
+            return Err(TokenFoldError::InvalidInput(
+                "retrieve gc does not accept --query".into(),
+            ));
+        }
+        if namespace_flag.is_some() {
+            return Err(TokenFoldError::InvalidInput(
+                "retrieve gc operates on the whole store, not one namespace".into(),
+            ));
+        }
+        if resolved.project_retrieval_settings {
+            return Err(TokenFoldError::ConfigError(
+                "retrieve gc refuses auto-discovered project retrieval settings; pass a trusted --config".into(),
+            ));
+        }
+        let result = open_store()?.gc(resolved.effective.retrieval_max_store_bytes)?;
+        let text = if global.json {
+            format!("{}\n", json_pretty(&result)?)
+        } else {
+            format!(
+                "Expired originals removed: {}\nEvicted originals: {}\nExpired originals protected by leases: {}\nEviction candidates skipped (protected): {}\n",
+                result.expired_removed,
+                result.evicted_removed,
+                result.retained_protected,
+                result.eviction_skipped_protected,
+            )
+        };
+        write_payload(output.as_deref(), text.as_bytes())?;
+        return Ok(0);
+    }
 
     // A path to an existing `CompressionReport` JSON file: this pass's `RetrievalReport`
     // shape has no per-entry content hash, so there is nothing to recover from a report alone
@@ -1735,23 +2461,32 @@ fn cmd_retrieve(
     let parsed = tokenfold_core::retrieval_store::parse_retrieval_reference(&reference)?;
     let namespace = namespace_flag
         .or(parsed.namespace)
-        .unwrap_or(resolved.effective.retrieval_namespace);
+        .unwrap_or_else(|| resolved.effective.retrieval_namespace.clone());
     let hash = parsed.hash;
+    let query = query.as_deref().map(RetrievalQuery::new).transpose()?;
 
-    let store = tokenfold_core::retrieval_store::RetrievalStore::open(
-        &resolved.effective.retrieval_backend,
-        "sha256",
-        retrieval_store.or(resolved.effective.retrieval_store_path.clone()),
-    )?;
+    let store = open_store()?;
 
-    match store.retrieve_authorized(
-        &hash,
-        &namespace,
-        &resolved.effective.retrieval_authorized_namespaces,
-        resolved.effective.retrieval_max_restore_bytes,
-    ) {
-        tokenfold_core::retrieval_store::RetrievalOutcome::Found(bytes) => {
-            write_payload(output.as_deref(), &bytes)?;
+    match store
+        .retrieve_with_metadata_authorized(
+            &hash,
+            &namespace,
+            &resolved.effective.retrieval_authorized_namespaces,
+            resolved.effective.retrieval_max_restore_bytes,
+        )
+        .filtered_by(query.as_ref())
+    {
+        tokenfold_core::retrieval_store::RetrievalOutcome::Found(entry) => {
+            write_payload(output.as_deref(), &entry.bytes)?;
+            if global.json {
+                eprintln!(
+                    "{}",
+                    json_pretty(&serde_json::json!({
+                        "status": "found",
+                        "strategies": entry.strategies,
+                    }))?
+                );
+            }
             Ok(0)
         }
         tokenfold_core::retrieval_store::RetrievalOutcome::Missing => {
@@ -1785,6 +2520,14 @@ fn cmd_retrieve(
     }
 }
 
+fn maintain_ledger(effective: &config::Effective) {
+    if effective.analytics_enabled {
+        let store =
+            tokenfold_core::stats::LedgerStore::new(effective.analytics_ledger_path.clone());
+        let _ = store.gc_if_due(effective.analytics_retention_days);
+    }
+}
+
 /// Appends redacted ledger metadata for one successful compress/wrap run when
 /// `[analytics].enabled` is true. Best-effort â€” a ledger write failure must never fail the
 /// command it's recording, so errors are silently dropped here (the compression itself already
@@ -1808,11 +2551,7 @@ fn record_to_ledger(
     let record =
         tokenfold_core::stats::record_from_report(report, request_id, timestamp, project_hash);
     let store = tokenfold_core::stats::LedgerStore::new(effective.analytics_ledger_path.clone());
-    if store.append(&record).is_ok() {
-        // Opportunistic retention cleanup: cheap at local-CLI ledger sizes, and means
-        // `[analytics].retention_days` takes effect without a separate maintenance command.
-        let _ = store.gc(effective.analytics_retention_days);
-    }
+    let _ = store.append(&record);
 }
 
 /// Hashes a project/path attribution rather than storing it raw when `hash_project_paths` is
@@ -1851,7 +2590,7 @@ fn cmd_stats(
     window: Option<String>,
     ledger_override: Option<PathBuf>,
 ) -> Result<i32, TokenFoldError> {
-    let overrides = overrides_for(global, None, None, None, Vec::new(), false, None);
+    let overrides = overrides_for(global, None, None, None, false, None);
     let resolved = config::resolve(&overrides, global.config.as_deref())?;
 
     let mut records = Vec::new();
@@ -1892,7 +2631,7 @@ fn cmd_gain(
     since: Option<String>,
     csv: bool,
 ) -> Result<i32, TokenFoldError> {
-    let overrides = overrides_for(global, None, None, None, Vec::new(), false, None);
+    let overrides = overrides_for(global, None, None, None, false, None);
     let resolved = config::resolve(&overrides, global.config.as_deref())?;
 
     let since_arg = since.unwrap_or_else(|| "30d".to_string());
@@ -1920,7 +2659,7 @@ fn cmd_gain(
 /// `tokenfold session [--recent N] [--json]`. Host-session command-wrapping coverage:
 /// total/wrapped/raw commands, bypasses, and `coverage_pct`.
 fn cmd_session(global: &GlobalFlags, recent: Option<usize>) -> Result<i32, TokenFoldError> {
-    let overrides = overrides_for(global, None, None, None, Vec::new(), false, None);
+    let overrides = overrides_for(global, None, None, None, false, None);
     let resolved = config::resolve(&overrides, global.config.as_deref())?;
 
     let records = if resolved.effective.analytics_enabled {
@@ -1944,7 +2683,7 @@ fn cmd_session(global: &GlobalFlags, recent: Option<usize>) -> Result<i32, Token
 
 /// `tokenfold filters list|verify|trust`.
 fn cmd_filters(global: &GlobalFlags, action: FiltersAction) -> Result<i32, TokenFoldError> {
-    let overrides = overrides_for(global, None, None, None, Vec::new(), false, None);
+    let overrides = overrides_for(global, None, None, None, false, None);
     let resolved = config::resolve(&overrides, global.config.as_deref())?;
     match action {
         FiltersAction::List => cmd_filters_list(global, &resolved.effective),

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import * as tf from '../dist/index.js';
+import * as tf from '../dist/_legacy.js';
 import { runtimeFixture, context } from './runtime-fixture.mjs';
 
 test('installed Python and native Node agree on full receipts except timings', t=>{
@@ -24,7 +24,7 @@ async function compare(t) {
     {request:context(),target:20,counter:'estimated',select:true,mode:'best_effort'},
   ];
   const code=`
-import json,sys,tokenfold as tf
+import json,sys; from tokenfold import _legacy as tf
 data=json.load(sys.stdin)
 def content(v): return tf.Data(v['value'],representation=v.get('representation','json')) if isinstance(v,dict) else v
 def request(v):

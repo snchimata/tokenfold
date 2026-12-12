@@ -1,59 +1,48 @@
-"""Keep core-only quickstart checks offline and the explicit v3 path pinned."""
+"""Compile the historical notebook and exercise the public 0.7 tour offline."""
 import ast
 import builtins
 from contextlib import redirect_stdout
 import io
 import json
 from pathlib import Path
-import re
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-NOTEBOOK = ROOT / "examples/quickstart.ipynb"
 
 
-def cells():
-    return json.loads(NOTEBOOK.read_bytes())["cells"]
+def cells(name):
+    return json.loads((ROOT / "examples" / name).read_bytes())["cells"]
 
 
-def select_cell():
-    return next("".join(c["source"]) for c in cells()
-                if c["cell_type"] == "code" and "RUN_SELECT_V3 =" in "".join(c["source"]))
+def test_historical_notebook_sources_keep_select_approval_explicit():
+    archived = cells("quickstart-0.6.ipynb")
+    assert "tokenfold==0.6.2" in "".join(archived[0]["source"])
+    blocks = ["".join(cell["source"]) for cell in archived if cell["cell_type"] == "code"]
+    for index, source in enumerate(blocks):
+        ast.parse(source, filename=f"archived-cell-{index}")
+    select = next(source for source in blocks if "RUN_SELECT_V3 =" in source)
+    for option in ("TOKENFOLD_RUN_SELECT", "TOKENFOLD_SELECT_RUNTIME_CONFIG", "allow_selection=True", "experimental=True"):
+        assert option in select
 
 
-def test_notebook_sources_compile_and_select_requires_explicit_approval():
-    notebook_cells = cells()
-    intro = "".join(notebook_cells[0]["source"])
-    assert "tokenfold==0.6.2" in intro
-    assert "unreleased" not in intro.lower()
-    assert "locally built wheel" not in intro.lower()
-    for i, cell in enumerate(notebook_cells):
-        if cell["cell_type"] == "code":
-            ast.parse("".join(cell["source"]), filename=f"notebook-cell-{i}")
-            assert cell["outputs"] == []
-    source = select_cell()
-    assert 'os.environ.get("TOKENFOLD_RUN_SELECT") == "1"' in source
-    assert 'TOKENFOLD_SELECT_RUNTIME_CONFIG' in source
-    assert 'allow_selection=True' in source
-    assert 'SelectRuntime' in source and 'experimental=True' in source
-    assert 'subprocess.run' not in source and 'sys.path' not in source
-
-
-def test_core_only_notebook_executes_without_model_imports_downloads_or_dispatch(monkeypatch):
+def test_public_notebook_executes_without_provider_imports_or_dispatch(monkeypatch):
     monkeypatch.chdir(ROOT)
-    monkeypatch.delenv("TOKENFOLD_RUN_SELECT", raising=False)
     original = builtins.__import__
-    forbidden = {"torch", "transformers", "peft", "huggingface_hub",
+    forbidden = {"openai", "anthropic", "torch", "transformers", "peft", "huggingface_hub",
                  "tokenfold_select", "tokenfold_select_v3", "onnxruntime", "tokenizers"}
+
     def offline_import(name, *args, **kwargs):
         assert name.split(".")[0] not in forbidden, name
         return original(name, *args, **kwargs)
+
     namespace = {"__name__": "__main__"}
     with patch("builtins.__import__", offline_import), \
          patch("subprocess.run", side_effect=AssertionError("unexpected child")), \
          redirect_stdout(io.StringIO()):
-        for i, cell in enumerate(cells()):
+        for index, cell in enumerate(cells("quickstart.ipynb")):
             if cell["cell_type"] == "code":
-                exec(compile("".join(cell["source"]), f"notebook-cell-{i}", "exec"), namespace)
-    assert namespace["RUN_SELECT_V3"] is False
-    assert namespace["fit_result"].require_met() == "Keep this text unchanged."
+                assert cell["outputs"] == []
+                exec(compile("".join(cell["source"]), f"notebook-cell-{index}", "exec"), namespace)
+    assert namespace["decision"].budget_status == "met"
+    assert namespace["observed"].output == namespace["source"]
+    assert namespace["prepared"].output is namespace["request"]

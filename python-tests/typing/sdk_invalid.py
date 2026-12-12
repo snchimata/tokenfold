@@ -1,6 +1,6 @@
-from tokenfold import fit, Data, Request, JsonObject
-text: JsonObject = fit("text", target_tokens=10).payload
-structured: str = fit(Request.openai({"model": "m", "messages": []}), target_tokens=10).payload
-bad = fit[JsonObject](Data([1]), target_tokens=10)
-fit("text", target_tokens=10, budget_mode="unknown")
-fit(b"bytes", target_tokens=10)
+from tokenfold import JsonObject, prepare, prepare_request, restore
+bad: JsonObject = prepare("text").output
+invalid: str = prepare_request({"model": "m"}, protocol="openai_chat").output
+prepare(b"bytes")
+prepare({"x": 1}, representation="xml")
+restore("text", target_tokens=10)

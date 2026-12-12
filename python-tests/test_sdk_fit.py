@@ -1,7 +1,7 @@
 """Replacement SDK contracts, exercised against an installed wheel."""
 import json
 import pytest
-import tokenfold as tf
+from tokenfold import _legacy as tf
 
 
 def test_native_fit_and_immutable_receipt():
@@ -14,6 +14,19 @@ def test_native_fit_and_immutable_receipt():
     assert tf.Receipt.from_json(result.receipt.to_json()).to_json() == result.receipt.to_json()
     with pytest.raises((AttributeError, TypeError)):
         result.receipt.target_tokens = 0
+
+
+def test_feature_digest_is_preserved_without_changing_archived_receipts():
+    result = tf.fit("short", target_tokens=20)
+    other = tf.fit("much longer context " * 100, target_tokens=20)
+    assert result.budget_status != other.budget_status
+    assert result.receipt.feature_digest == other.receipt.feature_digest
+    wire = json.loads(result.receipt.to_json())
+    assert len(wire["feature_digest"]) == 64
+    assert wire.pop("feature_digest") == result.receipt.feature_digest
+    archived = tf.Receipt.from_json(json.dumps(wire))
+    assert archived.feature_digest is None
+    assert json.loads(archived.to_json()) == wire
 
 
 def test_data_and_full_provider_snapshot():

@@ -14,7 +14,7 @@
 </p>
 
 <p><em>Python-first SDK. TypeScript alongside it. Rust at the core.</em></p>
-<p><em>One <code>fit()</code> workflow for text, JSON, grouped context, and provider requests.</em></p>
+<p><em>Prepare text, JSON and provider requests in-process before you send them.</em></p>
 <p><em>Select for relevance. Core for structural efficiency. One integrated workflow.</em></p>
 
 <br />
@@ -25,11 +25,11 @@
 
 </div>
 
-![Terminal demo: Python fit() code and verified 2,366 to 1,376 token savings from the first frame, followed by Core-first processing and optional Tokenfold Select. Select illustration only.](https://raw.githubusercontent.com/snchimata/tokenfold/a5aafaf9fb48047ed03e42e9cc379de49118b25d/docs/assets/tokenfold-demo.gif)
+![Terminal demo: historical 0.6 Python fit() code and verified 2,366 to 1,376 token savings on the first fixture.](https://raw.githubusercontent.com/snchimata/tokenfold/a5aafaf9fb48047ed03e42e9cc379de49118b25d/docs/assets/tokenfold-demo.gif)
 
 ## Table of contents
 
-[Python quickstart](#quick-start) | [Python fit workflow](#native-sdk-fitting) | [Select](#tokenfold-select) | [Benchmark highlights](#benchmark-highlights) | [Other integrations](#other-integrations) | [How it works](#how-it-works) | [Core](#tokenfold-core) | [Full results](#measured-results) | [Extended tooling](#extended-tooling) | [Safety and auditability](#safety-and-auditability) | [Reproduce the results](#reproduce-the-results) | [Contributing](#contributing) | [License](#license)
+[Python quickstart](#quick-start) | [Python preparation workflow](#native-sdk-fitting) | [Select](#tokenfold-select) | [Benchmark highlights](#benchmark-highlights) | [Other integrations](#other-integrations) | [How it works](#how-it-works) | [Core](#tokenfold-core) | [Full results](#measured-results) | [Extended tooling](#extended-tooling) | [Safety and auditability](#safety-and-auditability) | [Reproduce the results](#reproduce-the-results) | [Contributing](#contributing) | [License](#license)
 
 > **Built for:** Python, TypeScript, and Rust developers and AI teams fitting
 > JSON, tool definitions, and grouped context into LLM requests. Coding-agent,
@@ -39,115 +39,54 @@
 
 ### Python SDK
 
-Python >=3.12. Install the current SDK release; the base workflow needs no
-repository checkout, model, GPU, or ML framework:
-
-```bash
-python -m pip install "tokenfold==0.6.2"
-```
+The 0.7 development SDK supports CPython 3.11+ and prepares text, JSON values and provider request bodies
+in-process. It does not send requests, launch the CLI, or download models. Use the
+0.7 wheel built from this branch to try the API below; the older published API is
+documented in the [0.6 migration guide](docs/sdk-migration-0.6.md).
 
 <a id="native-sdk-fitting"></a>
 
-### Python fit workflow
-
-The SDK fits text, JSON, or grouped context to an explicit token ceiling.
-Fitting is offline and model-free unless you explicitly configure and consent to
-Select. No automatic sending, model downloads, or recoverable pruning occurs.
-
-Default `Data(records)` renders standard compact JSON; opt into the folded
-representation only for consumers you have validated:
-
-```python
-from tokenfold import Data, fit
-
-records = [
-    {"id": i, "service": "checkout-api", "region": "us-east-1",
-     "status": 200, "latency_ms": 42 + i}
-    for i in range(1, 31)
-]
-result = fit(Data(records, representation="folded"), target_tokens=500)
-print(f"{result.original_tokens} -> {result.final_tokens} tokens")
-payload_text = result.require_met()
-print(result.receipt.to_json())
-```
-
-`require_met()` returns the payload only when the exact budget is met; otherwise
-it raises `BudgetUnmetError` or `BudgetIndeterminateError` with the receipt.
-Text/Data/Context return text; full provider requests return JSON objects.
-An exact encoding count is not an exact provider-framing or billing count.
-Explicit best-effort can accept an estimate without calling it exact.
-
-See the [Python example](examples/sdk_fit.py), [migration guide](docs/sdk-migration.md),
-and [0.6.0 validation status](docs/sdk-validation-0.6.0.md). Advanced compression lives
-under `tokenfold.lowlevel`.
-
-For callers using the lower-level compression API, import it from
-`tokenfold.lowlevel`:
+### Python preparation workflow
 
 ```python
 import json
-from tokenfold.lowlevel import InputFormat, compress, decode
+from tokenfold import prepare, restore
 
-records = [
-    {"id": i, "service": "checkout-api", "region": "us-east-1",
-     "status": 200, "latency_ms": 42 + i}
-    for i in range(1, 31)
-]
-raw_bytes = json.dumps(records).encode("utf-8")
-result = compress(raw_bytes, format=InputFormat.JSON)
-print(f"{result.report.original_tokens} -> {result.report.compressed_tokens} tokens")
-assert json.loads(decode(result.payload)) == records
+records = {"answer": 42, "source": "example"}
+decision = prepare(records, target_tokens=32, require_target=True)
+assert json.loads(restore(decision.output)) == records
+print(decision)
 ```
+
+JSON stays ordinary JSON by default; choose `representation="folded"` only for
+consumers you have validated. An unmet or unknown required budget raises
+`BudgetError` without releasing an output. Local counts are not provider usage
+or billing counts. Use `mode="observe"` for the original plus projected savings.
+
+Low-level local tools live under `tokenfold.lowlevel`:
+
+```python
+from tokenfold.lowlevel import count, detect
+
+assert detect(b'{"answer":42}') == "json"
+assert count("plain text").basis == "exact"
+```
+
+See the [Python example](examples/sdk_fit.py) and [0.7 migration guide](docs/sdk-migration.md).
 
 <a id="tokenfold-select"></a>
 
 ## Tokenfold Select
 
-**When structure ends, rank what matters.**
-
-[Tokenfold Select v3][tokenfold-select] is an Apache-2.0, **149.6M-parameter**
-joint-group Ettin scorer, integrated into the SDK's `fit()` workflow.
-Core remains model-free and neither loads nor invokes Select.
-The SDK uses the lightweight maintained [tokenfold-select-runtime](packages/tokenfold-select-runtime/README.md),
-not the superseded v2 package or an implicit direct-bundle loader. Model files are
-acquired separately at an immutable revision; they do not ship in a clone or base SDK.
-Use explicit CPU/FP32 or CUDA/BF16 setup and per-fit selection consent. Import and
-already-fitting Core requests never load weights. Selection is experimental and
-unqualified: grouping and required flags preserve caller-declared dependencies,
-not independent proof of answer quality. No automatic recoverable pruning occurs.
-See [provisioning, accounting, and lifecycle](docs/sdk-migration.md).
-
-### Python Select workflow
-
-After [explicit runtime provisioning](docs/sdk-migration.md#explicit-select-provisioning-and-consent),
-supply the resulting config and allow selection on each fit. Keep dependent
-content in one group or mark it required:
-
-```python
-from tokenfold import Context, Group, SelectRuntime, Tokenfold
-
-context = Context(
-    query="Which change caused the cache failure?",
-    groups=[
-        Group("constraints", "Use only the supplied release evidence.", required=True),
-        Group("changes", "Commit a41f9c changed the Redis TTL to 0ms."),
-        Group("logs", "After that release, cache evictions spiked on shard-02."),
-        Group("notes", "Weekly planning notes cover unrelated roadmap items. " * 40),
-    ],
-)
-with Tokenfold(select=SelectRuntime("select-runtime.json", experimental=True)) as client:
-    result = client.fit(context, target_tokens=96, allow_selection=True)
-    print(result.receipt.to_json())
-    fitted_context = result.require_met()
-    print("Selection applied:", result.selection_applied)
-    print("Kept:", result.groups_kept, "Dropped:", result.groups_dropped)
-```
-
-The full context deliberately exceeds the ceiling. A successful fit requires
-selection; the example does not promise particular kept IDs or answer accuracy.
-If scoring fails or cannot meet the budget, checked access rejects the overflow
-rather than silently returning a successful fit. Already-fitting requests skip
-scoring even when consent is present.
+**When structure ends, rank what matters.** [Tokenfold Select v3][tokenfold-select]
+is an experimental Apache-2.0, 149.6M-parameter joint-group Ettin scorer.
+Core remains model-free and neither loads nor invokes Select. The historical 0.6
+workflow uses the separate [tokenfold-select-runtime](packages/tokenfold-select-runtime/README.md)
+and requires explicit CPU/FP32 or CUDA/BF16 setup and client consent. Provisioning
+and model-assisted selection are not part of the 0.7 Beta 1 public API. See the
+[0.6 instructions](docs/sdk-migration-0.6.md#explicit-select-provisioning-and-consent)
+to reproduce that workflow and the [benchmark notes](#tokenfold-select-v3-benchmarks)
+for its qualification limits.
 
 ## Benchmark highlights
 
@@ -155,15 +94,18 @@ Saved fixture results, not universal savings or downstream quality guarantees:
 
 | Scope | Measured result | Limits and evidence |
 | --- | --- | --- |
-| Core structural compression | **45.6-63.9% on two fixtures, lossless** | Tool schemas and the 30-record API response; exact JSON-value recovery |
-| Core vs. Headroom | **6/6 fixture wins**, 13,071 -> 8,715 tokens (**33.3% saved**) | Default local generic-JSON paths; Tokenfold recovered 6/6 exactly, Headroom matched 4/6 |
-| Tokenfold JSON vs. TOON 4.1.1 | **7/7 fixture wins**, 12,776 vs. 14,841 tokens | 13.9% fewer tokens than TOON in this corpus; both paths round-trip |
+| 0.7 native JSON default | **37.9% fewer local tokens** | 30-record API response, 3,812 -> 2,366; whitespace only, no decode needed |
+| 0.6 structural compression (historical) | **45.6-63.9% on two fixtures, lossless** | Legacy folding, not the 0.7 JSON default; exact JSON-value recovery |
+| 0.6 Core vs. Headroom (historical) | **6/6 fixture wins**, 13,071 -> 8,715 tokens (**33.3% saved**) | Saved 0.6 generic-JSON paths; Tokenfold recovered 6/6 exactly, Headroom matched 4/6 |
+| 0.6 Tokenfold JSON vs. TOON 4.1.1 (historical) | **7/7 fixture wins**, 12,776 vs. 14,841 tokens | 13.9% fewer tokens than TOON in this corpus; both paths round-trip |
 | Opt-in, recoverable pruning | **Up to 96.3% fewer tokens (showcase)** | A 100-row heterogeneous feed; omitted rows stored behind local `$tf_ref` handles, not lossless inline compression |
 
 These structural counts use exact `o200k_base` accounting. Inputs and provenance
 live in [the metric manifest](tests/fixtures/readme_metrics.json); see
 [full comparisons and methods](#measured-results) and the
-[pruning showcase](#recoverable-lossy-pruning). The historical **67.6%** result
+[pruning showcase](#recoverable-lossy-pruning). Under the 0.6 low-level default,
+the bundled 30-record API response fell from 3,812 to 1,376 tokens, a **63.9% reduction**.
+The historical **67.6%** result
 is a 50-record CHANGELOG measurement without a versioned source fixture; it was
 not reproduced in the SDK rerun and is not used in the headline.
 
@@ -184,8 +126,8 @@ CLI, MCP, proxy, and Rust are alternative entry points, not Python prerequisites
 
 | Interface | Install / setup | Primary use case |
 | --- | --- | --- |
-| Python | `python -m pip install "tokenfold==0.6.2"` | Native fitting SDK; start above |
-| TypeScript / Node.js | `npm install tokenfold@0.6.2` | Native fitting; CLI utilities live under `tokenfold/cli` |
+| Python | 0.7 wheel from this branch | In-process SDK; start above |
+| TypeScript / Node.js | 0.7 package and its matching native addon | In-process SDK and npm CLI launcher |
 | MCP | `tokenfold mcp serve` | Coding agents and editors; install the CLI first |
 | CLI | `cargo install tokenfold-cli` | Files, stdin, and shell workflows |
 | Proxy | `cargo install tokenfold-proxy` | Existing OpenAI-compatible clients |
@@ -193,27 +135,25 @@ CLI, MCP, proxy, and Rust are alternative entry points, not Python prerequisites
 
 ### TypeScript / Node.js
 
-Node >=22. Install the published SDK package. Core fitting runs in-process;
-the base install needs neither Python nor a source build:
-
-```sh
-npm install tokenfold@0.6.2
-```
-
-See the [Node example](examples/sdk_fit.mjs) and
-[migration guide](docs/sdk-migration.md):
+Node >=22. The 0.7 SDK works in-process and does not require Python or a running
+proxy. Use a packed 0.7 package and its matching platform addon for the API below.
+The npm `tokenfold` CLI executable remains available; `tokenfold/cli` is no longer
+an importable JavaScript API.
 
 ```js
-import { fit } from "tokenfold";
-const result = await fit("Keep this text unchanged.", { targetTokens: 32 });
-const payload = result.requireMet();
+import { prepare } from "tokenfold";
+
+const decision = await prepare({ answer: 42 }, { targetTokens: 32, requireTarget: true });
+console.log(decision.output);
 ```
+
+See the [Node example](examples/sdk_fit.mjs) and [migration guide](docs/sdk-migration.md).
 
 ### Coding agents and MCP integration
 
 Coding agents can exhaust context limits on large shell outputs. Tokenfold runs as a
 stdio MCP server exposing `tokenfold_compress`, `tokenfold_inspect`,
-`tokenfold_retrieve`, and `tokenfold_stats`, with pre-configured filters for Git
+`tokenfold_detect`, `tokenfold_retrieve`, and `tokenfold_stats`, with pre-configured filters for Git
 status, diffs, build output, and test logs before they consume agent context.
 `tokenfold init` currently supports Claude Code; Codex uses manual MCP
 registration:
@@ -221,26 +161,104 @@ registration:
 ```bash
 tokenfold init --agent claude-code
 tokenfold doctor --agent claude-code
+tokenfold uninit --agent claude-code
 
 # Or connect manually in Codex:
 codex mcp add tokenfold -- tokenfold mcp serve
 ```
 
-`tokenfold init --agent claude-code` merges a project-scoped `.mcp.json` entry without replacing
-other servers; `tokenfold doctor --agent claude-code` verifies it. `tokenfold_inspect`
-is side-effect-free (never returns a modified payload); `tokenfold_retrieve`
+`tokenfold init --agent claude-code` adds a project-scoped `.mcp.json` entry without reformatting
+other settings. Use `--dry-run` to preview the change without writing or printing the config.
+It checks for existing transaction conflicts but does not reserve files or guarantee write access.
+`uninit` restores the original bytes if the file is unchanged; if you edited other settings,
+it removes only Tokenfold's unchanged entry. It refuses edited or manually configured entries.
+If the config existed before installation but is now missing, `uninit` leaves it absent and
+keeps the recovery files.
+The ownership manifest and original backup are stored under Tokenfold's data directory; keep
+that directory private, since the backup may contain credentials. `uninit --all` applies only
+to supported, owned integrations in the current project. `tokenfold doctor --agent claude-code`
+checks the entry. `tokenfold doctor` probes up to four local proxy candidates from the data
+directory without reporting their upstream destinations; an empty list is inconclusive.
+`tokenfold_inspect`
+is side-effect-free (never returns a modified payload). `tokenfold_detect` takes a
+`content` string and returns only its `kind` (for example, `code:rust`), without
+compressing or persisting the input. `tokenfold_retrieve`
 retrieves by hash or marker (report references are reserved but not yet
 resolvable). See
 [`docs/configuration.md`](docs/configuration.md) for tested MCP JSON/TOML and every environment
 override. Trusted filters for Git, build, and test output
 are available through `tokenfold filters list`.
 
+Launch native Claude Code or a supported Codex exec session through a local proxy:
+
+```bash
+tokenfold launch --list
+tokenfold launch claude --dry-run --1m --tool-search auto:5
+tokenfold launch claude -- --continue
+tokenfold launch codex --dry-run -- exec --json
+tokenfold launch codex -- exec --json "Summarize the working tree"
+tokenfold launch codex -- -- "Summarize the working tree"
+tokenfold launch codex -- resume --last "List the open questions"
+```
+
+The JSON preview lists only Tokenfold-managed environment and argument values;
+it counts other arguments without printing them. It writes no files, reads no
+agent credentials, and shows port `0` as the OS-assigned port placeholder unless
+`TOKENFOLD_PORT` is set. Claude's existing `ENABLE_TOOL_SEARCH` wins over the
+launcher flag. The Codex preview shows the built-in OpenAI API route, not a
+custom provider or a ChatGPT sign-in route. Put `exec` or `e` immediately after
+Tokenfold's `--` to preview the matching subcommand overrides. Use Codex's own
+`--` before a literal prompt that resembles a CLI option.
+
+Add `--quiet-env` before `--` to set `NO_COLOR=1`, `PAGER=cat`, `GIT_PAGER=cat`,
+`CARGO_TERM_PROGRESS_WHEN=never`, `NPM_CONFIG_PROGRESS=false`, and `PIP_PROGRESS_BAR=off`
+only for the launched agent and its children. `--dry-run` shows those overrides;
+without the flag, the agent inherits these variables as usual.
+
+Codex live launch requires the native Codex CLI **0.147.0** on `PATH`, an
+explicit `CODEX_API_KEY`, and no `CODEX_ACCESS_TOKEN`. Interactive use requires
+a terminal and an existing native Codex API-key login with the same key.
+Tokenfold checks the login type without changing it; the proxy rejects a
+different key before sending anything upstream. The interactive launcher
+supports `resume --last`, `--no-alt-screen`, `--model`, and
+`--sandbox read-only|workspace-write`. For an initial interactive prompt, put
+Codex's literal `--` after Tokenfold's own `--`, as shown above.
+Use native `--` after `resume --last` as well if the prompt resembles a command.
+
+For non-interactive use, put `exec` (or `e`) immediately after Tokenfold's
+`--`. That mode also supports `--json`, `--ephemeral`, and
+`--skip-git-repo-check`; put `--sandbox` before `resume --last`, if used.
+Use Codex's `--` for a literal `review` or `help` prompt.
+Tokenfold starts a stateless loopback proxy for that command, checks the
+launch bearer before forwarding requests, and closes the proxy when Codex exits.
+The launcher does not rewrite saved Codex credentials or session history. It
+uses the built-in OpenAI route over HTTP/SSE; ChatGPT sign-in, managed auth,
+custom routes, operator route headers, and WebSocket relay are
+not supported by this launcher path. The only alternate upstream accepted by
+live Codex launch is numeric loopback HTTP for local testing; use a synthetic
+key there. The launcher is not a network sandbox.
+
+Claude live launch requires the native `claude` executable on `PATH` and
+`tokenfold-proxy` beside `tokenfold` or on `PATH` when starting a new proxy.
+The launcher closes its own proxy when the agent exits, without editing Claude
+settings. It can instead reuse an independently running proxy when its locked
+run record and live `/health` agree on identity, version, preset, exact upstream,
+and client usage mode. Claude launch selects `uncompressed` in the proxy to help
+its compaction loop, without changing recorded provider billing. A reused proxy
+keeps its own settings and stays running. Without a match, the launcher asks the
+OS for a port unless `TOKENFOLD_PORT` pins one.
+`--stateless` skips reuse and keeps proxy state in memory. `--upstream` selects
+an alternate origin; plain HTTP is accepted only for numeric loopback addresses.
+Only select an upstream you trust with your provider credentials.
+Live launch currently supports Claude's direct API mode, not its alternate
+cloud-provider backends.
+
 <br />
 
 ### Drop-in proxy for OpenAI-compatible clients
 
 Start the local proxy once, then point an existing client at it. The proxy
-forwards provider-shaped requests to your fixed upstream and applies Core's
+forwards provider-shaped requests to a configured upstream and applies Core's
 lossless transforms before forwarding.
 
 ```bash
@@ -266,25 +284,161 @@ Works out-of-the-box with any client or framework that accepts a custom base URL
 <details>
 <summary><strong>Proxy routing, streaming, and stderr telemetry details</strong></summary>
 
-The proxy installs from source via Cargo and listens on `127.0.0.1:8787` by
-default (`--bind`; use `--allow-non-loopback-bind` to change that). Only
-chat-shaped JSON bodies (a non-empty `messages` array) are compressed on the
-passthrough path; anything else forwards untouched. Non-`GET /livez|/readyz|/health`
-requests forward upstream with the incoming path appended to `--upstream`, so
-point OpenAI-shaped clients at `<bind>/v1`. Prebuilt, checksummed release
-binaries are published for the CLI only; the proxy has no prebuilt binary.
+Starting with 0.7, GitHub Releases provide a checksummed `tokenfold-<target>.tar.gz`
+with both executables. Verify the archive against the release's `SHA256SUMS`.
+For a release with published archive attestations, use the installer from the same
+explicit tag: `bash ./install.sh v0.7.0` on Linux or macOS, or
+`& .\install.ps1 -Tag v0.7.0` on Windows x64 (replace the tag with your release).
+They require curl 8.4 or later and system tar, and verify the archive SHA-256
+before unpacking. If a supported GitHub CLI is
+installed, they also require its [archive attestation verification](https://cli.github.com/manual/gh_attestation_verify)
+to pass for that tag and release workflow. Online verification requires GitHub
+CLI authentication (`gh auth login` or `GH_TOKEN`), even for a public repository;
+without `gh`, the warning means only
+the checksum was verified. A failed attestation is never ignored.
+
+The installers print the versioned directory containing both executables and do
+not edit `PATH`, shell profiles, or existing installs. Use trusted private install
+and temporary directories (`TMPDIR` on Unix, `TEMP` on Windows) with trusted
+ancestors. Installing identical bytes again is a no-op; a directory with different
+or unmanaged files is left alone. On Unix, installations of the same version
+are serialized by an empty lock directory. If interrupted, remove that directory
+only after confirming no installer is active. Do not edit the install root
+concurrently with installation.
+
+Python and Node packages are distributed through PyPI and npm; the native npm
+build artifacts are not duplicated on the GitHub release page. To install the
+proxy through npm, install the matching
+`@tokenfold/cli-*` platform package directly, then run `npx --no-install tokenfold-proxy --version`.
+For example, on Linux x64 use `npm install @tokenfold/cli-linux-x64`.
+If a script downloads the standalone `tokenfold-<target>` or Windows `.exe`
+from the latest release, switch it to the matching `tokenfold-<target>.tar.gz`,
+check it against `SHA256SUMS`, and extract the CLI from the archive. Previously
+tagged downloads are unchanged.
+The Linux AppImage also includes the proxy. Verify it with `SHA256SUMS`; the
+`.zsync` auto-update files remain available. Pass `tokenfold-proxy` as the first
+argument, for example `./tokenfold-<version>-anylinux-<arch>.AppImage tokenfold-proxy --version`.
+
+The proxy listens on `127.0.0.1:8787` by default. Non-loopback binds require
+`--allow-non-loopback-bind` and a distinct
+proxy token loaded from `--token-file` or `TOKENFOLD_PROXY_TOKEN`. Remote clients
+send it in `X-TokenFold-Proxy-Token`; it is never forwarded. Use authenticated TLS
+ingress or a protected network for remote access; the proxy listens over HTTP.
+`--allow-unauthenticated-bind` is an explicit escape hatch for trusted gateways.
+An ingress that connects over loopback must authenticate clients itself: the
+proxy trusts the actual socket peer, not the original client claimed by ingress
+headers. Set request size limits and read timeouts at the ingress; the current
+HTTP transport can drain unread request data after a refusal.
+Only loopback Host values are admitted by default. Add each intended hostname
+or address with repeatable `--allowed-host`. Browser calls to control routes
+must be same-origin over direct HTTP; use non-browser clients for control routes
+behind HTTPS ingress. Forwarded-address headers are ignored and stripped on the
+way upstream; provider `Authorization` is passed through separately. Only
+chat-shaped JSON bodies (a non-empty `messages` array) on `/v1/chat/completions`
+and `/v1/messages` are eligible for compression. Other provider paths preserve
+the input bytes except for standard redaction of secret-shaped content in
+chat-shaped JSON when compression is enabled and not bypassed. Requests outside the local
+control routes forward upstream with the incoming path appended to the selected
+base URL, so point OpenAI-shaped clients at `<bind>/v1`. For a provider with a
+base path, put that prefix in the destination URL rather than the client's
+local URL. Use `--upstream` for the default and repeat
+`--route PREFIX=URL[,name=N]` to select other trusted destinations by path.
+The longest matching whole path prefix wins; clients cannot supply a
+destination. See [trusted upstream routing](docs/configuration.md#trusted-upstream-routing).
+HTTPS checks certificates and hostnames against bundled Mozilla and system
+roots. Use a host-managed `--ca-bundle` to add a private CA without turning off
+verification. See [upstream TLS trust](docs/configuration.md#upstream-tls-trust).
+`--observe` measures potential savings while sending the original body unchanged,
+including any secrets it already contains. See [observe mode](docs/configuration.md#observe-mode).
+Provider requests with a non-identity `Content-Encoding` are forwarded unchanged
+without body inspection, with `X-TokenFold-Skip-Reason: content_encoding` on the
+response.
+When provider compression is enabled and not bypassed, malformed
+`application/json` and `+json` requests skip compression and retrieval. The proxy
+forwards the bytes apart from mandatory secret redaction and sets
+`X-TokenFold-Skip-Reason: invalid_json`. This does not apply to JSON streams such as NDJSON.
+If optional compression panics and unwinds, the worker keeps serving and forwards the
+baseline after mandatory redaction, with `X-TokenFold-Skip-Reason: compression_panic`.
+If mandatory redaction cannot produce a non-growing payload with the same JSON
+structure, the proxy returns an error rather than forwarding unchecked bytes.
+When provider compression is active, Anthropic assistant thinking blocks keep
+their original bytes. If a mandatory mask would change a thinking block, the
+proxy rejects the request locally with HTTP 422 rather than forwarding either
+the unmasked credential or an invalid signed block. Other fields still undergo
+normal redaction, and eligible tool results can still be compressed.
+The request-body limit defaults to 100 MiB and is configurable with
+`--max-body-bytes`. After admission, bodies over the limit are refused with HTTP
+413 and `X-TokenFold-Skip-Reason: oversized` without forwarding them. The limit
+is per request, not a process memory budget: each busy worker can buffer a body
+and compression can allocate more. Set a lower `--max-body-bytes` and
+`--workers` for memory-constrained deployments.
+The local `POST /v1/compress` endpoint shares format detection with the CLI and
+MCP. Pass `{"format":"json","content":"{\"items\":[1,2]}"}` to select generic JSON
+explicitly. Chat `messages` cannot use the generic format because generic folds
+may change the array shape.
+Malformed JSON inside `content` is returned with the same skip reason, after
+secret redaction. A malformed outer API request still returns HTTP 400.
+Set `X-TokenFold-Preset` (`conservative`, `balanced`, or `aggressive`) or
+`X-TokenFold-Target-Tokens` (a nonnegative integer) for a single request. These
+headers override the proxy defaults but never reach the provider. Explicit
+`preset` and `target_tokens` fields on `/v1/compress` take precedence over them.
+An effective control header must contain a single valid value.
+
+`/health` and `/stats` expose the same `feature_digest` for the host's default
+Chat Completions forwarding policy. Forwarded responses carry
+`X-TokenFold-Feature-Digest`; compare it with `feature_digest` in the terminal
+measurement event. Request overrides and the client bypass can change that
+digest. Payloads and upstream outcomes do not. The local `/v1/compress` route
+uses the digest from its own compression receipt in the same response header.
+
+Requests must use a slash-prefixed path and an optional query; ambiguous paths
+return HTTP 400.
 SSE responses stream through unbuffered with a whole-exchange
-`--upstream-timeout-secs` deadline.
+`--upstream-timeout-secs` deadline. The proxy returns the upstream status, body,
+and `Retry-After` header without following redirects or retrying by default.
+See [opt-in upstream retries](docs/configuration.md#upstream-retries). It buffers ordinary responses
+with a known length up to 1 MiB and streams larger responses. A transport failure
+before sending response headers returns an `error` JSON message with status 502 or 504.
+HEAD, 204 and 304 responses end at the headers. The proxy records them as completed
+with no provider usage and preserves a known representation length on HEAD and 304.
+The proxy omits `Accept-Encoding` from upstream requests. If an upstream still
+returns encoded content, the proxy forwards it unchanged and omits usage measurement.
+
+Errors generated by the proxy handler use `Content-Type: application/json`
+and the shape `{"error":"message"}`. Use the HTTP status, not the message text,
+to decide how to handle the error. Upstream responses and typed retrieval outcomes
+such as `missing` and `over_budget` keep their own bodies. If a stream fails after
+its headers were sent, the proxy cannot replace it with a JSON error.
+The HTTP parser can also reject a request before it reaches the proxy handler.
+At startup, argument parsing failures and unsupported presets exit with status 2,
+rejected upstream or proxy admission settings exit with 5, and failure to bind
+the listener exits with 6. Startup diagnostics go to stderr.
 
 Every forwarded request also emits exactly one measurement event on stderr, as
-a single JSON line (`tokenfold.measurement {...}`, schema 1.0 from
+a single JSON line (`tokenfold.measurement {...}`, schema 1.1 from
 `tokenfold_core::measurement`): the request id, a hashed
 `X-TokenFold-Session-Id` when the client sends one, the requested model's
 tokenizer resolution, the local before/after counts with their estimator, the
 provider's own `usage` when it reports any (streamed SSE or buffered JSON,
 merged snapshot by snapshot), a signed local-versus-provider delta, and how the
-attempt ended. A provider that reports no usage, or a body whose usage cannot
-be read cleanly, records `usage_disposition: absent|malformed|oversized` with a
+attempt ended. `completion: completed` describes the transfer, not whether the provider returned
+a success status. `upstream_status` is omitted if the proxy never received a response.
+Access logs use fixed route labels rather than raw paths or queries. The proxy
+hashes secret-shaped or oversized client request IDs and omits model names
+that match the same secret screen or exceed 128 bytes. Startup and health expose
+only the upstream hostname, or a fixed label if it matches the secret screen.
+Local counts for Claude and Gemini requests are labeled as estimates
+(`estimator.is_exact: false`). Provider-reported `usage` is kept separate.
+`auth_kind` records only the kind of provider credential header seen: `none`,
+`bearer`, `basic`, `api_key`, `multiple`, or `other`. It does not include values,
+query credentials, or the proxy's own access token, and does not indicate whether
+the provider accepted the credential.
+When reported, cache reads, cache writes (including Anthropic's one-hour subtotal),
+and reasoning tokens appear as separate counters. These do not change existing
+prompt, completion, or total counts. For Anthropic, the reported prompt count is
+uncached input, so the local delta is not a comparison against full provider input.
+A provider that reports no usage, or a body whose usage
+cannot be read cleanly, records `usage_disposition: absent|malformed|oversized` with a
 `null` count rather than a zero -- and never changes what is forwarded.
 
 </details>
@@ -317,34 +471,97 @@ tokenfold inspect payload.json --format json
 tokenfold compress payload.json --format json --output payload.compact.json
 ```
 
-For provider-shaped JSON, use the low-level Python API from `tokenfold.lowlevel`:
+In 0.7, `tokenfold detect payload.json` prints the detected content kind without
+rewriting or storing the input. Omit the filename to read from stdin.
+Python and Node expose the same read-only `detect()` function (for example,
+`detect('{"x":1}')` returns `"json"`). Pass bytes to classify non-UTF-8 data
+without decoding it first.
+`tokenfold benchmark` includes format detection in its elapsed time when the
+format is automatic; pass an explicit `--format` to time compression without detection.
+
+Install an executable named `tokenfold-<name>` on your `PATH` to add a CLI
+command. For example, `tokenfold report-export --format csv` runs
+`tokenfold-report-export` with the same arguments and returns its exit code.
+Built-in commands and aliases always take priority. Use an executable file on
+Unix or a native `.exe` on Windows; batch files are not launched. Extensions
+inherit stdin, stdout, stderr, the environment, and the working directory.
+Install only extensions you trust. A missing extension is a usage error
+(exit 2); one that cannot start exits 126.
+
+`tokenfold wrap --store-originals -- cargo test` can shorten long logs while
+keeping the head and tail. When a Tokenfold filter truncates, the output includes a
+`tokenfold:retrieve` marker; pass its hash to `tokenfold retrieve <hash>` under
+the same retrieval configuration to restore the exact captured bytes. If the
+original is not opted in, is flagged by secret scanning, or cannot be stored or
+retrieved under the current settings, wrap keeps the full output with mandatory
+redaction. Use a private filesystem store and a retention window of at least
+one day. Auto-discovered worktree retrieval settings cannot authorize wrap
+storage; use an explicit `--config` for trusted project settings. Git status
+bypasses truncation altogether. Explicit `--rtk` uses RTK's separate filtering
+behavior for other commands. Without `--rtk-capture-raw`, Tokenfold disables RTK
+recall and legacy tee archives for that invocation only, without editing RTK's
+configuration.
+With `--rtk-capture-raw`, Tokenfold requires `rtk config recall` to confirm file
+tee mode. If RTK uses SQLite or its mode cannot be verified, filtering still
+runs, but raw capture is unavailable and RTK archives remain disabled.
+
+If captured command output is malformed JSON, `wrap` skips filters and retrieval,
+keeps the bytes apart from mandatory secret redaction, and records `invalid_json`.
+`tokenfold compress --format json` still exits 2 for malformed JSON.
+When `--rtk` rewrites output, Tokenfold can restore the original malformed output
+only if a complete raw capture is available.
+Wrap also rejects a trusted filter or captured RTK rewrite that grows the bytes or
+token count, or cannot be verified within the compression deadline. On RTK rollback
+it uses the complete raw capture and keeps the original command exit status; it
+never reruns the command. Without a complete RTK capture, there is no original
+against which to verify a rewrite, and the pipeline receipt does not claim
+upstream savings or a recovery marker. Tokenfold rejects ambiguous tee files
+and the inline truncation notice in [RTK's file tee](https://github.com/rtk-ai/rtk/blob/develop/src/core/tee_file.rs).
+The RTK stage remains external; use plain `wrap` if you need Tokenfold to
+verify changes against captured command output.
+
+CLI analytics use a local JSONL ledger. `compress` and `wrap` check its
+`[analytics].retention_days` at startup and compact at most once a day.
+MCP and proxy stats accept the same `[analytics]` settings through `--config`,
+`TOKENFOLD_CONFIG`, or user-global config. They do not discover worktree-local
+config. A relative ledger path in a host config is resolved beside that config.
+Services check retention periodically, away from request handling. When analytics
+is enabled, MCP writes one best-effort row per compression call. Rejected calls
+have status `error`, zero placeholders for unmeasured token counts, and no
+arguments or error text. Inspection adds no row.
+The proxy records one row per upstream attempt. Rows use known provider route
+labels, known or pseudonymous model identifiers, and explicitly marked token
+estimates where no exact count exists. Rows are written after the response is
+sent. Completed responses contribute reported cache counters to
+`/stats`; unreported counters are omitted rather than counted as zero.
+The ledger reserves adjacent `.lock` and `.gc.tmp` paths for coordination and
+staging. Don't reuse them for other files. On Unix, new and compacted ledgers
+use owner-only mode bits; run the processes that share a ledger under the same account.
+
+To prepare a provider-shaped body in-process, name its protocol explicitly. This
+changes only eligible tool text and does not send the result:
 
 ```python
-from tokenfold.lowlevel import InputFormat, compress
+from tokenfold import prepare_request
 
-# Accepts raw JSON bytes or str (messages, tools, or schemas)
-request_json_bytes = b'{"messages": [{"role": "user", "content": "hello"}]}'
-result = compress(request_json_bytes, format=InputFormat.OPENAI_JSON)
-
-# For standalone JSON records, use: format=InputFormat.JSON
-compressed_payload = result.payload  # bytes
-print(f"Saved {result.report.saved_tokens} tokens ({result.saved_pct():.1f}%)")
+body = {"model": "gpt-4o", "messages": [{"role": "user", "content": "hello"}]}
+decision = prepare_request(body, protocol="openai_chat")
+assert decision.output is body  # No eligible tool text in this example.
 ```
 
-### Runnable examples (Python >=3.12, Node.js >=22, Rust >=1.98)
+### Runnable examples (Python >=3.11, Node.js >=22, Rust >=1.98)
 
 After building and installing the SDK, run the examples under [`examples/`](examples):
 
 ```bash
-python examples/quickstart.py      # Python: compress messages, request bodies, JSON data
-node examples/quickstart.mjs       # TypeScript/Node: compress, inspect, read the receipt
+python examples/quickstart.py      # Python: prepare requests and JSON data
+node examples/quickstart.mjs       # Node: prepare, preview and restore
 cargo run -p tokenfold-core --example quickstart   # Rust: the embedded core API
 python examples/lossy_pruning.py   # CLI: opt-in recoverable pruning, end to end
 ```
 
-[`examples/quickstart.ipynb`](examples/quickstart.ipynb) is the guided tour of the whole
-Python surface: everything `quickstart.py` shows, plus previews, budgets and presets,
-provider payloads, recoverable pruning with retrieval, and where Tokenfold Select fits.
+[`examples/quickstart.ipynb`](examples/quickstart.ipynb) is the interactive Python tour. The historical
+[0.6 notebook](examples/quickstart-0.6.ipynb) retains the earlier fit and Select workflows.
 
 ## How it works
 
@@ -427,14 +644,16 @@ selection is explicitly enabled.
 | Preset | Behavior |
 | --- | --- |
 | `conservative` | Minification only; no restructuring of what the model sees. |
-| `balanced` (default) | Minification plus reversible columnar folding (`json_field_fold`, `json_value_dict`, `log_field_fold`) on eligible formats. |
-| `aggressive` | Same default transform set as `balanced` today. |
+| `balanced` (default) | Minifies JSON. Eligible JSON rows fold only with `--representation folded`. Tries lossless folding on eligible logs with at least three lines. |
+| `aggressive` | Also tries lossless folding on eligible two-line logs, but accepts it only if it round-trips byte for byte without increasing bytes or locally counted tokens. Higher savings caps for certain opt-in transforms: explicitly enabled `log_compaction` accepts up to 75% savings versus 65% at `balanced`, and still requires lossy fidelity and consent. |
 
 Provider message formats (`openai_json`, `anthropic_json`) use minification
-only; columnar folding applies to generic JSON (`--format json`). The default
-proxy path follows this rule. Explicit `--observations` enables lossless
-compression of eligible JSON tool-result strings on `/v1/chat/completions`
-without folding the provider envelope; see [observation compression](docs/configuration.md#restart-safe-observation-commitments).
+only; explicit column folding applies to generic JSON (`--format json`). By
+default, the proxy compresses eligible tool results on supported Chat Completions,
+Anthropic Messages, and OpenAI Responses routes without minifying the provider
+envelope. The previous Chat and Messages envelope minifier is opt-in with
+`--cache-mode token --envelope-minify`;
+see [observation compression](docs/configuration.md#provider-observation-routes).
 
 > [!NOTE]
 > `schema_compaction` is not enabled by any preset. Unlike the default
@@ -476,8 +695,9 @@ See the [full method, failures and limits](docs/sdk-benchmarks-0.6.0.md),
 
 ### Lossless corpus counts
 
-Exact `o200k_base` token counts, original input versus Tokenfold's lossless
-output across the six-fixture Headroom corpus:
+Historical 0.6 `o200k_base` counts, original input versus lossless output
+across the six-fixture Headroom corpus. This used the old folding default,
+not the native 0.7 JSON default:
 
 <div align="center">
   <img src="https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/assets/Chart.png" alt="Exact tokens: original input vs. Tokenfold lossless output across the six-fixture Headroom corpus" width="80%" />
@@ -486,6 +706,9 @@ output across the six-fixture Headroom corpus:
 <div align="center"><sub>Original input vs. Tokenfold lossless output, exact o200k_base token counts</sub></div>
 
 ### Competitive comparison
+
+The following tables record the saved 0.6 experiments, not results for the
+0.7 default or for its explicit column-only representation.
 
 #### Tokenfold Core vs. Headroom (all 6 fixtures)
 
@@ -539,9 +762,9 @@ comparator revisions, and full fixture-level results.
 <details>
 <summary><strong>Headroom benchmark methodology and reproduction</strong></summary>
 
-This comparison covers default local generic-JSON paths, not multi-turn message
-history or hosted proxy behavior. On these raw JSON arrays, schemas, and nested
-payloads, Tokenfold's default local path produced fewer tokens than
+This historical comparison covers the 0.6 default local generic-JSON paths,
+not multi-turn message history or hosted proxy behavior. On these raw JSON
+arrays, schemas, and nested payloads, the 0.6 Tokenfold path produced fewer tokens than
 [Headroom](https://github.com/headroomlabs-ai/headroom) on **all six** while
 decoding every value exactly.
 
@@ -691,39 +914,46 @@ explicit TOON output codec.
 
 ### Recoverable lossy pruning
 
-While Tokenfold Core defaults to lossless structural folding, heterogeneous
-array feeds (such as long logs or search results) benefit from recoverable
-pruning when strict context budgets apply:
+Native 0.7 compression keeps JSON readable by default, and column folding is
+opt-in. Large heterogeneous JSON arrays can also use recoverable pruning when
+strict context budgets apply:
 
 | | Lossless - default | Recoverable lossy - opt-in |
 | --- | --- | --- |
-| **What it does** | Minifies, folds repeated keys into columns, and stores repeated values once | Adds deterministic ranking and retrieval markers for selected array rows |
+| **What it does** | Minifies JSON; explicit `--representation folded` folds repeated keys into columns but keeps values inline | Adds deterministic ranking and retrieval markers for selected array rows |
 | **Best on** | Uniform records, schemas, logs, diffs | Search results, mixed event feeds, agent traces, long arrays |
-| **Measured here** | **45.6-63.9%** fewer tokens on two versioned fixtures | **51.7-96.3%** fewer tokens (40-event feed at 51.7-68.2%; 100-row showcase at 96.3%) |
+| **Measured here** | **37.9%** fewer local tokens on the 30-record API response with the native 0.7 default | **50.4-96.3%** fewer tokens in the pruning examples (40-event feed at 50.4-65.5%; 100-row showcase at 96.3%) |
 | **Recovery** | All data remains in the payload | Every emitted marker resolves through the local retrieval store |
 
 
-Lossless folding has a ceiling on heterogeneous arrays. `--prune` ranks rows,
+Lossless folding has a ceiling on heterogeneous arrays. `--fidelity reversible`
+(also spelled `--prune`) ranks rows,
 keeps the strongest signals, and replaces selected rows with compact
 `{"$tf_ref": {...}}` handles. A row leaves the payload only after the local
 store accepts it.
 
 ```bash
 tokenfold compress examples/incident_feed.json --format json \
-  --prune --keep-ratio 0.35 --output feed.compact.json
+  --fidelity reversible --keep-ratio 0.35 --output feed.compact.json
 ```
 
-On the bundled 40-event feed:
+To remove rows without keeping recoverable evidence, the local CLI requires
+both `--fidelity lossy` and `--allow-unrecoverable`. See
+[compression fidelity](docs/configuration.md#compression-fidelity).
+
+With the current pruning policy on the bundled 40-event feed:
 
 | Mode | Exact tokens | Reduction | Events kept | Incident kept |
 | --- | ---: | ---: | ---: | :---: |
 | Lossless | 6,144 | 14.9% | 40 | Yes |
-| `--keep-ratio 0.35` | 3,485 | **51.7%** | 13 | Yes |
-| `--keep-ratio 0.05` | 2,294 | **68.2%** | 1 | Yes |
+| `--keep-ratio 0.35` | 3,576 | **50.4%** | 14 | Yes |
+| `--keep-ratio 0.05` | 2,486 | **65.5%** | 3 | Yes |
 
-The planted `503` with `success: false` and `retries: 7` survives every shown
-setting because typed failure signals outrank position and length - at
-`--keep-ratio 0.05` it is the only row kept. Long rows
+The planted `503` with `success: false` and `retries: 7` survived every shown
+setting. Current pruning keeps recognized error rows inline even when there is
+no budget for optional rows. Among optional rows with equal query relevance,
+the first row of a sustained numeric shift ranks ahead of isolated outliers.
+Long rows
 amortize marker overhead further: the 100-result showcase reaches **96.3% fewer tokens**
 (`--keep-ratio 0.02`, `examples/max_showcase.json`; see
 [`tests/fixtures/readme_metrics.json`](tests/fixtures/readme_metrics.json)).
@@ -751,6 +981,10 @@ What the flags mean:
   cannot reach it (`unreachable` when protected content alone exceeds the target).
 - `--preserve <path>` protects a named array; nested paths conservatively
   protect their nearest eligible ancestor.
+- With `--fidelity reversible`, generic JSON can offload eligible opaque string
+  values of at least 4 KiB. Tokenfold counts the complete result and keeps the
+  string inline if evidence cannot be stored. A failed `--require-target` does
+  not publish the offloaded strings.
 - Generic JSON only: lossy pruning does not run on OpenAI or Anthropic message
   payloads. Pass the same `--retrieval-store`/`--retrieval-namespace` to
   `tokenfold retrieve` that the compress run used.
@@ -759,6 +993,10 @@ What the flags mean:
   backend with TTL >= 24h (memory backends and near-immediate expiry are
   rejected); `$tf_ref` is reserved.
 
+For plain `path:line:excerpt` search output, `--enable search_fold` can fold
+repeated paths without dropping any result. `tokenfold decode --from text`
+restores the original search output. Mixed or ambiguous lines stay inline.
+
 Preview the projected savings with no store writes:
 
 ```bash
@@ -766,30 +1004,19 @@ tokenfold inspect examples/incident_feed.json --format json \
   --prune --keep-ratio 0.35
 ```
 
-The same flags and fail-closed contract are available through the low-level
-bindings. Use a throwaway store directory while experimenting and reuse it for
-retrieval:
+The Python SDK can stage recoverable pruning using an explicitly enabled store.
+This example uses a temporary directory and restores the complete decoded value:
 
 ```python
 import json
-from pathlib import Path
-from tokenfold.lowlevel import InputFormat, PruningPolicy, compress, retrieve
+from tempfile import TemporaryDirectory
+from tokenfold import Tokenfold
 
-store = Path(".tokenfold-readme-store")
-feed_bytes = Path("examples/incident_feed.json").read_bytes()
-pruning = PruningPolicy(
-    keep_ratio=0.35,
-    retrieval_store=store,
-    retrieval_namespace="readme-demo",
-)
-result = compress(feed_bytes, format=InputFormat.JSON, pruning=pruning)
-payload = json.loads(result.payload)
-marker = next(e["$tf_ref"] for e in payload["events"] if "$tf_ref" in e)
-original = retrieve(
-    marker, retrieval_store=store, namespace="readme-demo"
-)  # any dropped row, verbatim
+feed = {"events": [{"id": i, "detail": "fixture event " * 32} for i in range(20)]}
+with TemporaryDirectory() as store, Tokenfold(store=True, data_dir=store) as client:
+    decision = client.prepare(feed, fidelity="reversible", policy={"keep_ratio": 0.35})
+    assert json.loads(client.restore(decision.output)) == feed
 ```
-
 
 <details>
 <summary><strong>Current Phase 1 constraints</strong></summary>
@@ -815,9 +1042,12 @@ tokenfold compress examples/toon_metrics.json --format json \
 tokenfold decode payload.toon --from toon --output payload.json
 ```
 
-TOON is available only for generic JSON and never activates implicitly. The
-receipt reports the exact encoding delta and warns when TOON is larger than the
-already-compressed JSON representation.
+TOON is available only for generic JSON without pruning and never activates
+implicitly. Tokenfold refuses encodings that would change JSON literals or
+exceed the original input's byte size or local token count. A refused encode
+does not emit JSON instead or store the original. When TOON meets the input
+limits but costs more tokens than the intermediate compact JSON, the receipt
+still reports that difference.
 
 
 <br />
@@ -853,7 +1083,10 @@ their own representative task evaluation before enabling lossy pruning.
 # 96.3% maximum-compression showcase, mixed-feed curve, retrieval, and preserve
 python examples/lossy_pruning.py
 
-# Lossless transform benchmarks
+# Bounded seeded smoke (on Windows: python benchmarks/run --seed 42)
+benchmarks/run --seed 42
+
+# Full transform regression benchmarks, including the detector
 cargo bench -p tokenfold-core
 
 # Head-to-head provider benchmark (setup and pinned dependency command)
@@ -864,9 +1097,22 @@ cargo run --release --locked -p tokenfold-cli -- \
   inspect examples/api_response.json --format json
 ```
 
-The bundled 30-record API response reports 3,812 -> 1,376 tokens, a **63.9%
-lossless reduction**. Benchmark sources and thresholds live in [CHANGELOG.md](https://github.com/snchimata/tokenfold/blob/main/CHANGELOG.md)
+The bundled 30-record API response reports 3,812 -> 2,366 local tokens with
+the native 0.7 default, a **37.9% lossless reduction**. The saved 0.6 folding
+experiment reported 3,812 -> 1,376; it is not the current default.
+Benchmark sources and thresholds live in [CHANGELOG.md](https://github.com/snchimata/tokenfold/blob/main/CHANGELOG.md)
 and [`crates/tokenfold-core/benches/THRESHOLDS.toml`](https://github.com/snchimata/tokenfold/blob/main/crates/tokenfold-core/benches/THRESHOLDS.toml).
+
+The seeded smoke uses one Cargo job and runs offline after dependency setup
+(`cargo fetch --locked`). Its JSON report includes input hashes, exact local
+token counts (bundled `o200k_base`, no local model overrides), compression
+savings, and p50/p95 latency. It measures memory
+separately: total allocator requests and peak additional live requested bytes
+above the pre-call baseline, **not** process RSS. The seed controls the inputs,
+not the timing or allocation results. The smoke checks exact accounting and
+the JSON savings floor; it does not qualify the 2 MB performance target.
+Run `python benchmarks/check_seeded.py` to verify same-seed replay and the
+report contract against real runs.
 
 <br />
 

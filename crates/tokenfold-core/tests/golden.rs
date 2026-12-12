@@ -7,6 +7,9 @@
 use std::fs;
 use std::path::PathBuf;
 
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tokenfold_core::modes::ALL_ENTRIES;
 use tokenfold_core::transforms::{diff, json, logs, schema};
 
 fn fixture(relative: &str) -> Vec<u8> {
@@ -73,4 +76,94 @@ fn golden_diff_compaction_small_diff() {
     let input_text = String::from_utf8(input).expect("utf8 fixture");
     let actual = diff::compact_diff(&input_text, true);
     assert_eq!(actual.into_bytes(), expected);
+}
+
+#[test]
+fn golden_preset_defaults_have_verified_lossless_fixtures() {
+    use tokenfold_core::Preset::{Aggressive, Balanced, Conservative};
+    use tokenfold_core::transforms::{json_dict, json_fold, log_fold};
+
+    #[derive(Deserialize)]
+    struct Manifest {
+        golden: Vec<Golden>,
+    }
+
+    #[derive(Deserialize)]
+    struct Golden {
+        transform_id: String,
+        version: String,
+        input: String,
+        expected: String,
+        sha256: String,
+    }
+
+    let manifest = fixture("tests/golden/MANIFEST.toml");
+    let manifest: Manifest = toml::from_str(std::str::from_utf8(&manifest).unwrap()).unwrap();
+    for entry in ALL_ENTRIES.iter().filter(|entry| {
+        [Conservative, Balanced, Aggressive]
+            .into_iter()
+            .any(|preset| entry.enabled_for(preset))
+    }) {
+        let id = entry.transform_id.as_str();
+        let cases: Vec<_> = manifest
+            .golden
+            .iter()
+            .filter(|case| case.transform_id == id && case.version == entry.version)
+            .collect();
+        assert!(
+            !cases.is_empty(),
+            "preset default {id}@{} has no committed golden fixture",
+            entry.version
+        );
+        for case in cases {
+            let input = fixture(&case.input);
+            let expected = fixture(&case.expected);
+            let encoded = match id {
+                "json_minify" => json::minify_json(&input).unwrap(),
+                "json_field_fold" => json_fold::fold_json(&input).unwrap(),
+                "json_value_dict" => json_dict::dict_json(&input).unwrap(),
+                "log_field_fold" => {
+                    log_fold::fold_log(std::str::from_utf8(&input).unwrap()).into_bytes()
+                }
+                _ => panic!(
+                    "{id}: add its encoder and lossless evidence before enabling it by default"
+                ),
+            };
+            assert!(
+                encoded.len() < input.len(),
+                "{id}: {} did not exercise savings",
+                case.input
+            );
+            assert_eq!(encoded, expected, "{id}: {}", case.input);
+            assert_eq!(
+                format!("{:x}", Sha256::digest(&encoded)),
+                case.sha256,
+                "{id}: wrong golden hash"
+            );
+            if id == "log_field_fold" {
+                assert_eq!(
+                    log_fold::unfold_log(std::str::from_utf8(&encoded).unwrap()).into_bytes(),
+                    input
+                );
+                continue;
+            }
+            let decoded = match id {
+                "json_field_fold" => json_fold::unfold_json(&encoded).unwrap(),
+                "json_value_dict" => json_dict::undict_json(&encoded).unwrap(),
+                _ => encoded.clone(),
+            };
+            if id != "json_minify" {
+                assert!(decoded != encoded, "{id}: no structural frame was emitted");
+            }
+            let ordered_json = |bytes: &[u8]| {
+                let value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+                serde_json::to_vec(&value).unwrap()
+            };
+            assert_eq!(
+                ordered_json(&decoded),
+                ordered_json(&input),
+                "{id}: changed ordered JSON"
+            );
+        }
+    }
 }

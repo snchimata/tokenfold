@@ -1,5 +1,1750 @@
 use super::*;
-use crate::budget::CompressionPolicy;
+use crate::budget::{CompressionPolicy, SizeThresholds};
+use crate::token_estimator::ByteHeuristicEstimator;
+
+#[test]
+fn legacy_provider_safety_fallbacks_report_audio_without_changing_redaction() {
+    let policy = CompressionPolicy::builder().build().unwrap();
+    let secret = "sk-proj-synthetic-passthrough-not-a-key";
+    for (format, items, audio_path) in [
+        (
+            InputFormat::OpenAiJson,
+            r#""messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"QQ\u003d\u003d","format":"wav"}}]}]"#,
+            "/messages/0/content/0",
+        ),
+        (
+            InputFormat::OpenAiJson,
+            r#""input":[{"type":"message","role":"user","content":[{"type":"input_audio","input_audio":{"data":"QQ\u003d\u003d","format":"wav"}}]}]"#,
+            "/input/0/content/0",
+        ),
+        (
+            InputFormat::AnthropicJson,
+            r#""messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"fixture","content":[{"type":"audio","source":{"type":"base64","data":"QQ\u003d\u003d"}}]}]}]"#,
+            "/messages/0/content/0/content/0",
+        ),
+    ] {
+        let wire = format!(r#"{{{items},"note":"{secret}"}}"#);
+        for panic in [false, true] {
+            let run = |text: &str| {
+                let input = CompressionInput {
+                    format,
+                    bytes: text.as_bytes().to_vec(),
+                };
+                if panic {
+                    compress_panic_fallback(input, &policy, "test")
+                } else {
+                    compress_client_bypass(input, &policy, "test")
+                }
+                .unwrap()
+            };
+            let malformed = wire.strip_suffix('}').unwrap();
+            let output = run(malformed);
+            assert_eq!(
+                output.bytes,
+                malformed.replace(secret, "[REDACTED:api_key]").as_bytes()
+            );
+            assert!(output.report.passthrough.is_empty());
+
+            let output = run(&wire);
+            assert_eq!(
+                output.bytes,
+                wire.replace(secret, "[REDACTED:api_key]").as_bytes()
+            );
+            assert_eq!(
+                serde_json::to_value(&output.report.passthrough).unwrap(),
+                serde_json::json!([{
+                    "kind":"audio",
+                    "path":audio_path,
+                    "token_count":{"basis":"unavailable","tokens":null}
+                }]),
+                "{format:?} panic={panic} route-free audio"
+            );
+            assert!(!output.report.estimator.is_exact);
+        }
+    }
+
+    for ambiguous in [
+        r#"{"messages":[],"input":[{"role":"user","content":[{"type":"input_audio"}]}]}"#,
+        r#"{"messages":[],"messages":[{"role":"user","content":[{"type":"input_audio"}]}]}"#,
+    ] {
+        let output = compress_client_bypass(
+            CompressionInput::openai_json(ambiguous.as_bytes()),
+            &policy,
+            "test",
+        )
+        .unwrap();
+        assert_eq!(output.bytes, ambiguous.as_bytes());
+        assert!(output.report.passthrough.is_empty());
+        assert!(!output.report.estimator.is_exact);
+    }
+}
+
+#[test]
+fn toon_literal_proof_preserves_the_untimed_and_timed_contract() {
+    let value = serde_json::json!({"__tf_cols__":["label"],"__tf_rows__":[["Ada"],["Lin"]]});
+    let original = br#"[ { "label" : "Ada" }, { "label" : "Lin" } ]"#;
+    let live = Deadline::new(Some(1000), None);
+    for deadline in [None, Some(&live)] {
+        verify_toon_literals(original, &value, deadline).unwrap();
+        assert!(matches!(
+            verify_toon_literals(b"[]", &value, deadline),
+            Err(TokenFoldError::InvalidInput(message)) if message.contains("changing its literals")
+        ));
+    }
+    let spent = Deadline::new(Some(1), Some(Instant::now() - Duration::from_millis(10)));
+    assert!(matches!(
+        verify_toon_literals(original, &value, Some(&spent)),
+        Err(TokenFoldError::InvalidInput(message)) if message.contains("deadline")
+    ));
+}
+
+#[test]
+#[ignore = "manual optimized timing of mandatory redaction stages"]
+fn mandatory_redaction_stage_probe() {
+    let estimator = configured_estimator();
+    assert!(estimator.info().is_exact);
+    let fixture = serde_json::to_vec(&serde_json::json!({
+        "rows": (0..8192)
+            .map(|i| serde_json::json!({
+                "id": i,
+                "detail": "The deployment record includes an independent verification step."
+            }))
+            .collect::<Vec<_>>(),
+        "audit": "sk-proj-ALPHA2_SYNTHETIC_FIXTURE_013579"
+    }))
+    .unwrap();
+    let _ = estimator.count_bytes(&fixture);
+    let _ = transforms::redaction::redact_payload(&fixture, false);
+    for _ in 0..3 {
+        let started = Instant::now();
+        let before = estimator.count_bytes(&fixture);
+        let input_count = started.elapsed();
+        let started = Instant::now();
+        let redacted = transforms::redaction::redact_payload(&fixture, false);
+        let scan = started.elapsed();
+        assert_eq!(redacted.redacted_count, 1);
+        let started = Instant::now();
+        let after = estimator.count_bytes_after_replacement(&fixture, &redacted.bytes, before);
+        let output_count = started.elapsed();
+        assert!(after <= before);
+        assert_eq!(after, estimator.count_bytes(&redacted.bytes));
+        let started = Instant::now();
+        assert!(!crate::router::json_is_invalid(InputFormat::Json, &fixture));
+        let original_validation = started.elapsed();
+        let started = Instant::now();
+        assert!(!crate::router::json_is_invalid(
+            InputFormat::Json,
+            &redacted.bytes
+        ));
+        let output_validation = started.elapsed();
+        let started = Instant::now();
+        assert!(json_envelope(&fixture).eq(json_envelope(&redacted.bytes)));
+        let envelope = started.elapsed();
+        assert!(!transforms::redaction::contains_secret(&redacted.bytes));
+        println!(
+            "input_bytes={} input_count_us={} mask_us={} output_count_us={} input_json_us={} output_json_us={} envelope_us={}",
+            fixture.len(),
+            input_count.as_micros(),
+            scan.as_micros(),
+            output_count.as_micros(),
+            original_validation.as_micros(),
+            output_validation.as_micros(),
+            envelope.as_micros(),
+        );
+    }
+}
+
+#[test]
+#[ignore = "manual optimized timing of the production TOON proof clock"]
+fn timed_toon_proof_headroom_probe() {
+    let value = serde_json::json!({
+        "__tf_dict__": ["x".repeat(1024)],
+        "__tf_data__": (0..16_384).map(|_| serde_json::json!({"__tf_ref__": 0})).collect::<Vec<_>>()
+    });
+    let mut met_limit = true;
+    for _ in 0..3 {
+        let started = Instant::now();
+        let deadline = Deadline::new(Some(2), Some(started));
+        assert!(matches!(
+            verify_toon_literals(b"[]", &value, Some(&deadline)),
+            Err(TokenFoldError::InvalidInput(message)) if message.contains("deadline")
+        ));
+        let elapsed = started.elapsed();
+        println!(
+            "production frame proof: refused in {} us",
+            elapsed.as_micros()
+        );
+        met_limit &= elapsed <= Duration::from_micros(2200);
+    }
+    assert!(
+        met_limit,
+        "frame proof exceeded the 2 ms allowance plus 10%"
+    );
+}
+
+#[test]
+fn byte_identical_transform_does_not_need_another_count() {
+    struct BaselineOnly;
+    impl TokenEstimator for BaselineOnly {
+        fn info(&self) -> EstimatorInfo {
+            ByteHeuristicEstimator.info()
+        }
+
+        fn count_bytes(&self, bytes: &[u8]) -> usize {
+            ByteHeuristicEstimator.count_bytes(bytes)
+        }
+
+        fn count_bytes_until(&self, _: &[u8], _: &mut dyn FnMut() -> bool) -> Option<usize> {
+            None
+        }
+    }
+    let raw = br#"{"items":[1,2,3],"label":"already compact"}"#;
+    let policy = CompressionPolicy::builder()
+        .representation(Representation::Json)
+        .fidelity(Fidelity::Lossless)
+        .deadline_ms(1000)
+        .build()
+        .unwrap();
+    let output =
+        compress_with_estimator(CompressionInput::json(raw), &policy, &BaselineOnly).unwrap();
+    assert_eq!(output.bytes, raw);
+    let minifier = output
+        .report
+        .transforms
+        .iter()
+        .find(|step| step.id == "json_minify")
+        .unwrap();
+    assert_eq!(minifier.status, TransformStatus::NoOp);
+    assert_eq!(
+        (minifier.tokens_before, minifier.tokens_after),
+        (output.report.original_tokens, output.report.original_tokens)
+    );
+    assert!(output.report.bypass.is_none());
+}
+
+#[test]
+fn unchanged_redaction_reuses_the_admitted_input_count() {
+    struct CountingEstimator<'a> {
+        input: &'a [u8],
+        matching_calls: Cell<usize>,
+    }
+    impl TokenEstimator for CountingEstimator<'_> {
+        fn info(&self) -> EstimatorInfo {
+            ByteHeuristicEstimator.info()
+        }
+
+        fn count_bytes(&self, bytes: &[u8]) -> usize {
+            if bytes == self.input {
+                self.matching_calls.set(self.matching_calls.get() + 1);
+            }
+            ByteHeuristicEstimator.count_bytes(bytes)
+        }
+    }
+    let policy = CompressionPolicy::builder().deadline_ms(0).build().unwrap();
+    for raw in [
+        b"plain log without a secret".as_slice(),
+        b"opaque \xff suffix",
+    ] {
+        let estimator = CountingEstimator {
+            input: raw,
+            matching_calls: Cell::new(0),
+        };
+        let output =
+            compress_with_estimator(CompressionInput::plain_text(raw), &policy, &estimator)
+                .unwrap();
+        assert_eq!(output.bytes, raw);
+        assert_eq!(
+            output.report.original_tokens,
+            ByteHeuristicEstimator.count_bytes(raw)
+        );
+        assert_eq!(
+            output.report.compressed_tokens,
+            output.report.original_tokens
+        );
+        assert_eq!(output.report.bypass.unwrap().reason, "deadline");
+        assert_eq!(
+            estimator.matching_calls.get(),
+            1,
+            "the unchanged baseline was recounted"
+        );
+    }
+}
+
+#[test]
+fn changed_redaction_uses_the_same_estimators_replacement_count() {
+    let raw = br#"{"audit":"sk-proj-ALPHA2_SYNTHETIC_FIXTURE_013579","note":"unchanged"}"#;
+    struct ReplacementEstimator<'a>(&'a [u8]);
+    impl TokenEstimator for ReplacementEstimator<'_> {
+        fn info(&self) -> EstimatorInfo {
+            ByteHeuristicEstimator.info()
+        }
+
+        fn count_bytes(&self, bytes: &[u8]) -> usize {
+            assert!(
+                bytes == self.0 || bytes.is_empty(),
+                "discarded the admitted count after masking"
+            );
+            bytes.len()
+        }
+
+        fn count_bytes_after_replacement(
+            &self,
+            before: &[u8],
+            after: &[u8],
+            original_tokens: usize,
+        ) -> usize {
+            assert_eq!(before, self.0);
+            assert_eq!(original_tokens, before.len());
+            assert_ne!(before, after);
+            after.len()
+        }
+    }
+    let policy = CompressionPolicy::builder().deadline_ms(0).build().unwrap();
+    let output = compress_with_estimator(
+        CompressionInput::json(raw),
+        &policy,
+        &ReplacementEstimator(raw),
+    )
+    .unwrap();
+    assert!(output.bytes.len() < raw.len());
+    assert_eq!(output.report.compressed_tokens, output.bytes.len());
+    assert!(!transforms::redaction::contains_secret(&output.bytes));
+}
+
+#[cfg(feature = "tiktoken")]
+#[test]
+fn wrap_candidate_proof_requires_both_size_and_token_safety_before_the_deadline() {
+    let high_tokens = b"a1b2c3d4e5f6g7h8i9j0";
+    let low_tokens = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let estimator = configured_estimator();
+    assert!(high_tokens.len() < low_tokens.len());
+    assert!(estimator.count_bytes(high_tokens) > estimator.count_bytes(low_tokens));
+    let proof = |raw: &[u8], candidate: &[u8], late| {
+        wrap_candidate_baseline_tokens(raw, candidate, InputFormat::CommandOutput, || late)
+    };
+    assert_eq!(proof(high_tokens, low_tokens, false), None);
+    assert_eq!(proof(low_tokens, high_tokens, false), None);
+    assert_eq!(proof(low_tokens, b"ok", true), None);
+    assert_eq!(
+        proof(low_tokens, b"ok", false),
+        Some(estimator.count_bytes(low_tokens))
+    );
+}
+
+#[test]
+fn budget_receipt_never_counts_inherited_refs_as_new_pruning_evidence() {
+    let rows: Vec<_> = (0..20)
+        .map(|id| serde_json::json!({"id":id,"detail":"keep the original record in the evidence store ".repeat(12)}))
+        .collect();
+    let marker =
+        serde_json::json!({"$tf_ref":{"hash":"a".repeat(64),"alg":"sha256","namespace":"default"}});
+    let payload = serde_json::json!({"inherited":marker,"rows":rows});
+    let input = CompressionInput::json(serde_json::to_vec(&payload).unwrap());
+    let estimator = ByteHeuristicEstimator;
+    let original = estimator.count_bytes(&input.bytes);
+    let temp = std::env::temp_dir().canonicalize().unwrap();
+    let root = temp.join(format!("tokenfold-c49-inherited-{}", std::process::id()));
+    let policy = CompressionPolicy::builder()
+        .representation(Representation::Json)
+        .pruning(crate::PruningPolicy {
+            keep_ratio: Some(0.4),
+            retrieval_store: Some(root.clone()),
+            preserve_paths: Vec::new(),
+            retrieval_namespace: None,
+        });
+    for target in [original, 1] {
+        let output = compress_with_estimator(
+            input.clone(),
+            &policy
+                .clone()
+                .fidelity(Fidelity::Reversible)
+                .target_tokens(target)
+                .build()
+                .unwrap(),
+            &estimator,
+        )
+        .unwrap();
+        assert_eq!(output.bytes, input.bytes);
+        let budget = output.report.budget.unwrap();
+        assert_eq!(budget.target_tokens, Some(target));
+        assert_eq!(budget.achieved_tokens, original);
+        assert_eq!(budget.status, BudgetStatus::BestEffort);
+        let prune = output.report.pruning.unwrap();
+        assert!(!prune.applied);
+        assert_eq!((prune.pruned_items, prune.evidence_refs), (0, 0));
+        assert!(output.report.retrieval.is_none());
+        assert!(!root.exists());
+    }
+    let output = compress_with_estimator(input, &policy.build().unwrap(), &estimator).unwrap();
+    let emitted: Value = serde_json::from_slice(&output.bytes).unwrap();
+    assert_eq!(emitted["inherited"], payload["inherited"]);
+    let new_refs = emitted["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row.get("$tf_ref").is_some())
+        .count();
+    let prune = output.report.pruning.unwrap();
+    assert_eq!(root.canonicalize().unwrap().parent(), Some(temp.as_path()));
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(new_refs > 0 && prune.applied);
+    assert_eq!(
+        (prune.pruned_items, prune.evidence_refs),
+        (new_refs, new_refs)
+    );
+}
+
+#[cfg(feature = "tiktoken")]
+#[test]
+fn exact_budget_pressure_uses_reversible_storage_only_after_a_lossless_miss() {
+    use crate::retrieval_store::{RetrievalOutcome, resolve_markers};
+    let rows: Vec<_> = (0..20)
+        .map(|id| serde_json::json!({"id":id,"detail":"keep the original record in the evidence store ".repeat(12)}))
+        .collect();
+    let value = serde_json::json!({"rows":rows});
+    let input = CompressionInput::json(serde_json::to_vec_pretty(&value).unwrap());
+    let estimator = crate::token_estimator::TiktokenEstimator::o200k_base().unwrap();
+    let count = |bytes: &[u8]| estimator.count_bytes(bytes);
+    let lossless_bytes = serde_json::to_vec(&value).unwrap();
+    let roomy = count(&lossless_bytes);
+    let tight = 1850;
+    assert!(count(&input.bytes) > roomy && roomy > tight);
+
+    let temp = std::env::temp_dir().canonicalize().unwrap();
+    let root = temp.join(format!("tokenfold-c49-pressure-{}", std::process::id()));
+    let authorized = CompressionPolicy::builder()
+        .fidelity(Fidelity::Reversible)
+        .representation(Representation::Json)
+        .require_target(true)
+        .pruning(crate::PruningPolicy {
+            keep_ratio: Some(0.4),
+            retrieval_store: Some(root.clone()),
+            preserve_paths: Vec::new(),
+            retrieval_namespace: None,
+        });
+    let lossless = compress_with_estimator(
+        input.clone(),
+        &authorized.clone().target_tokens(roomy).build().unwrap(),
+        &estimator,
+    )
+    .unwrap();
+    assert_eq!(lossless.bytes, lossless_bytes);
+    assert!(lossless.report.meets_exact_target());
+    let skipped = lossless.report.pruning.unwrap();
+    assert!(!skipped.applied && skipped.evidence_refs == 0);
+    assert!(!root.exists());
+
+    let best = compress_with_estimator(
+        input.clone(),
+        &CompressionPolicy::builder()
+            .fidelity(Fidelity::Lossless)
+            .representation(Representation::Json)
+            .target_tokens(tight)
+            .build()
+            .unwrap(),
+        &estimator,
+    )
+    .unwrap();
+    assert_eq!(best.bytes, lossless_bytes);
+    assert_eq!(best.report.budget.unwrap().status, BudgetStatus::BestEffort);
+    assert!(!root.exists());
+
+    let preview = compress_with_estimator(
+        input.clone(),
+        &authorized
+            .clone()
+            .target_tokens(tight)
+            .preview(true)
+            .build()
+            .unwrap(),
+        &estimator,
+    )
+    .unwrap();
+    assert!(preview.report.meets_exact_target());
+    let projected = preview.report.pruning.unwrap();
+    assert!(projected.applied && projected.pruned_items > 0 && projected.evidence_refs == 0);
+    assert!(!root.exists());
+
+    let reversible = compress_with_estimator(
+        input,
+        &authorized.target_tokens(tight).build().unwrap(),
+        &estimator,
+    )
+    .unwrap();
+    assert!(reversible.report.meets_exact_target());
+    assert_eq!(
+        reversible.report.budget.unwrap().achieved_tokens,
+        count(&reversible.bytes)
+    );
+    let store = crate::retrieval_store::RetrievalStore::filesystem(&root);
+    let restored = resolve_markers(&reversible.bytes, Some(&store), "default", &[], None).unwrap();
+    assert_eq!(root.canonicalize().unwrap().parent(), Some(temp.as_path()));
+    std::fs::remove_dir_all(root).unwrap();
+    let RetrievalOutcome::Found(restored) = restored else {
+        panic!("failed to resolve stored markers");
+    };
+    let pruning = reversible.report.pruning.unwrap();
+    assert!(pruning.applied && pruning.evidence_refs > 0);
+    assert_eq!(pruning.evidence_refs, restored.marker_count);
+    assert_eq!(pruning.pruned_items, projected.pruned_items);
+    assert_eq!(
+        pruning.candidate_items,
+        pruning.pruned_items + pruning.retained_items
+    );
+    assert_eq!(restored.bytes, lossless_bytes);
+
+    let protected = b"<system-reminder>preserve the complete workflow bytes</system-reminder>";
+    let kept = compress_with_estimator(
+        CompressionInput::plain_text(protected),
+        &CompressionPolicy::builder()
+            .fidelity(Fidelity::Lossless)
+            .target_tokens(1)
+            .build()
+            .unwrap(),
+        &estimator,
+    )
+    .unwrap();
+    assert_eq!(kept.bytes, protected);
+    let budget = kept.report.budget.unwrap();
+    assert_eq!(budget.status, BudgetStatus::Unreachable);
+    assert_eq!(budget.protected_floor, count(protected));
+    assert_eq!(budget.achieved_tokens, count(protected));
+}
+
+#[cfg(feature = "tiktoken")]
+#[test]
+fn optional_diff_candidate_cannot_trade_more_bytes_for_fewer_tokens() {
+    let raw = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,2 +1,2 @@\n a1b2c3d4e5\n-old\n+new\n";
+    let candidate = transforms::diff::compact_diff(raw, true);
+    let estimator = configured_estimator();
+    assert!(candidate.len() > raw.len());
+    let before = estimator.count_bytes(raw.as_bytes());
+    let after = estimator.count_bytes(candidate.as_bytes());
+    assert!(
+        after < before,
+        "{after} tokens should be fewer than {before}"
+    );
+    eprintln!(
+        "diff: {before} -> {after} tokens, {} -> {} bytes",
+        raw.len(),
+        candidate.len()
+    );
+    let policy = CompressionPolicy::builder()
+        .experimental(true)
+        .enable("diff_compaction")
+        .task_scope(crate::TaskScope::CodeReview)
+        .build()
+        .unwrap();
+    let output = compress_with_estimator(
+        CompressionInput {
+            format: InputFormat::GitDiff,
+            bytes: raw.as_bytes().to_vec(),
+        },
+        &policy,
+        estimator,
+    )
+    .unwrap();
+    assert_eq!(output.bytes, raw.as_bytes());
+    assert_eq!(output.report.compressed_tokens, before);
+    assert!(output.report.transforms.iter().any(
+        |report| report.id == "diff_compaction" && report.status == TransformStatus::RolledBack
+    ));
+}
+
+#[cfg(feature = "tiktoken")]
+#[test]
+fn optional_prune_cannot_publish_a_byte_growing_marker_candidate() {
+    let dense = "q1w2e3r4t5y6u7i8o9p0".repeat(3);
+    let bytes = serde_json::to_vec(&vec![dense; 4]).unwrap();
+    let estimator = configured_estimator();
+    let original_tokens = estimator.count_bytes(&bytes);
+    let proposal = transforms::json_prune::prune(
+        &bytes,
+        &transforms::json_prune::LossyOptions {
+            preserve_paths: Vec::new(),
+            ratio: 0.0,
+            namespace: "default".into(),
+        },
+        estimator,
+    )
+    .unwrap()
+    .expect("fixture must offer a real pruning candidate");
+    let candidate = serde_json::to_vec(&proposal.json).unwrap();
+    let after = estimator.count_bytes(&candidate);
+    eprintln!(
+        "prune: {original_tokens} -> {after} tokens, {} -> {} bytes",
+        bytes.len(),
+        candidate.len()
+    );
+    assert!(after < original_tokens && candidate.len() > bytes.len());
+
+    let temp = std::env::temp_dir().canonicalize().unwrap();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = temp.join(format!(
+        "tokenfold-prune-byte-guard-{}-{nonce}",
+        std::process::id()
+    ));
+    let policy = CompressionPolicy::builder()
+        .lossy(crate::budget::LossyPath::Heuristic)
+        .lossy_ratio(0.0)
+        .retrieval_store_path(Some(root.clone()))
+        .build()
+        .unwrap();
+    let mut retrieval = None;
+    let mut pruning = None;
+    let (output, count, report) = apply_lossy_reduction(
+        &bytes,
+        original_tokens,
+        original_tokens,
+        &policy,
+        InputFormat::Json,
+        estimator,
+        &[],
+        &mut retrieval,
+        &mut pruning,
+        None,
+        &Deadline::new(None, None),
+        None,
+    )
+    .unwrap();
+    let published = root.exists();
+    if published {
+        assert_eq!(root.canonicalize().unwrap().parent(), Some(temp.as_path()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    assert!(
+        !published,
+        "a byte-growing candidate must be refused before opening storage"
+    );
+    assert_eq!(output, bytes);
+    assert_eq!(count, original_tokens);
+    assert_eq!(report.status, TransformStatus::RolledBack);
+    assert!(retrieval.is_none() && pruning.is_none());
+}
+
+#[test]
+fn prune_candidate_serialization_polls_the_deadline_and_preserves_live_bytes() {
+    let candidate = serde_json::json!({
+        "rows": [{"detail": "Tokyo \"inventory\" \\ note. ".repeat(512)}],
+        "ok": true,
+    });
+    let expected = serde_json::to_vec(&candidate).unwrap();
+    for clock in [None, Some((|| false) as fn() -> bool)] {
+        assert_eq!(
+            serialize_prune_candidate(&candidate, clock)
+                .unwrap()
+                .as_deref(),
+            Some(expected.as_slice())
+        );
+    }
+
+    let mut polls = 0;
+    let interrupted = serialize_prune_candidate(
+        &candidate,
+        Some(|| {
+            polls += 1;
+            polls >= 2
+        }),
+    )
+    .unwrap();
+    assert!(interrupted.is_none(), "a partial candidate must not escape");
+    assert_eq!(polls, 2, "the deadline expired after the first chunk");
+}
+
+#[test]
+fn unchanged_reversible_preview_reuses_the_verified_candidate_count() {
+    struct CountMarkerDocuments(Cell<usize>);
+    impl TokenEstimator for CountMarkerDocuments {
+        fn info(&self) -> EstimatorInfo {
+            ByteHeuristicEstimator.info()
+        }
+
+        fn count_bytes(&self, bytes: &[u8]) -> usize {
+            if bytes.starts_with(br#"{"items":[{"$tf_ref":"#) {
+                self.0.set(self.0.get() + 1);
+            }
+            ByteHeuristicEstimator.count_bytes(bytes)
+        }
+    }
+
+    let bytes = serde_json::to_vec(&serde_json::json!({"items": (0..6)
+        .map(|id| serde_json::json!({"id":id,"description":"fixture row ".repeat(35)}))
+        .collect::<Vec<_>>() }))
+    .unwrap();
+    let policy = CompressionPolicy::builder()
+        .fidelity(Fidelity::Reversible)
+        .lossy(crate::budget::LossyPath::Heuristic)
+        .lossy_ratio(0.0)
+        .preview(true)
+        .build()
+        .unwrap();
+    let estimator = CountMarkerDocuments(Cell::new(0));
+    let original = estimator.count_bytes(&bytes);
+    let mut retrieval = None;
+    let mut pruning = None;
+    let (output, count, report) = apply_lossy_reduction(
+        &bytes,
+        original,
+        original,
+        &policy,
+        InputFormat::Json,
+        &estimator,
+        &[],
+        &mut retrieval,
+        &mut pruning,
+        None,
+        &Deadline::new(None, None),
+        None,
+    )
+    .unwrap();
+    assert_eq!(report.status, TransformStatus::Applied);
+    assert_eq!(count, ByteHeuristicEstimator.count_bytes(&output));
+    assert_eq!(pruning.unwrap().pruned_items, 6);
+    assert!(retrieval.is_none());
+    assert_eq!(estimator.0.get(), 1);
+}
+
+#[test]
+fn optional_prune_rechecks_byte_size_after_restoring_refused_items() {
+    struct LiteralCounter;
+    impl TokenEstimator for LiteralCounter {
+        fn info(&self) -> EstimatorInfo {
+            ByteHeuristicEstimator.info()
+        }
+
+        fn count_bytes(&self, bytes: &[u8]) -> usize {
+            if bytes.starts_with(b"{\"scale\":1000000.0,")
+                && !bytes.windows(7).any(|window| window == b"$tf_ref")
+            {
+                bytes.len().saturating_sub(32)
+            } else {
+                bytes.len()
+            }
+        }
+    }
+
+    let items = serde_json::to_string(&vec!["fixture text ".repeat(30); 4]).unwrap();
+    let original = format!(r#"{{"scale":1e6,"items":{items}}}"#);
+    let restored = serde_json::to_vec(&serde_json::from_str::<Value>(&original).unwrap()).unwrap();
+    assert!(restored.len() > original.len());
+    assert!(LiteralCounter.count_bytes(&restored) < original.len());
+    let policy = CompressionPolicy::builder()
+        .lossy(crate::budget::LossyPath::Heuristic)
+        .lossy_ratio(0.0)
+        .preview(true)
+        .retrieval_max_store_bytes(Some(0))
+        .build()
+        .unwrap();
+    let mut retrieval = None;
+    let mut pruning = None;
+    let (bytes, count, report) = apply_lossy_reduction(
+        original.as_bytes(),
+        original.len(),
+        original.len(),
+        &policy,
+        InputFormat::Json,
+        &LiteralCounter,
+        &[],
+        &mut retrieval,
+        &mut pruning,
+        None,
+        &Deadline::new(None, None),
+        None,
+    )
+    .unwrap();
+    assert_eq!(report.status, TransformStatus::RolledBack);
+    assert_eq!(bytes, original.as_bytes());
+    assert_eq!(count, original.len());
+    assert!(retrieval.is_none() && pruning.is_none());
+}
+
+#[test]
+fn workflow_tags_keep_the_admitted_unit_byte_exact() {
+    let policy = CompressionPolicy::builder().build().unwrap();
+    for (raw, expected) in [
+        (br#"{ "flow" : "<workflow id='x'>keep  spaces</workflow>", "numbers" : [1, 2] }"#.as_slice(), None),
+        (br#"{ "flow" : "\u003cwork\u0066low-build\u003eNotes\u003c/workflow-build\u003e", "numbers" : [1, 2] }"#, None),
+        (br#"{ "flow" : "<system-reminder>Bearer x</system-reminder>", "numbers" : [1, 2] }"#,
+            Some(br#"{ "flow" : "<system-reminder>Bearer *</system-reminder>", "numbers" : [1, 2] }"#.as_slice())),
+        (br#"{ "flow" : "<task-notification>closed later", "numbers" : [1, 2] }"#, None),
+    ] {
+        let output = compress_with_estimator(CompressionInput::json(raw), &policy, &ByteHeuristicEstimator).unwrap();
+        assert_eq!(output.bytes, expected.unwrap_or(raw));
+        assert_eq!(output.report.bypass.unwrap().reason, "workflow_tag");
+        assert_eq!(output.report.transforms.len(), 1);
+    }
+    let ordinary =
+        br#"{ "flow" : "<workflowish>x</workflowish><div>text</div>", "numbers" : [1, 2] }"#;
+    let output = compress_with_estimator(
+        CompressionInput::json(ordinary),
+        &policy,
+        &ByteHeuristicEstimator,
+    )
+    .unwrap();
+    assert_ne!(output.bytes, ordinary);
+    assert!(output.report.bypass.is_none());
+}
+
+#[test]
+fn explicit_toon_never_rewrites_workflow_tagged_content() {
+    let policy = CompressionPolicy::builder()
+        .encoding(crate::OutputEncoding::Toon)
+        .build()
+        .unwrap();
+    assert!(matches!(
+        compress(
+            CompressionInput::json(br#"{"text":"<workflow>x</workflow>"}"#),
+            &policy
+        ),
+        Err(TokenFoldError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn payload_redaction_masks_short_credentials_without_growing() {
+    let estimator = configured_estimator();
+    for (raw, expected) in [
+        (b"Bearer x".as_slice(), b"Bearer *".as_slice()),
+        (
+            b"https://u:p@example.test/path",
+            b"https://*@example.test/path",
+        ),
+        (b"jwt=eyJx.a.b", b"jwt=*"),
+    ] {
+        for (input, expected) in [
+            (CompressionInput::plain_text(raw), expected.to_vec()),
+            (
+                CompressionInput::json(
+                    serde_json::to_vec(
+                        &serde_json::json!({"text": std::str::from_utf8(raw).unwrap()}),
+                    )
+                    .unwrap(),
+                ),
+                serde_json::to_vec(
+                    &serde_json::json!({"text": std::str::from_utf8(expected).unwrap()}),
+                )
+                .unwrap(),
+            ),
+        ] {
+            let original_bytes = input.bytes.len();
+            let original_tokens = estimator.count_bytes(&input.bytes);
+            let direct = redact_safe_baseline(&input.bytes).unwrap();
+            assert_eq!(direct.bytes, expected);
+            assert_eq!(direct.redacted_count, 1);
+            let output = compress_with_estimator(
+                input,
+                &CompressionPolicy::builder().build().unwrap(),
+                estimator,
+            )
+            .unwrap();
+            assert_eq!(output.bytes, expected);
+            assert!(output.bytes.len() <= original_bytes);
+            assert!(output.report.compressed_tokens <= original_tokens);
+            assert!(!transforms::redaction::contains_secret(&output.bytes));
+        }
+    }
+}
+
+#[cfg(feature = "tiktoken")]
+#[test]
+fn payload_redaction_retries_a_byte_safe_mask_that_costs_more_tokens() {
+    let estimator = configured_estimator();
+    let input = b"Bearer aaaaaaaaaaaaaaaaaaaaaaaa";
+    let typed = transforms::redaction::redact_preserving_bytes(input);
+    assert!(typed.bytes.len() <= input.len());
+    assert!(estimator.count_bytes(&typed.bytes) > estimator.count_bytes(input));
+    let output = compress_with_estimator(
+        CompressionInput::plain_text(input),
+        &CompressionPolicy::builder().build().unwrap(),
+        estimator,
+    )
+    .unwrap();
+    assert_eq!(output.bytes, b"Bearer *");
+    assert!(output.report.compressed_tokens <= output.report.original_tokens);
+}
+
+#[test]
+fn payload_redaction_refuses_when_even_the_compact_mask_would_grow() {
+    struct CountIncrease;
+    impl TokenEstimator for CountIncrease {
+        fn info(&self) -> EstimatorInfo {
+            ByteHeuristicEstimator.info()
+        }
+
+        fn count_bytes(&self, bytes: &[u8]) -> usize {
+            if bytes == b"Bearer x" { 1 } else { 2 }
+        }
+    }
+    let result = compress_with_estimator(
+        CompressionInput::plain_text(b"Bearer x"),
+        &CompressionPolicy::builder().build().unwrap(),
+        &CountIncrease,
+    );
+    assert!(matches!(result, Err(TokenFoldError::SafetyViolation(_))));
+}
+
+#[test]
+fn typed_json_rejects_redaction_that_would_remove_a_field() {
+    let bytes = br#"{"a":"https://example.test","b":"value@example.test"}"#;
+    let result = compress(
+        CompressionInput::json(bytes),
+        &CompressionPolicy::builder().build().unwrap(),
+    );
+    assert!(matches!(result, Err(TokenFoldError::SafetyViolation(_))));
+}
+
+#[test]
+fn reversible_prune_does_not_publish_without_verified_item_and_candidate_counts() {
+    struct RefuseCount(&'static [u8]);
+    impl TokenEstimator for RefuseCount {
+        fn info(&self) -> EstimatorInfo {
+            EstimatorInfo {
+                backend: "test-bytes".into(),
+                model: None,
+                is_exact: true,
+            }
+        }
+
+        fn count_bytes(&self, bytes: &[u8]) -> usize {
+            bytes.len()
+        }
+
+        fn count_bytes_until(
+            &self,
+            bytes: &[u8],
+            expired: &mut dyn FnMut() -> bool,
+        ) -> Option<usize> {
+            (!expired() && !bytes.starts_with(self.0)).then_some(bytes.len())
+        }
+    }
+
+    let bytes = serde_json::to_vec(&serde_json::json!({"items": (0..6)
+        .map(|id| serde_json::json!({"id":id,"description":"fixture row ".repeat(35)}))
+        .collect::<Vec<_>>() }))
+    .unwrap();
+    let temp = std::env::temp_dir().canonicalize().unwrap();
+    for (name, prefix) in [
+        ("item", b"{\"id\":".as_slice()),
+        ("candidate", b"{\"items\":[".as_slice()),
+    ] {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = temp.join(format!(
+            "tokenfold-prune-count-{name}-{}-{nonce}",
+            std::process::id()
+        ));
+        let mut policy = CompressionPolicy::builder()
+            .disable("json_minify")
+            .disable("json_field_fold")
+            .disable("json_value_dict")
+            .fidelity(Fidelity::Reversible)
+            .lossy(crate::budget::LossyPath::Heuristic)
+            .lossy_ratio(0.0)
+            .retrieval_store_path(Some(root.clone()))
+            .deadline_ms(1000)
+            .build()
+            .unwrap();
+        let result = compress_with_estimator(
+            CompressionInput::json(bytes.clone()),
+            &policy,
+            &RefuseCount(prefix),
+        )
+        .unwrap();
+        let opened = root.exists();
+        if opened {
+            assert_eq!(root.canonicalize().unwrap().parent(), Some(temp.as_path()));
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+        assert!(
+            !opened,
+            "{name} pricing failure opened or wrote a retrieval store"
+        );
+        assert_eq!(result.bytes, bytes, "{name}");
+        assert_eq!(result.report.compressed_tokens, bytes.len());
+        assert!(result.report.retrieval.is_none());
+        assert!(result.report.quality.is_none());
+        let prune = result
+            .report
+            .transforms
+            .iter()
+            .find(|report| report.id == "json_prune")
+            .unwrap();
+        assert_eq!(prune.status, TransformStatus::RolledBack);
+        assert!(
+            prune
+                .warnings
+                .iter()
+                .any(|warning| warning.code == WarningCode::SafetyDowngrade)
+        );
+        assert!(
+            result.report.bypass.is_none(),
+            "unavailable work is not elapsed time"
+        );
+
+        policy.preview = true;
+        policy.deadline_ms = None;
+        let control = compress_with_estimator(
+            CompressionInput::json(bytes.clone()),
+            &policy,
+            &RefuseCount(prefix),
+        )
+        .unwrap();
+        assert!(
+            control.report.pruning.unwrap().applied,
+            "positive pruning control, {name}"
+        );
+        assert!(control.bytes.windows(7).any(|window| window == b"$tf_ref"));
+        assert!(!root.exists());
+    }
+}
+
+#[cfg(feature = "tiktoken")]
+#[test]
+fn lossless_candidate_without_bounded_exact_count_keeps_verified_bytes_and_receipt() {
+    let raw = format!(r#"{{  "message"   :   "{}"  }}"#, "x".repeat(768));
+    let estimator = configured_estimator();
+    let expected = estimator.count_bytes(raw.as_bytes());
+    for budget in [None, Some(1_000)] {
+        let mut bytes = raw.as_bytes().to_vec();
+        let mut tokens = expected;
+        let mut reports = Vec::new();
+        let mut warnings = Vec::new();
+        let deadline = Deadline::new(budget, None);
+        let entry = &modes::ALL_ENTRIES[0];
+        assert_eq!(entry.transform_id, TransformId::JsonMinify);
+        run_transform_entry(
+            entry,
+            &CompressionPolicy::builder().build().unwrap(),
+            InputFormat::Json,
+            estimator,
+            &[],
+            None,
+            &mut bytes,
+            &mut tokens,
+            &mut reports,
+            &mut warnings,
+            &deadline,
+        );
+        if budget.is_some() {
+            assert_eq!(reports[0].status, TransformStatus::RolledBack);
+            assert!(bytes == raw.as_bytes());
+            assert_eq!(tokens, expected);
+            assert_eq!(reports[0].tokens_after, expected);
+            assert!(!deadline.reached.get(), "unsafe cut is not a clock overrun");
+        } else {
+            assert_eq!(reports[0].status, TransformStatus::Applied);
+            assert_ne!(bytes, raw.as_bytes());
+            assert!(tokens < expected);
+        }
+    }
+}
+
+#[test]
+fn expired_shell_transforms_do_not_produce_candidates() {
+    let policy = CompressionPolicy::builder().build().unwrap();
+    for id in [TransformId::LogCompaction, TransformId::DiffCompaction] {
+        let expired = Deadline::new(Some(0), None);
+        assert!(
+            apply_single_transform(id, b"x\nx\nx\n", &policy, &expired).is_err(),
+            "{id:?}"
+        );
+    }
+}
+
+#[test]
+fn expired_json_minification_does_not_produce_a_candidate() {
+    let policy = CompressionPolicy::builder().build().unwrap();
+    let expired = Deadline::new(Some(0), None);
+    assert!(
+        apply_single_transform(
+            TransformId::JsonMinify,
+            br#"{ "value": 1.0 }"#,
+            &policy,
+            &expired
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn expired_json_proof_does_not_authorize_matching_literals() {
+    for format in [
+        InputFormat::Json,
+        InputFormat::OpenAiJson,
+        InputFormat::AnthropicJson,
+    ] {
+        let deadline = Deadline::new(Some(0), None);
+        assert!(
+            !validate_safety(
+                TransformId::JsonMinify,
+                format,
+                br#"{ "value" : 1 }"#,
+                br#"{"value":1}"#,
+                &[],
+                &deadline,
+                None,
+            ),
+            "{format:?}"
+        );
+    }
+}
+
+#[test]
+fn json_minify_proof_rejects_deleting_duplicate_literals_and_rewriting_escapes() {
+    let before = br#"{ "x": 1, "x": 2, "value" : "a\u0062 \" c", "n" : 1e3 }"#;
+    let unchanged = br#"{"x":1,"x":2,"value":"a\u0062 \" c","n":1e3}"#;
+    for format in [
+        InputFormat::Json,
+        InputFormat::OpenAiJson,
+        InputFormat::AnthropicJson,
+    ] {
+        let check = |after: &[u8]| {
+            validate_safety(
+                TransformId::JsonMinify,
+                format,
+                before,
+                after,
+                &[],
+                &Deadline::new(None, None),
+                None,
+            )
+        };
+        assert!(check(unchanged), "{format:?} refused unchanged literals");
+        for altered in [
+            br#"{"x":2,"value":"a\u0062 \" c","n":1e3}"#.as_slice(),
+            br#"{"x":1,"x":2,"value":"ab \" c","n":1e3}"#,
+            br#"{"x":1,"x":2,"value":"a\u0062 \"c","n":1e3}"#,
+            br#"{"x":1,"x":2,"value":"a\u0062 \" c","n":1000}"#,
+            br#"{"x":1,"x":2,"value":"a\u0062 \" c","n":1e3"#,
+        ] {
+            assert!(
+                !check(altered),
+                "{format:?} approved altered literals: {:?}",
+                String::from_utf8_lossy(altered)
+            );
+        }
+    }
+}
+
+#[test]
+fn expired_schema_compaction_proof_rejects_a_valid_candidate() {
+    let before = br#"{"messages":[{"role":"system","content":"keep this"}],"tools":[{"name":"search","examples":["keep","drop"]}]}"#;
+    let after = transforms::schema::compact_schema(before, 1).unwrap();
+    let protected = [b"keep this".to_vec()];
+    for (limit, expected) in [(None, true), (Some(1000), true), (Some(0), false)] {
+        assert_eq!(
+            validate_safety(
+                TransformId::SchemaCompaction,
+                InputFormat::OpenAiJson,
+                before,
+                &after,
+                &protected,
+                &Deadline::new(limit, None),
+                None,
+            ),
+            expected
+        );
+    }
+}
+
+#[test]
+#[ignore = "wall-clock qualification; run serially on a quiet host"]
+fn running_json_schema_deadline_bounds_generation_and_proof() {
+    let row = r#"{"name":"inventory_lookup","input_schema":{"type":"string","examples":["current","historical inventory result with notes"]}}"#;
+    let rows = format!("{row},").repeat(42_000);
+    let before = format!(
+        r#"{{"messages":[{{"role":"system","content":"protected request prefix"}}],"tools":[{rows}{row}]}}"#
+    );
+    let after = transforms::schema::compact_schema(before.as_bytes(), 1).unwrap();
+    let protected = [b"protected request prefix".to_vec()];
+    let mut measurements = Vec::new();
+    for _ in 0..3 {
+        let start = Instant::now();
+        let deadline = Deadline::new(Some(25), Some(start));
+        let safe = validate_safety(
+            TransformId::SchemaCompaction,
+            InputFormat::OpenAiJson,
+            before.as_bytes(),
+            &after,
+            &protected,
+            &deadline,
+            None,
+        );
+        let elapsed = start.elapsed();
+        let expired = deadline.expired();
+        eprintln!("schema proof: {elapsed:?}, expired={expired}, approved={safe}");
+        measurements.push((elapsed, expired, safe));
+    }
+    assert_stage_deadline(
+        before.as_bytes(),
+        InputFormat::OpenAiJson,
+        &[TransformId::SchemaCompaction],
+    );
+    for (elapsed, expired, safe) in measurements {
+        assert!(
+            elapsed <= Duration::from_micros(27_500),
+            "schema proof exceeded 25 ms +10%: {elapsed:?}"
+        );
+        assert!(
+            !expired || !safe,
+            "expired schema proof approved a candidate"
+        );
+    }
+}
+
+#[test]
+fn expired_dictionary_proof_does_not_authorize_a_valid_frame() {
+    let before = br#"["a repeated string that fits in the legacy dictionary","a repeated string that fits in the legacy dictionary"]"#;
+    let after = transforms::json_dict::dict_json(before).unwrap();
+    assert_ne!(after, before);
+    for (limit, expected) in [(None, true), (Some(1000), true), (Some(0), false)] {
+        assert_eq!(
+            validate_safety(
+                TransformId::JsonValueDict,
+                InputFormat::Json,
+                before,
+                &after,
+                &[],
+                &Deadline::new(limit, None),
+                None,
+            ),
+            expected
+        );
+    }
+}
+
+#[test]
+#[ignore = "wall-clock qualification; run serially on a quiet host"]
+fn running_json_dictionary_deadline_bounds_generation_and_proof() {
+    let row = r#"{"inventory_item_identifier":12345,"record":{"status":"ready","description":"the scheduler completed the current inventory job"}}"#;
+    let repeated = format!("{row},").repeat(40_000);
+    let input = format!("[{repeated}{row}]");
+    let after = transforms::json_dict::dict_json(input.as_bytes()).unwrap();
+    let mut proof = Vec::new();
+    for _ in 0..3 {
+        let start = Instant::now();
+        let deadline = Deadline::new(Some(25), Some(start));
+        let safe = validate_safety(
+            TransformId::JsonValueDict,
+            InputFormat::Json,
+            input.as_bytes(),
+            &after,
+            &[],
+            &deadline,
+            None,
+        );
+        let elapsed = start.elapsed();
+        let expired = deadline.expired();
+        eprintln!("dictionary proof: {elapsed:?}, expired={expired}, approved={safe}");
+        proof.push((elapsed, expired, safe));
+    }
+    assert_stage_deadline(
+        input.as_bytes(),
+        InputFormat::Json,
+        &[TransformId::JsonValueDict],
+    );
+    for (elapsed, expired, safe) in proof {
+        assert!(
+            elapsed <= Duration::from_micros(27_500),
+            "dictionary proof exceeded 25 ms +10%: {elapsed:?}"
+        );
+        assert!(
+            !expired || !safe,
+            "expired dictionary proof authorized a frame"
+        );
+    }
+}
+
+#[test]
+fn expired_column_fold_proof_does_not_authorize_a_valid_frame() {
+    let before = br#"[{"id":1},{"id":2}]"#;
+    let after = transforms::json_fold::fold_json(before).unwrap();
+    for representation in [None, Some(Representation::Folded)] {
+        for limit in [None, Some(1000)] {
+            assert!(validate_safety(
+                TransformId::JsonFieldFold,
+                InputFormat::Json,
+                before,
+                &after,
+                &[],
+                &Deadline::new(limit, None),
+                representation,
+            ));
+        }
+        assert!(!validate_safety(
+            TransformId::JsonFieldFold,
+            InputFormat::Json,
+            before,
+            &after,
+            &[],
+            &Deadline::new(Some(0), None),
+            representation,
+        ));
+    }
+}
+
+#[test]
+#[ignore = "wall-clock qualification; run serially on a quiet host"]
+fn running_json_column_fold_proof_stays_within_deadline_tolerance() {
+    let row = r#"{"inventory_item_identifier":12345,"processing_state":"ready","attempt":1}"#;
+    let repeated = format!("{row},").repeat(90_000);
+    let before = format!("[{repeated}{row}]");
+    let after = transforms::json_fold::fold_json(before.as_bytes()).unwrap();
+    let mut measurements = Vec::new();
+    for representation in [None, Some(Representation::Folded)] {
+        for _ in 0..3 {
+            let start = Instant::now();
+            let deadline = Deadline::new(Some(25), Some(start));
+            let safe = validate_safety(
+                TransformId::JsonFieldFold,
+                InputFormat::Json,
+                before.as_bytes(),
+                &after,
+                &[],
+                &deadline,
+                representation,
+            );
+            let elapsed = start.elapsed();
+            let expired = deadline.expired();
+            eprintln!(
+                "column-fold proof {representation:?}: {elapsed:?}, expired={expired}, approved={safe}"
+            );
+            measurements.push((representation, elapsed, expired, safe));
+        }
+    }
+    for (representation, elapsed, expired, safe) in measurements {
+        assert!(
+            elapsed <= Duration::from_micros(27_500),
+            "{representation:?} proof exceeded 25 ms +10%: {elapsed:?}"
+        );
+        assert!(
+            !expired || !safe,
+            "expired {representation:?} proof authorized a frame"
+        );
+    }
+}
+
+#[test]
+#[ignore = "wall-clock qualification; run serially on a quiet host"]
+fn running_json_candidate_proof_stays_within_deadline_tolerance() {
+    let value = "x".repeat(8_000_000);
+    let before = format!(r#"{{ "value" : "{value}" }}"#);
+    let after = format!(r#"{{"value":"{value}"}}"#);
+    let cases = [
+        InputFormat::Json,
+        InputFormat::OpenAiJson,
+        InputFormat::AnthropicJson,
+    ];
+    let mut measurements = Vec::new();
+    for format in cases {
+        // A fast host can complete the nominal proof. Also start with prior work
+        // charged to the same deadline so the scan can expire while comparing bytes.
+        for prior_ms in [0, 24] {
+            for _ in 0..3 {
+                let start = Instant::now() - Duration::from_millis(prior_ms);
+                let deadline = Deadline::new(Some(25), Some(start));
+                let safe = validate_safety(
+                    TransformId::JsonMinify,
+                    format,
+                    before.as_bytes(),
+                    after.as_bytes(),
+                    &[],
+                    &deadline,
+                    None,
+                );
+                let elapsed = start.elapsed();
+                let expired = deadline.reached.get();
+                eprintln!(
+                    "{format:?} candidate proof ({prior_ms} ms prior): {elapsed:?}, expired={expired}, approved={safe}"
+                );
+                measurements.push((elapsed, expired, safe));
+            }
+        }
+    }
+    for (elapsed, expired, safe) in measurements {
+        assert!(
+            elapsed <= Duration::from_micros(27_500),
+            "proof exceeded 25 ms +10%: {elapsed:?}"
+        );
+        assert_eq!(
+            safe, !expired,
+            "matching literals require a completed proof"
+        );
+    }
+}
+
+#[test]
+#[ignore = "wall-clock qualification; run serially on a quiet host"]
+fn running_shell_transform_deadlines_keep_the_last_verified_bytes_within_tolerance() {
+    let input = b"x\n".repeat(2_000_000);
+    assert_stage_deadline(
+        &input,
+        InputFormat::CommandOutput,
+        &[TransformId::LogCompaction, TransformId::DiffCompaction],
+    );
+}
+
+#[test]
+#[ignore = "wall-clock qualification; run serially on a quiet host"]
+fn running_json_minification_deadline_keeps_the_last_verified_bytes_within_tolerance() {
+    let input = format!(r#"{{ "value" : "{}" }}"#, "x".repeat(8_000_000));
+    assert_stage_deadline(
+        input.as_bytes(),
+        InputFormat::Json,
+        &[TransformId::JsonMinify],
+    );
+}
+
+#[test]
+#[ignore = "wall-clock qualification; run serially on a quiet host"]
+fn running_json_field_fold_deadline_keeps_the_last_verified_bytes_within_tolerance() {
+    let row = r#"{"inventory_item_identifier":12345,"processing_state":"ready","attempt":1}"#;
+    let repeated = format!("{row},").repeat(90_000);
+    let input = format!("[{repeated}{row}]");
+    let start = Instant::now();
+    let mut stopped = None;
+    let parsed = transforms::json::parse_json_checked(input.as_bytes(), || {
+        let elapsed = start.elapsed();
+        if elapsed >= Duration::from_millis(25) {
+            stopped.get_or_insert(elapsed);
+        }
+        stopped.is_some()
+    })
+    .unwrap();
+    let elapsed = start.elapsed();
+    if let Some(stopped) = stopped {
+        assert!(parsed.is_none());
+        eprintln!("standalone fold parser: stopped at {stopped:?}, returned in {elapsed:?}");
+    }
+    drop(parsed);
+    assert_stage_deadline(
+        input.as_bytes(),
+        InputFormat::Json,
+        &[TransformId::JsonFieldFold],
+    );
+}
+
+fn assert_stage_deadline(input: &[u8], format: InputFormat, ids: &[TransformId]) {
+    let policy = CompressionPolicy::builder().build().unwrap();
+    let expected = ByteHeuristicEstimator.count_bytes(input);
+    let budget_ms = 25;
+    let limit = Duration::from_micros(budget_ms * 1_100);
+    let mut cases = Vec::new();
+    for &id in ids {
+        let entry = modes::ALL_ENTRIES
+            .iter()
+            .find(|entry| entry.transform_id == id)
+            .unwrap();
+        for _ in 0..3 {
+            let mut bytes = input.to_vec();
+            let mut tokens = expected;
+            let mut reports = Vec::new();
+            let mut warnings = Vec::new();
+            let start = Instant::now();
+            let deadline = Deadline::new(Some(budget_ms), Some(start));
+            run_transform_entry(
+                entry,
+                &policy,
+                format,
+                &ByteHeuristicEstimator,
+                &[],
+                None,
+                &mut bytes,
+                &mut tokens,
+                &mut reports,
+                &mut warnings,
+                &deadline,
+            );
+            let elapsed = start.elapsed();
+            cases.push((
+                id,
+                elapsed,
+                deadline.reached.get(),
+                reports.first().map(|r| r.status.clone()),
+            ));
+            assert_eq!(tokens, expected);
+            assert!(bytes == input, "{id:?} replaced the last verified output");
+        }
+    }
+    for (id, elapsed, expired, status) in &cases {
+        eprintln!(
+            "{id:?}: {:.3} ms (limit {:.3} ms), expired={expired}, {status:?}",
+            elapsed.as_secs_f64() * 1000.0,
+            limit.as_secs_f64() * 1000.0
+        );
+    }
+    for (id, elapsed, expired, status) in cases {
+        assert!(expired && status == Some(TransformStatus::RolledBack));
+        assert!(
+            elapsed <= limit,
+            "{id:?} exceeded deadline +10%: {elapsed:?} > {limit:?}"
+        );
+    }
+}
+
+#[test]
+fn mandatory_redaction_preserves_unrelated_invalid_utf8() {
+    let estimator = configured_estimator();
+    for deadline in [None, Some(0)] {
+        let mut policy = CompressionPolicy::builder();
+        if let Some(ms) = deadline {
+            policy = policy.deadline_ms(ms);
+        }
+        let policy = policy.build().unwrap();
+        for format in [InputFormat::PlainText, InputFormat::CommandOutput] {
+            for (raw, expected) in [
+                (&b"part\xff\n\xf0\x9f"[..], &b"part\xff\n\xf0\x9f"[..]),
+                (
+                    &b"part\xff sk-proj-ALPHA2_FIXTURE_1234567890\n\xf0\x9f"[..],
+                    &b"part\xff [REDACTED:api_key]\n\xf0\x9f"[..],
+                ),
+            ] {
+                let output = compress_with_estimator(
+                    CompressionInput {
+                        format,
+                        bytes: raw.to_vec(),
+                    },
+                    &policy,
+                    estimator,
+                )
+                .unwrap();
+                assert_eq!(output.bytes, expected, "{format:?}, {deadline:?}");
+                assert!(output.bytes.len() <= raw.len());
+                assert_eq!(output.report.original_tokens, estimator.count_bytes(raw));
+                assert_eq!(
+                    output.report.compressed_tokens,
+                    estimator.count_bytes(expected)
+                );
+                assert!(output.report.compressed_tokens <= output.report.original_tokens);
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "tiktoken")]
+fn optional_compression_is_never_larger_on_seeded_inputs() {
+    let estimator = configured_estimator();
+    assert!(estimator.info().is_exact);
+    let mut seed = 7u32;
+    let mut compressed = 0;
+    for case in 0..24 {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let label = ["résumé", "起動", "🚀", "server-ready"][case % 4];
+        let rows: Vec<_> = (0..(seed % 8 + 1))
+            .map(|id| serde_json::json!({"id": id, "label": label, "state": "ready"}))
+            .collect();
+        let rows = serde_json::to_string_pretty(&rows).unwrap();
+        let chat = format!(
+            r#"{{ "model": "gpt-4o", "messages": [{{ "role": "user", "content": "{label}" }}], "metadata": {rows} }}"#
+        );
+        let log =
+            format!("INF worker status={label} request={seed}\n").repeat((seed % 17 + 1) as usize);
+        for preset in [Preset::Conservative, Preset::Balanced, Preset::Aggressive] {
+            let policy = CompressionPolicy::builder().preset(preset).build().unwrap();
+            for input in [
+                CompressionInput::json(rows.as_bytes()),
+                CompressionInput::openai_json(chat.as_bytes()),
+                CompressionInput::command_output(log.as_bytes()),
+                CompressionInput::plain_text(label.as_bytes()),
+            ] {
+                let context = (seed, input.format, preset);
+                let size = input.bytes.len();
+                let before = estimator.count_bytes(&input.bytes);
+                let output = compress_with_estimator(input, &policy, estimator).unwrap();
+                let after = estimator.count_bytes(&output.bytes);
+                assert_eq!(output.report.original_tokens, before, "{context:?}");
+                assert_eq!(output.report.compressed_tokens, after, "{context:?}");
+                assert!(after <= before, "{context:?}: {after} > {before} tokens");
+                assert!(output.bytes.len() <= size, "{context:?}: output grew");
+                compressed += usize::from(after < before);
+            }
+        }
+    }
+    assert!(
+        compressed > 0,
+        "generated corpus must exercise accepted transforms"
+    );
+}
+
+#[test]
+fn size_thresholds_gate_the_uncompressed_unit_inclusively() {
+    let raw = br#"{ "items": [1, 2] }"#;
+    let estimator = ByteHeuristicEstimator;
+    let count = estimator.count_bytes(raw);
+    for (minimum, enabled) in [
+        (0, true),
+        (count - 1, true),
+        (count, true),
+        (count + 1, false),
+    ] {
+        let policy = CompressionPolicy::builder()
+            .thresholds(SizeThresholds {
+                min_unit_tokens: minimum,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        let output =
+            compress_with_estimator(CompressionInput::json(raw), &policy, &estimator).unwrap();
+        assert_eq!(output.bytes != raw, enabled);
+    }
+
+    let raw = br#"{ "key": "sk-TESTONLY0123456789abcdefghijkl" }"#;
+    let policy = CompressionPolicy::builder()
+        .thresholds(SizeThresholds {
+            min_unit_tokens: usize::MAX,
+            ..Default::default()
+        })
+        .build()
+        .unwrap();
+    let output = compress_with_estimator(CompressionInput::json(raw), &policy, &estimator).unwrap();
+    assert_eq!(output.bytes, br#"{ "key": "[REDACTED:api_key]" }"#);
+}
+
+#[test]
+fn size_thresholds_do_not_prune_or_store_below_a_preserved_ancestor() {
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold_threshold_preserved_{}",
+        std::process::id()
+    ));
+    let padded = "record payload ".repeat(40);
+    let users: Vec<_> = (0..6)
+        .map(|id| serde_json::json!({"id":id, "payload":padded}))
+        .collect();
+    let raw = serde_json::to_vec(&serde_json::json!({"groups":[{"users":users}, {}]})).unwrap();
+    let policy = CompressionPolicy::builder()
+        .pruning(crate::PruningPolicy {
+            keep_ratio: Some(0.2),
+            preserve_paths: vec!["groups".into()],
+            retrieval_store: Some(root.clone()),
+            retrieval_namespace: Some("size_threshold".into()),
+        })
+        .thresholds(SizeThresholds {
+            min_items: 4,
+            ..Default::default()
+        })
+        .build()
+        .unwrap();
+    let output = compress_with_estimator(
+        CompressionInput::json(raw),
+        &policy,
+        &ByteHeuristicEstimator,
+    )
+    .unwrap();
+    let stored = root.exists();
+    if stored {
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    assert!(!stored);
+    assert!(output.report.retrieval.is_none());
+    assert!(!output.report.pruning.unwrap().applied);
+}
+
+#[test]
+fn size_thresholds_gate_shell_lossy_transforms_by_tokens_and_unicode_chars() {
+    let text = "warn café not ready\n".repeat(20);
+    let estimator = ByteHeuristicEstimator;
+    let tokens = estimator.count_bytes(text.as_bytes());
+    let chars = text.chars().count();
+    for (min_tokens, min_chars, blocked) in [
+        (0, 0, false),
+        (tokens - 1, chars - 1, false),
+        (tokens, chars, false),
+        (tokens + 1, 0, true),
+        (0, chars + 1, true),
+    ] {
+        let policy = CompressionPolicy::builder()
+            .enable("log_compaction")
+            .disable("log_field_fold")
+            .task_scope(crate::TaskScope::General)
+            .thresholds(SizeThresholds {
+                min_lossy_tokens: min_tokens,
+                shell_lossy_min_chars: min_chars,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        let input = CompressionInput {
+            format: InputFormat::CommandOutput,
+            bytes: text.as_bytes().to_vec(),
+        };
+        let output = compress_with_estimator(input, &policy, &estimator).unwrap();
+        let log = output
+            .report
+            .transforms
+            .iter()
+            .find(|report| report.id == "log_compaction")
+            .unwrap();
+        assert_eq!(
+            log.skipped_reason == Some(SkippedReason::DisabledByUser),
+            blocked
+        );
+        if blocked {
+            assert_eq!(
+                serde_json::to_value(log).unwrap()["skipped_reason"],
+                "disabled_by_user"
+            );
+        }
+    }
+}
+
+#[test]
+fn disabled_pruning_does_not_store_an_implicit_original() {
+    let root =
+        std::env::temp_dir().join(format!("tokenfold_disabled_pruning_{}", std::process::id()));
+    let input = CompressionInput::json(br#"{"items":[{"id":1},{"id":2}]}"#.to_vec());
+    let policy = CompressionPolicy::builder()
+        .pruning(crate::PruningPolicy {
+            keep_ratio: Some(0.5),
+            preserve_paths: vec![],
+            retrieval_store: Some(root.clone()),
+            retrieval_namespace: Some("disabled_pruning".into()),
+        })
+        .disable("json_prune")
+        .build()
+        .unwrap();
+    let output = compress_with_estimator(input, &policy, &ByteHeuristicEstimator).unwrap();
+    assert!(!root.exists());
+    assert!(output.report.retrieval.is_none());
+    assert!(output.report.pruning.is_none());
+    assert!(
+        !output
+            .report
+            .transforms
+            .iter()
+            .any(|entry| entry.id == "json_prune")
+    );
+}
+
+#[test]
+fn zero_deadline_does_not_publish_implicit_lossy_original() {
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold_expired_retrieval_{}",
+        std::process::id()
+    ));
+    let input = CompressionInput::json(br#"{"items":[{"id":1},{"id":2}]}"#.to_vec());
+    let policy = CompressionPolicy::builder()
+        .pruning(crate::PruningPolicy {
+            keep_ratio: Some(0.5),
+            preserve_paths: vec![],
+            retrieval_store: Some(root.clone()),
+            retrieval_namespace: Some("deadline".into()),
+        })
+        .deadline_ms(0)
+        .build()
+        .unwrap();
+    assert!(!policy.store_originals);
+    let output = compress_with_estimator(input, &policy, &ByteHeuristicEstimator).unwrap();
+    assert_eq!(output.report.bypass.unwrap().reason, "deadline");
+    assert!(output.report.retrieval.is_none());
+    assert!(!root.exists());
+}
 
 #[test]
 fn admission_exhaustion_keeps_every_pruned_row_inline() {
@@ -45,11 +1790,18 @@ impl TokenEstimator for MockEstimator {
 
 #[test]
 fn compress_with_estimator_accepts_a_mock_backend() {
-    let input = CompressionInput::plain_text(b"hello".to_vec());
     let policy = CompressionPolicy::builder().build().unwrap();
-    let output = compress_with_estimator(input, &policy, &MockEstimator(42)).unwrap();
-    assert_eq!(output.report.original_tokens, 42);
-    assert_eq!(output.report.estimator.backend, "mock");
+    for input in [
+        CompressionInput::plain_text(b"hello".to_vec()),
+        CompressionInput {
+            format: InputFormat::OpenAiJson,
+            bytes: br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hello"}]}"#.to_vec(),
+        },
+    ] {
+        let output = compress_with_estimator(input, &policy, &MockEstimator(42)).unwrap();
+        assert_eq!(output.report.original_tokens, 42);
+        assert_eq!(output.report.estimator.backend, "mock");
+    }
 }
 
 #[test]
@@ -100,6 +1852,78 @@ fn no_target_set_runs_pipeline_and_reports_estimator_provenance() {
     );
 }
 
+#[cfg(feature = "tiktoken")]
+#[test]
+fn provider_tokenizer_mismatches_are_reported_as_estimates_without_recounting() {
+    use crate::token_estimator::TiktokenEstimator;
+
+    let cases: &[(InputFormat, &[u8], bool)] = &[
+        (
+            InputFormat::AnthropicJson,
+            br#"{"messages":[{"role":"user","content":"hello"}]}"#,
+            false,
+        ),
+        (
+            InputFormat::OpenAiJson,
+            br#"{"model":"us.anthropic.claude-sonnet-test","messages":[]}"#,
+            false,
+        ),
+        (
+            InputFormat::OpenAiJson,
+            br#"{"model":"Google/Gemini-test","messages":[]}"#,
+            false,
+        ),
+        (
+            InputFormat::Json,
+            br#"{"model":"gemini-test","contents":[{"parts":[{"text":"hello"}]}]}"#,
+            false,
+        ),
+        (
+            InputFormat::Json,
+            br#"{"contents":[{"parts":[{"text":"hello"}]}]}"#,
+            false,
+        ),
+        (
+            InputFormat::OpenAiJson,
+            br#"{"model":"gpt-4.5-preview","messages":[]}"#,
+            true,
+        ),
+        (
+            InputFormat::Json,
+            br#"{"model":"claude-sonnet-test","score":42}"#,
+            true,
+        ),
+    ];
+    let estimator = TiktokenEstimator::o200k_base().unwrap();
+    let policy = CompressionPolicy::builder().build().unwrap();
+    for &(format, bytes, exact) in cases {
+        let input = CompressionInput {
+            format,
+            bytes: bytes.to_vec(),
+        };
+        let output = compress_with_estimator(input, &policy, &estimator).unwrap();
+        assert_eq!(output.report.estimator.backend, "tiktoken");
+        assert_eq!(
+            output.report.estimator.is_exact,
+            exact,
+            "{}",
+            String::from_utf8_lossy(bytes)
+        );
+        assert_eq!(output.report.original_tokens, estimator.count_bytes(bytes));
+        assert_eq!(
+            output.report.compressed_tokens,
+            estimator.count_bytes(&output.bytes)
+        );
+        if !exact {
+            assert!(output.report.warnings.iter().any(|warning| {
+                warning.code == WarningCode::HeuristicBudgetUsed
+                    && warning.message.contains("provider")
+                    && !warning.message.contains("bytes/4")
+            }));
+        }
+    }
+}
+
 #[test]
 fn public_compress_seam_never_panics_on_empty_input() {
     let input = CompressionInput::plain_text(Vec::new());
@@ -125,6 +1949,53 @@ fn json_minify_actually_applies_and_reduces_tokens_for_openai_json() {
     assert_eq!(applied.status, TransformStatus::Applied);
     assert!(applied.saved_tokens > 0 || applied.tokens_after <= applied.tokens_before);
     assert!(serde_json::from_slice::<serde_json::Value>(&output.bytes).is_ok());
+}
+
+#[test]
+fn chat_minify_preserves_escaped_content_in_both_provider_formats() {
+    let cases: &[(InputFormat, &[u8], &[u8])] = &[
+        (
+            InputFormat::OpenAiJson,
+            br#"{ "messages" : [ { "role" : "system", "content" : "Line\nwith \"quotes\"" }, { "role" : "user", "content" : "  first\tsecond\u00e9" } ], "temperature" : 1.0 }"#,
+            br#"{"messages":[{"role":"system","content":"Line\nwith \"quotes\""},{"role":"user","content":"  first\tsecond\u00e9"}],"temperature":1.0}"#,
+        ),
+        (
+            InputFormat::AnthropicJson,
+            br#"{ "system" : [ { "type" : "text", "text" : "Line\nwith \"quotes\"" } ], "messages" : [ { "role" : "user", "content" : [ { "type" : "text", "text" : "first\u0020second" } ] } ] }"#,
+            br#"{"system":[{"type":"text","text":"Line\nwith \"quotes\""}],"messages":[{"role":"user","content":[{"type":"text","text":"first\u0020second"}]}]}"#,
+        ),
+    ];
+    let policy = CompressionPolicy::builder().build().unwrap();
+    for &(format, input, expected) in cases {
+        let input = CompressionInput {
+            format,
+            bytes: input.to_vec(),
+        };
+        let output = compress_with_estimator(input, &policy, &ByteHeuristicEstimator).unwrap();
+        assert_eq!(output.bytes, expected, "{format:?}");
+        assert!(
+            output
+                .report
+                .transforms
+                .iter()
+                .any(|t| t.id == "json_minify" && t.status == TransformStatus::Applied)
+        );
+    }
+}
+
+#[test]
+fn chat_minify_safety_rejects_moving_protected_text_under_a_different_role() {
+    let before = br#"{ "messages" : [{ "role":"system", "content":"keep this" }, { "role":"assistant", "content":"other" }] }"#;
+    let after = br#"{"messages":[{"role":"assistant","content":"keep this"},{"role":"system","content":"other"}]}"#;
+    assert!(!validate_safety(
+        TransformId::JsonMinify,
+        InputFormat::OpenAiJson,
+        before,
+        after,
+        &[b"keep this".to_vec()],
+        &Deadline::new(None, None),
+        None,
+    ));
 }
 
 #[test]
@@ -1088,6 +2959,47 @@ fn lossy_only_ever_runs_for_generic_json_never_openai_or_anthropic_format() {
         std::env::remove_var("XDG_DATA_HOME");
     }
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn typed_prune_reuses_the_admitted_tree_without_reparsing() {
+    use transforms::json_prune::RAW_PRUNE_PARSES;
+
+    let note = "東京: a work log with \"quoted\" text and a backslash \\. ".repeat(8);
+    let items: Vec<_> = (0..32)
+        .map(|id| serde_json::json!({"note": note, "reading": 1.25, "id": id, "tag": "é"}))
+        .collect();
+    let bytes =
+        serde_json::to_vec(&serde_json::json!({"z": true, "items": items, "a": false})).unwrap();
+    let run = |fidelity| {
+        let mut builder = CompressionPolicy::builder()
+            .representation(Representation::Json)
+            .disable("json_field_fold")
+            .disable("json_value_dict")
+            .lossy(crate::budget::LossyPath::Heuristic)
+            .lossy_ratio(0.0)
+            .preview(true);
+        if let Some(fidelity) = fidelity {
+            builder = builder.fidelity(fidelity);
+        }
+        let input = CompressionInput::json(bytes.clone());
+        let output =
+            compress_with_estimator(input, &builder.build().unwrap(), &ByteHeuristicEstimator)
+                .unwrap();
+        assert!(output.report.pruning.unwrap().applied);
+        assert!(output.report.retrieval.is_none());
+        output.bytes
+    };
+    RAW_PRUNE_PARSES.set(0);
+    let legacy = run(None);
+    assert_eq!(RAW_PRUNE_PARSES.get(), 1, "legacy reads the raw JSON once");
+    RAW_PRUNE_PARSES.set(0);
+    assert_eq!(
+        run(Some(Fidelity::Reversible)),
+        legacy,
+        "exact preview wire"
+    );
+    assert_eq!(RAW_PRUNE_PARSES.get(), 0, "typed JSON was already parsed");
 }
 
 #[test]

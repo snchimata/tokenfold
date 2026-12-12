@@ -1,0 +1,58 @@
+[
+  {
+    "protocol": "openai_chat",
+    "expected": {
+      "type": "function",
+      "function": {
+        "name": "tokenfold_retrieve",
+        "description": "Retrieve the exact original for a Tokenfold reference.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "ref": {"type": "string", "description": "The marker JSON or SHA-256 hash, as text."},
+            "query": {"type": ["string", "null"], "description": "Optional whole-word filter. Use null to retrieve without filtering."}
+          },
+          "required": ["ref", "query"],
+          "additionalProperties": false
+        },
+        "strict": true
+      }
+    }
+  },
+  {
+    "protocol": "openai_responses",
+    "expected": {
+      "type": "function",
+      "name": "tokenfold_retrieve",
+      "description": "Retrieve the exact original for a Tokenfold reference.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "ref": {"type": "string", "description": "The marker JSON or SHA-256 hash, as text."},
+          "query": {"type": ["string", "null"], "description": "Optional whole-word filter. Use null to retrieve without filtering."}
+        },
+        "required": ["ref", "query"],
+        "additionalProperties": false
+      },
+      "strict": true
+    }
+  },
+  {
+    "protocol": "anthropic_messages",
+    "expected": {
+      "name": "tokenfold_retrieve",
+      "description": "Retrieve the exact original for a Tokenfold reference.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "ref": {"type": "string", "description": "The marker JSON or SHA-256 hash, as text."},
+          "query": {"type": ["string", "null"], "description": "Optional whole-word filter. Use null to retrieve without filtering."}
+        },
+        "required": ["ref"],
+        "additionalProperties": false
+      }
+    }
+  },
+  {"protocol": "gemini_generate", "expected": null},
+  {"protocol": "invalid_protocol", "expected": null}
+]

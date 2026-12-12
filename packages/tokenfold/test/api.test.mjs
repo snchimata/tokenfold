@@ -21,11 +21,11 @@ const testBinary = process.env.TOKENFOLD_TEST_BINARY;
 if (!testBinary) throw new Error("TOKENFOLD_TEST_BINARY must point to a tokenfold binary");
 process.env.TOKENFOLD_BINARY_PATH = testBinary;
 
-test("advertised quickstart runs through the checkout CLI fallback", () => {
+test("advertised quickstart runs through the native SDK", () => {
   const output = execFileSync(process.execPath, [path.join(import.meta.dirname, "../../../examples/quickstart.mjs")], { encoding: "utf8" });
   assert.match(output, /== OpenAI request ==/);
   assert.match(output, /== generic JSON preview ==/);
-  assert.match(output, /== explicit TOON ==/);
+  assert.match(output, /== explicit folded ==/);
 });
 
 test("versioned reader retains archived receipts and refuses unsupported shapes", async () => {
@@ -34,10 +34,22 @@ test("versioned reader retains archived receipts and refuses unsupported shapes"
   assert.equal(old.schema_version, "1.0");
   assert.equal(old.preset, "balanced");
   assert.equal(old.output_encoding, "native");
+  assert.equal(old.feature_digest, undefined);
   for (const key of ["quality", "budget", "retrieval", "pipeline", "pruning", "encoding", "ledger"]) assert.equal(old[key], null);
   const current = JSON.parse(await readFile(path.join(fixtures, "compression_report_v2.json"), "utf8"));
   assert.deepEqual(parseReport(JSON.stringify(current)), current);
-  for (const value of [null, [], {}, { ...current, schema_version: "99.0" }, { ...current, original_tokens: null }]) {
+  for (const [suffix, version, tokens] of [["_1", "2.1", 19], ["_9", "2.9", 27]]) {
+    const report = parseReport(await readFile(path.join(fixtures, `compression_report_v2${suffix}.json`)));
+    assert.deepEqual([report.schema_version, report.compressed_tokens, report.estimator.is_exact], [version, tokens, true]);
+  }
+  const future = parseReport(await readFile(path.join(fixtures, "compression_report_v2_9.json")));
+  assert.equal(future.future_optional, true);
+  assert.equal(future.estimator.future_detail, true);
+  for (const value of [
+    null, [], {}, { ...current, schema_version: "99.0" }, { ...current, schema_version: "2.9\n" },
+    { ...current, original_tokens: null }, { ...future, original_tokens: 1.5 },
+    { ...future, original_tokens: Number.MAX_SAFE_INTEGER + 1 },
+  ]) {
     assert.throws(() => parseReport(JSON.stringify(value)), error => error instanceof TokenFoldProcessError && error.code === "invalid_report");
   }
 });
@@ -53,15 +65,16 @@ test("compress returns bytes and a v2 receipt", async () => {
     preset: "aggressive",
   });
   assert.ok(result.payload instanceof Uint8Array);
-  assert.equal(result.report.schema_version, "2.0");
+  assert.equal(result.report.schema_version, "2.2");
   assert.equal(result.report.preset, "aggressive");
   assert.equal(result.report.output_encoding, "json");
+  assert.match(result.report.feature_digest, /^[0-9a-f]{64}$/);
   assert.equal(result.text, Buffer.from(result.payload).toString("utf8"));
 });
 
 test("inspect returns only the receipt", async () => {
   const receipt = await inspect(Uint8Array.from([0, 255, 1]), { format: "text" });
-  assert.equal(receipt.schema_version, "2.0");
+  assert.equal(receipt.schema_version, "2.2");
   assert.equal(receipt.format, "plain_text");
   assert.equal("payload" in receipt, false);
 });
@@ -82,7 +95,7 @@ test("requireTarget raises BudgetUnmetError with its receipt", async () => {
     }),
     (error) => {
       assert.ok(error instanceof BudgetUnmetError);
-      assert.equal(error.receipt.schema_version, "2.0");
+      assert.equal(error.receipt.schema_version, "2.2");
       assert.ok(["best_effort", "unreachable"].includes(error.receipt.budget?.status));
       return true;
     },

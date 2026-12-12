@@ -13,3 +13,24 @@ structured_json_under_2mb_p95_ms = 2500.0 # measured 1693.855
 max_bytes_allocated_per_call = 2300000000 # measured 1787517707
 # Token savings (structured_json fixture: pretty-printed OpenAI tool schema, Balanced mode, exact tiktoken backend)
 min_exact_token_savings_ratio = 0.40 # measured 0.4563
+
+[seeded_smoke]
+# Bounded fixture targets for the opt-in runner. Gate only exact counts and the
+# JSON savings floor above; latency and allocator results are reported, not qualified.
+command_output_bytes = 16384
+structured_json_bytes = 32768
+samples = 5
+
+[c10]
+# W3 / RC1 qualification target; independent of the legacy gross-regression gate.
+input_bytes = 2000000
+samples = 21
+p95_ms = 300.0
+max_peak_live_ratio = 10
+
+[c24]
+# W3 planner latency, excluding provider wire encoding and store publication.
+input_chars = 10000
+samples = 21
+selection_p95_ms = 1.0
+with_count_p95_ms = 2.0

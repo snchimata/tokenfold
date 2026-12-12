@@ -21,6 +21,7 @@
 
 use std::collections::HashMap;
 
+use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Map, Value};
 
 /// Canonical transform id, as registered with the pipeline.
@@ -50,29 +51,23 @@ pub enum JsonDictError {
 /// Replaces repeated large values in `input` with dictionary references. No-op-safe: empty
 /// input returns empty; input with nothing worth dictionarying returns unchanged.
 pub fn dict_json(input: &[u8]) -> Result<Vec<u8>, JsonDictError> {
-    if input.is_empty() {
-        return Ok(Vec::new());
+    DictWork {
+        checked: false,
+        expired: || false,
     }
-    let value: Value = serde_json::from_slice(input)?;
+    .generate(input)
+    .map(|output| output.expect("unbounded dictionary cannot expire"))
+}
 
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    count_dictable(&value, &mut counts);
-
-    let mut index: Vec<String> = Vec::new();
-    let mut index_of: HashMap<String, usize> = HashMap::new();
-    let data = replace(&value, &counts, &mut index, &mut index_of);
-
-    if index.is_empty() {
-        return Ok(input.to_vec());
+pub(crate) fn dict_json_checked(
+    input: &[u8],
+    expired: impl FnMut() -> bool,
+) -> Result<Option<Vec<u8>>, JsonDictError> {
+    DictWork {
+        checked: true,
+        expired,
     }
-    let dict: Vec<Value> = index
-        .iter()
-        .map(|s| serde_json::from_str(s).expect("canonical string from our own to_string"))
-        .collect();
-    let mut wrapper = Map::new();
-    wrapper.insert(DICT.to_string(), Value::Array(dict));
-    wrapper.insert(DATA.to_string(), data);
-    Ok(serde_json::to_vec(&Value::Object(wrapper))?)
+    .generate(input)
 }
 
 /// Inverse of [`dict_json`]: expands every `{__tf_ref__: i}` back to `dict[i]`.
@@ -83,6 +78,60 @@ pub fn undict_json(input: &[u8]) -> Result<Vec<u8>, JsonDictError> {
     let value: Value = serde_json::from_slice(input)?;
     let restored = restore(&value);
     Ok(serde_json::to_vec(&restored)?)
+}
+
+pub(crate) fn undict_json_limited(
+    value: &Value,
+    max_bytes: usize,
+) -> serde_json::Result<Option<Vec<u8>>> {
+    undict_json_limited_checked(value, max_bytes, || false)
+}
+
+pub(crate) fn undict_json_limited_checked(
+    value: &Value,
+    max_bytes: usize,
+    expired: impl FnMut() -> bool,
+) -> serde_json::Result<Option<Vec<u8>>> {
+    use super::json::write_json_limited_checked;
+
+    match as_wrapper(value) {
+        Some((dict, data)) => {
+            write_json_limited_checked(&Expanded { value: data, dict }, max_bytes, expired)
+        }
+        None => write_json_limited_checked(value, max_bytes, expired),
+    }
+}
+
+struct Expanded<'a> {
+    value: &'a Value,
+    dict: &'a [Value],
+}
+
+impl Serialize for Expanded<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self { value, dict } = *self;
+        if let Some(entry) = as_ref(value).and_then(|index| dict.get(index)) {
+            // Legacy dictionary entries are copied in one step, not interpreted again.
+            return entry.serialize(serializer);
+        }
+        match value {
+            Value::Object(fields) => {
+                let mut map = serializer.serialize_map(Some(fields.len()))?;
+                for (key, value) in fields {
+                    map.serialize_entry(key, &Self { value, dict })?;
+                }
+                map.end()
+            }
+            Value::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for value in items {
+                    seq.serialize_element(&Self { value, dict })?;
+                }
+                seq.end()
+            }
+            _ => value.serialize(serializer),
+        }
+    }
 }
 
 /// True iff expanding `after` reproduces `before` exactly (as JSON values) — the pipeline's
@@ -97,62 +146,184 @@ pub fn round_trips(before: &[u8], after: &[u8]) -> bool {
     restore(&after_v) == before_v
 }
 
+pub(crate) fn round_trips_checked(
+    before: &[u8],
+    after: &[u8],
+    mut expired: impl FnMut() -> bool,
+) -> bool {
+    let Ok(Some(original)) = super::json::parse_json_checked(before, &mut expired) else {
+        return false;
+    };
+    let Ok(Some(candidate)) = super::json::parse_json_checked(after, &mut expired) else {
+        return false;
+    };
+    let (dict, data) =
+        as_wrapper(&candidate).map_or((None, &candidate), |(dict, data)| (Some(dict), data));
+    matches_expanded(&original, data, dict, &mut expired) && !expired()
+}
+
+fn matches_expanded(
+    original: &Value,
+    data: &Value,
+    dict: Option<&[Value]>,
+    expired: &mut impl FnMut() -> bool,
+) -> bool {
+    if expired() {
+        return false;
+    }
+    if let Some(entries) = dict
+        && let Some(idx) = as_ref(data)
+    {
+        // The public decoder treats a referenced entry as literal, not another reference.
+        return matches_expanded(original, entries.get(idx).unwrap_or(data), None, expired);
+    }
+    match (original, data) {
+        (Value::Object(left), Value::Object(right)) => {
+            left.len() == right.len()
+                && left.iter().all(|(key, value)| {
+                    right
+                        .get(key)
+                        .is_some_and(|other| matches_expanded(value, other, dict, expired))
+                })
+        }
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(a, b)| matches_expanded(a, b, dict, expired))
+        }
+        (Value::String(left), Value::String(right)) => {
+            left.len() == right.len()
+                && left
+                    .as_bytes()
+                    .chunks(4096)
+                    .zip(right.as_bytes().chunks(4096))
+                    .all(|(a, b)| !expired() && a == b)
+        }
+        _ => original == data,
+    }
+}
+
 /// Canonical dictionary key for a value, or `None` if it isn't a dictionary candidate
 /// (too small, or a scalar that a reference couldn't beat).
-fn dict_key(v: &Value) -> Option<String> {
-    if !matches!(v, Value::Object(_) | Value::Array(_) | Value::String(_)) {
-        return None;
-    }
-    let key = serde_json::to_string(v).ok()?;
-    (key.len() >= MIN_VALUE_BYTES).then_some(key)
+struct DictWork<F> {
+    checked: bool,
+    expired: F,
 }
 
-fn count_dictable(v: &Value, counts: &mut HashMap<String, usize>) {
-    if let Some(k) = dict_key(v) {
-        *counts.entry(k).or_insert(0) += 1;
-    }
-    match v {
-        Value::Object(m) => m.values().for_each(|val| count_dictable(val, counts)),
-        Value::Array(a) => a.iter().for_each(|item| count_dictable(item, counts)),
-        _ => {}
-    }
-}
-
-/// Top-down replacement: the outermost repeated value at any position becomes a reference and
-/// is not descended into (so a repeated parent object swallows its children rather than
-/// leaving dead dictionary entries). Indices are assigned lazily, so only referenced values
-/// end up in the dictionary.
-fn replace(
-    v: &Value,
-    counts: &HashMap<String, usize>,
-    index: &mut Vec<String>,
-    index_of: &mut HashMap<String, usize>,
-) -> Value {
-    if let Some(k) = dict_key(v)
-        && counts.get(&k).copied().unwrap_or(0) >= MIN_COUNT
-    {
-        let idx = *index_of.entry(k.clone()).or_insert_with(|| {
-            index.push(k);
-            index.len() - 1
-        });
-        let mut r = Map::new();
-        r.insert(REF.to_string(), Value::from(idx as u64));
-        return Value::Object(r);
-    }
-    match v {
-        Value::Object(m) => {
-            let mut o = Map::new();
-            for (kk, val) in m {
-                o.insert(kk.clone(), replace(val, counts, index, index_of));
-            }
-            Value::Object(o)
+impl<F: FnMut() -> bool> DictWork<F> {
+    fn parse(&mut self, input: &[u8]) -> serde_json::Result<Option<Value>> {
+        if self.checked {
+            super::json::parse_json_checked(input, &mut self.expired)
+        } else {
+            serde_json::from_slice(input).map(Some)
         }
-        Value::Array(a) => Value::Array(
-            a.iter()
-                .map(|it| replace(it, counts, index, index_of))
-                .collect(),
-        ),
-        _ => v.clone(),
+    }
+
+    fn serialize(&mut self, value: &Value) -> serde_json::Result<Option<Vec<u8>>> {
+        if self.checked {
+            super::json::write_json_checked(value, &mut self.expired)
+        } else {
+            serde_json::to_vec(value).map(Some)
+        }
+    }
+
+    fn key(&mut self, value: &Value) -> Option<Vec<u8>> {
+        if !matches!(value, Value::Object(_) | Value::Array(_) | Value::String(_)) {
+            return None;
+        }
+        self.serialize(value)
+            .ok()
+            .flatten()
+            .filter(|key| key.len() >= MIN_VALUE_BYTES)
+    }
+
+    fn generate(mut self, input: &[u8]) -> Result<Option<Vec<u8>>, JsonDictError> {
+        if input.is_empty() {
+            return Ok((!(self.expired)()).then(Vec::new));
+        }
+        let Some(value) = self.parse(input)? else {
+            return Ok(None);
+        };
+        let mut counts = HashMap::new();
+        if !self.count_dictable(&value, &mut counts) {
+            return Ok(None);
+        }
+        let mut index = Vec::new();
+        let mut index_of = HashMap::new();
+        let Some(data) = self.replace(value, &counts, &mut index, &mut index_of) else {
+            return Ok(None);
+        };
+        drop(counts);
+        drop(index_of);
+        if index.is_empty() {
+            let unchanged = input.to_vec();
+            return Ok((!(self.expired)()).then_some(unchanged));
+        }
+        let mut dict = Vec::with_capacity(index.len());
+        for key in index {
+            let Some(entry) = self.parse(&key)? else {
+                return Ok(None);
+            };
+            dict.push(entry);
+        }
+        let mut wrapper = Map::new();
+        wrapper.insert(DICT.to_string(), Value::Array(dict));
+        wrapper.insert(DATA.to_string(), data);
+        Ok(self.serialize(&Value::Object(wrapper))?)
+    }
+
+    fn count_dictable(&mut self, value: &Value, counts: &mut HashMap<Vec<u8>, usize>) -> bool {
+        if (self.expired)() {
+            return false;
+        }
+        if let Some(key) = self.key(value) {
+            *counts.entry(key).or_insert(0) += 1;
+        }
+        match value {
+            Value::Object(map) => map.values().all(|value| self.count_dictable(value, counts)),
+            Value::Array(items) => items.iter().all(|value| self.count_dictable(value, counts)),
+            _ => !(self.expired)(),
+        }
+    }
+
+    // Assign references top-down so a repeated parent does not allocate dead child entries.
+    fn replace(
+        &mut self,
+        mut value: Value,
+        counts: &HashMap<Vec<u8>, usize>,
+        index: &mut Vec<Vec<u8>>,
+        index_of: &mut HashMap<Vec<u8>, usize>,
+    ) -> Option<Value> {
+        if (self.expired)() {
+            return None;
+        }
+        if let Some(key) = self.key(&value)
+            && counts.get(&key).copied().unwrap_or(0) >= MIN_COUNT
+        {
+            let idx = *index_of.entry(key.clone()).or_insert_with(|| {
+                index.push(key);
+                index.len() - 1
+            });
+            let mut reference = Map::new();
+            reference.insert(REF.to_string(), Value::from(idx as u64));
+            return Some(Value::Object(reference));
+        }
+        match &mut value {
+            Value::Object(map) => {
+                for child in map.values_mut() {
+                    *child = self.replace(child.take(), counts, index, index_of)?;
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    *child = self.replace(child.take(), counts, index, index_of)?;
+                }
+            }
+            _ => {}
+        }
+        (!(self.expired)()).then_some(value)
     }
 }
 
@@ -165,7 +336,7 @@ fn restore(v: &Value) -> Value {
     expand(data, dict)
 }
 
-fn as_wrapper(v: &Value) -> Option<(&Vec<Value>, &Value)> {
+fn as_wrapper(v: &Value) -> Option<(&[Value], &Value)> {
     let m = v.as_object()?;
     if m.len() != 2 {
         return None;
@@ -208,6 +379,55 @@ mod tests {
 
     fn parse(b: &[u8]) -> Value {
         serde_json::from_slice(b).unwrap()
+    }
+
+    #[test]
+    fn checked_dictionary_matches_legacy_bytes_or_cancels_without_a_frame() {
+        let input = br#"[{"entry":{"label":"a sufficiently long shared value","num":1.25}},{"entry":{"label":"a sufficiently long shared value","num":1.25}}]"#;
+        let mut polls = 0usize;
+        let checked = dict_json_checked(input, || {
+            polls += 1;
+            false
+        })
+        .unwrap()
+        .unwrap();
+        assert_ne!(checked, input);
+        assert_eq!(checked, dict_json(input).unwrap());
+        assert!(round_trips_checked(input, &checked, || false));
+        for cutoff in 1..=polls {
+            let mut remaining = cutoff;
+            assert!(
+                dict_json_checked(input, || {
+                    remaining = remaining.saturating_sub(1);
+                    remaining == 0
+                })
+                .unwrap()
+                .is_none(),
+                "emitted dictionary after poll {cutoff}"
+            );
+        }
+    }
+
+    #[test]
+    fn checked_dictionary_proof_resolves_only_one_reference_level() {
+        let before = br#"{"entry":{"inside":{"__tf_ref__":1}},"literal":{"__tf_ref__":42}}"#;
+        let frame = br#"{"__tf_dict__":[{"inside":{"__tf_ref__":1}},"not expanded"],"__tf_data__":{"entry":{"__tf_ref__":0},"literal":{"__tf_ref__":42}}}"#;
+        let wrong = br#"{"__tf_dict__":[{"inside":"not expanded"},"not expanded"],"__tf_data__":{"entry":{"__tf_ref__":0},"literal":{"__tf_ref__":42}}}"#;
+        assert!(round_trips(before, frame));
+        assert!(round_trips_checked(before, frame, || false));
+        assert!(!round_trips_checked(before, wrong, || false));
+        let mut polls = 0usize;
+        assert!(round_trips_checked(before, frame, || {
+            polls += 1;
+            false
+        }));
+        for cutoff in 1..=polls {
+            let mut remaining = cutoff;
+            assert!(!round_trips_checked(before, frame, || {
+                remaining = remaining.saturating_sub(1);
+                remaining == 0
+            }));
+        }
     }
 
     #[test]
@@ -286,6 +506,9 @@ mod tests {
             let bytes = serde_json::to_vec(&v).unwrap();
             let dicted = dict_json(&bytes).unwrap();
             prop_assert!(round_trips(&bytes, &dicted));
+            prop_assert!(round_trips_checked(&bytes, &dicted, || false));
+            let checked = dict_json_checked(&bytes, || false).unwrap();
+            prop_assert_eq!(checked.as_deref(), Some(dicted.as_slice()));
             let back: Value = serde_json::from_slice(&undict_json(&dicted).unwrap()).unwrap();
             prop_assert_eq!(back, v);
         }

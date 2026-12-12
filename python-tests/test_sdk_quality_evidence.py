@@ -112,8 +112,8 @@ def test_quality_totals_retain_losses_cached_tokens_and_failed_probe():
 
 
 def test_frozen_sdk_payloads_recount_recover_and_preserve_group_boundaries():
-    from tokenfold import EncodingCounter, RenderedRequest
-    from tokenfold.lowlevel import decode
+    from tokenfold._legacy import EncodingCounter, RenderedRequest
+    from tokenfold._legacy_lowlevel import decode
     _, _, corpus = evidence()
     counter = EncodingCounter()
     positions = []

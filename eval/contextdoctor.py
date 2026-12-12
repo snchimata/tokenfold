@@ -461,8 +461,9 @@ def operation_amount(op, m):
 
 def episode_outcome(e, m, tasks, artifacts):
     reasons = []
+    arm = m["arms"][e["arm"]]
     expected = {"experiment_id": m["experiment_id"], "manifest_hash": m["content_hash"],
-                "pins_hash": canonical_digest(m["pins"]), "transform_hash": canonical_digest(m["arms"][e["arm"]])}
+                "pins_hash": canonical_digest(m["pins"]), "transform_hash": canonical_digest(arm)}
     if e["task_id"] in tasks:
         expected.update({k: tasks[e["task_id"]][k] for k in ("source_hash", "prompt_hash", "snapshot_hash")})
     else:
@@ -473,6 +474,9 @@ def episode_outcome(e, m, tasks, artifacts):
     if e["status"] != "unexecuted" and (t["input_hash"] != e["source_hash"] or
             t["output_hash"] is None or (t["disposition"] in ("no_op", "fallback") and t["input_hash"] != t["output_hash"])):
         reasons.append("treatment_hash_mismatch")
+    if e["status"] != "unexecuted" and arm["transformation"] == "identity" and (
+            t["disposition"] == "applied" or (t["output_hash"] is not None and t["output_hash"] != t["input_hash"])):
+        reasons.append("identity_treatment_mismatch")
     if e["arm"] == "candidate" and not t["enabled"]:
         reasons.append("candidate_not_enabled")
     if reasons or e["status"] == "invalid":
@@ -740,6 +744,9 @@ def _build_report(experiment):
         blockers.add("diagnostic_only")
     if evidence_class != "held_out":
         blockers.add("not_held_out")
+    if a["mode"] == "claim" and len({(t["source_hash"], t["prompt_hash"], t["snapshot_hash"])
+                                    for t in tasks.values()}) != len(tasks):
+        blockers.add("duplicate_task_inputs")
     if len(tasks) < a["min_tasks"] or min(len([s for s in m["schedule"] if s["task_id"] == tid]) for tid in tasks) < a["min_trials"]:
         blockers.add("inadequate_sample")
     # Descriptive bootstrap is not an independently reviewed inference policy.
@@ -760,7 +767,7 @@ def _build_report(experiment):
                     review["analysis_hash"] == canonical_digest({k: v for k, v in a.items() if k != "review_hash"}))
         if not reviewed:
             blockers.add("invalid_method_review")
-    if reviewed and paired_count == len(m["schedule"]):
+    if reviewed and "duplicate_task_inputs" not in blockers and paired_count == len(m["schedule"]):
         n = len(tasks)
         alpha = 1 - Decimal(a["confidence"])
         epsilon = ((Decimal(4) / alpha).ln() / (2 * n)).sqrt()
@@ -789,8 +796,11 @@ def _build_report(experiment):
         blockers.add("safety_violation")
     if regressions:
         blockers.add("observed_regressions")
-    quality_pass = quality_bounds is not None and not any(k in blockers for k in
-        ("quality_uncertainty_crosses_boundary", "invalid_method_review", "missing_reviewed_inference_policy", "observed_regressions", "safety_violation"))
+    # Only accounting and cost-improvement blockers may coexist with a quality pass.
+    quality_pass = quality_bounds is not None and blockers <= {
+        "unknown_cost_coverage", "missing_price_evidence", "unbound_billing_evidence",
+        "incomplete_cost_evidence", "no_positive_cost_improvement_interval",
+    }
     verdict = ("invalid" if outcomes["invalid"] or invalid_ledger else "regressed" if regressions or safety else
                "no_effect" if evidence_complete and not candidate_exposed else
                "beneficial_for_declared_scope" if not blockers else "inconclusive")

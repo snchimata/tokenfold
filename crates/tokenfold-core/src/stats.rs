@@ -9,28 +9,33 @@
 //! ending in `.db`, but this pass stores newline-delimited JSON (JSONL) inside it rather than
 //! embedding a sqlite dependency — there is no sqlite crate anywhere in this workspace's
 //! dependency graph. The `.db` extension is only what the config schema names the path; the
-//! format inside is plain JSONL. Upgrade path is a real embedded database (sqlite or similar)
-//! if this ever needs concurrent-writer safety; a single local CLI process appending its own
-//! ledger doesn't need that yet.
+//! format inside is plain JSONL. Writers serialize on a sibling lock file so replacing the
+//! ledger during retention cleanup never replaces or releases the lock itself.
 //!
 //! Fields with no honest data source yet are zero-filled rather than invented, each with a
 //! comment at its computation site: `cache` (no cache subsystem exists anywhere in this
-//! codebase), `retrieval.hits`/`misses`/`expired` (only store-time marker counts are tracked,
-//! not later retrieval-attempt outcomes), `latency` (no per-request timing is threaded through
+//! codebase), retrieval outcomes in historical ledger aggregation (live surfaces record
+//! these separately), `latency` (no per-request timing is threaded through
 //! `CompressionReport`/`LedgerRecord` yet — every `TransformReport.elapsed_micros` in this
 //! codebase is already always `None`), and `untrusted_filter_count` (no count of skipped
 //! untrusted filter packs is threaded through to the ledger yet).
 
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::errors::TokenFoldError;
+use crate::measurement::ProviderUsage;
 use crate::report::CompressionReport;
+use crate::retrieval_store::RetrievalOutcome;
 use crate::status::Status;
 
 pub const SCHEMA_VERSION: &str = "1.0";
+const LEDGER_GC_INTERVAL_SECS: u64 = 86_400;
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
 pub struct RetrievalStats {
@@ -40,10 +45,60 @@ pub struct RetrievalStats {
     pub expired: usize,
 }
 
+#[derive(Clone, Copy)]
+pub enum RetrievalEvent {
+    Hit,
+    Miss,
+    Expired,
+}
+
+/// Holds only counts for the current server/session/client. No ledger or store I/O.
+#[derive(Default)]
+pub struct RetrievalActivity(Mutex<RetrievalStats>);
+
+impl RetrievalActivity {
+    pub fn record(&self, event: RetrievalEvent) {
+        let mut totals = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        let counter = match event {
+            RetrievalEvent::Hit => &mut totals.hits,
+            RetrievalEvent::Miss => &mut totals.misses,
+            RetrievalEvent::Expired => &mut totals.expired,
+        };
+        *counter = counter.saturating_add(1);
+    }
+
+    pub fn record_outcome<T>(&self, outcome: &RetrievalOutcome<T>) {
+        self.record(match outcome {
+            RetrievalOutcome::Found(_) => RetrievalEvent::Hit,
+            RetrievalOutcome::Missing => RetrievalEvent::Miss,
+            RetrievalOutcome::Expired => RetrievalEvent::Expired,
+            RetrievalOutcome::Unauthorized | RetrievalOutcome::OverBudget { .. } => return,
+        });
+    }
+
+    pub fn snapshot(&self) -> RetrievalStats {
+        *self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Fill the outcomes that the historical compression ledger does not record.
+    pub fn with_markers(&self, markers: usize) -> RetrievalStats {
+        RetrievalStats {
+            markers,
+            ..self.snapshot()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
 pub struct CacheStats {
     pub hits: usize,
     pub misses: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h_tokens: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
@@ -81,7 +136,7 @@ pub struct StatsSummary {
 /// also the exact shape persisted (one per line, as JSON) by [`LedgerStore`] — there is no
 /// separate "storage" representation, so no raw prompt/response/command-arg/path/header bytes
 /// can ever end up on disk through this type.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct LedgerRecord {
     pub request_id: String,
     pub timestamp: String,
@@ -92,9 +147,20 @@ pub struct LedgerRecord {
     pub original_tokens: usize,
     pub compressed_tokens: usize,
     pub saved_tokens: usize,
+    /// Observe-mode projection, excluded from actual savings (including rollups).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projected_saved_tokens: Option<usize>,
     pub savings_pct: f64,
     pub bypass_reason: Option<String>,
     pub project_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimator_is_exact: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_usage: Option<ProviderUsage>,
 }
 
 /// Whether a savings/tokens figure came from an exact estimator (`"measured"`), the byte
@@ -171,6 +237,7 @@ pub fn record_from_report(
         savings_pct: report.savings_pct,
         bypass_reason,
         project_hash,
+        ..LedgerRecord::default()
     }
 }
 
@@ -247,6 +314,21 @@ pub fn aggregate(records: &[LedgerRecord]) -> StatsSummary {
     let mut recent_requests = records.to_vec();
     recent_requests.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
 
+    let mut cache = CacheStats::default();
+    let add = |sum: &mut Option<usize>, next: Option<usize>| {
+        if let Some(next) = next {
+            *sum = Some(sum.unwrap_or_default().saturating_add(next));
+        }
+    };
+    for usage in records.iter().filter_map(|record| record.provider_usage) {
+        add(&mut cache.cache_read_tokens, usage.cache_read_tokens);
+        add(&mut cache.cache_write_tokens, usage.cache_write_tokens);
+        add(
+            &mut cache.cache_write_1h_tokens,
+            usage.cache_write_1h_tokens,
+        );
+    }
+
     StatsSummary {
         schema_version: SCHEMA_VERSION.to_string(),
         scope: "aggregate".to_string(),
@@ -272,9 +354,7 @@ pub fn aggregate(records: &[LedgerRecord]) -> StatsSummary {
         // aggregation (see `crates/tokenfold-cli/src/main.rs::cmd_stats`), which has direct
         // access to each `CompressionReport.retrieval.marker_count`.
         retrieval: RetrievalStats::default(),
-        // ponytail: no cache subsystem exists anywhere in this codebase yet; zero is honest,
-        // not a placeholder for a feature this pass should build.
-        cache: CacheStats::default(),
+        cache,
         // ponytail: no per-request latency is threaded through `CompressionReport`/
         // `LedgerRecord` yet (every `TransformReport.elapsed_micros` in this codebase is
         // already always `None`); zero is honest, not measured.
@@ -477,6 +557,15 @@ pub struct LedgerStore {
     path: PathBuf,
 }
 
+struct LedgerLock(File);
+
+impl Drop for LedgerLock {
+    fn drop(&mut self) {
+        // Closing alone may leave a lock held by a duplicated descriptor during fork/exec.
+        let _ = self.0.unlock();
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LedgerGcOutcome {
     pub kept: usize,
@@ -488,18 +577,9 @@ impl LedgerStore {
         LedgerStore { path: path.into() }
     }
 
-    /// `$XDG_DATA_HOME/tokenfold/ledger.db`, falling back to
-    /// `<home>/.local/share/tokenfold/ledger.db` — mirrors
-    /// `retrieval_store::default_store_path`'s HOME/USERPROFILE fallback.
+    /// `ledger.db` under the shared [`crate::paths::data_dir`] root.
     pub fn default_path() -> PathBuf {
-        if let Some(dir) = std::env::var_os("XDG_DATA_HOME") {
-            return PathBuf::from(dir).join("tokenfold").join("ledger.db");
-        }
-        let home = home_dir().unwrap_or_else(|| PathBuf::from("."));
-        home.join(".local")
-            .join("share")
-            .join("tokenfold")
-            .join("ledger.db")
+        crate::paths::data_dir().join("ledger.db")
     }
 
     pub fn path(&self) -> &Path {
@@ -507,18 +587,28 @@ impl LedgerStore {
     }
 
     pub fn append(&self, record: &LedgerRecord) -> Result<(), TokenFoldError> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let mut line = serde_json::to_string(record).map_err(|e| {
             TokenFoldError::InternalError(format!("failed to encode ledger record: {e}"))
         })?;
         line.push('\n');
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
+        let (path, _lock) = self.lock()?;
+        let mut options = OpenOptions::new();
+        options.create(true).read(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
+        if file.metadata()?.len() != 0 {
+            file.seek(SeekFrom::End(-1))?;
+            let mut last = [0];
+            file.read_exact(&mut last)?;
+            // Separate a previous interrupted line so it cannot swallow the next record.
+            if last[0] != b'\n' {
+                line.insert(0, '\n');
+            }
+        }
         file.write_all(line.as_bytes())?;
         Ok(())
     }
@@ -528,13 +618,9 @@ impl LedgerStore {
     /// as an empty ledger, not an error (an analytics-enabled run before any record exists yet
     /// is the common case, not a failure).
     pub fn read_all(&self) -> Result<Vec<LedgerRecord>, TokenFoldError> {
-        let Ok(text) = std::fs::read_to_string(&self.path) else {
-            return Ok(Vec::new());
-        };
-        Ok(text
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .filter_map(|line| serde_json::from_str::<LedgerRecord>(line).ok())
+        Ok(read_ledger(&self.path)?
+            .split(|byte| *byte == b'\n')
+            .filter_map(|line| serde_json::from_slice(line).ok())
             .collect())
     }
 
@@ -543,48 +629,460 @@ impl LedgerStore {
     /// than silently discarding data this can't confidently date). Survivors keep their original
     /// relative order — nothing about a kept record is touched or reordered.
     pub fn gc(&self, retention_days: u64) -> Result<LedgerGcOutcome, TokenFoldError> {
-        let records = self.read_all()?;
-        let cutoff_secs = retention_days.saturating_mul(86_400);
-        let now = now_unix();
+        let (path, mut lock) = self.lock()?;
+        let outcome = gc_ledger(&path, retention_days)?;
+        let _ = lock.0.write_all(b"1");
+        Ok(outcome)
+    }
 
-        let mut kept = Vec::with_capacity(records.len());
-        let mut removed = 0usize;
-        for record in records {
-            let within_retention = match parse_timestamp_to_unix(&record.timestamp) {
-                Some(ts) => now.saturating_sub(ts) <= cutoff_secs,
-                None => true,
-            };
-            if within_retention {
-                kept.push(record);
-            } else {
-                removed += 1;
+    /// Run retention no more than once daily. Call from startup or maintenance, not append.
+    pub fn gc_if_due(
+        &self,
+        retention_days: u64,
+    ) -> Result<Option<LedgerGcOutcome>, TokenFoldError> {
+        if !self.path.try_exists()? {
+            return Ok(None);
+        }
+        let (path, lock) = self.open_lock()?;
+        let mut lock = match lock.try_lock() {
+            Ok(()) => LedgerLock(lock),
+            Err(fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+        };
+        let metadata = lock.0.metadata()?;
+        // A lock file is empty until the first successful maintenance pass.
+        if metadata.len() != 0
+            && metadata
+                .modified()
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age.as_secs() < LEDGER_GC_INTERVAL_SECS)
+        {
+            return Ok(None);
+        }
+        let outcome = gc_ledger(&path, retention_days)?;
+        let _ = lock.0.write_all(b"1");
+        Ok(Some(outcome))
+    }
+
+    fn lock(&self) -> io::Result<(PathBuf, LedgerLock)> {
+        let (path, lock) = self.open_lock()?;
+        lock.lock()?;
+        Ok((path, LedgerLock(lock)))
+    }
+
+    /// Check the writer's existing lock without creating or reading a ledger.
+    /// The caller must select a trusted absolute path with trusted ancestor directories.
+    #[doc(hidden)]
+    pub fn try_existing_lock(&self) -> io::Result<Option<bool>> {
+        if !self.path.is_absolute() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        match fs::symlink_metadata(&self.path) {
+            Ok(metadata) if ordinary_probe_file(&metadata) => (),
+            Ok(_) => return Err(io::ErrorKind::Unsupported.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        // Unlike the writer, a diagnostic must not follow a linked ledger to a different lock.
+        let sidecar = ledger_sidecar(&self.path, ".lock");
+        let before = match fs::symlink_metadata(&sidecar) {
+            Ok(metadata) if ordinary_probe_file(&metadata) => metadata,
+            Ok(_) => return Err(io::ErrorKind::InvalidInput.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let file = open_probe_lock(&sidecar, &before)?;
+        match file.try_lock() {
+            Ok(()) => {
+                file.unlock()?;
+                Ok(Some(true))
             }
+            Err(fs::TryLockError::WouldBlock) => Ok(Some(false)),
+            Err(fs::TryLockError::Error(error)) => Err(error),
         }
+    }
 
-        let mut out = String::new();
-        for record in &kept {
-            let line = serde_json::to_string(record).map_err(|e| {
-                TokenFoldError::InternalError(format!("failed to encode ledger record: {e}"))
-            })?;
-            out.push_str(&line);
-            out.push('\n');
+    fn open_lock(&self) -> io::Result<(PathBuf, File)> {
+        let path = match fs::canonicalize(&self.path) {
+            Ok(path) => path,
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && !fs::symlink_metadata(&self.path)
+                        .is_ok_and(|metadata| metadata.is_symlink()) =>
+            {
+                self.path.clone()
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
         }
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&self.path, out)?;
-
-        Ok(LedgerGcOutcome {
-            kept: kept.len(),
-            removed,
-        })
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(ledger_sidecar(&path, ".lock"))?;
+        Ok((path, lock))
     }
 }
 
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
+fn ordinary_probe_file(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    metadata.is_file()
+}
+
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )
+))]
+fn open_probe_lock(path: &Path, before: &fs::Metadata) -> io::Result<File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    // Platform O_NOFOLLOW | O_NONBLOCK: never follow a swapped leaf or wait on a FIFO.
+    #[cfg(target_os = "macos")]
+    const FLAGS: i32 = 0x100 | 0x4;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    const FLAGS: i32 = 0x8000 | 0x800;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const FLAGS: i32 = 0x20000 | 0x800;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(FLAGS)
+        .open(path)?;
+    let opened = file.metadata()?;
+    if !opened.is_file()
+        || opened.nlink() != 1
+        || (opened.dev(), opened.ino()) != (before.dev(), before.ino())
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn open_probe_lock(path: &Path, _before: &fs::Metadata) -> io::Result<File> {
+    windows_ledger_security::open_probe_lock(path)
+}
+
+#[cfg(not(any(
+    windows,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )
+)))]
+fn open_probe_lock(_path: &Path, _before: &fs::Metadata) -> io::Result<File> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+fn ledger_sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    name.into()
+}
+
+fn read_ledger(path: &Path) -> io::Result<Vec<u8>> {
+    match fs::read(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        result => result,
+    }
+}
+
+fn gc_ledger(path: &Path, retention_days: u64) -> io::Result<LedgerGcOutcome> {
+    // The reserved staging path can only be in use by the holder of this ledger's lock.
+    match fs::remove_file(ledger_sidecar(path, ".gc.tmp")) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let bytes = read_ledger(path)?;
+    let now = now_unix();
+    let cutoff_secs = retention_days.saturating_mul(86_400);
+    let mut outcome = LedgerGcOutcome::default();
+    let survivors: Vec<_> = bytes
+        .split_inclusive(|byte| *byte == b'\n')
+        .filter(|line| {
+            if let Ok(record) = serde_json::from_slice::<LedgerRecord>(line) {
+                if parse_timestamp_to_unix(&record.timestamp)
+                    .is_some_and(|ts| now.saturating_sub(ts) > cutoff_secs)
+                {
+                    outcome.removed += 1;
+                    return false;
+                }
+                outcome.kept += 1;
+            }
+            // Preserve survivors verbatim, including unknown fields and unparseable lines.
+            true
+        })
+        .collect();
+    if outcome.removed > 0 {
+        rewrite_ledger(path, |file| {
+            let mut writer = BufWriter::new(file);
+            for line in survivors {
+                writer.write_all(line)?;
+            }
+            writer.flush()
+        })?;
+    }
+    Ok(outcome)
+}
+
+fn rewrite_ledger(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    let temp = ledger_sidecar(path, ".gc.tmp");
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp)?;
+    let staged = prepare_ledger_stage(path, &temp, &file)
+        .and_then(|()| write(&mut file))
+        .and_then(|()| file.sync_all());
+    drop(file);
+    let result = staged.and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+fn prepare_ledger_stage(path: &Path, _temp: &Path, file: &File) -> io::Result<()> {
+    let original = fs::metadata(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if original.uid() != file.metadata()?.uid() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the compacted ledger would change owners",
+            ));
+        }
+        // Never enable inherited group/other ACLs on a newly created ledger by restoring mode bits.
+        file.set_permissions(fs::Permissions::from_mode(original.mode() & 0o600))
+    }
+    #[cfg(not(unix))]
+    {
+        #[cfg(windows)]
+        windows_ledger_security::copy(path, _temp)?;
+        file.set_permissions(original.permissions())
+    }
+}
+
+#[cfg(windows)]
+#[doc(hidden)]
+pub use windows_ledger_security::copy as copy_file_security;
+
+#[cfg(windows)]
+mod windows_ledger_security {
+    use std::ffi::c_void;
+    use std::fs::{File, OpenOptions};
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use std::path::Path;
+    use std::ptr::null_mut;
+
+    const FILE_OBJECT: u32 = 1;
+    const OWNER_GROUP_DACL: u32 = 0x1 | 0x2 | 0x4;
+    const DACL_PROTECTED: u16 = 0x1000;
+    const PROTECT_DACL: u32 = 0x8000_0000;
+    const UNPROTECT_DACL: u32 = 0x2000_0000;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn GetNamedSecurityInfoW(
+            name: *const u16,
+            object_type: u32,
+            info: u32,
+            owner: *mut *mut c_void,
+            group: *mut *mut c_void,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            descriptor: *mut *mut c_void,
+        ) -> u32;
+        fn GetSecurityDescriptorControl(
+            descriptor: *const c_void,
+            control: *mut u16,
+            revision: *mut u32,
+        ) -> i32;
+        fn SetNamedSecurityInfoW(
+            name: *mut u16,
+            object_type: u32,
+            info: u32,
+            owner: *mut c_void,
+            group: *mut c_void,
+            dacl: *mut c_void,
+            sacl: *mut c_void,
+        ) -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+        fn GetFileInformationByHandle(file: *mut c_void, info: *mut HandleInfo) -> i32;
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct HandleInfo {
+        attributes: u32,
+        times: [u32; 6],
+        volume: u32,
+        size: [u32; 2],
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+
+    fn lock_identity(file: &File) -> io::Result<(u32, u32, u32)> {
+        if !super::ordinary_probe_file(&file.metadata()?) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut info = HandleInfo::default();
+        // SAFETY: The File owns the live handle, and info has the Win32 handle information layout.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if info.links != 1 || (info.index_high, info.index_low) == (0, 0) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        Ok((info.volume, info.index_high, info.index_low))
+    }
+
+    pub(super) fn open_probe_lock(path: &Path) -> io::Result<File> {
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let mut options = OpenOptions::new();
+        options.read(true).custom_flags(OPEN_REPARSE_POINT);
+        let before = options.open(path)?;
+        let identity = lock_identity(&before)?;
+        let file = options.write(true).open(path)?;
+        if lock_identity(&file)? != identity {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(file)
+    }
+
+    struct SecurityDescriptor {
+        allocation: *mut c_void,
+        owner: *mut c_void,
+        group: *mut c_void,
+        dacl: *mut c_void,
+        protected: bool,
+    }
+
+    impl Drop for SecurityDescriptor {
+        fn drop(&mut self) {
+            // SAFETY: GetNamedSecurityInfoW transfers its LocalAlloc buffer to the caller.
+            if !self.allocation.is_null() {
+                unsafe { LocalFree(self.allocation) };
+            }
+        }
+    }
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+
+    impl SecurityDescriptor {
+        fn read(path: &Path) -> io::Result<Self> {
+            let mut info = Self {
+                allocation: null_mut(),
+                owner: null_mut(),
+                group: null_mut(),
+                dacl: null_mut(),
+                protected: false,
+            };
+            let name = wide(path);
+            // SAFETY: name is NUL terminated; all output slots are initialized pointers.
+            let status = unsafe {
+                GetNamedSecurityInfoW(
+                    name.as_ptr(),
+                    FILE_OBJECT,
+                    OWNER_GROUP_DACL,
+                    &mut info.owner,
+                    &mut info.group,
+                    &mut info.dacl,
+                    null_mut(),
+                    &mut info.allocation,
+                )
+            };
+            if status != 0 {
+                return Err(io::Error::from_raw_os_error(status as i32));
+            }
+            let (mut control, mut revision) = (0, 0);
+            // SAFETY: the successful call supplied this live security descriptor.
+            if unsafe { GetSecurityDescriptorControl(info.allocation, &mut control, &mut revision) }
+                == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            info.protected = control & DACL_PROTECTED != 0;
+            Ok(info)
+        }
+
+        fn apply(&self, path: &Path) -> io::Result<()> {
+            let mut name = wide(path);
+            let inheritance = if self.protected {
+                PROTECT_DACL
+            } else {
+                UNPROTECT_DACL
+            };
+            // SAFETY: name and the allocation backing these optional pointers remain live.
+            let status = unsafe {
+                SetNamedSecurityInfoW(
+                    name.as_mut_ptr(),
+                    FILE_OBJECT,
+                    OWNER_GROUP_DACL | inheritance,
+                    self.owner,
+                    self.group,
+                    self.dacl,
+                    null_mut(),
+                )
+            };
+            if status != 0 {
+                return Err(io::Error::from_raw_os_error(status as i32));
+            }
+            Ok(())
+        }
+    }
+
+    pub fn copy(source: &Path, staging: &Path) -> io::Result<()> {
+        SecurityDescriptor::read(source)?.apply(staging)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn compaction_keeps_a_protected_dacl_protected() {
+        use super::{LedgerStore, fs, ledger_sidecar, tests};
+        let path = tests::temp_ledger_path("windows_acl");
+        let store = LedgerStore::new(&path);
+        store
+            .append(&tests::sample_record("tc-expired", "1970-01-01T00:00:00Z"))
+            .unwrap();
+        let mut descriptor = SecurityDescriptor::read(&path).unwrap();
+        descriptor.protected = true;
+        descriptor.apply(&path).unwrap();
+        assert!(SecurityDescriptor::read(&path).unwrap().protected);
+        assert_eq!(store.gc(90).unwrap().removed, 1);
+        assert!(SecurityDescriptor::read(&path).unwrap().protected);
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(ledger_sidecar(&path, ".lock")).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -593,7 +1091,7 @@ mod tests {
     use crate::report::{BypassReport, CommandReport, EstimatorInfo, RetrievalReport};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    fn temp_ledger_path(tag: &str) -> PathBuf {
+    pub(super) fn temp_ledger_path(tag: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
@@ -982,7 +1480,7 @@ mod tests {
 
     // --- LedgerStore -------------------------------------------------------------------------
 
-    fn sample_record(id: &str, timestamp: &str) -> LedgerRecord {
+    pub(super) fn sample_record(id: &str, timestamp: &str) -> LedgerRecord {
         LedgerRecord {
             request_id: id.to_string(),
             timestamp: timestamp.to_string(),
@@ -996,6 +1494,7 @@ mod tests {
             savings_pct: 40.0,
             bypass_reason: None,
             project_hash: None,
+            ..LedgerRecord::default()
         }
     }
 
@@ -1016,6 +1515,335 @@ mod tests {
         assert_eq!(records[1].request_id, "tc-2");
 
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn append_after_an_interrupted_record_keeps_the_new_record() {
+        let path = temp_ledger_path("partial_line");
+        let store = LedgerStore::new(&path);
+        std::fs::write(&path, b"{\"request_id\":").unwrap();
+        let record = sample_record("tc-recovered", "2026-01-01T00:00:00Z");
+        store.append(&record).unwrap();
+        assert_eq!(store.read_all().unwrap(), vec![record]);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db.lock"));
+    }
+
+    #[test]
+    fn gc_preserves_unknown_fields_and_original_survivor_bytes() {
+        let path = temp_ledger_path("gc_preserve");
+        let store = LedgerStore::new(&path);
+        let expired = sample_record("tc-old", "1970-01-01T00:00:00Z");
+        store.append(&expired).unwrap();
+        let current = sample_record("tc-recent", &format_unix_timestamp(now_unix()));
+        let mut future = serde_json::to_value(&current).unwrap();
+        future["optional_future_field"] = true.into();
+        let survivor = format!("  {future}\r\n");
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut file, survivor.as_bytes()).unwrap();
+        drop(file);
+        assert_eq!(
+            store.gc(90).unwrap(),
+            LedgerGcOutcome {
+                kept: 1,
+                removed: 1
+            }
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), survivor.as_bytes());
+        assert_eq!(store.read_all().unwrap(), vec![current]);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db.lock"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_and_compacted_ledgers_remain_owner_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_ledger_path("ledger_permissions");
+        let store = LedgerStore::new(&path);
+        store
+            .append(&sample_record("tc-old", "1970-01-01T00:00:00Z"))
+            .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).unwrap();
+        assert_eq!(store.gc(90).unwrap().removed, 1);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(ledger_sidecar(&path, ".lock")).unwrap();
+    }
+
+    #[test]
+    fn eight_processes_append_and_compact_without_losing_records() {
+        use std::process::{Command, Stdio};
+        let path = temp_ledger_path("process_writers");
+        let executable = std::env::current_exe().unwrap();
+        let children: Vec<_> = (0..8)
+            .map(|worker| {
+                Command::new(&executable)
+                    .args([
+                        "--exact",
+                        "stats::tests::ledger_process_worker",
+                        "--ignored",
+                        "--quiet",
+                    ])
+                    .env("TOKENFOLD_TEST_LEDGER_WORKER_PATH", &path)
+                    .env("TOKENFOLD_TEST_LEDGER_WORKER_ID", worker.to_string())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for (worker, child) in children.into_iter().enumerate() {
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "ledger worker {worker} exited with {}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let store = LedgerStore::new(&path);
+        store.gc(90).unwrap();
+        let records = store.read_all().unwrap();
+        assert_eq!(records.len(), 4000);
+        let ids: std::collections::HashSet<_> = records
+            .iter()
+            .map(|record| record.request_id.as_str())
+            .collect();
+        for worker in 0..8 {
+            for n in 0..500 {
+                assert!(ids.contains(format!("tc-{worker}-{n}").as_str()));
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap().lines().count(),
+            4000
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db.lock"));
+    }
+
+    #[test]
+    #[ignore = "subprocess for the concurrent ledger regression"]
+    fn ledger_process_worker() {
+        let Some(path) = std::env::var_os("TOKENFOLD_TEST_LEDGER_WORKER_PATH") else {
+            return;
+        };
+        let store = LedgerStore::new(path);
+        let worker = std::env::var("TOKENFOLD_TEST_LEDGER_WORKER_ID").unwrap();
+        let timestamp = format_unix_timestamp(now_unix());
+        for n in 0..500 {
+            store
+                .append(&sample_record(&format!("tc-{worker}-{n}"), &timestamp))
+                .unwrap();
+            if n % 100 == 0 {
+                store
+                    .append(&sample_record("tc-expired", "1970-01-01T00:00:00Z"))
+                    .unwrap();
+                store.gc(90).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn existing_ledger_lock_probe_never_creates_or_rewrites_state() {
+        let path = temp_ledger_path("doctor_lock");
+        let store = LedgerStore::new(&path);
+        let sidecar = ledger_sidecar(&path, ".lock");
+        assert_eq!(store.try_existing_lock().unwrap(), None);
+        assert!(!path.exists());
+        assert!(!sidecar.exists());
+
+        fs::write(&sidecar, b"existing marker").unwrap();
+        let (_, held) = store.lock().unwrap();
+        assert_eq!(store.try_existing_lock().unwrap(), Some(false));
+        drop(held);
+        assert_eq!(store.try_existing_lock().unwrap(), Some(true));
+        assert!(!path.exists());
+        assert_eq!(fs::read(&sidecar).unwrap(), b"existing marker");
+
+        let alias = ledger_sidecar(&path, ".linked-lock");
+        fs::hard_link(&sidecar, &alias).unwrap();
+        assert!(store.try_existing_lock().is_err());
+        assert_eq!(fs::read(&alias).unwrap(), b"existing marker");
+        fs::remove_file(alias).unwrap();
+        fs::remove_file(&sidecar).unwrap();
+
+        #[cfg(unix)]
+        {
+            let target = ledger_sidecar(&path, ".unrelated");
+            fs::write(&target, b"unchanged").unwrap();
+            std::os::unix::fs::symlink(&target, &sidecar).unwrap();
+            assert!(store.try_existing_lock().is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"unchanged");
+            fs::remove_file(&sidecar).unwrap();
+            fs::remove_file(target).unwrap();
+        }
+
+        fs::create_dir(&sidecar).unwrap();
+        assert_eq!(
+            store.try_existing_lock().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(sidecar.is_dir());
+        fs::remove_dir(sidecar).unwrap();
+    }
+
+    #[test]
+    fn retention_maintenance_runs_only_when_due() {
+        let path = temp_ledger_path("gc_daily");
+        let store = LedgerStore::new(&path);
+        assert_eq!(store.gc_if_due(90).unwrap(), None);
+        assert!(!ledger_sidecar(&path, ".lock").exists());
+        let expired = sample_record("tc-old", "1970-01-01T00:00:00Z");
+        store.append(&expired).unwrap();
+        assert_eq!(store.gc_if_due(90).unwrap().unwrap().removed, 1);
+        store.append(&expired).unwrap();
+        assert_eq!(store.gc_if_due(90).unwrap(), None);
+        assert_eq!(store.read_all().unwrap(), vec![expired]);
+        let lock_path = ledger_sidecar(&path, ".lock");
+        let marker = OpenOptions::new().write(true).open(&lock_path).unwrap();
+        marker
+            .set_modified(
+                SystemTime::now() - std::time::Duration::from_secs(LEDGER_GC_INTERVAL_SECS + 60),
+            )
+            .unwrap();
+        drop(marker);
+        assert_eq!(store.gc_if_due(90).unwrap().unwrap().removed, 1);
+        fs::remove_file(path).unwrap();
+        fs::remove_file(lock_path).unwrap();
+    }
+
+    #[test]
+    fn releasing_the_ledger_lock_does_not_wait_for_an_inherited_descriptor() {
+        let path = temp_ledger_path("gc_inherited");
+        let store = LedgerStore::new(&path);
+        store
+            .append(&sample_record("tc-old", "1970-01-01T00:00:00Z"))
+            .unwrap();
+        let (_, lock) = store.lock().unwrap();
+        // Model a forked child retaining the lock's open-file description until exec.
+        let inherited = lock.0.try_clone().unwrap();
+        assert_eq!(store.gc_if_due(90).unwrap(), None);
+        drop(lock);
+        assert_eq!(
+            store
+                .gc_if_due(90)
+                .unwrap()
+                .expect("explicit release")
+                .removed,
+            1
+        );
+        drop(inherited);
+        fs::remove_file(ledger_sidecar(&path, ".lock")).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn scheduled_maintenance_skips_a_busy_ledger() {
+        let path = temp_ledger_path("gc_busy");
+        let store = LedgerStore::new(&path);
+        store
+            .append(&sample_record("tc-old", "1970-01-01T00:00:00Z"))
+            .unwrap();
+        let (_, lock) = store.lock().unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = send.send(store.gc_if_due(90));
+        });
+        let outcome = recv.recv_timeout(std::time::Duration::from_secs(1));
+        drop(lock);
+        worker.join().unwrap();
+        assert!(
+            matches!(outcome, Ok(Ok(None))),
+            "maintenance waited for a busy ledger: {outcome:?}"
+        );
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(ledger_sidecar(&path, ".lock")).unwrap();
+    }
+
+    #[test]
+    fn killing_a_ledger_writer_during_gc_staging_preserves_the_original() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let root = temp_ledger_path("gc_interruption");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("ledger.db");
+        let store = LedgerStore::new(&path);
+        store
+            .append(&sample_record("tc-original", "2026-01-01T00:00:00Z"))
+            .unwrap();
+        let original = fs::read(&path).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "stats::tests::ledger_gc_stage_worker",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("TOKENFOLD_TEST_LEDGER_GC_PATH", &path)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = BufReader::new(child.stdout.take().unwrap());
+        let mut staged = false;
+        for line in output.lines() {
+            if line.unwrap().contains("LEDGER_STAGE_READY") {
+                staged = true;
+                break;
+            }
+        }
+        let _ = child.kill();
+        let status = child.wait().unwrap();
+        assert!(
+            staged && !status.success(),
+            "worker must be killed after writing to the temporary file"
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+        store
+            .append(&sample_record("tc-after-crash", "2026-01-01T00:00:00Z"))
+            .unwrap();
+        assert_eq!(store.read_all().unwrap().len(), 2);
+        store.gc(u64::MAX).unwrap();
+        assert_eq!(
+            fs::read_dir(&root).unwrap().count(),
+            2,
+            "only the ledger and lock should remain"
+        );
+        for entry in fs::read_dir(&root).unwrap() {
+            fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "subprocess for the interrupted ledger compaction regression"]
+    fn ledger_gc_stage_worker() {
+        let Some(path) = std::env::var_os("TOKENFOLD_TEST_LEDGER_GC_PATH") else {
+            return;
+        };
+        let store = LedgerStore::new(path);
+        let (path, _lock) = store.lock().unwrap();
+        rewrite_ledger(&path, |file| {
+            file.write_all(b"incomplete rewrite")?;
+            file.sync_all()?;
+            writeln!(io::stdout(), "LEDGER_STAGE_READY")?;
+            io::stdout().flush()?;
+            // The parent kills this process before the staging callback can return.
+            loop {
+                std::thread::park();
+            }
+        })
+        .unwrap();
     }
 
     #[test]

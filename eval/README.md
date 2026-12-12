@@ -224,8 +224,18 @@ The current local executor is deliberately narrow:
 - Identity or the existing Tokenfold CLI only. `tokenfold_argv` starts with an
   absolute executable, `compress`, `-`; supported option/value pairs are
   `--format`, `--target-tokens`, `--preset`, `--encoding`. Its canonical digest
-  must equal the arm config hash. The real stderr compression receipt (supported
-  versions 1.0/2.0) is preserved; bypass is fallback, not successful compression.
+  must equal the arm config hash. The real stderr compression receipt (version
+  1.0 or additive 2.x) is preserved; bypass is fallback, not successful compression.
+  For per-compressor qualification, use an identity baseline and exactly one
+  candidate `--compressors` value: `json_minify`, `json_field_fold`, or
+  `log_field_fold`. Set an explicit `--format json` for the JSON compressors
+  or `--format command` or `--format text` for log folding. Column folding
+  requires `--representation folded` and must emit a new column frame;
+  whitespace-only minification does not count as column-fold exposure.
+  The runner checks that a changed payload identifies only that compressor
+  as applied in a lossless receipt. A no-op stays a no-op; redaction is never
+  attributed to the compressor. This does not enable an experimental transform,
+  attempt the legacy dictionary path, or replace held-out task evidence.
   Pruning/retrieval, required-group/Select execution and arbitrary transforms need
   separately admitted adapters; they are refused rather than silently losing
   recovery semantics. Recorded external evidence is still supported.
@@ -359,13 +369,21 @@ therefore remain blocked; keep the experimental capability small.
 `no_effect`, and conditionally `beneficial_for_declared_scope`. Observed losses and
 safety violations are never erased by gains or lower token counts. Separate
 `quality_gate`, `economics_gate`, `evidence_complete`, and `claim_blockers` expose
-why a favorable point estimate is insufficient.
+why a favorable point estimate is insufficient. A `quality_gate` pass requires
+qualifying held-out pairs, verified changed treatment, complete declared operation
+records, and reviewed bounds within the frozen thresholds. Missing prices or
+billing evidence can block an economics claim without invalidating quality evidence.
+An identity arm cannot report an applied transformation or changed context bytes;
+contradictory recorded episodes are invalid, regardless of verifier status.
 
 Claim mode requires held-out provenance, sufficient predeclared independent tasks
 and trials, lawful exposure/selection, complete comparable single-basis economics,
 healthy independent verification, actual changed treatment, no observed losses or
 safety violations, positive nondegenerate task-cluster cost improvement intervals,
-and a supported independently reviewed policy. The only supported conservative
+and a supported independently reviewed policy. Tasks with identical source, prompt,
+and snapshot hashes cannot count as independent by using different IDs; record
+repeats as trials under one task. Distinct hashes do not prove independence.
+The only supported conservative
 quality-bound policy is `task_hoeffding_bonferroni`: task-level success/loss rates,
 Hoeffding bounds with Bonferroni allocation, success-delta lower bound and CFR
 upper bound compared with the frozen noninferiority margin/regression ceiling.
