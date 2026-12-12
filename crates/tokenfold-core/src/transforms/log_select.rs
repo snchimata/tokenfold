@@ -14,7 +14,7 @@ use super::signals::{
 };
 
 pub(crate) const TRANSFORM_ID: &str = "log_select";
-pub(crate) const TRANSFORM_VERSION: &str = "1.4.0";
+pub(crate) const TRANSFORM_VERSION: &str = "1.5.0";
 
 fn log_identity(line: &str) -> bool {
     line.strip_prefix("Cargo build session: cb-")
@@ -42,7 +42,7 @@ fn cargo_progress(line: &str) -> bool {
 fn python_group_sibling(next: &str, closing: &str) -> bool {
     let indent = |line: &str| line.len() - line.trim_start_matches(' ').len();
     let sibling_indent = indent(next);
-    (2..indent(closing)).contains(&sibling_indent)
+    (4..indent(closing)).contains(&sibling_indent)
         && sibling_indent.is_multiple_of(2)
         && next[sibling_indent..]
             .trim_end()
@@ -51,6 +51,20 @@ fn python_group_sibling(next: &str, closing: &str) -> bool {
             .is_some_and(|branch| {
                 branch == "..." || !branch.is_empty() && branch.bytes().all(|b| b.is_ascii_digit())
             })
+}
+
+fn python_group_summary(line: &str) -> bool {
+    let line = line.trim_end_matches(['\r', '\n']);
+    line.strip_prefix("  | ExceptionGroup: ")
+        .or_else(|| line.strip_prefix("  | BaseExceptionGroup: "))
+        .and_then(|message| message.rsplit_once(" ("))
+        .is_some_and(|(_, tail)| {
+            tail == "1 sub-exception)"
+                || tail.strip_suffix(" sub-exceptions)").is_some_and(|count| {
+                    !count.starts_with(['0', '+'])
+                        && count.parse::<usize>().is_ok_and(|count| count > 1)
+                })
+        })
 }
 
 pub(crate) fn plan_selection(
@@ -109,7 +123,16 @@ pub(crate) fn select_spans(
                     && (trimmed == "|"
                         || trimmed.starts_with("| ")
                         || trimmed.starts_with("+---")
-                        || trimmed.starts_with("+-+---")));
+                        || trimmed.starts_with("+-+---"))
+                // A zero-frame report has no traceback header; require its first branch.
+                || python_group_summary(line)
+                    && lines.peek().is_some_and(|next| {
+                        matches!(
+                            next.trim_end_matches(['\r', '\n']),
+                            "  +-+---------------- 1 ----------------"
+                                | "  +-+---------------- ... ----------------"
+                        )
+                    }));
         // The last nested branch can close the outer group at a deeper indentation.
         in_python_group = group_line
             && (trimmed != "+------------------------------------"
@@ -622,13 +645,57 @@ mod tests {
         let summary = "================== 1 failed, 1 passed ==================\r\n";
         let input =
             format!("Copy this sample into the guide:\r\n{PYTHON_EXCEPTION_GROUP}{summary}");
-        let (spans, _) = select_spans(&input, "", input.len(), None, false, &|| false).unwrap();
-        let visible: String = spans
+        assert_eq!(visible_log_text(&input, false), summary);
+    }
+
+    // CPython's traceback.format_exception(ExceptionGroup(...), limit=0) omits the header.
+    const HEADERLESS_PYTHON_EXCEPTION_GROUP: &str = concat!(
+        "  | ExceptionGroup: root (2 sub-exceptions)\n",
+        "  +-+---------------- 1 ----------------\n",
+        "    | ValueError: one\n",
+        "    +---------------- 2 ----------------\n",
+        "    | TypeError: two\n",
+        "    +------------------------------------\n",
+    );
+
+    #[test]
+    fn keeps_headerless_python_exception_groups_only_in_a_whole_log() {
+        let summary = "================== 1 failed, 1 passed ==================\n";
+        let lookalike = concat!(
+            "  | ExceptionGroup: copied heading (2 sub-exceptions)\n",
+            "  +-+---------------- 2 ----------------\n",
+            "    | progress outside the real traceback\n",
+        );
+        let input = format!("{lookalike}{HEADERLESS_PYTHON_EXCEPTION_GROUP}{summary}");
+
+        assert_eq!(visible_log_text(&input, false), summary);
+        assert_eq!(
+            visible_log_text(&input, true),
+            format!("{HEADERLESS_PYTHON_EXCEPTION_GROUP}{summary}")
+        );
+    }
+
+    #[test]
+    fn rejects_shallow_sibling_after_root_exception_group_closes() {
+        let group = format!(
+            "  + Exception Group Traceback (most recent call last):\n  |   File \"test_inventory.py\", line 1, in test_batch\n{HEADERLESS_PYTHON_EXCEPTION_GROUP}"
+        );
+        let progress =
+            "  +---------------- 3 ----------------\n    | Worker progress outside the traceback\n";
+        let summary = "================== 1 failed, 1 passed ==================\n";
+        let input = format!("{group}{progress}ordinary build progress\n{summary}");
+
+        assert_eq!(visible_log_text(&input, true), format!("{group}{summary}"));
+    }
+
+    fn visible_log_text(input: &str, whole_build_log: bool) -> String {
+        let (spans, _) =
+            select_spans(input, "", input.len(), None, whole_build_log, &|| false).unwrap();
+        spans
             .into_iter()
             .filter(|span| span.keep)
             .map(|span| &input[span.range])
-            .collect();
-        assert_eq!(visible, summary);
+            .collect()
     }
 
     fn assert_wire_savings_and_restore(input: &str, plan: &ReversibleTextPlan) {
