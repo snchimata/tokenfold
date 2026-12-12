@@ -1,5 +1,7 @@
 //! Reversible selection for recognized build/test logs, after lossless folding.
 
+use std::{cmp::Reverse, collections::BinaryHeap};
+
 use crate::relevance::score_prose_checked;
 use crate::transforms::json_prune::EvidenceProducer;
 use crate::transforms::text_select::{
@@ -125,7 +127,7 @@ pub(crate) fn select_spans(
     if !spans.iter().any(|span| span.keep) {
         return None;
     }
-    if available > 0 && query.chars().any(char::is_alphanumeric) {
+    if available > 0 && remaining > 0 && query.chars().any(char::is_alphanumeric) {
         let scores = score_prose_checked(
             spans.iter().map(|span| &text[span.range.clone()]),
             query,
@@ -134,23 +136,24 @@ pub(crate) fn select_spans(
         if expired() {
             return None;
         }
-        let mut ranked: Vec<_> = scores
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &score)| (!spans[i].keep && score > 0.0).then_some(i))
-            .collect();
-        ranked.sort_unstable_by(|&left, &right| {
-            scores[right]
-                .total_cmp(&scores[left])
-                .then_with(|| left.cmp(&right))
-        });
-        for index in ranked {
+        let mut ranked = BinaryHeap::new();
+        for (index, score) in scores.into_iter().enumerate() {
             if expired() {
                 return None;
             }
-            if available == 0 {
-                break;
+            let span = &spans[index];
+            if !span.keep && score > 0.0 && span.range.len() <= remaining {
+                // Positive float bits sort by score; the earlier line wins a tie.
+                ranked.push((score.to_bits(), Reverse(index)));
             }
+        }
+        while available > 0 && remaining > 0 {
+            if expired() {
+                return None;
+            }
+            let Some((_, Reverse(index))) = ranked.pop() else {
+                break;
+            };
             let span = &mut spans[index];
             if let Some(rest) = remaining.checked_sub(span.range.len()) {
                 span.keep = true;
@@ -159,7 +162,11 @@ pub(crate) fn select_spans(
             }
         }
     }
-    coalesce_spans(spans).map(|spans| (spans, limit - available))
+    if expired() {
+        return None;
+    }
+    let spans = coalesce_spans(spans)?;
+    (!expired()).then_some((spans, limit - available))
 }
 
 #[cfg(all(test, feature = "tiktoken"))]
@@ -206,6 +213,66 @@ mod tests {
             polls.get() > limit
         };
         assert!(select(&expired).is_none());
+    }
+
+    #[test]
+    fn query_ranked_log_checks_deadline_during_candidate_ordering() {
+        let input = format!(
+            "error: build failed\r\n{}",
+            "artifact label\r\n".repeat(128)
+        );
+        let rows: Vec<_> = input.split_inclusive('\n').collect();
+        let query = "artifact";
+        let score_polls = Cell::new(0);
+        assert!(
+            score_prose_checked(rows.iter().copied(), query, &|| {
+                score_polls.set(score_polls.get() + 1);
+                false
+            })
+            .is_some()
+        );
+
+        // Allow a few checks around ranking, but require polls during the
+        // candidate pass even when only one ranked line will be retained.
+        let limit = rows.len() + score_polls.get() + 8;
+        let polls = Cell::new(0);
+        let expired = || {
+            polls.set(polls.get() + 1);
+            polls.get() > limit
+        };
+        assert!(select_spans(&input, query, input.len(), Some(2), true, &expired).is_none());
+    }
+
+    #[test]
+    fn query_ranked_log_skips_oversized_candidates_and_keeps_the_earliest_tie() {
+        let diagnostic = "error: build failed\r\n";
+        let long = format!("{}details\r\n", "artifact ".repeat(32));
+        let first = "artifact alpha\r\n";
+        let second = "artifact bravo\r\n";
+        let rows = [diagnostic, long.as_str(), first, second];
+        let input = rows.concat();
+        let scores = score_prose_checked(rows.into_iter(), "artifact", &|| false).unwrap();
+        assert!(scores[1] > scores[2]);
+        assert_eq!(scores[2], scores[3]);
+
+        let (spans, kept) = select_spans(
+            &input,
+            "artifact",
+            diagnostic.len() + first.len(),
+            Some(2),
+            true,
+            &|| false,
+        )
+        .expect("the second-ranked line fits after skipping a larger line");
+        assert_eq!(kept, 2);
+        assert_eq!(
+            spans
+                .iter()
+                .filter(|span| span.keep)
+                .map(|span| &input[span.range.clone()])
+                .collect::<Vec<_>>(),
+            [diagnostic, first]
+        );
     }
 
     const JEST_FAILURE: &str = concat!(
