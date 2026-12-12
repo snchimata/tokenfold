@@ -1,4 +1,4 @@
-//! `log_field_fold` transform (canonical id `"log_field_fold"`, v1.0.0).
+//! `log_field_fold` transform (canonical id `"log_field_fold"`, v1.1.0).
 //!
 //! Content-aware, **losslessly reversible** structural compression for line-oriented text
 //! (`InputFormat::PlainText` / `CommandOutput`). It is the log-line analogue of
@@ -28,7 +28,7 @@
 pub const TRANSFORM_ID: &str = "log_field_fold";
 
 /// Semantic version of this transform's output behavior.
-pub const TRANSFORM_VERSION: &str = "1.0.0";
+pub const TRANSFORM_VERSION: &str = "1.1.0";
 
 /// First line of the folded blob. Collision-unlikely in real logs; any actual collision is caught
 /// by the pipeline's round-trip safety gate, so it never corrupts data.
@@ -37,10 +37,8 @@ const HEADER: &str = "__tf_logfold1__";
 /// Placeholder standing in for a captured variable token inside a template.
 const PH: char = '\u{0}';
 
-/// Minimum number of lines worth folding, and the maximum distinct-template fraction below which a
-/// fold can pay off. Both are cheap early-outs; the pipeline also rolls back any net token
-/// regression, so these are heuristics, not the correctness boundary.
-const MIN_LINES: usize = 3;
+/// Keep the public transform's existing three-line minimum.
+pub(crate) const MIN_LINES: usize = 3;
 
 use regex::Regex;
 use std::sync::OnceLock;
@@ -55,19 +53,25 @@ fn var_pattern() -> &'static Regex {
 /// Replaces each variable token in `segment` with [`PH`], returning the template and the captured
 /// tokens in left-to-right order. `caps` never contain [`PH`], `\n`, or spaces (the pattern only
 /// matches `[0-9a-fA-F]`/`x`), which keeps the row serialization below unambiguous.
-fn templatize(segment: &str) -> (String, Vec<&str>) {
+fn templatize<'a>(
+    segment: &'a str,
+    expired: &mut impl FnMut() -> bool,
+) -> Option<(String, Vec<&'a str>)> {
     let re = var_pattern();
     let mut template = String::with_capacity(segment.len());
     let mut caps = Vec::new();
     let mut last = 0;
-    for m in re.find_iter(segment) {
+    for (index, m) in re.find_iter(segment).enumerate() {
+        if index % 64 == 0 && expired() {
+            return None;
+        }
         template.push_str(&segment[last..m.start()]);
         template.push(PH);
         caps.push(m.as_str());
         last = m.end();
     }
     template.push_str(&segment[last..]);
-    (template, caps)
+    Some((template, caps))
 }
 
 /// Folds runs of templated lines in `input` into a header + a JSON array of distinct templates +
@@ -75,21 +79,36 @@ fn templatize(segment: &str) -> (String, Vec<&str>) {
 /// unchanged when folding cannot help (too few lines, no shared templates, or a line contains the
 /// placeholder char). Never panics.
 pub fn fold_log(input: &str) -> String {
+    fold_log_checked(input, MIN_LINES, || false).expect("unlimited log fold cannot expire")
+}
+
+/// Returns no candidate if the budget expires during a line or row checkpoint.
+pub(crate) fn fold_log_checked(
+    input: &str,
+    min_lines: usize,
+    mut expired: impl FnMut() -> bool,
+) -> Option<String> {
+    if expired() {
+        return None;
+    }
     if input.is_empty() || input.contains(PH) {
-        return input.to_string();
+        return Some(input.to_string());
     }
     // split_inclusive keeps each line's trailing '\n' as part of the segment, so reassembly is
     // byte-exact (CRLF, blank lines, and a missing final newline are all preserved).
-    let segments: Vec<&str> = input.split_inclusive('\n').collect();
-    if segments.len() < MIN_LINES {
-        return input.to_string();
+    let segments = input.split_inclusive('\n');
+    if segments.clone().take(min_lines).count() < min_lines {
+        return Some(input.to_string());
     }
 
     let mut templates: Vec<String> = Vec::new();
     let mut ids: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut rows: Vec<(usize, Vec<&str>)> = Vec::with_capacity(segments.len());
-    for seg in &segments {
-        let (template, caps) = templatize(seg);
+    let mut rows: Vec<(usize, Vec<&str>)> = Vec::new();
+    for seg in segments {
+        if expired() {
+            return None;
+        }
+        let (template, caps) = templatize(seg, &mut expired)?;
         let id = *ids.entry(template.clone()).or_insert_with(|| {
             templates.push(template);
             templates.len() - 1
@@ -99,8 +118,8 @@ pub fn fold_log(input: &str) -> String {
 
     // Only worth it if templates are actually shared (skeleton text amortizes). If every line is
     // its own template there is nothing to save; let the pipeline keep the original.
-    if templates.len() >= segments.len() {
-        return input.to_string();
+    if templates.len() >= rows.len() {
+        return Some(input.to_string());
     }
 
     let mut out = String::with_capacity(input.len() / 2);
@@ -108,66 +127,328 @@ pub fn fold_log(input: &str) -> String {
     out.push('\n');
     out.push_str(&serde_json::to_string(&templates).expect("Vec<String> always serializes"));
     for (id, caps) in &rows {
+        if expired() {
+            return None;
+        }
         out.push('\n');
         out.push_str(&id.to_string());
-        for cap in caps {
+        for (index, cap) in caps.iter().enumerate() {
+            if index % 64 == 0 && expired() {
+                return None;
+            }
             out.push(' ');
             out.push_str(cap);
         }
     }
-    out
+    Some(out)
 }
 
 /// Inverse of [`fold_log`]: expands a folded blob back to the original text. Returns `input`
 /// unchanged if it is not a well-formed folded blob (so a genuine log that merely starts with the
 /// header is not mangled — the pipeline's [`round_trips`] gate makes that safe either way).
 pub fn unfold_log(input: &str) -> String {
-    match try_unfold(input) {
+    match try_unfold(input, &mut || false) {
         Some(s) => s,
         None => input.to_string(),
     }
 }
 
-fn try_unfold(input: &str) -> Option<String> {
-    let mut lines = input.split('\n');
-    if lines.next()? != HEADER {
+fn try_unfold(input: &str, expired: &mut impl FnMut() -> bool) -> Option<String> {
+    let mut out = String::new();
+    write_unfolded(input, expired, |part, _| {
+        out.push_str(part);
+        Some(())
+    })?;
+    Some(out)
+}
+
+pub(crate) fn unfold_log_limited(input: &str, max_bytes: usize) -> Option<String> {
+    if input.len() > max_bytes {
         return None;
     }
-    let templates: Vec<String> = serde_json::from_str(lines.next()?).ok()?;
-    let mut out = String::with_capacity(input.len() * 2);
-    for row in lines {
-        let mut fields = row.split(' ');
-        let id: usize = fields.next()?.parse().ok()?;
-        let template = templates.get(id)?;
-        let mut caps = fields;
+    let mut out = String::new();
+    let mut overflow = false;
+    let result = write_unfolded(input, &mut || false, |part, _| {
+        if part.len() > max_bytes - out.len() {
+            overflow = true;
+            return None;
+        }
+        out.push_str(part);
+        Some(())
+    });
+    if overflow {
+        None
+    } else {
+        Some(result.map_or_else(|| input.to_owned(), |()| out))
+    }
+}
+
+pub(crate) fn unfold_log_frame_checked(
+    input: &str,
+    limit: usize,
+    mut expired: impl FnMut() -> bool,
+) -> Result<Option<Vec<u8>>, crate::TokenFoldError> {
+    let mut out = Vec::new();
+    let mut overflow = false;
+    let complete = write_unfolded(input, &mut expired, |part, check| {
+        if part.len() > limit - out.len() {
+            overflow = true;
+            return None;
+        }
+        for chunk in part.as_bytes().chunks(INVERSE_CHUNK_BYTES) {
+            if check() {
+                return None;
+            }
+            out.extend_from_slice(chunk);
+        }
+        Some(())
+    });
+    if overflow || expired() {
+        Ok(None)
+    } else if complete.is_some() {
+        Ok(Some(out))
+    } else {
+        Err(crate::TokenFoldError::InvalidInput(
+            "invalid mixed log frame".into(),
+        ))
+    }
+}
+
+const INVERSE_CHUNK_BYTES: usize = 4096;
+
+/// Like splitting on one ASCII delimiter, including an empty final part.
+fn next_part<'a>(
+    remaining: &mut Option<&'a str>,
+    delimiter: u8,
+    expired: &mut impl FnMut() -> bool,
+) -> Option<&'a str> {
+    let text = remaining.take()?;
+    for (index, chunk) in text.as_bytes().chunks(INVERSE_CHUNK_BYTES).enumerate() {
+        if expired() {
+            return None;
+        }
+        if let Some(at) = chunk.iter().position(|&byte| byte == delimiter) {
+            let at = index * INVERSE_CHUNK_BYTES + at;
+            *remaining = Some(&text[at + 1..]);
+            return Some(&text[..at]);
+        }
+    }
+    Some(text)
+}
+
+fn row_id(value: &str, expired: &mut impl FnMut() -> bool) -> Option<usize> {
+    // Accept the same unsigned decimal syntax as usize::from_str.
+    let digits = value.strip_prefix('+').unwrap_or(value);
+    if digits.is_empty() {
+        return None;
+    }
+    let mut id = 0usize;
+    for chunk in digits.as_bytes().chunks(INVERSE_CHUNK_BYTES) {
+        if expired() {
+            return None;
+        }
+        for &byte in chunk {
+            let digit = byte.wrapping_sub(b'0');
+            if digit > 9 {
+                return None;
+            }
+            id = id.checked_mul(10)?.checked_add(usize::from(digit))?;
+        }
+    }
+    Some(id)
+}
+
+fn write_unfolded<F: FnMut() -> bool>(
+    input: &str,
+    expired: &mut F,
+    mut append: impl FnMut(&str, &mut F) -> Option<()>,
+) -> Option<()> {
+    let mut lines = Some(input.strip_prefix(HEADER)?.strip_prefix('\n')?);
+    let header = next_part(&mut lines, b'\n', expired)?;
+    let templates: Vec<String> =
+        super::json::read_json_checked(header.as_bytes(), &mut *expired).ok()??;
+    while lines.is_some() {
+        let mut caps = Some(next_part(&mut lines, b'\n', expired)?);
+        let id = row_id(next_part(&mut caps, b' ', expired)?, expired)?;
+        let mut parts = Some(templates.get(id)?.as_str());
         // Interleave the template's constant segments with the captured values. The number of
         // placeholders must equal the number of captures, else this isn't our framing.
-        let mut parts = template.split(PH);
-        out.push_str(parts.next()?);
-        for part in parts {
-            out.push_str(caps.next()?);
-            out.push_str(part);
+        while parts.is_some() {
+            append(next_part(&mut parts, PH as u8, expired)?, expired)?;
+            if parts.is_some() {
+                append(next_part(&mut caps, b' ', expired)?, expired)?;
+            }
         }
-        if caps.next().is_some() {
+        if caps.is_some() {
             return None; // more captures than placeholders → malformed
         }
     }
-    Some(out)
+    (!expired()).then_some(())
 }
 
 /// True iff unfolding `after` reproduces `before` exactly. The pipeline's safety gate for this
 /// transform — folding is only adopted when this holds.
 pub fn round_trips(before: &[u8], after: &[u8]) -> bool {
-    let (Ok(before_s), Ok(after_s)) = (std::str::from_utf8(before), std::str::from_utf8(after))
-    else {
+    round_trips_checked(before, after, || false)
+}
+
+pub(crate) fn round_trips_checked(
+    before: &[u8],
+    after: &[u8],
+    mut expired: impl FnMut() -> bool,
+) -> bool {
+    if expired() {
+        return false;
+    }
+    let Ok(after_s) = std::str::from_utf8(after) else {
         return false;
     };
-    unfold_log(after_s) == before_s
+    round_trips_text_checked(before, after_s, expired)
+}
+
+/// Stream the inverse proof when the candidate is already known to be UTF-8.
+#[doc(hidden)]
+pub fn round_trips_text_checked(
+    before: &[u8],
+    after: &str,
+    mut expired: impl FnMut() -> bool,
+) -> bool {
+    // A cancelled scan must not be reinterpreted as malformed literal input.
+    let mut cancelled = false;
+    let mut check = || {
+        cancelled = cancelled || expired();
+        cancelled
+    };
+    let mut remaining = before;
+    let mut matches = true;
+    let result = write_unfolded(after, &mut check, |part, check| {
+        if matches {
+            matches = remaining
+                .split_at_checked(part.len())
+                .is_some_and(|(prefix, rest)| {
+                    remaining = rest;
+                    bytes_match(prefix, part.as_bytes(), check)
+                });
+        }
+        // Even after a mismatch, finish checking the grammar: a genuinely malformed frame
+        // decodes as literal text, whereas a well-formed frame never does.
+        (!check()).then_some(())
+    });
+    !check()
+        && match result {
+            Some(()) => matches && remaining.is_empty(),
+            None => bytes_match(before, after.as_bytes(), &mut check),
+        }
+}
+
+fn bytes_match(a: &[u8], b: &[u8], expired: &mut impl FnMut() -> bool) -> bool {
+    a.len() == b.len()
+        && a.chunks(INVERSE_CHUNK_BYTES)
+            .zip(b.chunks(INVERSE_CHUNK_BYTES))
+            .all(|(a, b)| !expired() && a == b)
+        && !expired()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_inverse_can_expire_while_reading_one_large_template() {
+        let source = "constant".repeat(32_768);
+        let frame = format!(
+            "{HEADER}\n{}\n0",
+            serde_json::to_string(&[&source]).unwrap()
+        );
+        assert_eq!(unfold_log(&frame), source);
+        let mut checks = 0;
+        assert!(!round_trips_checked(
+            source.as_bytes(),
+            frame.as_bytes(),
+            || {
+                checks += 1;
+                checks >= 6
+            }
+        ));
+        assert!(checks >= 6);
+    }
+
+    #[test]
+    fn streaming_log_proof_preserves_valid_and_malformed_legacy_grammar() {
+        let templates = serde_json::to_string(&["前\0後\r\n", "last"]).unwrap();
+        let valid = format!("{HEADER}\n{templates}\n+0000 λ\n0 \n1");
+        let expected = "前λ後\r\n前後\r\nlast";
+        assert_eq!(unfold_log(&valid), expected);
+        assert!(round_trips(expected.as_bytes(), valid.as_bytes()));
+        assert!(!round_trips(valid.as_bytes(), valid.as_bytes()));
+        assert!(!round_trips(
+            expected.trim_end_matches("last").as_bytes(),
+            valid.as_bytes()
+        ));
+        for row in [
+            "-0 value",
+            "+ value",
+            "2 value",
+            "0",
+            "0 value extra",
+            "",
+            "99999999999999999999999999999 v",
+        ] {
+            let malformed = format!("{valid}\n{row}");
+            assert_eq!(unfold_log(&malformed), malformed);
+            // Even if early rows differ, the late framing failure makes this literal text.
+            assert!(round_trips(malformed.as_bytes(), malformed.as_bytes()));
+            assert!(!round_trips(expected.as_bytes(), malformed.as_bytes()));
+        }
+        assert!(!round_trips(&[0xff], &[0xff]));
+    }
+
+    #[test]
+    fn expired_log_inverse_cannot_be_mistaken_for_literal_fallback() {
+        let unfinished = format!("{HEADER}\n[\"{}", "long unfinished template ".repeat(4096));
+        let mut polls = 0;
+        assert!(!round_trips_text_checked(
+            unfinished.as_bytes(),
+            &unfinished,
+            || {
+                polls += 1;
+                polls == 3
+            }
+        ));
+    }
+
+    #[test]
+    fn a_checkpoint_cancels_folding_without_a_partial_frame() {
+        let mut checks = 0;
+        let input = "task=42 outcome=ready\n".repeat(20);
+        let result = fold_log_checked(&input, MIN_LINES, || {
+            checks += 1;
+            checks == 5
+        });
+        assert!(result.is_none());
+        assert_eq!(checks, 5);
+    }
+
+    #[test]
+    #[ignore = "wall-clock qualification on a controlled runner"]
+    fn slow_log_fold_yields_without_publishing_a_partial_frame() {
+        use std::time::{Duration, Instant};
+        let input = "task=42 outcome=ready\n".repeat(2_000);
+        let budget = Duration::from_millis(500);
+        let start = Instant::now();
+        let result = fold_log_checked(&input, MIN_LINES, || {
+            // Model a slow cooperative step without using CPU or leaving work running.
+            std::thread::sleep(Duration::from_millis(2));
+            start.elapsed() >= budget
+        });
+        let elapsed = start.elapsed();
+        assert!(result.is_none());
+        assert!(
+            elapsed <= budget.mul_f64(1.10),
+            "took {elapsed:?} with budget {budget:?}"
+        );
+        eprintln!("cooperative fold stopped after {elapsed:?} (budget {budget:?})");
+    }
 
     fn assert_lossless(input: &str) {
         let folded = fold_log(input);
@@ -210,6 +491,25 @@ mod tests {
         assert_lossless("a=1\r\na=2\r\na=3\r\n");
         assert_lossless("x=1\n\nx=2\n\nx=3\n");
         assert_lossless("x=1\nx=2\nx=3"); // no trailing newline
+    }
+
+    #[test]
+    fn two_line_folds_preserve_windows_line_endings_and_refuse_nonshared_templates() {
+        let line = "WARN retry has been scheduled in the deployment controller after reaching the regional health check threshold, attempt";
+        let input = format!("{line} 14\r\n{line} 15\r\n");
+        assert_eq!(fold_log(&input), input);
+        let folded = fold_log_checked(&input, 2, || false).unwrap();
+        assert!(folded.len() < input.len());
+        assert_eq!(unfold_log(&folded), input);
+        for different in [
+            format!("{line} 14\r\n{line} 15"),
+            format!("{line} 14\r\nrecord contains a NUL\0\r\n"),
+        ] {
+            assert_eq!(
+                fold_log_checked(&different, 2, || false).as_deref(),
+                Some(different.as_str())
+            );
+        }
     }
 
     #[test]

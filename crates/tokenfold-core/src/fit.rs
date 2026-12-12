@@ -165,6 +165,10 @@ pub trait FitRequest: Send {
     fn selection_supported(&self) -> bool {
         true
     }
+    /// Whether the request explicitly permits lossless folding for its structured data.
+    fn folds_data(&self) -> bool {
+        false
+    }
     fn render(&self, kept_ids: &[GroupId], pass: RenderPass) -> Result<RenderedRequest, FitError>;
     fn validate(&self, candidate: &RenderedRequest, kept_ids: &[GroupId]) -> Result<(), FitError>;
 }
@@ -704,7 +708,9 @@ impl FitSession {
         let raw = self.cache[original].count.ok_or(FitError::Internal)?;
         let proposal = self.cache[proposed].count.ok_or(FitError::Internal)?;
         let comparable = raw.basis != CountBasis::Unavailable && raw.basis == proposal.basis;
-        let accepted = comparable && proposal.tokens <= raw.tokens;
+        let accepted = comparable
+            && proposal.tokens <= raw.tokens
+            && self.cache[proposed].bytes.len() <= self.cache[original].bytes.len();
         let baseline = if accepted { proposed } else { original };
         self.baseline = Some(baseline);
         self.pass = if accepted {
@@ -813,7 +819,12 @@ impl FitSession {
             RenderedPayload::Text(s) => !s.is_empty(),
             RenderedPayload::Json(v) => !v.as_object().is_none_or(|o| o.is_empty()),
         };
-        if self.fits(count) && omitted && nonempty && count.tokens < before.tokens {
+        if self.fits(count)
+            && omitted
+            && nonempty
+            && count.tokens < before.tokens
+            && self.cache[index].bytes.len() <= self.cache[baseline].bytes.len()
+        {
             return self.finish(index, None, true);
         }
         let lowest = self
@@ -848,6 +859,36 @@ impl FitSession {
             Some(reason),
             false,
         )
+    }
+
+    fn feature_digest(&self, format: FitFormat) -> Result<String, FitError> {
+        let folded = self
+            .input
+            .folds_data()
+            .then(request::folded_data_policy)
+            .transpose()?
+            .map(|policy| crate::features::snapshot(&policy).feature_digest);
+        let approved = self
+            .options
+            .select
+            .as_ref()
+            .filter(|_| self.options.allow_selection);
+        let manifest = approved
+            .map(|pin| pin.manifest_hash.as_str())
+            .filter(|value| crate::features::is_digest(value));
+        // Do not fingerprint callback IDs, local paths, payloads or the success of a stage.
+        let snapshot = serde_json::to_vec(&(
+            "fit-feature-policy:1",
+            format,
+            self.options.target_tokens,
+            self.options.budget_mode,
+            self.options.allow_selection,
+            approved.is_some(),
+            manifest,
+            folded,
+        ))
+        .map_err(|_| FitError::Internal)?;
+        Ok(crate::retrieval_store::hex_sha256(&snapshot))
     }
     fn finish(
         &mut self,
@@ -894,6 +935,7 @@ impl FitSession {
         let receipt = Receipt {
             kind: "tokenfold.fit".into(),
             schema_version: "1.0".into(),
+            feature_digest: Some(self.feature_digest(current.request.format)?),
             format: current.request.format,
             budget_mode: self.options.budget_mode,
             budget_status: budget_status(count, self.options.target_tokens),
@@ -984,18 +1026,8 @@ pub fn guide_estimator() -> Result<&'static dyn TokenEstimator, FitError> {
 fn bundled_encoding(
     encoding: &str,
 ) -> Result<&'static crate::token_estimator::TiktokenEstimator, FitError> {
-    use crate::token_estimator::TiktokenEstimator;
-    use std::sync::OnceLock;
-    static O200K: OnceLock<Result<TiktokenEstimator, ()>> = OnceLock::new();
-    static CL100K: OnceLock<Result<TiktokenEstimator, ()>> = OnceLock::new();
-    let encoder = match encoding {
-        "o200k_base" => O200K.get_or_init(|| TiktokenEstimator::o200k_base().map_err(|_| ())),
-        "cl100k_base" => CL100K.get_or_init(|| TiktokenEstimator::cl100k_base().map_err(|_| ())),
-        _ => return Err(FitError::Config("unsupported encoding".into())),
-    };
-    encoder
-        .as_ref()
-        .map_err(|_| FitError::Accounting("bundled encoding unavailable".into()))
+    crate::token_estimator::bundled_encoding(encoding)
+        .ok_or_else(|| FitError::Accounting("bundled encoding unavailable".into()))
 }
 
 #[cfg(all(test, feature = "tiktoken"))]
@@ -1008,6 +1040,10 @@ mod selection_cache_tests {
             let second = EncodingCounter::new(encoding).unwrap();
             assert!(std::ptr::eq(first.estimator, second.estimator));
             if encoding == "o200k_base" {
+                assert!(std::ptr::addr_eq(
+                    guide_estimator().unwrap(),
+                    crate::pipeline::configured_estimator()
+                ));
                 assert_eq!(
                     first.estimator as *const _ as *const (),
                     guide_estimator().unwrap() as *const _ as *const ()

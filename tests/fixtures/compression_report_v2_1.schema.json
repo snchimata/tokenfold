@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tokenfold.dev/schema/compression-report-2.1.json",
+  "title": "Tokenfold CompressionReport 2.1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "original_tokens", "compressed_tokens", "saved_tokens",
+    "savings_ratio", "savings_pct", "estimator", "status", "preset", "format", "output_encoding",
+    "task_scope", "request_id", "pipeline", "quality", "budget", "encoding", "pruning", "cache",
+    "retrieval", "output_savings", "bypass", "command", "ledger", "transforms", "warnings", "units", "reverted_units"
+  ],
+  "properties": {
+    "schema_version": { "const": "2.1" },
+    "original_tokens": { "$ref": "#/$defs/nonNegativeInteger" },
+    "compressed_tokens": { "$ref": "#/$defs/nonNegativeInteger" },
+    "saved_tokens": { "$ref": "#/$defs/nonNegativeInteger" },
+    "savings_ratio": { "type": "number", "minimum": 0 },
+    "savings_pct": { "type": "number", "minimum": 0 },
+    "estimator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["backend", "model", "is_exact"],
+      "properties": {
+        "backend": { "type": "string" },
+        "model": { "type": ["string", "null"] },
+        "is_exact": { "type": "boolean" }
+      }
+    },
+    "status": { "enum": ["compressed", "passthrough"] },
+    "preset": { "type": "string" },
+    "format": { "type": "string" },
+    "output_encoding": { "type": "string" },
+    "task_scope": { "type": "string" },
+    "request_id": { "type": ["string", "null"] },
+    "pipeline": { "$ref": "#/$defs/nullableObject" },
+    "quality": { "$ref": "#/$defs/nullableObject" },
+    "budget": { "$ref": "#/$defs/nullableObject" },
+    "encoding": { "$ref": "#/$defs/nullableObject" },
+    "pruning": { "$ref": "#/$defs/nullableObject" },
+    "cache": { "$ref": "#/$defs/nullableObject" },
+    "retrieval": { "$ref": "#/$defs/nullableObject" },
+    "output_savings": { "$ref": "#/$defs/nullableObject" },
+    "bypass": { "$ref": "#/$defs/nullableObject" },
+    "command": { "$ref": "#/$defs/nullableObject" },
+    "ledger": { "$ref": "#/$defs/nullableObject" },
+    "feature_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "units": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/unit" } },
+    "reverted_units": { "$ref": "#/$defs/nonNegativeInteger" },
+    "transforms": { "type": "array", "items": { "type": "object" } },
+    "warnings": { "type": "array", "items": { "type": "object" } }
+  },
+  "$defs": {
+    "unit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path", "role", "kind", "route", "tokens_before", "tokens_after",
+        "sha256_before", "sha256_after", "elapsed_micros"
+      ],
+      "oneOf": [
+        { "required": ["lossless_proof"] },
+        { "required": ["skip_reason"] }
+      ],
+      "properties": {
+        "path": { "type": "string", "pattern": "^/" },
+        "role": { "enum": ["system", "developer", "user", "tool"] },
+        "tool": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,64}$" },
+        "kind": { "enum": ["json_text", "json_object", "build_log"] },
+        "route": { "type": "string" },
+        "tokens_before": { "$ref": "#/$defs/nonNegativeInteger" },
+        "tokens_after": { "$ref": "#/$defs/nonNegativeInteger" },
+        "sha256_before": { "$ref": "#/$defs/sha256" },
+        "sha256_after": { "$ref": "#/$defs/sha256" },
+        "elapsed_micros": { "$ref": "#/$defs/nonNegativeInteger" },
+        "lossless_proof": { "enum": ["json_roundtrip", "json_whitespace_only", "text_roundtrip"] },
+        "skip_reason": { "enum": ["no_verified_savings", "unit_rejected", "candidate_reverted"] }
+      }
+    },
+    "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "nonNegativeInteger": { "type": "integer", "minimum": 0 },
+    "nullableObject": { "type": ["object", "null"] }
+  }
+}

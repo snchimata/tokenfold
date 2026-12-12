@@ -1,4 +1,4 @@
-//! `json_field_fold` transform (canonical id `"json_field_fold"`, v1.0.0).
+//! `json_field_fold` transform.
 //!
 //! Content-aware, **losslessly reversible** structural compression for generic JSON data
 //! (`InputFormat::Json`). Where `json_minify` only removes whitespace, this transform removes
@@ -18,13 +18,23 @@
 //! numeric value is unchanged). The pipeline gates adoption on that round-trip
 //! (`round_trips`), so a fold that would ever lose data is rolled back rather than emitted.
 
+use std::collections::{HashMap, HashSet};
+
+use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Map, Value};
+
+use super::scalar_array;
+
+mod sparse;
+pub(crate) use sparse::{
+    contains_bounded_frames, contains_bounded_frames_checked, is_sparse_frame,
+};
 
 /// Canonical transform id, as registered with the pipeline.
 pub const TRANSFORM_ID: &str = "json_field_fold";
 
 /// Semantic version of this transform's output behavior.
-pub const TRANSFORM_VERSION: &str = "1.0.0";
+pub const TRANSFORM_VERSION: &str = "1.1.0";
 
 /// Reserved keys marking a folded array. Chosen to be collision-unlikely in real data; any
 /// actual collision is caught by the pipeline's round-trip safety gate, never corrupts data.
@@ -50,8 +60,36 @@ pub fn fold_json(input: &[u8]) -> Result<Vec<u8>, JsonFoldError> {
         return Ok(Vec::new());
     }
     let value: Value = serde_json::from_slice(input)?;
-    let folded = fold_value(&value);
+    let folded = fold_value(value, false, &mut || false).expect("unbounded fold cannot expire");
     Ok(serde_json::to_vec(&folded)?)
+}
+
+/// Cancel at the parse, rewrite or serialization stage instead of returning a partial frame.
+pub(crate) fn fold_json_checked(
+    input: &[u8],
+    expired: impl FnMut() -> bool,
+) -> Result<Option<Vec<u8>>, JsonFoldError> {
+    fold_columns_checked(input, false, expired)
+}
+
+pub(crate) fn fold_columns_checked(
+    input: &[u8],
+    sparse: bool,
+    mut expired: impl FnMut() -> bool,
+) -> Result<Option<Vec<u8>>, JsonFoldError> {
+    if input.is_empty() {
+        return Ok((!expired()).then(Vec::new));
+    }
+    if sparse && input.len() > crate::sdk::MAX_RESTORE_BYTES {
+        return Ok((!expired()).then(|| input.to_vec()));
+    }
+    let Some(value) = super::json::parse_json_checked(input, &mut expired)? else {
+        return Ok(None);
+    };
+    let Some(folded) = fold_value(value, sparse, &mut expired) else {
+        return Ok(None);
+    };
+    Ok(super::json::write_json_checked(&folded, expired)?)
 }
 
 /// Inverse of [`fold_json`]: expands every `{__tf_cols__, __tf_rows__}` node back into an
@@ -61,8 +99,156 @@ pub fn unfold_json(input: &[u8]) -> Result<Vec<u8>, JsonFoldError> {
         return Ok(Vec::new());
     }
     let value: Value = serde_json::from_slice(input)?;
+    if contains_bounded_frames(&value) {
+        let value = crate::safety::parse_unambiguous_json(input)?;
+        return super::json::write_json_limited(
+            &Unfolded(&value, &|| false),
+            crate::sdk::MAX_RESTORE_BYTES,
+        )?
+        .ok_or_else(|| {
+            <serde_json::Error as serde::ser::Error>::custom(
+                "restored folded JSON exceeds the byte limit",
+            )
+            .into()
+        });
+    }
     let unfolded = unfold_value(&value);
     Ok(serde_json::to_vec(&unfolded)?)
+}
+
+pub(crate) fn unfold_json_limited(
+    input: &[u8],
+    max_bytes: usize,
+) -> serde_json::Result<Option<Vec<u8>>> {
+    let value = serde_json::from_slice(input)?;
+    super::json::write_json_limited(&Unfolded(&value, &|| false), max_bytes)
+}
+
+pub(crate) fn unfold_json_limited_checked(
+    input: &[u8],
+    max_bytes: usize,
+    mut expired: impl FnMut() -> bool,
+) -> serde_json::Result<Option<Vec<u8>>> {
+    let Some(value) = super::json::parse_json_checked(input, &mut expired)? else {
+        return Ok(None);
+    };
+    let clock = std::cell::RefCell::new(expired);
+    let check = || (clock.borrow_mut())();
+    let result =
+        super::json::write_json_limited_checked(&Unfolded(&value, &check), max_bytes, &check);
+    if check() { Ok(None) } else { result }
+}
+
+struct Unfolded<'a>(&'a Value, &'a dyn Fn() -> bool);
+
+impl Serialize for Unfolded<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error as _;
+
+        let expired = self.1;
+        if expired() {
+            return Err(S::Error::custom("folded JSON decode deadline"));
+        }
+        match self.0 {
+            Value::Object(fields) => {
+                if scalar_array::is_frame(fields) {
+                    let frame = scalar_array::Frame::read(fields, &mut || expired())
+                        .ok_or_else(|| S::Error::custom("invalid scalar array frame"))?;
+                    let mut seq = serializer.serialize_seq(Some(frame.items))?;
+                    for (value, count) in frame.runs {
+                        for _ in 0..count {
+                            seq.serialize_element(&Unfolded(value, expired))?;
+                        }
+                    }
+                    return seq.end();
+                }
+                if is_sparse_frame(fields) {
+                    let frame = sparse::Frame::read(fields, &mut || expired())
+                        .ok_or_else(|| S::Error::custom("invalid sparse JSON column frame"))?;
+                    let mut seq = serializer.serialize_seq(Some(frame.rows.len()))?;
+                    for row in frame.rows {
+                        let (columns, row) = frame.row(row).expect("sparse row validated");
+                        seq.serialize_element(&UnfoldedRow {
+                            columns,
+                            row,
+                            expired,
+                        })?;
+                    }
+                    return seq.end();
+                }
+                if let Some((cols, rows)) = frame_parts(fields)
+                    && rows.iter().all(|row| {
+                        !expired() && row.as_array().is_some_and(|v| v.len() == cols.len())
+                    })
+                    && let Some(names) = cols
+                        .iter()
+                        .map(|col| (!expired()).then(|| col.as_str()).flatten())
+                        .collect::<Option<Vec<_>>>()
+                {
+                    // Legacy JSON objects keep the first key position and the last cell.
+                    let mut indices = HashMap::new();
+                    let mut order = Vec::new();
+                    for (i, name) in names.into_iter().enumerate() {
+                        if expired() {
+                            return Err(S::Error::custom("column decode deadline"));
+                        }
+                        if !indices.contains_key(name) {
+                            order.push(name);
+                        }
+                        indices.insert(name, i);
+                    }
+                    let mut columns = Vec::with_capacity(order.len());
+                    for name in order {
+                        if expired() {
+                            return Err(S::Error::custom("column decode deadline"));
+                        }
+                        columns.push((name, indices[name]));
+                    }
+                    let mut seq = serializer.serialize_seq(Some(rows.len()))?;
+                    for row in rows {
+                        seq.serialize_element(&UnfoldedRow {
+                            columns: &columns,
+                            row: row.as_array().expect("validated row"),
+                            expired,
+                        })?;
+                    }
+                    return seq.end();
+                }
+                if expired() {
+                    return Err(S::Error::custom("column decode deadline"));
+                }
+                let mut map = serializer.serialize_map(Some(fields.len()))?;
+                for (key, value) in fields {
+                    map.serialize_entry(key, &Unfolded(value, expired))?;
+                }
+                map.end()
+            }
+            Value::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for value in items {
+                    seq.serialize_element(&Unfolded(value, expired))?;
+                }
+                seq.end()
+            }
+            _ => self.0.serialize(serializer),
+        }
+    }
+}
+
+struct UnfoldedRow<'a> {
+    columns: &'a [(&'a str, usize)],
+    row: &'a [Value],
+    expired: &'a dyn Fn() -> bool,
+}
+
+impl Serialize for UnfoldedRow<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.columns.len()))?;
+        for &(name, i) in self.columns {
+            map.serialize_entry(name, &Unfolded(&self.row[i], self.expired))?;
+        }
+        map.end()
+    }
 }
 
 /// True iff unfolding `after` reproduces `before` exactly (as JSON values). The pipeline's
@@ -74,29 +260,265 @@ pub fn round_trips(before: &[u8], after: &[u8]) -> bool {
     ) else {
         return false;
     };
-    unfold_value(&after_v) == before_v
-}
-
-fn fold_value(v: &Value) -> Value {
-    match v {
-        Value::Array(items) => {
-            let folded: Vec<Value> = items.iter().map(fold_value).collect();
-            try_fold_array(&folded).unwrap_or(Value::Array(folded))
-        }
-        Value::Object(map) => {
-            let mut out = Map::new();
-            for (k, val) in map {
-                out.insert(k.clone(), fold_value(val));
-            }
-            Value::Object(out)
-        }
-        _ => v.clone(),
+    if contains_bounded_frames(&after_v) {
+        matches_unfolded(&before_v, &after_v, false, &mut || false)
+    } else {
+        unfold_value(&after_v) == before_v
     }
 }
 
-/// Returns the columnar node if `items` is a foldable array (>= MIN_ROWS objects sharing the
+/// Verify the inverse without building a third (expanded) JSON tree.
+pub(crate) fn round_trips_checked(
+    before: &[u8],
+    after: &[u8],
+    literal: bool,
+    mut expired: impl FnMut() -> bool,
+) -> bool {
+    use super::json::{parse_json_checked, strip_whitespace, write_json_checked};
+    use crate::codec::contains_folded_frame_checked;
+    use crate::safety::{parse_unambiguous_json_checked, validated_json_matches_minified};
+
+    let original = if literal {
+        parse_unambiguous_json_checked(before, &mut expired)
+    } else {
+        parse_json_checked(before, &mut expired)
+    };
+    let Ok(Some(original)) = original else {
+        return false;
+    };
+    if literal && contains_folded_frame_checked(&original, &mut expired) != Some(false) {
+        return false;
+    }
+    let Ok(Some(candidate)) = parse_json_checked(after, &mut expired) else {
+        return false;
+    };
+    if literal {
+        match contains_folded_frame_checked(&candidate, &mut expired) {
+            None => return false,
+            Some(false) => {
+                // A document without framing is decoded by minifying its wire bytes.
+                return strip_whitespace(after, &mut expired).is_some_and(|decoded| {
+                    validated_json_matches_minified(before, &decoded, expired)
+                });
+            }
+            Some(true) => {}
+        }
+    }
+    if !matches_unfolded(&original, &candidate, literal, &mut expired) {
+        return false;
+    }
+    drop(candidate);
+    // Strict matching also compared object order and numeric spelling of the two trees.
+    // Check the source wire against that canonical serialization to catch literal changes.
+    !expired()
+        && (!literal
+            || write_json_checked(&original, &mut expired).is_ok_and(|written| {
+                written.is_some_and(|decoded| {
+                    validated_json_matches_minified(before, &decoded, expired)
+                })
+            }))
+}
+
+fn matches_unfolded(
+    original: &Value,
+    candidate: &Value,
+    literal: bool,
+    expired: &mut impl FnMut() -> bool,
+) -> bool {
+    if expired() {
+        return false;
+    }
+    if let Some(fields) = candidate
+        .as_object()
+        .filter(|fields| scalar_array::is_frame(fields))
+    {
+        let Some(frame) = scalar_array::Frame::read(fields, expired) else {
+            return false;
+        };
+        let Some(items) = original
+            .as_array()
+            .filter(|items| items.len() == frame.items)
+        else {
+            return false;
+        };
+        return items
+            .iter()
+            .zip(
+                frame
+                    .runs
+                    .into_iter()
+                    .flat_map(|(value, count)| std::iter::repeat_n(value, count)),
+            )
+            .all(|(original, value)| matches_unfolded(original, value, literal, expired));
+    }
+    if let Some(fields) = candidate
+        .as_object()
+        .filter(|fields| is_sparse_frame(fields))
+    {
+        let Some(frame) = sparse::Frame::read(fields, expired) else {
+            return false;
+        };
+        let Some(source_rows) = original
+            .as_array()
+            .filter(|rows| rows.len() == frame.rows.len())
+        else {
+            return false;
+        };
+        return source_rows.iter().zip(frame.rows).all(|(source, row)| {
+            let (columns, cells) = frame.row(row).expect("sparse row validated");
+            let Some(fields) = source.as_object().filter(|o| o.len() == columns.len()) else {
+                return false;
+            };
+            let mut ordered = fields.iter();
+            columns.iter().zip(cells).all(|((name, _), cell)| {
+                let value = if literal {
+                    ordered
+                        .next()
+                        .filter(|(key, _)| key.as_str() == *name)
+                        .map(|(_, v)| v)
+                } else {
+                    fields.get(*name)
+                };
+                value.is_some_and(|value| matches_unfolded(value, cell, literal, expired))
+            })
+        });
+    }
+    if let Some((cols, rows)) = candidate.as_object().and_then(frame_parts)
+        && cols.iter().all(|col| !expired() && col.is_string())
+        && rows
+            .iter()
+            .all(|row| !expired() && row.as_array().is_some_and(|row| row.len() == cols.len()))
+    {
+        let Some(source_rows) = original
+            .as_array()
+            .filter(|source| source.len() == rows.len())
+        else {
+            return false;
+        };
+        let mut seen = HashSet::with_capacity(cols.len());
+        if !cols
+            .iter()
+            .all(|col| !expired() && seen.insert(col.as_str().expect("column checked")))
+        {
+            return false;
+        }
+        return source_rows.iter().zip(rows).all(|(source, row)| {
+            if expired() {
+                return false;
+            }
+            let Some(source) = source.as_object().filter(|obj| obj.len() == cols.len()) else {
+                return false;
+            };
+            let mut ordered = source.iter();
+            cols.iter()
+                .zip(row.as_array().expect("width checked"))
+                .all(|(col, cell)| {
+                    let key = col.as_str().expect("column checked");
+                    let value = if literal {
+                        ordered
+                            .next()
+                            .filter(|(actual, _)| *actual == key)
+                            .map(|(_, value)| value)
+                    } else {
+                        source.get(key)
+                    };
+                    value.is_some_and(|value| matches_unfolded(value, cell, literal, expired))
+                })
+        });
+    }
+    match (original, candidate) {
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(a, b)| matches_unfolded(a, b, literal, expired))
+        }
+        (Value::Object(left), Value::Object(right)) if literal => {
+            left.len() == right.len()
+                && left.iter().zip(right).all(|((key, a), (other, b))| {
+                    key == other && matches_unfolded(a, b, literal, expired)
+                })
+        }
+        (Value::Object(left), Value::Object(right)) => {
+            left.len() == right.len()
+                && left.iter().all(|(key, a)| {
+                    right
+                        .get(key)
+                        .is_some_and(|b| matches_unfolded(a, b, literal, expired))
+                })
+        }
+        (Value::String(left), Value::String(right)) => {
+            left.len() == right.len()
+                && left
+                    .as_bytes()
+                    .chunks(4096)
+                    .zip(right.as_bytes().chunks(4096))
+                    .all(|(a, b)| !expired() && a == b)
+        }
+        (Value::Number(left), Value::Number(right)) if literal => {
+            // The public decoder reserializes once before unfolding the columns.
+            serde_json::from_str::<serde_json::Number>(&right.to_string())
+                .is_ok_and(|decoded| decoded.to_string() == left.to_string())
+        }
+        _ => original == candidate,
+    }
+}
+
+fn fold_value(value: Value, sparse: bool, expired: &mut impl FnMut() -> bool) -> Option<Value> {
+    if expired() {
+        return None;
+    }
+    Some(match value {
+        Value::Array(mut items) => {
+            for item in &mut items {
+                *item = fold_value(item.take(), sparse, expired)?;
+            }
+            let Some(cols) = array_columns(&items, sparse, expired) else {
+                if sparse && let Some(layout) = sparse::Layout::plan(&items, expired) {
+                    return layout.encode(items, expired);
+                }
+                return (!expired()).then_some(Value::Array(items));
+            };
+            let mut rows = Vec::with_capacity(items.len());
+            for item in items {
+                let Value::Object(mut obj) = item else {
+                    unreachable!("columns already checked");
+                };
+                let mut values = Vec::with_capacity(cols.len());
+                for col in &cols {
+                    if expired() {
+                        return None;
+                    }
+                    values.push(obj.remove(col).expect("column already checked"));
+                }
+                rows.push(Value::Array(values));
+            }
+            let mut folded = Map::new();
+            folded.insert(
+                COLS.to_string(),
+                Value::Array(cols.into_iter().map(Value::String).collect()),
+            );
+            folded.insert(ROWS.to_string(), Value::Array(rows));
+            Value::Object(folded)
+        }
+        Value::Object(mut map) => {
+            for val in map.values_mut() {
+                *val = fold_value(val.take(), sparse, expired)?;
+            }
+            Value::Object(map)
+        }
+        _ => value,
+    })
+}
+
+/// Returns the column names if `items` is a foldable array (>= MIN_ROWS objects sharing the
 /// same key set, none empty, none already using the reserved markers), else `None`.
-fn try_fold_array(items: &[Value]) -> Option<Value> {
+fn array_columns(
+    items: &[Value],
+    ordered: bool,
+    expired: &mut impl FnMut() -> bool,
+) -> Option<Vec<String>> {
     if items.len() < MIN_ROWS {
         return None;
     }
@@ -107,27 +529,30 @@ fn try_fold_array(items: &[Value]) -> Option<Value> {
     // Column order is the first object's key order; membership is a set check so objects that
     // carry the same keys in a different order still fold (values are placed by key, so this
     // stays lossless).
-    let cols: Vec<String> = first.keys().cloned().collect();
+    let mut cols = Vec::with_capacity(first.len());
+    for key in first.keys() {
+        if expired() {
+            return None;
+        }
+        cols.push(key.clone());
+    }
     for item in items {
         let obj = item.as_object()?;
-        if obj.len() != cols.len() || !cols.iter().all(|k| obj.contains_key(k)) {
+        if obj.len() != cols.len() {
+            return None;
+        }
+        let compatible = if ordered {
+            obj.keys()
+                .zip(&cols)
+                .all(|(actual, col)| !expired() && actual == col)
+        } else {
+            cols.iter().all(|k| !expired() && obj.contains_key(k))
+        };
+        if !compatible {
             return None;
         }
     }
-    let rows: Vec<Value> = items
-        .iter()
-        .map(|item| {
-            let obj = item.as_object().expect("checked above");
-            Value::Array(cols.iter().map(|k| obj[k].clone()).collect())
-        })
-        .collect();
-    let mut folded = Map::new();
-    folded.insert(
-        COLS.to_string(),
-        Value::Array(cols.into_iter().map(Value::String).collect()),
-    );
-    folded.insert(ROWS.to_string(), Value::Array(rows));
-    Some(Value::Object(folded))
+    Some(cols)
 }
 
 fn unfold_value(v: &Value) -> Value {
@@ -151,12 +576,69 @@ fn unfold_value(v: &Value) -> Value {
 /// Expands one `{__tf_cols__, __tf_rows__}` node back to an array of objects, or `None` if
 /// `map` isn't a well-formed folded node (wrong keys, wrong types, or a row whose width
 /// doesn't match the column count — all of which mean it's real data, not our framing).
-fn try_unfold_node(map: &Map<String, Value>) -> Option<Value> {
+fn frame_parts(map: &Map<String, Value>) -> Option<(&[Value], &[Value])> {
     if map.len() != 2 {
         return None;
     }
     let cols = map.get(COLS)?.as_array()?;
     let rows = map.get(ROWS)?.as_array()?;
+    Some((cols, rows))
+}
+
+/// The mixed codec accepts only well-formed column frames, not legacy dictionary
+/// frames or the standalone JSON decoder's permissive duplicate-column fallback.
+pub(crate) fn checked_column_frames(
+    value: &Value,
+    mut expired: impl FnMut() -> bool,
+) -> Option<bool> {
+    fn walk(value: &Value, found: &mut bool, expired: &mut impl FnMut() -> bool) -> bool {
+        if expired() {
+            return false;
+        }
+        match value {
+            Value::Object(fields) => {
+                if is_sparse_frame(fields) {
+                    if sparse::Frame::read(fields, expired).is_none() {
+                        return false;
+                    }
+                    *found = true;
+                } else if fields.len() == 2 {
+                    if fields.contains_key("__tf_dict__") && fields.contains_key("__tf_data__") {
+                        return false;
+                    }
+                    if fields.contains_key(COLS) && fields.contains_key(ROWS) {
+                        let Some((cols, rows)) = frame_parts(fields) else {
+                            return false;
+                        };
+                        let mut names = HashSet::with_capacity(cols.len());
+                        if cols.is_empty()
+                            || rows.len() < MIN_ROWS
+                            || cols.iter().any(|name| {
+                                expired() || !name.as_str().is_some_and(|name| names.insert(name))
+                            })
+                            || rows.iter().any(|row| {
+                                expired()
+                                    || row.as_array().is_none_or(|cells| cells.len() != cols.len())
+                            })
+                        {
+                            return false;
+                        }
+                        *found = true;
+                    }
+                }
+                fields.values().all(|child| walk(child, found, expired))
+            }
+            Value::Array(items) => items.iter().all(|child| walk(child, found, expired)),
+            _ => true,
+        }
+    }
+    let mut found = false;
+    let valid = walk(value, &mut found, &mut expired);
+    (!expired()).then_some(valid && found)
+}
+
+fn try_unfold_node(map: &Map<String, Value>) -> Option<Value> {
+    let (cols, rows) = frame_parts(map)?;
     let col_names: Vec<&str> = cols.iter().map(|c| c.as_str()).collect::<Option<_>>()?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
@@ -182,6 +664,168 @@ mod tests {
     }
 
     #[test]
+    fn new_sparse_frames_refuse_invalid_order_sentinels_and_ragged_rows() {
+        for bytes in [
+            br#"{"__tf_cols__":["a","b"],"__tf_shapes__":[[0,0]],"__tf_rows__":[[0,1,2],[0,3,4]]}"#
+                .as_slice(),
+            br#"{"__tf_cols__":["a","b"],"__tf_shapes__":[[0,-2]],"__tf_rows__":[[0,1],[0,2]]}"#,
+            br#"{"__tf_cols__":["a","b"],"__tf_shapes__":[[1,-1]],"__tf_rows__":[[0,1],[0,2]]}"#,
+            br#"{"__tf_cols__":["a","b"],"__tf_shapes__":[[0,-1]],"__tf_rows__":[[0],[0,2]]}"#,
+            br#"{"__tf_cols__":["a","b"],"__tf_shapes__":[[0,-1]],"__tf_rows__":[[99,1],[0,2]]}"#,
+            br#"{"__tf_cols__":["a","b"],"__tf_shapes__":[[0,1]],"__tf_shapes__":[[0,-1]],"__tf_rows__":[[0,1],[0,2]]}"#,
+        ] {
+            assert!(
+                unfold_json(bytes).is_err(),
+                "{}",
+                String::from_utf8_lossy(bytes)
+            );
+            assert!(crate::decode(bytes, crate::DecodeFormat::Json).is_err());
+        }
+    }
+
+    #[test]
+    fn sparse_expansion_respects_size_and_time_limits() {
+        let columns = "repeated-column-name".repeat(256);
+        let rows = vec![serde_json::json!([0, 42]); 20];
+        let frame = serde_json::json!({
+            (COLS):[columns], (sparse::SHAPES):[[0]], (ROWS):rows
+        })
+        .to_string();
+        assert_eq!(
+            unfold_json_limited_checked(frame.as_bytes(), frame.len(), || false).unwrap(),
+            None
+        );
+        assert_eq!(
+            unfold_json_limited_checked(frame.as_bytes(), 1024 * 1024, || true).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn timed_toon_proof_obeys_the_public_sparse_inverse_limit() {
+        let frame = serde_json::json!({
+            (COLS): ["a".repeat(4096)],
+            (sparse::SHAPES): [[0]],
+            (ROWS): vec![[0, 0]; 2048],
+        });
+        assert!(crate::decode(frame.to_string().as_bytes(), crate::DecodeFormat::Json).is_err());
+        assert!(crate::codec::toon_literal_json(&frame, Some(&mut || false)).is_err());
+        assert_eq!(
+            crate::codec::toon_literal_json(&frame, Some(&mut || true)).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn checked_unfold_proof_preserves_literal_and_legacy_requirements() {
+        let nested = br#"[ {"id":1,"data":[{"n":1},{"n":2}]}, {"id":2,"data":[{"n":3},{"n":4}]} ]"#;
+        let nested_frame = fold_json(nested).unwrap();
+        for (before, after, legacy, literal) in [
+            (nested.as_slice(), nested_frame.as_slice(), true, true),
+            (
+                br#"[{"a":1,"b":2},{"b":3,"a":4}]"#,
+                br#"{"__tf_cols__":["a","b"],"__tf_rows__":[[1,2],[4,3]]}"#,
+                true,
+                false,
+            ),
+            (
+                br#"[{"n":-0.0},{"n":1}]"#,
+                br#"{"__tf_cols__":["n"],"__tf_rows__":[[0.0],[1]]}"#,
+                true,
+                false,
+            ),
+            (
+                br#"[{"n":1e0},{"n":2}]"#,
+                br#"{"__tf_cols__":["n"],"__tf_rows__":[[1.0],[2]]}"#,
+                true,
+                false,
+            ),
+            (
+                br#"[{"text":"\u0061"},{"text":"b"}]"#,
+                br#"{"__tf_cols__":["text"],"__tf_rows__":[["a"],["b"]]}"#,
+                true,
+                false,
+            ),
+            (
+                br#"[{"n":0,"n":1},{"n":2}]"#,
+                br#"{"__tf_cols__":["n"],"__tf_rows__":[[1],[2]]}"#,
+                true,
+                false,
+            ),
+            (
+                br#"[{"a":1,"b":2}]"#,
+                br#"{"__tf_cols__":["a","a"],"__tf_rows__":[[1,1]]}"#,
+                false,
+                false,
+            ),
+            (
+                br#"[{"a":1,"b":2}]"#,
+                br#"{"__tf_cols__":["a","b"],"__tf_rows__":[[1]]}"#,
+                false,
+                false,
+            ),
+            (br#"{ "n":1e0 }"#, br#"{"n":1e0}"#, true, true),
+            (br#"{"n": 1 2}"#, br#"{"n":12}"#, false, false),
+            (
+                br#"{"__tf_data__":[1],"__tf_dict__":[]}"#,
+                br#"{"__tf_data__":[1],"__tf_dict__":[]}"#,
+                true,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                round_trips_checked(before, after, false, || false),
+                legacy,
+                "{before:?}"
+            );
+            assert_eq!(
+                round_trips_checked(before, after, true, || false),
+                literal,
+                "{before:?}"
+            );
+        }
+
+        let mut polls = 0usize;
+        assert!(round_trips_checked(nested, &nested_frame, true, || {
+            polls += 1;
+            false
+        }));
+        for cutoff in [1, polls / 2, polls] {
+            let mut remaining = cutoff;
+            assert!(!round_trips_checked(nested, &nested_frame, true, || {
+                remaining = remaining.saturating_sub(1);
+                remaining == 0
+            }));
+        }
+    }
+
+    #[test]
+    fn checked_fold_matches_the_unbounded_frame_or_discards_the_candidate() {
+        let input = br#"[{"id":1,"entries":[{"name":"a"},{"name":"b"}]},{"id":2,"entries":[{"name":"c"},{"name":"d"}]}]"#;
+        let mut polls = 0usize;
+        let folded = fold_json_checked(input, || {
+            polls += 1;
+            false
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(folded, fold_json(input).unwrap());
+        assert!(round_trips(input, &folded));
+        for cutoff in 1..=polls {
+            let mut remaining = cutoff;
+            assert!(
+                fold_json_checked(input, || {
+                    remaining = remaining.saturating_sub(1);
+                    remaining == 0
+                })
+                .unwrap()
+                .is_none(),
+                "emitted a candidate after poll {cutoff}"
+            );
+        }
+    }
+
+    #[test]
     fn folds_homogeneous_array_and_removes_repeated_keys() {
         let input = br#"[{"id":1,"role":"member"},{"id":2,"role":"member"}]"#;
         let out = fold_json(input).unwrap();
@@ -191,6 +835,10 @@ mod tests {
         assert_eq!(s.matches("role").count(), 1);
         // and it round-trips
         assert!(round_trips(input, &out));
+        assert_eq!(
+            fold_columns_checked(input, true, || false).unwrap(),
+            Some(out)
+        );
     }
 
     #[test]

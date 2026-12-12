@@ -5,19 +5,36 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+description = "Token-aware HTTP proxy for LLM API requests."
 
 [[bin]]
 name = "tokenfold-proxy"
 path = "src/main.rs"
 
 [dependencies]
-tokenfold-core = { path = "../tokenfold-core" }
-tokenfold-adapters = { path = "../tokenfold-adapters" }
-clap = { workspace = true }
+chunked_transfer = "1.5"
+httpdate = "1"
+tokenfold-core = { path = "../tokenfold-core", version = "0.6.2", features = ["proxy-config"] }
+tokenfold-adapters = { path = "../tokenfold-adapters", version = "0.6.2" }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2 = { workspace = true }
+subtle = "2.6"
 tiny_http = "0.12"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+# The proxy merges these root sources for ureq instead of replacing them with a custom bundle.
+rustls = { version = "0.23", default-features = false }
+rustls-native-certs = "0.8"
+webpki-root-certs = "1"
 
 # std has no portable signal-handler API; used only by the proxy shutdown boundary.
 ctrlc = { version = "3.5", features = ["termination"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+
+[dev-dependencies]
+rcgen = "0.14"

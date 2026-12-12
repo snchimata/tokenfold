@@ -1,0 +1,493 @@
+mod reuse;
+mod runtime;
+mod terminal;
+
+use std::io::{self, IsTerminal};
+use std::{collections::BTreeMap, env, ffi::OsString, path::Path};
+
+use clap::{Args, ValueEnum};
+use serde::Serialize;
+use tokenfold_core::TokenFoldError;
+use tokenfold_core::transforms::redaction::contains_secret;
+
+const CLAUDE_CLIENT_USAGE: &str = "uncompressed";
+const CODEX_VERSION: &str = "0.147.0";
+const QUIET_ENV: [(&str, &str); 6] = [
+    ("NO_COLOR", "1"),
+    ("PAGER", "cat"),
+    ("GIT_PAGER", "cat"),
+    ("CARGO_TERM_PROGRESS_WHEN", "never"),
+    ("NPM_CONFIG_PROGRESS", "false"),
+    ("PIP_PROGRESS_BAR", "off"),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+enum Agent {
+    Claude,
+    Codex,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Routing {
+    Env,
+    Argv,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct Target<'a> {
+    agent: Agent,
+    routing: Routing,
+    upstream: &'a str,
+    recorded_version: &'static str,
+}
+
+const TARGETS: [Target<'static>; 2] = [
+    Target {
+        agent: Agent::Claude,
+        routing: Routing::Env,
+        upstream: "https://api.anthropic.com",
+        recorded_version: "2.1.178",
+    },
+    Target {
+        agent: Agent::Codex,
+        routing: Routing::Argv,
+        upstream: "https://api.openai.com",
+        recorded_version: CODEX_VERSION,
+    },
+];
+
+#[derive(Args)]
+pub(crate) struct LaunchArgs {
+    #[arg(value_enum, required_unless_present = "list")]
+    agent: Option<Agent>,
+    /// List known routing targets without inspecting installed agents or configuration.
+    #[arg(long, conflicts_with_all = ["agent", "dry_run", "one_million", "model", "tool_search", "upstream", "stateless", "quiet_env", "forwarded"])]
+    list: bool,
+    /// Show managed routing without starting a process or changing files.
+    #[arg(long)]
+    dry_run: bool,
+    /// Suppress supported color, paging, and progress output in the agent's environment.
+    #[arg(long)]
+    quiet_env: bool,
+    /// Request Claude Code's 1M context model variant (Sonnet by default).
+    #[arg(long = "1m")]
+    one_million: bool,
+    /// Model name for Claude Code.
+    #[arg(long)]
+    model: Option<String>,
+    /// Claude Code tool search: true, auto, auto:N (0–100), or false.
+    #[arg(long)]
+    tool_search: Option<String>,
+    /// Explicit upstream origin. Plain HTTP is allowed only for numeric loopback.
+    #[arg(long)]
+    upstream: Option<String>,
+    /// Keep the launcher-owned proxy's state in memory instead of writing a run record.
+    #[arg(long)]
+    stateless: bool,
+    #[arg(last = true, value_name = "ARGS")]
+    forwarded: Vec<OsString>,
+}
+
+#[derive(Serialize)]
+struct Preview<'a> {
+    #[serde(flatten)]
+    target: Target<'a>,
+    env: BTreeMap<&'static str, String>,
+    argv: Vec<String>,
+    files: [&'static str; 0],
+    forwarded_arg_count: usize,
+    stateless: bool,
+    client_usage: &'static str,
+}
+
+pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, TokenFoldError> {
+    let Some(agent) = args.agent else {
+        println!("{}", super::json_pretty(&TARGETS)?);
+        return Ok(0);
+    };
+    let target = *TARGETS.iter().find(|target| target.agent == agent).unwrap();
+    let upstream = runtime::upstream(args.upstream.as_deref().unwrap_or(target.upstream))?;
+    let mut env = BTreeMap::new();
+    if args.quiet_env {
+        env.extend(QUIET_ENV.map(|(name, value)| (name, value.to_owned())));
+    }
+    let mut argv = Vec::new();
+    let port = port()?;
+    let stateless = args.stateless || agent == Agent::Codex;
+    let local = format!("http://127.0.0.1:{port}");
+    match agent {
+        Agent::Claude => {
+            env.insert("ANTHROPIC_BASE_URL", local);
+            if let Some(search) = args.tool_search.as_deref() {
+                if !valid_tool_search(search) {
+                    return Err(invalid(
+                        "--tool-search expects true, auto, auto:N (0–100), or false",
+                    ));
+                }
+                if env::var_os("ENABLE_TOOL_SEARCH").is_none() {
+                    env.insert("ENABLE_TOOL_SEARCH", search.to_owned());
+                }
+            }
+            if args.one_million || args.model.is_some() {
+                let forwarded_model = take_claude_model(&mut args.forwarded)?;
+                if args.model.is_some() && forwarded_model.is_some() {
+                    return Err(invalid("specify Claude's --model only once"));
+                }
+                let model = args
+                    .model
+                    .or(forwarded_model)
+                    .unwrap_or_else(|| "sonnet".into());
+                argv.extend(["--model".into(), claude_model(&model, args.one_million)?]);
+            }
+        }
+        Agent::Codex => {
+            if args.one_million || args.model.is_some() || args.tool_search.is_some() {
+                return Err(invalid(
+                    "launcher --1m, --model and --tool-search are Claude-only; put native Codex flags after --",
+                ));
+            }
+            check_codex_args(&args.forwarded)?;
+            argv = codex_route(codex_exec_prefix(&args.forwarded), &local);
+        }
+    }
+    if !args.dry_run {
+        if agent == Agent::Codex {
+            let exec = codex_exec_prefix(&args.forwarded);
+            let forwarded = &args.forwarded[usize::from(exec.is_some())..];
+            check_live_codex_args(forwarded, exec.is_some())?;
+            if exec.is_none() && !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+                return Err(invalid(
+                    "interactive Codex launch requires a terminal; use exec for non-interactive runs or --dry-run to preview",
+                ));
+            }
+            // runtime::upstream only admits plaintext HTTP on numeric loopback.
+            if upstream != target.upstream && !upstream.starts_with("http://") {
+                return Err(invalid(
+                    "Codex launch requires the OpenAI API or a numeric loopback HTTP upstream",
+                ));
+            }
+            let mut child = runtime::codex_command(exec.is_none())?;
+            child.envs(env);
+            let terminal = exec
+                .is_none()
+                .then(terminal::TerminalState::capture)
+                .transpose()?;
+            return runtime::run(
+                agent,
+                config,
+                &upstream,
+                port,
+                stateless,
+                terminal,
+                |address| {
+                    let local = format!("http://{address}");
+                    child.args(codex_route(exec, &local));
+                    if exec.is_some() {
+                        child.args(["-c", "cli_auth_credentials_store=\"ephemeral\""]);
+                    }
+                    child.args(forwarded);
+                    runtime::codex_http_proxy(&mut child, &local, "127.0.0.1");
+                    child
+                },
+            );
+        }
+        let mut child = runtime::claude_command()?;
+        child.args(&argv).args(&args.forwarded).envs(env);
+        return runtime::run(agent, config, &upstream, port, stateless, None, |address| {
+            child.env("ANTHROPIC_BASE_URL", format!("http://{address}"));
+            child
+        });
+    }
+    println!(
+        "{}",
+        super::json_pretty(&Preview {
+            target: Target {
+                upstream: &upstream,
+                ..target
+            },
+            env,
+            argv,
+            files: [],
+            forwarded_arg_count: args.forwarded.len(),
+            stateless,
+            client_usage: if agent == Agent::Claude {
+                CLAUDE_CLIENT_USAGE
+            } else {
+                "provider"
+            },
+        })?
+    );
+    Ok(0)
+}
+
+fn invalid(message: &str) -> TokenFoldError {
+    TokenFoldError::InvalidInput(message.into())
+}
+
+fn port() -> Result<u16, TokenFoldError> {
+    match env::var("TOKENFOLD_PORT") {
+        Ok(value) if value.bytes().all(|b| b.is_ascii_digit()) => value.parse().ok(),
+        Err(env::VarError::NotPresent) => Some(0),
+        _ => None,
+    }
+    .ok_or_else(|| invalid("TOKENFOLD_PORT must be a decimal port (0–65535)"))
+}
+
+fn valid_tool_search(value: &str) -> bool {
+    matches!(value, "true" | "auto" | "false")
+        || value.strip_prefix("auto:").is_some_and(|percent| {
+            percent.bytes().all(|b| b.is_ascii_digit())
+                && percent.parse::<u8>().is_ok_and(|n| n <= 100)
+        })
+}
+
+fn take_claude_model(forwarded: &mut Vec<OsString>) -> Result<Option<String>, TokenFoldError> {
+    let mut model = None;
+    let mut index = 0;
+    while let Some(arg) = forwarded.get(index) {
+        if arg == "--" {
+            break;
+        }
+        let (value, end) = if arg == "--model" {
+            (
+                forwarded.get(index + 1).and_then(|arg| arg.to_str()),
+                index + 2,
+            )
+        } else if let Some(value) = arg.to_str().and_then(|arg| arg.strip_prefix("--model=")) {
+            (Some(value), index + 1)
+        } else {
+            index += 1;
+            continue;
+        };
+        let value = value.ok_or_else(|| invalid("Claude's --model expects a model name"))?;
+        if model.replace(value.to_owned()).is_some() {
+            return Err(invalid("specify Claude's --model only once"));
+        }
+        forwarded.drain(index..end);
+    }
+    Ok(model)
+}
+
+fn claude_model(model: &str, one_million: bool) -> Result<String, TokenFoldError> {
+    let mut base = model;
+    while let Some(unsuffixed) = base
+        .strip_suffix("[1m]")
+        .or_else(|| base.strip_suffix("[1M]"))
+    {
+        base = unsuffixed;
+    }
+    if base.is_empty()
+        || base.starts_with('-')
+        || !base
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+        || contains_secret(base.as_bytes())
+    {
+        return Err(invalid("Claude's --model expects a model identifier"));
+    }
+    Ok(if one_million {
+        format!("{base}[1m]")
+    } else {
+        model.into()
+    })
+}
+
+fn codex_exec_prefix(args: &[OsString]) -> Option<&str> {
+    args.first()?
+        .to_str()
+        .filter(|arg| matches!(*arg, "exec" | "e"))
+}
+
+fn codex_route(command: Option<&str>, local: &str) -> Vec<String> {
+    // `exec` resolves its own overrides; this prefix is also used in the non-executing preview.
+    command
+        .into_iter()
+        .map(str::to_owned)
+        .chain([
+            "-c".into(),
+            "model_provider=\"openai\"".into(),
+            "-c".into(),
+            format!("openai_base_url=\"{local}/v1\""),
+        ])
+        .collect()
+}
+
+fn check_live_codex_args(forwarded: &[OsString], exec: bool) -> Result<(), TokenFoldError> {
+    let invalid_args = || {
+        invalid(if exec {
+            "unsupported Codex exec arguments; launch accepts --json, --ephemeral, --skip-git-repo-check, --model, --sandbox, resume --last and one prompt"
+        } else {
+            "unsupported interactive Codex arguments; launch accepts --no-alt-screen, --model, --sandbox, resume --last and one prompt (put a root prompt after Codex's --)"
+        })
+    };
+    let mut args = forwarded.iter();
+    let mut resumed = false;
+    while let Some(arg) = args.next() {
+        match arg.to_str().ok_or_else(invalid_args)? {
+            "--json" | "--ephemeral" | "--skip-git-repo-check" if exec => {}
+            "--no-alt-screen" if !exec => {}
+            "--model" | "-m" => {
+                if !args
+                    .next()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(|value| !value.is_empty() && !value.starts_with('-'))
+                {
+                    return Err(invalid_args());
+                }
+            }
+            "--sandbox" | "-s" if !resumed || !exec => {
+                if !args
+                    .next()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(|value| matches!(value, "read-only" | "workspace-write"))
+                {
+                    return Err(invalid_args());
+                }
+            }
+            "resume" if !resumed => {
+                if args.next().is_none_or(|value| value != "--last") {
+                    return Err(invalid_args());
+                }
+                resumed = true;
+            }
+            "--" if args.len() <= 1 => return Ok(()),
+            // Native exec treats these as subcommands unless disambiguated by "--".
+            "review" | "help" if !resumed => return Err(invalid_args()),
+            prompt
+                if (exec || resumed)
+                    && (!prompt.starts_with('-') || prompt == "-")
+                    && args.len() == 0 =>
+            {
+                return Ok(());
+            }
+            _ => return Err(invalid_args()),
+        }
+    }
+    Ok(())
+}
+
+fn check_codex_args(forwarded: &[OsString]) -> Result<(), TokenFoldError> {
+    const WEBSOCKET: &str =
+        "this Codex setup requires the WebSocket relay, which is not available yet";
+    const OVERRIDE: &str = "Codex routing overrides cannot be combined with launch; the built-in OpenAI route is managed by Tokenfold";
+    let exec = codex_exec_prefix(forwarded).is_some();
+    let mut args = forwarded.iter().peekable();
+    while let Some(arg) = args.next() {
+        let Some(arg) = arg.to_str() else { continue };
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg,
+            "-C" | "--cd" | "-m" | "--model" | "-s" | "--sandbox" | "--add-dir"
+        ) && args
+            .peek()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| !value.starts_with('-'))
+        {
+            args.next();
+            continue;
+        }
+        if !exec && matches!(arg, "exec" | "e") {
+            return Err(invalid("put Codex exec or e first after Tokenfold's --"));
+        }
+        if (!exec
+            && matches!(
+                arg,
+                "remote-control"
+                    | "app-server"
+                    | "exec-server"
+                    | "mcp-server"
+                    | "cloud"
+                    | "cloud-tasks"
+                    | "app"
+            ))
+            || ["--remote", "--remote-auth-token-env", "--psp"]
+                .iter()
+                .any(|flag| {
+                    arg == *flag
+                        || arg
+                            .strip_prefix(flag)
+                            .is_some_and(|tail| tail.starts_with('='))
+                })
+        {
+            return Err(invalid(
+                "Codex remote and server modes are not supported by Tokenfold launch",
+            ));
+        }
+        if arg == "--oss"
+            || ["--profile", "--local-provider"].iter().any(|flag| {
+                arg == *flag
+                    || arg
+                        .strip_prefix(flag)
+                        .is_some_and(|tail| tail.starts_with('='))
+            })
+            || arg.starts_with("-p") && !arg.starts_with("--")
+        {
+            return Err(invalid(OVERRIDE));
+        }
+        if arg == "--enable" || arg.starts_with("--enable=") {
+            let feature = arg
+                .strip_prefix("--enable=")
+                .or_else(|| args.next().and_then(|a| a.to_str()));
+            if feature.is_some_and(ws_feature) {
+                return Err(invalid(WEBSOCKET));
+            }
+            continue;
+        }
+        let config = if matches!(arg, "-c" | "--config") {
+            args.next().and_then(|a| a.to_str())
+        } else if let Some(config) = arg
+            .strip_prefix("--config=")
+            .or_else(|| arg.strip_prefix("-c"))
+        {
+            Some(config.trim_start_matches('='))
+        } else {
+            continue;
+        };
+        let (key, value) = config
+            .and_then(|setting| setting.split_once('='))
+            .ok_or_else(|| invalid("Codex --config expects KEY=VALUE"))?;
+        // Parse the dotted key rather than guessing where a TOML quoted component begins.
+        let path = format!("{key} = false")
+            .parse::<toml::Table>()
+            .map_err(|_| invalid("Codex --config has an invalid key"))?;
+        if path.contains_key("experimental_realtime_ws_base_url")
+            || path.contains_key("experimental_realtime_webrtc_call_base_url")
+            || path
+                .get("features")
+                .and_then(toml::Value::as_table)
+                .is_some_and(|features| {
+                    features.keys().any(|name| ws_feature(name)) && value.trim() != "false"
+                })
+        {
+            return Err(invalid(WEBSOCKET));
+        }
+        if [
+            "openai_base_url",
+            "model_provider",
+            "model_providers",
+            "chatgpt_base_url",
+            "forced_login_method",
+            "gateway",
+            "profile",
+            "profiles",
+            "features",
+        ]
+        .iter()
+        .any(|key| path.contains_key(*key))
+        {
+            return Err(invalid(OVERRIDE));
+        }
+    }
+    Ok(())
+}
+
+fn ws_feature(feature: &str) -> bool {
+    matches!(
+        feature,
+        "realtime_conversation" | "responses_websockets" | "responses_websockets_v2"
+    )
+}

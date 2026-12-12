@@ -2,9 +2,9 @@
 //!
 //! RTK is an *external, optional* executable. tokenfold never bundles it, never edits the
 //! user's RTK configuration, and always falls open to the tokenfold-only path when RTK is
-//! missing or incompatible. Preflight resolves the executable, inspects its version, and verifies
-//! the selected raw-capture strategy before the child launches; a preflight failure falls back to
-//! the tokenfold-only wrapper and records an RTK stage of `"unavailable"`/`"incompatible"`.
+//! missing or incompatible. Preflight resolves the executable and inspects its version before the
+//! child launches. A preflight failure falls back to the tokenfold-only wrapper and records an
+//! RTK stage of `"unavailable"`/`"incompatible"`. Raw-capture completeness is assessed after launch.
 //!
 //! The invocation contract is `rtk <child argv...>`: RTK runs the child, performs its own
 //! command-specific filtering, and writes the filtered result to stdout. tokenfold then treats
@@ -13,6 +13,7 @@
 //! effects).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tokenfold_core::TokenFoldError;
@@ -178,19 +179,46 @@ fn is_disabled() -> bool {
     std::env::var_os(RTK_DISABLED_ENV).is_some_and(|v| v != "0" && !v.is_empty())
 }
 
+fn file_tee_confirmed(path: &Path) -> bool {
+    let Ok(output) = std::process::Command::new(path)
+        .args(["config", "recall"])
+        .output()
+    else {
+        return false;
+    };
+    let Ok(status) = std::str::from_utf8(&output.stdout) else {
+        return false;
+    };
+    output.status.success()
+        && status
+            .lines()
+            .filter_map(|line| line.strip_prefix("recall mode: "))
+            .eq(["tee"])
+}
+
 /// Creates a fresh, per-run, owner-only directory for RTK's raw tee. Deleted after ingestion by
 /// [`CaptureDir`]'s `Drop`.
 fn make_capture_dir() -> Result<PathBuf, TokenFoldError> {
-    let dir =
-        std::env::temp_dir().join(format!("tokenfold-rtk-{}-{}", std::process::id(), nanos()));
-    std::fs::create_dir(&dir)?;
+    make_capture_dir_at(nanos())
+}
+
+fn make_capture_dir_at(stamp: u128) -> Result<PathBuf, TokenFoldError> {
+    // Parallel captures can share a timestamp on clocks with coarser precision.
+    static NEXT_CAPTURE: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT_CAPTURE.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "tokenfold-rtk-{}-{stamp}-{sequence}",
+        std::process::id()
+    ));
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
     }
     // ponytail: Windows relies on the per-user temp dir's default ACL rather than an explicit
     // 0700; tighten with a SetNamedSecurityInfo call only if a shared-temp threat model demands.
+    #[cfg(not(unix))]
+    std::fs::create_dir(&dir)?;
     Ok(dir)
 }
 
@@ -204,39 +232,52 @@ impl Drop for CaptureDir {
     }
 }
 
-/// Reads the raw capture RTK wrote to the tee dir. Completeness is conservative: a non-empty
-/// capture is `"complete"` unless RTK left a `truncated` marker; an empty/absent capture is
-/// `"unavailable"`. ponytail: filesystem tee can't self-report mid-file truncation, so
-/// completeness leans on the marker convention; a real RTK fd/side-channel supersedes this.
+/// Admit only one regular, non-empty capture with no known truncation indicator.
+/// shortcut: a file tee cannot attest unmarked truncation; use a verified side channel when available.
 fn read_capture(dir: &Path, filtered_len: usize) -> RawCapture {
-    let truncated_marker = dir.join(TRUNCATED_MARKER).exists();
-    let mut bytes = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        // Deterministic concatenation order; skip the marker file itself.
-        let mut files: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_file() && p.file_name().is_some_and(|n| n != TRUNCATED_MARKER))
-            .collect();
-        files.sort();
-        for f in files {
-            if let Ok(mut content) = std::fs::read(&f) {
-                bytes.append(&mut content);
-            }
-        }
-    }
-    let completeness = if bytes.is_empty() {
-        "unavailable"
-    } else if truncated_marker || bytes.len() < filtered_len {
-        // Filtering reduces size, so a raw capture smaller than the filtered output is a strong
-        // truncation signal.
-        "partial"
-    } else {
-        "complete"
+    let rejected = |completeness: &str| RawCapture {
+        bytes: Vec::new(),
+        completeness: completeness.to_string(),
     };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return rejected("unavailable");
+    };
+    let mut path = None;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return rejected("partial");
+        };
+        if path.is_some()
+            || entry.file_name() == TRUNCATED_MARKER
+            || !entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            return rejected("partial");
+        }
+        path = Some(entry.path());
+    }
+    let Some(path) = path else {
+        return rejected("unavailable");
+    };
+    let Ok(bytes) = std::fs::read(path) else {
+        return rejected("partial");
+    };
+    if bytes.is_empty() {
+        return rejected("unavailable");
+    }
+    // RTK's file-mode tee can append its truncation notice inline, not as a separate file.
+    let truncated_footer = bytes
+        .trim_ascii_end()
+        .rsplit(|&byte| byte == b'\n')
+        .next()
+        .and_then(|line| line.strip_prefix(b"--- truncated at "))
+        .and_then(|line| line.strip_suffix(b" bytes ---"))
+        .is_some_and(|size| !size.is_empty() && size.iter().all(u8::is_ascii_digit));
+    if bytes.len() < filtered_len || truncated_footer {
+        return rejected("partial");
+    }
     RawCapture {
         bytes,
-        completeness: completeness.to_string(),
+        completeness: "complete".to_string(),
     }
 }
 
@@ -254,11 +295,14 @@ pub fn run(
     cmd.args(child_argv);
 
     // Own the capture dir for the whole run; it is deleted when `_capture_dir` drops.
-    let capture_dir = if capture_raw {
+    let capture_dir = if capture_raw && file_tee_confirmed(path) {
         let dir = make_capture_dir()?;
-        cmd.env(RTK_TEE_DIR_ENV, &dir);
+        // A directory cannot be opened as the SQLite database if the mode changes after probing.
+        cmd.env(RTK_TEE_DIR_ENV, &dir).env("RTK_RECALL_DB", &dir);
         Some(dir)
     } else {
+        // Filtering alone or an unconfirmed tee mode cannot authorize a raw archive.
+        cmd.env("RTK_RECALL", "0").env("RTK_TEE", "0");
         None
     };
     let _capture_dir = capture_dir.as_ref().map(|d| CaptureDir(d.clone()));
@@ -273,9 +317,16 @@ pub fn run(
     let mut filtered = output.stdout;
     filtered.extend_from_slice(&output.stderr);
 
-    let raw_capture = capture_dir
-        .as_ref()
-        .map(|dir| read_capture(dir, filtered.len()));
+    let raw_capture = capture_raw.then(|| {
+        if let Some(dir) = &capture_dir {
+            read_capture(dir, filtered.len())
+        } else {
+            RawCapture {
+                bytes: Vec::new(),
+                completeness: "unavailable".to_string(),
+            }
+        }
+    });
 
     Ok(RtkRun {
         output: filtered,
@@ -288,7 +339,7 @@ pub fn run(
 }
 
 /// Best-effort doctor probe. Never edits RTK configuration; when RTK is present it notes that a
-/// complete CCR capture requires the user to enable RTK's `[tee]` section.
+/// capture requires RTK file tee mode rather than the SQLite recall store.
 pub fn doctor_probe() -> RtkDoctor {
     if is_disabled() {
         return RtkDoctor {
@@ -324,7 +375,8 @@ pub fn doctor_probe() -> RtkDoctor {
             // until the user opts in. Report honestly rather than claim readiness.
             raw_capture: "unavailable".to_string(),
             notes: vec![
-                "enable RTK [tee] (enabled=true, preset=\"always\") to allow CCR raw capture; \
+                "CCR needs 'rtk config recall' to confirm file tee mode ([retriever] mode=\"tee\" \
+                 with tee_on_success=true, or a migrated [tee] configuration); \
                  tokenfold supplies a per-run RTK_TEE_DIR"
                     .to_string(),
             ],
@@ -385,6 +437,28 @@ mod tests {
     }
 
     #[test]
+    fn capture_is_partial_when_its_inventory_is_ambiguous() {
+        let dir = make_capture_dir().unwrap();
+        let _g = CaptureDir(dir.clone());
+        std::fs::write(dir.join("one.log"), b"first record").unwrap();
+        std::fs::write(dir.join("two.log"), b"second record").unwrap();
+        let capture = read_capture(&dir, 1);
+        assert_eq!(capture.completeness, "partial");
+        assert!(capture.bytes.is_empty());
+    }
+
+    #[test]
+    fn nonfinal_truncation_like_text_is_not_a_tee_footer() {
+        let dir = make_capture_dir().unwrap();
+        let _g = CaptureDir(dir.clone());
+        let bytes = b"--- truncated at 123 bytes ---\nnormal output follows\n--- truncated at zero bytes ---";
+        std::fs::write(dir.join("raw.log"), bytes).unwrap();
+        let capture = read_capture(&dir, 1);
+        assert_eq!(capture.completeness, "complete");
+        assert_eq!(capture.bytes, bytes);
+    }
+
+    #[test]
     fn capture_dir_is_removed_on_drop() {
         let dir = make_capture_dir().unwrap();
         assert!(dir.exists());
@@ -392,5 +466,21 @@ mod tests {
             let _g = CaptureDir(dir.clone());
         }
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn capture_dirs_are_distinct_at_the_same_clock_tick() {
+        let stamp = nanos();
+        let first = CaptureDir(make_capture_dir_at(stamp).unwrap());
+        let second = CaptureDir(make_capture_dir_at(stamp).unwrap());
+        assert_ne!(first.0, second.0);
+        #[cfg(unix)]
+        for dir in [&first.0, &second.0] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(dir).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
     }
 }

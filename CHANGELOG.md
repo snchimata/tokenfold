@@ -3,6 +3,167 @@
 
 ## [Unreleased]
 
+- Streamline GitHub Releases: ship one paired CLI/proxy archive per platform,
+  the Linux AppImages and their update files, one SBOM bundle, and one
+  `SHA256SUMS`. Native npm builds stay in the verified workflow handoff.
+  Existing version-pinned standalone CLI downloads are unchanged; for new
+  releases, download the matching archive and verify it with `SHA256SUMS`.
+
+- Default provider forwarding to stable per-unit compression with session policy pins.
+  Use `--cache-mode token --envelope-minify` for the previous Chat and Messages
+  whole-envelope minifier. Unit telemetry labels local token estimates as approximate.
+- Report invalid Anthropic cache marker layouts without moving markers or retrying requests.
+- Compress eligible Responses custom tool output text without changing call IDs, tool inputs,
+  attachments, item order or the previous response ID.
+- Minify nested JSON in matched Codex MCP results without changing the output frame.
+- Publish a locked run file for each bound proxy; `--stateless` keeps proxy state in memory.
+  `--idle-exit-secs` removes the run record after an idle shutdown without cutting off active requests.
+- Change the CLI, local proxy and MCP defaults for JSON data to whitespace-only minification.
+  Use `--representation folded` (or `"representation":"folded"` in a local request) to opt in
+  to column folding with inline values. Previously compressed dictionary frames still decode.
+- Separate lossless compression, marker-backed reversible pruning, and unrecoverable JSON
+  pruning. Unrecoverable pruning needs separate CLI consent and is refused by MCP and the proxy.
+  Hard targets suppress output and evidence unless met with an exact count. Native receipts
+  add the authorized fidelity in schema 2.2.
+- Select a reviewed savings profile from trusted configuration in the CLI, MCP and proxy.
+  Profile defaults do not override explicit settings or grant permission to prune.
+- Set a trusted `[policy].keep_ratio` for pruning requests. It takes precedence over
+  a named profile, but not over a request's explicit ratio.
+- Count only this run's committed pruning references in receipts, not markers already
+  present in the input. Previews report proposed drops without claiming evidence.
+- In opt-in JSON pruning, prioritize the first row of a sustained numeric shift over
+  isolated outliers within the same query rank. Error rows remain protected.
+- Reject byte- or token-growing wrap rewrites before Core compression, including RTK
+  rewrites when a complete original capture is available.
+- Refuse explicit TOON compression when it would exceed the input's byte size or
+  local token count, without emitting JSON in its place or storing the original.
+- Reuse the exact local input count when mandatory redaction leaves the bytes unchanged.
+- Validate ordinary generic JSON without building a full tree when no structural admission
+  checks or provider accounting hints require one.
+- Reuse exact counts for repeated short lines at safe native tokenizer boundaries, using a
+  bounded cache local to each count.
+- Reuse exact counts for repeated compact JSON fragments and skip recounting byte-identical
+  transform results.
+- Use split input and output limits for known Gemini models in the explicit local Rust
+  adapter. The adapter takes the model ID from the caller's route and uses approximate counts.
+- Optionally count SmolLM2-135M-Instruct with its pinned tokenizer using the
+  `hf-tokenizer` Rust feature. The default build reports approximate counts for this model.
+- Improve the default SmolLM2 estimate for digit-heavy inputs without marking it exact.
+- Let Aggressive try lossless folding on eligible two-line logs. Balanced keeps its
+  three-line minimum; neither preset enables lossy compression by default.
+- Reject ambiguous or truncated RTK tee captures as originals, and label external
+  rewrites with no raw capture unverified in wrap receipts.
+- Share the proxy compression deadline across request inspection and observation
+  rewrites, retaining the verified baseline and local timing on expiry.
+- Reuse exact token counts for repeated fragments in provider JSON that mixes
+  physical newlines with escaped tool content.
+- Initialize the default tokenizer and any configured CL100k encoder before a
+  deadline-enabled forwarding proxy starts listening.
+- Use the Anthropic model registry for whole-body `/v1/messages` requests without
+  a system prompt.
+- Cancel unfinished JSON column folds before their deadline, leaving time to
+  discard the candidate and retain the last verified bytes.
+- Reject column folds whose round-trip checks run out of time, preserving the
+  last verified bytes instead of adopting an unverified frame.
+- Stop legacy JSON dictionary generation and verification at the optional work
+  deadline, without changing the stored dictionary format.
+- Bound opt-in schema compaction and candidate safety checks with the optional
+  work deadline, keeping the last verified provider request on cancellation.
+- Reuse exact counting fragments before JSON backslash escapes in varied provider requests.
+- Report the producing strategy and version on successful retrieval of reversible pruning
+  and wrap originals, without changing marker syntax or the CLI's restored bytes.
+- Restore complete JSON payloads and legacy wrap captures with the Rust marker resolver.
+  It checks every original before returning a payload and reports the marker kind and count.
+- Preserve spaces in namespaces when looking up complete legacy wrap markers.
+  This compatibility check uses a capture and store entry written by Alpha 1.
+- Add the CLI `--retrieval-ttl-secs` override and `tokenfold retrieve gc`.
+  GC removes expired bytes while retaining a bounded, metadata-only expiry record.
+- Use a shared retrieval store across proxy requests, with host-controlled TTL, quota,
+  and periodic cleanup that skips a busy store.
+- Resolve proxy startup settings from CLI flags, environment twins and trusted `[proxy]`
+  TOML. Inspect their sources without printing credentials or private paths with
+  `tokenfold config show`.
+- Show selected and blocked compression features with `tokenfold features status --json`.
+  Compression receipts carry a portable digest of the requested feature policy.
+- Report the proxy's default forwarding feature digest through `/health` and `/stats`.
+  Forwarding attempts carry their own digest in the response header and terminal measurement.
+- Complete bodyless upstream responses at the headers and retain the HEAD and 304 representation
+  lengths. A zero-length read no longer completes an in-progress measurement.
+- Include the requested policy digest in Fit, standalone Select, and direct observation receipts.
+  Older Fit receipts without the field still load in Python and Node.
+- Use shared `TOKENFOLD_CONFIG_DIR` and `TOKENFOLD_DATA_DIR` roots for user settings,
+  model overrides, retrieval, analytics and filter trust; retain existing default locations.
+- Expand `tokenfold config show` with redacted local and trusted proxy policy settings,
+  their sources, and a preview of the proxy request preset and target headers.
+- Move the deterministic BM25 scorer into `tokenfold_core::relevance` without changing
+  ranking or the `tokenfold-rag` exports.
+- Honor per-request bypass on `/v1/compress` without skipping mandatory redaction, and
+  accept `X-TokenFold-Mode: passthrough` as the explicit proxy bypass mode.
+- Cap proxy forwarding inspection at 256 KiB by default with `--max-compress-bytes`.
+  Admitted bodies above the cap are forwarded unchanged, separately from HTTP 413 refusals.
+- Route proxy requests to trusted startup destinations with repeatable `--route`.
+  Longest whole path prefixes win; `--upstream` remains the default.
+- Use system and bundled Mozilla roots for upstream HTTPS, with an additive
+  `--ca-bundle` option for private CAs. Certificate and hostname checks stay enabled.
+- Add proxy `--observe` to project compression savings while sending original request bytes.
+  Observed rows keep projected and realized savings separate.
+- Run installed `tokenfold-<name>` executables on `PATH` for external CLI
+  commands, without shadowing built-ins or rewriting extension arguments.
+- Expose the shared, read-only content detector in Python and Node as `detect()`,
+  with the same content labels as `tokenfold detect`.
+- Leave orphaned or ambiguously linked Chat tool results unchanged. The
+  observation adapter rewrites only complete, ordered call/result batches.
+- Keep matched `Read`, `Edit`, `Write`, `MultiEdit`, and `NotebookEdit`
+  results and their parallel batches unchanged after mandatory secret redaction.
+- Add trusted `[policy].exclude_tools`, per-tool `skip`, and additive SDK
+  exclusions for provider observation batches.
+- Protect recognized file reads from pruning by default unless a matched
+  call identifies one unambiguous data path.
+- Honor per-tool `max_items` and `keep_ratio` on eligible provider results
+  without weakening protected rows or reversible restoration.
+- Add an offline, bounded `benchmarks/run --seed N` smoke report with exact
+  token counts, latency percentiles, and separate allocator measurements.
+- Preserve non-UTF-8 bytes outside secret masks in text and command output.
+- Stop unfinished log and diff compaction at deadline checkpoints during line scans.
+- Stop budgeted JSON minification during whitespace scanning or strict input validation.
+- Verify minified JSON against the original literal bytes, with deadline checks and no reparsing.
+- Bound bundled token counting for optional lossless candidates without substituting an estimate.
+- Verify pruning costs before writing retrieval evidence, using the same deadline-aware counts.
+- Verify observation envelope and requested receipt counts before forwarding or committing provider rewrites.
+- Use non-growing payload masks for short credentials and refuse redaction that would alter a JSON envelope.
+- Preserve workflow-tagged units and complete tagged RTK captures, apart from mandatory secret redaction.
+- Roll back optional Core candidates that grow the payload in bytes, even when the token count falls.
+- Validate proxy request targets before routing and reject invalid upstream base URLs at startup.
+- Return upstream error and redirect responses without following redirects, and record
+  the original HTTP status in measurement events (schema 1.1; readers accept 1.x).
+- Capture nested provider usage and reported cache and reasoning tokens without changing response bytes.
+- Serialize local ledger writers across processes and compact the JSONL file atomically.
+  CLI retention maintenance runs at most daily, outside appends.
+- Explicitly unlock the local savings ledger after each operation so a duplicated
+  descriptor cannot delay the next retention pass.
+- Share analytics settings across CLI, proxy, and MCP. Expose `mcp serve` in
+  CLI help and count every MCP compression attempt without storing payloads or raw errors.
+- Record proxy attempts in the shared ledger and show reported cache counters in stats.
+- Require allowed Host values and same-origin browser control requests over direct HTTP, and authenticate
+  remote proxy clients independently of provider authorization.
+- Forward content-encoded proxy requests unchanged and explain why compression was skipped.
+- Add provider credential-kind labels to proxy measurement events without logging credential values.
+- Read additive 2.x compression receipts and 1.x measurement events across Rust, Python, and Node without changing the writer schemas. If recorded, the feature digest must be a lowercase SHA-256; older records without it still load.
+- Keep protected chat roles and escaped content intact during JSON minification, accept explicit `json` at `/v1/compress`, and resolve GPT-4.5 telemetry to `o200k_base`.
+- Keep both ends of capped wrap logs and truncate only when the original can be retrieved. Preserve Git status output apart from mandatory redaction.
+- Label local Claude and Gemini token counts as estimates without changing provider-reported usage.
+- Keep upstream paths, raw request routes, and secret-shaped identifiers out of proxy diagnostics.
+- Default the proxy request-body limit to 100 MiB and label oversize refusals with `X-TokenFold-Skip-Reason: oversized`.
+- Keep generic proxy request bodies byte-identical except for existing secret redaction in chat-shaped JSON.
+- Package `tokenfold-proxy` for crates.io. Add the proxy to the five npm CLI
+  platform packages and checksummed GitHub CLI/proxy archives, without changing
+  the standalone CLI download names. Install the matching npm platform package
+  directly to run `npx --no-install tokenfold-proxy`.
+- Include the proxy in both Linux AppImages. Pass `tokenfold-proxy` as the
+  first argument to launch it; the CLI remains the default.
+- Extend best-effort secret redaction and retrieval-store refusal to hyphenated
+  API keys, GitHub personal access tokens, and PEM private keys.
+
 ## [0.6.2] - 2026-12-05
 
 - Fix Linux ARM64 SDK validation by selecting the Rust toolchain installed by CI.

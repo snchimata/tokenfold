@@ -4,15 +4,12 @@
 //! and `tokenfold_stats` tools. The backing stores for the latter two now exist
 //! (`tokenfold_core::retrieval_store`/`tokenfold_core::stats`), so they're wired
 //! here rather than omitted as before. `tokenfold_retrieve`'s `source` is always `"local_mcp"`
-//! (this is the local retrieval store, not a proxy-side one). `tokenfold_read` is still optional
-//! and off-by-default per spec, so it remains deferred.
+//! (this is the local retrieval store, not a proxy-side one). `tokenfold_read` is opt-in
+//! and limited to host-configured workspace directories.
 //!
-//! Neither new tool reads `tokenfold.toml`: this file has never called
-//! `tokenfold-cli::config::resolve` (see `build_policy` below, which only reads tool
-//! `arguments`), so — for consistency with that existing scope cut — `tokenfold_retrieve`/
-//! `tokenfold_stats` only honor the same-named environment overrides `tokenfold-cli::config`
-//! already documents (`TOKENFOLD_RETRIEVAL_BACKEND`, `TOKENFOLD_RETRIEVAL_STORE_PATH`,
-//! `TOKENFOLD_ANALYTICS_LEDGER_DB`) rather than the full config file.
+//! Analytics and compressor controls use host config and environment overrides,
+//! never discovered project config.
+//! Retrieval settings still come from the host environment.
 //!
 //! Recoverable pruning and retrieval share a host-configured filesystem root and namespace
 //! authorization. Tool-supplied alternate roots are refused. MCP never loads project config.
@@ -24,26 +21,69 @@
 //! of `serde_json` over stdin/stdout.
 
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use tokenfold_core::config::{AnalyticsSettings, CompressorControls, PolicySection};
+use tokenfold_core::report::CompressionReport;
 use tokenfold_core::retrieval_store::{
-    RetrievalOutcome, RetrievalStore, parse_retrieval_reference,
+    RetrievalOutcome, RetrievalQuery, RetrievalStore, RetrievedOriginal, parse_retrieval_reference,
 };
-use tokenfold_core::stats::{self, LedgerStore};
+use tokenfold_core::stats::{self, RetrievalActivity};
 use tokenfold_core::{
-    CompressionInput, CompressionPolicy, InputFormat, OutputEncoding, Preset, PruningPolicy,
-    TokenFoldError,
+    CompressionInput, CompressionPolicy, Fidelity, InputFormat, OutputEncoding, Preset,
+    PruningPolicy, Representation, TokenFoldError,
 };
 
 use crate::args::PresetArg;
+use crate::config::{CliOverrides, FeatureSelection};
 use crate::format::FormatArg;
+
+mod read;
 
 const PROTOCOL_VERSION: &str = "2025-11-25";
 
-pub fn serve() -> Result<i32, TokenFoldError> {
+struct CompressionSettings {
+    default_target: Option<usize>,
+    default_keep_ratio: Option<f64>,
+    retrieval_ttl_flag: Option<u64>,
+    deadline_ms: Option<u64>,
+    thresholds: tokenfold_core::budget::SizeThresholds,
+    reserve_output_tokens: usize,
+    role_policy: tokenfold_core::budget::RolePolicy,
+    tool_policy: tokenfold_core::config::ToolPolicySettings,
+    disabled: Vec<String>,
+    selection: FeatureSelection,
+    representation: Representation,
+}
+
+pub fn serve(
+    config: Option<&Path>,
+    overrides: &CliOverrides,
+    representation: Representation,
+) -> Result<i32, TokenFoldError> {
+    let read = read::WorkspaceRead::load()?;
+    let analytics = AnalyticsSettings::load_host(config)?;
+    let host_policy = PolicySection::load_host(config)?;
+    let profile = host_policy.savings_defaults()?;
+    let compression = CompressionSettings {
+        default_target: profile.as_ref().and_then(|p| p.target_tokens),
+        default_keep_ratio: host_policy.default_keep_ratio(profile.as_ref())?,
+        retrieval_ttl_flag: overrides.retrieval_ttl_seconds,
+        deadline_ms: host_policy.deadline_ms()?,
+        thresholds: host_policy.thresholds,
+        reserve_output_tokens: host_policy.reserve_output_tokens,
+        role_policy: host_policy.role_policy,
+        tool_policy: host_policy.tool_policy()?,
+        disabled: CompressorControls::load_host(config)?
+            .resolve(&overrides.compressors, &overrides.disable)?,
+        selection: FeatureSelection::load_host(config, overrides)?,
+        representation,
+    };
+    let _maintenance = analytics.start_maintenance();
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
+    let retrieval = RetrievalActivity::default();
     for line in stdin.lock().lines() {
         let line = line.map_err(TokenFoldError::Io)?;
         let line = line.trim();
@@ -64,7 +104,13 @@ pub fn serve() -> Result<i32, TokenFoldError> {
                 continue;
             }
         };
-        if let Some(response) = handle_request(&request) {
+        if let Some(response) = handle_request(
+            &request,
+            &analytics,
+            &compression,
+            &retrieval,
+            read.as_ref(),
+        ) {
             write_message(&mut stdout, &response)?;
         }
     }
@@ -78,7 +124,13 @@ fn write_message(stdout: &mut impl Write, value: &Value) -> Result<(), TokenFold
 
 /// Returns `None` for notifications (no `id`), which per JSON-RPC 2.0 never get a response —
 /// this is how `notifications/initialized` is handled, with no special-case on method name.
-fn handle_request(request: &Value) -> Option<Value> {
+fn handle_request(
+    request: &Value,
+    analytics: &AnalyticsSettings,
+    compression: &CompressionSettings,
+    retrieval: &RetrievalActivity,
+    read: Option<&read::WorkspaceRead>,
+) -> Option<Value> {
     let id = request.get("id").cloned()?;
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
     let params = request.get("params").cloned().unwrap_or(Value::Null);
@@ -86,8 +138,8 @@ fn handle_request(request: &Value) -> Option<Value> {
     let result = match method {
         "initialize" => Ok(handle_initialize(&params)),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(handle_tools_list()),
-        "tools/call" => handle_tools_call(&params),
+        "tools/list" => Ok(handle_tools_list(read.is_some())),
+        "tools/call" => handle_tools_call(&params, analytics, compression, retrieval, read),
         _ => Err((-32601, format!("method not found: {method}"))),
     };
 
@@ -131,6 +183,20 @@ fn tool_input_schema() -> Value {
             "preset": {"type": "string", "enum": ["conservative", "balanced", "aggressive"]},
             "target_tokens": {"type": "integer", "minimum": 1},
             "encoding": {"type": "string", "enum": ["json", "toon"]},
+            "representation": {"type": "string", "enum": ["json", "folded"]},
+            "fidelity": {"type": "string", "enum": ["lossless", "reversible"]},
+            "preserve_patterns": {
+                "type": "array", "items": {"type": "string"}, "maxItems": 32,
+                "description": "Bounded regexes on decoded JSON row keys and values; a matching proposed drop keeps the entire array inline."
+            },
+            "compressors": {
+                "type": "array", "items": {"type": "string"},
+                "description": "Optional compressor IDs to allow. Can only narrow host settings.",
+            },
+            "disable": {
+                "type": "array", "items": {"type": "string"},
+                "description": "Optional compressor IDs to disable. Secret redaction always runs.",
+            },
             "pruning": {
                 "type": "object",
                 "properties": {
@@ -164,7 +230,7 @@ fn retrieve_input_schema() -> Value {
                 "type": "string",
                 "description": "Reserved; not resolvable in this pass (RetrievalReport carries no per-entry content hash yet).",
             },
-            "query": {"type":"string", "description":"Search host-approved evidence instead of exact lookup. Requires TOKENFOLD_RETRIEVAL_SEARCH_MANIFEST."},
+            "query": {"type":"string", "description":"Filter an explicit hash or marker without truncation. Without one, rank host-approved evidence from TOKENFOLD_RETRIEVAL_SEARCH_MANIFEST."},
             "top_k": {"type":"integer", "minimum":1, "maximum":20},
         },
     })
@@ -183,44 +249,78 @@ fn stats_input_schema() -> Value {
     })
 }
 
-fn handle_tools_list() -> Value {
-    json!({
-        "tools": [
-            {
-                "name": "tokenfold_compress",
-                "description": "Compress a text payload or chat-message array to reduce LLM token usage.",
-                "inputSchema": tool_input_schema(),
+fn handle_tools_list(read_enabled: bool) -> Value {
+    let mut tools = vec![
+        json!({
+            "name": "tokenfold_compress",
+            "description": "Compress a text payload or chat-message array to reduce LLM token usage.",
+            "inputSchema": tool_input_schema(),
+        }),
+        json!({
+            "name": "tokenfold_inspect",
+            "description": "Dry-run preview of achievable token savings; never returns a modified payload.",
+            "inputSchema": tool_input_schema(),
+        }),
+        json!({
+            "name": "tokenfold_detect",
+            "description": "Classify text without compressing, storing, or returning its contents.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"content": {"type": "string"}},
+                "required": ["content"],
             },
-            {
-                "name": "tokenfold_inspect",
-                "description": "Dry-run preview of achievable token savings; never returns a modified payload.",
-                "inputSchema": tool_input_schema(),
-            },
-            {
-                "name": "tokenfold_retrieve",
-                "description": "Restore an original payload previously persisted to the local retrieval store, by hash or marker. Missing/expired retrieval is explicit, never partial; report references are reserved but not yet resolvable.",
-                "inputSchema": retrieve_input_schema(),
-            },
-            {
-                "name": "tokenfold_stats",
-                "description": "Aggregate token-savings statistics from the local ledger. Never returns raw payloads or originals.",
-                "inputSchema": stats_input_schema(),
-            },
-        ]
-    })
+            "annotations": {"readOnlyHint": true},
+        }),
+        json!({
+            "name": "tokenfold_retrieve",
+            "description": "Restore an original payload previously persisted to the local retrieval store, by hash or marker. Missing/expired retrieval is explicit, never partial; report references are reserved but not yet resolvable.",
+            "inputSchema": retrieve_input_schema(),
+        }),
+        json!({
+            "name": "tokenfold_stats",
+            "description": "Aggregate token-savings statistics from the local ledger. Never returns raw payloads or originals.",
+            "inputSchema": stats_input_schema(),
+        }),
+    ];
+    if read_enabled {
+        tools.push(read::descriptor());
+    }
+    json!({"tools": tools})
 }
 
-fn handle_tools_call(params: &Value) -> Result<Value, (i32, String)> {
+fn handle_tools_call(
+    params: &Value,
+    analytics: &AnalyticsSettings,
+    compression: &CompressionSettings,
+    retrieval: &RetrievalActivity,
+    read: Option<&read::WorkspaceRead>,
+) -> Result<Value, (i32, String)> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
         .ok_or((-32602, "missing tool name".to_string()))?;
     let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
     match name {
-        "tokenfold_compress" => Ok(call_compress(&arguments, false)),
-        "tokenfold_inspect" => Ok(call_compress(&arguments, true)),
-        "tokenfold_retrieve" => Ok(call_retrieve(&arguments)),
-        "tokenfold_stats" => Ok(call_stats(&arguments)),
+        "tokenfold_compress" => Ok(call_compress(&arguments, false, analytics, compression)),
+        "tokenfold_inspect" => Ok(call_compress(&arguments, true, analytics, compression)),
+        "tokenfold_detect" => Ok(match arguments.get("content").and_then(Value::as_str) {
+            Some(content) => tool_success(json!({
+                "kind": tokenfold_core::router::detect(content.as_bytes()).to_string(),
+            })),
+            None => tool_error("content must be a string".to_string()),
+        }),
+        "tokenfold_retrieve" => Ok(match run_retrieve(&arguments, retrieval) {
+            Ok(value) => tool_success(value),
+            Err(message) => tool_error(message),
+        }),
+        "tokenfold_stats" => Ok(match run_stats(&arguments, analytics, retrieval) {
+            Ok(value) => tool_success(value),
+            Err(message) => tool_error(message),
+        }),
+        "tokenfold_read" if let Some(read) = read => Ok(match read.run(arguments) {
+            Ok(value) => tool_success(value),
+            Err(message) => tool_error(message.into()),
+        }),
         other => Err((-32602, format!("unknown tool: {other}"))),
     }
 }
@@ -228,28 +328,64 @@ fn handle_tools_call(params: &Value) -> Result<Value, (i32, String)> {
 /// Tool-level failures (bad arguments, compression errors) are reported as a successful
 /// JSON-RPC result with `isError: true`, per MCP convention — only request-shape problems
 /// (missing/unknown tool name, in `handle_tools_call`) are JSON-RPC protocol errors.
-fn call_compress(arguments: &Value, is_inspect: bool) -> Value {
-    match run_compress(arguments, is_inspect) {
-        Ok(value) => tool_success(value),
+fn call_compress(
+    arguments: &Value,
+    is_inspect: bool,
+    analytics: &AnalyticsSettings,
+    compression: &CompressionSettings,
+) -> Value {
+    let attempt = run_compress(arguments, is_inspect, compression);
+    if !is_inspect && let Some(store) = analytics.store() {
+        let request_id = stats::generate_request_id();
+        let timestamp = stats::format_unix_timestamp(stats::now_unix());
+        let mut record = match &attempt {
+            Ok((_, report)) => stats::record_from_report(report, request_id, timestamp, None),
+            // No report exists on failure. Count the attempt without recording the error or
+            // implying any input or output tokens were measured.
+            Err(_) => stats::LedgerRecord {
+                request_id,
+                timestamp,
+                format: "unknown".into(),
+                preset: "unknown".into(),
+                status: "error".into(),
+                ..stats::LedgerRecord::default()
+            },
+        };
+        record.surface = "mcp".into();
+        let _ = store.append(&record);
+    }
+    match attempt {
+        Ok((value, _)) => tool_success(value),
         Err(message) => tool_error(message),
     }
 }
 
-fn run_compress(arguments: &Value, is_inspect: bool) -> Result<Value, String> {
+fn run_compress(
+    arguments: &Value,
+    is_inspect: bool,
+    compression: &CompressionSettings,
+) -> Result<(Value, CompressionReport), String> {
     let (input, from_messages) = build_input(arguments)?;
-    let policy = build_policy(arguments, is_inspect)?;
-    let output = tokenfold_core::compress(input, &policy).map_err(|e| e.to_string())?;
+    let policy = build_policy(arguments, is_inspect, compression)?;
+    let output = tokenfold_adapters::observation::compress_local(input, &policy, "mcp").map_err(
+        |error| match error {
+            TokenFoldError::ConfigError(_) => "compression configuration unavailable".into(),
+            error => error.to_string(),
+        },
+    )?;
 
     if is_inspect {
-        Ok(json!({"report": output.report}))
-    } else if from_messages {
+        return Ok((json!({"report": output.report}), output.report));
+    }
+    let result = if from_messages {
         let value: Value = serde_json::from_slice(&output.bytes).map_err(|e| e.to_string())?;
         let messages = value.get("messages").cloned().unwrap_or_else(|| json!([]));
-        Ok(json!({"messages": messages, "report": output.report}))
+        json!({"messages": messages, "report": output.report})
     } else {
         let content = String::from_utf8_lossy(&output.bytes).into_owned();
-        Ok(json!({"content": content, "report": output.report}))
-    }
+        json!({"content": content, "report": output.report})
+    };
+    Ok((result, output.report))
 }
 
 /// Returns the compression input plus whether it came from `messages` (vs `content`), so the
@@ -258,9 +394,9 @@ fn build_input(arguments: &Value) -> Result<(CompressionInput, bool), String> {
     let content_present = arguments.get("content").is_some_and(|v| !v.is_null());
     let messages_present = arguments.get("messages").is_some_and(|v| !v.is_null());
 
-    let explicit_format = match arguments.get("format").and_then(Value::as_str) {
-        Some(s) => Some(FormatArg::parse(s).map(FormatArg::to_input_format)?),
-        None => None,
+    let format = match arguments.get("format").and_then(Value::as_str) {
+        Some(s) => FormatArg::parse(s).map(FormatArg::to_input_format)?,
+        None => InputFormat::Auto,
     };
 
     match (content_present, messages_present) {
@@ -273,26 +409,27 @@ fn build_input(arguments: &Value) -> Result<(CompressionInput, bool), String> {
                 .as_str()
                 .ok_or("`content` must be a string")?;
             let bytes = text.as_bytes().to_vec();
-            let format = explicit_format
-                .filter(|f| *f != InputFormat::Auto)
-                .unwrap_or_else(|| crate::format::detect_format(&bytes, false));
             Ok((CompressionInput { format, bytes }, false))
         }
         (false, true) => {
+            if format == InputFormat::Json {
+                return Err("format `json` requires `content`, not `messages`".into());
+            }
             let messages = arguments["messages"]
                 .as_array()
                 .ok_or("`messages` must be an array")?;
             let bytes =
                 serde_json::to_vec(&json!({"messages": messages})).map_err(|e| e.to_string())?;
-            let format = explicit_format
-                .filter(|f| *f != InputFormat::Auto)
-                .unwrap_or_else(|| crate::format::detect_format(&bytes, false));
             Ok((CompressionInput { format, bytes }, true))
         }
     }
 }
 
-fn build_policy(arguments: &Value, is_inspect: bool) -> Result<CompressionPolicy, String> {
+fn build_policy(
+    arguments: &Value,
+    is_inspect: bool,
+    compression: &CompressionSettings,
+) -> Result<CompressionPolicy, String> {
     if arguments.get("store_originals").is_some() {
         return Err("store_originals was removed; use the typed pruning policy".to_string());
     }
@@ -300,12 +437,87 @@ fn build_policy(arguments: &Value, is_inspect: bool) -> Result<CompressionPolicy
         Some(s) => PresetArg::parse(s)?.to_core(),
         None => Preset::Balanced,
     };
+    let fidelity = arguments
+        .get("fidelity")
+        .map(|value| {
+            serde_json::from_value::<Fidelity>(value.clone()).map_err(|_| "invalid fidelity")
+        })
+        .transpose()?
+        .unwrap_or(if arguments.get("pruning").is_some() {
+            Fidelity::Reversible
+        } else {
+            Fidelity::Lossless
+        });
+    if fidelity == Fidelity::Lossy
+        || arguments
+            .get("allow_unrecoverable")
+            .is_some_and(|value| value.as_bool() != Some(false))
+    {
+        return Err("MCP cannot authorize unrecoverable compression".into());
+    }
+    let representation = arguments
+        .get("representation")
+        .map(|value| {
+            serde_json::from_value::<Representation>(value.clone())
+                .map_err(|_| "representation must be json or folded")
+        })
+        .transpose()?
+        .unwrap_or(compression.representation);
     let mut builder = CompressionPolicy::builder()
+        .fidelity(fidelity)
+        .representation(representation)
+        .thresholds(compression.thresholds)
+        .reserve_output_tokens(compression.reserve_output_tokens)
+        .role_policy(compression.role_policy)
+        .excluded_tools(compression.tool_policy.excluded_tools.clone())
+        .protect_reads(compression.tool_policy.protect_reads.unwrap_or(true))
+        .protect_recent_turns(compression.tool_policy.protect_recent_turns)
+        .tool_pruning(compression.tool_policy.pruning.clone())
+        .task_scope(compression.selection.task_scope)
+        .experimental(compression.selection.experimental)
         .preset(preset)
         .preview(is_inspect)
         .retrieval_max_store_bytes(env_u64("TOKENFOLD_RETRIEVAL_MAX_STORE_BYTES")?);
-    if let Some(t) = arguments.get("target_tokens").and_then(Value::as_u64) {
-        builder = builder.target_tokens(t as usize);
+    if let Some(ms) = compression.deadline_ms {
+        builder = builder.deadline_ms(ms);
+    }
+    for id in &compression.selection.enable {
+        builder = builder.enable(id.clone());
+    }
+    let ids_for = |name: &str| {
+        arguments
+            .get(name)
+            .map(|value| {
+                serde_json::from_value::<Vec<String>>(value.clone())
+                    .map_err(|_| format!("{name} must be an array of strings"))
+            })
+            .transpose()
+    };
+    if let Some(allow) = ids_for("compressors")? {
+        builder = builder
+            .restrict_compressors(&allow)
+            .map_err(|e| e.to_string())?;
+    }
+    for id in compression
+        .disabled
+        .iter()
+        .cloned()
+        .chain(ids_for("disable")?.into_iter().flatten())
+    {
+        builder = builder.disable(id);
+    }
+    let target = arguments
+        .get("target_tokens")
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|t| usize::try_from(t).ok())
+                .ok_or("target_tokens must be a positive integer")
+        })
+        .transpose()?
+        .or(compression.default_target);
+    if let Some(t) = target {
+        builder = builder.target_tokens(t);
     }
     if let Some(encoding) = arguments.get("encoding").and_then(Value::as_str) {
         builder = builder.encoding(match encoding {
@@ -314,61 +526,82 @@ fn build_policy(arguments: &Value, is_inspect: bool) -> Result<CompressionPolicy
             value => return Err(format!("unknown encoding: {value}")),
         });
     }
-    if let Some(pruning) = arguments.get("pruning") {
+    if let Some(value) = arguments.get("preserve_patterns") {
+        let patterns = serde_json::from_value::<Vec<String>>(value.clone())
+            .map_err(|_| "preserve_patterns must be an array of strings")?;
+        builder = builder
+            .preserve_patterns(&patterns)
+            .map_err(|error| error.to_string())?;
+    }
+    let default_pruning = json!({});
+    let pruning = arguments.get("pruning").or_else(|| {
+        (fidelity == Fidelity::Reversible
+            && (target.is_some()
+                || compression.default_keep_ratio.is_some()
+                || !compression.tool_policy.pruning.is_empty()))
+        .then_some(&default_pruning)
+    });
+    if let Some(pruning) = pruning {
+        if !pruning.is_object() {
+            return Err("pruning must be an object".into());
+        }
         // Store location and authorization belong to the host, not model-supplied arguments.
         let trusted_store = std::env::var_os("TOKENFOLD_RETRIEVAL_STORE_PATH")
             .map(PathBuf::from)
             .unwrap_or_else(tokenfold_core::retrieval_store::default_store_path);
-        if pruning
-            .get("retrieval_store")
-            .and_then(Value::as_str)
-            .is_some_and(|path| *path != trusted_store)
-        {
+        let string_field = |field: &str| {
+            pruning
+                .get(field)
+                .map(|value| {
+                    value
+                        .as_str()
+                        .ok_or_else(|| format!("{field} must be a string"))
+                })
+                .transpose()
+        };
+        if string_field("retrieval_store")?.is_some_and(|path| *path != trusted_store) {
             return Err("pruning retrieval_store must match the host-configured store".into());
         }
-        let namespace = pruning
-            .get("retrieval_namespace")
-            .and_then(Value::as_str)
-            .unwrap_or("default");
+        let namespace = string_field("retrieval_namespace")?.unwrap_or("default");
         let authorized = authorized_namespaces_from_env();
         if !authorized.is_empty() && !authorized.iter().any(|allowed| allowed == namespace) {
             return Err("pruning namespace is unauthorized".into());
         }
         let backend =
             std::env::var("TOKENFOLD_RETRIEVAL_BACKEND").unwrap_or_else(|_| "filesystem".into());
-        if backend != "filesystem" {
-            return Err("MCP pruning requires a persistent filesystem retrieval backend".into());
-        }
         let preserve_paths = pruning
             .get("preserve_paths")
-            .and_then(Value::as_array)
-            .map(|values| {
-                values
-                    .iter()
-                    .map(|value| {
-                        value
-                            .as_str()
-                            .map(str::to_owned)
-                            .ok_or("preserve_paths must contain only strings".to_string())
-                    })
-                    .collect::<Result<Vec<_>, _>>()
+            .map(|value| {
+                serde_json::from_value::<Vec<String>>(value.clone())
+                    .map_err(|_| "preserve_paths must be an array of strings")
             })
             .transpose()?
             .unwrap_or_default();
-        builder = builder.pruning(PruningPolicy {
-            keep_ratio: pruning.get("keep_ratio").and_then(Value::as_f64),
-            preserve_paths,
-            retrieval_store: Some(trusted_store),
-            retrieval_namespace: Some(namespace.to_owned()),
-        });
+        let keep_ratio = pruning
+            .get("keep_ratio")
+            .map(|value| value.as_f64().ok_or("keep_ratio must be a number"))
+            .transpose()?
+            .or(compression.default_keep_ratio)
+            .or_else(|| {
+                (target.is_none() && !compression.tool_policy.pruning.is_empty()).then_some(1.0)
+            });
+        let ttl = match compression.retrieval_ttl_flag {
+            Some(ttl) => Some(ttl),
+            None => env_u64("TOKENFOLD_RETRIEVAL_TTL_SECONDS")?,
+        };
+        builder = builder
+            .retrieval_backend(backend)
+            .retrieval_ttl_seconds(ttl)
+            .pruning(PruningPolicy {
+                keep_ratio,
+                preserve_paths,
+                retrieval_store: Some(trusted_store),
+                retrieval_namespace: Some(namespace.to_owned()),
+            });
     }
     builder.build().map_err(|e| e.to_string())
 }
 
-/// Opens the local retrieval store `tokenfold_retrieve` reads from. This file never
-/// parses `tokenfold.toml` (see the top-of-file doc comment), so — consistently with that
-/// existing scope cut — only the same-named environment overrides `tokenfold-cli::config`
-/// already documents are honored here, defaulting to the standard filesystem store.
 fn env_u64(name: &str) -> Result<Option<u64>, String> {
     std::env::var(name)
         .ok()
@@ -380,6 +613,8 @@ fn env_u64(name: &str) -> Result<Option<u64>, String> {
         .transpose()
 }
 
+/// Retrieval uses only the documented host environment and never a tool argument
+/// or project-discovered store setting.
 fn retrieval_store_from_env() -> Result<RetrievalStore, String> {
     let backend =
         std::env::var("TOKENFOLD_RETRIEVAL_BACKEND").unwrap_or_else(|_| "filesystem".to_string());
@@ -387,22 +622,23 @@ fn retrieval_store_from_env() -> Result<RetrievalStore, String> {
     RetrievalStore::open(&backend, "sha256", store_path).map_err(|e| e.to_string())
 }
 
-/// Tool-level failures (bad arguments, an unopenable store) are `isError: true` results, per the
-/// same convention as `call_compress`.
-fn call_retrieve(arguments: &Value) -> Value {
-    match run_retrieve(arguments) {
-        Ok(value) => tool_success(value),
-        Err(message) => tool_error(message),
-    }
-}
-
 /// Precedence when more than one of `hash`/`marker`/`report_ref` is given: `marker` (it carries
 /// its own namespace), then `hash` (looked up under the `"default"` namespace — the tool schema
 /// has no namespace field of its own), then `report_ref`.
-fn run_retrieve(arguments: &Value) -> Result<Value, String> {
-    if arguments.get("query").is_some() {
+fn run_retrieve(arguments: &Value, retrieval: &RetrievalActivity) -> Result<Value, String> {
+    if arguments.get("query").is_some()
+        && arguments.get("hash").is_none()
+        && arguments.get("marker").is_none()
+    {
         return run_evidence_search(arguments);
     }
+    let query = arguments
+        .get("query")
+        .map(|value| {
+            let query = value.as_str().ok_or("invalid retrieval query")?;
+            RetrievalQuery::new(query).map_err(|error| error.to_string())
+        })
+        .transpose()?;
     let marker = arguments.get("marker").and_then(Value::as_str);
     let hash_arg = arguments.get("hash").and_then(Value::as_str);
     let report_ref = arguments.get("report_ref").and_then(Value::as_str);
@@ -431,12 +667,16 @@ fn run_retrieve(arguments: &Value) -> Result<Value, String> {
         .unwrap_or_else(|| "default".to_string());
 
     let store = retrieval_store_from_env()?;
-    Ok(retrieve_outcome_to_value(store.retrieve_authorized(
-        &reference.hash,
-        &namespace,
-        &authorized_namespaces_from_env(),
-        max_restore_bytes_from_env()?,
-    )))
+    let outcome = store
+        .retrieve_with_metadata_authorized(
+            &reference.hash,
+            &namespace,
+            &authorized_namespaces_from_env(),
+            max_restore_bytes_from_env()?,
+        )
+        .filtered_by(query.as_ref());
+    retrieval.record_outcome(&outcome);
+    Ok(retrieve_outcome_to_value(outcome))
 }
 
 // Publication is a host decision. A model cannot enumerate arbitrary store contents or
@@ -559,12 +799,13 @@ fn max_restore_bytes_from_env() -> Result<Option<usize>, String> {
 
 /// `source` is honestly always `"local_mcp"`: this tool only ever reads the local retrieval
 /// store, never a proxy-side one.
-fn retrieve_outcome_to_value(outcome: RetrievalOutcome) -> Value {
+fn retrieve_outcome_to_value(outcome: RetrievalOutcome<RetrievedOriginal>) -> Value {
     match outcome {
-        RetrievalOutcome::Found(bytes) => json!({
+        RetrievalOutcome::Found(entry) => json!({
             "status": "found",
             "source": "local_mcp",
-            "content": String::from_utf8_lossy(&bytes).into_owned(),
+            "content": String::from_utf8_lossy(&entry.bytes).into_owned(),
+            "strategies": entry.strategies,
         }),
         RetrievalOutcome::Missing => json!({"status": "missing", "source": "local_mcp"}),
         RetrievalOutcome::Expired => json!({"status": "expired", "source": "local_mcp"}),
@@ -582,17 +823,14 @@ fn retrieve_outcome_to_value(outcome: RetrievalOutcome) -> Value {
     }
 }
 
-fn call_stats(arguments: &Value) -> Value {
-    match run_stats(arguments) {
-        Ok(value) => tool_success(value),
-        Err(message) => tool_error(message),
-    }
-}
-
 /// Aggregates the local ledger (no ad-hoc report-glob support here — the tool schema is
 /// just `{ scope?, window? }`) through the one shared `tokenfold_core::stats::aggregate` path.
 /// Never touches raw payload bytes: `StatsSummary` structurally carries none.
-fn run_stats(arguments: &Value) -> Result<Value, String> {
+fn run_stats(
+    arguments: &Value,
+    analytics: &AnalyticsSettings,
+    retrieval: &RetrievalActivity,
+) -> Result<Value, String> {
     let scope = match arguments.get("scope").and_then(Value::as_str) {
         Some(s @ ("session" | "project" | "user")) => s.to_string(),
         Some(other) => {
@@ -604,12 +842,10 @@ fn run_stats(arguments: &Value) -> Result<Value, String> {
     };
     let window = arguments.get("window").and_then(Value::as_str);
 
-    let ledger_path = std::env::var_os("TOKENFOLD_ANALYTICS_LEDGER_DB")
-        .map(PathBuf::from)
-        .unwrap_or_else(LedgerStore::default_path);
-    let all = LedgerStore::new(ledger_path)
-        .read_all()
-        .map_err(|e| e.to_string())?;
+    let all = match analytics.store() {
+        Some(store) => store.read_all().map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
 
     let records = match window {
         Some(w) => {
@@ -620,6 +856,9 @@ fn run_stats(arguments: &Value) -> Result<Value, String> {
     };
 
     let mut summary = stats::aggregate(&records);
+    if arguments.get("scope").is_none() && window.is_none() {
+        summary.retrieval = retrieval.with_markers(summary.retrieval.markers);
+    }
     summary.scope = scope;
     summary.window = window.unwrap_or("all").to_string();
     serde_json::to_value(&summary).map_err(|e| e.to_string())

@@ -1,24 +1,93 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::codec::OutputEncoding;
 use crate::errors::TokenFoldError;
 use crate::input::{CompressionInput, InputFormat};
+use crate::retrieval_store::RetrievalStore;
 use crate::token_estimator::TokenEstimator;
 
 /// Placeholder floor for `retrieval_ttl_seconds` whenever `lossy` is set — see
 /// `CompressionPolicyBuilder::build`'s lossy validation. The exact retention policy is still an
 /// open owner decision, not yet confirmed; this value only needs to be "clearly more than
 /// instant," not final.
-const MIN_LOSSY_TTL_SECONDS: u64 = 86_400;
+pub const MIN_LOSSY_TTL_SECONDS: u64 = 86_400;
+
+/// Policy for the provider unit adapter. Role opt-ins never authorize changes to assistant text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct RolePolicy {
+    pub compress_user_messages: bool,
+    pub compress_system: bool,
+    /// Optional rewrites may not alter the first N provider items, even in lossless mode.
+    pub frozen_prefix_messages: usize,
+}
+
+/// Optional size gates. Zero leaves that gate disabled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct SizeThresholds {
+    pub min_unit_tokens: usize,
+    pub min_lossy_tokens: usize,
+    pub min_items: usize,
+    pub shell_lossy_min_chars: usize,
+}
+
+impl SizeThresholds {
+    pub fn shell_size_allowed(self, bytes: &[u8]) -> bool {
+        self.shell_lossy_min_chars == 0
+            || String::from_utf8_lossy(bytes)
+                .chars()
+                .take(self.shell_lossy_min_chars)
+                .count()
+                == self.shell_lossy_min_chars
+    }
+}
+
+#[derive(Clone)]
+struct SharedRetrievalStore(Arc<RetrievalStore>);
+
+impl std::fmt::Debug for SharedRetrievalStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedRetrievalStore")
+    }
+}
+
+impl PartialEq for SharedRetrievalStore {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 
 // NOT Eq: `lossy_ratio` holds an f64 (same precedent as `CompressionOutput`/`CompressionReport`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompressionPolicy {
     pub target_tokens: Option<usize>,
+    /// Time budget for optional compression stages, in milliseconds.
+    pub deadline_ms: Option<u64>,
+    pub thresholds: SizeThresholds,
+    pub role_policy: RolePolicy,
+    /// Additional tool results that must stay inline; defaults are always enforced by the adapter.
+    pub excluded_tools: BTreeSet<String>,
+    /// Keep recognized file reads protected from pruning unless the call identifies a data file.
+    pub protect_reads: bool,
+    /// Number of most recent user-led turns to keep free of information-removing edits.
+    pub protect_recent_turns: usize,
+    pub tool_pruning: BTreeMap<String, ToolPruningLimits>,
+    pub(crate) pruning_max_items: Option<usize>,
     pub reserve_output_tokens: usize,
     pub preset: Preset,
     pub task_scope: TaskScope,
     pub encoding: OutputEncoding,
+    /// Explicit representation for 0.7 entrypoints. Archived low-level callers can still
+    /// select their legacy compressor matrix by leaving this unset.
+    pub representation: Option<Representation>,
+    /// A 0.7 permission boundary. Unset only for legacy low-level callers.
+    pub fidelity: Option<Fidelity>,
+    allow_unrecoverable: bool,
+    /// Do not publish evidence until the exact target is met; callers must gate the payload too.
+    pub require_target: bool,
     pub pruning: Option<PruningPolicy>,
     pub preserve_latest_user_message: bool,
     pub disabled: Vec<String>,
@@ -50,6 +119,7 @@ pub struct CompressionPolicy {
     /// Filesystem backend root override. `None` means
     /// `retrieval_store::default_store_path()`.
     pub retrieval_store_path: Option<PathBuf>,
+    retrieval_store_handle: Option<SharedRetrievalStore>,
     /// Opt-in lossy JSON array-item selection: array items are dropped and replaced by a
     /// recoverable `$tf_ref` marker. `None` (the default) means the lossless pipeline is
     /// untouched — this field is set only by an explicit CLI flag, never derived from
@@ -70,6 +140,10 @@ pub struct CompressionPolicy {
     /// Dot-separated paths (see `transforms::json_prune::LossyOptions::preserve_paths`) whose
     /// arrays must never be pruned. Ignored when `lossy` is `None`.
     pub lossy_preserve: Vec<String>,
+    pub(crate) pruning_query: Option<crate::relevance::PruningQuery>,
+    provider_prose_query: Option<crate::relevance::PruningQuery>,
+    pub(crate) preserve_patterns: Option<crate::transforms::json_prune::PreservePatterns>,
+    pub(crate) sdk_model: Option<&'static crate::models::ModelSpec>,
     /// True for a side-effect-free preview (`tokenfold inspect` / `compress --dry-run`): the
     /// projected output/savings are computed exactly as a real run would, but
     /// `pipeline::maybe_store_originals`/`apply_lossy_reduction` must not perform any real
@@ -84,11 +158,64 @@ pub struct CompressionPolicy {
     pub(crate) preview: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Preset {
     Conservative,
     Balanced,
     Aggressive,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Representation {
+    #[default]
+    Json,
+    Folded,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fidelity {
+    #[default]
+    Lossless,
+    Reversible,
+    Lossy,
+}
+
+impl std::fmt::Display for Fidelity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Lossless => "lossless",
+            Self::Reversible => "reversible",
+            Self::Lossy => "lossy",
+        })
+    }
+}
+
+impl std::str::FromStr for Fidelity {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "lossless" => Ok(Self::Lossless),
+            "reversible" => Ok(Self::Reversible),
+            "lossy" => Ok(Self::Lossy),
+            _ => Err("fidelity must be lossless, reversible, or lossy"),
+        }
+    }
+}
+
+impl std::str::FromStr for Representation {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "json" => Ok(Self::Json),
+            "folded" => Ok(Self::Folded),
+            _ => Err("representation must be json or folded"),
+        }
+    }
 }
 
 /// Selection backend for opt-in lossy JSON pruning. `Heuristic` is the only Phase 1
@@ -108,6 +235,32 @@ pub struct PruningPolicy {
     pub retrieval_namespace: Option<String>,
 }
 
+/// Optional limits for a single matched provider tool result, not extra pruning permission.
+#[derive(Debug, Default, Clone, Copy, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ToolPruningLimits {
+    pub max_items: Option<usize>,
+    pub keep_ratio: Option<f64>,
+}
+
+impl ToolPruningLimits {
+    pub(crate) fn validate(self) -> Result<(), TokenFoldError> {
+        if self
+            .max_items
+            .is_some_and(|n| n == 0 || n as u64 > crate::fit::MAX_SAFE_INTEGER)
+            || self
+                .keep_ratio
+                .is_some_and(|ratio| !(0.0 < ratio && ratio <= 1.0))
+        {
+            return Err(TokenFoldError::ConfigError(
+                "tool max_items must be a positive safe integer and keep_ratio must be in (0, 1]"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskScope {
     All,
@@ -122,12 +275,182 @@ pub enum TaskScope {
 }
 
 impl CompressionPolicy {
+    /// Derive a preview policy for a matched tool, after the adapter has checked protections.
+    #[doc(hidden)]
+    pub fn for_tool_pruning(&self, name: &str, cap: Option<usize>) -> Option<Self> {
+        let limits = self.tool_pruning.get(name)?;
+        self.pruning.as_ref()?;
+        let mut scoped = self.clone();
+        if let Some(ratio) = limits.keep_ratio {
+            scoped.pruning.as_mut()?.keep_ratio = Some(ratio);
+            scoped.lossy_ratio = ratio;
+        }
+        scoped.pruning_max_items = cap.or(limits.max_items);
+        Some(scoped)
+    }
+
+    #[doc(hidden)]
+    pub fn sdk_model(&self) -> Option<&'static crate::models::ModelSpec> {
+        self.sdk_model
+    }
+
+    /// Optional C43 guard: only an explicitly supplied, authorized store handle may be probed.
+    pub fn original_rewrite_guard(
+        &self,
+        bytes: &[u8],
+        expired: impl FnMut() -> bool,
+    ) -> Option<&'static str> {
+        let store = self.retrieval_store_handle.as_ref()?;
+        match store
+            .0
+            .contains_live_original(&self.retrieval_namespace, bytes, expired)
+        {
+            Some(true) => Some("stored_original"),
+            Some(false) => None,
+            None => Some("retrieval_probe_unavailable"),
+        }
+    }
+
+    pub(crate) fn open_retrieval_store(&self) -> Result<Arc<RetrievalStore>, TokenFoldError> {
+        if let Some(store) = &self.retrieval_store_handle {
+            return Ok(Arc::clone(&store.0));
+        }
+        RetrievalStore::open(
+            &self.retrieval_backend,
+            "sha256",
+            self.retrieval_store_path.clone(),
+        )
+        .map(Arc::new)
+    }
+
     pub fn retrieval_max_store_bytes(&self) -> Option<u64> {
         self.retrieval_max_store_bytes
     }
 
+    /// Whether compression may compute a candidate but must not publish state.
+    pub fn is_preview(&self) -> bool {
+        self.preview
+    }
+
     pub fn builder() -> CompressionPolicyBuilder {
         CompressionPolicyBuilder::default()
+    }
+
+    pub(crate) fn pruning_enabled(&self) -> bool {
+        self.lossy.is_some()
+            && !self
+                .disabled
+                .iter()
+                .any(|id| id == crate::transforms::json_prune::TRANSFORM_ID)
+    }
+
+    pub(crate) fn text_selection_enabled(&self) -> bool {
+        self.query_text_enabled(crate::transforms::text_select::TRANSFORM_ID)
+    }
+
+    pub(crate) fn record_selection_enabled(&self) -> bool {
+        self.query_text_enabled(crate::transforms::record_select::TRANSFORM_ID)
+    }
+
+    pub(crate) fn search_selection_enabled(&self) -> bool {
+        self.query_text_enabled(crate::transforms::search::SELECT_ID)
+    }
+
+    #[doc(hidden)]
+    pub fn log_selection_enabled(&self) -> bool {
+        self.reversible_selection_enabled(crate::transforms::log_select::TRANSFORM_ID)
+    }
+
+    #[doc(hidden)]
+    pub fn terminal_cleanup_enabled(&self) -> bool {
+        let id = crate::transforms::terminal::ID;
+        self.enable.iter().any(|value| value == id)
+            && !self.disabled.iter().any(|value| value == id)
+    }
+
+    #[doc(hidden)]
+    pub fn terminal_elision_enabled(&self) -> bool {
+        self.terminal_cleanup_enabled()
+            && self.reversible_selection_enabled(crate::transforms::terminal::ID)
+    }
+
+    #[doc(hidden)]
+    pub fn mixed_sections_enabled(&self) -> bool {
+        let id = crate::transforms::mixed::ID;
+        self.enable.iter().any(|value| value == id)
+            && !self.disabled.iter().any(|value| value == id)
+    }
+
+    #[doc(hidden)]
+    pub fn mixed_selection_enabled(&self) -> bool {
+        self.mixed_sections_enabled()
+            && self.reversible_selection_enabled(crate::transforms::mixed::ID)
+    }
+
+    #[doc(hidden)]
+    pub fn diff_selection_enabled(&self) -> bool {
+        self.reversible_selection_enabled(crate::transforms::diff::SELECT_ID)
+    }
+
+    fn reversible_selection_enabled(&self, transform: &str) -> bool {
+        self.fidelity == Some(Fidelity::Reversible)
+            && self.pruning.is_some()
+            && !self.disabled.iter().any(|id| id == transform)
+    }
+
+    fn query_text_enabled(&self, transform: &str) -> bool {
+        self.fidelity == Some(Fidelity::Reversible)
+            && self.prose_query().is_some()
+            && !self.disabled.iter().any(|id| id == transform)
+    }
+
+    pub(crate) fn prose_query(&self) -> Option<&crate::relevance::PruningQuery> {
+        self.provider_prose_query
+            .as_ref()
+            .or(self.pruning_query.as_ref())
+    }
+
+    pub(crate) fn large_string_offload_enabled(&self) -> bool {
+        self.fidelity == Some(Fidelity::Reversible)
+            && self.pruning.is_some()
+            && self.lossy_ratio < 1.0
+            && !self
+                .disabled
+                .iter()
+                .any(|id| id == crate::transforms::json_string_offload::TRANSFORM_ID)
+    }
+
+    pub(crate) fn numeric_summary_enabled(&self) -> bool {
+        let id = crate::transforms::json_numeric_summary::ID;
+        self.enable.iter().any(|value| value == id)
+            && self.reversible_selection_enabled(id)
+            && self
+                .retrieval_store_handle
+                .as_ref()
+                .map_or(self.retrieval_backend == "filesystem", |store| {
+                    matches!(store.0.as_ref(), RetrievalStore::Filesystem { .. })
+                })
+    }
+
+    #[doc(hidden)]
+    pub fn cross_turn_dedup_enabled(&self) -> bool {
+        let id = crate::modes::CROSS_TURN_DEDUP_ID;
+        self.encoding == OutputEncoding::Json
+            && self.enable.iter().any(|value| value == id)
+            && !self.disabled.iter().any(|value| value == id)
+    }
+
+    /// Scope the latest user query to provider text results without changing JSON row ranking.
+    #[doc(hidden)]
+    pub fn for_prose_query(&self, query: &str) -> Option<Self> {
+        let mut scoped = self.clone();
+        scoped.provider_prose_query = Some(crate::relevance::PruningQuery::new(query)?);
+        (scoped.text_selection_enabled()
+            || scoped.record_selection_enabled()
+            || scoped.search_selection_enabled()
+            || scoped.log_selection_enabled()
+            || scoped.mixed_selection_enabled())
+        .then_some(scoped)
     }
 
     /// Re-checks the same invariants `CompressionPolicyBuilder::build` enforces, against the
@@ -137,6 +460,46 @@ impl CompressionPolicy {
     /// policy it receives so a hand-built policy can't silently skip the same fail-closed
     /// guarantees a builder-built one gets for free.
     pub fn validate(&self) -> Result<(), TokenFoldError> {
+        for limits in self.tool_pruning.values() {
+            limits.validate()?;
+        }
+        if self.require_target && self.target_tokens.is_none() {
+            return Err(TokenFoldError::ConfigError(
+                "a required target must specify target_tokens".into(),
+            ));
+        }
+        match (self.fidelity, self.allow_unrecoverable) {
+            (Some(Fidelity::Lossy), false) => {
+                return Err(TokenFoldError::ConfigError(
+                    "lossy fidelity requires explicit --allow-unrecoverable".into(),
+                ));
+            }
+            (Some(Fidelity::Lossy), true) | (_, false) => {}
+            (_, true) => {
+                return Err(TokenFoldError::ConfigError(
+                    "--allow-unrecoverable requires lossy fidelity".into(),
+                ));
+            }
+        }
+        if self.fidelity == Some(Fidelity::Lossless)
+            && (self.pruning.is_some() || self.lossy.is_some())
+        {
+            return Err(TokenFoldError::ConfigError(
+                "lossless fidelity cannot prune data".into(),
+            ));
+        }
+        if self.representation == Some(Representation::Folded)
+            && self.encoding == OutputEncoding::Toon
+        {
+            return Err(TokenFoldError::ConfigError(
+                "folded representation cannot be combined with TOON encoding".into(),
+            ));
+        }
+        if self.pruning_enabled() && self.encoding == OutputEncoding::Toon {
+            return Err(TokenFoldError::ConfigError(
+                "pruning cannot be combined with TOON encoding".into(),
+            ));
+        }
         if let Some(pruning) = &self.pruning {
             if pruning.keep_ratio.is_none() && self.target_tokens.is_none() {
                 return Err(TokenFoldError::ConfigError(
@@ -152,10 +515,11 @@ impl CompressionPolicy {
                 ));
             }
         }
-        if self.disabled.iter().any(|id| id == "secret_redaction") {
-            return Err(TokenFoldError::ConfigError(
-                "secret_redaction cannot be disabled via CompressionPolicy.disabled".to_string(),
-            ));
+        for id in &self.disabled {
+            crate::modes::validate_compressor_id(id, true).map_err(TokenFoldError::ConfigError)?;
+        }
+        for id in &self.enable {
+            crate::modes::validate_compressor_id(id, false).map_err(TokenFoldError::ConfigError)?;
         }
         if !(0.0..=1.0).contains(&self.lossy_ratio) {
             return Err(TokenFoldError::ConfigError(format!(
@@ -163,15 +527,32 @@ impl CompressionPolicy {
                 self.lossy_ratio
             )));
         }
-        if self.lossy.is_some() {
+        let durable_operation = if self.pruning_enabled() && self.fidelity != Some(Fidelity::Lossy)
+        {
+            Some("lossy pruning")
+        } else if self.numeric_summary_enabled() {
+            Some("numeric summaries")
+        } else {
+            None
+        };
+        if let Some(operation) = durable_operation {
             // Design doc §4/§8: "must refuse to run when retrieval_backend == Memory or the TTL
             // is below a floor" -- a lossy run with no durable receipt is real data loss, not
             // "lossy but recoverable".
-            if self.retrieval_backend != "filesystem" {
+            let backend = match self
+                .retrieval_store_handle
+                .as_ref()
+                .map(|store| store.0.as_ref())
+            {
+                Some(RetrievalStore::Memory(_)) => "memory",
+                Some(RetrievalStore::Filesystem { .. }) => "filesystem",
+                None => &self.retrieval_backend,
+            };
+            if backend != "filesystem" {
                 return Err(TokenFoldError::ConfigError(format!(
-                    "lossy pruning requires a durable retrieval backend (\"filesystem\"); \
+                    "{operation} requires a durable retrieval backend (\"filesystem\"); \
                      {:?} would make dropped items unrecoverable",
-                    self.retrieval_backend
+                    backend
                 )));
             }
             let effective_ttl = self
@@ -179,7 +560,7 @@ impl CompressionPolicy {
                 .unwrap_or(crate::retrieval_store::DEFAULT_TTL_SECONDS);
             if effective_ttl < MIN_LOSSY_TTL_SECONDS {
                 return Err(TokenFoldError::ConfigError(format!(
-                    "lossy pruning requires retrieval_ttl_seconds >= {MIN_LOSSY_TTL_SECONDS} \
+                    "{operation} requires retrieval_ttl_seconds >= {MIN_LOSSY_TTL_SECONDS} \
                      (got {effective_ttl}); a near-immediate expiry has no real recoverability"
                 )));
             }
@@ -191,10 +572,21 @@ impl CompressionPolicy {
 #[derive(Debug, Clone, Default)]
 pub struct CompressionPolicyBuilder {
     target_tokens: Option<usize>,
+    deadline_ms: Option<u64>,
+    thresholds: SizeThresholds,
+    role_policy: RolePolicy,
+    excluded_tools: BTreeSet<String>,
+    protect_reads: Option<bool>,
+    protect_recent_turns: usize,
+    tool_pruning: BTreeMap<String, ToolPruningLimits>,
     reserve_output_tokens: Option<usize>,
     preset: Option<Preset>,
     task_scope: Option<TaskScope>,
     encoding: Option<OutputEncoding>,
+    representation: Option<Representation>,
+    fidelity: Option<Fidelity>,
+    allow_unrecoverable: bool,
+    require_target: bool,
     pruning: Option<PruningPolicy>,
     preserve_latest_user_message: Option<bool>,
     disabled: Vec<String>,
@@ -206,15 +598,63 @@ pub struct CompressionPolicyBuilder {
     retrieval_max_store_bytes: Option<u64>,
     retrieval_backend: Option<String>,
     retrieval_store_path: Option<PathBuf>,
+    retrieval_store_handle: Option<SharedRetrievalStore>,
     lossy: Option<LossyPath>,
     lossy_ratio: Option<f64>,
     lossy_preserve: Vec<String>,
+    preserve_patterns: Option<crate::transforms::json_prune::PreservePatterns>,
     preview: bool,
 }
 
 impl CompressionPolicyBuilder {
+    /// Host-owned shared store, taking precedence over the backend name and path.
+    pub fn retrieval_store_handle(mut self, store: Arc<RetrievalStore>) -> Self {
+        self.retrieval_store_handle = Some(SharedRetrievalStore(store));
+        self
+    }
+
     pub fn target_tokens(mut self, target_tokens: usize) -> Self {
         self.target_tokens = Some(target_tokens);
+        self
+    }
+
+    pub fn require_target(mut self, required: bool) -> Self {
+        self.require_target = required;
+        self
+    }
+
+    pub fn deadline_ms(mut self, deadline_ms: u64) -> Self {
+        self.deadline_ms = Some(deadline_ms);
+        self
+    }
+
+    pub fn thresholds(mut self, thresholds: SizeThresholds) -> Self {
+        self.thresholds = thresholds;
+        self
+    }
+
+    pub fn role_policy(mut self, role_policy: RolePolicy) -> Self {
+        self.role_policy = role_policy;
+        self
+    }
+
+    pub fn excluded_tools(mut self, excluded_tools: BTreeSet<String>) -> Self {
+        self.excluded_tools = excluded_tools;
+        self
+    }
+
+    pub fn protect_reads(mut self, protect_reads: bool) -> Self {
+        self.protect_reads = Some(protect_reads);
+        self
+    }
+
+    pub fn protect_recent_turns(mut self, turns: usize) -> Self {
+        self.protect_recent_turns = turns;
+        self
+    }
+    pub fn tool_pruning(mut self, mut limits: BTreeMap<String, ToolPruningLimits>) -> Self {
+        limits.retain(|_, rule| *rule != ToolPruningLimits::default());
+        self.tool_pruning = limits;
         self
     }
 
@@ -238,6 +678,22 @@ impl CompressionPolicyBuilder {
         self
     }
 
+    pub fn representation(mut self, representation: Representation) -> Self {
+        self.representation = Some(representation);
+        self
+    }
+
+    pub fn fidelity(mut self, fidelity: Fidelity) -> Self {
+        self.fidelity = Some(fidelity);
+        self
+    }
+
+    /// This must be set only from trusted operator intent, not from client data or a preset.
+    pub fn allow_unrecoverable(mut self, allow: bool) -> Self {
+        self.allow_unrecoverable = allow;
+        self
+    }
+
     pub fn pruning(mut self, pruning: PruningPolicy) -> Self {
         self.lossy = Some(LossyPath::Heuristic);
         self.lossy_ratio = Some(pruning.keep_ratio.unwrap_or(0.0));
@@ -252,6 +708,13 @@ impl CompressionPolicyBuilder {
         self
     }
 
+    /// Protect rows matching any bounded pattern. This does not authorize pruning.
+    pub fn preserve_patterns(mut self, patterns: &[String]) -> Result<Self, TokenFoldError> {
+        self.preserve_patterns =
+            crate::transforms::json_prune::PreservePatterns::compile(patterns)?;
+        Ok(self)
+    }
+
     pub fn preserve_latest_user_message(mut self, preserve: bool) -> Self {
         self.preserve_latest_user_message = Some(preserve);
         self
@@ -260,6 +723,36 @@ impl CompressionPolicyBuilder {
     pub fn disable(mut self, transform_id: impl Into<String>) -> Self {
         self.disabled.push(transform_id.into());
         self
+    }
+
+    /// Narrows optional transforms, without enabling any transform that the
+    /// preset or safety gates would otherwise exclude. Repeated calls intersect.
+    pub fn restrict_compressors(mut self, allowed: &[String]) -> Result<Self, TokenFoldError> {
+        for id in allowed {
+            crate::modes::validate_compressor_id(id, false).map_err(TokenFoldError::ConfigError)?;
+        }
+        let ids = crate::modes::ALL_ENTRIES
+            .iter()
+            .map(|entry| entry.transform_id.as_str())
+            .chain([
+                crate::transforms::json_prune::TRANSFORM_ID,
+                crate::transforms::json_string_offload::TRANSFORM_ID,
+                crate::transforms::json_numeric_summary::ID,
+                crate::modes::CROSS_TURN_DEDUP_ID,
+                crate::transforms::text_select::TRANSFORM_ID,
+                crate::transforms::record_select::TRANSFORM_ID,
+                crate::transforms::search::SELECT_ID,
+                crate::transforms::log_select::TRANSFORM_ID,
+                crate::transforms::diff::SELECT_ID,
+            ]);
+        for id in ids {
+            if !allowed.iter().any(|value| value == id)
+                && !self.disabled.iter().any(|value| value == id)
+            {
+                self.disabled.push(id.to_string());
+            }
+        }
+        Ok(self)
     }
 
     pub fn experimental(mut self, experimental: bool) -> Self {
@@ -329,11 +822,23 @@ impl CompressionPolicyBuilder {
 
     pub fn build(self) -> Result<CompressionPolicy, TokenFoldError> {
         let policy = CompressionPolicy {
+            deadline_ms: self.deadline_ms,
+            thresholds: self.thresholds,
+            role_policy: self.role_policy,
+            excluded_tools: self.excluded_tools,
+            protect_reads: self.protect_reads.unwrap_or(true),
+            protect_recent_turns: self.protect_recent_turns,
+            tool_pruning: self.tool_pruning,
+            pruning_max_items: None,
             target_tokens: self.target_tokens,
             reserve_output_tokens: self.reserve_output_tokens.unwrap_or(0),
             preset: self.preset.unwrap_or(Preset::Balanced),
             task_scope: self.task_scope.unwrap_or(TaskScope::All),
             encoding: self.encoding.unwrap_or_default(),
+            representation: self.representation,
+            fidelity: self.fidelity,
+            allow_unrecoverable: self.allow_unrecoverable,
+            require_target: self.require_target,
             pruning: self.pruning,
             preserve_latest_user_message: self.preserve_latest_user_message.unwrap_or(true),
             disabled: self.disabled,
@@ -349,9 +854,14 @@ impl CompressionPolicyBuilder {
                 .retrieval_backend
                 .unwrap_or_else(|| "filesystem".to_string()),
             retrieval_store_path: self.retrieval_store_path,
+            retrieval_store_handle: self.retrieval_store_handle,
             lossy: self.lossy,
             lossy_ratio: self.lossy_ratio.unwrap_or(0.3),
             lossy_preserve: self.lossy_preserve,
+            pruning_query: None,
+            provider_prose_query: None,
+            preserve_patterns: self.preserve_patterns,
+            sdk_model: None,
             preview: self.preview,
         };
         policy.validate()?;
@@ -359,12 +869,15 @@ impl CompressionPolicyBuilder {
     }
 }
 
-/// tokens(protected + structurally-required content). Used to detect `Status::UnreachableTarget`.
+/// Estimate the protected token floor on the given input, before any mandatory redaction.
 pub fn protected_floor(
     input: &CompressionInput,
     policy: &CompressionPolicy,
     estimator: &dyn TokenEstimator,
 ) -> usize {
+    if crate::router::is_git_status_input(input) {
+        return estimator.count_bytes(&input.bytes);
+    }
     estimator.count_bytes(&protected_segments(input, policy).concat())
 }
 
@@ -374,12 +887,35 @@ pub fn protected_floor(
 /// check each one independently — concatenated messages are rarely contiguous in the
 /// original document, so a single substring check across the whole blob would be meaningless.
 pub fn protected_segments(input: &CompressionInput, policy: &CompressionPolicy) -> Vec<Vec<u8>> {
-    match input.format {
-        InputFormat::OpenAiJson => extract_openai_protected(&input.bytes, policy),
-        InputFormat::AnthropicJson => extract_anthropic_protected(&input.bytes, policy),
-        InputFormat::GitDiff => extract_diff_protected(&input.bytes),
-        // ponytail: no transform touches plain text/command output structure yet beyond
-        // log/diff compaction (task-scope gated), so nothing is unconditionally protected.
+    protected_segments_for_format(
+        &input.bytes,
+        crate::router::resolve_format(input.format, &input.bytes, InputFormat::PlainText),
+        policy,
+    )
+}
+
+pub(crate) fn protected_segments_for_format(
+    bytes: &[u8],
+    format: InputFormat,
+    policy: &CompressionPolicy,
+) -> Vec<Vec<u8>> {
+    protected_segments_for_provider(bytes, format, policy, false)
+}
+
+pub(crate) fn protected_segments_for_provider(
+    bytes: &[u8],
+    format: InputFormat,
+    policy: &CompressionPolicy,
+    unit_splicing: bool,
+) -> Vec<Vec<u8>> {
+    let protect_system = !unit_splicing || !policy.role_policy.compress_system;
+    match format {
+        InputFormat::OpenAiJson => extract_openai_protected(bytes, policy, protect_system),
+        InputFormat::AnthropicJson => {
+            extract_anthropic_protected(bytes, policy, protect_system, unit_splicing)
+        }
+        InputFormat::GitDiff => extract_diff_protected(bytes),
+        // Git status bypasses the transform loop, so it needs no per-segment check.
         // Generic Json has no "protected" sub-segment either — json_field_fold's own
         // round-trip safety gate is what guarantees its data is preserved.
         InputFormat::PlainText
@@ -389,7 +925,11 @@ pub fn protected_segments(input: &CompressionInput, policy: &CompressionPolicy) 
     }
 }
 
-fn extract_openai_protected(bytes: &[u8], policy: &CompressionPolicy) -> Vec<Vec<u8>> {
+fn extract_openai_protected(
+    bytes: &[u8],
+    policy: &CompressionPolicy,
+    protect_system: bool,
+) -> Vec<Vec<u8>> {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
         return Vec::new();
     };
@@ -399,7 +939,8 @@ fn extract_openai_protected(bytes: &[u8], policy: &CompressionPolicy) -> Vec<Vec
 
     let mut segments = Vec::new();
     for message in messages {
-        if message.get("role").and_then(|r| r.as_str()) == Some("system")
+        if protect_system
+            && message.get("role").and_then(|r| r.as_str()) == Some("system")
             && let Some(bytes) = message_content_bytes(message)
         {
             segments.push(bytes);
@@ -417,7 +958,12 @@ fn extract_openai_protected(bytes: &[u8], policy: &CompressionPolicy) -> Vec<Vec
     segments
 }
 
-fn extract_anthropic_protected(bytes: &[u8], policy: &CompressionPolicy) -> Vec<Vec<u8>> {
+fn extract_anthropic_protected(
+    bytes: &[u8],
+    policy: &CompressionPolicy,
+    protect_system: bool,
+    unit_splicing: bool,
+) -> Vec<Vec<u8>> {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
         return Vec::new();
     };
@@ -427,7 +973,7 @@ fn extract_anthropic_protected(bytes: &[u8], policy: &CompressionPolicy) -> Vec<
     // blocks (`[{"type":"text","text":"..."}, ...]`) -- the structured shape used to fall
     // through `.as_str()` as `None` and get zero protection. Mirrors `message_content_bytes`'s
     // existing string-or-structured handling for message `content`.
-    match value.get("system") {
+    match value.get("system").filter(|_| protect_system) {
         Some(serde_json::Value::String(text)) => segments.push(text.as_bytes().to_vec()),
         Some(structured @ serde_json::Value::Array(_)) => {
             if let Ok(bytes) = serde_json::to_vec(structured) {
@@ -437,19 +983,37 @@ fn extract_anthropic_protected(bytes: &[u8], policy: &CompressionPolicy) -> Vec<
         _ => {}
     }
     if policy.preserve_latest_user_message
-        && let Some(last_user) =
-            value
-                .get("messages")
-                .and_then(|m| m.as_array())
-                .and_then(|messages| {
-                    messages
-                        .iter()
-                        .rev()
-                        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
-                })
-        && let Some(bytes) = message_content_bytes(last_user)
+        && let Some(messages) = value["messages"].as_array()
     {
-        segments.push(bytes);
+        for message in messages
+            .iter()
+            .rev()
+            .filter(|message| message["role"] == "user")
+        {
+            if !unit_splicing {
+                segments.extend(message_content_bytes(message));
+                break;
+            }
+            // A tool-result-only turn is not a user instruction. A mixed turn protects
+            // its ordinary text, not the independently authorized tool-result spans.
+            if let Some(text) = message["content"].as_str() {
+                segments.push(text.as_bytes().to_vec());
+                break;
+            }
+            if let Some(parts) = message["content"].as_array() {
+                let before = segments.len();
+                segments.extend(
+                    parts
+                        .iter()
+                        .filter(|part| part["type"] == "text")
+                        .filter_map(|part| part["text"].as_str())
+                        .map(|text| text.as_bytes().to_vec()),
+                );
+                if segments.len() != before {
+                    break;
+                }
+            }
+        }
     }
     segments
 }
@@ -678,6 +1242,24 @@ mod tests {
         assert_eq!(policy.lossy, Some(LossyPath::Heuristic));
         assert_eq!(policy.lossy_ratio, 0.5);
         assert_eq!(policy.lossy_preserve, vec!["items", "data.results"]);
+    }
+
+    #[test]
+    fn reversible_pruning_checks_the_shared_stores_actual_backend() {
+        let result = CompressionPolicy::builder()
+            .fidelity(Fidelity::Reversible)
+            .retrieval_backend("filesystem")
+            .retrieval_store_handle(Arc::new(RetrievalStore::memory()))
+            .pruning(PruningPolicy {
+                keep_ratio: Some(0.5),
+                preserve_paths: Vec::new(),
+                retrieval_store: None,
+                retrieval_namespace: None,
+            })
+            .build();
+        assert!(
+            matches!(result, Err(TokenFoldError::ConfigError(message)) if message.contains("durable retrieval"))
+        );
     }
 
     #[test]

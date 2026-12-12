@@ -3,7 +3,9 @@
 Deterministic pure-Rust BM25 retrieval over caller-published evidence. No embedding model,
 vector database or network client is required.
 
-`Bm25Index` ranks caller-provided chunks. `EvidenceIndex::build` accepts an explicit list
+`Bm25Index` ranks caller-provided chunks. It is re-exported from the shared implementation
+in `tokenfold_core::relevance`; the existing `tokenfold_rag` imports still work.
+`EvidenceIndex::build` accepts an explicit list
 of hashes and a namespace from `tokenfold-core::RetrievalStore`; it does not enumerate the
 store. Search rechecks authorization, expiry and deletion before returning evidence.
 Duplicate publication hashes are indexed once. Rebuild after changes; the index is not a

@@ -7,14 +7,11 @@
 //!
 //! The algorithm implemented here:
 //!
-//! - **Explicit preserve, not inferred force-keep**: an array survives untouched iff its path is
-//!   listed in `LossyOptions.preserve_paths`. There is no generic "this row is important"
-//!   inference — that was verified to not exist anywhere in this codebase and to not be
-//!   invent-able generically.
-//! - **Static per-item rank**: value-aware structural failure signal (typed field checks, not
-//!   substring matching) > per-array-field median-absolute-deviation numeric outlier > edge
-//!   position > original index. Compared lexicographically, no weighted sum, so no cross-scale
-//!   calibration problem.
+//! - **Mandatory retention**: typed structural failures stay inline regardless of budget. Explicit
+//!   preserve paths and the regex audit can independently keep whole arrays intact.
+//! - **Per-item rank for optional rows**: opt-in BM25 relevance > sustained numeric change
+//!   point > per-array-field median-absolute-deviation outlier > edge position > original index.
+//!   Compared lexicographically, with no weighted sum.
 //! - **Diversity as a separate allocator step**: candidates are grouped by a coarse structural
 //!   fingerprint and walked round-robin across groups (in each group's own static-rank order),
 //!   not folded into the static rank tuple — diversity is set-dependent, the rank tuple isn't.
@@ -32,14 +29,86 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::fmt;
 
+use regex::{RegexSet, RegexSetBuilder};
 use serde_json::{Map, Value};
 
+use crate::relevance::{Bm25Index, Chunk, PruningQuery};
 use crate::retrieval_store::hex_sha256;
 use crate::token_estimator::TokenEstimator;
 
 pub const TRANSFORM_ID: &str = "json_prune";
-pub const TRANSFORM_VERSION: &str = "1.0.0";
+pub const TRANSFORM_VERSION: &str = "1.3.0";
+
+/// Bounded regexes over decoded JSON keys or scalar values, never encoded wire fragments.
+#[derive(Clone)]
+pub(crate) struct PreservePatterns(RegexSet);
+
+impl PreservePatterns {
+    pub(crate) fn compile(patterns: &[String]) -> Result<Option<Self>, crate::TokenFoldError> {
+        let invalid = || crate::TokenFoldError::ConfigError("invalid preserve patterns".into());
+        if patterns.is_empty() {
+            return Ok(None);
+        }
+        if patterns.len() > 32
+            || patterns.iter().any(|p| p.is_empty() || p.len() > 4096)
+            || patterns.iter().map(String::len).sum::<usize>() > 4096
+        {
+            return Err(invalid());
+        }
+        RegexSetBuilder::new(patterns)
+            .size_limit(1 << 20)
+            .build()
+            .map(|compiled| Some(Self(compiled)))
+            .map_err(|_| invalid())
+    }
+
+    fn matches(&self, value: &Value, expired: &mut impl FnMut() -> bool) -> Option<bool> {
+        if expired() {
+            return None;
+        }
+        let matched = match value {
+            Value::String(text) => self.0.is_match(text),
+            Value::Array(items) => {
+                for item in items {
+                    if self.matches(item, expired)? {
+                        return Some(true);
+                    }
+                }
+                false
+            }
+            Value::Object(fields) => {
+                for (key, item) in fields {
+                    if expired() {
+                        return None;
+                    }
+                    if self.0.is_match(key) {
+                        return (!expired()).then_some(true);
+                    }
+                    if self.matches(item, expired)? {
+                        return Some(true);
+                    }
+                }
+                false
+            }
+            value => self.0.is_match(&value.to_string()),
+        };
+        (!expired()).then_some(matched)
+    }
+}
+
+impl fmt::Debug for PreservePatterns {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreservePatterns").finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for PreservePatterns {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.patterns() == other.0.patterns()
+    }
+}
 
 /// Arrays with fewer items than this are never worth pruning — same threshold `json_field_fold`
 /// uses for its own "worth folding" early-out (`json_fold::MIN_ROWS`).
@@ -93,6 +162,54 @@ pub struct DroppedItem {
     pub bytes: Vec<u8>,
     /// RFC 6901 pointer to the exact marker generated for this item.
     pub pointer: String,
+    pub producer: EvidenceProducer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceProducer {
+    DiffSelect,
+    JsonNumericSummary,
+    JsonPrune,
+    JsonStringOffload,
+    LogSelect,
+    MixedSections,
+    RecordSelect,
+    SearchSelect,
+    TerminalCleanup,
+    TextSelect,
+}
+
+impl EvidenceProducer {
+    pub fn strategy(self) -> crate::retrieval_store::RetrievalStrategy {
+        let (id, version) = match self {
+            Self::DiffSelect => (super::diff::SELECT_ID, super::diff::SELECT_VERSION),
+            Self::JsonNumericSummary => (
+                super::json_numeric_summary::ID,
+                super::json_numeric_summary::VERSION,
+            ),
+            Self::JsonPrune => (TRANSFORM_ID, TRANSFORM_VERSION),
+            Self::JsonStringOffload => (
+                super::json_string_offload::TRANSFORM_ID,
+                super::json_string_offload::TRANSFORM_VERSION,
+            ),
+            Self::LogSelect => (
+                super::log_select::TRANSFORM_ID,
+                super::log_select::TRANSFORM_VERSION,
+            ),
+            Self::MixedSections => (super::mixed::ID, super::mixed::VERSION),
+            Self::RecordSelect => (
+                super::record_select::TRANSFORM_ID,
+                super::record_select::TRANSFORM_VERSION,
+            ),
+            Self::SearchSelect => (super::search::SELECT_ID, super::search::SELECT_VERSION),
+            Self::TerminalCleanup => (super::terminal::ID, super::terminal::VERSION),
+            Self::TextSelect => (
+                super::text_select::TRANSFORM_ID,
+                super::text_select::TRANSFORM_VERSION,
+            ),
+        };
+        crate::retrieval_store::RetrievalStrategy::new(id, version)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -122,70 +239,281 @@ pub fn prune(
     options: &LossyOptions,
     estimator: &dyn TokenEstimator,
 ) -> Result<Option<PruneOutcome>, JsonPruneError> {
-    if input.is_empty() || options.ratio >= 1.0 {
-        return Ok(None);
-    }
-    let value: Value = serde_json::from_slice(input)?;
+    prune_with_min_items(input, options, estimator, 0)
+}
 
-    let mut arrays = Vec::new();
-    collect_eligible_arrays(&value, String::new(), String::new(), &mut arrays);
-    if arrays.is_empty() {
-        return Ok(None);
+fn prune_with_min_items(
+    input: &[u8],
+    options: &LossyOptions,
+    estimator: &dyn TokenEstimator,
+    min_items: usize,
+) -> Result<Option<PruneOutcome>, JsonPruneError> {
+    Ok(
+        match prune_with_counts(
+            PruneInput::Raw(input),
+            options,
+            (min_items, None),
+            false,
+            None,
+            None,
+            PruneCounter::Unbounded(estimator),
+        )? {
+            PruneAttempt::Selected(outcome, _) => Some(outcome),
+            PruneAttempt::Unchanged | PruneAttempt::ProtectedRows | PruneAttempt::Uncounted => None,
+        },
+    )
+}
+
+pub(crate) enum PruneCounter<'a> {
+    Unbounded(&'a dyn TokenEstimator),
+    Bounded(&'a dyn TokenEstimator, &'a mut dyn FnMut() -> bool),
+}
+
+impl PruneCounter<'_> {
+    fn expired(&mut self) -> bool {
+        match self {
+            Self::Unbounded(_) => false,
+            Self::Bounded(_, expired) => expired(),
+        }
     }
 
-    let preserved_array: Vec<bool> = arrays
-        .iter()
-        .map(|a| is_preserved(&a.path, &options.preserve_paths))
-        .collect();
-    let field_stats: Vec<BTreeMap<String, FieldStats>> = arrays
-        .iter()
-        .map(|a| numeric_field_stats(&a.items))
-        .collect();
-    let markers: Vec<Vec<Value>> = arrays
-        .iter()
-        .map(|a| {
-            a.items
+    fn count(&mut self, bytes: &[u8], baseline: Option<(&[u8], usize)>) -> Option<usize> {
+        match self {
+            Self::Unbounded(estimator) => Some(match baseline {
+                Some((before, tokens)) => {
+                    estimator.count_bytes_after_replacement(before, bytes, tokens)
+                }
+                None => estimator.count_bytes(bytes),
+            }),
+            Self::Bounded(estimator, expired) => estimator
+                .count_bytes_until(bytes, *expired)
+                .filter(|_| !expired()),
+        }
+    }
+
+    fn units(&mut self, units: &[&[u8]]) -> Option<Vec<i64>> {
+        let counts = match self {
+            Self::Unbounded(estimator) => estimator.count_json_units(units),
+            Self::Bounded(estimator, expired) => estimator
+                .count_json_units_until(units, *expired)
+                .filter(|_| !expired())?,
+        };
+        (counts.len() == units.len()).then(|| counts.into_iter().map(|n| n as i64).collect())
+    }
+
+    fn delta(
+        &mut self,
+        before: &[u8],
+        after: &[u8],
+        baseline: &mut Option<usize>,
+    ) -> Option<(i64, Option<usize>)> {
+        let localized = match self {
+            Self::Unbounded(estimator) => estimator.count_replacement_delta(before, after),
+            Self::Bounded(estimator, expired) => estimator
+                .count_replacement_delta_until(before, after, *expired)
+                .filter(|_| !expired()),
+        };
+        if let Some(delta) = localized {
+            return Some((delta, None));
+        }
+        let without = if let Some(tokens) = *baseline {
+            tokens
+        } else {
+            *baseline.insert(self.count(before, None)?)
+        };
+        let with = self.count(after, Some((before, without)))?;
+        Some((with as i64 - without as i64, Some(with)))
+    }
+}
+
+pub(crate) enum PruneAttempt {
+    Selected(PruneOutcome, bool),
+    Unchanged,
+    ProtectedRows,
+    Uncounted,
+}
+
+/// Reuse scores while searching different ratios for one unchanged input.
+pub(crate) struct QueryRanking<'a> {
+    query: &'a PruningQuery,
+    scores: Option<Vec<Vec<f64>>>,
+}
+
+impl<'a> QueryRanking<'a> {
+    pub(crate) fn new(query: &'a PruningQuery) -> Self {
+        Self {
+            query,
+            scores: None,
+        }
+    }
+
+    fn scores(&mut self, arrays: &[EligibleArray<'_>], kept_mask: &[Vec<bool>]) -> &[Vec<f64>] {
+        self.scores.get_or_insert_with(|| {
+            arrays
                 .iter()
-                .map(|item| {
-                    let bytes = serde_json::to_vec(item).unwrap_or_default();
-                    marker_json(&hex_sha256(&bytes), &options.namespace)
+                .zip(kept_mask)
+                .map(|(array, kept)| {
+                    if kept.iter().all(|&kept| kept) {
+                        return vec![0.0; kept.len()];
+                    }
+                    // Mandatory rows still describe the original corpus. Removing them from the
+                    // index would change which optional rows rank highest.
+                    let rows: Vec<_> = array
+                        .items
+                        .iter()
+                        .enumerate()
+                        .map(|(index, row)| {
+                            let mut text = String::new();
+                            decoded_text(row, &mut text);
+                            Chunk {
+                                id: index.to_string(),
+                                text,
+                            }
+                        })
+                        .collect();
+                    let mut scores = Bm25Index::build(&rows).scores(self.query.as_str());
+                    scores.resize(kept.len(), 0.0);
+                    scores
                 })
                 .collect()
         })
-        .collect();
-    let marker_bytes_cache: Vec<Vec<Vec<u8>>> = markers
+    }
+}
+
+fn decoded_text(value: &Value, out: &mut String) {
+    match value {
+        Value::String(text) => out.push_str(text),
+        Value::Object(fields) => {
+            for (key, item) in fields {
+                out.push_str(key);
+                out.push(' ');
+                decoded_text(item, out);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| decoded_text(item, out)),
+        value => out.push_str(&value.to_string()),
+    }
+    out.push(' ');
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static RAW_PRUNE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) enum PruneInput<'a> {
+    Raw(&'a [u8]),
+    Admitted(Value),
+}
+
+pub(crate) fn prune_with_counts(
+    input: PruneInput<'_>,
+    options: &LossyOptions,
+    (min_items, max_items): (usize, Option<usize>),
+    remove: bool,
+    query: Option<&mut QueryRanking<'_>>,
+    patterns: Option<&PreservePatterns>,
+    mut counter: PruneCounter<'_>,
+) -> Result<PruneAttempt, JsonPruneError> {
+    if options.ratio >= 1.0 && max_items.is_none() {
+        return Ok(PruneAttempt::Unchanged);
+    }
+    let value = match input {
+        PruneInput::Admitted(value) => value,
+        PruneInput::Raw([]) => return Ok(PruneAttempt::Unchanged),
+        PruneInput::Raw(bytes) => {
+            #[cfg(test)]
+            RAW_PRUNE_PARSES.with(|count| count.set(count.get() + 1));
+            serde_json::from_slice(bytes)?
+        }
+    };
+    let min_items = min_items.max(MIN_ARRAY_LEN);
+
+    let mut arrays = Vec::new();
+    if collect_eligible_arrays(
+        &value,
+        String::new(),
+        String::new(),
+        &mut arrays,
+        min_items,
+        &mut || counter.expired(),
+    )
+    .is_none()
+    {
+        return Ok(PruneAttempt::Uncounted);
+    }
+    if arrays.is_empty() {
+        return Ok(PruneAttempt::Unchanged);
+    }
+
+    let mut preserved_array: Vec<bool> = arrays
         .iter()
-        .map(|per_array| {
-            per_array
-                .iter()
-                .map(|m| serde_json::to_vec(m).unwrap_or_default())
-                .collect()
-        })
+        .map(|a| is_preserved(&a.path, &options.preserve_paths))
+        .collect();
+    let mut kept_mask = Vec::with_capacity(arrays.len());
+    for (array, &preserved) in arrays.iter().zip(&preserved_array) {
+        if preserved {
+            kept_mask.push(vec![true; array.items.len()]);
+            continue;
+        }
+        let mut kept = Vec::with_capacity(array.items.len());
+        for item in array.items {
+            let Some(failure) = structural_failure_signal_checked(item, || counter.expired())
+            else {
+                return Ok(PruneAttempt::Uncounted);
+            };
+            if failure {
+                kept.push(true);
+            } else {
+                let Some(nested_failure) = nested_failure_signal(item, &mut counter) else {
+                    return Ok(PruneAttempt::Uncounted);
+                };
+                kept.push(nested_failure);
+            }
+        }
+        kept_mask.push(kept);
+    }
+    let query_scores = query.map(|ranking| ranking.scores(&arrays, &kept_mask));
+    let mut markers: Vec<Vec<Option<Value>>> = arrays
+        .iter()
+        .map(|array| vec![None; array.items.len()])
         .collect();
 
     let total_candidates: usize = arrays.iter().map(|a| a.items.len()).sum();
-    let preserved_candidates: usize = arrays
-        .iter()
-        .zip(&preserved_array)
-        .filter(|&(_, &p)| p)
-        .map(|(a, _)| a.items.len())
-        .sum();
-
+    if options.ratio >= 1.0 && max_items.is_some_and(|cap| total_candidates <= cap) {
+        return Ok(PruneAttempt::Unchanged);
+    }
     let mut candidates = Vec::new();
     for (array_idx, array) in arrays.iter().enumerate() {
-        if preserved_array[array_idx] {
+        if kept_mask[array_idx].iter().all(|&kept| kept) {
             continue;
         }
-        let stats = &field_stats[array_idx];
+        let stats = numeric_field_stats(array.items);
         let n = array.items.len();
         for (item_idx, item) in array.items.iter().enumerate() {
+            if kept_mask[array_idx][item_idx] {
+                continue;
+            }
+            let bytes = serde_json::to_vec(item).unwrap_or_default();
+            let hash = (!remove).then(|| hex_sha256(&bytes));
+            let marker_bytes = if let Some(hash) = &hash {
+                let marker = marker_json(hash, &options.namespace);
+                let encoded = serde_json::to_vec(&marker).unwrap_or_default();
+                markers[array_idx][item_idx] = Some(marker);
+                encoded
+            } else {
+                Vec::new()
+            };
             candidates.push(Candidate {
                 array_idx,
                 item_idx,
-                bytes: serde_json::to_vec(item).unwrap_or_default(),
+                bytes,
+                hash,
+                marker_bytes,
                 rank: RankKey {
-                    failure_signal: has_structural_failure_signal(item),
-                    outlier_score: numeric_outlier_score(item, stats),
+                    query_score: query_scores.map_or(0.0, |scores| scores[array_idx][item_idx]),
+                    change_point: is_numeric_change_point(array.items, item_idx),
+                    outlier_score: numeric_outlier_score(item, &stats),
                     edge_bonus: item_idx == 0 || item_idx + 1 == n,
                 },
                 fingerprint: structural_fingerprint(item),
@@ -194,7 +522,7 @@ pub fn prune(
     }
 
     if candidates.is_empty() {
-        return Ok(None);
+        return Ok(PruneAttempt::Unchanged);
     }
 
     // Tier 2's running totals must use the SAME estimator as the exact tier 3 and the ceiling
@@ -204,21 +532,22 @@ pub fn prune(
     // tokenizing each unit INDEPENDENTLY once (fast: no growing joint string), not from a
     // different, less accurate estimator — the real estimator is used throughout, just applied
     // per-item instead of to a joint re-tokenize until tier 3.
-    let marker_tokens_cache: Vec<Vec<i64>> = marker_bytes_cache
-        .iter()
-        .map(|per_array| {
-            per_array
-                .iter()
-                .map(|m| estimator.count_bytes(m) as i64)
-                .collect()
-        })
-        .collect();
-    let real_tokens_cache: Vec<i64> = candidates
-        .iter()
-        .map(|c| estimator.count_bytes(&c.bytes) as i64)
-        .collect();
-
-    let mut kept_mask: Vec<Vec<bool>> = arrays.iter().map(|a| vec![false; a.items.len()]).collect();
+    let marker_tokens_cache = if remove {
+        vec![0; candidates.len()]
+    } else {
+        let markers: Vec<_> = candidates
+            .iter()
+            .map(|c| c.marker_bytes.as_slice())
+            .collect();
+        let Some(counts) = counter.units(&markers) else {
+            return Ok(PruneAttempt::Uncounted);
+        };
+        counts
+    };
+    let rows: Vec<_> = candidates.iter().map(|c| c.bytes.as_slice()).collect();
+    let Some(real_tokens_cache) = counter.units(&rows) else {
+        return Ok(PruneAttempt::Uncounted);
+    };
 
     // A `$tf_ref` marker has a real, fixed cost dominated by its 64-hex-char content hash, which
     // a real tokenizer (BPE has no repeated-pattern structure to exploit in near-random hex)
@@ -234,7 +563,7 @@ pub fn prune(
     // gate has to roll back wholesale.
     let mut droppable: Vec<usize> = Vec::new();
     for (idx, c) in candidates.iter().enumerate() {
-        let marker_tok = marker_tokens_cache[c.array_idx][c.item_idx];
+        let marker_tok = marker_tokens_cache[idx];
         if real_tokens_cache[idx] > marker_tok {
             droppable.push(idx);
         } else {
@@ -244,10 +573,7 @@ pub fn prune(
 
     let walk_order = diversity_walk_order(&candidates, &droppable);
 
-    let mut pool_tokens: i64 = droppable
-        .iter()
-        .map(|&idx| marker_tokens_cache[candidates[idx].array_idx][candidates[idx].item_idx])
-        .sum();
+    let mut pool_tokens: i64 = droppable.iter().map(|&idx| marker_tokens_cache[idx]).sum();
     // `pool_bytes`/`pool_tokens` start at the marker baseline for the droppable subset (auto-kept
     // candidates above already contribute their real cost, not a marker cost, since they're
     // never markers) and walk upward toward the droppable subset's all-real ceiling as items are
@@ -260,30 +586,29 @@ pub fn prune(
     // below that), values between move proportionally.
     let mut pool_bytes: i64 = droppable
         .iter()
-        .map(|&idx| {
-            marker_bytes_cache[candidates[idx].array_idx][candidates[idx].item_idx].len() as i64
-        })
+        .map(|&idx| candidates[idx].marker_bytes.len() as i64)
         .sum();
     let real_total_tokens: i64 = droppable.iter().map(|&idx| real_tokens_cache[idx]).sum();
     let budget_tokens = pool_tokens
         + ((real_total_tokens - pool_tokens) as f64 * options.ratio.clamp(0.0, 1.0)).round() as i64;
     let mut accepted = 0usize;
-    // Tier 3 re-serializes and re-tokenizes the WHOLE candidate's array on every call — O(array
-    // length), not O(1). Left uncapped, an array where many candidates land right at the budget
-    // boundary (a realistic shape: uniform-size items) falls through to tier 3 for most of them,
-    // turning the walk into O(n^2) for that array. Capping how many exact calls any one array
-    // may spend bounds tier 3's total cost to O(array length) regardless of how many candidates
-    // are borderline — candidates beyond the cap fall back to tiers 1/2 only (a more conservative
-    // reject, never a wrong accept: the outer pipeline's own final exact-recount regression check
-    // still gates the whole transform, so a slightly-too-conservative per-candidate decision here
-    // can only under-prune, never produce a silent regression).
-    const MAX_EXACT_TIER_CALLS_PER_ARRAY: usize = 16;
-    let mut exact_calls_used = vec![0usize; arrays.len()];
+    let max_upgrades = max_items.map_or(usize::MAX, |cap| {
+        cap.saturating_sub(kept_mask.iter().flatten().filter(|&&kept| kept).count())
+    });
+    // A trial still serializes the full array and some estimators must recount it. Cap the
+    // trials so uniform borderline rows cannot make Tier 3 quadratic in the array length.
+    const MAX_EXACT_TRIALS_PER_ARRAY: usize = 16;
+    let mut exact_trials_used = vec![0usize; arrays.len()];
+    let mut exact_arrays = vec![None; arrays.len()];
 
     for &idx in &walk_order {
+        if accepted == max_upgrades {
+            break;
+        }
         let c = &candidates[idx];
-        let marker_len = marker_bytes_cache[c.array_idx][c.item_idx].len() as i64;
-        let marker_tok = marker_tokens_cache[c.array_idx][c.item_idx];
+        let a = c.array_idx;
+        let marker_len = c.marker_bytes.len() as i64;
+        let marker_tok = marker_tokens_cache[idx];
         let real_len = c.bytes.len() as i64;
         let real_tok = real_tokens_cache[idx];
 
@@ -300,85 +625,142 @@ pub fn prune(
 
         // Tier 1 (proven-safe): byte length is always >= token count, so if the byte-bound
         // trial already fits, the real token count fits too — free accept, no estimator call.
-        let fits = trial_bytes <= budget_tokens
+        let fits = options.ratio >= 1.0
+            || trial_bytes <= budget_tokens
             // Tier 2 (tested-safe): each unit's own real token count (independently computed,
             // no joint re-tokenize) plus an empirically-calibrated margin — accept without the
             // expensive joint-assembly exact call.
             || trial_tokens + margin <= budget_tokens
-            // Tier 3 (exact, the only real decider when 1/2 are inconclusive, capped above): re-
-            // tokenize this candidate's OWN array as currently assembled, with and without it
-            // upgraded — a real joint re-tokenize, never a summed independent estimate, of the
-            // one place non-additive BPE boundary effects actually occur (adjacent items in the
-            // same array). The resulting delta is charged against the shared global budget.
-            || (exact_calls_used[c.array_idx] < MAX_EXACT_TIER_CALLS_PER_ARRAY && {
-                exact_calls_used[c.array_idx] += 1;
-                kept_mask[c.array_idx][c.item_idx] = true;
-                let with = estimator.count_bytes(&assemble(&arrays[c.array_idx], &kept_mask[c.array_idx], &markers[c.array_idx]));
-                kept_mask[c.array_idx][c.item_idx] = false;
-                let without = estimator.count_bytes(&assemble(&arrays[c.array_idx], &kept_mask[c.array_idx], &markers[c.array_idx]));
-                let delta = with as i64 - without as i64;
-                exact_delta = Some(delta);
-                pool_tokens + delta <= budget_tokens
+            // Tier 3: count the exact array delta, including BPE effects across adjacent rows.
+            || (exact_trials_used[a] < MAX_EXACT_TRIALS_PER_ARRAY && {
+                exact_trials_used[a] += 1;
+                if exact_arrays[a].is_none() {
+                    let before = assemble(&arrays[a], a, &kept_mask[a], &candidates);
+                    exact_arrays[a] = Some((before, None));
+                }
+                let (before, baseline) = exact_arrays[a].as_mut().unwrap();
+                kept_mask[a][c.item_idx] = true;
+                let after = assemble(&arrays[a], a, &kept_mask[a], &candidates);
+                kept_mask[a][c.item_idx] = false;
+                let Some((delta, tokens)) = counter.delta(before, &after, baseline) else {
+                    return Ok(PruneAttempt::Uncounted);
+                };
+                if pool_tokens + delta <= budget_tokens {
+                    exact_arrays[a] = Some((after, tokens));
+                    exact_delta = Some(delta);
+                    true
+                } else {
+                    false
+                }
             });
 
         if fits {
-            kept_mask[c.array_idx][c.item_idx] = true;
+            kept_mask[a][c.item_idx] = true;
             pool_bytes = trial_bytes;
             pool_tokens = match exact_delta {
                 Some(delta) => pool_tokens + delta,
-                None => trial_tokens,
+                None => {
+                    exact_arrays[a] = None;
+                    trial_tokens
+                }
             };
             accepted += 1;
         }
     }
 
-    let mut cursor = 0usize;
-    let pruned = rewrite_tree(&value, &mut cursor, &preserved_array, &kept_mask, &markers);
-
-    let mut dropped = Vec::new();
-    for (array_idx, mask) in kept_mask.iter().enumerate() {
-        // Preserved arrays are never candidates in the first place (see the loop that builds
-        // `candidates` above), so their `kept_mask` row is left all-`false` by construction —
-        // NOT because every item was dropped. `rewrite_tree` already knows this and leaves them
-        // untouched; this loop must agree, or every preserved item gets wrongly reported (and
-        // persisted to the retrieval store by `pipeline::apply_lossy_reduction`) as dropped.
-        if preserved_array[array_idx] {
-            continue;
-        }
-        for (item_idx, &kept) in mask.iter().enumerate() {
-            if !kept {
-                dropped.push(DroppedItem {
-                    hash: hex_sha256(
-                        &serde_json::to_vec(&arrays[array_idx].items[item_idx]).unwrap_or_default(),
-                    ),
-                    bytes: serde_json::to_vec(&arrays[array_idx].items[item_idx])
-                        .unwrap_or_default(),
-                    pointer: format!("{}/{}", arrays[array_idx].pointer, item_idx),
-                });
+    // Audit every proposed drop before creating the output or handing originals to a store.
+    let mut protected_rows = false;
+    if let Some(patterns) = patterns {
+        for ((array, kept), preserved) in arrays.iter().zip(&kept_mask).zip(&mut preserved_array) {
+            if *preserved {
+                continue;
+            }
+            for (row, &kept) in array.items.iter().zip(kept) {
+                if counter.expired() {
+                    return Ok(PruneAttempt::Uncounted);
+                }
+                if kept {
+                    continue;
+                }
+                let Some(matched) = patterns.matches(row, &mut || counter.expired()) else {
+                    // An unfinished protection proof cannot authorize any drop.
+                    return Ok(PruneAttempt::Uncounted);
+                };
+                if matched {
+                    *preserved = true;
+                    protected_rows = true;
+                    break;
+                }
             }
         }
     }
-
-    if dropped.is_empty() {
-        return Ok(None);
+    let preserved_candidates = arrays
+        .iter()
+        .zip(&preserved_array)
+        .filter(|&(_, &kept)| kept)
+        .map(|(array, _)| array.items.len())
+        .sum::<usize>();
+    let mut dropped = Vec::new();
+    let mut dropped_candidates = 0;
+    for Candidate {
+        array_idx,
+        item_idx,
+        bytes,
+        hash,
+        ..
+    } in candidates
+    {
+        // Path-protected and audit-rolled-back arrays must not contribute any store writes.
+        if preserved_array[array_idx] || kept_mask[array_idx][item_idx] {
+            continue;
+        }
+        dropped_candidates += 1;
+        if let Some(hash) = hash {
+            dropped.push(DroppedItem {
+                hash,
+                bytes,
+                pointer: format!("{}/{}", arrays[array_idx].pointer, item_idx),
+                producer: EvidenceProducer::JsonPrune,
+            });
+        }
     }
 
-    let dropped_candidates = dropped.len();
-    Ok(Some(PruneOutcome {
-        json: pruned,
-        dropped,
-        report: PruneReport {
-            eligible_arrays: arrays.len(),
-            total_candidates,
-            preserved_candidates,
-            kept_candidates: total_candidates - preserved_candidates - dropped_candidates,
-            dropped_candidates,
+    if dropped_candidates == 0 {
+        return Ok(if protected_rows {
+            PruneAttempt::ProtectedRows
+        } else {
+            PruneAttempt::Unchanged
+        });
+    }
+
+    let eligible_arrays = arrays.len();
+    let pruned = rewrite_tree(
+        value,
+        &mut 0,
+        &preserved_array,
+        &kept_mask,
+        &mut markers,
+        min_items,
+    );
+    Ok(PruneAttempt::Selected(
+        PruneOutcome {
+            json: pruned,
+            dropped,
+            report: PruneReport {
+                eligible_arrays,
+                total_candidates,
+                preserved_candidates,
+                kept_candidates: total_candidates - preserved_candidates - dropped_candidates,
+                dropped_candidates,
+            },
         },
-    }))
+        protected_rows,
+    ))
 }
 
 struct RankKey {
-    failure_signal: bool,
+    query_score: f64,
+    change_point: bool,
     outlier_score: f64,
     edge_bonus: bool,
 }
@@ -388,8 +770,9 @@ impl RankKey {
     /// `other`. Ties are NOT broken here (original index is the final tiebreak, applied by the
     /// stable sort that calls this, per candidate insertion order).
     fn cmp(&self, other: &RankKey) -> Ordering {
-        self.failure_signal
-            .cmp(&other.failure_signal)
+        self.query_score
+            .total_cmp(&other.query_score)
+            .then_with(|| self.change_point.cmp(&other.change_point))
             .then_with(|| {
                 self.outlier_score
                     .partial_cmp(&other.outlier_score)
@@ -403,6 +786,8 @@ struct Candidate {
     array_idx: usize,
     item_idx: usize,
     bytes: Vec<u8>,
+    hash: Option<String>,
+    marker_bytes: Vec<u8>,
     rank: RankKey,
     fingerprint: String,
 }
@@ -455,18 +840,40 @@ fn diversity_walk_order(candidates: &[Candidate], eligible: &[usize]) -> Vec<usi
     order
 }
 
-fn assemble(array: &EligibleArray, kept_mask: &[bool], markers: &[Value]) -> Vec<u8> {
-    let items: Vec<Value> = array
-        .items
+fn assemble(
+    array: &EligibleArray<'_>,
+    array_idx: usize,
+    kept_mask: &[bool],
+    candidates: &[Candidate],
+) -> Vec<u8> {
+    let start = candidates.partition_point(|c| c.array_idx < array_idx);
+    let mut optional = candidates[start..]
         .iter()
-        .zip(kept_mask)
-        .zip(markers)
-        .map(|((item, &kept), marker)| if kept { item.clone() } else { marker.clone() })
-        .collect();
-    serde_json::to_vec(&Value::Array(items)).unwrap_or_default()
+        .take_while(|c| c.array_idx == array_idx)
+        .peekable();
+    let mut bytes = vec![b'['];
+    for (index, (item, &kept)) in array.items.iter().zip(kept_mask).enumerate() {
+        let encoded = optional
+            .next_if(|c| c.item_idx == index)
+            .map(|c| if kept { &c.bytes } else { &c.marker_bytes })
+            .filter(|bytes| !bytes.is_empty());
+        if !kept && encoded.is_none() {
+            continue;
+        }
+        if bytes.len() > 1 {
+            bytes.push(b',');
+        }
+        if let Some(encoded) = encoded {
+            bytes.extend_from_slice(encoded);
+        } else if serde_json::to_writer(&mut bytes, item).is_err() {
+            return Vec::new();
+        }
+    }
+    bytes.push(b']');
+    bytes
 }
 
-fn marker_json(hash: &str, namespace: &str) -> Value {
+pub(crate) fn marker_json(hash: &str, namespace: &str) -> Value {
     let mut inner = Map::new();
     inner.insert("hash".to_string(), Value::String(hash.to_string()));
     inner.insert("alg".to_string(), Value::String("sha256".to_string()));
@@ -479,13 +886,37 @@ fn marker_json(hash: &str, namespace: &str) -> Value {
     Value::Object(outer)
 }
 
-struct EligibleArray {
+struct EligibleArray<'a> {
     path: String,
     pointer: String,
-    items: Vec<Value>,
+    items: &'a [Value],
 }
 
-/// Recursively finds every array with `len() >= MIN_ARRAY_LEN` in document order (objects
+pub(crate) fn has_prunable_array(value: &Value, minimum: usize, preserved: &[String]) -> bool {
+    fn walk(value: &Value, path: &str, minimum: usize, preserved: &[String]) -> bool {
+        match value {
+            Value::Array(items) if items.len() >= minimum => !is_preserved(path, preserved),
+            Value::Array(items) => items
+                .iter()
+                .any(|item| walk(item, path, minimum, preserved)),
+            Value::Object(map) => map
+                .iter()
+                .any(|(key, item)| walk(item, &array_child_path(path, key), minimum, preserved)),
+            _ => false,
+        }
+    }
+    walk(value, "", minimum.max(MIN_ARRAY_LEN), preserved)
+}
+
+fn array_child_path(parent: &str, key: &str) -> String {
+    if parent.is_empty() {
+        key.to_owned()
+    } else {
+        format!("{parent}.{key}")
+    }
+}
+
+/// Recursively finds every array meeting the minimum in document order (objects
 /// visited key-by-key, arrays visited index-by-index). Deliberately does NOT recurse into an
 /// eligible array's own items to look for further nested eligible arrays inside them — doing so
 /// would let a dropped parent item "orphan" child candidates that were independently scored,
@@ -494,65 +925,109 @@ struct EligibleArray {
 /// this cut. Must stay traversal-identical to [`rewrite_tree`] — both increment their cursor in
 /// lockstep over the same `Value`, which is how the two passes stay correlated without needing a
 /// separate stable identity per array instance.
-fn collect_eligible_arrays(
-    value: &Value,
+fn collect_eligible_arrays<'a>(
+    value: &'a Value,
     path: String,
     pointer: String,
-    out: &mut Vec<EligibleArray>,
-) {
+    out: &mut Vec<EligibleArray<'a>>,
+    min_items: usize,
+    expired: &mut impl FnMut() -> bool,
+) -> Option<()> {
+    if expired() {
+        return None;
+    }
     match value {
-        Value::Array(items) if items.len() >= MIN_ARRAY_LEN => {
+        Value::Array(items) if items.len() >= min_items => {
             out.push(EligibleArray {
                 path,
                 pointer,
-                items: items.clone(),
+                items,
             });
         }
         Value::Array(items) => {
             for (index, item) in items.iter().enumerate() {
-                collect_eligible_arrays(item, path.clone(), format!("{pointer}/{index}"), out);
+                collect_eligible_arrays(
+                    item,
+                    path.clone(),
+                    format!("{pointer}/{index}"),
+                    out,
+                    min_items,
+                    expired,
+                )?;
             }
         }
         Value::Object(map) => {
             for (k, v) in map {
-                let child_path = if path.is_empty() {
-                    k.clone()
-                } else {
-                    format!("{path}.{k}")
-                };
+                let child_path = array_child_path(&path, k);
                 let escaped = k.replace('~', "~0").replace('/', "~1");
-                collect_eligible_arrays(v, child_path, format!("{pointer}/{escaped}"), out);
+                collect_eligible_arrays(
+                    v,
+                    child_path,
+                    format!("{pointer}/{escaped}"),
+                    out,
+                    min_items,
+                    expired,
+                )?;
             }
         }
         _ => {}
     }
+    Some(())
+}
+
+pub(crate) fn eligible_item_count(
+    value: &Value,
+    minimum: usize,
+    namespace: &str,
+    expired: &mut impl FnMut() -> bool,
+) -> Option<usize> {
+    let mut arrays = Vec::new();
+    collect_eligible_arrays(
+        value,
+        String::new(),
+        String::new(),
+        &mut arrays,
+        minimum.max(MIN_ARRAY_LEN),
+        expired,
+    )?;
+    let mut inline = 0;
+    for item in arrays.iter().flat_map(|array| array.items) {
+        if expired() {
+            return None;
+        }
+        inline += usize::from(!crate::retrieval_store::is_scoped_json_reference(
+            item, namespace,
+        ));
+    }
+    Some(inline)
 }
 
 /// Mirror of [`collect_eligible_arrays`]'s traversal, consuming `preserved_array`/`kept_mask`/
 /// `markers` (indexed by the same cursor order) to rebuild the document with dropped items
 /// replaced by their markers.
 fn rewrite_tree(
-    value: &Value,
+    value: Value,
     cursor: &mut usize,
     preserved_array: &[bool],
     kept_mask: &[Vec<bool>],
-    markers: &[Vec<Value>],
+    markers: &mut [Vec<Option<Value>>],
+    min_items: usize,
 ) -> Value {
     match value {
-        Value::Array(items) if items.len() >= MIN_ARRAY_LEN => {
+        Value::Array(items) if items.len() >= min_items => {
             let idx = *cursor;
             *cursor += 1;
             if preserved_array[idx] {
-                return value.clone();
+                return Value::Array(items);
             }
             let rebuilt: Vec<Value> = items
-                .iter()
+                .into_iter()
                 .enumerate()
-                .map(|(i, item)| {
+                .filter_map(|(i, item)| {
                     if kept_mask[idx][i] {
-                        item.clone()
+                        Some(item)
                     } else {
-                        markers[idx][i].clone()
+                        markers[idx][i].take()
                     }
                 })
                 .collect();
@@ -560,21 +1035,23 @@ fn rewrite_tree(
         }
         Value::Array(items) => Value::Array(
             items
-                .iter()
-                .map(|item| rewrite_tree(item, cursor, preserved_array, kept_mask, markers))
+                .into_iter()
+                .map(|item| {
+                    rewrite_tree(item, cursor, preserved_array, kept_mask, markers, min_items)
+                })
                 .collect(),
         ),
         Value::Object(map) => {
             let mut out = Map::new();
             for (k, v) in map {
                 out.insert(
-                    k.clone(),
-                    rewrite_tree(v, cursor, preserved_array, kept_mask, markers),
+                    k,
+                    rewrite_tree(v, cursor, preserved_array, kept_mask, markers, min_items),
                 );
             }
             Value::Object(out)
         }
-        _ => value.clone(),
+        _ => value,
     }
 }
 
@@ -620,9 +1097,14 @@ fn is_preserved(array_path: &str, preserve_paths: &[String]) -> bool {
     } else {
         format!("{array_path}.")
     };
-    preserve_paths
-        .iter()
-        .any(|p| p == array_path || (p.len() > prefix.len() && p.starts_with(&prefix)))
+    preserve_paths.iter().any(|p| {
+        p == array_path
+            || (p.len() > prefix.len() && p.starts_with(&prefix))
+            // A size gate can send the traversal into a previously eligible parent.
+            // A protected ancestor must still cover that nested candidate.
+            || (!p.is_empty() && array_path.strip_prefix(p)
+                .is_some_and(|suffix| suffix.len() > 1 && suffix.starts_with('.')))
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -714,7 +1196,48 @@ fn numeric_outlier_score(item: &Value, stats: &BTreeMap<String, FieldStats>) -> 
     }
 }
 
+fn is_numeric_change_point(items: &[Value], index: usize) -> bool {
+    const WINDOW: usize = 3;
+    let Some(start) = index.checked_sub(WINDOW) else {
+        return false;
+    };
+    let Some(window) = items.get(start..index + WINDOW) else {
+        return false;
+    };
+    let (before, after) = window.split_at(WINDOW);
+    let sustained_shift = |field: Option<&str>, new: f64| {
+        let sample = |row: &Value| field.map_or(Some(row), |key| row.get(key))?.as_f64();
+        let Some(old) = sample(&before[WINDOW - 1]) else {
+            return false;
+        };
+        let jump = (new - old).abs();
+        if jump == 0.0 || !jump.is_finite() {
+            return false;
+        }
+        // Support on both sides avoids rewarding a singleton spike or a uniform trend.
+        let drift = jump / 4.0;
+        before[..WINDOW - 1]
+            .iter()
+            .all(|row| sample(row).is_some_and(|value| (value - old).abs() <= drift))
+            && after[1..]
+                .iter()
+                .all(|row| sample(row).is_some_and(|value| (value - new).abs() <= drift))
+    };
+    match &after[0] {
+        Value::Number(value) => value
+            .as_f64()
+            .is_some_and(|value| sustained_shift(None, value)),
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            value
+                .as_f64()
+                .is_some_and(|value| sustained_shift(Some(key), value))
+        }),
+        _ => false,
+    }
+}
+
 const STATUS_FALSE_KEYS: &[&str] = &["success", "ok", "healthy", "passed", "valid"];
+const FAILURE_TRUE_KEYS: &[&str] = &["failed", "iserror", "is_error"];
 const ERROR_COUNT_KEYS: &[&str] = &[
     "error_count",
     "errors",
@@ -724,29 +1247,122 @@ const ERROR_COUNT_KEYS: &[&str] = &[
     "retry_count",
 ];
 const STATUS_CODE_KEYS: &[&str] = &["status", "status_code", "http_status", "code"];
+const STATUS_LABEL_KEYS: &[&str] = &["status", "severity", "level"];
+const FAILURE_LABELS: &[&str] = &["error", "failed", "failure", "fatal", "critical"];
 
-/// Value-aware structural failure-signal detection — typed field checks, never substring
-/// matching on serialized text (which would false-positive on e.g. `"error_count": 0` or
-/// `"failed": false`, since those strings literally contain the flagged word).
+#[cfg(test)]
 fn has_structural_failure_signal(item: &Value) -> bool {
+    structural_failure_signal_checked(item, || false).unwrap_or(false)
+}
+
+/// Match typed failure fields, not substrings in serialized text. None means expiry.
+pub(super) fn structural_failure_signal_checked(
+    item: &Value,
+    mut expired: impl FnMut() -> bool,
+) -> Option<bool> {
     let Value::Object(map) = item else {
-        return false;
+        return Some(false);
     };
-    for (k, v) in map {
-        let lower = k.to_ascii_lowercase();
-        if STATUS_FALSE_KEYS.contains(&lower.as_str()) && v == &Value::Bool(false) {
-            return true;
+    for (index, (key, value)) in map.iter().enumerate() {
+        if index.is_multiple_of(64) && expired() {
+            return None;
         }
-        if ERROR_COUNT_KEYS.contains(&lower.as_str()) && v.as_f64().is_some_and(|f| f > 0.0) {
-            return true;
-        }
-        if STATUS_CODE_KEYS.contains(&lower.as_str())
-            && v.as_i64().is_some_and(|n| (400..=599).contains(&n))
+        let key_is = |names: &[&str]| names.iter().any(|name| key.eq_ignore_ascii_case(name));
+        if (value == &Value::Bool(false) && key_is(STATUS_FALSE_KEYS))
+            || (value == &Value::Bool(true) && key_is(FAILURE_TRUE_KEYS))
         {
-            return true;
+            return Some(true);
+        }
+        if key.eq_ignore_ascii_case("error")
+            && match value {
+                Value::Bool(error) => *error,
+                Value::String(error) => !trim_failure_text(error, &mut expired)?.is_empty(),
+                Value::Object(error) => !error.is_empty(),
+                _ => false,
+            }
+        {
+            return Some(true);
+        }
+        if (value.as_f64().is_some_and(|f| f > 0.0) && key_is(ERROR_COUNT_KEYS))
+            || (value.as_array().is_some_and(|errors| !errors.is_empty())
+                && key.eq_ignore_ascii_case("errors"))
+        {
+            return Some(true);
+        }
+        if value.as_i64().is_some_and(|n| (400..=599).contains(&n)) && key_is(STATUS_CODE_KEYS) {
+            return Some(true);
+        }
+        if let Some(label) = value.as_str().filter(|_| key_is(STATUS_LABEL_KEYS)) {
+            let label = trim_failure_text(label, &mut expired)?;
+            if FAILURE_LABELS
+                .iter()
+                .any(|failure| label.eq_ignore_ascii_case(failure))
+            {
+                return Some(true);
+            }
         }
     }
-    false
+    Some(false)
+}
+
+fn trim_failure_text<'a>(text: &'a str, expired: &mut impl FnMut() -> bool) -> Option<&'a str> {
+    if text.len() <= 4096 {
+        return Some(text.trim());
+    }
+    let Some((start, _)) = first_non_whitespace(text.char_indices(), expired)? else {
+        return Some("");
+    };
+    let (end, last) = first_non_whitespace(text.char_indices().rev(), expired)?
+        .expect("a non-whitespace character exists");
+    Some(&text[start..end + last.len_utf8()])
+}
+
+fn first_non_whitespace(
+    chars: impl Iterator<Item = (usize, char)>,
+    expired: &mut impl FnMut() -> bool,
+) -> Option<Option<(usize, char)>> {
+    for (index, item) in chars.enumerate() {
+        // 1,024 Unicode scalar values span at most 4 KiB.
+        if index.is_multiple_of(1024) && expired() {
+            return None;
+        }
+        if !item.1.is_whitespace() {
+            return Some(Some(item));
+        }
+    }
+    Some(None)
+}
+
+// Inner array rows cannot be selected separately, so protect the enclosing selectable row.
+fn nested_failure_signal(value: &Value, counter: &mut PruneCounter<'_>) -> Option<bool> {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                if counter.expired() {
+                    return None;
+                }
+                if structural_failure_signal_checked(item, || counter.expired())?
+                    || nested_failure_signal(item, counter)?
+                {
+                    return Some(true);
+                }
+            }
+        }
+        Value::Object(fields) => {
+            for (index, child) in fields.values().enumerate() {
+                if index.is_multiple_of(64) && counter.expired() {
+                    return None;
+                }
+                // Traverse object wrappers without interpreting their metadata as row signals.
+                if (child.is_array() || child.is_object()) && nested_failure_signal(child, counter)?
+                {
+                    return Some(true);
+                }
+            }
+        }
+        _ => {}
+    }
+    Some(false)
 }
 
 /// Coarse structural shape signature for the diversity allocator (design §4C): object items
@@ -770,6 +1386,28 @@ fn structural_fingerprint(item: &Value) -> String {
 mod tests {
     use super::*;
     use crate::token_estimator::ByteHeuristicEstimator;
+
+    mod c13 {
+        #[cfg(feature = "tiktoken")]
+        use crate as core_under_test;
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/c13.rs"
+        ));
+    }
+    use c13::{PRUNING_ERROR_IDS, thousand_pruning_rows};
+
+    struct ObserveCount<F>(F);
+
+    impl<F: Fn(&[u8]) -> usize> TokenEstimator for ObserveCount<F> {
+        fn info(&self) -> crate::report::EstimatorInfo {
+            ByteHeuristicEstimator.info()
+        }
+
+        fn count_bytes(&self, bytes: &[u8]) -> usize {
+            (self.0)(bytes)
+        }
+    }
 
     fn opts(ratio: f64) -> LossyOptions {
         LossyOptions {
@@ -802,6 +1440,38 @@ mod tests {
         let input = br#"{"a":1,"items":[1]}"#; // single-item array is below MIN_ARRAY_LEN
         assert!(
             prune(input, &opts(0.1), &ByteHeuristicEstimator)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn size_thresholds_keep_smaller_arrays_and_match_nested_rewrite_paths() {
+        let padded = padding();
+        let value = serde_json::json!({
+            "small": [{"id":1,"pad":padded},{"id":2,"pad":padded}],
+            "wrapper": [{"results":[{"id":1,"pad":padded},{"id":2,"pad":padded},
+                                    {"id":3,"pad":padded},{"id":4,"pad":padded}]}],
+        });
+        let bytes = serde_json::to_vec(&value).unwrap();
+        for minimum in [0, 3, 4] {
+            let outcome =
+                prune_with_min_items(&bytes, &opts(0.0), &ByteHeuristicEstimator, minimum)
+                    .unwrap()
+                    .unwrap();
+            assert!(!outcome.dropped.is_empty());
+            if minimum > 2 {
+                assert_eq!(outcome.json["small"], value["small"]);
+                assert!(
+                    outcome
+                        .dropped
+                        .iter()
+                        .all(|item| item.pointer.starts_with("/wrapper/0/results/"))
+                );
+            }
+        }
+        assert!(
+            prune_with_min_items(&bytes, &opts(0.0), &ByteHeuristicEstimator, 5)
                 .unwrap()
                 .is_none()
         );
@@ -970,6 +1640,18 @@ mod tests {
         assert!(!has_structural_failure_signal(
             &serde_json::json!({"status_code": 200})
         ));
+        assert!(!has_structural_failure_signal(
+            &serde_json::json!({"error": "", "errors": [], "severity": "warning", "detail": "no errors"})
+        ));
+        assert!(has_structural_failure_signal(
+            &serde_json::json!({"errors": [{"message":"failed to load item"}]})
+        ));
+        assert!(has_structural_failure_signal(
+            &serde_json::json!({"error": {"message":"failed to load item"}})
+        ));
+        assert!(!has_structural_failure_signal(
+            &serde_json::json!({"isError":false,"is_error":false})
+        ));
     }
 
     #[test]
@@ -992,6 +1674,501 @@ mod tests {
     }
 
     #[test]
+    fn nested_failure_keeps_only_its_enclosing_batch_mandatory() {
+        use crate::retrieval_store::{RetrievalOutcome, RetrievalStore, resolve_markers};
+
+        let mut batches = (0..6)
+            .map(|id| {
+                serde_json::json!({
+                    "id": id,
+                    "metadata": {"status": "error"},
+                    "payload": {"records": [{"status": "ok", "detail": padding()}]}
+                })
+            })
+            .collect::<Vec<_>>();
+        batches[3]["payload"]["records"][0]["status"] = serde_json::json!("error");
+        let input = serde_json::to_vec(&serde_json::json!({"batches": batches})).unwrap();
+        let options = opts(0.0);
+        for remove in [false, true] {
+            let PruneAttempt::Selected(outcome, _) = prune_with_counts(
+                PruneInput::Raw(&input),
+                &options,
+                (0, None),
+                remove,
+                None,
+                None,
+                PruneCounter::Unbounded(&ByteHeuristicEstimator),
+            )
+            .unwrap() else {
+                panic!("healthy batches must remain droppable");
+            };
+            let live = outcome.json["batches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|batch| batch.get("$tf_ref").is_none());
+            assert!(
+                live.eq(std::iter::once(&batches[3])),
+                "the full nested failure must stay inline, but object metadata is not a row (remove={remove})"
+            );
+            assert_eq!(outcome.report.dropped_candidates, 5);
+            if !remove {
+                let store = RetrievalStore::memory();
+                for item in &outcome.dropped {
+                    store.store(&item.bytes, &options.namespace, None).unwrap();
+                }
+                let wire = serde_json::to_vec(&outcome.json).unwrap();
+                let RetrievalOutcome::Found(restored) = resolve_markers(
+                    &wire,
+                    Some(&store),
+                    &options.namespace,
+                    std::slice::from_ref(&options.namespace),
+                    None,
+                )
+                .unwrap() else {
+                    panic!("the original batch envelope must restore");
+                };
+                assert_eq!(restored.bytes, input);
+            }
+        }
+    }
+
+    #[test]
+    fn nested_failure_scan_honors_expiry_before_pricing_rows() {
+        let children = vec![serde_json::json!({"status": "ok"}); 64];
+        let mut batches = vec![serde_json::json!({"payload": {"records": children}})];
+        batches.extend((0..5).map(|id| serde_json::json!({"id": id, "detail": padding()})));
+        let priced = std::cell::Cell::new(0);
+        let estimator = ObserveCount(|bytes: &[u8]| {
+            priced.set(priced.get() + 1);
+            ByteHeuristicEstimator.count_bytes(bytes)
+        });
+        let mut polls = 0;
+        let outcome = prune_with_counts(
+            PruneInput::Admitted(serde_json::json!({"batches": batches})),
+            &opts(0.0),
+            (0, None),
+            true,
+            None,
+            None,
+            PruneCounter::Bounded(&estimator, &mut || {
+                polls += 1;
+                polls >= 16
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            priced.get(),
+            0,
+            "expiry inside the nested scan must beat pricing"
+        );
+        assert!(matches!(outcome, PruneAttempt::Uncounted));
+    }
+
+    #[test]
+    fn typed_failure_scans_stop_on_deadline_inside_wide_rows_and_long_labels() {
+        let mut wide: serde_json::Map<_, _> = (0..4096)
+            .map(|index| (format!("annotation_{index}"), Value::Null))
+            .collect();
+        wide.insert("status".into(), serde_json::json!("critical"));
+        let whitespace = " \t\u{3000}".repeat(50_000);
+        for (case, row) in [
+            ("wide row", Value::Object(wide)),
+            (
+                "trailing label space",
+                serde_json::json!({"STATUS": format!("FaTaL{whitespace}")}),
+            ),
+            (
+                "leading error space",
+                serde_json::json!({"error": format!("{whitespace}the job failed")}),
+            ),
+        ] {
+            assert!(has_structural_failure_signal(&row), "{case}");
+            for nested in [false, true] {
+                let first = if nested {
+                    serde_json::json!({"payload": {"records": [row]}})
+                } else {
+                    row.clone()
+                };
+                let mut batches = vec![first];
+                batches.extend(vec![serde_json::json!({"failed": true}); 5]);
+                let mut polls = 0;
+                let outcome = prune_with_counts(
+                    PruneInput::Admitted(serde_json::json!({"batches": batches})),
+                    &opts(0.0),
+                    (0, None),
+                    true,
+                    None,
+                    None,
+                    PruneCounter::Bounded(&ByteHeuristicEstimator, &mut || {
+                        polls += 1;
+                        polls >= 32
+                    }),
+                )
+                .unwrap();
+                assert!(
+                    matches!(outcome, PruneAttempt::Uncounted),
+                    "{case}, nested={nested}: expiry must interrupt typed matching, got {polls} polls"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pruning_keeps_every_error_row_before_allocating_the_optional_pool() {
+        use crate::retrieval_store::{RetrievalOutcome, RetrievalStore, resolve_markers};
+
+        let items = thousand_pruning_rows();
+        let input = serde_json::to_vec(&serde_json::json!({"items":items})).unwrap();
+        let options = opts(0.0);
+        for remove in [false, true] {
+            let PruneAttempt::Selected(outcome, false) = prune_with_counts(
+                PruneInput::Raw(&input),
+                &options,
+                (0, None),
+                remove,
+                None,
+                None,
+                PruneCounter::Unbounded(&ByteHeuristicEstimator),
+            )
+            .unwrap() else {
+                panic!("expected an admitted pruning proposal");
+            };
+            let output_rows = outcome.json["items"].as_array().unwrap();
+            let live: Vec<_> = output_rows
+                .iter()
+                .filter(|row| row.get("$tf_ref").is_none())
+                .collect();
+            for id in PRUNING_ERROR_IDS {
+                assert!(
+                    live.contains(&&items[id]),
+                    "removed failure {id} with remove={remove}"
+                );
+            }
+            assert!(live.len() <= 20, "too many live rows: {}", live.len());
+            assert_eq!(outcome.report.kept_candidates, live.len());
+            assert_eq!(outcome.report.dropped_candidates + live.len(), items.len());
+            if remove {
+                assert!(outcome.dropped.is_empty());
+                assert_eq!(output_rows.len(), live.len());
+            } else {
+                assert_eq!(output_rows.len(), items.len());
+                let store = RetrievalStore::memory();
+                let mut dropped = outcome.dropped.iter();
+                for (index, row) in output_rows.iter().enumerate() {
+                    if row.get("$tf_ref").is_none() {
+                        assert_eq!(*row, items[index]);
+                        continue;
+                    }
+                    let marker = &row["$tf_ref"];
+                    let original = dropped.next().unwrap();
+                    assert_eq!(original.pointer, format!("/items/{index}"));
+                    let expected = serde_json::to_vec(&items[index]).unwrap();
+                    assert_eq!(original.bytes, expected);
+                    let stored = store
+                        .store(&original.bytes, &options.namespace, None)
+                        .unwrap();
+                    assert_eq!(marker["hash"], stored.hash);
+                    assert_eq!(
+                        store.retrieve(&stored.hash, &options.namespace),
+                        RetrievalOutcome::Found(expected)
+                    );
+                }
+                assert!(dropped.next().is_none());
+                let wire = serde_json::to_vec(&outcome.json).unwrap();
+                let RetrievalOutcome::Found(restored) = resolve_markers(
+                    &wire,
+                    Some(&store),
+                    &options.namespace,
+                    std::slice::from_ref(&options.namespace),
+                    None,
+                )
+                .unwrap() else {
+                    panic!("the complete JSON envelope must restore");
+                };
+                assert_eq!(restored.bytes, input);
+            }
+        }
+    }
+
+    #[cfg(feature = "tiktoken")]
+    #[test]
+    #[ignore = "manual release-mode C13 selector latency qualification"]
+    fn thousand_row_pruning_latency_with_exact_tokens() {
+        measure_thousand_row_selector(false);
+    }
+
+    #[cfg(feature = "tiktoken")]
+    #[test]
+    #[ignore = "manual release-mode C13 cooperative selector latency qualification"]
+    fn thousand_row_pruning_latency_with_cooperative_counts() {
+        measure_thousand_row_selector(true);
+    }
+
+    #[cfg(feature = "tiktoken")]
+    fn measure_thousand_row_selector(bounded: bool) {
+        use std::time::{Duration, Instant};
+
+        let estimator = crate::token_estimator::TiktokenEstimator::o200k_base().unwrap();
+        let items = thousand_pruning_rows();
+        let input = serde_json::to_vec(&serde_json::json!({"items":items})).unwrap();
+        let options = opts(0.0);
+        let mut slowest = Duration::ZERO;
+        for remove in [false, true] {
+            let select = || {
+                let started = Instant::now();
+                let mut expired = || started.elapsed() >= Duration::from_secs(2);
+                let counter = if bounded {
+                    PruneCounter::Bounded(&estimator, &mut expired)
+                } else {
+                    PruneCounter::Unbounded(&estimator)
+                };
+                let PruneAttempt::Selected(outcome, false) = prune_with_counts(
+                    PruneInput::Raw(&input),
+                    &options,
+                    (0, None),
+                    remove,
+                    None,
+                    None,
+                    counter,
+                )
+                .unwrap() else {
+                    panic!("expected pruning with remove={remove}");
+                };
+                outcome
+            };
+            select(); // Warm the estimator's request path before collecting timings.
+            let mut times = [Duration::ZERO; 9];
+            for elapsed in &mut times {
+                let start = Instant::now();
+                let outcome = select();
+                *elapsed = start.elapsed();
+                let live: Vec<_> = outcome.json["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|row| row.get("$tf_ref").is_none())
+                    .collect();
+                assert!(live.len() <= 20);
+                assert_eq!(outcome.report.kept_candidates, live.len());
+                assert_eq!(outcome.report.dropped_candidates + live.len(), items.len());
+                assert_eq!(
+                    outcome.dropped.len(),
+                    if remove { 0 } else { items.len() - live.len() }
+                );
+                for id in PRUNING_ERROR_IDS {
+                    assert!(live.contains(&&items[id]), "removed failure {id}");
+                }
+            }
+            times.sort_unstable();
+            // With nine samples nearest-rank p95 is the maximum.
+            let p95 = times[8];
+            eprintln!(
+                "C13: bounded={bounded}, remove={remove}, {} bytes, p50={:?}, p95={p95:?}",
+                input.len(),
+                times[4]
+            );
+            slowest = slowest.max(p95);
+        }
+        assert!(
+            slowest < Duration::from_millis(20),
+            "warmed selector p95: {slowest:?}"
+        );
+    }
+
+    #[cfg(feature = "tiktoken")]
+    #[test]
+    #[ignore = "manual release-mode C13 full Core request latency measurement"]
+    fn thousand_row_pruning_end_to_end_with_exact_tokens() {
+        use crate::Fidelity;
+
+        let _ = c13::measure_request_modes(&[
+            (Fidelity::Lossy, false),
+            (Fidelity::Reversible, true),
+            (Fidelity::Reversible, false),
+        ]);
+    }
+
+    #[cfg(feature = "tiktoken")]
+    #[test]
+    #[ignore = "manual release-mode C13 reversible preview latency qualification, no publication"]
+    fn thousand_row_pruning_preview_latency_with_exact_tokens() {
+        c13::assert_preview_gate();
+    }
+
+    #[test]
+    fn exact_trials_do_not_recount_an_unchanged_array() {
+        let p = padding();
+        let input = serde_json::to_vec(&serde_json::json!({
+            "items": (0..6).map(|i| serde_json::json!({"id": i, "pad": p})).collect::<Vec<_>>(),
+        }))
+        .unwrap();
+        let empty_array_counts = std::cell::Cell::new(0);
+        let single_row_trials = std::cell::Cell::new(0);
+        let estimator = ObserveCount(|bytes: &[u8]| {
+            if bytes == b"[]" {
+                empty_array_counts.set(empty_array_counts.get() + 1);
+            } else if bytes.starts_with(b"[{") {
+                single_row_trials.set(single_row_trials.get() + 1);
+            }
+            ByteHeuristicEstimator.count_bytes(bytes)
+        });
+        let PruneAttempt::Selected(outcome, false) = prune_with_counts(
+            PruneInput::Raw(&input),
+            &opts(0.0),
+            (0, None),
+            true,
+            None,
+            None,
+            PruneCounter::Bounded(&estimator, &mut || false),
+        )
+        .unwrap() else {
+            panic!("expected all optional rows to be removed");
+        };
+        assert_eq!(outcome.json["items"], serde_json::json!([]));
+        assert_eq!(single_row_trials.get(), 6);
+        assert_eq!(empty_array_counts.get(), 1);
+    }
+
+    #[test]
+    fn exact_trials_pass_the_unchanged_array_to_replacement_accounting() {
+        use std::cell::Cell;
+
+        struct CountReplacements(Cell<usize>);
+        impl TokenEstimator for CountReplacements {
+            fn info(&self) -> crate::report::EstimatorInfo {
+                ByteHeuristicEstimator.info()
+            }
+
+            fn count_bytes(&self, bytes: &[u8]) -> usize {
+                bytes.len()
+            }
+
+            fn count_bytes_after_replacement(
+                &self,
+                before: &[u8],
+                after: &[u8],
+                original_tokens: usize,
+            ) -> usize {
+                assert_eq!(original_tokens, before.len());
+                let original: Vec<Value> = serde_json::from_slice(before).unwrap();
+                let trial: Vec<Value> = serde_json::from_slice(after).unwrap();
+                assert_eq!(serde_json::to_vec(&original).unwrap(), before);
+                assert_eq!(serde_json::to_vec(&trial).unwrap(), after);
+                assert_eq!(original.len(), trial.len());
+                assert!(original.iter().all(|row| row.get("$tf_ref").is_some()));
+                assert_eq!(
+                    trial.iter().filter(|row| row.get("pad").is_some()).count(),
+                    1
+                );
+                self.0.set(self.0.get() + 1);
+                after.len()
+            }
+        }
+
+        let p = format!("{}\n\"é🌲", padding());
+        let input = serde_json::to_vec(&serde_json::json!({
+            "items": (0..6).map(|i| serde_json::json!({"id": i, "pad": p})).collect::<Vec<_>>(),
+        }))
+        .unwrap();
+        let estimator = CountReplacements(Cell::new(0));
+        let outcome = prune(&input, &opts(0.0), &estimator).unwrap().unwrap();
+        assert_eq!(outcome.dropped.len(), 6);
+        assert_eq!(estimator.0.get(), 6);
+    }
+
+    #[test]
+    fn preserve_pattern_audit_discards_the_proposal_on_mid_row_expiry() {
+        use std::cell::Cell;
+
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "items": [
+                {"id":1,"details":[{"note":"routine"}, {"key":"KEEP","pad":padding()}]},
+                {"id":2,"details":[{"note":"routine"}, {"key":"ordinary","pad":padding()}]}
+            ]
+        }))
+        .unwrap();
+        let patterns = PreservePatterns::compile(&["^KEEP$".into()])
+            .unwrap()
+            .unwrap();
+        let run = |patterns: Option<&PreservePatterns>, stop: Option<usize>| {
+            let checks = Cell::new(0);
+            let mut expired = || {
+                checks.set(checks.get() + 1);
+                stop.is_some_and(|limit| checks.get() >= limit)
+            };
+            let proposal = prune_with_counts(
+                PruneInput::Raw(&bytes),
+                &opts(0.0),
+                (0, Some(0)),
+                false,
+                None,
+                patterns,
+                PruneCounter::Bounded(&ByteHeuristicEstimator, &mut expired),
+            )
+            .unwrap();
+            (proposal, checks.get())
+        };
+        let (baseline, before_audit) = run(None, None);
+        let PruneAttempt::Selected(baseline, false) = baseline else {
+            panic!("control must select both optional rows");
+        };
+        assert_eq!(baseline.dropped.len(), 2);
+        assert!(matches!(
+            run(Some(&patterns), None).0,
+            PruneAttempt::ProtectedRows
+        ));
+
+        let (interrupted, checks) = run(Some(&patterns), Some(before_audit + 4));
+        assert!(matches!(interrupted, PruneAttempt::Uncounted));
+        assert_eq!(checks, before_audit + 4);
+    }
+
+    #[test]
+    fn a_batch_with_only_errors_needs_no_candidate_counts_or_evidence() {
+        let bytes = br#"{"items":[{"failed":true},{"error_count":1},{"status":503}]}"#;
+        for remove in [false, true] {
+            let outcome = prune_with_counts(
+                PruneInput::Raw(bytes),
+                &opts(0.0),
+                (0, None),
+                remove,
+                None,
+                None,
+                PruneCounter::Bounded(
+                    &ObserveCount(|_: &[u8]| {
+                        panic!("error-only input need not evaluate a candidate")
+                    }),
+                    &mut || false,
+                ),
+            )
+            .unwrap();
+            assert!(matches!(outcome, PruneAttempt::Unchanged));
+        }
+    }
+
+    #[test]
+    fn mandatory_rows_still_supply_bm25_corpus_statistics() {
+        let items = vec![
+            serde_json::json!({"detail":"alpha","failed":false}),
+            serde_json::json!({"detail":"beta","failed":false}),
+            serde_json::json!({"detail":"beta","failed":false}),
+            serde_json::json!({"detail":"alpha","failed":true}),
+            serde_json::json!({"detail":"alpha","failed":true}),
+        ];
+        let kept: Vec<_> = items.iter().map(has_structural_failure_signal).collect();
+        let arrays = [EligibleArray {
+            path: "rows".into(),
+            pointer: "/rows".into(),
+            items: &items,
+        }];
+        let query = PruningQuery::new("alpha beta").unwrap();
+        let mut ranking = QueryRanking::new(&query);
+        let scores = &ranking.scores(&arrays, &[kept])[0];
+        assert!(scores[1] > scores[0], "beta is rarer in the original array");
+    }
+
+    #[test]
     fn is_deterministic_across_repeated_runs() {
         let p = padding();
         let input = serde_json::json!({"items": (0..15).map(|i| serde_json::json!({"n": i, "pad": p})).collect::<Vec<_>>()});
@@ -1007,6 +2184,62 @@ mod tests {
             a.dropped.iter().map(|d| &d.hash).collect::<Vec<_>>(),
             b.dropped.iter().map(|d| &d.hash).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn change_point_requires_contiguous_support_on_both_sides() {
+        for (rows, expected) in [
+            (serde_json::json!([10, 11, 10, 30, 29, 31]), true),
+            (serde_json::json!([30, 29, 31, 10, 10, 11]), true),
+            (serde_json::json!([10, 10, 10, 30, 10, 10]), false),
+            (serde_json::json!([10, 11, 12, 13, 14, 15]), false),
+            (
+                serde_json::json!([{"ms":10}, {}, {"ms":10}, {"ms":30}, {"ms":30}, {"ms":30}]),
+                false,
+            ),
+        ] {
+            let items = rows.as_array().unwrap();
+            assert_eq!(is_numeric_change_point(items, 3), expected, "{rows}");
+            assert!(!is_numeric_change_point(items, 2));
+            assert!(!is_numeric_change_point(items, 4));
+        }
+    }
+
+    #[test]
+    fn a_tight_pruning_budget_keeps_the_start_of_a_sustained_numeric_shift() {
+        let p = padding();
+        let rows: Vec<_> = (0..12)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("{i:02}"),
+                    "latency_ms": if i < 6 { 100 } else { 200 },
+                    "note": if i == 3 { "urgent" } else { "steady" },
+                    "pad": p,
+                })
+            })
+            .collect();
+        let input = serde_json::to_vec(&serde_json::json!({"items":rows})).unwrap();
+        let query = PruningQuery::new("urgent").unwrap();
+        for remove in [false, true] {
+            // With one slot, an explicit query still outranks the detected boundary.
+            for (mut ranking, expected) in [(None, "06"), (Some(QueryRanking::new(&query)), "03")] {
+                let PruneAttempt::Selected(outcome, false) = prune_with_counts(
+                    PruneInput::Raw(&input),
+                    &opts(0.1),
+                    (0, None),
+                    remove,
+                    ranking.as_mut(),
+                    None,
+                    PruneCounter::Unbounded(&ByteHeuristicEstimator),
+                )
+                .unwrap() else {
+                    panic!("expected a pruning proposal with remove={remove}");
+                };
+                let output = outcome.json["items"].as_array().unwrap();
+                let retained: Vec<_> = output.iter().filter_map(|row| row["id"].as_str()).collect();
+                assert_eq!(retained, [expected], "remove={remove}");
+            }
+        }
     }
 
     #[test]
@@ -1084,7 +2317,15 @@ mod tests {
         let bytes = serde_json::to_vec(&input).unwrap();
         let mut arrays = Vec::new();
         let value: Value = serde_json::from_slice(&bytes).unwrap();
-        collect_eligible_arrays(&value, String::new(), String::new(), &mut arrays);
+        collect_eligible_arrays(
+            &value,
+            String::new(),
+            String::new(),
+            &mut arrays,
+            MIN_ARRAY_LEN,
+            &mut || false,
+        )
+        .unwrap();
         assert_eq!(
             arrays.len(),
             1,
@@ -1250,9 +2491,25 @@ mod tests {
         let bytes = serde_json::to_vec(&input).unwrap();
         let value: Value = serde_json::from_slice(&bytes).unwrap();
         let mut arrays = Vec::new();
-        collect_eligible_arrays(&value, String::new(), String::new(), &mut arrays);
+        collect_eligible_arrays(
+            &value,
+            String::new(),
+            String::new(),
+            &mut arrays,
+            MIN_ARRAY_LEN,
+            &mut || false,
+        )
+        .unwrap();
         let mut paths: Vec<&str> = arrays.iter().map(|a| a.path.as_str()).collect();
         paths.sort_unstable();
         assert_eq!(paths, vec!["a", "b.c"]);
+        for array in arrays {
+            let original = value.pointer(&array.pointer).unwrap().as_array().unwrap();
+            assert!(
+                std::ptr::eq(array.items.as_ptr(), original.as_ptr()),
+                "selection must borrow the input rows at {}",
+                array.pointer
+            );
+        }
     }
 }

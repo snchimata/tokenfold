@@ -1,5 +1,6 @@
 {
   "name": "tokenfold",
+  "mcpName": "io.github.snchimata/tokenfold",
   "version": "0.6.2",
   "description": "Native in-process token budget fitting for text and provider requests.",
   "license": "Apache-2.0",
@@ -37,9 +38,9 @@
       "import": "./dist/index.js"
     },
     "./package.json": "./package.json",
-    "./cli": {
-      "types": "./dist/cli.d.ts",
-      "import": "./dist/cli.js"
+    "./lowlevel": {
+      "types": "./dist/lowlevel.d.ts",
+      "import": "./dist/lowlevel.js"
     }
   },
   "files": [
@@ -64,7 +65,9 @@
     "@tokenfold/native-darwin-arm64": "0.6.2",
     "@tokenfold/native-linux-x64": "0.6.2",
     "@tokenfold/native-linux-arm64": "0.6.2",
-    "@tokenfold/native-win32-x64": "0.6.2"
+    "@tokenfold/native-win32-x64": "0.6.2",
+    "@tokenfold/native-linux-x64-musl": "0.6.2",
+    "@tokenfold/native-linux-arm64-musl": "0.6.2"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

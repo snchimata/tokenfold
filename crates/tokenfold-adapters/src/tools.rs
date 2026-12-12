@@ -24,7 +24,61 @@
 //! in [`ToolSelection::unknown`] rather than being fabricated. Silently adding a tool that the
 //! provider does not have would produce a request that fails far from its cause.
 
-use serde_json::Value;
+use serde_json::{Value, json};
+
+use crate::AdapterFormat;
+
+pub const RETRIEVE_TOOL_NAME: &str = "tokenfold_retrieve";
+const RETRIEVE_MCP_ALIAS: &str = "mcp__tokenfold__tokenfold_retrieve";
+
+pub(crate) fn is_retrieve_name(name: &str) -> bool {
+    matches!(name, RETRIEVE_TOOL_NAME | RETRIEVE_MCP_ALIAS)
+}
+
+/// Build a tool definition, not an invocation or an instruction to modify a request.
+pub fn retrieve_tool(format: AdapterFormat) -> Option<Value> {
+    let required = if format == AdapterFormat::AnthropicMessages {
+        json!(["ref"])
+    } else {
+        json!(["ref", "query"])
+    };
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "ref": {"type": "string", "description": "The marker JSON or SHA-256 hash, as text."},
+            "query": {"type": ["string", "null"], "description": "Optional whole-word filter. Use null to retrieve without filtering."}
+        },
+        "required": required,
+        "additionalProperties": false
+    });
+    let description = "Retrieve the exact original for a Tokenfold reference.";
+    Some(match format {
+        AdapterFormat::OpenAiChat => json!({"type":"function","function":{
+            "name":RETRIEVE_TOOL_NAME, "description":description, "parameters":schema, "strict":true
+        }}),
+        AdapterFormat::OpenAiResponses => json!({
+            "type":"function", "name":RETRIEVE_TOOL_NAME, "description":description,
+            "parameters":schema, "strict":true
+        }),
+        AdapterFormat::AnthropicMessages => json!({
+            "name":RETRIEVE_TOOL_NAME, "description":description, "input_schema":schema
+        }),
+        _ => return None,
+    })
+}
+
+pub(crate) fn catalog_declares_retrieve(body: &Value) -> bool {
+    body["tools"].as_array().is_some_and(|tools| {
+        tools.iter().any(|tool| {
+            tool_name(tool).as_deref().is_some_and(is_retrieve_name)
+                || (tool["type"] == "namespace"
+                    && matches!(tool["name"].as_str(), Some("tokenfold" | "mcp__tokenfold"))
+                    && tool["tools"].as_array().is_some_and(|nested| {
+                        nested.iter().any(|tool| tool["name"] == RETRIEVE_TOOL_NAME)
+                    }))
+        })
+    })
+}
 
 /// Bounds and the on/off switch. Off by default.
 #[derive(Debug, Clone, PartialEq, Eq)]

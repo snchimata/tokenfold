@@ -1,0 +1,4 @@
+# Official provider compatibility tests only; not Tokenfold runtime dependencies.
+openai==3.65.0
+anthropic==2.18.0
+httpx2==2.18.1

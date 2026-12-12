@@ -1,6 +1,6 @@
 //! `tokenfold.toml` / env-var / flag precedence: flags beat environment variables, which beat
 //! the config file (`tokenfold.toml` / `.tokenfoldrc`), which beats built-in defaults. Only the
-//! `[compression]`, `[output]`, `[safety]`, `[retrieval]`, `[analytics]`, and `[filters]`
+//! `[compression]`, `[policy]`, `[output]`, `[safety]`, `[retrieval]`, `[analytics]`, and `[filters]`
 //! sections are implemented — the remaining documented sections (`proxy`,
 //! `update`, `benchmark`, `estimator`) describe subsystems that don't exist yet (v0.2+); they
 //! parse as ignored unknown top-level tables rather than being rejected, so a config file
@@ -9,15 +9,22 @@
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use tokenfold_core::config::{
+    AnalyticsSection, CompressorControls, PolicySection, SavingsDefaults, env_bool, env_csv,
+    env_string, load_host_config, load_local_config_with_project_source,
+};
 use tokenfold_core::{InputFormat, Preset, TaskScope, TokenFoldError};
 
 use crate::args::{PresetArg, TaskScopeArg};
 use crate::format::FormatArg;
 
+pub mod show;
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RawConfig {
     compression: CompressionSection,
+    policy: PolicySection,
     output: OutputSection,
     retrieval: RetrievalSection,
     analytics: AnalyticsSection,
@@ -32,6 +39,7 @@ struct CompressionSection {
     format: Option<String>,
     task_scope: Option<TaskScopeArg>,
     preserve_latest_user_message: Option<bool>,
+    compressors: Option<Vec<String>>,
     disabled: Vec<String>,
     experimental: bool,
     enable: Vec<String>,
@@ -45,17 +53,16 @@ struct OutputSection {
     json: bool,
 }
 
-/// `[retrieval]` — settings for the reversible evidence store. `store_originals`/`namespace`
-/// are threaded into `CompressionPolicy` (see `build_policy`); `ttl_seconds`/`max_store_bytes`
-/// only affect `tokenfold retrieve`'s store construction in this pass — `compress`/`wrap`-time
-/// storage always uses `retrieval_store`'s own default TTL/backend/path (a documented v0.2 scope
-/// cut against the store's planned TTL/max-size/gc lifecycle).
-#[derive(Debug, Default, Deserialize)]
+/// `[retrieval]` — settings for publishing and reading reversible evidence.
+#[derive(Debug, Default, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 struct RetrievalSection {
     store_originals: bool,
     namespace: Option<String>,
     ttl_seconds: Option<u64>,
+    /// Accepted when the CLI shares a host config with the proxy; only the proxy runs this timer.
+    #[serde(rename = "gc_interval_secs")]
+    _gc_interval_secs: Option<u64>,
     max_store_bytes: Option<u64>,
     backend: Option<String>,
     store_path: Option<PathBuf>,
@@ -63,18 +70,6 @@ struct RetrievalSection {
     authorized_namespaces: Vec<String>,
     /// EP-05: per-retrieval restored-context byte budget. Absent means unbounded.
     max_restore_bytes: Option<usize>,
-}
-
-/// `[analytics]` — settings for the local stats ledger. `deny_unknown_fields` below makes these
-/// four the complete accepted key set: `enabled`, `ledger_db`, `retention_days`,
-/// `hash_project_paths`.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct AnalyticsSection {
-    enabled: Option<bool>,
-    ledger_db: Option<PathBuf>,
-    retention_days: Option<u64>,
-    hash_project_paths: Option<bool>,
 }
 
 /// `[filters]` — filter-pack discovery and trust settings. `deny_unknown_fields` below makes
@@ -95,6 +90,7 @@ pub struct CliOverrides {
     pub preset: Option<PresetArg>,
     pub target_tokens: Option<usize>,
     pub format: Option<FormatArg>,
+    pub compressors: Vec<String>,
     pub disable: Vec<String>,
     pub json: bool,
     pub no_color: bool,
@@ -104,13 +100,21 @@ pub struct CliOverrides {
     pub enable: Vec<String>,
     pub store_originals: bool,
     pub retrieve_namespace: Option<String>,
+    pub retrieval_ttl_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Effective {
     pub preset: Preset,
     pub target_tokens: Option<usize>,
-    /// `None` means the user did not pin a format: sniff it per-input (see `format::detect_format`).
+    pub savings_profile: Option<SavingsDefaults>,
+    pub default_keep_ratio: Option<f64>,
+    pub deadline_ms: Option<u64>,
+    pub thresholds: tokenfold_core::budget::SizeThresholds,
+    pub reserve_output_tokens: usize,
+    pub role_policy: tokenfold_core::budget::RolePolicy,
+    pub tool_policy: tokenfold_core::config::ToolPolicySettings,
+    /// `None` means the user did not pin a format: detect it per input in core.
     pub format: Option<InputFormat>,
     pub task_scope: TaskScope,
     pub disabled: Vec<String>,
@@ -147,13 +151,117 @@ pub struct Effective {
 pub struct Resolved {
     pub effective: Effective,
     pub config_path: Option<PathBuf>,
+    pub project_retrieval_settings: bool,
+}
+
+pub struct FeatureSelection {
+    pub task_scope: TaskScope,
+    pub experimental: bool,
+    pub enable: Vec<String>,
+}
+
+impl FeatureSelection {
+    pub fn load_host(
+        explicit: Option<&Path>,
+        overrides: &CliOverrides,
+    ) -> Result<Self, TokenFoldError> {
+        // Keep ignoring unrelated config keys at MCP startup.
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Config {
+            compression: SelectionSection,
+        }
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct SelectionSection {
+            task_scope: Option<TaskScopeArg>,
+            experimental: bool,
+            enable: Vec<String>,
+        }
+        let Config { compression } = load_host_config(explicit)?;
+        Self::resolve(
+            overrides,
+            compression.task_scope,
+            compression.experimental,
+            compression.enable,
+        )
+    }
+
+    fn resolve(
+        overrides: &CliOverrides,
+        task_scope: Option<TaskScopeArg>,
+        experimental: bool,
+        file_enable: Vec<String>,
+    ) -> Result<Self, TokenFoldError> {
+        let validate = |ids: &[String], source| {
+            for id in ids {
+                tokenfold_core::modes::validate_compressor_id(id, false).map_err(|_| {
+                    TokenFoldError::ConfigError(format!("unknown compressor ID in {source}"))
+                })?;
+            }
+            Ok::<_, TokenFoldError>(())
+        };
+        validate(&file_enable, "[compression].enable")?;
+        let env_enable = env_csv("TOKENFOLD_COMPRESSION_ENABLE");
+        if let Some(ids) = &env_enable {
+            validate(ids, "TOKENFOLD_COMPRESSION_ENABLE")?;
+        }
+        let enable = if overrides.enable.is_empty() {
+            env_enable.unwrap_or(file_enable)
+        } else {
+            CompressorControls::validate_flags(&overrides.enable, &[])?;
+            overrides.enable.clone()
+        };
+        let task_scope = if let Some(scope) = overrides.task_scope {
+            scope.to_core()
+        } else if let Some(scope) = env_string("TOKENFOLD_COMPRESSION_TASK_SCOPE") {
+            TaskScopeArg::parse(&scope)
+                .map_err(TokenFoldError::ConfigError)?
+                .to_core()
+        } else {
+            task_scope.map_or(TaskScope::All, TaskScopeArg::to_core)
+        };
+        let experimental = resolve_bool(
+            overrides.experimental,
+            "TOKENFOLD_COMPRESSION_EXPERIMENTAL",
+            experimental,
+        )?;
+        Ok(Self {
+            task_scope,
+            experimental,
+            enable,
+        })
+    }
 }
 
 pub fn resolve(
     overrides: &CliOverrides,
     explicit_config: Option<&Path>,
 ) -> Result<Resolved, TokenFoldError> {
-    let (cfg, config_path) = load(explicit_config)?;
+    let (cfg, config_path, from_project) =
+        load_local_config_with_project_source::<RawConfig>(explicit_config)?;
+    resolve_loaded(overrides, cfg, config_path, from_project)
+}
+
+pub fn resolve_trusted(explicit_config: Option<&Path>) -> Result<Effective, TokenFoldError> {
+    let cfg = load_host_config::<RawConfig>(explicit_config)?;
+    resolve_loaded(&CliOverrides::default(), cfg, None, false).map(|resolved| resolved.effective)
+}
+
+fn resolve_loaded(
+    overrides: &CliOverrides,
+    cfg: RawConfig,
+    config_path: Option<PathBuf>,
+    from_project: bool,
+) -> Result<Resolved, TokenFoldError> {
+    let project_retrieval_settings = from_project && cfg.retrieval != RetrievalSection::default();
+    let (savings_profile, default_keep_ratio) = if from_project {
+        (None, None)
+    } else {
+        let profile = cfg.policy.savings_defaults()?;
+        let ratio = cfg.policy.default_keep_ratio(profile.as_ref())?;
+        (profile, ratio)
+    };
 
     let preset = match overrides.preset {
         Some(m) => m.to_core(),
@@ -179,7 +287,12 @@ pub fn resolve(
         })?)
     } else {
         cfg.compression.target_tokens
-    };
+    }
+    .or_else(|| {
+        savings_profile
+            .as_ref()
+            .and_then(|profile| profile.target_tokens)
+    });
 
     let format = if let Some(f) = overrides.format {
         Some(f.to_input_format())
@@ -201,39 +314,22 @@ pub fn resolve(
     // `auto` is the same as "unset": both mean "sniff the format from content".
     let format = format.filter(|f| !matches!(f, InputFormat::Auto));
 
-    let task_scope = if let Some(t) = overrides.task_scope {
-        t.to_core()
-    } else if let Some(s) = env_string("TOKENFOLD_COMPRESSION_TASK_SCOPE") {
-        TaskScopeArg::parse(&s)
-            .map_err(TokenFoldError::ConfigError)?
-            .to_core()
-    } else if let Some(t) = cfg.compression.task_scope {
-        t.to_core()
-    } else {
-        TaskScope::All
-    };
-
-    let disabled = if !overrides.disable.is_empty() {
-        overrides.disable.clone()
-    } else if let Some(v) = env_csv("TOKENFOLD_COMPRESSION_DISABLED") {
-        v
-    } else {
-        cfg.compression.disabled.clone()
-    };
-
-    let enable = if !overrides.enable.is_empty() {
-        overrides.enable.clone()
-    } else if let Some(v) = env_csv("TOKENFOLD_COMPRESSION_ENABLE") {
-        v
-    } else {
-        cfg.compression.enable.clone()
-    };
-
-    let experimental = resolve_bool(
-        overrides.experimental,
-        "TOKENFOLD_COMPRESSION_EXPERIMENTAL",
+    let FeatureSelection {
+        task_scope,
+        experimental,
+        enable,
+    } = FeatureSelection::resolve(
+        overrides,
+        cfg.compression.task_scope,
         cfg.compression.experimental,
+        cfg.compression.enable,
     )?;
+
+    let disabled = CompressorControls {
+        compressors: cfg.compression.compressors,
+        disabled: cfg.compression.disabled,
+    }
+    .resolve(&overrides.compressors, &overrides.disable)?;
 
     let preserve_latest_user_message = if let Some(v) =
         env_bool("TOKENFOLD_COMPRESSION_PRESERVE_LATEST_USER_MESSAGE").transpose()?
@@ -276,7 +372,9 @@ pub fn resolve(
         "default".to_string()
     };
 
-    let retrieval_ttl_seconds = if let Some(raw) = env_string("TOKENFOLD_RETRIEVAL_TTL_SECONDS") {
+    let retrieval_ttl_seconds = if let Some(ttl) = overrides.retrieval_ttl_seconds {
+        Some(ttl)
+    } else if let Some(raw) = env_string("TOKENFOLD_RETRIEVAL_TTL_SECONDS") {
         Some(raw.trim().parse::<u64>().map_err(|_| {
             TokenFoldError::ConfigError(format!(
                 "invalid integer for TOKENFOLD_RETRIEVAL_TTL_SECONDS: {raw:?}"
@@ -340,38 +438,7 @@ pub fn resolve(
             cfg.retrieval.max_restore_bytes
         };
 
-    let analytics_enabled = if let Some(v) = env_bool("TOKENFOLD_ANALYTICS_ENABLED").transpose()? {
-        v
-    } else {
-        cfg.analytics.enabled.unwrap_or(true)
-    };
-
-    let analytics_ledger_path = if let Some(raw) = env_string("TOKENFOLD_ANALYTICS_LEDGER_DB") {
-        PathBuf::from(raw)
-    } else {
-        cfg.analytics
-            .ledger_db
-            .clone()
-            .unwrap_or_else(tokenfold_core::stats::LedgerStore::default_path)
-    };
-
-    let analytics_retention_days =
-        if let Some(raw) = env_string("TOKENFOLD_ANALYTICS_RETENTION_DAYS") {
-            raw.trim().parse::<u64>().map_err(|_| {
-                TokenFoldError::ConfigError(format!(
-                    "invalid integer for TOKENFOLD_ANALYTICS_RETENTION_DAYS: {raw:?}"
-                ))
-            })?
-        } else {
-            cfg.analytics.retention_days.unwrap_or(90)
-        };
-
-    let analytics_hash_project_paths =
-        if let Some(v) = env_bool("TOKENFOLD_ANALYTICS_HASH_PROJECT_PATHS").transpose()? {
-            v
-        } else {
-            cfg.analytics.hash_project_paths.unwrap_or(true)
-        };
+    let analytics = cfg.analytics.resolve()?;
 
     let filters_enabled = if let Some(v) = env_bool("TOKENFOLD_FILTERS_ENABLED").transpose()? {
         v
@@ -422,6 +489,22 @@ pub fn resolve(
         effective: Effective {
             preset,
             target_tokens,
+            savings_profile,
+            default_keep_ratio,
+            deadline_ms: cfg.policy.deadline_ms()?,
+            thresholds: cfg.policy.thresholds,
+            reserve_output_tokens: if from_project {
+                0
+            } else {
+                cfg.policy.reserve_output_tokens
+            },
+            // A discovered worktree must not opt the caller into rewriting instructions.
+            role_policy: if from_project {
+                Default::default()
+            } else {
+                cfg.policy.role_policy
+            },
+            tool_policy: cfg.policy.trusted_tool_policy(from_project)?,
             format,
             task_scope,
             disabled,
@@ -439,10 +522,10 @@ pub fn resolve(
             retrieval_store_path,
             retrieval_authorized_namespaces,
             retrieval_max_restore_bytes,
-            analytics_enabled,
-            analytics_ledger_path,
-            analytics_retention_days,
-            analytics_hash_project_paths,
+            analytics_enabled: analytics.enabled,
+            analytics_ledger_path: analytics.ledger_path,
+            analytics_retention_days: analytics.retention_days,
+            analytics_hash_project_paths: analytics.hash_project_paths,
             filters_enabled,
             filters_project_filters_path,
             filters_user_filters_path,
@@ -450,75 +533,8 @@ pub fn resolve(
             filters_trust_project_filters,
         },
         config_path,
+        project_retrieval_settings,
     })
-}
-
-fn discover_config_path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("TOKENFOLD_CONFIG") {
-        return Some(PathBuf::from(p));
-    }
-    for candidate in ["tokenfold.toml", ".tokenfoldrc"] {
-        let p = PathBuf::from(candidate);
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| home_dir().map(|h| h.join(".config")));
-    if let Some(dir) = xdg_config_home {
-        let p = dir.join("tokenfold").join("config.toml");
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    if let Some(home) = home_dir() {
-        let p = home.join(".tokenfoldrc");
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    None
-}
-
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-}
-
-fn load(explicit_path: Option<&Path>) -> Result<(RawConfig, Option<PathBuf>), TokenFoldError> {
-    let path = match explicit_path {
-        Some(p) => Some(p.to_path_buf()),
-        None => discover_config_path(),
-    };
-    let Some(path) = path else {
-        return Ok((RawConfig::default(), None));
-    };
-    let text = std::fs::read_to_string(&path).map_err(|e| {
-        TokenFoldError::ConfigError(format!("failed to read {}: {e}", path.display()))
-    })?;
-    let cfg: RawConfig = toml::from_str(&text).map_err(|e| {
-        TokenFoldError::ConfigError(format!("invalid config at {}: {e}", path.display()))
-    })?;
-    Ok((cfg, Some(path)))
-}
-
-fn env_string(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|s| !s.is_empty())
-}
-
-fn env_csv(name: &str) -> Option<Vec<String>> {
-    env_string(name).map(|raw| {
-        raw.split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect()
-    })
-}
-
-fn env_bool(name: &str) -> Option<Result<bool, TokenFoldError>> {
-    env_string(name).map(|raw| parse_bool(name, &raw))
 }
 
 /// `flags > env > config` for a boolean setting. The CLI layer only ever contributes `true`
@@ -535,20 +551,11 @@ fn resolve_bool(cli_true: bool, env_name: &str, config_val: bool) -> Result<bool
     Ok(config_val)
 }
 
-fn parse_bool(name: &str, raw: &str) -> Result<bool, TokenFoldError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(true),
-        "0" | "false" | "no" | "off" => Ok(false),
-        _ => Err(TokenFoldError::ConfigError(format!(
-            "invalid boolean for {name}: {raw:?}"
-        ))),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    use tokenfold_core::config::parse_bool;
 
     // Env vars are process-global; serialize every test that touches them (or writes a shared
     // temp config file) so parallel `cargo test` threads don't race each other.
@@ -671,17 +678,12 @@ mod tests {
         // test could observe a half-mutated environment another test is concurrently writing, and
         // the assertion below would depend on which thread won the race.
         let _g = lock();
-        // secret_redaction rejection itself is enforced by CompressionPolicyBuilder::build,
-        // but `resolve()` must still surface the id through unmodified so that check can fire.
         let overrides = CliOverrides {
             disable: vec!["secret_redaction".to_string()],
             ..Default::default()
         };
-        let resolved = resolve(&overrides, None).unwrap();
-        assert_eq!(
-            resolved.effective.disabled,
-            vec!["secret_redaction".to_string()]
-        );
+        let err = resolve(&overrides, None).unwrap_err();
+        assert!(matches!(err, TokenFoldError::InvalidInput(_)));
     }
 
     #[test]

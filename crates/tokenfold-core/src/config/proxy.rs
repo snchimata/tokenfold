@@ -1,0 +1,962 @@
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use clap::{ArgAction, CommandFactory, Parser, error::ErrorKind, parser::ValueSource};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::TokenFoldError;
+use crate::{Preset, Representation};
+
+/// Conservative forwarding limit from the Windows loopback tool-schema pilot.
+pub const DEFAULT_MAX_COMPRESS_BYTES: usize = 256 * 1024;
+const DEFAULT_MAX_BODY_BYTES: usize = 100 * 1024 * 1024;
+pub const DEFAULT_UPSTREAM_TIMEOUT_SECS: u64 = 300;
+const CLAUDE_LAUNCH_UPSTREAM_TIMEOUT_SECS: u64 = 660;
+pub const DEFAULT_UPSTREAM_POOL_MAX_IDLE: u16 = 10;
+pub const DEFAULT_UPSTREAM_POOL_MAX_IDLE_PER_HOST: u16 = 3;
+pub const UPSTREAM_PROVIDER_LABELS: [&str; 5] =
+    ["ollama", "vllm", "llama.cpp", "openai-compatible", "gemini"];
+
+/// HTTP proxy that compresses provider-shaped JSON requests before forwarding them upstream.
+/// Deliberately a separate binary rather than a `tokenfold` subcommand, so the HTTP server and
+/// its network surface stay out of the CLI.
+#[derive(Parser)]
+#[command(name = "tokenfold-proxy", version, about)]
+pub struct ProxyArgs {
+    /// Read settings from this host-managed config file.
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+    /// Probe the local proxy's /health and exit 0 when healthy or 1 otherwise.
+    #[arg(long, conflicts_with = "launch_stdio")]
+    pub healthcheck: bool,
+    /// Explicit data representation for the compression route and opted-in observations.
+    #[arg(long, default_value = "json")]
+    pub representation: Representation,
+    /// Allow reversible provider forwarding for requests that opt into storing originals.
+    #[arg(long, default_value = "lossless", value_parser = ["lossless", "reversible"])]
+    pub fidelity: String,
+    /// Default upstream base URL (e.g. <https://api.openai.com>), fixed at process start.
+    #[arg(long)]
+    pub upstream: Option<String>,
+    /// Optional default provider label: ollama, vllm, llama.cpp, openai-compatible or gemini.
+    #[arg(long)]
+    pub upstream_provider: Option<String>,
+    /// Trusted path route, `PREFIX=URL[,name=N][,provider=LABEL]` (repeatable).
+    #[arg(long = "route")]
+    pub routes: Vec<String>,
+    /// Trusted provider header: `[ROUTE:]NAME=ENV:VARIABLE` (repeatable).
+    #[arg(long = "route-header")]
+    pub route_headers: Vec<String>,
+    /// Exact HTTP(S) origin clients may select; repeat to allow additional origins.
+    #[arg(long)]
+    pub allow_client_upstream: Vec<String>,
+    /// Explicit HTTP(S) CONNECT proxy for provider requests.
+    #[arg(long)]
+    pub http_proxy: Option<String>,
+    /// Ignore ambient proxy settings for provider requests.
+    #[arg(long)]
+    pub no_env_proxy: bool,
+    /// Add PEM CA certificates to upstream TLS trust (verification remains enabled).
+    #[arg(long)]
+    pub ca_bundle: Option<PathBuf>,
+    /// Address to bind. Defaults to loopback; use --allow-non-loopback-bind to change that.
+    #[arg(long, default_value = "127.0.0.1:8787")]
+    pub bind: String,
+    /// Serve only on an owner-only Unix socket under the proxy run directory.
+    #[arg(long, conflicts_with_all = ["bind", "healthcheck", "launch_stdio", "allow_non_loopback_bind", "allow_unauthenticated_bind"])]
+    pub uds: Option<PathBuf>,
+    /// Permit plaintext upstreams beyond direct numeric loopback.
+    #[arg(long)]
+    pub insecure_upstream: bool,
+    /// Allow binding a non-loopback address.
+    #[arg(long)]
+    pub allow_non_loopback_bind: bool,
+    /// Read the remote-client proxy token from a file instead of TOKENFOLD_PROXY_TOKEN.
+    #[arg(long)]
+    pub token_file: Option<PathBuf>,
+    /// Additional allowed HTTP Host value (repeatable; optional port).
+    #[arg(long = "allowed-host")]
+    pub allowed_hosts: Vec<String>,
+    /// Permit remote clients without a token (only behind a trusted gateway).
+    #[arg(long)]
+    pub allow_unauthenticated_bind: bool,
+    /// Reject request bodies larger than this many bytes.
+    #[arg(long, default_value_t = DEFAULT_MAX_BODY_BYTES)]
+    pub max_body_bytes: usize,
+    /// Forward larger admitted bodies unchanged without attempting compression.
+    #[arg(long, default_value_t = DEFAULT_MAX_COMPRESS_BYTES)]
+    pub max_compress_bytes: usize,
+    /// Worker count (default: twice the available CPU count, clamped to 4-16).
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=256))]
+    pub workers: Option<u16>,
+    /// Pending application requests (default: twice the worker count).
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=1024))]
+    pub queue_capacity: Option<u16>,
+    /// Maximum idle upstream connections in total (0 disables idle reuse).
+    #[arg(long, default_value_t = DEFAULT_UPSTREAM_POOL_MAX_IDLE, value_parser = clap::value_parser!(u16).range(0..=256))]
+    pub upstream_pool_max_idle: u16,
+    /// Maximum idle upstream connections per endpoint (0 disables idle reuse).
+    #[arg(long, default_value_t = DEFAULT_UPSTREAM_POOL_MAX_IDLE_PER_HOST, value_parser = clap::value_parser!(u16).range(0..=256))]
+    pub upstream_pool_max_idle_per_host: u16,
+    /// Whole upstream exchange deadline, including SSE body (not an idle timeout).
+    #[arg(long, default_value_t = DEFAULT_UPSTREAM_TIMEOUT_SECS, value_parser = clap::value_parser!(u64).range(1..=86400))]
+    pub upstream_timeout_secs: u64,
+    /// Optional upstream socket establishment and TLS handshake limit.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=86400))]
+    pub connect_timeout_secs: Option<u64>,
+    /// Optional upstream response-header phase limit (not the response body).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=86400))]
+    pub response_timeout_secs: Option<u64>,
+    /// Optional upstream response-body phase limit, including SSE (not an idle timer).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=86400))]
+    pub stream_timeout_secs: Option<u64>,
+    /// Maximum extra attempts on upstream 429, 529 or a verified connection failure (0 disables).
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=3))]
+    pub retry_max_attempts: u8,
+    /// Drain deadline after a termination signal; forced exit is code 6.
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=300))]
+    pub shutdown_timeout_secs: u64,
+    /// Exit after this many seconds without active or queued requests. Omit to stay running.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=86400))]
+    pub idle_exit_secs: Option<u64>,
+    /// Private launcher protocol over inherited stdin/stdout pipes, not a host setting.
+    #[arg(long, hide = true)]
+    pub launch_stdio: bool,
+    /// Keep proxy state in memory and do not create a reusable run file.
+    #[arg(long)]
+    pub stateless: bool,
+    /// Disable request-body compression (pure passthrough proxy).
+    #[arg(long)]
+    pub no_compress: bool,
+    /// Project compression savings but send admitted provider request bytes unchanged.
+    #[arg(long)]
+    pub observe: bool,
+    /// Anthropic response usage seen by the client; provider billing always stays untouched.
+    #[arg(long, default_value = "provider", value_parser = ["provider", "uncompressed"])]
+    pub client_usage: String,
+    /// Stable pins per-session unit policy; token applies the current policy without a pin.
+    #[arg(long, default_value = "stable", value_parser = ["stable", "token"])]
+    pub cache_mode: String,
+    /// Opt into legacy whole-envelope JSON minification on Chat and Messages (token mode only).
+    #[arg(long)]
+    pub envelope_minify: bool,
+    /// Restrict optional compressors to these comma-separated IDs.
+    #[arg(long, value_delimiter = ',')]
+    pub compressors: Vec<String>,
+    /// Disable these optional compressors, even if allowlisted.
+    #[arg(long, value_delimiter = ',')]
+    pub disable: Vec<String>,
+    #[arg(long, default_value = "balanced")]
+    pub preset: String,
+    #[arg(long)]
+    pub target_tokens: Option<usize>,
+    /// Always rejected: secret redaction cannot be disabled in proxy preset.
+    #[arg(long = "unsafe-disable-redaction", hide = true)]
+    pub unsafe_disable_redaction: bool,
+    /// Retrieval-store backend used by `/v1/retrieve*` and `X-TokenFold-Store-Originals`.
+    #[arg(long, value_parser = ["filesystem", "memory", "sqlite"])]
+    pub retrieval_backend: Option<String>,
+    /// Retrieval-store filesystem root override; defaults to the standard XDG-based path.
+    #[arg(long)]
+    pub retrieval_store_path: Option<PathBuf>,
+    /// How long new originals are retrievable, in seconds.
+    #[arg(long)]
+    pub retrieval_ttl_secs: Option<u64>,
+    /// Maximum stored payload bytes before new writes are refused.
+    #[arg(long)]
+    pub retrieval_max_store_bytes: Option<u64>,
+    /// Seconds between background retrieval-store sweeps (default: 3600; 0 disables).
+    #[arg(long)]
+    pub retrieval_gc_interval_secs: Option<u64>,
+    /// Compatibility switch for the provider unit adapter, now enabled by default.
+    #[arg(long)]
+    pub observations: bool,
+    /// Skip tool results smaller than this many bytes. Below the threshold, re-encoding and
+    /// validation cost more than the compression can save.
+    #[arg(long, default_value_t = 0)]
+    pub observation_min_content_bytes: usize,
+    /// How long a session's committed observations are remembered. After this, a replayed
+    /// session is treated as unknown: no idempotence and no cross-turn claim.
+    #[arg(long, default_value_t = 3600)]
+    pub observation_session_ttl_secs: u64,
+    /// Most sessions tracked at once, so a caller cannot grow the map with session ids.
+    #[arg(long, default_value_t = 4096)]
+    pub observation_max_sessions: usize,
+    /// Persist observation fingerprints across restarts. Host-owned, exclusively locked file.
+    #[arg(long)]
+    pub observation_ledger_path: Option<PathBuf>,
+    /// Write private, rotated provider attempt JSONL (no request or response bodies).
+    #[arg(long)]
+    pub log_file: Option<PathBuf>,
+    /// Store private metadata-only compression receipts in this existing directory.
+    #[arg(long)]
+    pub receipts_dir: Option<PathBuf>,
+    /// Opt in to a private directory for bounded lossless result-cache snapshots.
+    #[arg(long)]
+    pub observation_cache_dir: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxySource {
+    Flag,
+    Environment,
+    ConfigFile,
+    SavingsProfile,
+    Default,
+}
+
+pub struct ResolvedProxyArgs {
+    pub args: ProxyArgs,
+    pub sources: BTreeMap<String, ProxySource>,
+    pub policy: super::PolicySection,
+    pub savings_profile: Option<super::SavingsDefaults>,
+    pub default_keep_ratio: Option<f64>,
+}
+
+impl ProxyArgs {
+    /// Reuse cannot substitute a different inbound admission limit.
+    pub fn uses_default_body_limit(&self) -> bool {
+        self.max_body_bytes == DEFAULT_MAX_BODY_BYTES
+    }
+
+    /// Reuse must also preserve the cap that decides whether a body is inspected and redacted.
+    pub fn uses_default_forwarding_limits(&self) -> bool {
+        self.uses_default_body_limit() && self.max_compress_bytes == DEFAULT_MAX_COMPRESS_BYTES
+    }
+
+    /// A borrowed process must not inherit or bypass configured upstream trust.
+    pub fn uses_default_tls_trust(&self) -> bool {
+        self.ca_bundle.is_none()
+            && std::env::var_os("SSL_CERT_FILE").is_none()
+            && std::env::var_os("SSL_CERT_DIR").is_none()
+    }
+
+    pub fn worker_count(&self) -> usize {
+        self.workers.map(usize::from).unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map_or(4, |cpus| usize::from(cpus).saturating_mul(2))
+                .clamp(4, 16)
+        })
+    }
+
+    pub fn effective_queue_capacity(&self) -> usize {
+        self.queue_capacity
+            .map(usize::from)
+            .unwrap_or_else(|| self.worker_count() * 2)
+    }
+
+    pub fn uses_default_upstream_pool(&self) -> bool {
+        self.upstream_pool_max_idle == DEFAULT_UPSTREAM_POOL_MAX_IDLE
+            && self.upstream_pool_max_idle_per_host == DEFAULT_UPSTREAM_POOL_MAX_IDLE_PER_HOST
+    }
+
+    fn launcher_exchange_default_secs(&self) -> u64 {
+        if self.client_usage == "uncompressed" {
+            CLAUDE_LAUNCH_UPSTREAM_TIMEOUT_SECS
+        } else {
+            DEFAULT_UPSTREAM_TIMEOUT_SECS
+        }
+    }
+
+    /// Launcher reuse supports only the upstream transport defaults for its usage mode.
+    pub fn uses_default_upstream_transport(&self) -> bool {
+        self.uses_default_upstream_pool()
+            && self.upstream_timeout_secs == self.launcher_exchange_default_secs()
+            && self.connect_timeout_secs.is_none()
+            && self.response_timeout_secs.is_none()
+            && self.stream_timeout_secs.is_none()
+            && self.retry_max_attempts == 0
+    }
+}
+
+impl ResolvedProxyArgs {
+    /// A deliberately allowlisted projection, not serialization of argv, paths or raw TOML.
+    pub fn public_view(&self) -> Result<Value, ProxyArgsError> {
+        let a = &self.args;
+        let source = |id: &str| {
+            self.sources
+                .get(id)
+                .copied()
+                .unwrap_or(ProxySource::Default)
+        };
+        let bind = proxy_bind_address(&a.bind, source("bind"))?;
+        proxy_preset(&a.preset, source("preset"))?;
+        let mut view = serde_json::Map::new();
+        for (id, value) in [
+            ("representation", json!(a.representation)),
+            (
+                "bind",
+                json!({"loopback": bind.ip().to_canonical().is_loopback(), "port": bind.port()}),
+            ),
+            ("insecure_upstream", json!(a.insecure_upstream)),
+            ("upstream_provider", json!(a.upstream_provider)),
+            ("no_env_proxy", json!(a.no_env_proxy)),
+            ("allow_non_loopback_bind", json!(a.allow_non_loopback_bind)),
+            (
+                "allow_unauthenticated_bind",
+                json!(a.allow_unauthenticated_bind),
+            ),
+            ("max_body_bytes", json!(a.max_body_bytes)),
+            ("max_compress_bytes", json!(a.max_compress_bytes)),
+            ("workers", json!(a.worker_count())),
+            ("queue_capacity", json!(a.effective_queue_capacity())),
+            ("upstream_pool_max_idle", json!(a.upstream_pool_max_idle)),
+            (
+                "upstream_pool_max_idle_per_host",
+                json!(a.upstream_pool_max_idle_per_host),
+            ),
+            ("upstream_timeout_secs", json!(a.upstream_timeout_secs)),
+            ("connect_timeout_secs", json!(a.connect_timeout_secs)),
+            ("response_timeout_secs", json!(a.response_timeout_secs)),
+            ("stream_timeout_secs", json!(a.stream_timeout_secs)),
+            ("retry_max_attempts", json!(a.retry_max_attempts)),
+            ("shutdown_timeout_secs", json!(a.shutdown_timeout_secs)),
+            ("idle_exit_secs", json!(a.idle_exit_secs)),
+            ("stateless", json!(a.stateless)),
+            ("no_compress", json!(a.no_compress)),
+            ("observe", json!(a.observe)),
+            ("preset", json!(a.preset.to_ascii_lowercase())),
+            ("target_tokens", json!(a.target_tokens)),
+            (
+                "unsafe_disable_redaction",
+                json!(a.unsafe_disable_redaction),
+            ),
+            (
+                "retrieval_backend",
+                json!(a.retrieval_backend.as_deref().unwrap_or(if a.stateless {
+                    "memory"
+                } else {
+                    "filesystem"
+                })),
+            ),
+            (
+                "retrieval_ttl_secs",
+                json!(
+                    a.retrieval_ttl_secs
+                        .unwrap_or(crate::retrieval_store::DEFAULT_TTL_SECONDS)
+                ),
+            ),
+            (
+                "retrieval_max_store_bytes",
+                json!(a.retrieval_max_store_bytes),
+            ),
+            (
+                "retrieval_gc_interval_secs",
+                json!(
+                    a.retrieval_gc_interval_secs
+                        .unwrap_or(super::DEFAULT_RETRIEVAL_GC_INTERVAL_SECS)
+                ),
+            ),
+            ("observations", json!(a.observations)),
+            ("cache_mode", json!(a.cache_mode)),
+            ("client_usage", json!(a.client_usage)),
+            ("envelope_minify", json!(a.envelope_minify)),
+            ("fidelity", json!(a.fidelity)),
+            (
+                "observation_min_content_bytes",
+                json!(a.observation_min_content_bytes),
+            ),
+            (
+                "observation_session_ttl_secs",
+                json!(a.observation_session_ttl_secs),
+            ),
+            (
+                "observation_max_sessions",
+                json!(a.observation_max_sessions),
+            ),
+        ] {
+            view.insert(id.into(), json!({"value":value,"source":source(id)}));
+        }
+        for (id, configured) in [
+            ("config", source("config") != ProxySource::Default),
+            ("upstream", a.upstream.is_some()),
+            ("http_proxy", a.http_proxy.is_some()),
+            ("ca_bundle", a.ca_bundle.is_some()),
+            ("token_file", a.token_file.is_some()),
+            ("log_file", a.log_file.is_some()),
+            ("receipts_dir", a.receipts_dir.is_some()),
+            ("retrieval_store_path", a.retrieval_store_path.is_some()),
+            (
+                "observation_ledger_path",
+                a.observation_ledger_path.is_some(),
+            ),
+            ("observation_cache_dir", a.observation_cache_dir.is_some()),
+        ] {
+            view.insert(
+                id.into(),
+                json!({"configured":configured,"source":source(id)}),
+            );
+        }
+        for (id, count) in [
+            ("allowed_hosts", a.allowed_hosts.len()),
+            ("routes", a.routes.len()),
+            ("route_headers", a.route_headers.len()),
+            ("allow_client_upstream", a.allow_client_upstream.len()),
+            ("compressors", a.compressors.len()),
+            ("disable", a.disable.len()),
+        ] {
+            view.insert(id.into(), json!({"count":count,"source":source(id)}));
+        }
+        Ok(Value::Object(view))
+    }
+}
+
+#[derive(Debug)]
+pub enum ProxyArgsError {
+    Cli(clap::Error),
+    Config(TokenFoldError),
+}
+
+impl ProxyArgsError {
+    fn config(message: impl Into<String>) -> Self {
+        Self::Config(TokenFoldError::ConfigError(message.into()))
+    }
+}
+
+pub fn proxy_bind_address(bind: &str, source: ProxySource) -> Result<SocketAddr, ProxyArgsError> {
+    bind.parse().map_err(|_| {
+        invalid_value(
+            source,
+            "invalid --bind address; expected an IP address and port",
+        )
+    })
+}
+
+pub fn proxy_preset(preset: &str, source: ProxySource) -> Result<Preset, ProxyArgsError> {
+    match preset.to_ascii_lowercase().as_str() {
+        "conservative" => Ok(Preset::Conservative),
+        "balanced" => Ok(Preset::Balanced),
+        "aggressive" => Ok(Preset::Aggressive),
+        _ => Err(invalid_value(
+            source,
+            "invalid --preset; expected conservative, balanced or aggressive",
+        )),
+    }
+}
+
+/// Parse the exact per-request preset spelling; startup flags retain their own rules.
+pub fn request_preset(value: &str) -> Result<Preset, &'static str> {
+    match value {
+        "conservative" => Ok(Preset::Conservative),
+        "balanced" => Ok(Preset::Balanced),
+        "aggressive" => Ok(Preset::Aggressive),
+        _ => Err("invalid X-TokenFold-Preset header"),
+    }
+}
+
+/// Parse the per-request target without printing the submitted value on error.
+pub fn request_target(value: &str) -> Result<usize, &'static str> {
+    value
+        .parse()
+        .map_err(|_| "invalid X-TokenFold-Target-Tokens header")
+}
+
+fn invalid_value(source: ProxySource, message: &'static str) -> ProxyArgsError {
+    if source == ProxySource::Flag {
+        ProxyArgsError::Cli(clap::Error::raw(ErrorKind::InvalidValue, message))
+    } else {
+        ProxyArgsError::config(message)
+    }
+}
+
+/// Apply host settings to the native proxy's existing CLI schema. Only explicitly supplied
+/// flags beat environment and file settings; Clap defaults are applied last.
+pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, ProxyArgsError> {
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct Config {
+        proxy: toml::Table,
+        retrieval: toml::Table,
+        policy: super::PolicySection,
+    }
+
+    let schema = ProxyArgs::command();
+    let flags = schema
+        .clone()
+        .try_get_matches_from(&argv)
+        .map_err(ProxyArgsError::Cli)?;
+    let config_env = std::env::var_os("TOKENFOLD_PROXY_CONFIG")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let config_path = flags
+        .get_one::<PathBuf>("config")
+        .cloned()
+        .or(config_env.clone());
+    let (file, loaded, _) = super::load::<Config>(config_path.as_deref(), false)
+        .map_err(|_| ProxyArgsError::config("could not read or parse trusted proxy config"))?;
+    let mut proxy = file.proxy;
+    let mut sources = BTreeMap::from([(
+        "config".into(),
+        if flags.get_one::<PathBuf>("config").is_some() {
+            ProxySource::Flag
+        } else if config_env.is_some() || std::env::var_os("TOKENFOLD_CONFIG").is_some() {
+            ProxySource::Environment
+        } else if loaded.is_some() {
+            ProxySource::ConfigFile
+        } else {
+            ProxySource::Default
+        },
+    )]);
+
+    let mut effective = argv.first().cloned().into_iter().collect::<Vec<_>>();
+    for arg in schema.get_arguments() {
+        let id = arg.get_id().as_str();
+        let Some(long) = arg.get_long() else { continue };
+        if matches!(
+            id,
+            "config" | "help" | "version" | "launch_stdio" | "healthcheck" | "uds"
+        ) {
+            continue;
+        }
+        let alias = retrieval_alias(id);
+        let saved = proxy
+            .remove(id)
+            .map(|value| (value, "proxy", id))
+            .or_else(|| {
+                let key = alias?.1;
+                file.retrieval
+                    .get(key)
+                    .cloned()
+                    .map(|value| (value, "retrieval", key))
+            });
+        let source = if flags.value_source(id) == Some(ValueSource::CommandLine) {
+            ProxySource::Flag
+        } else {
+            let variable = format!(
+                "TOKENFOLD_PROXY_{}",
+                long.to_ascii_uppercase().replace('-', "_")
+            );
+            let inherited = nonempty_env(&variable)
+                .map(|value| (&*variable, value))
+                .or_else(|| {
+                    (id == "log_file")
+                        .then(|| nonempty_env("TOKENFOLD_LOG"))
+                        .flatten()
+                        .map(|value| ("TOKENFOLD_LOG", value))
+                })
+                .or_else(|| {
+                    let key = alias?.0;
+                    nonempty_env(key).map(|value| (key, value))
+                });
+            if let Some((key, value)) = inherited {
+                let error = || ProxyArgsError::config(format!("invalid proxy setting in {key}"));
+                let values = env_values(arg.get_action(), value, id).ok_or_else(error)?;
+                extend(&mut effective, long, values);
+                ProxySource::Environment
+            } else if let Some((value, table, key)) = saved {
+                let error = || ProxyArgsError::config(format!("invalid [{table}].{key} setting"));
+                let values =
+                    file_values(arg.get_action(), value, numeric_setting(id)).ok_or_else(error)?;
+                extend(&mut effective, long, values);
+                ProxySource::ConfigFile
+            } else {
+                ProxySource::Default
+            }
+        };
+        sources.insert(id.to_owned(), source);
+    }
+    if !proxy.is_empty() {
+        return Err(ProxyArgsError::config("unknown setting in [proxy]"));
+    }
+    effective.extend(argv.into_iter().skip(1));
+    // Clap errors for inherited values can quote secrets. The explicit argv was already
+    // validated above, so never print the final parser's raw error.
+    let mut args = ProxyArgs::try_parse_from(effective).map_err(|_| {
+        ProxyArgsError::config("invalid proxy option from [proxy] or TOKENFOLD_PROXY_*; see --help")
+    })?;
+    if args.launch_stdio && sources["upstream_timeout_secs"] == ProxySource::Default {
+        // Leave room for a ten-minute Claude stream plus the rest of its exchange.
+        args.upstream_timeout_secs = args.launcher_exchange_default_secs();
+    }
+    args.config = loaded;
+    if args.stateless && args.log_file.is_some() {
+        return Err(invalid_value(
+            sources["log_file"],
+            "--stateless cannot use --log-file",
+        ));
+    }
+    if args.stateless && args.receipts_dir.is_some() {
+        return Err(invalid_value(
+            sources["receipts_dir"],
+            "--stateless cannot use --receipts-dir",
+        ));
+    }
+    if args
+        .upstream_provider
+        .as_deref()
+        .is_some_and(|label| !UPSTREAM_PROVIDER_LABELS.contains(&label))
+    {
+        return Err(invalid_value(
+            sources["upstream_provider"],
+            "invalid --upstream-provider label",
+        ));
+    }
+    let savings_profile = file
+        .policy
+        .savings_defaults()
+        .map_err(ProxyArgsError::Config)?;
+    let default_keep_ratio = file
+        .policy
+        .default_keep_ratio(savings_profile.as_ref())
+        .map_err(ProxyArgsError::Config)?;
+    if args.target_tokens.is_none()
+        && let Some(target) = savings_profile
+            .as_ref()
+            .and_then(|profile| profile.target_tokens)
+    {
+        args.target_tokens = Some(target);
+        sources.insert("target_tokens".into(), ProxySource::SavingsProfile);
+    }
+    for (invalid, id, message) in [
+        (
+            args.stateless
+                && (args.observation_ledger_path.is_some()
+                    || args.observation_cache_dir.is_some()
+                    || args.retrieval_store_path.is_some()
+                    || args
+                        .retrieval_backend
+                        .as_deref()
+                        .is_some_and(|backend| backend != "memory")
+                    || args.fidelity == "reversible"),
+            "stateless",
+            "--stateless cannot use persistent observation or retrieval storage, or reversible fidelity",
+        ),
+        (
+            args.envelope_minify && args.cache_mode != "token",
+            "envelope_minify",
+            "--envelope-minify requires --cache-mode token",
+        ),
+        (
+            args.envelope_minify
+                && (args.observations
+                    || args.fidelity == "reversible"
+                    || file.policy.role_policy.frozen_prefix_messages != 0),
+            "envelope_minify",
+            "--envelope-minify cannot be combined with --observations, reversible fidelity or a frozen prefix",
+        ),
+        (
+            args.observe && args.no_compress,
+            "observe",
+            "--observe cannot be used with --no-compress",
+        ),
+        (
+            args.allow_unauthenticated_bind && !args.allow_non_loopback_bind,
+            "allow_unauthenticated_bind",
+            "--allow-unauthenticated-bind requires --allow-non-loopback-bind",
+        ),
+    ] {
+        if invalid {
+            return Err(if sources.get(id) == Some(&ProxySource::Flag) {
+                ProxyArgsError::Cli(clap::Error::raw(
+                    ErrorKind::MissingRequiredArgument,
+                    message,
+                ))
+            } else {
+                ProxyArgsError::config(message)
+            });
+        }
+    }
+    Ok(ResolvedProxyArgs {
+        args,
+        sources,
+        policy: file.policy,
+        savings_profile,
+        default_keep_ratio,
+    })
+}
+
+fn nonempty_env(key: &str) -> Option<OsString> {
+    std::env::var_os(key).filter(|value| !value.is_empty())
+}
+
+fn retrieval_alias(id: &str) -> Option<(&'static str, &'static str)> {
+    Some(match id {
+        "retrieval_backend" => ("TOKENFOLD_RETRIEVAL_BACKEND", "backend"),
+        "retrieval_store_path" => ("TOKENFOLD_RETRIEVAL_STORE_PATH", "store_path"),
+        "retrieval_ttl_secs" => ("TOKENFOLD_RETRIEVAL_TTL_SECONDS", "ttl_seconds"),
+        "retrieval_max_store_bytes" => ("TOKENFOLD_RETRIEVAL_MAX_STORE_BYTES", "max_store_bytes"),
+        "retrieval_gc_interval_secs" => {
+            ("TOKENFOLD_RETRIEVAL_GC_INTERVAL_SECS", "gc_interval_secs")
+        }
+        _ => return None,
+    })
+}
+
+enum Values {
+    Switch(bool),
+    Set(Vec<OsString>),
+}
+
+fn numeric_setting(id: &str) -> bool {
+    matches!(
+        id,
+        "max_body_bytes"
+            | "max_compress_bytes"
+            | "workers"
+            | "queue_capacity"
+            | "upstream_pool_max_idle"
+            | "upstream_pool_max_idle_per_host"
+            | "upstream_timeout_secs"
+            | "connect_timeout_secs"
+            | "response_timeout_secs"
+            | "stream_timeout_secs"
+            | "retry_max_attempts"
+            | "shutdown_timeout_secs"
+            | "idle_exit_secs"
+            | "target_tokens"
+            | "retrieval_ttl_secs"
+            | "retrieval_max_store_bytes"
+            | "retrieval_gc_interval_secs"
+            | "observation_min_content_bytes"
+            | "observation_session_ttl_secs"
+            | "observation_max_sessions"
+    )
+}
+
+fn env_values(action: &ArgAction, value: OsString, id: &str) -> Option<Values> {
+    match action {
+        ArgAction::SetTrue => Some(Values::Switch(
+            super::parse_bool("proxy option", value.to_str()?).ok()?,
+        )),
+        ArgAction::Append => Some(Values::Set(
+            value
+                .to_str()?
+                .split(if id == "routes" { '\n' } else { ',' })
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(OsString::from)
+                .collect(),
+        )),
+        ArgAction::Set if numeric_setting(id) => {
+            Some(Values::Set(vec![OsString::from(value.to_str()?.trim())]))
+        }
+        ArgAction::Set => Some(Values::Set(vec![value])),
+        _ => None,
+    }
+}
+
+fn file_values(action: &ArgAction, value: toml::Value, numeric: bool) -> Option<Values> {
+    match (action, value) {
+        (ArgAction::SetTrue, toml::Value::Boolean(value)) => Some(Values::Switch(value)),
+        (ArgAction::Set, toml::Value::String(value)) if !numeric => {
+            Some(Values::Set(vec![OsString::from(value)]))
+        }
+        (ArgAction::Set, toml::Value::Integer(value)) if numeric => {
+            Some(Values::Set(vec![OsString::from(value.to_string())]))
+        }
+        (ArgAction::Append, toml::Value::Array(values)) => values
+            .iter()
+            .map(|value| value.as_str().map(OsString::from))
+            .collect::<Option<Vec<_>>>()
+            .map(Values::Set),
+        _ => None,
+    }
+}
+
+fn extend(args: &mut Vec<OsString>, long: &str, values: Values) {
+    match values {
+        Values::Switch(true) => args.push(OsString::from(format!("--{long}"))),
+        Values::Switch(false) => {}
+        // The '=' keeps inherited strings as data, even if they begin with '--'.
+        Values::Set(values) => args.extend(values.iter().map(|value| {
+            let mut arg = OsString::from(format!("--{long}="));
+            arg.push(value);
+            arg
+        })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_defaults_bound_worker_and_idle_connection_counts() {
+        let defaults = ProxyArgs::try_parse_from(["tokenfold-proxy"]).unwrap();
+        let cpus = std::thread::available_parallelism().map_or(2, usize::from);
+        assert_eq!(defaults.worker_count(), cpus.saturating_mul(2).clamp(4, 16));
+        assert_eq!(
+            defaults.effective_queue_capacity(),
+            defaults.worker_count() * 2
+        );
+        assert_eq!(
+            (
+                defaults.upstream_pool_max_idle,
+                defaults.upstream_pool_max_idle_per_host
+            ),
+            (10, 3)
+        );
+        assert!(defaults.uses_default_upstream_pool());
+
+        let overridden = ProxyArgs::try_parse_from([
+            "tokenfold-proxy",
+            "--workers",
+            "1",
+            "--queue-capacity",
+            "5",
+            "--upstream-pool-max-idle",
+            "0",
+        ])
+        .unwrap();
+        assert_eq!(
+            (
+                overridden.worker_count(),
+                overridden.effective_queue_capacity()
+            ),
+            (1, 5)
+        );
+        assert!(!overridden.uses_default_upstream_pool());
+        for limit in [
+            "--upstream-pool-max-idle",
+            "--upstream-pool-max-idle-per-host",
+        ] {
+            assert!(ProxyArgs::try_parse_from(["tokenfold-proxy", limit, "257"]).is_err());
+        }
+    }
+
+    #[test]
+    fn upstream_retries_default_off_and_accept_one_extra_attempt() {
+        let command = ProxyArgs::command();
+        let args = command
+            .try_get_matches_from(["tokenfold-proxy", "--retry-max-attempts", "1"])
+            .unwrap();
+        assert_eq!(args.get_one::<u8>("retry_max_attempts"), Some(&1));
+        assert_eq!(
+            ProxyArgs::command()
+                .get_matches_from(["tokenfold-proxy"])
+                .get_one::<u8>("retry_max_attempts"),
+            Some(&0)
+        );
+        assert!(ProxyArgs::try_parse_from(["tokenfold-proxy", "--retry-max-attempts=4"]).is_err());
+    }
+
+    #[test]
+    fn request_body_limit_defaults_to_100_mib() {
+        let cli =
+            ProxyArgs::try_parse_from(["tokenfold-proxy", "--upstream", "https://example.invalid"])
+                .unwrap();
+        assert_eq!(cli.max_body_bytes, 100 * 1024 * 1024);
+        assert_eq!(cli.max_compress_bytes, DEFAULT_MAX_COMPRESS_BYTES);
+    }
+
+    #[test]
+    fn upstream_phase_timeout_flags_are_independent_and_bounded() {
+        let args = [
+            "tokenfold-proxy",
+            "--connect-timeout-secs=2",
+            "--response-timeout-secs=3",
+            "--stream-timeout-secs=4",
+        ];
+        assert!(ProxyArgs::try_parse_from(args).is_ok());
+        for flag in [
+            "--connect-timeout-secs",
+            "--response-timeout-secs",
+            "--stream-timeout-secs",
+        ] {
+            for invalid in ["0", "86401"] {
+                assert_eq!(
+                    ProxyArgs::try_parse_from(["tokenfold-proxy", &format!("{flag}={invalid}")])
+                        .err()
+                        .unwrap()
+                        .kind(),
+                    ErrorKind::ValueValidation
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn claude_owned_proxy_defaults_to_a_longer_exchange_without_overriding_host_limits() {
+        const CHILD: &str = "TOKENFOLD_TEST_CLAUDE_EXCHANGE_TIMEOUT";
+        const TIMEOUT: &str = "TOKENFOLD_PROXY_UPSTREAM_TIMEOUT_SECS";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let config = PathBuf::from(path);
+            let resolve = |mode: &str, owned, extra: &[&str]| {
+                let mut argv = vec![
+                    OsString::from("tokenfold-proxy"),
+                    "--config".into(),
+                    config.as_os_str().to_owned(),
+                    "--client-usage".into(),
+                    mode.into(),
+                ];
+                if owned {
+                    argv.push("--launch-stdio".into());
+                }
+                argv.extend(extra.iter().copied().map(OsString::from));
+                let resolved = resolve_proxy_args(argv).unwrap();
+                assert_eq!(resolved.args.stream_timeout_secs, Some(9));
+                (
+                    resolved.args.upstream_timeout_secs,
+                    resolved.sources["upstream_timeout_secs"],
+                )
+            };
+            if std::env::var_os(TIMEOUT).is_some() {
+                assert_eq!(
+                    resolve("uncompressed", true, &[]),
+                    (330, ProxySource::Environment)
+                );
+                assert_eq!(
+                    resolve("uncompressed", true, &["--upstream-timeout-secs=340"]),
+                    (340, ProxySource::Flag)
+                );
+            } else {
+                assert_eq!(resolve("provider", false, &[]), (300, ProxySource::Default));
+                assert_eq!(resolve("provider", true, &[]), (300, ProxySource::Default));
+                assert_eq!(
+                    resolve("uncompressed", false, &[]),
+                    (300, ProxySource::Default)
+                );
+                assert_eq!(
+                    resolve("uncompressed", true, &[]),
+                    (660, ProxySource::Default)
+                );
+                std::fs::write(
+                    &config,
+                    "[proxy]\nstream_timeout_secs = 9\nupstream_timeout_secs = 300\n",
+                )
+                .unwrap();
+                assert_eq!(
+                    resolve("uncompressed", true, &[]),
+                    (300, ProxySource::ConfigFile)
+                );
+            }
+            return;
+        }
+
+        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let config = std::env::temp_dir().join(format!(
+            "tokenfold-test-claude-timeout-{}-{stamp}.toml",
+            std::process::id()
+        ));
+        for timeout in [None, Some("330")] {
+            let settings = if timeout.is_some() {
+                "[proxy]\nstream_timeout_secs = 9\nupstream_timeout_secs = 300\n"
+            } else {
+                "[proxy]\nstream_timeout_secs = 9\n"
+            };
+            std::fs::write(&config, settings).unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", "config::proxy::tests::claude_owned_proxy_defaults_to_a_longer_exchange_without_overriding_host_limits"])
+                .env(CHILD, &config)
+                .env_remove("TOKENFOLD_PROXY_STREAM_TIMEOUT_SECS")
+                .env_remove(TIMEOUT);
+            if let Some(timeout) = timeout {
+                child.env(TIMEOUT, timeout);
+            }
+            let output = child.output().unwrap();
+            std::fs::remove_file(&config).unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
+    }
+}

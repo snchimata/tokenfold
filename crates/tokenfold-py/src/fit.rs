@@ -8,8 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokenfold_adapters::fit_request::{FitInputSpec, ProviderCounter};
 use tokenfold_adapters::select_runtime::{
-    OriginalScoringGroup, OriginalScoringRequest, QueuePolicy, RuntimeError, ScoreTicket,
-    ScorerDispatcher, SelectRuntimeConfig,
+    QueuePolicy, RuntimeError, ScoreTicket, ScorerDispatcher, SelectRuntimeConfig,
 };
 use tokenfold_core::fit::*;
 
@@ -233,6 +232,9 @@ impl PyClient {
         py.detach(|| {
             let mut state = self.inner.state.lock().unwrap();
             state.closed = true;
+            if let Some(dispatcher) = &self.inner.dispatcher {
+                dispatcher.begin_close();
+            }
             for token in state.sessions.values() {
                 token.cancel();
             }
@@ -300,10 +302,9 @@ impl PyFit {
                         state.pending_count = Some((candidate_id, request.scope));
                         return Ok(serde_json::json!({"action":"count", "format":request.format,"scope":request.scope,"payload":payload_value(request.payload)}).to_string());
                     }
-                    FitAction::Score { action_id, query, groups, .. } => {
+                    action @ FitAction::Score { action_id, .. } => {
                         let dispatcher = self.client.dispatcher.as_ref().ok_or_else(|| InternalError::new_err("missing scorer"))?;
-                        let request = OriginalScoringRequest { query, groups: groups.into_iter().map(|g| OriginalScoringGroup { id:g.id, text:g.scoring_text }).collect() };
-                        match dispatcher.submit(request, state.session.cancellation_token(), Instant::now() + self.client.timeout) {
+                        match tokenfold_adapters::sdk::submit_score_action(dispatcher, action, state.session.cancellation_token(), Instant::now() + self.client.timeout) {
                             Ok(ticket) => { state.ticket = Some((action_id, ticket)); return Ok("{\"action\":\"score\"}".into()); }
                             Err(error) => { reply = Some(FitReply::ScoreFailed { action_id, failure: error.score_failure().map_err(runtime_error)? }); }
                         }

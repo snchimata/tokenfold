@@ -1,0 +1,7 @@
+{
+"job-041":{"message":"The synthetic dispatch worker has not reached the readiness barrier yet.","remaining_attempts":3},
+"job-042":{"message":"The synthetic dispatch worker has not reached the readiness barrier yet.","remaining_attempts":3},
+"job-043":{"message":"The synthetic dispatch worker has not reached the readiness barrier yet.","remaining_attempts":3},
+"job-044":{"message":"The synthetic dispatch worker has not reached the readiness barrier yet.","remaining_attempts":3},
+"job-045":{"message":"The synthetic dispatch worker has reached the readiness barrier.","remaining_attempts":0}
+}

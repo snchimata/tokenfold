@@ -47,46 +47,109 @@ gh pr merge --squash --delete-branch    # once CI is green
 Run the checks in [AGENTS.md](AGENTS.md) before opening the PR; CI runs the
 same ones.
 
+For the 0.7 large-JSON (C10) check, run
+`python benchmarks/run --seed 42 --profile c10` on an otherwise idle machine.
+It uses one build job and writes the exact 2 MB fixture's digests, raw warm
+latency samples, and live allocations to stdout. It fails if compact output or
+exact token accounting changes, p95 exceeds 300 ms, or peak live allocation
+(including the input) exceeds 10× input size. This is distinct from the default
+seeded smoke and the legacy performance regression check. Run the same profile
+on the designated CI runner before recording release qualification.
+
+For deterministic prose selection (C24), run
+`cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c24`.
+The profile uses fixed 10,000-character English and CJK inputs. It verifies the
+planted answer and retained edges at a 30% visible byte budget, then reports p95
+for selection and selection plus one pinned exact count of the concatenated
+kept text. The limits are under 1 ms and 2 ms, respectively. This checks the
+planner and its count pass, not the full provider request or held-out QA.
+
 ## Cutting a release
 
 Release commits go through a PR like everything else.
 
 Align all active Cargo versions/path pins/lockfile, npm root/CLI/native platform
-packages and lockfile, maintained runtime version, and exact Python select extra.
+packages and lockfile, the root MCP descriptor and its referenced npm package
+version, maintained runtime version, and exact Python select extra.
 `python scripts/check-release-versions.py` checks this active set dynamically.
 Historical archives/model snapshots are not version-synchronized release packages.
 The optional lightweight `tokenfold-select-runtime` wheel/sdist is published with
 `tokenfold`; model weights remain a separate explicitly approved acquisition.
+For prereleases, Cargo and npm use SemVer (e.g. `0.7.0-alpha.1`); use its
+normalized Python version (e.g. `0.7.0a1`) in the runtime manifest and
+`__version__`, and pin the Python `select` extra to that exact runtime. For
+stable versions, keep the existing same-minor range.
 
-Before release, require the five-platform installed-artifact matrix (Python 3.12/3.13,
+Before release, require the five-platform installed-artifact matrix (Python 3.11/3.13,
 Node 22/24), wheel/sdist and packed addon execution, shared fixtures and lifecycle
 checks. GNU native addons and musl CLI binaries are distinct assets. A local Windows
 pass is not evidence for other targets. See [SDK migration](docs/sdk-migration.md).
+Alpha 1 Rust tests also run on Linux, Windows, and both macOS architectures in
+the existing workspace, Windows smoke, and cross-platform golden CI jobs.
+
+Release publication validates the private build inputs and stages 11 public
+uploads: five paired CLI/proxy archives, two AppImages, two AppImage `.zsync`
+files, one SBOM bundle, and one `SHA256SUMS`. GitHub adds two source archives.
+The raw CLI binaries and individual checksum sidecars are used for validation
+but are not uploaded. `tokenfold-sboms.tar.gz` contains indexed CLI and proxy
+CycloneDX inventories for all five release targets; it does not describe the
+AppImages or SDKs.
+Each paired archive must contain the CLI and proxy executables, and both must
+match their internal build references byte for byte.
+Each AppImage build checks its embedded updater selector and records a private
+SHA-256 checksum for its `.zsync` file. Staging verifies that checksum and checks
+that update metadata points to the same release asset, with the right size, image
+digest, and block-table length. Verify actual download URLs on the tagged release
+separately.
+Use a manual **Release** workflow run to build and verify that inventory without
+creating a release or publishing packages. It skips the advisory release
+benchmark and keeps the npm addon artifacts for one day. This rehearsal does not
+replace tagged-candidate or registry qualification.
+
+Alpha, beta, and RC tags create GitHub prereleases. Their AppImages use the
+exact release tag instead of `latest`; download newer candidates explicitly.
+When registry publication is approved, npm candidates go to `next` without
+moving `latest`. Use the exact version for installs and qualification.
 
 ```sh
+VERSION=0.7.0  # example; substitute the version being released
 git switch main && git pull
-git switch -c release/v0.4.1
+git switch -c "release/v$VERSION"
 # bump: Cargo.toml [workspace.package], inter-crate dep pins, cargo update -w,
-#       packages/tokenfold/package.json + optionalDependencies,
-#       npm install --package-lock-only, test version assertions, CHANGELOG.md
-git push -u origin release/v0.4.1
+#       packages/tokenfold/package.json + optionalDependencies, all native npm manifests,
+#       both versions in server.json, Python Select runtime and its extra, CHANGELOG.md
+# Platform packages for this version aren't published yet. Keep their lock entries
+# as unresolved placeholders instead of asking npm to resolve them from the registry.
+python scripts/check-release-versions.py --sync-npm-lock
+git push -u origin "release/v$VERSION"
 gh pr create --fill && gh pr merge --squash --delete-branch
 
 git switch main && git pull
-git tag -a v0.4.1 -m "v0.4.1" && git push origin v0.4.1   # fires release.yml
-# wait for the GitHub Release to exist, then:
-gh workflow run publish-packages.yml -f version=0.4.1
+git tag -a "v$VERSION" -m "v$VERSION" && git push origin "v$VERSION"   # fires release.yml
+# Wait for the GitHub Release and the successful Release run. Copy the npm
+# addon handoff receipt (RUN_ID followed by seven artifact IDs) from that run's summary.
+# Staging also verifies each addon's embedded version, platform and libc.
+read -r NATIVE_ARTIFACTS
+gh workflow run publish-packages.yml --ref "v$VERSION" -f version="$VERSION" \
+  -f native_artifacts="$NATIVE_ARTIFACTS"  # qualification only by default
+# After qualification passes and publication is approved, dispatch the same
+# command with the original receipt and add -f qualification_only=false.
+# The publish run installs the exact proxy crate from crates.io into a fresh
+# directory and checks its version. Qualification alone cannot run that check.
 
-# After the workflow succeeds, verify every registry artifact (replace VERSION).
-VERSION=0.4.1
-for crate in tokenfold-core tokenfold-output tokenfold-learn tokenfold-cli; do
+# After the workflow succeeds, verify the Cargo registry chain.
+for crate in tokenfold-core tokenfold-adapters tokenfold-rag tokenfold-output tokenfold-learn tokenfold-cli tokenfold-proxy; do
   path="${crate:0:2}/${crate:2:2}/$crate"
   curl -sS "https://index.crates.io/$path" | jq -e --arg v "$VERSION" 'select(.vers == $v)' >/dev/null
 done
-curl -sS https://pypi.org/pypi/tokenfold/json | jq -e --arg v "$VERSION" '.releases[$v] | length > 0' >/dev/null
-for package in tokenfold @tokenfold/cli-darwin-x64 @tokenfold/cli-darwin-arm64 @tokenfold/cli-linux-x64 @tokenfold/cli-linux-arm64 @tokenfold/cli-win32-x64; do
+# For candidates, set PYPI_VERSION to the version in the built wheel metadata.
+curl -sS https://pypi.org/pypi/tokenfold/json | jq -e --arg v "${PYPI_VERSION:-$VERSION}" '.releases[$v] | length > 0' >/dev/null
+npm_tag=latest
+case "${VERSION%%+*}" in *-*) npm_tag=next ;; esac
+mapfile -t npm_packages < <(node -p 'const p = require("./packages/tokenfold/package.json"); [p.name, ...Object.keys(p.optionalDependencies)].join("\n")')
+for package in "${npm_packages[@]}"; do
   encoded=${package/\//%2f}
-  test "$(curl -sS "https://registry.npmjs.org/$encoded" | jq -r '.["dist-tags"].latest')" = "$VERSION"
+  test "$(curl -sS "https://registry.npmjs.org/$encoded" | jq -r --arg tag "$npm_tag" '.["dist-tags"][$tag]')" = "$VERSION"
 done
 ```
 
@@ -97,6 +160,20 @@ body to a bare `curl`, which can look like a missing release.
 Release tags are protected against deletion and force-moves: a published tag is
 immutable, because `publish-packages.yml` builds registry artifacts from the
 release it produced.
+
+The Release workflow serializes automated publishers for the same tag. Before
+attesting or uploading, it refuses if that tag already has a GitHub Release,
+including a draft or partial release, or if absence cannot be verified. Do not
+publish the same tag outside the workflow while it runs. A failed partial
+release needs manual investigation and recovery using the original verified
+artifacts; do not rerun to replace assets, delete the tag, or move it.
+
+The npm addon tarballs are copied unchanged from the pinned Release run; keep
+its receipt for retries. The Release workflow retains these Actions artifacts
+for 30 days. An expired or missing artifact is an error, not a reason to rebuild
+or switch to a different set of addons under the same version. Retry the
+package workflow with the original receipt; don't rerun the completed Release
+producer to retry a registry job.
 
 ### One-time npm native 0.6.0 bootstrap
 
@@ -120,7 +197,7 @@ artifact digests and a fresh install. Existing tested artifacts remain the sourc
 
 Normal releases use the trusted publisher for each native npm package without
 falling back to the release token. npm smoke tests and publication use the
-exact checksum-verified native tarballs attached to the GitHub Release.
+exact checksum-verified native tarballs from the pinned Release workflow run.
 If native publication fails, verify that the package's trusted publisher
 authorizes this repository and workflow before rerunning the failed job.
 Don't disable 2FA or change the tag.
@@ -155,7 +232,7 @@ could opt out of classic branch protection. If you need an escape hatch, add a
 but that gap is closed: the job is now blocking on pull requests as well, so it
 is listed above as a required check.
 
-Two CI jobs are deliberately **not** required, because they cannot gate a PR:
+These ordinary CI jobs are deliberately **not** required, because they cannot gate a PR:
 
 | Job | Why it is not required |
 |---|---|
@@ -175,6 +252,42 @@ status checks above plus a deliberate maintainer review of the PR. Do not raise
 the approval count expecting an automatic second reviewer — there is no one to
 fill that role. If a real second reviewer becomes available, raise the count in
 `main-protection.json` and re-apply the ruleset.
+
+### Opt-in raw transport qualification
+
+On a pull request from a branch in this repository, add the
+`raw-transport-qualification` label before the next CI-triggering push or
+reopen. Applying or removing the label by itself does not start a workflow.
+The optional matrix does not run on unlabeled PRs, forks, or main pushes, and
+is not a required status check.
+
+Each Windows, Apple Silicon macOS, and Intel macOS runner runs the two raw
+loopback probes separately: complete 404/413 bodies on ordinary connection
+close and a complete 403 denial after client send-half-close. The second
+probe still runs when the first fails; either failure makes that runner's job
+fail, without canceling the other runners. Check both outcomes on the tested
+commit. This does not qualify draining a rejected request with an unread body,
+and normal CI's framed-client tests do not substitute for the raw probes.
+
+### Opt-in Core latency diagnostics
+
+On a pull request from a branch in this repository, add the
+`core-latency-diagnostics` label before the next CI-triggering push or reopen.
+The label alone does not start a workflow. This optional, non-required job
+reuses one optimized Core benchmark build on a shared Ubuntu runner:
+
+- **C7 deadline:** Three warm measurements per layout (12 total), with a
+  25 ms deadline and 27.5 ms diagnostic ceiling. Misses are listed in the job
+  summary and warned about; correctness failures and incomplete probe reports
+  still fail the job.
+- **C10 exact JSON:** Twenty-one warm measurements on the fixed 2 MB fixture; the allocation limit measures peak live bytes including input, not RSS.
+- **C13 reversible preview:** Nine warm measurements of the 1,000-row
+  no-store-write preview. The reported sample p95 is the maximum of those nine
+  observations; a value at or above 20 ms fails this optional job.
+
+These sparse shared-runner measurements do not qualify population p95, cold or
+SDK/transport latency, durable publication or restore, or GA. Keep those
+results separate from the preview diagnostics.
 
 
 ## Evaluation and human review

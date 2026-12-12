@@ -1,154 +1,287 @@
-# Migrating to the 0.6 SDK
+# Migrating from the 0.6 SDK to 0.7
 
-Install with `pip install tokenfold==0.6.2` (Python >=3.12) or
-`npm install tokenfold@0.6.2` (Node >=22). For source development,
-build a Python wheel with `maturin build --release --locked -m crates/tokenfold-py/Cargo.toml`;
-install that wheel into a fresh Python >=3.12 environment. Node requires >=22:
-developers run `npm ci`, `npm run build:native`, `npm test` in `packages/tokenfold`.
-Registry installs use prebuilt addons, with no install-time compiler or Python
-requirement for Node Core. Targets are Linux GNU x64/arm64, macOS x64/arm64 and
-Windows x64; hosted installed-artifact checks must pass before release. No browser
-or Linux musl addon support is claimed (the separate CLI has static musl binaries).
+For the previous interface, pin `tokenfold<0.7` and follow the
+[0.6 guide](sdk-migration-0.6.md). This branch changes the in-process API; it
+does not publish a wheel, npm package, or provider integration.
 
-The Python `select` extra accepts runtime 0.6.x rather than requiring the SDK's
-exact patch version. An existing approved 0.6.0 runtime can be used unchanged;
-upgrading the runtime changes its pinned source and requires a new approval.
-The host validates the worker protocol and keeps the existing integrity checks.
-
-## Fit, then check, then decide whether to send
-
-```python
-from tokenfold import Data, fit
-result = fit(Data({"answer": 42}), target_tokens=32)
-payload = result.require_met()  # str; raises rather than silently exceeding budget
-print(result.receipt.to_json())
-```
-
-```js
-import { fit } from 'tokenfold';
-const result = await fit({kind: 'json_data', value: {answer: 42}}, {targetTokens: 32});
-const payload = result.requireMet();
-console.log(result.receipt.toJSON());
-```
-
-Nothing automatically sends requests, downloads models, writes storage or performs
-recoverable pruning. The base is model-free and offline. Text is opaque: even text
-that looks like JSON is not parsed. Data renders compact JSON preserving insertion
-order by default; explicit `representation="folded"` / `representation: "folded"`
-uses the reversible codec and may normalize per-object key order. Decode before a
-consumer that expects the original JSON shape. Safe integral floats and signed zero
-normalize lexically (`1.0` -> `1`, `-0.0` -> `0`); use opaque text for byte preservation.
-Unsafe integers, nonfinite numbers, cycles, invalid Unicode and arbitrary objects
-reject instead of being coerced. Some long valid inputs can exceed the pinned
-tokenizer's limits: typed `AccountingError`, possibly its own panic diagnostic,
-never heuristic or zero fallback.
-
-| Before | 0.6 |
+| 0.6 | 0.7 |
 | --- | --- |
-| `from tokenfold import compress, decode, inspect` | `from tokenfold.lowlevel import compress, decode, inspect` |
-| `from tokenfold import Preset, InputFormat` | Same names under `tokenfold.lowlevel` |
-| `import { compress, inspect, run } from 'tokenfold'` | Import from `tokenfold/cli` |
-| Optional `tokenfold_select` v2 SDK | Explicit maintained `tokenfold-select-runtime`; no compatibility fallback |
-| Compression report schema 2.0 | Retained for lowlevel/CLI; fit receipts are a separate versioned family |
+| `fit(Data(value), target_tokens=n).require_met()` | `prepare(value, target_tokens=n, require_target=True).output` |
+| `Request.openai(...)` / `Request.anthropic(...)` | `prepare_request(body, protocol=...)` |
+| `FitResult` and `Receipt` | `Decision` and its compression report (2.x) |
+| `EncodingCounter` and `ProviderCounter` | The local `model` option, or a `counter` callback with an explicit count basis |
+| `lowlevel.compress`, `inspect`, `decode`, `retrieve` | `prepare`, observe mode, and `restore` |
+| `tokenfold/cli` | Run the installed `tokenfold` executable; the JS subpath is gone |
 
-Text/Data/Context infer `FitResult[str]` / `FitResult<string>`; full provider
-Request inputs infer JSON-object results. Python uses dataclasses, Node structural
-discriminated objects, not required wrapper classes. Payload snapshots and receipt
-views cannot mutate a fit. Node views are camelCase; serialized receipts use
-snake_case only. Signed savings can be negative, unavailable counts are null,
-and scorer attempted/succeeded/selection-applied are distinct facts.
+Node uses camelCase, for example `prepareRequest`, `targetTokens`, and
+`requireTarget`. Core functions do not send requests. In Beta 1, Python can wrap
+covered OpenAI or Anthropic clients; Node callers use `prepareRequest` before
+sending the returned request. Node wrapping and other integrations are later
+milestones.
 
-## Honest accounting
+Regular SDK calls and client constructors do not read a config file. Use
+`Tokenfold.from_config()` in Python or `Tokenfold.fromConfig()` in Node to opt
+in to the CLI's config discovery, or pass an explicit TOML path. The SDK reads
+the default token target, compressor restrictions, and format hints.
+CLI aliases such as `plain_text`, `command_output` and `git_diff` work in the
+config file. The SDK also reads the policy
+deadline and size thresholds. Only trusted config can set the keep ratio,
+savings profile, provider role defaults, or an output reserve.
+Per-call options override client defaults, which override file defaults.
+Compressor allowlists and disables from config remain restrictions. Config
+does not enable storage or authorize a change in fidelity.
 
-Reserve output tokens yourself, then pass the remaining nonnegative input ceiling.
-Bundled `o200k_base` (or `cl100k_base`) is exact for rendered text, not provider
-framing. Default provider counts are unavailable. A custom whole-request counter
-must cover messages, tools, schemas and framing; its exactness is the application's
-assertion, not independent billing proof. Counters have a stable nonsecret versioned
-ID and deterministic concurrent `count` calls. Python callbacks are synchronous;
-Node may return a Promise. Exceptions become sanitized accounting errors.
+Use `tokenfold.doctor()` in Python or `await doctor()` in Node to diagnose local
+setup. The client method also checks its explicitly configured store. The report
+includes native and runtime versions, discoverable provider package versions,
+the live SDK off switch, and checks for the data directory, store, tokenizer,
+and existing `ledger.db` lock under the data directory. This does not enable
+SDK analytics or read configured CLI analytics settings. Select is reported as
+not configured. No provider code or worker is run, and the SDK marks proxy,
+TLS, and agent checks `not_run` with reason `cli_only`.
 
-`ProviderCounter.openai(model="gpt-4o-2024-08-06")` (Node: `{model: ...}`) is an
-explicit historical local-text estimate, not a claim that this model is still served.
-The model must match; unsupported fields, tools, non-string content and other models
-return unavailable. Anthropic needs your complete-request counter; no built-in
-Anthropic estimate is advertised. See the shared `tests/fixtures/sdk-fit` profiles.
+Run these checks with trusted paths and ancestor directories. A missing
+directory is not created; each existing data or store directory is checked with
+one empty file opened with exclusive creation and then removed. Ledger checks
+do not open relative paths, create locks, or follow a linked ledger or lock
+file. They skip a lock whose file identity cannot be verified. The report
+contains no paths or raw errors. `tokenfold doctor --json` adds shared checks
+under `local` without changing its existing fields. That section uses only
+trusted configuration (explicit flag, environment, or user config); legacy
+fields still report local project config discovery.
 
-| Evidence | status | `require_met()` / `requireMet()` | `require_fit()` / `requireFit()` |
-| --- | --- | --- | --- |
-| Exact within ceiling | met | payload | payload |
-| Exact overflow | unmet | BudgetUnmetError | BudgetUnmetError |
-| Estimated within ceiling, strict | indeterminate | BudgetIndeterminateError | BudgetIndeterminateError |
-| Estimated within ceiling, explicit best_effort | indeterminate | BudgetIndeterminateError | payload plus receipt warning |
-| Unavailable or over-target estimate | indeterminate | BudgetIndeterminateError | BudgetIndeterminateError |
+A positive SDK deadline limits optional preparation. An unchanged fallback
+must still pass mandatory safety checks. A very small input can finish
+those checks after the optional deadline; if admission cannot be verified,
+the SDK returns no output. An unavailable token count never satisfies a hard
+target. An explicit zero deadline still skips optional preparation.
 
-Set `budget_mode="best_effort"` / `budgetMode: "best_effort"` per fit to accept
-estimates; it never relabels them exact or met. Returned `.payload` remains inspectable
-even when checked access rejects. Counts are full-request recounts, not sums of group
-counts. Only identical safe candidates within one fit reuse bounded cache entries.
+For linked OpenAI Chat, OpenAI Responses, or Anthropic Messages tool results
+containing up to 16 non-JSON numeric scalars or text parts across the request,
+`prepare_request` / `prepareRequest` can return the original request with a
+`not_json` skip and unavailable counts. It does not count or store a substitute.
+Python also preserves unsupported typed values at those text slots, such
+as `datetime`, `Decimal`, or `bytes`, without inspecting or rendering them.
+Node preserves `Date` and `Uint8Array` (including `Buffer`) there, but not
+arbitrary class instances.
+Other non-JSON shapes may still be rejected, as is unverified tool linkage. This
+check does not validate the provider's complete request schema.
+Node SDK JSON inputs must use plain arrays and records; Proxies and Array
+subclasses are rejected before their serialization hooks can run.
 
-## Group dependencies at construction time
+Python wrappers keep unsupported non-JSON scalars and typed values, such as
+non-finite numbers or bytes, unchanged in provider tool results. When a local
+projection omits such a value, the receipt reports an informational warning and
+`stats().skips["not_json"]` counts the call once. This diagnostic does not inspect
+nested values inside plain lists or dictionaries supplied as text. Independent
+eligible tool groups can still be prepared; the warning does not verify
+provider linkage or count the opaque text.
 
-```python
-from tokenfold import MessageGroup, Request
-messages = [{"role": "system", "content": "Use supplied evidence."}]
-start = len(messages)
-messages.extend([{"role": "user", "content": "Earlier question"},
-                 {"role": "assistant", "content": "Earlier answer"}])
-groups = [MessageGroup("earlier-pair", tuple(range(start, len(messages))))]
-messages.append({"role": "user", "content": "Current question"})
-request = Request.openai({"model": "example", "messages": messages},
-                         query="Current question", groups=groups)
-```
+For SDK preparation and Python wrapping, skip diagnostics report only recognized
+reason codes visible in a completed decision or its receipt. Repeated reasons
+within a call are reported once. They do not include tool names, paths, input,
+or private candidate reasons not shown in an observe receipt. Python logs at
+`DEBUG` on the `tokenfold` logger without installing a handler. Node publishes
+`{ reason }` on the `tokenfold:sdk:skip` diagnostics channel. Node subscribers
+must not throw: [Node's diagnostics channel reports subscriber exceptions as
+uncaught exceptions](https://nodejs.org/api/diagnostics_channel.html#diagnostics_channelsubscribename-onmessage).
 
-Node uses the same sidecar `{id, indices, required?}` records while constructing
-`{kind: "openai_chat", payload, query, groups}`. Finish conditional prepends before
-recording final indices. Do not insert private tags into payloads: unknown keys are
-not silently stripped. Groups are contiguous, increasing whole-message intervals,
-atomic and non-overlapping. Explicit groups default optional; unlisted messages
-remain required. Bundle semantic dependencies or mark the whole group required.
-System/developer/latest-user/tool/media protections cannot be marked optional.
-Initial selection supports text only; tool/media shapes retain baseline with
-`unsupported_selection`. Whole-group validity is not downstream correctness proof.
+By default, SDK provider calls use the bundled model registry. Naming a model
+in the request does not load local overrides. The explicit SDK `model` option
+can still select a trusted profile from the configured `models.toml`.
 
-## Explicit Select provisioning and consent
+In `prepare`, use `format="auto"`, `"text"`, or a detector label such as
+`"json"`, `"build_log"`, `"diff"`, or `"code:rust"`. Passing
+`"json_messages"` treats the input as JSON data, not a provider request:
+it cannot rewrite embedded message content. Other detector hints are for
+string inputs.
 
-The exact `tokenfold[select]` extra adds only the lightweight runtime, not ML packages
-or weights. Node users separately install the same Python runtime. Acquire the
-immutable v3 bundle separately, then explicitly provision a dedicated environment:
+Git porcelain v2 output with a stash count remains protected when branch headers
+or structured status records identify it. A stash-like heading alone is not a Git status.
 
-```sh
-python -m tokenfold_select_runtime provision --bundle /absolute/bundle --manifest-sha256 EXACT_SHA256 --device cpu --config-out /absolute/select-runtime.json --approved-by OWNER --scratch-root /absolute/owned-scratch
-```
+`format="search"` opts in to a lossless fold for repeated paths in
+`path:line:excerpt` search output. It preserves line numbers, excerpt bytes, and
+line endings. Pass the folded text to `restore` to recover the original.
 
-Only explicit provisioning may fetch dependencies. CPU uses FP32; explicit `cuda:0`
-uses FP32 parameters/BF16 autocast without device/precision fallback. Changed runtime,
-executable or model pins require reapproval. No old v2 package is silently substituted.
+For other plain-text output, opt in with `compressors=["path_fold"]` for path
+listings, `["line_runs"]` for adjacent identical lines, or `["stanza_runs"]`
+for adjacent identical blocks including their blank-line separators. These lossless folds
+only replace the input when they save tokens; `restore` reproduces the original
+bytes, including line endings. In the CLI, opt in with `--enable <id>` and
+recover with `tokenfold decode`. SDK `disable=["native_folds"]` or CLI
+`--disable native_folds` disables all four, including `search_fold`.
 
-```python
-from tokenfold import Context, Group, SelectRuntime, Tokenfold
-with Tokenfold(select=SelectRuntime("/absolute/select-runtime.json", experimental=True)) as client:
-    result = client.fit(Context("Question", [Group("evidence", "Source text")]),
-                        target_tokens=32, allow_selection=True)
-    print(result.receipt.to_json())
-```
+For shell output, use `format="build_log"` and
+`compressors=["terminal_cleanup"]` (CLI: `--format command --enable terminal_cleanup`).
+Complete color, title, hyperlink, and supported mode controls are stored in an
+escaped dictionary rather than emitted as active terminal controls. Restore
+recovers the exact source. Reversible preparation with an authorized store
+can also replace runs of dense control-only lines with references. Visible
+lines remain inline; unsupported or unfinished controls are not rewritten.
 
-Configuration AND per-fit `allow_selection=True` / `allowSelection: true` are required.
-Already-fitting, unavailable, strict-estimated, disabled or unsupported paths do not
-start scoring. Selection remains experimental and **unqualified**; fidelity smoke,
-functional CUDA tests and tiny synthetic examples are not promotion evidence.
+For mixed text and command output, opt in with `compressors=["mixed_sections"]`
+(CLI: `--enable mixed_sections`). Ordinary text and non-JSON code fences stay
+inline. Recognized JSON and build-log spans can be compacted in place while
+`restore` (CLI: `tokenfold decode`) reconstructs the original bytes. JSON
+layout is changed only when the original spelling and whitespace can be
+recovered exactly. `representation="json"` leaves JSON containers in their
+original shape; column folding requires a folded representation.
+With an authorized store and reversible fidelity, `mixed_sections` can also
+reference omitted bytes from individual log and unified-diff sections. It keeps
+diagnostics and patch headers visible and leaves other sections intact. References
+are emitted only after the whole candidate clears admission and the originals are
+committed. For the CLI, provide a keep ratio or target and a retrieval store;
+each emitted reference can be read with `tokenfold retrieve`. Use SDK `restore`
+with the same store to reconstruct the whole response. A pruned diff view is not
+an applyable patch.
 
-## Servers and lifecycle
+Lossless CLI, MCP and local HTTP calls that explicitly declare
+`openai_json` or `anthropic_json` use the same tool-result rules as SDK
+provider preparation. They still apply mandatory local redaction and report
+their own transport. This does not change automatic format selection or opt
+in to upstream forwarding.
 
-Reuse a client for warm inference; Python supports `with`, `async with`, and `afit`,
-Node awaits `fit`, `warmup`, `close`. Core fits own independent sessions, while one
-resident scorer serves a bounded FIFO: 32 waiters and 5000ms queue timeout by default.
-Overload raises BusyError; expiry returns baseline/scorer_queue_timeout without a
-scorer attempt. Waiting never holds a Core/libuv worker. Cancellation of a waiter
-does not kill another job; active inference cancellation kills/waits its child.
-Warmup is explicit; cold startup/load (default 120s), inference (default 5s) and cleanup
-(default 1s) are separate. Close is idempotent, stops admission and reaps the worker;
-later fits raise ClosedError. No retry within a fit or implicit global pool exists.
-Already-running application counters cannot be forcibly preempted: do not promise a
-bounded whole-call/close deadline across them. Applications own admission, OS memory
-limits and filesystem permissions; process isolation is not an OS sandbox.
+For direct provider preparation, `policy.compress_system` and
+`policy.compress_user_messages` opt eligible system or earlier user text
+into lossless preparation. Assistant text, the latest user message, and
+items protected by `policy.frozen_prefix_messages` remain unchanged. These
+role opt-ins cannot be passed to standalone `prepare` or to `wrap`; defaults
+are ignored there. In Node use `compressSystem`, `compressUserMessages`,
+and `frozenPrefixMessages`. Wrapper preparation continues to touch only
+eligible tool results.
+
+`policy.protect_recent_turns` (`protectRecentTurns` in Node) keeps tool results
+in the newest N user-led turns free of omissions, including omissions that would
+otherwise use retrieval. It defaults to zero. Lossless edits remain available.
+Set it in trusted `[policy]` configuration or per provider request; a request
+can raise but cannot lower the trusted setting. Tool-result-only Anthropic user
+messages do not start a new turn. Independently, a clear leading analysis request
+such as “Please analyze …” or “Audit …” in the latest user text prevents omissions
+across the request. This is a narrow intent check, not a general classifier.
+
+Audio is kept inline. Recognized provider audio inputs and references appear in
+`receipt.passthrough` with their JSON pointer and an unavailable token count.
+Tokenfold does not use the text-token count of Base64 as an audio-token count, so
+its native request estimate cannot certify a hard budget for an audio request.
+Python wrappers pass audio shape information to the planner without serializing
+the audio itself. See the [OpenAI audio guide](https://developers.openai.com/api/docs/guides/audio-chat-completions)
+and [Gemini content fields](https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/rest/Shared.Types/Content).
+
+A required budget needs an exact local count of the prepared scope. The SDK
+raises `BudgetError` if it cannot verify that limit; it does not return a payload
+on that error. This is not a provider billing measurement. `mode="observe"`
+returns the original and reports projected savings separately.
+
+`stats().skips` counts each reason once per call, even when more than one
+unit was skipped for that reason. A call can both compress one unit and
+report a skip on another. The counters do not expose the protected text.
+
+For direct provider preparation, `policy.reserve_output_tokens`
+(`reserveOutputTokens` in Node) uses the model named in the request to set a
+local input limit. If `target_tokens` is also set, the stricter limit wins.
+A caller-supplied counter still counts the whole request; it cannot resolve
+an unknown model's limit. Use an explicit target with `require_target` for
+hard admission. Standalone `prepare` and `wrap` do not take output reserves.
+
+Lossless is the default. `representation="folded"` is opt-in. Records with
+different fields can share a column list; the layout distinguishes absent keys
+from explicit `null` and preserves row order and each row's key order. Values
+remain inline, not in a value dictionary. For exact recovery
+of stored rows, choose `fidelity="reversible"` on a client configured with a store.
+Provider requests must declare the standard schema returned by `retrieve_tool(protocol)`
+in Python or `retrieveTool(protocol)` in Node; a narrowed schema cannot receive new
+references. For
+irreversible pruning, caller consent requires both `fidelity="lossy"` and
+`allow_unrecoverable=True` (`allowUnrecoverable: true` in Node).
+A generic JSON hint does not authorize pruning of recognized Responses tool calls
+or results, even when the request's `input` has no model field.
+
+For JSON arrays, explicitly select `compressors: ["scalar_array_fold"]` with
+the folded representation to group values by JSON type and store duplicate
+scalars with counts. The order list lets `restore` reproduce the original
+array order. Select this compressor on its own for array-heavy data; it does
+not rewrite documents already column-folded. Tokenfold keeps the original when
+the fold cannot save tokens or cannot restore the exact JSON values and spelling.
+
+For large numeric arrays, select `compressors: ["json_numeric_summary"]` with
+`fidelity="reversible"` and a configured filesystem retrieval store. Tokenfold
+can replace an array with its count, minimum, maximum, and a reference to the
+original values in order. The summary is opt-in, uses ordinary JSON rather
+than the folded representation, and is emitted only if the original is stored
+and the request actually shrinks. Provider requests must already declare the
+retrieval tool. Pass the summary to `restore` with the same store and namespace.
+The CLI equivalent is `tokenfold compress --format json --fidelity reversible
+--keep-ratio 1 --enable json_numeric_summary --compressors json_numeric_summary
+--retrieval-store <directory>`.
+
+Provider preparation can opt into `compressors: ["cross_turn_dedup"]` to
+reference verbatim line blocks in earlier live tool results in the same request.
+It does not edit the frozen prefix or use a retrieval store. The whole request
+must shrink and expand byte-for-byte before this representation is emitted.
+Restore the complete serialized request with `await client.restore(text, { protocol: "openai_chat" })`
+in Node, `client.restore(text, protocol="openai_chat")` in Python, or
+`tokenfold decode --from openai_chat` in the CLI. Use `openai_responses` or
+`anthropic_messages` for those request formats. An isolated result does not
+contain its referenced source. This explicit provider mode does not use a store
+or a restore query. Re-preparing a request that already contains the references
+leaves its inline sources untouched.
+`TOKENFOLD_SDK_OFF=1` bypasses SDK restore too and returns the supplied text unchanged.
+Python wrappers check the switch on each call and pass through the original
+arguments without preparing a local projection.
+
+For standalone prose, pass a `query` with reversible fidelity and an authorized
+store. `text_select` ranks intact English and CJK spans and keeps headings,
+fences, and the opening and closing spans. The returned text may be a reversible
+frame rather than plain prose; pass it to `restore` to recover the original
+bytes. The whole frame must save tokens, including its markers. Reversible Chat
+Completions, Responses, and Messages preparation can also select eligible prose
+tool results against the latest user text when pruning is enabled and retrieval
+is available. The user turn is not rewritten. Lossless defaults do not change;
+calls with `preserve_patterns` (`preservePatterns` in Node) bypass prose selection.
+
+For generic text, `record_select` is a reversible fallback that keeps whole
+line records together and uses one reference per consecutive dropped run.
+Use `compressors=["record_select"]` when sentence-level splitting is undesirable.
+Record selection leaves records inline when no relevant record fits.
+
+For grep-style `path:line[:column]:excerpt` hits, `format="search"` enables
+lossless path folding. In reversible mode with a query and a store, `search_select`
+protects case-sensitive literal matches anywhere in a hit and keeps error hits
+before filling remaining slots by relevance. Selection keeps at most 30 hits
+overall and does not add ranked
+hits to a path with eight or more retained hits. If protected hits cannot fit,
+more than eight error hits come from one path, or the frame does not beat the
+lossless result, that result is kept. Eligible provider
+tool results use the latest user query. `restore` recovers the exact original hits.
+
+For recognized build and test logs, `log_select` keeps diagnostic lines, chained
+tracebacks with their separators, and test summaries. Both legacy `npm ERR!` and
+current `npm error` entries count as diagnostics. A query can keep additional
+matching lines. Choose reversible fidelity with a store and a token budget,
+keep ratio, query, or
+`compressors=["log_select"]`. Lossless folding runs first when allowed. Selection
+is skipped if it cannot keep the diagnostics or beat the lossless output. `restore`
+recovers the exact original log. Eligible Chat Completions, Responses, and Messages
+tool logs use the latest user query and require retrieval authorization.
+
+For unified diffs, reversible `diff_select` preserves file and hunk headers and
+keeps changed lines with up to two context lines on each side. It shows at most
+16 substantive hunk bodies, with excess, recognized dependency lockfile, and
+whitespace-only bodies behind retrieval references. Whitespace detection does not
+imply the change is semantically inert. The result is **for review, not for
+patching**: call `restore` before applying it. Malformed and unsupported
+diffs stay inline. Use reversible fidelity with a store and a token budget, a
+keep ratio, or `compressors=["diff_select"]`. Eligible provider tool diffs require
+retrieval authorization.
+
+With reversible JSON pruning enabled, eligible string values of at least 4 KiB
+can be replaced by a retrieval reference. A prose value with a query can instead
+use a nested text frame. Eligible provider tool results use the latest user text
+for prose, without changing JSON row ranking. The surrounding JSON structure and
+values are preserved, and `restore` recovers the exact string contents. This is
+not enabled in lossless mode.
+
+The low-level interface is `tokenfold.lowlevel` in Python and `tokenfold/lowlevel`
+in Node. It offers detection, local token counting, and a versioned report reader.
+The npm CLI remains independent of the native addon. A missing or incompatible
+addon fails imports rather than falling back to the CLI.

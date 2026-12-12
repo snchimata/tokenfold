@@ -1,0 +1,17 @@
+{
+  "schema_version": "2.1",
+  "original_tokens": 21,
+  "compressed_tokens": 19,
+  "saved_tokens": 2,
+  "savings_ratio": 0.09523809523809523,
+  "savings_pct": 9.523809523809523,
+  "estimator": { "backend": "tiktoken", "model": "o200k_base", "is_exact": true },
+  "status": "compressed",
+  "preset": "balanced",
+  "format": "json",
+  "output_encoding": "json",
+  "task_scope": "all",
+  "transforms": [],
+  "warnings": [],
+  "units": []
+}

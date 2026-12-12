@@ -1,0 +1,10 @@
+# Public Hugging Face revision for the pinned SmolLM2 tokenizer, not a credential.
+27b0cc814b00f0c3852d700cb2bc3e243ddbe584:crates/tokenfold-core/tokenizers/README.md:generic-api-key:5
+
+# RFC 6455's public example nonce in a loopback WebSocket test.
+61e25a595a1801e4a8a9687f4dc2d7874cd26492:crates/tokenfold-proxy/tests/proxy.rs:generic-api-key:1688
+
+# Short synthetic PEM test fixtures, not cryptographic keys.
+fc82c82271dad549611887ee8329bd673e0c3a13:crates/tokenfold-core/src/transforms/redaction.rs:private-key:220
+fc82c82271dad549611887ee8329bd673e0c3a13:crates/tokenfold-core/src/transforms/redaction.rs:private-key:236
+fc82c82271dad549611887ee8329bd673e0c3a13:crates/tokenfold-core/src/transforms/redaction.rs:private-key:253

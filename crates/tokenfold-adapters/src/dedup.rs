@@ -32,6 +32,18 @@
 
 use serde_json::Value;
 
+pub(crate) mod blocks;
+pub use blocks::BlockError;
+
+/// Expand version-2 line-block references in a serialized provider request.
+/// Only earlier inline tool results in the same request can supply referenced lines.
+pub fn expand_line_blocks(
+    format: crate::AdapterFormat,
+    body: &[u8],
+) -> Result<Vec<u8>, BlockError> {
+    crate::observation::block_dedup::expand_request(format, body, &|| false)
+}
+
 /// The codec's own frame version, carried in every marker.
 pub const DEDUP_SCHEMA_VERSION: u32 = 1;
 
@@ -595,5 +607,86 @@ mod tests {
             assert_eq!(out.bytes, case);
             assert!(!out.disposition.is_compacted());
         }
+    }
+
+    #[test]
+    fn provider_line_blocks_expand_without_reserializing_the_envelope() {
+        use crate::AdapterFormat::*;
+        let source = "first line\r\nsecond line 東京\r\nleave this line out";
+        for (format, prefix, result, source_path) in [
+            (
+                OpenAiChat,
+                "messages",
+                r#"{"role":"assistant","tool_calls":[{"id":"%ID%","function":{"name":"queue"}}]}, {"role":"tool","tool_call_id":"%ID%","content":%TEXT%}"#,
+                "/messages/1/content",
+            ),
+            (
+                AnthropicMessages,
+                "messages",
+                r#"{"role":"assistant","content":[{"type":"tool_use","id":"%ID%","name":"queue"}]}, {"role":"user","content":[{"type":"tool_result","tool_use_id":"%ID%","content":[{"type":"text","text":%TEXT%}]}]}"#,
+                "/messages/1/content/0/content/0/text",
+            ),
+            (
+                OpenAiResponses,
+                "input",
+                r#"{"type":"function_call","call_id":"%ID%","name":"queue"}, {"type":"function_call_output","call_id":"%ID%","output":%TEXT%}"#,
+                "/input/1/output",
+            ),
+        ] {
+            let render = |target: &str| {
+                format!(
+                    "{{ \"untouched\":1e+03, \"{prefix}\":[{}, {}] }}\n",
+                    result
+                        .replace("%ID%", "a")
+                        .replace("%TEXT%", &json!(source).to_string()),
+                    result
+                        .replace("%ID%", "b")
+                        .replace("%TEXT%", &json!(target).to_string())
+                )
+            };
+            let frame = format!(
+                "[tf-dedup:v=2]\nliteral header\n[tf-dedup:v=2:ref={source_path}:line=0:count=2]\nliteral tail"
+            );
+            assert_eq!(
+                expand_line_blocks(format, render(&frame).as_bytes()).unwrap(),
+                render("literal header\nfirst line\r\nsecond line 東京\r\nliteral tail").as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn provider_line_blocks_cannot_read_user_text_or_forward_tool_results() {
+        use crate::AdapterFormat::OpenAiChat;
+        let frame = |pos| {
+            format!("[tf-dedup:v=2]\n[tf-dedup:v=2:ref=/messages/{pos}/content:line=0:count=2]\n")
+        };
+        for pos in [0, 1, 2] {
+            let body = tool_body(&[
+                ("user", "private\nuser\n"),
+                ("tool", &frame(pos)),
+                ("tool", "future\nresult\n"),
+            ]);
+            assert_eq!(
+                expand_line_blocks(OpenAiChat, &body),
+                Err(BlockError::InvalidFrame)
+            );
+        }
+        let plain = tool_body(&[("user", &frame(1)), ("tool", "actual\nresult\n")]);
+        assert_eq!(expand_line_blocks(OpenAiChat, &plain).unwrap(), plain);
+    }
+
+    #[test]
+    fn provider_line_blocks_refuse_references_within_one_parallel_exchange() {
+        use crate::AdapterFormat::OpenAiChat;
+        let frame = "[tf-dedup:v=2]\n[tf-dedup:v=2:ref=/messages/1/content:line=0:count=2]\n";
+        let body = json!({"messages":[
+            {"role":"assistant","tool_calls":[{"id":"a","function":{"name":"queue"}},{"id":"b","function":{"name":"queue"}}]},
+            {"role":"tool","tool_call_id":"a","content":"one\ntwo\n"},
+            {"role":"tool","tool_call_id":"b","content":frame},
+        ]});
+        assert_eq!(
+            expand_line_blocks(OpenAiChat, body.to_string().as_bytes()),
+            Err(BlockError::InvalidFrame)
+        );
     }
 }

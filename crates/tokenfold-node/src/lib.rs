@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokenfold_adapters::fit_request::{FitInputSpec, ProviderCounter};
+use tokenfold_adapters::sdk::SdkCancellation;
 use tokenfold_adapters::select_runtime::{
-    OriginalScoringGroup, OriginalScoringRequest, QueuePolicy, RuntimeError, ScoreTicket,
-    ScorerDispatcher, SelectRuntimeConfig,
+    QueuePolicy, RuntimeError, ScoreTicket, ScorerDispatcher, SelectRuntimeConfig,
 };
 use tokenfold_core::fit::*;
 
@@ -54,10 +54,281 @@ pub fn receipt_json(source: String) -> Result<String> {
         .map_err(fit_error)
 }
 
+#[napi]
+pub fn compression_report_json(source: String) -> Result<String> {
+    let report = tokenfold_core::report::CompressionReport::parse_versioned(source.as_bytes())
+        .map_err(|_| error("InvalidInputError"))?;
+    serde_json::to_string(&report).map_err(|_| error("InternalError"))
+}
+
+#[napi]
+pub fn measurement_event_json(source: String) -> Result<String> {
+    let event = tokenfold_core::measurement::parse_event(&source)
+        .map_err(|_| error("InvalidInputError"))?;
+    serde_json::to_string(&event).map_err(|_| error("InternalError"))
+}
+
+#[napi]
+pub fn detect(payload: Buffer) -> String {
+    tokenfold_core::router::detect(&payload).to_string()
+}
+
+pub struct SdkPrepare {
+    wire: String,
+    call: fn(&str) -> serde_json::Result<String>,
+}
+impl Task for SdkPrepare {
+    type Output = String;
+    type JsValue = String;
+
+    fn compute(&mut self) -> Result<String> {
+        (self.call)(&self.wire).map_err(|_| error("InternalError"))
+    }
+
+    fn resolve(&mut self, _: Env, output: String) -> Result<String> {
+        Ok(output)
+    }
+}
+
+#[napi(js_name = "_sdkPrepareJson")]
+pub fn sdk_prepare_json(wire: String) -> AsyncTask<SdkPrepare> {
+    AsyncTask::new(SdkPrepare {
+        wire,
+        call: tokenfold_adapters::sdk::prepare_json,
+    })
+}
+
+#[napi(js_name = "_sdkPrepareRequestJson")]
+pub fn sdk_prepare_request_json(wire: String) -> AsyncTask<SdkPrepare> {
+    AsyncTask::new(SdkPrepare {
+        wire,
+        call: tokenfold_adapters::sdk::prepare_request_json,
+    })
+}
+
+#[napi(js_name = "_sdkRestoreJson")]
+pub fn sdk_restore_json(wire: String) -> AsyncTask<SdkPrepare> {
+    AsyncTask::new(SdkPrepare {
+        wire,
+        call: tokenfold_adapters::sdk::restore_json,
+    })
+}
+
+#[napi(js_name = "_sdkRetrieveToolJson")]
+pub fn sdk_retrieve_tool_json(protocol: String) -> Option<String> {
+    tokenfold_adapters::sdk::retrieve_tool_json(&protocol)
+}
+
+#[napi(js_name = "_SdkClient")]
+pub struct NativeSdkClient(Arc<tokenfold_adapters::sdk::SdkClient>);
+
+#[napi]
+impl NativeSdkClient {
+    #[napi(constructor)]
+    pub fn new(options: String) -> Result<Self> {
+        tokenfold_adapters::sdk::SdkClient::open(&options)
+            .map(|client| Self(Arc::new(client)))
+            .map_err(error)
+    }
+
+    #[napi(js_name = "prepareJson")]
+    pub fn prepare_json(
+        &self,
+        wire: String,
+        cancel: Option<&NativeCancellation>,
+    ) -> AsyncTask<SdkClientTask> {
+        AsyncTask::new(SdkClientTask(
+            Arc::clone(&self.0),
+            wire,
+            tokenfold_adapters::sdk::SdkClient::prepare_json_until,
+            cancel.map(|cancel| Arc::clone(&cancel.inner)),
+        ))
+    }
+
+    #[napi(js_name = "prepareRequestJson")]
+    pub fn prepare_request_json(
+        &self,
+        wire: String,
+        cancel: Option<&NativeCancellation>,
+    ) -> AsyncTask<SdkClientTask> {
+        AsyncTask::new(SdkClientTask(
+            Arc::clone(&self.0),
+            wire,
+            tokenfold_adapters::sdk::client_prepare_request_json_until,
+            cancel.map(|cancel| Arc::clone(&cancel.inner)),
+        ))
+    }
+
+    #[napi(js_name = "beginPrepare")]
+    pub fn begin_prepare(
+        &self,
+        wire: String,
+        counter_id: String,
+        request: bool,
+    ) -> AsyncTask<SdkBegin> {
+        AsyncTask::new(SdkBegin {
+            wire,
+            counter_id,
+            request,
+            client: Some(Arc::clone(&self.0)),
+        })
+    }
+
+    #[napi(js_name = "restoreJson")]
+    pub fn restore_json(&self, wire: String) -> AsyncTask<SdkClientTask> {
+        AsyncTask::new(SdkClientTask(
+            Arc::clone(&self.0),
+            wire,
+            |client, wire, _| tokenfold_adapters::sdk::client_restore_json(client, wire),
+            None,
+        ))
+    }
+
+    #[napi(js_name = "statsJson")]
+    pub fn stats_json(&self) -> Result<String> {
+        self.0.stats_json().map_err(|_| error("InternalError"))
+    }
+
+    #[napi(js_name = "doctorJson")]
+    pub fn doctor_json(&self, facts: String) -> AsyncTask<SdkClientTask> {
+        AsyncTask::new(SdkClientTask(
+            Arc::clone(&self.0),
+            facts,
+            |client, facts, _| tokenfold_adapters::checks::sdk_json(client, facts),
+            None,
+        ))
+    }
+
+    #[napi]
+    pub fn close(&self) {
+        self.0.close();
+    }
+}
+
+type SdkClientCall = fn(
+    &tokenfold_adapters::sdk::SdkClient,
+    &str,
+    Option<&SdkCancellation>,
+) -> serde_json::Result<String>;
+pub struct SdkClientTask(
+    Arc<tokenfold_adapters::sdk::SdkClient>,
+    String,
+    SdkClientCall,
+    Option<Arc<Cancel>>,
+);
+
+impl Task for SdkClientTask {
+    type Output = String;
+    type JsValue = String;
+
+    fn compute(&mut self) -> Result<String> {
+        (self.2)(&self.0, &self.1, self.3.as_ref().map(|cancel| &cancel.sdk))
+            .map_err(|_| error("InternalError"))
+    }
+
+    fn resolve(&mut self, _: Env, output: String) -> Result<String> {
+        Ok(output)
+    }
+}
+
+#[napi(js_name = "_SdkPreparation")]
+pub struct SdkPreparation(Arc<Mutex<tokenfold_adapters::sdk::PrepareSession>>);
+
+#[napi]
+impl SdkPreparation {
+    #[napi]
+    pub fn action(&self) -> AsyncTask<SdkCountTask> {
+        AsyncTask::new(SdkCountTask(Arc::clone(&self.0), SdkCountOperation::Action))
+    }
+    #[napi]
+    pub fn step(&self, reply: String) -> AsyncTask<SdkCountTask> {
+        AsyncTask::new(SdkCountTask(
+            Arc::clone(&self.0),
+            SdkCountOperation::Step(reply),
+        ))
+    }
+    #[napi]
+    pub fn finish(&self, cancel: Option<&NativeCancellation>) -> AsyncTask<SdkCountTask> {
+        AsyncTask::new(SdkCountTask(
+            Arc::clone(&self.0),
+            SdkCountOperation::Finish(cancel.map(|cancel| Arc::clone(&cancel.inner))),
+        ))
+    }
+}
+
+enum SdkCountOperation {
+    Action,
+    Step(String),
+    Finish(Option<Arc<Cancel>>),
+}
+pub struct SdkCountTask(
+    Arc<Mutex<tokenfold_adapters::sdk::PrepareSession>>,
+    SdkCountOperation,
+);
+
+impl Task for SdkCountTask {
+    type Output = String;
+    type JsValue = String;
+    fn compute(&mut self) -> Result<String> {
+        let mut session = self.0.lock().map_err(|_| error("InvalidSdkStep"))?;
+        match &self.1 {
+            SdkCountOperation::Action => session.action(),
+            SdkCountOperation::Step(reply) => session.step(reply),
+            SdkCountOperation::Finish(cancel) => {
+                session.finish_with_cancellation(cancel.as_ref().map(|cancel| &cancel.sdk))
+            }
+        }
+        .map_err(error)
+    }
+    fn resolve(&mut self, _: Env, output: String) -> Result<String> {
+        Ok(output)
+    }
+}
+
+pub struct SdkBegin {
+    wire: String,
+    counter_id: String,
+    request: bool,
+    client: Option<Arc<tokenfold_adapters::sdk::SdkClient>>,
+}
+impl Task for SdkBegin {
+    type Output = SdkPreparation;
+    type JsValue = SdkPreparation;
+    fn compute(&mut self) -> Result<SdkPreparation> {
+        match &self.client {
+            Some(client) => tokenfold_adapters::sdk::client_begin_prepare(
+                client,
+                &self.wire,
+                &self.counter_id,
+                self.request,
+            ),
+            None => {
+                tokenfold_adapters::sdk::begin_prepare(&self.wire, &self.counter_id, self.request)
+            }
+        }
+        .map(|session| SdkPreparation(Arc::new(Mutex::new(session))))
+        .map_err(error)
+    }
+    fn resolve(&mut self, _: Env, output: SdkPreparation) -> Result<SdkPreparation> {
+        Ok(output)
+    }
+}
+
+#[napi(js_name = "_sdkBeginPrepare")]
+pub fn sdk_begin_prepare(wire: String, counter_id: String, request: bool) -> AsyncTask<SdkBegin> {
+    AsyncTask::new(SdkBegin {
+        wire,
+        counter_id,
+        request,
+        client: None,
+    })
+}
+
 #[derive(Default)]
 struct Cancel {
     cancelled: AtomicBool,
     token: Mutex<Option<CancellationToken>>,
+    sdk: SdkCancellation,
 }
 impl Cancel {
     fn cancel(&self) {
@@ -88,6 +359,10 @@ impl NativeCancellation {
     #[napi]
     pub fn cancel(&self) {
         self.inner.cancel();
+    }
+    #[napi(js_name = "cancelPreparation")]
+    pub fn cancel_preparation(&self) -> bool {
+        self.inner.sdk.cancel()
     }
     #[napi(getter)]
     pub fn started(&self) -> bool {
@@ -178,6 +453,9 @@ impl NativeClient {
     pub fn close(&self) -> AsyncTask<Close> {
         let mut state = self.inner.state.lock().unwrap();
         state.closed = true;
+        if let Some(dispatcher) = &self.inner.dispatcher {
+            dispatcher.begin_close();
+        }
         for c in state.sessions.values() {
             c.cancel();
         }
@@ -354,10 +632,9 @@ impl FitState {
                     self.pending_count = Some((candidate_id,request.scope));
                     return Ok(serde_json::json!({"action":"count","format":request.format,"scope":request.scope,"payload":payload(request.payload)}).to_string());
                 }
-                FitAction::Score { action_id,query,groups,.. } => {
+                action @ FitAction::Score { action_id, .. } => {
                     let dispatcher = self.owner.client.dispatcher.as_ref().ok_or_else(|| error("InternalError"))?;
-                    let request = OriginalScoringRequest { query, groups:groups.into_iter().map(|g| OriginalScoringGroup { id:g.id,text:g.scoring_text }).collect() };
-                    match dispatcher.submit(request, self.session.cancellation_token(), Instant::now()+self.owner.client.timeout) {
+                    match tokenfold_adapters::sdk::submit_score_action(dispatcher, action, self.session.cancellation_token(), Instant::now()+self.owner.client.timeout) {
                         Ok(ticket) => { self.ticket = Some((action_id,ticket)); return Ok("{\"action\":\"score\"}".into()); }
                         Err(e) => reply = Some(FitReply::ScoreFailed { action_id, failure:e.score_failure().map_err(runtime_error)? }),
                     }

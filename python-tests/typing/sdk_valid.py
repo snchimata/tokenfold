@@ -1,20 +1,29 @@
-from typing import assert_type
-from tokenfold import (fit, Tokenfold, Data, Context, Group, Request, FitResult,
-                       JsonObject, BudgetMode, TokenCount, RenderedRequest)
-assert_type(fit("text", target_tokens=1), FitResult[str])
-assert_type(fit(Data({"x": 1}), target_tokens=1).payload, str)
-assert_type(fit(Context("query", (Group("a", "text"),)), target_tokens=1).require_fit(), str)
-payload: JsonObject = {"model": "model", "messages": [{"role": "user", "content": "hi"}]}
-request = Request.openai(payload)
-assert_type(fit(request, target_tokens=10), FitResult[JsonObject])
-assert_type(fit(request, target_tokens=10).payload, JsonObject)
-assert_type(fit(request, target_tokens=10).budget_mode, BudgetMode)
-class Counter:
-    id = "custom:typing:v1"
-    def count(self, request: RenderedRequest) -> TokenCount:
-        return TokenCount(1)
-client = Tokenfold(counter=Counter())
-assert_type(client.fit(request, target_tokens=10).require_met(), JsonObject)
-async def example() -> None:
-    assert_type(await client.afit("text", target_tokens=1), FitResult[str])
-    assert_type(await client.afit(request, target_tokens=10), FitResult[JsonObject])
+from pathlib import Path
+from typing import Literal, assert_type
+from tokenfold import CountInput, Decision, DoctorReport, FormatHint, JsonObject, Tokenfold, doctor, prepare, prepare_request, restore
+from tokenfold.lowlevel import TokenCount, count, detect
+
+assert_type(prepare("text", target_tokens=10), Decision[str])
+assert_type(prepare({"x": 1}).output, str)
+hint: FormatHint = "code:rust"
+assert_type(prepare("fn main() {}", format=hint).output, str)
+assert_type(restore("text"), str)
+assert_type(restore('{"input":[]}', protocol="openai_responses"), str)
+assert_type(detect(b"{}"), str)
+assert_type(count("text", encoding="cl100k_base"), TokenCount)
+
+body: JsonObject = {"model": "gpt-4o", "messages": []}
+assert_type(prepare_request(body, protocol="openai_chat"), Decision[JsonObject])
+
+def exact_counter(value: CountInput) -> tuple[int, Literal["exact"]]:
+    return len(value.payload), "exact"
+
+client = Tokenfold(counter=exact_counter)
+assert_type(doctor(), DoctorReport)
+assert_type(client.doctor(), DoctorReport)
+assert_type(Tokenfold.from_config(Path("tokenfold.toml"), target_tokens=20), Tokenfold)
+assert_type(client.prepare_request(body, protocol="openai_chat",
+                                   policy={"compress_system": True, "min_unit_tokens": 20,
+                                           "reserve_output_tokens": 4096}).output,
+            JsonObject)
+assert_type(client.wrap(object()), object)

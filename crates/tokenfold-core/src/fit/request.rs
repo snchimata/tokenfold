@@ -1,13 +1,7 @@
 use super::*;
-use serde::de::{MapAccess, SeqAccess, Visitor};
-use serde_json::{Map, Value};
-use std::fmt;
+use serde_json::Value;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DataRepresentation {
-    Json,
-    Folded,
-}
+pub use crate::Representation as DataRepresentation;
 #[derive(Debug, Clone)]
 pub struct DataRequest {
     value: Value,
@@ -17,7 +11,9 @@ impl DataRequest {
     pub fn new(value: Value, representation: DataRepresentation) -> Result<Self, FitError> {
         let value = canonical_json_snapshot(value)?;
         // Inspect framing without decoding: a small dictionary can expand beyond the input bound.
-        if representation == DataRepresentation::Folded && contains_folded_frame(&value) {
+        if representation == DataRepresentation::Folded
+            && crate::codec::contains_folded_frame(&value)
+        {
             return Err(FitError::InvalidInput(
                 "data collides with folded codec syntax".into(),
             ));
@@ -33,7 +29,7 @@ impl DataRequest {
     }
     fn rendered(&self, pass: RenderPass) -> Result<(String, Vec<String>), FitError> {
         let bytes = serde_json::to_vec(&self.value).map_err(|_| FitError::Internal)?;
-        if pass == RenderPass::Original || self.representation == DataRepresentation::Json {
+        if pass == RenderPass::Original || !self.folds_data() {
             return Ok((
                 String::from_utf8(bytes).map_err(|_| FitError::Internal)?,
                 vec![],
@@ -43,7 +39,7 @@ impl DataRequest {
         let guide = guide_estimator()?;
         #[cfg(feature = "tiktoken")]
         {
-            let policy = core_policy()?;
+            let policy = folded_data_policy()?;
             let output = tokenizer_operation(|| {
                 crate::compress_with_estimator(crate::CompressionInput::json(bytes), &policy, guide)
             })?
@@ -68,40 +64,12 @@ impl DataRequest {
     }
 }
 
-fn contains_folded_frame(value: &Value) -> bool {
-    match value {
-        Value::Object(map) => {
-            let dictionary = map.len() == 2
-                && map.get("__tf_dict__").is_some_and(Value::is_array)
-                && map.contains_key("__tf_data__");
-            // Legacy unfolding can expand early rows before discovering a malformed later row.
-            let columns = map.len() == 2
-                && map
-                    .get("__tf_cols__")
-                    .and_then(Value::as_array)
-                    .is_some_and(|cols| {
-                        cols.iter().all(Value::is_string)
-                            && map.get("__tf_rows__").is_some_and(Value::is_array)
-                    });
-            dictionary || columns || map.values().any(contains_folded_frame)
-        }
-        Value::Array(items) => items.iter().any(contains_folded_frame),
-        _ => false,
-    }
-}
-
-#[cfg(feature = "tiktoken")]
-fn core_policy() -> Result<crate::CompressionPolicy, FitError> {
-    let mut policy = crate::CompressionPolicy::builder().preset(crate::Preset::Balanced);
-    for entry in crate::modes::ALL_ENTRIES {
-        if !matches!(
-            entry.transform_id,
-            crate::TransformId::JsonFieldFold | crate::TransformId::JsonValueDict
-        ) {
-            policy = policy.disable(entry.transform_id.as_str());
-        }
-    }
-    policy.build().map_err(|_| FitError::Internal)
+pub(super) fn folded_data_policy() -> Result<crate::CompressionPolicy, FitError> {
+    crate::CompressionPolicy::builder()
+        .fidelity(crate::Fidelity::Lossless)
+        .representation(DataRepresentation::Folded)
+        .build()
+        .map_err(|_| FitError::Internal)
 }
 
 #[cfg(all(test, feature = "tiktoken"))]
@@ -109,31 +77,20 @@ mod tests {
     use super::*;
     #[test]
     fn fitting_policy_cannot_enter_target_lossy_or_store_paths() {
-        let policy = core_policy().unwrap();
+        let policy = folded_data_policy().unwrap();
         assert!(policy.target_tokens.is_none());
         assert!(policy.pruning.is_none());
         assert!(policy.lossy.is_none());
         assert!(!policy.store_originals);
         assert!(!policy.experimental);
         assert!(policy.enable.is_empty());
-        let modes = crate::modes::pipeline_for(
-            policy.preset,
-            policy.task_scope,
-            crate::InputFormat::Json,
-            policy.experimental,
-            &policy.enable,
-            &policy.disabled,
-        );
-        assert_eq!(
-            modes.iter().map(|m| m.transform_id).collect::<Vec<_>>(),
-            [
-                crate::TransformId::JsonFieldFold,
-                crate::TransformId::JsonValueDict
-            ]
-        );
+        assert_eq!(policy.representation, Some(DataRepresentation::Folded));
     }
 }
 impl FitRequest for DataRequest {
+    fn folds_data(&self) -> bool {
+        self.representation == DataRepresentation::Folded
+    }
     fn source_groups(&self) -> &[SourceGroup] {
         &[]
     }
@@ -278,6 +235,11 @@ impl ContextRequest {
     }
 }
 impl FitRequest for ContextRequest {
+    fn folds_data(&self) -> bool {
+        self.groups
+            .iter()
+            .any(|group| matches!(&group.content, GroupContent::Data(data) if data.folds_data()))
+    }
     fn source_groups(&self) -> &[SourceGroup] {
         &self.sources
     }
@@ -474,61 +436,6 @@ pub fn scan_rendered(request: &RenderedRequest) -> Result<(), FitError> {
     Ok(())
 }
 
-// serde_json::Value silently keeps the last duplicate key; fit must refuse it.
-struct UniqueValue(Value);
-impl<'de> Deserialize<'de> for UniqueValue {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct UniqueVisitor;
-        impl<'de> Visitor<'de> for UniqueVisitor {
-            type Value = UniqueValue;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("JSON without duplicate keys")
-            }
-            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
-                Ok(UniqueValue(Value::Bool(v)))
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(UniqueValue(Value::Null))
-            }
-            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                Ok(UniqueValue(v.into()))
-            }
-            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                Ok(UniqueValue(v.into()))
-            }
-            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                serde_json::Number::from_f64(v)
-                    .map(|v| UniqueValue(Value::Number(v)))
-                    .ok_or_else(|| E::custom("nonfinite number"))
-            }
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(UniqueValue(v.into()))
-            }
-            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
-                Ok(UniqueValue(v.into()))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
-                let mut items = Vec::new();
-                while let Some(v) = a.next_element::<UniqueValue>()? {
-                    items.push(v.0);
-                }
-                Ok(UniqueValue(Value::Array(items)))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
-                let mut map = Map::new();
-                while let Some(k) = a.next_key::<String>()? {
-                    if map.contains_key(&k) {
-                        return Err(serde::de::Error::custom("duplicate JSON key"));
-                    }
-                    let v = a.next_value::<UniqueValue>()?;
-                    map.insert(k, v.0);
-                }
-                Ok(UniqueValue(Value::Object(map)))
-            }
-        }
-        d.deserialize_any(UniqueVisitor)
-    }
-}
 pub fn parse_json_snapshot(source: &str) -> Result<Value, FitError> {
     let value = parse_json_unique(source)?;
     validate_json(&value)?;
@@ -538,8 +445,6 @@ pub(crate) fn parse_json_unique(source: &str) -> Result<Value, FitError> {
     if source.len() > MAX_SOURCE_BYTES {
         return Err(FitError::InvalidInput("source exceeds 2 MiB".into()));
     }
-    let value = serde_json::from_str::<UniqueValue>(source)
-        .map_err(|_| FitError::InvalidInput("invalid or duplicate-key JSON".into()))?
-        .0;
-    Ok(value)
+    crate::safety::parse_unambiguous_json(source.as_bytes())
+        .map_err(|_| FitError::InvalidInput("invalid or duplicate-key JSON".into()))
 }

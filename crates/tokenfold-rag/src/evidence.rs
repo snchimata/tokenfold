@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 
 use tokenfold_core::retrieval_store::{RetrievalOutcome, RetrievalStore};
 
-use crate::bm25::{Bm25Index, Chunk, RetrievedChunk};
+use tokenfold_core::relevance::{Bm25Index, Chunk, RetrievedChunk};
 
 /// One approved, retrievable entry the index knows about.
 #[derive(Debug, Clone, PartialEq, Eq)]

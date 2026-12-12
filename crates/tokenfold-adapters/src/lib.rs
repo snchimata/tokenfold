@@ -1,6 +1,6 @@
-//! Adapts provider-shaped JSON payloads (OpenAI chat completions, Anthropic messages) through
-//! [`tokenfold_core::compress`], and proves the compressed output still has the correct
-//! provider wire-shape via [`verify_shape_parity`].
+//! Adapts provider-shaped JSON payloads. [`compress_for`] retains the legacy Chat
+//! Completions and Anthropic Messages path. [`observation`] works on explicit provider
+//! tool-result units rather than sending the envelope through generic JSON compression.
 //!
 //! # Why four variants collapse onto two wire shapes
 //!
@@ -23,10 +23,14 @@
 //! framework name, so the framework/agent layers above stay out of this crate's surface until
 //! they emit a shape of their own.
 
+pub mod checks;
 pub mod dedup;
 pub mod fit_request;
 pub mod manifest;
 pub mod observation;
+mod recompression_cache;
+#[doc(hidden)]
+pub mod sdk;
 pub mod select;
 pub mod select_runtime;
 pub mod semantic;
@@ -48,6 +52,10 @@ pub enum AdapterFormat {
     OpenAiChat,
     /// Anthropic `/v1/messages` request/response wire shape.
     AnthropicMessages,
+    /// OpenAI Responses input items, supported by the observation adapter.
+    OpenAiResponses,
+    /// Gemini GenerateContent turns, supported by the observation adapter.
+    GeminiGenerateContent,
     /// LiteLLM's proxy: transmits the OpenAI chat-completions wire shape.
     LiteLlmProxy,
     /// Vercel AI SDK's OpenAI-compatible provider: transmits the OpenAI chat-completions wire
@@ -58,6 +66,8 @@ pub enum AdapterFormat {
 /// Routes `payload` through [`tokenfold_core::compress`] using the [`InputFormat`] that matches
 /// `format`'s wire shape: `OpenAiChat`/`LiteLlmProxy`/`VercelAiSdk` all use
 /// [`InputFormat::OpenAiJson`], and `AnthropicMessages` uses [`InputFormat::AnthropicJson`].
+///
+/// Responses and Gemini GenerateContent require the observation adapter, not this legacy path.
 ///
 /// [`InputFormat`]: tokenfold_core::InputFormat
 /// [`InputFormat::OpenAiJson`]: tokenfold_core::InputFormat::OpenAiJson
@@ -72,6 +82,11 @@ pub fn compress_for(
             CompressionInput::openai_json(payload.to_vec())
         }
         AdapterFormat::AnthropicMessages => CompressionInput::anthropic_json(payload.to_vec()),
+        AdapterFormat::OpenAiResponses | AdapterFormat::GeminiGenerateContent => {
+            return Err(TokenFoldError::InvalidInput(
+                "use the observation adapter for this wire format".into(),
+            ));
+        }
     };
     tokenfold_core::compress(input, policy)
 }
@@ -94,23 +109,123 @@ pub fn compress_for(
 /// - if `original` has a top-level `model` field, `compressed` must have the identical value for
 ///   it.
 ///
+/// Responses allows only string and input-text changes to typed tool outputs.
+/// Gemini GenerateContent permits only lexical changes with identical JSON values.
+///
 /// Returns `Err(String)` describing exactly what mismatched on failure, `Ok(())` on success.
 pub fn verify_shape_parity(
     format: AdapterFormat,
     original: &[u8],
     compressed: &[u8],
 ) -> Result<(), String> {
-    let original: serde_json::Value = serde_json::from_slice(original)
-        .map_err(|e| format!("original payload is not valid JSON: {e}"))?;
-    let compressed: serde_json::Value = serde_json::from_slice(compressed)
-        .map_err(|e| format!("compressed payload is not valid JSON: {e}"))?;
+    verify_shape_parity_until(format, original, compressed, None)
+}
 
-    match format {
+pub(crate) fn verify_shape_parity_until(
+    format: AdapterFormat,
+    original: &[u8],
+    compressed: &[u8],
+    expired: Option<&dyn Fn() -> bool>,
+) -> Result<(), String> {
+    let parse = |bytes, side| {
+        let parsed = match expired {
+            Some(check) => tokenfold_core::transforms::json::parse_json_checked(bytes, check),
+            None => serde_json::from_slice(bytes).map(Some),
+        };
+        parsed
+            .map_err(|e| format!("{side} payload is not valid JSON: {e}"))?
+            .ok_or_else(|| "deadline".to_owned())
+    };
+    let mut original = parse(original, "original")?;
+    let mut compressed = parse(compressed, "compressed")?;
+
+    let result = match format {
         AdapterFormat::OpenAiChat | AdapterFormat::LiteLlmProxy | AdapterFormat::VercelAiSdk => {
-            verify_openai_shape(&original, &compressed)
+            verify_openai_shape(&original, &compressed, expired)
         }
-        AdapterFormat::AnthropicMessages => verify_anthropic_shape(&original, &compressed),
+        AdapterFormat::AnthropicMessages => verify_anthropic_shape(&original, &compressed, expired),
+        AdapterFormat::OpenAiResponses => {
+            mask_responses_output_text(&mut original, expired)?;
+            mask_responses_output_text(&mut compressed, expired)?;
+            shape_equal(&original, &compressed, expired)
+                .then_some(())
+                .ok_or_else(|| "Responses envelope changed outside tool output text".into())
+        }
+        AdapterFormat::GeminiGenerateContent => (original
+            .get("contents")
+            .is_some_and(serde_json::Value::is_array)
+            && shape_equal(&original, &compressed, expired))
+        .then_some(())
+        .ok_or_else(|| "Gemini GenerateContent structure changed".into()),
+    };
+    check_shape_deadline(expired)?;
+    result
+}
+
+fn check_shape_deadline(expired: Option<&dyn Fn() -> bool>) -> Result<(), String> {
+    if expired.is_some_and(|check| check()) {
+        return Err("deadline".into());
     }
+    Ok(())
+}
+
+fn shape_equal(
+    left: &serde_json::Value,
+    right: &serde_json::Value,
+    expired: Option<&dyn Fn() -> bool>,
+) -> bool {
+    match expired {
+        Some(mut check) => {
+            tokenfold_core::safety::json_values_equal_checked(left, right, &mut check)
+        }
+        None => left == right,
+    }
+}
+
+fn responses_output_type_for_call(item: &serde_json::Value) -> Option<&'static str> {
+    match item["type"].as_str()? {
+        "function_call" => Some("function_call_output"),
+        "custom_tool_call" => Some("custom_tool_call_output"),
+        _ => None,
+    }
+}
+
+fn is_responses_tool_output(item: &serde_json::Value) -> bool {
+    matches!(
+        item["type"].as_str(),
+        Some("function_call_output" | "custom_tool_call_output")
+    )
+}
+
+fn mask_responses_output_text(
+    value: &mut serde_json::Value,
+    expired: Option<&dyn Fn() -> bool>,
+) -> Result<(), String> {
+    let items = value
+        .get_mut("input")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or("Responses payload is missing an input array")?;
+    for item in items {
+        check_shape_deadline(expired)?;
+        if !is_responses_tool_output(item) {
+            continue;
+        }
+        match item.get_mut("output") {
+            Some(serde_json::Value::String(text)) => text.clear(),
+            Some(serde_json::Value::Array(parts)) => {
+                for part in parts {
+                    check_shape_deadline(expired)?;
+                    if part["type"] == "input_text"
+                        && let Some(serde_json::Value::String(text)) = part.get_mut("text")
+                    {
+                        text.clear();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn messages_array<'a>(
@@ -126,6 +241,7 @@ fn messages_array<'a>(
 fn verify_role_parity(
     orig_messages: &[serde_json::Value],
     comp_messages: &[serde_json::Value],
+    expired: Option<&dyn Fn() -> bool>,
 ) -> Result<(), String> {
     if orig_messages.len() != comp_messages.len() {
         return Err(format!(
@@ -136,13 +252,18 @@ fn verify_role_parity(
     }
 
     for (i, (orig_msg, comp_msg)) in orig_messages.iter().zip(comp_messages.iter()).enumerate() {
+        check_shape_deadline(expired)?;
         let orig_role = orig_msg
             .get("role")
             .ok_or_else(|| format!("message index {i}: original message is missing `role`"))?;
         let comp_role = comp_msg
             .get("role")
             .ok_or_else(|| format!("message index {i}: `role` was dropped in compressed output"))?;
-        if orig_role != comp_role {
+        if !shape_equal(orig_role, comp_role, expired) {
+            check_shape_deadline(expired)?;
+            if expired.is_some() {
+                return Err(format!("message index {i}: `role` changed"));
+            }
             return Err(format!(
                 "message index {i}: `role` changed from {orig_role} to {comp_role}"
             ));
@@ -155,15 +276,28 @@ fn verify_role_parity(
 fn verify_openai_shape(
     original: &serde_json::Value,
     compressed: &serde_json::Value,
+    expired: Option<&dyn Fn() -> bool>,
 ) -> Result<(), String> {
     let orig_messages = messages_array(original, "original")?;
     let comp_messages = messages_array(compressed, "compressed")?;
 
-    verify_role_parity(orig_messages, comp_messages)?;
+    verify_role_parity(orig_messages, comp_messages, expired)?;
 
     for (i, (orig_msg, comp_msg)) in orig_messages.iter().zip(comp_messages.iter()).enumerate() {
+        check_shape_deadline(expired)?;
         for key in ["tool_calls", "function_call", "tool_call_id", "name"] {
-            if orig_msg.get(key) != comp_msg.get(key) {
+            let same = match (orig_msg.get(key), comp_msg.get(key)) {
+                (Some(a), Some(b)) => shape_equal(a, b, expired),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                check_shape_deadline(expired)?;
+                if expired.is_some() {
+                    return Err(format!(
+                        "message index {i}: immutable field `{key}` changed"
+                    ));
+                }
                 return Err(format!(
                     "message index {i}: immutable field `{key}` changed from {} to {}",
                     described_field(orig_msg, key),
@@ -187,16 +321,21 @@ fn described_field(msg: &serde_json::Value, key: &str) -> String {
 fn verify_anthropic_shape(
     original: &serde_json::Value,
     compressed: &serde_json::Value,
+    expired: Option<&dyn Fn() -> bool>,
 ) -> Result<(), String> {
     let orig_messages = messages_array(original, "original")?;
     let comp_messages = messages_array(compressed, "compressed")?;
 
-    verify_role_parity(orig_messages, comp_messages)?;
+    verify_role_parity(orig_messages, comp_messages, expired)?;
 
     if let Some(orig_model) = original.get("model") {
         match compressed.get("model") {
-            Some(comp_model) if comp_model == orig_model => {}
+            Some(comp_model) if shape_equal(orig_model, comp_model, expired) => {}
             Some(comp_model) => {
+                check_shape_deadline(expired)?;
+                if expired.is_some() {
+                    return Err("top-level `model` changed".into());
+                }
                 return Err(format!(
                     "top-level `model` changed from {orig_model} to {comp_model}"
                 ));
@@ -214,6 +353,58 @@ fn verify_anthropic_shape(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn timed_shape_verification_keeps_existing_provider_invariants() {
+        for (format, original, changed) in [
+            (
+                AdapterFormat::OpenAiChat,
+                json!({"messages":[{"role":"assistant","tool_calls":[{"id":"one","function":{"arguments":"{}"}}]}]}),
+                json!({"messages":[{"role":"assistant","tool_calls":[{"id":"two","function":{"arguments":"{}"}}]}]}),
+            ),
+            (
+                AdapterFormat::AnthropicMessages,
+                json!({"model":"one","messages":[{"role":"user","content":"text"}]}),
+                json!({"model":"two","messages":[{"role":"user","content":"text"}]}),
+            ),
+            (
+                AdapterFormat::OpenAiResponses,
+                json!({"previous_response_id":"one","input":[{"type":"function_call_output","output":"x"}]}),
+                json!({"previous_response_id":"two","input":[{"type":"function_call_output","output":"y"}]}),
+            ),
+            (
+                AdapterFormat::GeminiGenerateContent,
+                json!({"contents":[{"parts":[{"functionResponse":{"response":{"status":"one"}}}]}]}),
+                json!({"contents":[{"parts":[{"functionResponse":{"response":{"status":"two"}}}]}]}),
+            ),
+        ] {
+            let pretty = serde_json::to_vec_pretty(&original).unwrap();
+            let compact = serde_json::to_vec(&original).unwrap();
+            let changed = serde_json::to_vec(&changed).unwrap();
+            assert!(verify_shape_parity_until(format, &pretty, &compact, Some(&|| false)).is_ok());
+            assert!(verify_shape_parity_until(format, &pretty, &changed, Some(&|| false)).is_err());
+            assert!(
+                verify_shape_parity_until(format, &pretty, b"{", Some(&|| false))
+                    .unwrap_err()
+                    .starts_with("compressed payload is not valid JSON")
+            );
+        }
+    }
+
+    #[test]
+    fn timed_shape_comparison_checks_inside_long_protected_strings() {
+        let value = json!({"opaque":"x".repeat(128 * 1024)});
+        let checks = std::cell::Cell::new(0);
+        assert!(!shape_equal(
+            &value,
+            &value,
+            Some(&|| {
+                checks.set(checks.get() + 1);
+                checks.get() == 8
+            })
+        ));
+        assert_eq!(checks.get(), 8);
+    }
 
     fn default_policy() -> CompressionPolicy {
         CompressionPolicy::builder().build().unwrap()

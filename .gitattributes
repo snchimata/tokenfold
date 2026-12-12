@@ -1,1 +1,2 @@
 * text=auto eol=lf
+crates/tokenfold-core/tokenizers/smollm2-135m-instruct.json linguist-vendored

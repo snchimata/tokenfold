@@ -1,18 +1,21 @@
 //! Lossless tool-result observation compression for an explicitly enabled route.
 //!
 //! [`compress_observations`] shrinks *only* the eligible tool-result strings inside an
-//! OpenAI Chat Completions request. The provider envelope is never routed through generic-JSON
-//! folding, because folding the envelope would reshape the very fields a provider SDK validates.
+//! OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, or Gemini GenerateContent
+//! request. The provider envelope is never routed
+//! through generic-JSON folding, because folding it would reshape fields the provider validates.
 //!
 //! # What makes a result eligible
 //!
 //! All of these, or the string is left byte-identical:
 //!
-//! - the request went to the route the caller named (see [`format_for_route`]) — never a
-//!   `messages`/`system` shape guess;
-//! - the message is `role: "tool"` with a single JSON **string** `content` (a structured content
-//!   array, or `null`, is out of scope for this increment);
-//! - the string parses as a JSON object or array (a bare number is not an observation);
+//! - the caller selected an explicit wire format, not a `messages`/`system` shape guess;
+//! - the selected content is a tool-result text span, or a Gemini function response object.
+//!   The latter is only minified, never folded or converted to a string;
+//! - the matched tool is not a protected file tool (Read, Edit, Write, MultiEdit, NotebookEdit);
+//! - the string (or an eligible framed MCP text block) parses as a JSON object or array
+//!   without duplicate keys, or it is a recognized Chat tool build log. Reversible
+//!   preparation with retrieval may also select prose against the latest user text;
 //! - it clears the caller's [`ObservationPolicy::min_content_tokens`] threshold, so a two-field
 //!   result is not churned for nothing.
 //!
@@ -25,13 +28,11 @@
 //! After replacement the candidate is validated three ways, because each catches a different class
 //! of defect the others cannot see:
 //!
-//! 1. **Restore-and-compare.** The original strings are put back at exactly the recorded indices
-//!    and the result must equal the baseline. This proves no *sibling* value was touched,
-//!    including a nested field that happens to contain the same text.
-//! 2. **Inner round-trip.** Each replacement must still parse, and its decoded value must equal the
-//!    original inner value. A transform that emitted a well-formed envelope holding a truncated
-//!    observation passes check 3 and fails here.
-//! 3. **Envelope parity and recount.** [`verify_shape_parity`] still
+//! 1. **Byte-range splicing.** A selected string must match the original value at its
+//!    unambiguous wire location. Every byte outside the selected ranges is copied unchanged.
+//! 2. **Inner round-trip.** Each replacement decodes to the same inner JSON apart from
+//!    insignificant whitespace, or to the exact bytes of the original log.
+//! 3. **Envelope parity and recount.** [`verify_shape_parity`](crate::verify_shape_parity) still
 //!    holds, and the complete serialized candidate is *smaller*. Segment counts are not additive,
 //!    so the assembled body is what is measured — never the sum of per-result savings.
 //!
@@ -42,27 +43,77 @@
 //! already works, so a candidate that cannot be proven safe is never emitted.
 
 use serde_json::Value;
-use std::time::Instant;
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Range;
+use std::time::{Duration, Instant};
 
-use tokenfold_core::codec::DecodeFormat;
-use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TokenEstimator};
-use tokenfold_core::{CompressionInput, CompressionPolicy, InputFormat, TokenFoldError};
+use tokenfold_core::cache_drift::system_has_iso_date;
+use tokenfold_core::codec::{DecodeFormat, OutputEncoding};
+use tokenfold_core::models::{self, ModelProvider};
+use tokenfold_core::pipeline;
+use tokenfold_core::provider_media;
+use tokenfold_core::report::{
+    BypassReport, CacheReport, CompressionReport, PassthroughMedia, Severity, UnitReport, Warning,
+    WarningCode,
+};
+use tokenfold_core::retrieval_store::hex_sha256;
+use tokenfold_core::safety::{parse_unambiguous_json, parse_unambiguous_json_checked};
+use tokenfold_core::sdk::{OpaqueTextSlots, OpaqueToolPart};
+use tokenfold_core::token_estimator::{self, ByteHeuristicEstimator, TokenEstimator};
+use tokenfold_core::transforms::{
+    json::{minify_json, parse_json_checked},
+    json_prune::{DroppedItem, EvidenceProducer},
+    redaction,
+};
+use tokenfold_core::{
+    CompressionInput, CompressionOutput, CompressionPolicy, Fidelity, InputFormat, Representation,
+    TokenFoldError,
+};
 
-use crate::session::SessionLedger;
-use crate::{AdapterFormat, verify_shape_parity};
+use crate::session::{ObservationPin, SessionLedger};
+use crate::tools::{
+    RETRIEVE_TOOL_NAME, catalog_declares_retrieve, is_retrieve_name, retrieve_tool,
+};
+use crate::{AdapterFormat, verify_shape_parity_until};
 
-/// The only route this increment activates. Anything else is forwarded untouched rather than
-/// guessed at: a wrong guess here means rewriting a request shape nobody validated.
+pub(crate) mod block_dedup;
+mod gemini_replay;
+mod provider;
+mod roles;
+mod wire;
+
+/// The canonical OpenAI Chat Completions route.
 pub const CHAT_COMPLETIONS_ROUTE: &str = "/v1/chat/completions";
+pub const OBSERVATION_POLICY_REVISION: &str = "1.5";
 
-/// Maps an explicit request route to the adapter that owns it.
-///
-/// Returns `None` for every route this increment does not implement. A caller that gets `None`
-/// must forward the request unmodified — it must not fall back to sniffing the body.
+/// The revision of the adapter's unit eligibility and verification rules.
+pub fn observation_policy_revision(format: AdapterFormat) -> &'static str {
+    if matches!(
+        format,
+        AdapterFormat::OpenAiChat
+            | AdapterFormat::OpenAiResponses
+            | AdapterFormat::GeminiGenerateContent
+    ) {
+        "1.6"
+    } else {
+        OBSERVATION_POLICY_REVISION
+    }
+}
+
+/// Maps a request path to its generation adapter, without sniffing the body.
 pub fn format_for_route(route: &str) -> Option<AdapterFormat> {
-    match route {
-        CHAT_COMPLETIONS_ROUTE => Some(AdapterFormat::OpenAiChat),
-        _ => None,
+    if !route.starts_with('/') || route.contains(['?', '#']) {
+        return None;
+    }
+    if route.ends_with("/chat/completions") {
+        Some(AdapterFormat::OpenAiChat)
+    } else if route.ends_with("/v1/messages") {
+        Some(AdapterFormat::AnthropicMessages)
+    } else if route.ends_with("/v1/responses") || route.ends_with("/backend-api/codex/responses") {
+        Some(AdapterFormat::OpenAiResponses)
+    } else {
+        None
     }
 }
 
@@ -74,10 +125,12 @@ pub enum Disposition {
     Disabled,
     /// The route is not one this increment activates.
     UnsupportedRoute,
-    /// The body is not a JSON object with a `messages` array.
+    /// The body is not a JSON object with the selected wire format's turn array.
     NotAChatRequest,
     /// No tool result cleared every eligibility rule.
     NoEligibleResult,
+    /// The shared compression budget elapsed before the candidate was verified.
+    Deadline,
     /// A candidate was built and verified, and the assembled body is smaller.
     Compressed,
     /// A candidate was rejected; `reason` says which check it failed. The baseline is returned.
@@ -124,10 +177,672 @@ pub struct ObservationOutcome {
     pub compressed_bytes: usize,
 }
 
-/// One eligible location: the message index and the original content string.
-struct Eligible {
-    message_index: usize,
-    content: String,
+/// An observation result with schema 2.1 unit diagnostics for the caller's receipt.
+#[derive(Debug, Clone)]
+pub struct ReportedObservation {
+    pub outcome: ObservationOutcome,
+    pub feature_digest: String,
+    pub units: Vec<UnitReport>,
+    pub reverted_units: usize,
+    pub passthrough: Vec<tokenfold_core::report::PassthroughMedia>,
+}
+
+/// A selected provider value. Objects keep their wire type and data, without folding.
+struct Eligible<'a> {
+    wire: &'a str,
+    content: &'a str,
+    object: bool,
+    format: InputFormat,
+    chat_part_of: Option<usize>,
+    path: String,
+    role: &'a str,
+    tool: Option<&'a str>,
+}
+
+#[derive(Default)]
+struct UnitReceipts {
+    route: Option<&'static str>,
+    units: Vec<UnitReport>,
+    passthrough: Vec<tokenfold_core::report::PassthroughMedia>,
+    invalid_tool_json: Option<Cell<bool>>,
+}
+
+type RecompressionScope<'a> = Option<(&'a crate::recompression_cache::RecompressionCache, &'a str)>;
+
+enum UnitEdit {
+    Lossless(&'static str),
+    Pruned(Fidelity),
+    Inline(&'static str),
+}
+
+impl UnitReceipts {
+    fn record(
+        &mut self,
+        unit: &Eligible<'_>,
+        after: &[u8],
+        result: &Result<UnitEdit, String>,
+        elapsed: Duration,
+        count: impl Fn(&[u8]) -> Option<usize>,
+    ) -> Option<()> {
+        let Some(route) = self.route else {
+            return Some(());
+        };
+        let before = unit.wire.as_bytes();
+        let tokens_before = count(before)?;
+        let sha256_before = hex_sha256(before);
+        let (tokens_after, sha256_after) =
+            if matches!(result, Ok(UnitEdit::Lossless(_) | UnitEdit::Pruned(_))) {
+                (count(after)?, hex_sha256(after))
+            } else {
+                (tokens_before, sha256_before.clone())
+            };
+        self.units.push(UnitReport {
+            path: unit.path.clone(),
+            role: unit.role.into(),
+            tool: unit
+                .tool
+                .filter(|name| {
+                    !name.is_empty()
+                        && name.len() <= 64
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                        && !tokenfold_core::transforms::redaction::contains_secret(name.as_bytes())
+                })
+                .map(str::to_owned),
+            kind: match (unit.object, unit.format) {
+                (true, _) => "json_object",
+                (_, InputFormat::CommandOutput) => "build_log",
+                (_, InputFormat::GitDiff) => "diff",
+                (_, InputFormat::PlainText) => "prose",
+                _ => "json_text",
+            }
+            .into(),
+            route: route.into(),
+            tokens_before,
+            tokens_after,
+            sha256_before,
+            sha256_after,
+            fidelity: match result {
+                Ok(UnitEdit::Pruned(fidelity)) => Some(*fidelity),
+                _ => None,
+            },
+            lossless_proof: match result {
+                Ok(UnitEdit::Lossless(proof)) => Some((*proof).into()),
+                _ => None,
+            },
+            skip_reason: match result {
+                Ok(UnitEdit::Lossless(_) | UnitEdit::Pruned(_)) => None,
+                Ok(UnitEdit::Inline(reason)) => Some((*reason).into()),
+                Err(_) => Some("unit_rejected".into()),
+            },
+            elapsed_micros: elapsed.as_micros().min(u64::MAX as u128) as u64,
+        });
+        Some(())
+    }
+
+    fn revert(&mut self) {
+        for unit in self
+            .units
+            .iter_mut()
+            .filter(|unit| unit.sha256_after != unit.sha256_before)
+        {
+            unit.fidelity = None;
+            unit.lossless_proof = None;
+            unit.tokens_after = unit.tokens_before;
+            unit.sha256_after.clone_from(&unit.sha256_before);
+            unit.skip_reason = Some("candidate_reverted".into());
+        }
+    }
+
+    fn reverted_count(&self) -> usize {
+        self.units
+            .iter()
+            .filter(|unit| unit.skip_reason.as_deref() == Some("candidate_reverted"))
+            .count()
+    }
+}
+
+/// Local reporting surfaces can declare a lossless provider format or opt in through
+/// trusted host policy. This never enables an upstream route.
+pub fn compress_local(
+    input: CompressionInput,
+    compression: &CompressionPolicy,
+    route: &'static str,
+) -> Result<CompressionOutput, TokenFoldError> {
+    compress_local_in_session(input, compression, route, None)
+}
+
+/// Apply the local provider adapter, optionally recording verified output for explicit replay.
+pub fn compress_local_in_session(
+    input: CompressionInput,
+    compression: &CompressionPolicy,
+    route: &'static str,
+    session: Option<(&SessionLedger, &str)>,
+) -> Result<CompressionOutput, TokenFoldError> {
+    compress_local_in_session_with_shape(input, compression, route, session, None)
+}
+
+/// Use a caller-validated provider shape and count its preflight time against optional work.
+#[doc(hidden)]
+pub fn compress_local_in_session_with_shape(
+    input: CompressionInput,
+    compression: &CompressionPolicy,
+    route: &'static str,
+    session: Option<(&SessionLedger, &str)>,
+    declared: Option<(AdapterFormat, Instant)>,
+) -> Result<CompressionOutput, TokenFoldError> {
+    let (shape, start) = declared.map_or_else(
+        || (None, Instant::now()),
+        |(shape, started)| (Some(shape), started),
+    );
+    // Keep only bounded, explicitly provider-shaped preview inputs. Assess after existing work
+    // so the diagnostic never steers transform selection.
+    const MAX_DRIFT_WIRE_BYTES: usize = 64 * 1024;
+    let expired = || deadline_elapsed(compression, start);
+    let input_format = input.format;
+    let original = (compression.is_preview()
+        && match shape {
+            Some(
+                AdapterFormat::AnthropicMessages
+                | AdapterFormat::OpenAiChat
+                | AdapterFormat::OpenAiResponses,
+            ) => true,
+            None => matches!(
+                input_format,
+                InputFormat::AnthropicJson | InputFormat::OpenAiJson
+            ),
+            _ => false,
+        }
+        && input.bytes.len() <= MAX_DRIFT_WIRE_BYTES
+        && !expired())
+    .then(|| input.bytes.clone());
+    let mut output = compress_local_wire(input, compression, route, session, shape, start)?;
+    if let Some(original) = original
+        && output.bytes.len() <= MAX_DRIFT_WIRE_BYTES
+        && !output.report.redaction_applied()
+        && !expired()
+    {
+        output.report.cache =
+            system_date_report(&original, &output.bytes, input_format, shape, &expired);
+    }
+    Ok(output)
+}
+
+fn system_date_report(
+    before: &[u8],
+    after: &[u8],
+    input_format: InputFormat,
+    shape: Option<AdapterFormat>,
+    expired: &dyn Fn() -> bool,
+) -> Option<CacheReport> {
+    fn system_prefix<'a>(
+        raw: &'a [u8],
+        document: &Value,
+        format: AdapterFormat,
+        require_date: bool,
+        expired: &dyn Fn() -> bool,
+    ) -> Option<&'a [u8]> {
+        let text = std::str::from_utf8(raw).ok()?;
+        let system = match format {
+            AdapterFormat::AnthropicMessages => {
+                if !document["messages"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty())
+                    || (require_date && !system_has_iso_date(&document["system"], expired))
+                {
+                    return None;
+                }
+                wire::object(text, ["system"], expired)?[0]?
+            }
+            AdapterFormat::OpenAiChat => {
+                let mut count = 0;
+                let mut date = false;
+                for message in document["messages"].as_array()? {
+                    if expired() {
+                        return None;
+                    }
+                    if message["role"] != "system" {
+                        break;
+                    }
+                    count += 1;
+                    if require_date && !date {
+                        date = system_has_iso_date(&message["content"], expired);
+                    }
+                }
+                if count == 0 || (require_date && !date) {
+                    return None;
+                }
+                let [Some(messages)] = wire::object(text, ["messages"], expired)? else {
+                    return None;
+                };
+                *wire::array(messages, expired, Some)?.get(count - 1)?
+            }
+            AdapterFormat::OpenAiResponses => {
+                if !(document["input"].is_array() || document["input"].is_string())
+                    || !document["instructions"].is_string()
+                    || (require_date && !system_has_iso_date(&document["instructions"], expired))
+                {
+                    return None;
+                }
+                wire::object(text, ["instructions"], expired)?[0]?
+            }
+            _ => return None,
+        };
+        let end = (system.as_ptr() as usize)
+            .checked_sub(text.as_ptr() as usize)?
+            .checked_add(system.len())?;
+        raw.get(..end)
+    }
+
+    let document = parse_unambiguous_json_checked(before, expired).ok()??;
+    let format = match (shape, input_format) {
+        (Some(format), _) => format,
+        (None, InputFormat::AnthropicJson) => AdapterFormat::AnthropicMessages,
+        (None, InputFormat::OpenAiJson)
+            if document["messages"].is_null() && !document["input"].is_null() =>
+        {
+            AdapterFormat::OpenAiResponses
+        }
+        (None, InputFormat::OpenAiJson) => AdapterFormat::OpenAiChat,
+        _ => return None,
+    };
+    let boundary = match format {
+        AdapterFormat::AnthropicMessages => "anthropic_system",
+        AdapterFormat::OpenAiChat => "openai_chat_system",
+        AdapterFormat::OpenAiResponses => "openai_responses_instructions",
+        _ => return None,
+    };
+    let prefix = system_prefix(before, &document, format, true, expired)?;
+    let identical = if before == after {
+        true
+    } else {
+        let after_document = parse_unambiguous_json_checked(after, expired).ok()??;
+        prefix == system_prefix(after, &after_document, format, false, expired)?
+    };
+    (!expired()).then_some(CacheReport {
+        boundary_kind: Some(boundary.into()),
+        protected_bytes: prefix.len(),
+        prefix_byte_identical: identical,
+        warnings: vec![Warning {
+            code: WarningCode::SafetyDowngrade,
+            severity: Severity::Warn,
+            transform: None,
+            message: "A calendar date in the system prompt can cause cache-prefix drift.".into(),
+        }],
+    })
+}
+
+fn compress_local_wire(
+    mut input: CompressionInput,
+    compression: &CompressionPolicy,
+    route: &'static str,
+    session: Option<(&SessionLedger, &str)>,
+    shape: Option<AdapterFormat>,
+    start: Instant,
+) -> Result<CompressionOutput, TokenFoldError> {
+    let roles = compression.role_policy;
+    let explicit_provider = shape.is_some()
+        || matches!(
+            input.format,
+            InputFormat::OpenAiJson | InputFormat::AnthropicJson
+        );
+    let explicit_reversible_provider = explicit_provider
+        && compression.fidelity == Some(Fidelity::Reversible)
+        && compression.pruning.is_some();
+    let guarded_provider = (explicit_provider && compression.fidelity == Some(Fidelity::Lossless))
+        || (shape.is_some() && !explicit_reversible_provider);
+    if shape.is_none()
+        && session.is_none()
+        && !guarded_provider
+        && !explicit_reversible_provider
+        && !roles.compress_system
+        && !roles.compress_user_messages
+        && roles.frozen_prefix_messages == 0
+    {
+        return tokenfold_core::compress(input, compression);
+    }
+    let input_format = match shape {
+        Some(AdapterFormat::OpenAiChat | AdapterFormat::OpenAiResponses) => InputFormat::OpenAiJson,
+        Some(AdapterFormat::AnthropicMessages) => InputFormat::AnthropicJson,
+        Some(_) => {
+            return Err(TokenFoldError::InvalidInput(
+                "unsupported local provider shape".into(),
+            ));
+        }
+        None if input.format == InputFormat::Auto => {
+            tokenfold_core::router::detect_format(&input.bytes)
+        }
+        None => input.format,
+    };
+    let (format, protocol) = match (shape, input_format) {
+        (Some(AdapterFormat::OpenAiResponses), _) => {
+            (AdapterFormat::OpenAiResponses, "openai_responses")
+        }
+        (None, InputFormat::OpenAiJson)
+            if std::str::from_utf8(&input.bytes)
+                .ok()
+                .and_then(|text| {
+                    wire::object(text, ["messages", "input"], &|| {
+                        deadline_elapsed(compression, start)
+                    })
+                })
+                .is_some_and(|[messages, input]| messages.is_none() && input.is_some()) =>
+        {
+            (AdapterFormat::OpenAiResponses, "openai_responses")
+        }
+        (_, InputFormat::OpenAiJson) => (AdapterFormat::OpenAiChat, "openai_chat"),
+        (_, InputFormat::AnthropicJson) => (AdapterFormat::AnthropicMessages, "anthropic_messages"),
+        _ => return tokenfold_core::compress(input, compression),
+    };
+    input.format = input_format;
+    // Use the original model choice even if mandatory redaction changed its wire spelling.
+    let estimator = token_estimator::for_request_model(
+        tokenfold_core::models::model_for_request(input_format, &input.bytes)?,
+        input_format,
+    );
+    // Provider pruning authorizes persistence of selected rows, not the raw envelope.
+    let redacted_baseline =
+        (explicit_reversible_provider && compression.store_originals).then(|| {
+            let mut policy = compression.clone();
+            policy.store_originals = false;
+            policy
+        });
+    let openai_responses = match format {
+        AdapterFormat::OpenAiChat => Some(false),
+        AdapterFormat::OpenAiResponses => Some(true),
+        _ => None,
+    };
+    let mut output = pipeline::provider_baseline_with_openai_route(
+        input,
+        redacted_baseline.as_ref().unwrap_or(compression),
+        start,
+        openai_responses,
+    )?;
+    if guarded_provider || explicit_reversible_provider {
+        tokenfold_core::sdk::stamp_provider_digest(&mut output.report, protocol);
+    }
+    if output.report.bypass.is_some()
+        || output.report.budget.as_ref().is_some_and(|budget| {
+            // Estimates can still guide optional work without certifying the target.
+            budget.target_tokens.is_some_and(|target| {
+                target < budget.protected_floor || budget.achieved_tokens <= target
+            })
+        })
+    {
+        return Ok(output);
+    }
+    // A Rust caller with its own hard gate must not publish evidence or session history yet.
+    if explicit_reversible_provider && (session.is_none() || !compression.require_target) {
+        return Ok(complete_local_reversible(
+            output,
+            compression,
+            protocol,
+            route,
+            start,
+            session,
+        ));
+    }
+    let mut receipts = UnitReceipts {
+        route: Some(route),
+        ..Default::default()
+    };
+    // A target on the complete envelope is not a target on an individual unit.
+    let mut unit_policy = compression.clone();
+    unit_policy.target_tokens = None;
+    unit_policy.require_target = false;
+    unit_policy.reserve_output_tokens = 0;
+    // Local HTTP sessions have no hard target. A Rust caller with a separate hard
+    // publication gate must not record an observation that gate could still refuse.
+    let session = session.filter(|_| !compression.require_target);
+    let commits_session = session.is_some() && !unit_policy.is_preview();
+    let mut sdk_guards = guarded_provider.then_some(SdkTools {
+        guard_numbers: true,
+        ..Default::default()
+    });
+    let (observation, candidate_tokens) = observe_since(
+        format,
+        &output.bytes,
+        &ObservationPolicy {
+            enabled: true,
+            min_content_tokens: 0,
+        },
+        &unit_policy,
+        session.map(|(ledger, id)| (ledger, Some(id))),
+        ObservationScope {
+            start,
+            receipts: &mut receipts,
+            known_baseline: Some((&estimator, output.report.compressed_tokens)),
+            parsed: None,
+            gemini_model: None,
+            sdk: sdk_guards.as_mut(),
+            pin: None,
+            deferred_replay: None,
+        },
+    )?;
+    // observe_since already checked the deadline before a successful session
+    // commit. Rolling back its bytes after that point would commit unsent history.
+    if let Some(tokens) =
+        candidate_tokens.filter(|_| commits_session || !deadline_elapsed(compression, start))
+    {
+        pipeline::commit_provider_candidate(&mut output, observation.bytes, tokens);
+    } else {
+        receipts.revert();
+        if observation.disposition == Disposition::Deadline
+            || (candidate_tokens.is_some() && deadline_elapsed(compression, start))
+        {
+            pipeline::note_deadline(&mut output.report);
+        }
+    }
+    if !receipts.units.is_empty() {
+        if output.report.fidelity.is_none() {
+            output.report.schema_version = tokenfold_core::report::UNIT_SCHEMA_VERSION.into();
+        }
+        output.report.reverted_units = Some(receipts.reverted_count());
+        output.report.units = receipts.units;
+    }
+    Ok(output)
+}
+
+fn complete_local_reversible(
+    mut output: CompressionOutput,
+    policy: &CompressionPolicy,
+    protocol: &str,
+    route: &'static str,
+    start: Instant,
+    session: Option<(&SessionLedger, &str)>,
+) -> CompressionOutput {
+    let mark_bypass = |report: &mut CompressionReport, reason: &str| {
+        report.bypass = Some(BypassReport {
+            reason: reason.into(),
+            source: route.into(),
+        });
+    };
+    if output.report.redaction_applied() {
+        mark_bypass(&mut output.report, "secret_detected");
+        return output;
+    }
+    let mode = tokenfold_core::report::SupportMode::Optimize;
+    let mut replay = Vec::new();
+    let Ok(prepared) = prepare_provider_request(
+        protocol,
+        &output.bytes,
+        policy,
+        mode,
+        false,
+        start,
+        ProviderPreparationKind::Local {
+            session,
+            replay: &mut replay,
+        },
+    ) else {
+        return output;
+    };
+    let Some((bytes, tokens)) = prepared.candidate else {
+        if let Some(reason) = prepared.reason {
+            mark_bypass(&mut output.report, reason);
+        }
+        return output;
+    };
+    if policy.require_target
+        && !(output.report.estimator.is_exact
+            && output
+                .report
+                .budget
+                .as_ref()
+                .is_some_and(|budget| budget.target_tokens.is_some_and(|target| tokens <= target)))
+    {
+        return output;
+    }
+    if deadline_elapsed(policy, start) {
+        mark_bypass(&mut output.report, "deadline");
+        return output;
+    }
+    let mut commit = || {
+        let Some((ledger, id)) = session else {
+            return Ok(());
+        };
+        let headroom = |margin| deadline_elapsed_with_headroom(policy, start, margin);
+        if ledger.commit_required_until(
+            id,
+            &replay,
+            Instant::now(),
+            policy
+                .deadline_ms
+                .map(|_| &headroom as &dyn Fn(Duration) -> bool),
+        ) {
+            return Ok(());
+        }
+        Err(if deadline_elapsed(policy, start) {
+            "deadline"
+        } else {
+            "session_unavailable"
+        })
+    };
+    let publication = if policy.is_preview() {
+        Ok(())
+    } else if prepared.originals.is_empty() {
+        commit()
+    } else {
+        tokenfold_core::sdk::publish_provider_originals(
+            prepared.originals,
+            policy,
+            &mut output.report,
+            start,
+            session.map(|_| &mut commit as &mut dyn FnMut() -> Result<(), &'static str>),
+        )
+    };
+    if let Err(reason) = publication {
+        mark_bypass(&mut output.report, reason);
+        return output;
+    }
+    if let Some(reason) = prepared.reason {
+        mark_bypass(&mut output.report, reason);
+    }
+    output.report.quality = prepared.quality;
+    output.report.reverted_units = Some(prepared.reverted_units);
+    output.report.units = prepared.units;
+    for unit in &mut output.report.units {
+        unit.route = route.into();
+    }
+    let preview_baseline = policy
+        .is_preview()
+        .then(|| std::mem::take(&mut output.bytes));
+    pipeline::commit_provider_candidate(&mut output, bytes, tokens);
+    if let Some(bytes) = preview_baseline {
+        output.bytes = bytes;
+    }
+    output
+}
+
+fn deadline_elapsed(policy: &CompressionPolicy, start: Instant) -> bool {
+    deadline_elapsed_with_headroom(policy, start, Duration::ZERO)
+}
+
+fn deadline_elapsed_with_headroom(
+    policy: &CompressionPolicy,
+    start: Instant,
+    max_headroom: Duration,
+) -> bool {
+    policy.deadline_ms.is_some_and(|ms| {
+        let budget = Duration::from_millis(ms);
+        start.elapsed() >= budget - max_headroom.min(budget / 2)
+    })
+}
+
+fn candidate_count(
+    estimator: &dyn TokenEstimator,
+    policy: &CompressionPolicy,
+    start: Instant,
+    bytes: &[u8],
+) -> Option<usize> {
+    if policy.deadline_ms.is_none() {
+        return Some(estimator.count_bytes(bytes));
+    }
+    let mut expired = || deadline_elapsed(policy, start);
+    estimator
+        .count_bytes_until(bytes, &mut expired)
+        .filter(|_| !expired())
+}
+
+struct RawChat<'a> {
+    messages: Vec<RawMessage<'a>>,
+    system: Option<&'a str>,
+}
+
+impl<'a> RawChat<'a> {
+    fn read(input: &'a str, expired: &dyn Fn() -> bool) -> Option<Self> {
+        let [messages, system] = wire::object(input, ["messages", "system"], expired)?;
+        let messages = wire::array(messages?, expired, |message| {
+            let [_, _, calls, content] = wire::object(
+                message,
+                ["role", "tool_call_id", "tool_calls", "content"],
+                expired,
+            )?;
+            if let Some(calls) = calls {
+                wire::array(calls, expired, |call| {
+                    let [_, function] = wire::object(call, ["id", "function"], expired)?;
+                    if let Some(function) = function {
+                        wire::object(function, ["name", "arguments"], expired)?;
+                    }
+                    Some(())
+                })?;
+            }
+            Some(RawMessage { content })
+        })?;
+        Some(Self { messages, system })
+    }
+}
+
+struct RawMessage<'a> {
+    content: Option<&'a str>,
+}
+
+struct RawBlock<'a> {
+    content: Option<&'a str>,
+    text: Option<&'a str>,
+}
+
+impl<'a> RawBlock<'a> {
+    fn read_array(input: &'a str, expired: &dyn Fn() -> bool) -> Option<Vec<Self>> {
+        wire::array(input, expired, |block| {
+            let [_, _, _, _, _, _, content, text] = wire::object(
+                block,
+                [
+                    "type",
+                    "id",
+                    "name",
+                    "input",
+                    "tool_use_id",
+                    "is_error",
+                    "content",
+                    "text",
+                ],
+                expired,
+            )?;
+            Some(Self { content, text })
+        })
+    }
 }
 
 /// Compresses the eligible tool results in `payload` when `format` is one this increment owns.
@@ -155,7 +870,7 @@ pub fn compress_observations(
 ///   grows the body and breaks the very prefix the session is meant to keep stable.
 /// * **Commitment.** Every emitted observation body is recorded, so a later turn can
 ///   be compared against what was actually sent rather than against what a stateless
-///   proxy hopes it sent.
+///   proxy hopes it sent. A preview consults the ledger but publishes nothing.
 ///
 /// With `session_id` of `None` this is exactly the stateless path, byte for byte: no
 /// ledger entry is consulted and none is written.
@@ -166,40 +881,1454 @@ pub fn compress_observations_in_session(
     compression: &CompressionPolicy,
     session: Option<(&SessionLedger, Option<&str>)>,
 ) -> Result<ObservationOutcome, TokenFoldError> {
+    compress_observations_in_session_since(
+        format,
+        payload,
+        policy,
+        compression,
+        session,
+        Instant::now(),
+    )
+}
+
+/// Like [`compress_observations_in_session`], sharing the caller's compression start time.
+pub fn compress_observations_in_session_since(
+    format: AdapterFormat,
+    payload: &[u8],
+    policy: &ObservationPolicy,
+    compression: &CompressionPolicy,
+    session: Option<(&SessionLedger, Option<&str>)>,
+    start: Instant,
+) -> Result<ObservationOutcome, TokenFoldError> {
+    observe_since(
+        format,
+        payload,
+        policy,
+        compression,
+        session,
+        ObservationScope {
+            start,
+            receipts: &mut UnitReceipts::default(),
+            known_baseline: None,
+            parsed: None,
+            gemini_model: None,
+            sdk: None,
+            pin: None,
+            deferred_replay: None,
+        },
+    )
+    .map(|(outcome, _)| outcome)
+}
+
+/// Prepare a lossless observation under the session's first accepted policy.
+/// A preview may read a pin but cannot establish or renew one.
+#[doc(hidden)]
+pub fn compress_observations_with_pin_since(
+    format: AdapterFormat,
+    payload: &[u8],
+    policy: &ObservationPolicy,
+    compression: &CompressionPolicy,
+    session: Option<(&SessionLedger, Option<&str>)>,
+    start: Instant,
+) -> Result<(ObservationOutcome, Option<(String, usize)>), TokenFoldError> {
+    let Some((ledger, Some(id))) = session.filter(|_| policy.enabled) else {
+        return compress_observations_in_session_since(
+            format,
+            payload,
+            policy,
+            compression,
+            session,
+            start,
+        )
+        .map(|outcome| (outcome, None));
+    };
+    let expired = || deadline_elapsed(compression, start);
+    let timed = compression.deadline_ms.is_some();
+    let deadline = timed.then_some(&expired as &dyn Fn() -> bool);
+    let Some(existing) = ledger.observation_pin(id, Instant::now(), deadline) else {
+        return Ok((
+            ObservationOutcome {
+                bytes: payload.to_vec(),
+                compressed_results: 0,
+                original_bytes: payload.len(),
+                compressed_bytes: payload.len(),
+                disposition: if expired() {
+                    Disposition::Deadline
+                } else {
+                    Disposition::KeptBaseline {
+                        reason: "observation pin unavailable".into(),
+                    }
+                },
+            },
+            None,
+        ));
+    };
+    let new_pin = existing.is_none();
+    let pin = existing.unwrap_or_else(|| observation_pin(policy, compression));
+    let (observation, effective) = apply_observation_pin(policy, compression, &pin);
+    let (outcome, _) = observe_since(
+        format,
+        payload,
+        &observation,
+        &effective,
+        session,
+        ObservationScope {
+            start,
+            receipts: &mut UnitReceipts::default(),
+            known_baseline: None,
+            parsed: None,
+            gemini_model: None,
+            sdk: None,
+            pin: Some((&pin, !new_pin)),
+            deferred_replay: None,
+        },
+    )?;
+    if new_pin
+        && !compression.is_preview()
+        && matches!(
+            outcome.disposition,
+            Disposition::NoEligibleResult | Disposition::KeptBaseline { .. }
+        )
+    {
+        // A first valid baseline can still be part of the provider's cached prefix.
+        // Pin it without inventing output fingerprints; a conflicting first writer wins.
+        let headroom = |margin| deadline_elapsed_with_headroom(compression, start, margin);
+        let _ = ledger.commit_pinned(
+            Some(id),
+            &[],
+            &pin,
+            Instant::now(),
+            timed.then_some(&headroom as &dyn Fn(Duration) -> bool),
+        );
+    }
+    let digest = tokenfold_core::features::snapshot(&effective).feature_digest;
+    Ok((outcome, Some((digest, observation.min_content_tokens))))
+}
+
+fn observation_pin(policy: &ObservationPolicy, compression: &CompressionPolicy) -> ObservationPin {
+    let mut disabled = compression.disabled.clone();
+    disabled.sort_unstable();
+    disabled.dedup();
+    ObservationPin {
+        preset: compression.preset,
+        representation: compression.representation,
+        target_tokens: compression.target_tokens,
+        reserve_output_tokens: compression.reserve_output_tokens,
+        thresholds: compression.thresholds,
+        roles: compression.role_policy,
+        disabled,
+        min_content_bytes: policy.min_content_tokens,
+    }
+}
+
+fn apply_observation_pin(
+    policy: &ObservationPolicy,
+    compression: &CompressionPolicy,
+    pin: &ObservationPin,
+) -> (ObservationPolicy, CompressionPolicy) {
+    let mut effective = compression.clone();
+    effective.preset = pin.preset;
+    effective.representation = pin.representation;
+    effective.target_tokens = pin.target_tokens;
+    effective.reserve_output_tokens = effective
+        .reserve_output_tokens
+        .max(pin.reserve_output_tokens);
+    effective.thresholds.min_unit_tokens = effective
+        .thresholds
+        .min_unit_tokens
+        .max(pin.thresholds.min_unit_tokens);
+    effective.thresholds.min_lossy_tokens = effective
+        .thresholds
+        .min_lossy_tokens
+        .max(pin.thresholds.min_lossy_tokens);
+    effective.thresholds.min_items = effective.thresholds.min_items.max(pin.thresholds.min_items);
+    effective.thresholds.shell_lossy_min_chars = effective
+        .thresholds
+        .shell_lossy_min_chars
+        .max(pin.thresholds.shell_lossy_min_chars);
+    // A previous policy is not permission to re-enable a now-forbidden rewrite.
+    effective.role_policy.compress_system &= pin.roles.compress_system;
+    effective.role_policy.compress_user_messages &= pin.roles.compress_user_messages;
+    effective.role_policy.frozen_prefix_messages = effective
+        .role_policy
+        .frozen_prefix_messages
+        .max(pin.roles.frozen_prefix_messages);
+    for disabled in &pin.disabled {
+        if !effective.disabled.contains(disabled) {
+            effective.disabled.push(disabled.clone())
+        }
+    }
+    let observation = ObservationPolicy {
+        enabled: policy.enabled,
+        min_content_tokens: policy.min_content_tokens.max(pin.min_content_bytes),
+    };
+    (observation, effective)
+}
+
+/// Like [`compress_observations_in_session`], but also measures selected wire spans for a receipt.
+///
+/// The input must be the authorized post-redaction baseline. Locations use static provider routes
+/// rather than request URLs. Counting and hashing share the compression deadline; the measured
+/// path may keep the baseline if the additional work exhausts that time.
+pub fn compress_observations_with_receipts(
+    format: AdapterFormat,
+    payload: &[u8],
+    policy: &ObservationPolicy,
+    compression: &CompressionPolicy,
+    session: Option<(&SessionLedger, Option<&str>)>,
+) -> Result<ReportedObservation, TokenFoldError> {
+    observe_with_receipts(format, payload, policy, compression, session, None)
+}
+
+/// Compress Gemini tool results with the bare model ID from the selected GenerateContent route.
+///
+/// The request body must already be redacted. A model ID in the body is ignored.
+/// Unknown IDs keep the caller's budget; local Gemini counts are estimates, not provider limits
+/// verification. An unverified hard target or an excessive output reserve keeps the baseline.
+pub fn compress_gemini_observations_with_receipts(
+    model: &str,
+    payload: &[u8],
+    policy: &ObservationPolicy,
+    compression: &CompressionPolicy,
+    session: Option<(&SessionLedger, Option<&str>)>,
+) -> Result<ReportedObservation, TokenFoldError> {
+    observe_with_receipts(
+        AdapterFormat::GeminiGenerateContent,
+        payload,
+        policy,
+        compression,
+        session,
+        Some(model),
+    )
+}
+
+/// Internal lossless forwarding path; Gemini only selects the newest exchange, with no session replay.
+#[doc(hidden)]
+pub fn compress_gemini_observations_since(
+    model: &str,
+    payload: &[u8],
+    policy: &ObservationPolicy,
+    compression: &CompressionPolicy,
+    start: Instant,
+) -> Result<ObservationOutcome, TokenFoldError> {
+    observe_since(
+        AdapterFormat::GeminiGenerateContent,
+        payload,
+        policy,
+        compression,
+        None,
+        ObservationScope {
+            start,
+            receipts: &mut UnitReceipts::default(),
+            known_baseline: None,
+            parsed: None,
+            gemini_model: Some(model),
+            sdk: None,
+            pin: None,
+            deferred_replay: None,
+        },
+    )
+    .map(|(outcome, _)| outcome)
+}
+
+/// Raw positions and bytes of signed or thought-bearing Gemini parts, before any provider edit.
+#[doc(hidden)]
+pub fn gemini_protected_parts(body: &[u8]) -> Option<Vec<(usize, usize, &str)>> {
+    provider::gemini_protected_parts(body)
+}
+
+/// Verify and commit an explicit Gemini lineage before publishing stable bytes.
+#[doc(hidden)]
+pub use gemini_replay::compress_gemini_stable_since;
+
+fn observe_with_receipts(
+    format: AdapterFormat,
+    payload: &[u8],
+    policy: &ObservationPolicy,
+    compression: &CompressionPolicy,
+    session: Option<(&SessionLedger, Option<&str>)>,
+    gemini_model: Option<&str>,
+) -> Result<ReportedObservation, TokenFoldError> {
+    let route = match format {
+        AdapterFormat::OpenAiChat | AdapterFormat::LiteLlmProxy | AdapterFormat::VercelAiSdk => {
+            CHAT_COMPLETIONS_ROUTE
+        }
+        AdapterFormat::AnthropicMessages => "/v1/messages",
+        AdapterFormat::OpenAiResponses => "/v1/responses",
+        AdapterFormat::GeminiGenerateContent => "/v1beta/models/{model}:generateContent",
+    };
+    let mut receipts = UnitReceipts {
+        route: Some(route),
+        ..Default::default()
+    };
+    let (outcome, _) = observe_since(
+        format,
+        payload,
+        policy,
+        compression,
+        session,
+        ObservationScope {
+            start: Instant::now(),
+            receipts: &mut receipts,
+            known_baseline: None,
+            parsed: None,
+            gemini_model,
+            sdk: None,
+            pin: None,
+            deferred_replay: None,
+        },
+    )?;
+    if !outcome.disposition.is_compressed() {
+        receipts.revert();
+    }
+    let fingerprint = serde_json::to_vec(&(
+        "observation-feature-policy:1",
+        observation_policy_revision(format),
+        route,
+        policy.enabled.then_some(policy.min_content_tokens),
+        tokenfold_core::features::snapshot(compression).feature_digest,
+    ))
+    .expect("the observation feature policy is JSON-compatible");
+    Ok(ReportedObservation {
+        outcome,
+        feature_digest: hex_sha256(&fingerprint),
+        reverted_units: receipts.reverted_count(),
+        units: receipts.units,
+        passthrough: receipts.passthrough,
+    })
+}
+
+/// Propose a reversible forwarding body without publishing any planned originals.
+/// Accepts only a post-mask baseline. A caller must durably publish every planned original
+/// before it sends a body containing new markers.
+#[doc(hidden)]
+pub fn plan_reversible_forwarding(
+    format: AdapterFormat,
+    payload: &[u8],
+    policy: &CompressionPolicy,
+    start: Instant,
+) -> Result<tokenfold_core::sdk::ProviderPreparation, tokenfold_core::sdk::ProviderError> {
+    plan_reversible_forwarding_in_session(
+        format,
+        payload,
+        policy,
+        &ObservationPolicy {
+            enabled: true,
+            min_content_tokens: 0,
+        },
+        None,
+        start,
+    )
+}
+
+/// Read existing observation commitments without writing during a forwarding proposal.
+#[doc(hidden)]
+pub fn plan_reversible_forwarding_in_session(
+    format: AdapterFormat,
+    payload: &[u8],
+    policy: &CompressionPolicy,
+    observation: &ObservationPolicy,
+    session: Option<(&SessionLedger, Option<&str>)>,
+    start: Instant,
+) -> Result<tokenfold_core::sdk::ProviderPreparation, tokenfold_core::sdk::ProviderError> {
+    use tokenfold_core::sdk::ProviderError;
+    if policy.fidelity != Some(Fidelity::Reversible)
+        || (session.is_some() && !policy.is_preview())
+        || redaction::contains_secret(payload)
+    {
+        return Err(ProviderError::BadOption);
+    }
+    let protocol = match format {
+        AdapterFormat::OpenAiChat => "openai_chat",
+        AdapterFormat::OpenAiResponses => "openai_responses",
+        AdapterFormat::AnthropicMessages => "anthropic_messages",
+        _ => return Err(ProviderError::BadOption),
+    };
+    prepare_provider_request(
+        protocol,
+        payload,
+        policy,
+        tokenfold_core::report::SupportMode::Optimize,
+        false,
+        start,
+        ProviderPreparationKind::Forwarding(ForwardingScope {
+            observation,
+            session,
+        }),
+    )
+}
+
+pub(crate) fn prepare_sdk_request(
+    protocol: &str,
+    payload: tokenfold_core::sdk::ProviderPayload<'_>,
+    policy: &CompressionPolicy,
+    mode: tokenfold_core::report::SupportMode,
+    stepped: bool,
+    start: Instant,
+) -> Result<tokenfold_core::sdk::ProviderPreparation, tokenfold_core::sdk::ProviderError> {
+    use tokenfold_core::sdk::ProviderPayload;
+
+    let (payload, kind) = match payload {
+        ProviderPayload::Wire(payload) => (payload, ProviderPreparationKind::Request),
+        ProviderPayload::Opaque { shape, part } => (shape, ProviderPreparationKind::Opaque(part)),
+    };
+    prepare_provider_request(protocol, payload, policy, mode, stepped, start, kind)
+}
+
+pub(crate) fn prepare_sdk_wrapper(
+    protocol: &str,
+    payload: &[u8],
+    policy: &CompressionPolicy,
+    mode: tokenfold_core::report::SupportMode,
+    stepped: bool,
+    start: Instant,
+) -> Result<tokenfold_core::sdk::ProviderPreparation, tokenfold_core::sdk::ProviderError> {
+    prepare_provider_request(
+        protocol,
+        payload,
+        policy,
+        mode,
+        stepped,
+        start,
+        ProviderPreparationKind::Wrapper,
+    )
+}
+
+struct ForwardingScope<'a> {
+    observation: &'a ObservationPolicy,
+    session: Option<(&'a SessionLedger, Option<&'a str>)>,
+}
+
+enum ProviderPreparationKind<'a> {
+    Local {
+        session: Option<(&'a SessionLedger, &'a str)>,
+        replay: &'a mut Vec<String>,
+    },
+    Request,
+    Opaque(OpaqueToolPart),
+    Wrapper,
+    Forwarding(ForwardingScope<'a>),
+}
+
+fn provider_audio_passthrough(
+    wire: &Value,
+    format: AdapterFormat,
+    model_format: InputFormat,
+) -> Vec<PassthroughMedia> {
+    match format {
+        AdapterFormat::OpenAiChat => provider_media::openai_audio_passthrough(wire, false),
+        AdapterFormat::OpenAiResponses => provider_media::openai_audio_passthrough(wire, true),
+        _ => provider_media::audio_passthrough(wire, model_format),
+    }
+}
+
+fn prepare_provider_request(
+    protocol: &str,
+    payload: &[u8],
+    policy: &CompressionPolicy,
+    mode: tokenfold_core::report::SupportMode,
+    stepped: bool,
+    start: Instant,
+    kind: ProviderPreparationKind<'_>,
+) -> Result<tokenfold_core::sdk::ProviderPreparation, tokenfold_core::sdk::ProviderError> {
+    use tokenfold_core::report::SupportMode;
+    use tokenfold_core::sdk::{ProviderError, ProviderPreparation};
+
+    let wrapper = matches!(kind, ProviderPreparationKind::Wrapper);
+    let local = matches!(kind, ProviderPreparationKind::Local { .. });
+    let (forwarding, local_session, deferred_replay, opaque) = match kind {
+        ProviderPreparationKind::Forwarding(scope) => (Some(scope), None, None, None),
+        ProviderPreparationKind::Local { session, replay } => (
+            None,
+            session.map(|(ledger, id)| (ledger, Some(id))),
+            Some(replay),
+            None,
+        ),
+        ProviderPreparationKind::Opaque(part) => (None, None, None, Some(part)),
+        _ => (None, None, None, None),
+    };
+
+    let (format, model_format, route) = match protocol {
+        "openai_chat" => (
+            AdapterFormat::OpenAiChat,
+            InputFormat::OpenAiJson,
+            CHAT_COMPLETIONS_ROUTE,
+        ),
+        "openai_responses" => (
+            AdapterFormat::OpenAiResponses,
+            InputFormat::OpenAiJson,
+            "/v1/responses",
+        ),
+        "anthropic_messages" => (
+            AdapterFormat::AnthropicMessages,
+            InputFormat::AnthropicJson,
+            "/v1/messages",
+        ),
+        "gemini_generate" => (
+            AdapterFormat::GeminiGenerateContent,
+            InputFormat::Json,
+            "/v1beta/models/{model}:generateContent",
+        ),
+        _ => return Err(ProviderError::BadOption),
+    };
+    let unavailable = |reason, reserve_target| ProviderPreparation {
+        format: model_format,
+        reserve_target,
+        original_tokens: None,
+        estimator: tokenfold_core::report::EstimatorInfo {
+            backend: "unavailable".into(),
+            model: None,
+            is_exact: false,
+        },
+        candidate: None,
+        reason: Some(reason),
+        units: Vec::new(),
+        passthrough: Vec::new(),
+        reverted_units: 0,
+        originals: Vec::new(),
+        protected_rows_preserved: false,
+        invalid_tool_json: false,
+        quality: None,
+    };
+    let reversible = policy.fidelity == Some(Fidelity::Reversible);
+    let irreversible = forwarding.is_none() && policy.fidelity == Some(Fidelity::Lossy);
+    let strict = (reversible || irreversible) && mode != SupportMode::Passthrough;
+    // Zero disables optional work while retaining the validated baseline and its count.
+    let timed = policy.deadline_ms.is_some_and(|ms| ms > 0);
+    let expired = || deadline_elapsed(policy, start);
+    if let Some(part) = opaque {
+        let admission_expired = || timed && expired();
+        let linked = match (format, part) {
+            (AdapterFormat::OpenAiChat, OpaqueToolPart::Chat(claims)) => {
+                linked_opaque_chat_parts(payload, &claims, &admission_expired)
+            }
+            (AdapterFormat::AnthropicMessages, OpaqueToolPart::Anthropic(claims)) => {
+                linked_opaque_anthropic_parts(payload, &claims, &admission_expired)
+            }
+            (AdapterFormat::OpenAiResponses, OpaqueToolPart::Responses(claims)) => {
+                provider::linked_opaque_responses_parts(payload, &claims, &admission_expired)
+            }
+            _ => false,
+        };
+        if !linked {
+            return Err(ProviderError::NotJson);
+        }
+        return Ok(unavailable("not_json", None));
+    }
+    let parsed = if timed && strict {
+        tokenfold_core::safety::parse_unambiguous_json_checked(payload, expired)
+    } else if timed {
+        tokenfold_core::transforms::json::parse_json_checked(payload, expired)
+    } else if strict {
+        parse_unambiguous_json(payload).map(Some)
+    } else {
+        serde_json::from_slice(payload).map(Some)
+    }
+    .map_err(|_| ProviderError::NotJson)?;
+    let Some(wire): Option<Value> = parsed else {
+        return Ok(unavailable("deadline", None));
+    };
+    let valid = match format {
+        AdapterFormat::OpenAiResponses => wire["input"].is_array() || wire["input"].is_string(),
+        AdapterFormat::GeminiGenerateContent => wire["contents"].is_array(),
+        _ => wire["messages"].is_array(),
+    };
+    if !valid {
+        return Err(ProviderError::NotJson);
+    }
+    let passthrough = provider_audio_passthrough(&wire, format, model_format);
+    let unavailable = |reason, reserve_target| ProviderPreparation {
+        passthrough: passthrough.clone(),
+        ..unavailable(reason, reserve_target)
+    };
+    if wrapper && policy.deadline_ms == Some(0) {
+        return Ok(unavailable("deadline", None));
+    }
+    let inject_tool = forwarding.is_some()
+        && policy.role_policy.frozen_prefix_messages == 0
+        && policy.pruning.is_some()
+        && wire.get("tools").is_none_or(Value::is_array)
+        && !catalog_declares_retrieve(&wire)
+        && retrieve_choice_allows(format, &wire);
+    let retrieve = reversible && (inject_tool || has_retrieve_tool(format, &wire));
+    let sdk_surface = forwarding.is_none();
+    let sdk_reserve = sdk_surface && !wrapper && policy.reserve_output_tokens != 0;
+    let last_assistant =
+        if (sdk_surface || reversible) && (policy.target_tokens.is_some() || sdk_reserve) {
+            let items = if format == AdapterFormat::OpenAiResponses {
+                &wire["input"]
+            } else {
+                &wire["messages"]
+            };
+            items.as_array().and_then(|items| {
+                items.iter().rposition(|item| {
+                    item["role"] == "assistant"
+                        || (format == AdapterFormat::OpenAiResponses
+                            && matches!(
+                                item["type"].as_str(),
+                                Some("function_call" | "custom_tool_call")
+                            ))
+                })
+            })
+        } else {
+            None
+        };
+    // A provider's wire model ID does not grant the SDK access to local config.
+    let use_overrides = !sdk_surface || local || policy.sdk_model().is_some();
+    let Some(model) = models::model_for_request_with(
+        model_format,
+        payload,
+        timed.then_some(expired),
+        use_overrides,
+    )
+    .map_err(|_| ProviderError::Internal)?
+    else {
+        return Ok(unavailable("deadline", None));
+    };
+    let reserve_target = if sdk_reserve {
+        let Some(target) = model.and_then(|model| model.reserved_input_target(policy)) else {
+            return Ok(unavailable("model_limits_unknown", None));
+        };
+        Some(target)
+    } else {
+        None
+    };
+    if let Some(ms) = policy.deadline_ms.filter(|&ms| ms > 0) {
+        let remaining = Duration::from_millis(ms).saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Ok(unavailable("deadline", reserve_target));
+        }
+        let selected = policy.sdk_model().or(model);
+        let ready = if wrapper {
+            token_estimator::try_start_provider_estimator(selected)
+        } else {
+            token_estimator::prepare_provider_estimator(selected, remaining)
+        };
+        match ready {
+            None if wrapper && !expired() => {
+                return Ok(unavailable("count_unavailable", reserve_target));
+            }
+            None => return Ok(unavailable("deadline", reserve_target)),
+            Some(false) => return Ok(unavailable("count_unavailable", reserve_target)),
+            Some(true) => {}
+        }
+    }
+    let explicit = policy.sdk_model().cloned().map(|mut selected| {
+        // The override selects the local counter, not the model actually named on the wire.
+        selected.is_exact &= model.is_some_and(|actual| {
+            actual.is_exact
+                && actual.provider == selected.provider
+                && actual.tokenizer == selected.tokenizer
+        });
+        selected
+    });
+    let estimator = token_estimator::for_model(explicit.as_ref().or(model));
+    let original_tokens = if timed {
+        if expired() {
+            return Ok(unavailable("deadline", reserve_target));
+        }
+        let Some(tokens) = candidate_count(&estimator, policy, start, payload) else {
+            return Ok(unavailable(
+                if expired() {
+                    "deadline"
+                } else {
+                    "count_unavailable"
+                },
+                reserve_target,
+            ));
+        };
+        tokens
+    } else {
+        estimator.count_bytes(payload)
+    };
+    let mut info = estimator.info();
+    // Without an identified provider model, a local count cannot certify its tokenizer basis.
+    info.is_exact &= model.is_some_and(|m| m.is_exact) && passthrough.is_empty();
+    let mut prepared = ProviderPreparation {
+        format: model_format,
+        reserve_target,
+        original_tokens: Some(original_tokens),
+        estimator: info,
+        candidate: None,
+        reason: None,
+        units: Vec::new(),
+        passthrough,
+        reverted_units: 0,
+        originals: Vec::new(),
+        protected_rows_preserved: false,
+        invalid_tool_json: false,
+        quality: None,
+    };
+    if mode == SupportMode::Passthrough {
+        return Ok(prepared);
+    }
+    if reserve_target == Some(0) {
+        prepared.reason = Some("output_reserve_exhausted");
+        return Ok(prepared);
+    }
+    if format == AdapterFormat::GeminiGenerateContent {
+        prepared.reason = Some("unsupported_protocol");
+        return Ok(prepared);
+    }
+
+    // An envelope-level target must not suppress or fit individual tool spans.
+    let mut unit_policy = tokenfold_core::sdk::untargeted(policy);
+    if sdk_reserve {
+        unit_policy.reserve_output_tokens = 0;
+    }
+    if sdk_surface && let Some(index) = last_assistant {
+        // A target authorizes changes only to the new turn, even for lossless edits.
+        let frozen = &mut unit_policy.role_policy.frozen_prefix_messages;
+        *frozen = (*frozen).max(index + 1);
+    }
+    let target_already_met = !stepped
+        && prepared.estimator.is_exact
+        && reserve_target
+            .or(policy.target_tokens)
+            .is_some_and(|target| original_tokens <= target);
+    let can_omit =
+        (retrieve || irreversible) && !target_already_met && unit_policy.pruning.is_some();
+    let user_text = can_omit
+        .then(|| latest_user_text(format, &wire, &expired))
+        .flatten();
+    let analysis_intent = user_text.as_deref().is_some_and(has_analysis_intent);
+    let recent_from = if can_omit {
+        recent_user_boundary(format, &wire, unit_policy.protect_recent_turns, &expired)
+    } else {
+        None
+    };
+    let allow_prose = if can_omit
+        && retrieve
+        && let Some(scoped) = user_text
+            .as_deref()
+            .and_then(|query| unit_policy.for_prose_query(query))
+    {
+        unit_policy = scoped;
+        true
+    } else {
+        false
+    };
+    let mut sdk = (sdk_surface || reversible).then(|| SdkTools {
+        guard_numbers: sdk_surface,
+        reversible,
+        pruning: can_omit.then_some(&unit_policy),
+        prose: allow_prose.then_some(&unit_policy),
+        last_assistant: last_assistant.filter(|_| !sdk_surface),
+        recent_from,
+        analysis_intent,
+        ..SdkTools::default()
+    });
+    let mut receipts = UnitReceipts {
+        route: Some(route),
+        invalid_tool_json: wrapper.then(Cell::default),
+        ..Default::default()
+    };
+    let (outcome, tokens) = observe_since(
+        format,
+        payload,
+        forwarding
+            .as_ref()
+            .map(|scope| scope.observation)
+            .unwrap_or(&ObservationPolicy {
+                enabled: true,
+                min_content_tokens: 0,
+            }),
+        &unit_policy,
+        local_session.or_else(|| forwarding.and_then(|scope| scope.session)),
+        ObservationScope {
+            start,
+            receipts: &mut receipts,
+            known_baseline: Some((&estimator, original_tokens)),
+            parsed: Some(wire),
+            gemini_model: None,
+            sdk: sdk.as_mut(),
+            pin: None,
+            deferred_replay,
+        },
+    )
+    .map_err(|_| ProviderError::Internal)?;
+    prepared.protected_rows_preserved =
+        sdk.as_ref().is_some_and(|sdk| sdk.protected_rows_preserved);
+    if deadline_elapsed(policy, start) || outcome.disposition == Disposition::Deadline {
+        receipts.revert();
+        prepared.reason = Some("deadline");
+    } else if let Some(tokens) = tokens {
+        let (originals, quality) = sdk
+            .map(|sdk| (sdk.originals, sdk.quality))
+            .unwrap_or_default();
+        let mut bytes = outcome.bytes;
+        let admitted = if inject_tool && !originals.is_empty() {
+            append_retrieve_tool(format, &mut bytes, &expired)
+                .filter(|_| bytes.len() <= payload.len())
+                .and_then(|_| candidate_count(&estimator, policy, start, &bytes))
+                .filter(|&count| count <= original_tokens)
+        } else {
+            Some(tokens)
+        };
+        if let Some(tokens) = admitted {
+            prepared.originals = originals;
+            prepared.quality = quality;
+            prepared.candidate = Some((bytes, tokens));
+        } else {
+            receipts.revert();
+            prepared.reason = Some(if expired() {
+                "deadline"
+            } else {
+                "retrieve_tool_overhead"
+            });
+        }
+    } else {
+        receipts.revert();
+        prepared.reason = Some(match outcome.disposition {
+            Disposition::NoEligibleResult => "no_eligible_result",
+            Disposition::NotAChatRequest => "no_supported_units",
+            _ => "no_verified_savings",
+        });
+    }
+    if prepared.candidate.is_none()
+        && prepared.reason != Some("deadline")
+        && receipts
+            .units
+            .iter()
+            .any(|unit| unit.skip_reason.as_deref() == Some("unsafe_number"))
+    {
+        prepared.reason = Some("unsafe_number");
+    }
+    if reversible && !retrieve && !matches!(prepared.reason, Some("deadline" | "unsafe_number")) {
+        prepared.reason = Some("no_retrieve_tool");
+    }
+    prepared.reverted_units = receipts.reverted_count();
+    prepared.invalid_tool_json = prepared.reason != Some("deadline")
+        && receipts.invalid_tool_json.is_some_and(|seen| seen.get());
+    prepared.units = receipts.units;
+    Ok(prepared)
+}
+
+fn append_retrieve_tool(
+    format: AdapterFormat,
+    body: &mut Vec<u8>,
+    expired: &dyn Fn() -> bool,
+) -> Option<()> {
+    // The candidate already passed strict JSON validation and exact envelope checks. Splice
+    // only at the end of the tool array (or object), never reserialize caller-owned fields.
+    let text = std::str::from_utf8(body).ok()?;
+    let [tools] = wire::object(text, ["tools"], expired)?;
+    let (offset, prefix, suffix) = if let Some(tools) = tools {
+        let content = tools.strip_prefix('[')?.strip_suffix(']')?;
+        let end = (tools.as_ptr() as usize)
+            .checked_sub(text.as_ptr() as usize)?
+            .checked_add(tools.len() - 1)?;
+        let comma = if content.trim_ascii().is_empty() {
+            ""
+        } else {
+            ","
+        };
+        (end, comma, "")
+    } else {
+        (
+            text.trim_ascii_end().strip_suffix('}')?.len(),
+            ",\"tools\":[",
+            "]",
+        )
+    };
+    let tool = serde_json::to_vec(&retrieve_tool(format)?).ok()?;
+    body.splice(
+        offset..offset,
+        prefix.bytes().chain(tool).chain(suffix.bytes()),
+    );
+    (!expired()).then_some(())
+}
+
+fn has_retrieve_tool(format: AdapterFormat, wire: &Value) -> bool {
+    let Some(tools) = wire["tools"].as_array() else {
+        return false;
+    };
+    let mut found = tools
+        .iter()
+        .filter_map(|tool| match format {
+            AdapterFormat::OpenAiChat if tool["type"] == "function" => tool.get("function"),
+            AdapterFormat::OpenAiResponses if tool["type"] == "function" => Some(tool),
+            AdapterFormat::AnthropicMessages
+                if tool.get("type").is_none() || tool["type"] == "custom" =>
+            {
+                Some(tool)
+            }
+            _ => None,
+        })
+        .filter(|tool| tool["name"] == RETRIEVE_TOOL_NAME);
+    let Some(tool) = found.next() else {
+        return false;
+    };
+    let schema = if format == AdapterFormat::AnthropicMessages {
+        "input_schema"
+    } else {
+        "parameters"
+    };
+    if found.next().is_some() {
+        return false;
+    }
+    let Some(expected) = retrieve_tool(format) else {
+        return false;
+    };
+    let expected = if format == AdapterFormat::OpenAiChat {
+        &expected["function"]
+    } else {
+        &expected
+    };
+    // A string-typed ref alone may still be narrowed by a client constraint.
+    tool[schema] == expected[schema] && retrieve_choice_allows(format, wire)
+}
+
+fn retrieve_choice_allows(format: AdapterFormat, wire: &Value) -> bool {
+    let Some(choice) = wire.get("tool_choice") else {
+        return true;
+    };
+    match format {
+        AdapterFormat::OpenAiChat => {
+            matches!(choice.as_str(), Some("auto" | "required"))
+                || (choice["type"] == "function"
+                    && choice["function"]["name"] == RETRIEVE_TOOL_NAME)
+        }
+        AdapterFormat::OpenAiResponses => {
+            matches!(choice.as_str(), Some("auto" | "required"))
+                || (choice["type"] == "function" && choice["name"] == RETRIEVE_TOOL_NAME)
+        }
+        AdapterFormat::AnthropicMessages => {
+            matches!(choice["type"].as_str(), Some("auto" | "any"))
+                || (choice["type"] == "tool" && choice["name"] == RETRIEVE_TOOL_NAME)
+        }
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct SdkTools<'a> {
+    guard_numbers: bool,
+    reversible: bool,
+    pruning: Option<&'a CompressionPolicy>,
+    prose: Option<&'a CompressionPolicy>,
+    last_assistant: Option<usize>,
+    recent_from: Option<usize>,
+    analysis_intent: bool,
+    originals: Vec<DroppedItem>,
+    protected_rows_preserved: bool,
+    quality: Option<tokenfold_core::report::QualityReport>,
+    retained_items: Option<usize>,
+}
+
+struct ObservationScope<'a, 'policy> {
+    start: Instant,
+    receipts: &'a mut UnitReceipts,
+    known_baseline: Option<(&'a dyn TokenEstimator, usize)>,
+    parsed: Option<Value>,
+    gemini_model: Option<&'a str>,
+    sdk: Option<&'a mut SdkTools<'policy>>,
+    /// The proposed recipe and whether the session already has that recipe.
+    pin: Option<(&'a ObservationPin, bool)>,
+    /// For proposals with a separate evidence store, read back now but commit at publication.
+    deferred_replay: Option<&'a mut Vec<String>>,
+}
+
+fn observe_since(
+    format: AdapterFormat,
+    payload: &[u8],
+    policy: &ObservationPolicy,
+    compression: &CompressionPolicy,
+    session: Option<(&SessionLedger, Option<&str>)>,
+    ObservationScope {
+        start,
+        receipts,
+        known_baseline,
+        parsed,
+        gemini_model,
+        mut sdk,
+        pin,
+        deferred_replay,
+    }: ObservationScope<'_, '_>,
+) -> Result<(ObservationOutcome, Option<usize>), TokenFoldError> {
+    let (pin, established) =
+        pin.map_or((None, false), |(pin, established)| (Some(pin), established));
+    let expired = || deadline_elapsed(compression, start);
     let original_bytes = payload.len();
-    let keep = |disposition: Disposition| ObservationOutcome {
-        bytes: payload.to_vec(),
-        disposition,
-        compressed_results: 0,
-        original_bytes,
-        compressed_bytes: original_bytes,
+    let keep = |disposition: Disposition| {
+        (
+            ObservationOutcome {
+                bytes: payload.to_vec(),
+                disposition,
+                compressed_results: 0,
+                original_bytes,
+                compressed_bytes: original_bytes,
+            },
+            None,
+        )
+    };
+    let uncounted = || {
+        if expired() {
+            keep(Disposition::Deadline)
+        } else {
+            keep(Disposition::KeptBaseline {
+                reason: "could not verify envelope token count within the bounded work policy"
+                    .into(),
+            })
+        }
     };
 
     if !policy.enabled {
         return Ok(keep(Disposition::Disabled));
     }
-    if format != AdapterFormat::OpenAiChat {
+    if !matches!(
+        format,
+        AdapterFormat::OpenAiChat
+            | AdapterFormat::AnthropicMessages
+            | AdapterFormat::OpenAiResponses
+            | AdapterFormat::GeminiGenerateContent
+    ) {
         return Ok(keep(Disposition::UnsupportedRoute));
     }
+    if expired() {
+        return Ok(keep(Disposition::Deadline));
+    }
 
-    let Ok(baseline) = serde_json::from_slice::<Value>(payload) else {
-        return Ok(keep(Disposition::NotAChatRequest));
+    let baseline = match parsed {
+        Some(baseline) => baseline,
+        None => match if format == AdapterFormat::GeminiGenerateContent {
+            tokenfold_core::safety::parse_unambiguous_json_checked(payload, expired)
+        } else if compression.deadline_ms.is_some() {
+            parse_json_checked(payload, expired)
+        } else {
+            serde_json::from_slice(payload).map(Some)
+        } {
+            Ok(Some(baseline)) => baseline,
+            Ok(None) => return Ok(keep(Disposition::Deadline)),
+            Err(_) => return Ok(keep(Disposition::NotAChatRequest)),
+        },
     };
-    // A JSON array parses fine but is not a chat request, so shape is checked before eligibility:
-    // otherwise "not a chat request" and "nothing to compress" would be indistinguishable.
-    if !baseline.get("messages").is_some_and(Value::is_array) {
+    if format == AdapterFormat::GeminiGenerateContent && !baseline["contents"].is_array() {
         return Ok(keep(Disposition::NotAChatRequest));
     }
-    let skip = |content: &str| match session {
-        Some((ledger, Some(id))) => ledger.is_committed(Some(id), content, Instant::now()),
-        _ => false,
+    let model_format = match format {
+        AdapterFormat::OpenAiChat | AdapterFormat::OpenAiResponses => InputFormat::OpenAiJson,
+        AdapterFormat::AnthropicMessages => InputFormat::AnthropicJson,
+        _ => InputFormat::Json,
     };
-    let Some(eligible) = eligible_results(&baseline, policy, &skip) else {
+    if known_baseline.is_none() && receipts.route.is_some() {
+        receipts.passthrough = provider_audio_passthrough(&baseline, format, model_format);
+    }
+    let model = if let Some(name) = gemini_model {
+        models::model_for_id(ModelProvider::Gemini, name)?
+    } else if known_baseline.is_none() {
+        if compression.deadline_ms.is_some() {
+            let Some(model) = models::model_for_request_checked(model_format, payload, expired)?
+            else {
+                return Ok(keep(Disposition::Deadline));
+            };
+            model
+        } else {
+            models::model_for_request(model_format, payload)?
+        }
+    } else {
+        None
+    };
+    let selected = token_estimator::for_request_model(model, model_format);
+    let unknown_native_gemini = gemini_model.is_some() && model.is_none();
+    let estimator = known_baseline.map_or(
+        if unknown_native_gemini {
+            &ByteHeuristicEstimator as &dyn TokenEstimator
+        } else {
+            &selected
+        },
+        |(estimator, _)| estimator,
+    );
+    let count = |bytes: &[u8]| candidate_count(estimator, compression, start, bytes);
+    let reserved_target = model.and_then(|model| model.reserved_input_target(compression));
+    if reserved_target == Some(0) {
+        let reason = match (gemini_model, model) {
+            (Some(_), Some(model))
+                if compression.reserve_output_tokens > model.max_output_tokens =>
+            {
+                "output reserve exceeds model output limit"
+            }
+            (Some(_), _) => "input target is zero",
+            _ => "output reserve leaves no input budget",
+        };
+        return Ok(keep(Disposition::KeptBaseline {
+            reason: reason.into(),
+        }));
+    }
+    if gemini_model.is_some() && compression.require_target {
+        return Ok(keep(Disposition::KeptBaseline {
+            reason: "Gemini hard target cannot be verified with a local estimate".into(),
+        }));
+    }
+    let envelope_target = reserved_target.or(compression
+        .target_tokens
+        .filter(|_| !compression.require_target));
+    // Once a stable lineage has made commitments, a shortened request cannot
+    // use the soft target to send a previously transformed prefix inline.
+    let target_may_skip = !established && envelope_target.is_some();
+    let minimum = compression.thresholds.min_unit_tokens;
+    let prepares_for_selection = target_may_skip || minimum != 0;
+    let prepare_counting = || {
+        let ms = compression.deadline_ms.filter(|&ms| ms > 0)?;
+        if known_baseline.is_some() || unknown_native_gemini {
+            return None;
+        }
+        let remaining = Duration::from_millis(ms).saturating_sub(start.elapsed());
+        match token_estimator::prepare_provider_estimator(model, remaining) {
+            None => Some(keep(Disposition::Deadline)),
+            Some(false) => Some(uncounted()),
+            Some(true) => None,
+        }
+    };
+    if prepares_for_selection && let Some(outcome) = prepare_counting() {
+        return Ok(outcome);
+    }
+    let before_with_target = if target_may_skip {
+        let Some(tokens) = count(payload) else {
+            return Ok(uncounted());
+        };
+        Some(tokens)
+    } else {
+        None
+    };
+    let target_already_met = before_with_target
+        .zip(envelope_target)
+        .is_some_and(|(tokens, target)| tokens <= target);
+    let target_met = || {
+        keep(Disposition::KeptBaseline {
+            reason: "provider input target already met".into(),
+        })
+    };
+    if target_already_met && (pin.is_none() || compression.is_preview()) {
+        return Ok(target_met());
+    }
+    let ledger_unavailable = std::cell::Cell::new(false);
+    let timed = compression.deadline_ms.is_some();
+    let below_minimum = |content: &str| {
+        minimum != 0 && count(content.as_bytes()).is_none_or(|tokens| tokens < minimum)
+    };
+    let committed = |content: &str| {
+        if ledger_unavailable.get() {
+            return true;
+        }
+        match session {
+            Some((ledger, Some(id))) if timed => ledger
+                .is_committed_until(Some(id), content, Instant::now(), &expired)
+                .unwrap_or_else(|| {
+                    ledger_unavailable.set(true);
+                    true
+                }),
+            Some((ledger, Some(id))) => ledger.is_committed(Some(id), content, Instant::now()),
+            _ => false,
+        }
+    };
+    let skip =
+        |content: &str| ledger_unavailable.get() || below_minimum(content) || committed(content);
+    let unverified_session = || {
+        keep(if expired() {
+            Disposition::Deadline
+        } else {
+            Disposition::KeptBaseline {
+                reason: "session commitments unavailable before publication".into(),
+            }
+        })
+    };
+    let role_units =
+        compression.role_policy.compress_system || compression.role_policy.compress_user_messages;
+    let frozen = compression.role_policy.frozen_prefix_messages;
+    let guard_numbers = sdk.as_ref().is_some_and(|sdk| sdk.guard_numbers);
+    let allow_mixed = sdk.is_some() && compression.mixed_sections_enabled();
+    let allow_tool_prose = allow_mixed || sdk.as_ref().is_some_and(|sdk| sdk.prose.is_some());
+    let allow_tool_logs = allow_mixed
+        || sdk.is_some() && compression.terminal_cleanup_enabled()
+        || sdk
+            .as_ref()
+            .and_then(|sdk| sdk.pruning)
+            .is_some_and(CompressionPolicy::log_selection_enabled);
+    let allow_tool_diffs = sdk
+        .as_ref()
+        .and_then(|sdk| sdk.pruning)
+        .is_some_and(CompressionPolicy::diff_selection_enabled);
+    let allow_block_dedup = compression.cross_turn_dedup_enabled()
+        && matches!(
+            format,
+            AdapterFormat::OpenAiChat
+                | AdapterFormat::OpenAiResponses
+                | AdapterFormat::AnthropicMessages
+        );
+    let ordinary = allow_block_dedup.then(|| {
+        let mut ordinary = compression.clone();
+        ordinary
+            .disabled
+            .push(tokenfold_core::modes::CROSS_TURN_DEDUP_ID.into());
+        ordinary
+    });
+    let selection = roles::Selection {
+        compression: ordinary.as_ref().unwrap_or(compression),
+        observation: policy,
+        skip: &skip,
+        expired: &expired,
+        allow_tool_prose,
+        allow_tool_logs,
+        allow_tool_diffs,
+        invalid_tool_json: receipts.invalid_tool_json.as_ref(),
+    };
+    let Ok(raw_wire) = std::str::from_utf8(payload) else {
+        return Ok(keep(Disposition::NotAChatRequest));
+    };
+    // A frame depends on verbatim earlier units even if the next request uses different options.
+    if block_dedup::has_frames(format, raw_wire, &baseline, &expired) {
+        return Ok(keep(if expired() {
+            Disposition::Deadline
+        } else {
+            Disposition::KeptBaseline {
+                reason: "existing line-block references require inline sources".into(),
+            }
+        }));
+    }
+    let chat_raw = match format {
+        AdapterFormat::OpenAiResponses => {
+            if !baseline["input"].is_array()
+                && !(role_units
+                    && (baseline["input"].is_string()
+                        || (baseline["input"].is_null() && baseline["instructions"].is_string())))
+            {
+                return Ok(keep(Disposition::NotAChatRequest));
+            }
+            None
+        }
+        AdapterFormat::GeminiGenerateContent => None,
+        _ => {
+            if !baseline["messages"].is_array() {
+                return Ok(keep(Disposition::NotAChatRequest));
+            }
+            let Some(raw) = RawChat::read(raw_wire, &expired) else {
+                return Ok(keep(if expired() {
+                    Disposition::Deadline
+                } else {
+                    Disposition::KeptBaseline {
+                        reason: "cannot identify unambiguous observation locations".into(),
+                    }
+                }));
+            };
+            Some(raw)
+        }
+    };
+    let select_tools = |selection: &roles::Selection<'_>| match format {
+        AdapterFormat::OpenAiResponses => {
+            provider::responses_units(&baseline, raw_wire, selection, guard_numbers)
+        }
+        AdapterFormat::GeminiGenerateContent => {
+            provider::gemini_units(&baseline, raw_wire, selection)
+        }
+        _ => {
+            let messages = baseline["messages"]
+                .as_array()
+                .expect("validated message array");
+            let raw = chat_raw.as_ref().expect("validated message wire");
+            if format == AdapterFormat::AnthropicMessages {
+                anthropic_eligible_results(messages, raw, selection, guard_numbers)
+            } else {
+                eligible_results(
+                    messages,
+                    raw,
+                    frozen,
+                    ChatEligibility {
+                        policy,
+                        compression: selection.compression,
+                        committed: &committed,
+                        below_minimum: &below_minimum,
+                        expired: &expired,
+                        guard_numbers,
+                        allow_tool_prose,
+                        allow_tool_diffs,
+                        invalid_tool_json: selection.invalid_tool_json,
+                    },
+                )
+            }
+        }
+    };
+    let mut eligible = select_tools(&selection);
+    let mut tool_count = eligible.len();
+    if role_units {
+        match format {
+            AdapterFormat::OpenAiResponses => {
+                provider::responses_role_units(&baseline, raw_wire, &selection, &mut eligible);
+            }
+            AdapterFormat::GeminiGenerateContent => {
+                provider::gemini_role_units(&baseline, raw_wire, &selection, &mut eligible);
+            }
+            _ => {
+                if let Some(raw) = chat_raw.as_ref() {
+                    roles::chat_roles(format, &baseline, raw, &selection, &mut eligible);
+                }
+            }
+        }
+        eligible.sort_unstable_by_key(|unit| unit.wire.as_ptr() as usize);
+    }
+    // Extra plain-text units are eligible only for C29, never for ordinary fallback.
+    let dedup_eligible = if allow_block_dedup && !expired() {
+        select_tools(&roles::Selection {
+            compression,
+            ..selection
+        })
+    } else {
+        Vec::new()
+    };
+    if expired() {
+        return Ok(keep(Disposition::Deadline));
+    }
+    if ledger_unavailable.get() {
+        return Ok(unverified_session());
+    }
+    if eligible.is_empty() && dedup_eligible.is_empty() {
         return Ok(keep(Disposition::NoEligibleResult));
-    };
+    }
+    if target_already_met && let (Some(pin), Some((ledger, Some(id)))) = (pin, session) {
+        // These units were sent inline; crossing the whole-request target next turn
+        // must not make them eligible to change.
+        let unchanged: Vec<_> = eligible
+            .iter()
+            .chain(&dedup_eligible)
+            .map(|unit| unit.content.to_owned())
+            .collect();
+        let headroom = |margin| deadline_elapsed_with_headroom(compression, start, margin);
+        if !ledger.commit_pinned(
+            Some(id),
+            &unchanged,
+            pin,
+            Instant::now(),
+            timed.then_some(&headroom as &dyn Fn(Duration) -> bool),
+        ) {
+            return Ok(unverified_session());
+        }
+        return Ok(target_met());
+    }
+    if !prepares_for_selection && let Some(outcome) = prepare_counting() {
+        return Ok(outcome);
+    }
 
-    match build_candidate(&baseline, &eligible, compression) {
-        Ok(candidate_bytes) => {
+    // A speculative pass must never write originals, even if the supplied
+    // core policy requests retention or pruning for ordinary compression.
+    let mut lossless = compression.clone();
+    lossless.store_originals = false;
+    lossless.pruning = None;
+    lossless.lossy = None;
+    if envelope_target.is_some() {
+        lossless.target_tokens = None;
+        lossless.require_target = false;
+        lossless.reserve_output_tokens = 0;
+    }
+    let role_policy = (eligible.len() > tool_count).then(|| {
+        let mut policy = lossless.clone();
+        policy
+            .disabled
+            .extend(["log_compaction".into(), "diff_compaction".into()]);
+        policy
+    });
+    if format == AdapterFormat::GeminiGenerateContent {
+        if lossless.encoding != OutputEncoding::Json {
+            return Ok(keep(Disposition::KeptBaseline {
+                reason: "Gemini function responses require JSON objects".into(),
+            }));
+        }
+        // Keep the normal per-unit budget/deadline gates, but forbid folding.
+        lossless.disabled.extend(
+            tokenfold_core::modes::ALL_ENTRIES
+                .iter()
+                .map(|entry| entry.transform_id.as_str())
+                .filter(|id| *id != "json_minify")
+                .map(str::to_owned),
+        );
+    }
+    let recompression = session.and_then(|(ledger, id)| {
+        let scope = ledger.recompression_scope(id)?;
+        let domain = recompression_domain(&lossless, &scope, estimator)?;
+        Some((&ledger.recompression_cache, domain))
+    });
+    let mut dedup_counts = None;
+    let mut candidate = if let Some(plan) = block_dedup::compact_selected(
+        format,
+        payload,
+        &baseline,
+        &dedup_eligible,
+        compression,
+        &expired,
+    ) && let Some(before) = before_with_target
+        .or(known_baseline.map(|(_, tokens)| tokens))
+        .or_else(|| count(payload))
+        && let Some(after) = count(&plan.candidate.bytes)
+        && after < before
+        && (!compression.require_target || envelope_target.is_none_or(|target| after <= target))
+    {
+        for (unit, span, elapsed) in &plan.edits {
+            if receipts
+                .record(
+                    &dedup_eligible[*unit],
+                    &plan.candidate.bytes[span.clone()],
+                    &Ok(UnitEdit::Lossless("line_block_roundtrip")),
+                    *elapsed,
+                    count,
+                )
+                .is_none()
+            {
+                return Ok(uncounted());
+            }
+        }
+        tool_count = plan.edits.len();
+        dedup_counts = Some((before, after));
+        Ok(plan.candidate)
+    } else {
+        build_candidate(
+            format,
+            payload,
+            &eligible,
+            (&lossless, role_policy.as_ref(), &baseline),
+            start,
+            expired,
+            (
+                estimator,
+                receipts,
+                sdk.as_deref_mut(),
+                recompression
+                    .as_ref()
+                    .map(|(cache, domain)| (*cache, domain.as_str())),
+            ),
+        )
+    };
+    // Preserve tool-batch atomicity without suppressing independent, opted-in
+    // role text when a tool candidate loses. Reuse the same deadline.
+    if role_policy.is_some()
+        && tool_count != 0
+        && candidate.as_ref().is_err_and(|reason| reason != "deadline")
+        && !expired()
+    {
+        receipts.revert();
+        if let Some(sdk) = sdk {
+            sdk.originals.clear();
+            sdk.quality = None;
+        }
+        receipts.units.retain(|unit| unit.role == "tool");
+        eligible.retain(|item| item.role != "tool");
+        tool_count = 0;
+        candidate = build_candidate(
+            format,
+            payload,
+            &eligible,
+            (&lossless, role_policy.as_ref(), &baseline),
+            start,
+            expired,
+            (estimator, receipts, None, None),
+        );
+    }
+    match candidate {
+        _ if expired() => Ok(keep(Disposition::Deadline)),
+        Ok(VerifiedCandidate {
+            bytes: candidate_bytes,
+            role_replacements,
+            chat_part_edits,
+            edited_chat_results,
+        }) => {
             let compressed_bytes = candidate_bytes.len();
             if compressed_bytes >= original_bytes {
                 return Ok(keep(Disposition::KeptBaseline {
@@ -208,45 +2337,122 @@ pub fn compress_observations_in_session(
                     ),
                 }));
             }
+            let Some(before) = dedup_counts
+                .map(|(before, _)| before)
+                .or(before_with_target)
+                .or(known_baseline.map(|(_, tokens)| tokens))
+                .or_else(|| count(payload))
+            else {
+                return Ok(uncounted());
+            };
+            let Some(after) = dedup_counts
+                .map(|(_, after)| after)
+                .or_else(|| count(&candidate_bytes))
+            else {
+                return Ok(uncounted());
+            };
+            let require_savings = model.is_some() || known_baseline.is_some();
+            if after > before || (require_savings && after == before) {
+                return Ok(keep(Disposition::KeptBaseline {
+                    reason: "assembled candidate does not reduce the configured token count".into(),
+                }));
+            }
             // Commit only what was actually emitted and verified, read back out of the
             // candidate the caller is about to forward -- never the input we were given.
-            if let Some((ledger, Some(id))) = session {
-                ledger.commit(
-                    Some(id),
-                    &tool_result_contents(&candidate_bytes),
-                    Instant::now(),
-                );
+            if !compression.is_preview()
+                && let Some((ledger, Some(id))) = session
+            {
+                let mut contents = Vec::new();
+                // Commit edited text parts before incidental inline text can fill the ledger.
+                for span in chat_part_edits {
+                    let Ok(Some(text)) = tokenfold_core::transforms::json::read_json_checked(
+                        &candidate_bytes[span],
+                        &expired,
+                    ) else {
+                        return Ok(unverified_session());
+                    };
+                    contents.push(text);
+                }
+                contents.extend(tool_result_contents(format, &candidate_bytes, &expired));
+                contents.extend(role_replacements);
+                if expired() {
+                    return Ok(keep(Disposition::Deadline));
+                }
+                if let Some(replay) = deferred_replay {
+                    *replay = contents;
+                } else if let Some(pin) = pin {
+                    let headroom =
+                        |margin| deadline_elapsed_with_headroom(compression, start, margin);
+                    if !ledger.commit_pinned(
+                        Some(id),
+                        &contents,
+                        pin,
+                        Instant::now(),
+                        timed.then_some(&headroom as &dyn Fn(Duration) -> bool),
+                    ) {
+                        return Ok(unverified_session());
+                    }
+                } else if timed {
+                    if !ledger.commit_until(Some(id), &contents, Instant::now(), &|headroom| {
+                        deadline_elapsed_with_headroom(compression, start, headroom)
+                    }) {
+                        return Ok(unverified_session());
+                    }
+                } else {
+                    ledger.commit(Some(id), &contents, Instant::now());
+                }
             }
-            Ok(ObservationOutcome {
-                bytes: candidate_bytes,
-                disposition: Disposition::Compressed,
-                compressed_results: eligible.len(),
-                original_bytes,
-                compressed_bytes,
-            })
+            Ok((
+                ObservationOutcome {
+                    bytes: candidate_bytes,
+                    disposition: Disposition::Compressed,
+                    compressed_results: if format == AdapterFormat::OpenAiChat {
+                        edited_chat_results
+                    } else {
+                        tool_count
+                    },
+                    original_bytes,
+                    compressed_bytes,
+                },
+                Some(after),
+            ))
         }
+        Err(reason) if reason == "deadline" => Ok(keep(Disposition::Deadline)),
         Err(reason) => Ok(keep(Disposition::KeptBaseline { reason })),
     }
 }
 
-/// The content strings of every `role: "tool"` message in a serialized chat body.
-///
 /// Read back from the bytes that were actually emitted, so the ledger records what a
 /// provider received rather than what the adapter intended to send.
-fn tool_result_contents(body: &[u8]) -> Vec<String> {
-    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+fn tool_result_contents(
+    format: AdapterFormat,
+    body: &[u8],
+    expired: &dyn Fn() -> bool,
+) -> Vec<String> {
+    if format == AdapterFormat::GeminiGenerateContent {
+        return provider::gemini_result_contents(body, expired);
+    }
+    let Ok(Some(value)) = parse_json_checked(body, expired) else {
         return Vec::new();
     };
-    value["messages"]
-        .as_array()
-        .map(|messages| {
-            messages
-                .iter()
-                .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
-                .filter_map(|m| m["content"].as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
+    let messages = value["messages"].as_array().into_iter().flatten();
+    if format == AdapterFormat::OpenAiResponses {
+        provider::responses_result_contents(&value)
+    } else if format == AdapterFormat::AnthropicMessages {
+        messages
+            .filter(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+            .flat_map(|message| message["content"].as_array().into_iter().flatten())
+            .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
+            .flat_map(|block| result_text_parts(&block["content"], "text"))
+            .filter_map(|(_, text)| text.map(str::to_owned))
+            .collect()
+    } else {
+        messages
+            .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+            .flat_map(|m| result_text_parts(&m["content"], "text"))
+            .filter_map(|(_, text)| text.map(str::to_owned))
+            .collect()
+    }
 }
 
 /// Applies Core's lossless JSON transforms to one result string.
@@ -254,218 +2460,2072 @@ fn tool_result_contents(body: &[u8]) -> Vec<String> {
 /// `InputFormat::Json` is the point of the whole exercise: the *observation* is generic JSON data,
 /// so it gets the data transforms, while the envelope around it is never touched. A result the
 /// pipeline cannot improve comes back unchanged, which the caller's size check then rejects.
-fn compress_result(content: &str, compression: &CompressionPolicy) -> Option<String> {
-    let output = tokenfold_core::compress(
+fn compress_result(
+    content: &str,
+    format: InputFormat,
+    compression: &CompressionPolicy,
+    start: Instant,
+    estimator: &dyn TokenEstimator,
+) -> Result<Option<String>, &'static str> {
+    let Ok(output) = pipeline::compress_since_with_estimator(
         CompressionInput {
-            format: InputFormat::Json,
+            format,
             bytes: content.as_bytes().to_vec(),
         },
         compression,
-    )
-    .ok()?;
-    let compressed = String::from_utf8(output.bytes).ok()?;
-    (compressed.len() < content.len()).then_some(compressed)
+        start,
+        estimator,
+    ) else {
+        return Ok(None);
+    };
+    if output
+        .report
+        .bypass
+        .as_ref()
+        .is_some_and(|bypass| bypass.reason == "deadline")
+    {
+        return Err("deadline");
+    }
+    let Ok(compressed) = String::from_utf8(output.bytes) else {
+        return Ok(None);
+    };
+    Ok((compressed.len() < content.len()).then_some(compressed))
 }
 
-/// Collects the eligible results, or `None` when there are none.
+struct ChatEligibility<'a> {
+    policy: &'a ObservationPolicy,
+    compression: &'a CompressionPolicy,
+    committed: &'a dyn Fn(&str) -> bool,
+    below_minimum: &'a dyn Fn(&str) -> bool,
+    expired: &'a dyn Fn() -> bool,
+    guard_numbers: bool,
+    allow_tool_prose: bool,
+    allow_tool_diffs: bool,
+    invalid_tool_json: Option<&'a Cell<bool>>,
+}
+
+fn is_excluded_tool(tool: Option<&str>, additional: &BTreeSet<String>) -> bool {
+    tool.is_some_and(|name| {
+        matches!(
+            name,
+            "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "retrieve"
+        ) || additional.contains(name)
+    })
+}
+
+fn protects_file_read(
+    tool: Option<&str>,
+    arguments: &Value,
+    compression: &CompressionPolicy,
+    expired: &dyn Fn() -> bool,
+) -> bool {
+    if !compression.protect_reads
+        || (compression.pruning.is_none() && !compression.cross_turn_dedup_enabled())
+    {
+        return false;
+    }
+    let Some(name) = tool else { return false };
+    let name = name
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.rsplit_once("__"))
+        .map_or(name, |(_, short)| short);
+    match name {
+        "read_multiple_files" => true,
+        "read" | "read_file" | "read_text_file" | "readFile" | "ReadFile" => {
+            if let Some(encoded) = arguments.as_str() {
+                return encoded.len() > 16 * 1024
+                    || !parse_unambiguous_json_checked(encoded.as_bytes(), expired)
+                        .ok()
+                        .flatten()
+                        .as_ref()
+                        .is_some_and(single_data_path);
+            }
+            !single_data_path(arguments)
+        }
+        _ => false,
+    }
+}
+
+fn single_data_path(arguments: &Value) -> bool {
+    let Some(args) = arguments.as_object().filter(|args| args.len() == 1) else {
+        return false;
+    };
+    let Some(path) = args
+        .get("file_path")
+        .or_else(|| args.get("path"))
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    let path = match path.as_bytes().get(..2) {
+        Some([drive, b':']) if drive.is_ascii_alphabetic() => &path[2..],
+        _ => path,
+    };
+    !path.contains(['*', '?', '\0', ':'])
+        && !path.split(['/', '\\']).any(|part| part == "..")
+        && path
+            .rsplit(['/', '\\'])
+            .next()
+            .and_then(|filename| filename.rsplit_once('.'))
+            .is_some_and(|(stem, ext)| {
+                !stem.is_empty()
+                    && ["json", "jsonl", "ndjson", "csv", "tsv"]
+                        .iter()
+                        .any(|format| ext.eq_ignore_ascii_case(format))
+            })
+}
+
+/// Collects the eligible OpenAI Chat results.
 ///
 /// A parallel group is all-or-nothing: consecutive tool results answering the same assistant
 /// message's `tool_calls` are dropped together if any one of them is ineligible. Half a group
 /// would leave one call's results compressed and its sibling's verbatim.
-fn eligible_results(
-    baseline: &Value,
-    policy: &ObservationPolicy,
-    skip: &dyn Fn(&str) -> bool,
-) -> Option<Vec<Eligible>> {
-    let messages = baseline.get("messages")?.as_array()?;
-    let mut eligible: Vec<Eligible> = Vec::new();
+fn eligible_results<'a>(
+    messages: &'a [Value],
+    raw: &RawChat<'a>,
+    frozen: usize,
+    ChatEligibility {
+        policy,
+        compression,
+        committed,
+        below_minimum,
+        expired,
+        guard_numbers,
+        allow_tool_prose,
+        allow_tool_diffs,
+        invalid_tool_json,
+    }: ChatEligibility<'_>,
+) -> Vec<Eligible<'a>> {
+    let mut eligible = Vec::new();
     let mut index = 0usize;
 
     while index < messages.len() {
+        if expired() {
+            return Vec::new();
+        }
         if messages[index].get("role").and_then(Value::as_str) != Some("tool") {
             index += 1;
             continue;
         }
-        let requested = preceding_call_ids(messages, index);
         let (group, next) = result_group(messages, index);
-        let answered: Vec<&str> = group
-            .iter()
-            .filter_map(|m| m.get("tool_call_id").and_then(Value::as_str))
-            .collect();
-
-        // Complete groups only: every requested call answered, and nothing unexpected alongside. A
-        // partial group is a malformed transcript, and rewriting part of it would hide that.
-        if !requested.is_empty() && requested != answered {
+        if index < frozen {
+            // A parallel result batch that crosses the boundary must remain intact.
             index = next;
             continue;
         }
-        if group.iter().all(|m| is_eligible(m, policy)) {
-            // A group the session already committed is skipped whole, never in part:
-            // re-folding one member of a parallel group would mix a committed frame with
-            // a fresh one and break the prefix this session is supposed to keep stable.
-            let any_committed = group
-                .iter()
-                .any(|m| m["content"].as_str().is_some_and(skip));
-            if !any_committed {
-                eligible.extend(group.into_iter().enumerate().map(|(offset, m)| Eligible {
-                    message_index: index + offset,
-                    content: m["content"].as_str().unwrap_or_default().to_string(),
-                }));
+        // Compare every position. Filtering out absent IDs would turn a malformed or
+        // orphaned exchange into an apparently complete batch.
+        let Some(calls) = preceding_tool_calls(messages, index).filter(|calls| {
+            let mut ids = HashSet::new();
+            calls.len() == group.len()
+                && calls.iter().zip(group).all(|(call, result)| {
+                    !expired()
+                        && !is_excluded_tool(
+                            call["function"]["name"].as_str(),
+                            &compression.excluded_tools,
+                        )
+                        && !protects_file_read(
+                            call["function"]["name"].as_str(),
+                            &call["function"]["arguments"],
+                            compression,
+                            expired,
+                        )
+                        && call["id"].as_str().is_some_and(|id| {
+                            !id.is_empty()
+                                && ids.insert(id)
+                                && result["tool_call_id"].as_str() == Some(id)
+                        })
+                })
+        }) else {
+            index = next;
+            continue;
+        };
+        let units = (|| {
+            let mut units = Vec::new();
+            for (offset, (message, call)) in group.iter().zip(calls).enumerate() {
+                let message_index = index + offset;
+                let content = &message["content"];
+                let wire = raw.messages.get(message_index)?.content?;
+                let parts = if let Some(parts) = content.as_array() {
+                    if parts.iter().any(|part| {
+                        expired()
+                            || part["type"] != "text"
+                            || part.get("prompt_cache_breakpoint").is_some()
+                    }) {
+                        return None;
+                    }
+                    RawBlock::read_array(wire, expired)?
+                } else {
+                    Vec::new()
+                };
+                let start = units.len();
+                for (part, text) in result_text_parts(content, "text") {
+                    let text = text?;
+                    if expired() {
+                        return None;
+                    }
+                    let Some(format) = tool_result_format(
+                        text,
+                        policy,
+                        expired,
+                        guard_numbers,
+                        allow_tool_prose,
+                        true,
+                        allow_tool_diffs,
+                        compression.mixed_sections_enabled(),
+                        compression.cross_turn_dedup_enabled(),
+                        invalid_tool_json,
+                    ) else {
+                        continue;
+                    };
+                    if below_minimum(text) {
+                        if part.is_some() {
+                            continue;
+                        }
+                        return None;
+                    }
+                    if committed(text) {
+                        return None;
+                    }
+                    let (wire, path) = match part {
+                        Some(part) => (
+                            parts.get(part)?.text?,
+                            format!("/messages/{message_index}/content/{part}/text"),
+                        ),
+                        None => (wire, format!("/messages/{message_index}/content")),
+                    };
+                    units.push(Eligible {
+                        wire,
+                        content: text,
+                        object: false,
+                        format,
+                        chat_part_of: part.map(|_| message_index),
+                        path,
+                        role: "tool",
+                        tool: call["function"]["name"].as_str(),
+                    });
+                }
+                if start == units.len() {
+                    return None;
+                }
             }
+            Some(units)
+        })();
+        if let Some(units) = units {
+            eligible.extend(units);
         }
         index = next;
     }
 
-    (!eligible.is_empty()).then_some(eligible)
+    eligible
 }
 
-/// The `id`s of the tool calls in the assistant turn immediately before `result_start`.
-fn preceding_call_ids(messages: &[Value], result_start: usize) -> Vec<&str> {
-    let Some(previous) = result_start.checked_sub(1).and_then(|i| messages.get(i)) else {
-        return Vec::new();
-    };
-    if previous.get("role").and_then(Value::as_str) != Some("assistant") {
-        return Vec::new();
+fn anthropic_eligible_results<'a>(
+    messages: &'a [Value],
+    raw: &RawChat<'a>,
+    selection: &roles::Selection<'_>,
+    guard_numbers: bool,
+) -> Vec<Eligible<'a>> {
+    let mut eligible = Vec::new();
+    for (index, (pair, wire)) in messages.windows(2).zip(raw.messages.windows(2)).enumerate() {
+        if (selection.expired)() {
+            return Vec::new();
+        }
+        if index + 1 >= selection.compression.role_policy.frozen_prefix_messages
+            && let Some(group) = anthropic_group(pair, wire, index + 1, selection, guard_numbers)
+        {
+            eligible.extend(group);
+        }
     }
-    previous
-        .get("tool_calls")
-        .and_then(Value::as_array)
-        .map(|calls| {
-            calls
-                .iter()
-                .filter_map(|c| c.get("id").and_then(Value::as_str))
-                .collect()
+    eligible
+}
+
+struct AnthropicResults<'a> {
+    results: &'a [Value],
+    ids: HashMap<&'a str, Option<&'a str>>,
+}
+
+fn anthropic_result_prefix<'a>(
+    pair: &'a [Value],
+    expired: &dyn Fn() -> bool,
+    allow_call: impl Fn(Option<&str>, &Value) -> bool,
+) -> Option<AnthropicResults<'a>> {
+    let [assistant, user] = pair else { return None };
+    if assistant.get("role").and_then(Value::as_str) != Some("assistant")
+        || user.get("role").and_then(Value::as_str) != Some("user")
+    {
+        return None;
+    }
+    let calls = assistant["content"].as_array()?;
+    let results = user["content"].as_array()?;
+    let mut ids = HashMap::new();
+    for call in calls {
+        if expired() {
+            return None;
+        }
+        if call["type"] != "tool_use" {
+            continue;
+        }
+        let id = call["id"].as_str().filter(|id| !id.is_empty())?;
+        let name = call["name"].as_str();
+        if !allow_call(name, call) || ids.insert(id, name).is_some() {
+            return None;
+        }
+    }
+    if ids.is_empty() {
+        return None;
+    }
+    // Client results must open the immediately following user turn and answer
+    // each call exactly once. Any following user text is protected.
+    let (results, following) = results.split_at_checked(ids.len())?;
+    if results
+        .iter()
+        .any(|block| expired() || block["type"] != "tool_result")
+        || following
+            .iter()
+            .any(|block| expired() || block["type"] == "tool_result")
+    {
+        return None;
+    }
+    Some(AnthropicResults { results, ids })
+}
+
+fn anthropic_group<'a>(
+    pair: &'a [Value],
+    wire: &[RawMessage<'a>],
+    user_index: usize,
+    selection: &roles::Selection<'_>,
+    guard_numbers: bool,
+) -> Option<Vec<Eligible<'a>>> {
+    let roles::Selection {
+        observation: policy,
+        skip,
+        expired,
+        ..
+    } = *selection;
+    let AnthropicResults { results, mut ids } =
+        anthropic_result_prefix(pair, expired, |name, call| {
+            !selection.excludes_tool(name)
+                && !protects_file_read(name, &call["input"], selection.compression, expired)
+        })?;
+
+    // The typed raw views reject ambiguous selection fields on either side of the
+    // tool exchange; the actual string ranges point into the baseline bytes.
+    RawBlock::read_array(wire[0].content?, expired)?;
+    let wire_results = RawBlock::read_array(wire[1].content?, expired)?;
+    let mut units = Vec::new();
+    for (index, result) in results.iter().enumerate() {
+        let tool = ids.remove(result["tool_use_id"].as_str()?)?;
+        if expired()
+            || result
+                .get("is_error")
+                .is_some_and(|value| value.as_bool() != Some(false))
+        {
+            return None;
+        }
+        let content = &result["content"];
+        let raw = wire_results.get(index)?.content?;
+        let parts = if content.is_array() {
+            RawBlock::read_array(raw, expired)?
+        } else {
+            Vec::new()
+        };
+        let start = units.len();
+        for (part, content) in result_text_parts(content, "text") {
+            let content = content?;
+            if expired() || skip(content) {
+                return None;
+            }
+            let invalid = Cell::new(false);
+            let format = tool_result_format(
+                content,
+                policy,
+                expired,
+                guard_numbers,
+                selection.allow_tool_prose,
+                selection.allow_tool_logs,
+                selection.allow_tool_diffs,
+                selection.compression.mixed_sections_enabled(),
+                selection.compression.cross_turn_dedup_enabled(),
+                selection
+                    .invalid_tool_json
+                    .filter(|seen| !seen.get())
+                    .map(|_| &invalid),
+            );
+            if invalid.get()
+                && results[index + 1..].iter().all(|result| {
+                    !expired()
+                        && result
+                            .get("is_error")
+                            .is_none_or(|value| value.as_bool() == Some(false))
+                        && result["tool_use_id"]
+                            .as_str()
+                            .is_some_and(|id| ids.remove(id).is_some())
+                })
+            {
+                selection
+                    .invalid_tool_json
+                    .expect("diagnostic enabled")
+                    .set(true);
+            }
+            let format = format?;
+            let wire = match part {
+                Some(index) => parts.get(index)?.text?,
+                None => raw,
+            };
+            units.push(Eligible {
+                wire,
+                content,
+                object: false,
+                format,
+                chat_part_of: None,
+                path: match part {
+                    Some(part) => {
+                        format!("/messages/{user_index}/content/{index}/content/{part}/text")
+                    }
+                    None => format!("/messages/{user_index}/content/{index}/content"),
+                },
+                role: "tool",
+                tool,
+            });
+        }
+        if start == units.len() {
+            return None;
+        }
+    }
+    Some(units)
+}
+
+fn linked_opaque_anthropic_parts(
+    payload: &[u8],
+    claims: &BTreeMap<(usize, usize), OpaqueTextSlots>,
+    expired: &dyn Fn() -> bool,
+) -> bool {
+    let Ok(Some(wire)) = parse_unambiguous_json_checked(payload, expired) else {
+        return false;
+    };
+    let mut pending = claims.iter().peekable();
+    while let Some((&(message, result), slots)) = pending.next() {
+        let Some(pair) = message
+            .checked_sub(1)
+            .and_then(|previous| wire["messages"].as_array()?.get(previous..))
+            .and_then(|tail| tail.get(..2))
+        else {
+            return false;
+        };
+        let Some(AnthropicResults { results, mut ids }) =
+            anthropic_result_prefix(pair, expired, |_, _| true)
+        else {
+            return false;
+        };
+        if !results.iter().all(|result| {
+            !expired()
+                && result
+                    .get("is_error")
+                    .is_none_or(|value| value.as_bool() == Some(false))
+                && result["tool_use_id"]
+                    .as_str()
+                    .is_some_and(|id| ids.remove(id).is_some())
+        }) {
+            return false;
+        }
+        let matches = |result: usize, slots| {
+            !expired()
+                && results
+                    .get(result)
+                    .is_some_and(|result| opaque_text_slots(result.get("content"), slots, "text"))
+        };
+        if !matches(result, slots) {
+            return false;
+        }
+        while let Some((&(_, result), slots)) = pending.next_if(|(coord, _)| coord.0 == message) {
+            if !matches(result, slots) {
+                return false;
+            }
+        }
+    }
+    !claims.is_empty() && !expired()
+}
+
+fn opaque_text_slots(content: Option<&Value>, slots: &OpaqueTextSlots, kind: &str) -> bool {
+    // A null part index denotes a scalar slot; a missing field cannot stand in for it.
+    if matches!(slots, OpaqueTextSlots::Single(None)) {
+        return content == Some(&Value::Null);
+    }
+    let Some(parts) = content.and_then(Value::as_array) else {
+        return false;
+    };
+    let exact_part = |index| {
+        parts.get(index).is_some_and(|part: &Value| {
+            part["type"] == kind && part.get("text") == Some(&Value::Null)
         })
-        .unwrap_or_default()
+    };
+    match slots {
+        OpaqueTextSlots::Single(Some(index)) => exact_part(*index),
+        OpaqueTextSlots::Indexed(indices) => {
+            !indices.is_empty() && indices.iter().copied().all(exact_part)
+        }
+        OpaqueTextSlots::Single(None) => false,
+    }
+}
+
+fn result_text_parts<'a>(
+    value: &'a Value,
+    block_type: &'a str,
+) -> impl Iterator<Item = (Option<usize>, Option<&'a str>)> {
+    value
+        .as_str()
+        .map(|text| (None, Some(text)))
+        .into_iter()
+        .chain(
+            value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter(move |(_, block)| block["type"] == block_type)
+                .map(|(index, block)| (Some(index), block["text"].as_str())),
+        )
+}
+
+fn conversation_items(format: AdapterFormat, wire: &Value) -> &Value {
+    match format {
+        AdapterFormat::OpenAiResponses => &wire["input"],
+        AdapterFormat::GeminiGenerateContent => &wire["contents"],
+        _ => &wire["messages"],
+    }
+}
+
+fn is_user_turn(format: AdapterFormat, item: &Value) -> bool {
+    if item["role"] != "user" {
+        return false;
+    }
+    match format {
+        AdapterFormat::OpenAiResponses => item["type"].is_null() || item["type"] == "message",
+        AdapterFormat::AnthropicMessages => {
+            item["content"].is_string()
+                || item["content"].as_array().is_some_and(|blocks| {
+                    blocks.iter().any(|block| {
+                        matches!(block["type"].as_str(), Some("text" | "image" | "document"))
+                    })
+                })
+        }
+        AdapterFormat::GeminiGenerateContent => item["parts"].as_array().is_some_and(|parts| {
+            parts.iter().any(|part| {
+                part["text"].is_string()
+                    || part["inlineData"].is_object()
+                    || part["fileData"].is_object()
+            })
+        }),
+        _ => true,
+    }
+}
+
+fn recent_user_boundary(
+    format: AdapterFormat,
+    wire: &Value,
+    turns: usize,
+    expired: &dyn Fn() -> bool,
+) -> Option<usize> {
+    if turns == 0 {
+        return None;
+    }
+    let items = conversation_items(format, wire)
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let mut remaining = turns;
+    for (index, item) in items.iter().enumerate().rev() {
+        if expired() {
+            break;
+        }
+        if is_user_turn(format, item) {
+            remaining -= 1;
+            if remaining == 0 {
+                return Some(index);
+            }
+        }
+    }
+    // With truncated or opaque history, protect everything we can see.
+    Some(0)
+}
+
+fn latest_user_text(
+    format: AdapterFormat,
+    wire: &Value,
+    expired: &dyn Fn() -> bool,
+) -> Option<String> {
+    const MAX_PROMPT_BYTES: usize = 4096;
+    let bounded = |text: &str| text[..text.floor_char_boundary(MAX_PROMPT_BYTES)].to_owned();
+    let items = conversation_items(format, wire);
+    if format == AdapterFormat::OpenAiResponses
+        && let Some(text) = items.as_str()
+    {
+        return Some(bounded(text));
+    }
+    let block = if format == AdapterFormat::OpenAiResponses {
+        "input_text"
+    } else {
+        "text"
+    };
+    for turn in items.as_array()?.iter().rev() {
+        if expired() {
+            return None;
+        }
+        if !is_user_turn(format, turn) {
+            continue;
+        }
+        let mut query = String::new();
+        let mut add_text = |text: &str| {
+            if !text.trim().is_empty() && query.len() < MAX_PROMPT_BYTES {
+                if !query.is_empty() {
+                    query.push('\n');
+                }
+                query.push_str(&text[..text.floor_char_boundary(MAX_PROMPT_BYTES - query.len())]);
+            }
+            query.len() < MAX_PROMPT_BYTES && !expired()
+        };
+        if format == AdapterFormat::GeminiGenerateContent {
+            turn["parts"]
+                .as_array()?
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .all(&mut add_text);
+        } else {
+            result_text_parts(&turn["content"], block)
+                .filter_map(|(_, text)| text)
+                .all(&mut add_text);
+        }
+        return (!query.trim().is_empty() && !expired()).then_some(query);
+    }
+    None
+}
+
+fn has_analysis_intent(text: &str) -> bool {
+    let mut words = text.split_whitespace();
+    let mut verb = words.next().unwrap_or_default();
+    if verb
+        .strip_suffix(',')
+        .unwrap_or(verb)
+        .eq_ignore_ascii_case("please")
+    {
+        verb = words.next().unwrap_or_default();
+    }
+    if ["can", "could", "would"]
+        .iter()
+        .any(|word| verb.eq_ignore_ascii_case(word))
+        && words
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("you"))
+    {
+        verb = words.next().unwrap_or_default();
+        if verb.eq_ignore_ascii_case("please") {
+            verb = words.next().unwrap_or_default();
+        }
+    }
+    [
+        "analyze",
+        "analyse",
+        "audit",
+        "compare",
+        "debug",
+        "diagnose",
+        "inspect",
+        "investigate",
+        "review",
+    ]
+    .iter()
+    .any(|word| verb.trim_end_matches([':', ',']).eq_ignore_ascii_case(word))
+}
+
+fn linked_opaque_chat_parts(
+    payload: &[u8],
+    claims: &BTreeMap<usize, OpaqueTextSlots>,
+    expired: &dyn Fn() -> bool,
+) -> bool {
+    let Ok(Some(wire)) = parse_unambiguous_json_checked(payload, expired) else {
+        return false;
+    };
+    let Some(messages) = wire["messages"].as_array() else {
+        return false;
+    };
+    let mut pending = claims.iter().peekable();
+    let mut proven_through = 0;
+    while let Some((&message, slots)) = pending.next() {
+        if !messages.get(message).is_some_and(|result| {
+            result["role"] == "tool" && opaque_text_slots(result.get("content"), slots, "text")
+        }) {
+            return false;
+        }
+        let mut start = message;
+        while start > proven_through && messages[start - 1]["role"] == "tool" {
+            if expired() {
+                return false;
+            }
+            start -= 1;
+        }
+        if expired() {
+            return false;
+        }
+        let Some(calls) = preceding_tool_calls(messages, start) else {
+            return false;
+        };
+        // The declared call count bounds the candidate run; do not scan an arbitrary suffix.
+        let Some((group, tail)) = messages[start..].split_at_checked(calls.len()) else {
+            return false;
+        };
+        let mut ids = HashSet::new();
+        if message - start >= group.len()
+            || tail.first().is_some_and(|next| next["role"] == "tool")
+            || !calls.iter().zip(group).all(|(call, result)| {
+                !expired()
+                    && result["role"] == "tool"
+                    && call["id"].as_str().is_some_and(|id| {
+                        !id.is_empty()
+                            && ids.insert(id)
+                            && result["tool_call_id"].as_str() == Some(id)
+                    })
+            })
+        {
+            return false;
+        }
+        proven_through = start + group.len();
+        while let Some((&message, slots)) =
+            pending.next_if(|(message, _)| **message < proven_through)
+        {
+            if expired() || !opaque_text_slots(messages[message].get("content"), slots, "text") {
+                return false;
+            }
+        }
+    }
+    !claims.is_empty() && !expired()
+}
+
+fn preceding_tool_calls(messages: &[Value], result_start: usize) -> Option<&[Value]> {
+    let previous = messages.get(result_start.checked_sub(1)?)?;
+    if previous["role"] != "assistant" {
+        return None;
+    }
+    previous["tool_calls"].as_array().map(Vec::as_slice)
 }
 
 /// The maximal run of consecutive `role: "tool"` messages starting at `start`, and the index just
 /// past it.
-fn result_group(messages: &[Value], start: usize) -> (Vec<&Value>, usize) {
+fn result_group(messages: &[Value], start: usize) -> (&[Value], usize) {
     let mut end = start;
     while end < messages.len() && messages[end].get("role").and_then(Value::as_str) == Some("tool")
     {
         end += 1;
     }
-    (messages[start..end].iter().collect(), end)
+    (&messages[start..end], end)
 }
 
 /// Every eligibility rule for one result message.
-fn is_eligible(message: &Value, policy: &ObservationPolicy) -> bool {
-    // A structured content array is real and common; this increment does not model it, and
-    // guessing at its shape is exactly the failure mode the route gate exists to prevent.
-    let Some(content) = message.get("content").and_then(Value::as_str) else {
-        return false;
-    };
+fn is_eligible(content: &str, policy: &ObservationPolicy, expired: &dyn Fn() -> bool) -> bool {
     if content.is_empty() || content.len() < policy.min_content_tokens {
         return false;
     }
     // Must be a JSON *value worth compressing*: an object or array. A bare number carries no
     // redundancy for the data transforms to remove.
     matches!(
-        serde_json::from_str::<Value>(content),
-        Ok(Value::Object(_)) | Ok(Value::Array(_))
+        parse_unambiguous_json_checked(content.as_bytes(), expired),
+        Ok(Some(Value::Object(_) | Value::Array(_)))
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tool_result_format(
+    content: &str,
+    policy: &ObservationPolicy,
+    expired: &dyn Fn() -> bool,
+    guard_numbers: bool,
+    allow_tool_prose: bool,
+    allow_tool_logs: bool,
+    allow_tool_diffs: bool,
+    allow_mixed: bool,
+    allow_block_dedup: bool,
+    invalid_tool_json: Option<&Cell<bool>>,
+) -> Option<InputFormat> {
+    use tokenfold_core::router::{self, ContentKind};
+
+    let bytes = content.as_bytes();
+    let mut invalid_body = false;
+    let parsed = if bytes.is_empty() || bytes.len() < policy.min_content_tokens {
+        Ok(None)
+    } else if invalid_tool_json.is_some_and(|seen| !seen.get())
+        && !expired()
+        && router::plausible_json_container(&bytes[..bytes.len().min(4096)])
+    {
+        tokenfold_core::safety::parse_unambiguous_tool_json_checked(
+            bytes,
+            expired,
+            &mut invalid_body,
+        )
+    } else {
+        parse_unambiguous_json_checked(bytes, expired)
+    };
+    // The ordinary number guard still takes precedence over a JSON diagnostic.
+    if matches!(parsed, Ok(Some(Value::Object(_) | Value::Array(_))))
+        || (guard_numbers
+            && bytes.len() >= policy.min_content_tokens
+            && matches!(bytes.trim_ascii_start().first(), Some(b'{' | b'['))
+            && tokenfold_core::transforms::json::has_out_of_range_integer(bytes, expired)
+                == Some(true))
+    {
+        return Some(InputFormat::Json);
+    }
+    let note_invalid = || {
+        if invalid_body
+            && parsed.is_err()
+            && !expired()
+            && let Some(seen) = invalid_tool_json
+        {
+            seen.set(true);
+        }
+    };
+    if !(allow_tool_prose
+        || allow_tool_logs
+        || allow_tool_diffs
+        || allow_mixed
+        || allow_block_dedup)
+        || content.len() < policy.min_content_tokens
+        || expired()
+    {
+        note_invalid();
+        return None;
+    }
+    // Classify the lead-in; the compressor and exact inverse still see the whole result.
+    let sample = &content.as_bytes()[..content.floor_char_boundary(16 * 1024)];
+    let kind = router::detect(sample);
+    if allow_mixed
+        && !matches!(
+            kind,
+            ContentKind::Prose | ContentKind::Search | ContentKind::BuildLog
+        )
+        && router::has_mixed_sections_checked(content, expired) == Some(true)
+    {
+        return Some(InputFormat::PlainText);
+    }
+    let format = match kind {
+        ContentKind::Diff
+            if allow_tool_diffs
+                && !matches!(
+                    content.as_bytes().trim_ascii_start().first(),
+                    Some(b'{' | b'[')
+                ) =>
+        {
+            Some(InputFormat::GitDiff)
+        }
+        ContentKind::BuildLog
+            if allow_tool_logs && !router::json_is_invalid(InputFormat::Auto, sample) =>
+        {
+            Some(InputFormat::CommandOutput)
+        }
+        ContentKind::Prose | ContentKind::Search
+            if allow_tool_prose
+                && !matches!(
+                    content.as_bytes().trim_ascii_start().first(),
+                    Some(b'{' | b'[')
+                ) =>
+        {
+            Some(InputFormat::PlainText)
+        }
+        _ if allow_block_dedup
+            && content.as_bytes().contains(&b'\n')
+            && !matches!(kind, ContentKind::GitStatus)
+            && !matches!(
+                content.as_bytes().trim_ascii_start().first(),
+                Some(b'{' | b'[')
+            ) =>
+        {
+            Some(InputFormat::PlainText)
+        }
+        _ => None,
+    };
+    if format.is_none() {
+        note_invalid();
+    }
+    format
+}
+
+struct VerifiedCandidate {
+    bytes: Vec<u8>,
+    role_replacements: Vec<String>,
+    chat_part_edits: Vec<Range<usize>>,
+    edited_chat_results: usize,
+}
+
+#[derive(Clone, Copy)]
+enum PartCap {
+    Unscoped,
+    Limited(usize),
+    LosslessOnly,
+}
+
+struct CappedPart<'a> {
+    bytes: Vec<u8>,
+    edit: UnitEdit,
+    draft: SdkTools<'a>,
+    inline: usize,
+}
+
+fn json_result_part<'a>(item: &'a Eligible<'_>) -> Option<(&'a str, usize)> {
+    if item.role != "tool" || item.object || item.format != InputFormat::Json {
+        return None;
+    }
+    // Chat /messages/i/content, Anthropic /messages/i/content/j/content,
+    // or Responses /input/i/output. Distinct calls can reuse a tool name.
+    let (parent, part) = item.path.strip_suffix("/text")?.rsplit_once('/')?;
+    (parent.ends_with("/content") || parent.ends_with("/output"))
+        .then_some((parent, part.parse().ok()?))
+}
+
+fn plan_capped_parts<'a>(
+    indexes: &[usize],
+    cap: usize,
+    mut plan: impl FnMut(usize, usize) -> Result<Option<CappedPart<'a>>, String>,
+) -> Result<Option<Vec<CappedPart<'a>>>, String> {
+    // Reserve slots for rows the existing planner cannot omit before offering
+    // any part room for optional rows.
+    let mut parts = Vec::with_capacity(indexes.len());
+    let mut required = 0usize;
+    for &index in indexes {
+        let Some(part) = plan(index, 0)? else {
+            return Ok(None);
+        };
+        required = required.saturating_add(part.inline);
+        parts.push(part);
+    }
+    let mut remaining = cap.saturating_sub(required);
+    for (&index, part) in indexes.iter().zip(&mut parts) {
+        if remaining == 0 {
+            break;
+        }
+        let limit = part.inline.saturating_add(remaining);
+        if let Some(candidate) = plan(index, limit)?
+            && candidate.inline >= part.inline
+            && candidate.inline <= limit
+        {
+            remaining -= candidate.inline - part.inline;
+            *part = candidate;
+        }
+    }
+    Ok(Some(parts))
 }
 
 /// Builds and fully verifies the candidate, returning its serialized bytes or the reason it was
 /// rejected.
 fn build_candidate(
-    baseline: &Value,
-    eligible: &[Eligible],
-    compression: &CompressionPolicy,
-) -> Result<Vec<u8>, String> {
-    let mut candidate = baseline.clone();
-    let mut replacements: Vec<(usize, &str, String)> = Vec::new();
-    for item in eligible {
-        // One ineligible result invalidates the whole candidate: emitting the rest would make the
-        // savings depend on which order results happened to appear in.
-        let Some(replacement) = compress_result(&item.content, compression) else {
-            return Err(format!(
-                "tool result at message index {} did not compress",
-                item.message_index
-            ));
+    format: AdapterFormat,
+    payload: &[u8],
+    eligible: &[Eligible<'_>],
+    policies: (&CompressionPolicy, Option<&CompressionPolicy>, &Value),
+    start: Instant,
+    expired: impl Fn() -> bool,
+    (estimator, receipts, mut sdk, recompression): (
+        &dyn TokenEstimator,
+        &mut UnitReceipts,
+        Option<&mut SdkTools<'_>>,
+        RecompressionScope<'_>,
+    ),
+) -> Result<VerifiedCandidate, String> {
+    let mut candidate = Vec::with_capacity(payload.len());
+    let mut role_replacements = Vec::new();
+    let mut part_results = HashMap::new();
+    let mut chat_part_edits = Vec::new();
+    let mut edited_chat_results = 0;
+    policies
+        .0
+        .validate()
+        .map_err(|_| "invalid observation compression policy")?;
+    let mut capped_parts = HashMap::new();
+    let mut cap_elapsed = HashMap::<usize, Duration>::new();
+    if let Some(source) = sdk.as_deref()
+        && let Some(pruning) = source
+            .pruning
+            .filter(|policy| !policy.tool_pruning.is_empty())
+    {
+        let mut groups = HashMap::<&str, (usize, Vec<(usize, usize)>)>::new();
+        for (index, item) in eligible.iter().enumerate() {
+            if expired() {
+                return Err("deadline".into());
+            }
+            if let Some((path, part)) = json_result_part(item)
+                && let Some(cap) = item
+                    .tool
+                    .and_then(|name| pruning.tool_pruning.get(name))
+                    .and_then(|limits| limits.max_items)
+            {
+                groups
+                    .entry(path)
+                    .or_insert_with(|| (cap, Vec::new()))
+                    .1
+                    .push((part, index));
+            }
+        }
+        // Process results in wire order so a bounded request is deterministic.
+        for item in eligible {
+            let Some((path, _)) = json_result_part(item) else {
+                continue;
+            };
+            let Some((cap, parts)) = groups.remove(path) else {
+                continue;
+            };
+            let kind = if format == AdapterFormat::OpenAiResponses {
+                "input_text"
+            } else {
+                "text"
+            };
+            let original = policies.2.pointer(path).ok_or("unknown tool result path")?;
+            let selected: HashSet<_> = parts.iter().map(|&(part, _)| part).collect();
+            let mut fixed = Some(0usize);
+            for (index, text) in result_text_parts(original, kind) {
+                if expired() {
+                    return Err("deadline".into());
+                }
+                if !index.is_some_and(|index| selected.contains(&index)) {
+                    fixed = fixed
+                        .zip(text.and_then(|text| {
+                            pipeline::sdk_prunable_items(text.as_bytes(), pruning, &expired)
+                        }))
+                        .map(|(fixed, inline)| fixed.saturating_add(inline));
+                }
+            }
+            if fixed == Some(0) && parts.len() < 2 {
+                continue;
+            }
+            let indexes: Vec<_> = parts.into_iter().map(|(_, index)| index).collect();
+            let Some(part_cap) = fixed.and_then(|fixed| cap.checked_sub(fixed)) else {
+                capped_parts.extend(indexes.into_iter().map(|index| (index, None)));
+                continue;
+            };
+            let parts = plan_capped_parts(&indexes, part_cap, |index, limit| {
+                let item = &eligible[index];
+                let began = receipts.route.map(|_| Instant::now());
+                let mut draft = SdkTools {
+                    guard_numbers: source.guard_numbers,
+                    reversible: source.reversible,
+                    pruning: source.pruning,
+                    prose: source.prose,
+                    last_assistant: source.last_assistant,
+                    recent_from: source.recent_from,
+                    analysis_intent: source.analysis_intent,
+                    ..SdkTools::default()
+                };
+                let mut bytes = Vec::new();
+                let edit = splice_unit(
+                    item,
+                    (policies.0, policies.1, Some(&mut draft)),
+                    start,
+                    &expired,
+                    &mut bytes,
+                    &mut Vec::new(),
+                    (estimator, None, PartCap::Limited(limit)),
+                )?;
+                let inline = match edit {
+                    UnitEdit::Pruned(Fidelity::Reversible) => draft.retained_items.or_else(|| {
+                        let text = tokenfold_core::transforms::json::read_json_checked::<String>(
+                            &bytes, &expired,
+                        )
+                        .ok()??;
+                        pipeline::sdk_prunable_items(text.as_bytes(), pruning, &expired)
+                    }),
+                    UnitEdit::Pruned(_) => draft.retained_items,
+                    _ => pipeline::sdk_prunable_items(item.content.as_bytes(), pruning, &expired),
+                };
+                if let Some(began) = began {
+                    *cap_elapsed.entry(index).or_default() += began.elapsed();
+                }
+                Ok(inline.map(|inline| CappedPart {
+                    bytes,
+                    edit,
+                    draft,
+                    inline,
+                }))
+            })?;
+            if let Some(parts) = parts {
+                capped_parts.extend(indexes.into_iter().zip(parts.into_iter().map(Some)));
+            } else {
+                // Unverified parts must not let siblings spend the cap independently.
+                capped_parts.extend(indexes.into_iter().map(|index| (index, None)));
+            }
+        }
+    }
+    let mut cursor = 0;
+    for (index, item) in eligible.iter().enumerate() {
+        // The proxy keeps its legacy all-or-nothing batch; the SDK can leave results inline.
+        if expired() {
+            return Err("deadline".into());
+        }
+        let content = item.wire;
+        let offset = (content.as_ptr() as usize)
+            .checked_sub(payload.as_ptr() as usize)
+            .filter(|&offset| {
+                offset >= cursor
+                    && payload
+                        .get(offset..)
+                        .is_some_and(|tail| tail.starts_with(content.as_bytes()))
+            })
+            .ok_or("selected observation is outside the unused payload")?;
+        candidate.extend_from_slice(&payload[cursor..offset]);
+        cursor = offset + content.len();
+        let unit_start = receipts.route.map(|_| Instant::now());
+        let candidate_start = candidate.len();
+        let result = match capped_parts.remove(&index) {
+            Some(Some(part)) => {
+                let sdk = sdk
+                    .as_deref_mut()
+                    .expect("capped parts require an SDK policy");
+                sdk.originals.extend(part.draft.originals);
+                sdk.protected_rows_preserved |= part.draft.protected_rows_preserved;
+                if part.draft.quality.is_some() {
+                    sdk.quality = part.draft.quality;
+                }
+                candidate.extend_from_slice(&part.bytes);
+                Ok(part.edit)
+            }
+            grouped => splice_unit(
+                item,
+                (policies.0, policies.1, sdk.as_deref_mut()),
+                start,
+                &expired,
+                &mut candidate,
+                &mut role_replacements,
+                (
+                    estimator,
+                    recompression,
+                    if grouped.is_some() {
+                        PartCap::LosslessOnly
+                    } else {
+                        PartCap::Unscoped
+                    },
+                ),
+            ),
         };
-        replacements.push((item.message_index, &item.content, replacement.clone()));
-        candidate["messages"][item.message_index]["content"] = Value::String(replacement);
-    }
-
-    let baseline_bytes =
-        serde_json::to_vec(baseline).map_err(|e| format!("baseline is not serializable: {e}"))?;
-
-    // 1. Restore-and-compare: putting the originals back must reproduce the baseline exactly, which
-    //    is what proves no sibling value was disturbed.
-    let mut restored = candidate.clone();
-    for (index, original, _) in &replacements {
-        restored["messages"][*index]["content"] = Value::String((*original).to_string());
-    }
-    if restored != *baseline {
-        return Err("candidate changed values outside the selected result locations".to_string());
-    }
-    // Ordering is checked separately because JSON-value equality ignores object key order, and a
-    // body re-serialized in a different order is still a changed request.
-    let restored_bytes = serde_json::to_vec(&restored)
-        .map_err(|e| format!("restored clone is not serializable: {e}"))?;
-    if restored_bytes != baseline_bytes {
-        return Err("candidate changed JSON key order".to_string());
-    }
-
-    // 2. Inner round-trip: each replacement must decode back to exactly the original value. The
-    //    data transforms are *representational* (`json_field_fold` emits a columnar frame), so
-    //    equality is checked through Core's decoder rather than on the raw text -- comparing the
-    //    two strings would reject every correct fold, and skipping the check would accept a
-    //    truncated observation that still happens to be well-formed JSON.
-    for (index, original, replacement) in &replacements {
-        let Ok(before) = serde_json::from_slice::<Value>(original.as_bytes()) else {
-            return Err(format!(
-                "message index {index}: original inner value is not JSON"
-            ));
-        };
-        // The replacement must be a JSON value at all, independent of whether it decodes.
-        if let Err(e) = serde_json::from_str::<Value>(replacement) {
-            return Err(format!(
-                "message index {index}: replacement is not valid JSON ({e})"
-            ));
+        if let Some(unit_start) = unit_start
+            && !result.as_ref().is_err_and(|reason| reason == "deadline")
+            && !expired()
+            && receipts
+                .record(
+                    item,
+                    &candidate[candidate_start..],
+                    &result,
+                    unit_start.elapsed() + cap_elapsed.remove(&index).unwrap_or_default(),
+                    |bytes| candidate_count(estimator, policies.0, start, bytes),
+                )
+                .is_none()
+        {
+            return Err(if expired() {
+                "deadline"
+            } else {
+                "could not verify unit receipt token count within the bounded work policy"
+            }
+            .into());
         }
-        let decoded = tokenfold_core::decode(replacement.as_bytes(), DecodeFormat::Json)
-            .map_err(|e| format!("message index {index}: replacement does not decode ({e})"))?;
-        let after = serde_json::from_slice::<Value>(&decoded)
-            .map_err(|e| format!("message index {index}: decoded replacement is not JSON ({e})"))?;
-        if after != before {
-            return Err(format!(
-                "message index {index}: replacement does not decode to the original value"
-            ));
-        }
-        // The escaped string form is a separate surface: a value can be valid once decoded and
-        // still not survive being embedded back into the envelope as a string.
-        if serde_json::to_string(&Value::String(replacement.clone())).is_err() {
-            return Err(format!(
-                "message index {index}: replacement cannot be serialized as a JSON string"
-            ));
+        let edited = matches!(result?, UnitEdit::Lossless(_) | UnitEdit::Pruned(_));
+        if let Some(index) = item.chat_part_of {
+            *part_results.entry(index).or_insert(false) |= edited;
+            if edited {
+                chat_part_edits.push(candidate_start..candidate.len());
+            }
+        } else if format == AdapterFormat::OpenAiChat && item.role == "tool" && edited {
+            edited_chat_results += 1;
         }
     }
+    // A part can stay inline without vetoing its message. Keep the legacy proxy rule that
+    // every selected result in a parallel batch must still have a verified edit.
+    if sdk.is_none() && part_results.values().any(|edited| !edited) {
+        return Err("selected Chat tool result did not compress or round-trip".into());
+    }
+    edited_chat_results += part_results.into_values().filter(|edited| *edited).count();
 
-    // 3. Envelope parity, then a recount of the assembled body: per-result savings are not
-    //    additive across the envelope's quoting and separators, so a sum would be a number the
-    //    request never had.
-    let candidate_bytes = serde_json::to_vec(&candidate)
-        .map_err(|e| format!("candidate is not serializable: {e}"))?;
-    verify_shape_parity(AdapterFormat::OpenAiChat, &baseline_bytes, &candidate_bytes)
-        .map_err(|e| format!("envelope parity failed: {e}"))?;
+    if expired() {
+        return Err("deadline".into());
+    }
+    candidate.extend_from_slice(&payload[cursor..]);
+    if role_replacements.is_empty() {
+        let check = policies
+            .0
+            .deadline_ms
+            .map(|_| &expired as &dyn Fn() -> bool);
+        verify_shape_parity_until(format, payload, &candidate, check).map_err(|reason| {
+            if reason == "deadline" {
+                reason
+            } else {
+                format!("envelope parity failed: {reason}")
+            }
+        })?;
+    } else {
+        // Legacy parity treats role text as fixed. Here checked, disjoint spans
+        // prove that exactly the approved strings changed; confirm valid JSON.
+        if policies.0.deadline_ms.is_some() {
+            tokenfold_core::transforms::json::parse_json_checked(&candidate, &expired)
+                .map_err(|_| "role splice produced invalid provider JSON")?
+                .ok_or("deadline")?;
+        } else {
+            serde_json::from_slice::<Value>(&candidate)
+                .map_err(|_| "role splice produced invalid provider JSON")?;
+        }
+    }
     let estimator = ByteHeuristicEstimator;
-    if estimator.count_bytes(&candidate_bytes) >= estimator.count_bytes(&baseline_bytes) {
+    if estimator.count_bytes(&candidate) >= estimator.count_bytes(payload) {
         return Err("assembled candidate does not reduce the local token estimate".to_string());
     }
 
-    Ok(candidate_bytes)
+    Ok(VerifiedCandidate {
+        bytes: candidate,
+        role_replacements,
+        chat_part_edits,
+        edited_chat_results,
+    })
+}
+
+fn splice_unit(
+    item: &Eligible<'_>,
+    (compression, role_policy, sdk): (
+        &CompressionPolicy,
+        Option<&CompressionPolicy>,
+        Option<&mut SdkTools<'_>>,
+    ),
+    start: Instant,
+    expired: impl Fn() -> bool,
+    candidate: &mut Vec<u8>,
+    role_replacements: &mut Vec<String>,
+    (estimator, recompression, part_cap): (&dyn TokenEstimator, RecompressionScope<'_>, PartCap),
+) -> Result<UnitEdit, String> {
+    let wire = item.wire.as_bytes();
+    if item.role == "tool" && item.tool.is_some_and(is_retrieve_name) {
+        candidate.extend_from_slice(wire);
+        return Ok(UnitEdit::Inline("retrieve_loop_guard"));
+    }
+    if item.role == "tool" {
+        match tokenfold_core::retrieval_store::contains_inline_marker_checked(
+            item.content.as_bytes(),
+            &expired,
+        ) {
+            Some(true) => {
+                candidate.extend_from_slice(wire);
+                return Ok(UnitEdit::Inline("retrieval_replay"));
+            }
+            Some(false) => {}
+            None => return Err("deadline".into()),
+        }
+        if item.format == InputFormat::Json && sdk.as_ref().is_some_and(|sdk| sdk.guard_numbers) {
+            let text = provider::codex_mcp_body(item.content).unwrap_or(item.content);
+            match tokenfold_core::transforms::json::has_out_of_range_integer(
+                text.as_bytes(),
+                &expired,
+            ) {
+                Some(true) => {
+                    candidate.extend_from_slice(wire);
+                    return Ok(UnitEdit::Inline("unsafe_number"));
+                }
+                Some(false) => {}
+                None => return Err("deadline".into()),
+            }
+        }
+    }
+    if item.role == "tool"
+        && let Some(reason) = compression.original_rewrite_guard(item.content.as_bytes(), &expired)
+    {
+        if expired() {
+            return Err("deadline".into());
+        }
+        candidate.extend_from_slice(wire);
+        return Ok(UnitEdit::Inline(reason));
+    }
+    if item.object {
+        let Some(replacement) = compress_result(
+            item.content,
+            InputFormat::Json,
+            compression,
+            start,
+            estimator,
+        )?
+        else {
+            return Err("selected observation object did not compress".into());
+        };
+        let proven = if compression.deadline_ms.is_some() {
+            tokenfold_core::safety::json_matches_minified_checked(
+                wire,
+                replacement.as_bytes(),
+                &expired,
+            )
+        } else {
+            minify_json(wire).map_err(|_| "observation object is invalid JSON")?
+                == replacement.as_bytes()
+        };
+        if expired() {
+            return Err("deadline".into());
+        }
+        if !proven {
+            return Err("observation object changed beyond whitespace".into());
+        }
+        candidate.extend_from_slice(replacement.as_bytes());
+        return Ok(UnitEdit::Lossless("json_whitespace_only"));
+    }
+    let decoded = if compression.deadline_ms.is_some() {
+        tokenfold_core::transforms::json::read_json_checked::<String>(wire, &expired)
+    } else {
+        serde_json::from_slice::<String>(wire).map(Some)
+    };
+    let same = decoded.ok().flatten().is_some_and(|value| {
+        if compression.deadline_ms.is_some() {
+            value.len() == item.content.len()
+                && value
+                    .as_bytes()
+                    .chunks(4096)
+                    .zip(item.content.as_bytes().chunks(4096))
+                    .all(|(a, b)| !expired() && a == b)
+        } else {
+            value == item.content
+        }
+    });
+    if expired() {
+        return Err("deadline".into());
+    }
+    if !same {
+        return Err("selected observation does not match its wire value".into());
+    }
+    if item.role == "tool"
+        && let Some(body) = provider::codex_mcp_body(item.content)
+    {
+        // Change only the inner text, not the frame or retrieval state.
+        let Some(replacement) = provider::compress_codex_mcp(
+            item.wire,
+            item.content,
+            body,
+            compression,
+            start,
+            estimator,
+            &expired,
+        )?
+        else {
+            candidate.extend_from_slice(wire);
+            return Ok(UnitEdit::Inline("no_verified_savings"));
+        };
+        candidate.extend_from_slice(&replacement);
+        return Ok(UnitEdit::Lossless("framed_json_whitespace_only"));
+    }
+    let allow_inline = sdk.is_some();
+    let mut omission_blocked = None;
+    let sdk_tool = sdk
+        .as_ref()
+        .is_some_and(|sdk| sdk.reversible || sdk.pruning.is_some())
+        && item.role == "tool";
+    if let Some(sdk) = sdk.filter(|_| sdk_tool) {
+        if sdk.reversible && item.content.len() > tokenfold_core::sdk::MAX_RESTORE_BYTES {
+            candidate.extend_from_slice(wire);
+            return Ok(UnitEdit::Inline("restore_limit"));
+        }
+        if redaction::contains_secret(item.content.as_bytes()) {
+            candidate.extend_from_slice(wire);
+            return Ok(UnitEdit::Inline("secret_detected"));
+        }
+        let item_index = item
+            .path
+            .split('/')
+            .nth(2)
+            .and_then(|index| index.parse::<usize>().ok());
+        let after_assistant = sdk
+            .last_assistant
+            .is_none_or(|index| item_index.is_some_and(|item| item > index));
+        let pruning = match item.format {
+            InputFormat::Json => sdk.pruning,
+            InputFormat::PlainText => sdk
+                .prose
+                .or_else(|| sdk.pruning.filter(|p| p.mixed_selection_enabled())),
+            InputFormat::CommandOutput => sdk.pruning.filter(|p| {
+                p.log_selection_enabled()
+                    || p.terminal_elision_enabled()
+                    || p.mixed_selection_enabled()
+            }),
+            InputFormat::GitDiff => sdk.pruning.filter(|p| p.diff_selection_enabled()),
+            _ => None,
+        };
+        if pruning.is_some() {
+            omission_blocked = if sdk.analysis_intent {
+                Some("analysis_intent")
+            } else if sdk
+                .recent_from
+                .is_some_and(|from| item_index.is_none_or(|item| item >= from))
+            {
+                Some("recent_turn")
+            } else {
+                None
+            };
+        }
+        if let Some(pruning) = pruning.filter(|_| {
+            after_assistant
+                && omission_blocked.is_none()
+                && !matches!(part_cap, PartCap::LosslessOnly)
+        }) {
+            let (replacement, protected_rows) =
+                prune_tool_result(item, pruning, start, estimator, sdk, part_cap)?;
+            sdk.protected_rows_preserved |= protected_rows;
+            if let Some(replacement) = replacement {
+                candidate.extend_from_slice(&replacement);
+                return Ok(UnitEdit::Pruned(if sdk.reversible {
+                    Fidelity::Reversible
+                } else {
+                    Fidelity::Lossy
+                }));
+            }
+            if protected_rows {
+                candidate.extend_from_slice(wire);
+                return Ok(UnitEdit::Inline("protected_rows"));
+            }
+        }
+    }
+    let format = item.format;
+    let policy = role_policy
+        .filter(|_| item.role != "tool")
+        .unwrap_or(compression);
+    let proof = |replacement: &str| {
+        replacement.len() < item.content.len()
+            && proves_text_replacement(
+                item.content,
+                replacement,
+                format,
+                policy.representation,
+                policy.deadline_ms.map(|_| &expired as &dyn Fn() -> bool),
+            )
+    };
+    let cache = recompression
+        .filter(|_| {
+            item.role == "tool"
+                && item.content.len() <= crate::recompression_cache::MAX_UNIT_BYTES
+                && !expired()
+                && !redaction::contains_secret(item.content.as_bytes())
+        })
+        .map(|(cache, domain)| {
+            let key = hex_sha256(
+                format!(
+                    "{domain}:{}:{}",
+                    pipeline::format_label(format),
+                    hex_sha256(item.content.as_bytes())
+                )
+                .as_bytes(),
+            );
+            (cache, key)
+        });
+    let hit = cache
+        .as_ref()
+        .and_then(|(cache, key)| cache.get(key))
+        .filter(|replacement| {
+            !redaction::contains_secret(replacement.as_bytes()) && proof(replacement)
+        });
+    let replacement = if hit.is_some() {
+        hit
+    } else {
+        let replacement = compress_result(item.content, format, policy, start, estimator)?
+            .filter(|replacement| proof(replacement));
+        if let (Some((cache, key)), Some(replacement)) = (cache, &replacement)
+            && !expired()
+            && !redaction::contains_secret(replacement.as_bytes())
+        {
+            cache.insert(key, replacement.clone(), policy.deadline_ms.is_none());
+        }
+        replacement
+    };
+    if expired() {
+        return Err("deadline".into());
+    }
+    let Some(replacement) = replacement else {
+        if item.role == "tool" && !allow_inline && item.chat_part_of.is_none() {
+            return Err("selected tool result did not compress or round-trip".into());
+        }
+        candidate.extend_from_slice(wire);
+        return Ok(UnitEdit::Inline(
+            omission_blocked.unwrap_or("no_verified_savings"),
+        ));
+    };
+    serde_json::to_writer(candidate, &replacement)
+        .map_err(|_| "replacement cannot be serialized as a JSON string")?;
+    if item.role != "tool" {
+        role_replacements.push(replacement);
+    }
+    Ok(UnitEdit::Lossless(match (format, policy.representation) {
+        (InputFormat::Json, Some(Representation::Json)) => "json_whitespace_only",
+        (InputFormat::Json, _) => "json_roundtrip",
+        _ => "text_roundtrip",
+    }))
+}
+
+fn recompression_domain(
+    policy: &CompressionPolicy,
+    session_scope: &str,
+    estimator: &dyn TokenEstimator,
+) -> Option<String> {
+    if !matches!(
+        policy.fidelity,
+        Some(Fidelity::Lossless | Fidelity::Reversible)
+    ) || policy.is_preview()
+        || policy.pruning.is_some()
+        || policy.lossy.is_some()
+        || policy.store_originals
+        || policy.target_tokens.is_some()
+    {
+        return None;
+    }
+    let features = tokenfold_core::features::snapshot(policy);
+    if features.settings.protects_matching_rows == Some(true) {
+        return None;
+    }
+    let key = serde_json::to_vec(&(
+        "lossless-unit-cache:1",
+        env!("CARGO_PKG_VERSION"),
+        session_scope,
+        features.feature_digest,
+        estimator.info(),
+    ))
+    .ok()?;
+    Some(hex_sha256(&key))
+}
+
+fn prune_tool_result(
+    item: &Eligible<'_>,
+    policy: &CompressionPolicy,
+    start: Instant,
+    estimator: &dyn TokenEstimator,
+    sdk: &mut SdkTools<'_>,
+    part_cap: PartCap,
+) -> Result<(Option<Vec<u8>>, bool), String> {
+    let cap = match part_cap {
+        PartCap::Limited(cap) => Some(cap),
+        _ => None,
+    };
+    let scoped = item
+        .tool
+        .and_then(|name| policy.for_tool_pruning(name, cap));
+    let policy = scoped.as_ref().unwrap_or(policy);
+    let mut originals = Vec::new();
+    let Ok(output) = pipeline::plan_sdk_pruning(
+        CompressionInput {
+            format: item.format,
+            bytes: item.content.as_bytes().to_vec(),
+        },
+        policy,
+        start,
+        Some(estimator),
+        &mut originals,
+    ) else {
+        return Ok((None, false));
+    };
+    if deadline_elapsed(policy, start) {
+        return Err("deadline".into());
+    }
+    let protected_rows = output.report.protected_rows_preserved();
+    let pruned = if sdk.reversible {
+        !originals.is_empty()
+    } else {
+        originals.is_empty()
+            && output
+                .report
+                .pruning
+                .as_ref()
+                .is_some_and(|report| report.applied && report.pruned_items > 0)
+    };
+    if !pruned {
+        return Ok((None, protected_rows));
+    }
+    let text = std::str::from_utf8(&output.bytes).map_err(|_| "pruned output is not UTF-8")?;
+    let wire = serde_json::to_vec(text).map_err(|_| "pruned output is not a wire string")?;
+    let count = |bytes: &[u8]| candidate_count(estimator, policy, start, bytes);
+    if wire.len() < item.wire.len()
+        && count(item.wire.as_bytes())
+            .zip(count(&wire))
+            .is_some_and(|(before, after)| after < before)
+    {
+        sdk.retained_items = output
+            .report
+            .pruning
+            .as_ref()
+            .filter(|report| report.applied)
+            .map(|report| report.retained_items);
+        if !sdk.reversible
+            || originals
+                .iter()
+                .any(|item| item.producer != EvidenceProducer::JsonPrune)
+        {
+            sdk.quality = output.report.quality;
+        }
+        sdk.originals.extend(originals);
+        Ok((Some(wire), protected_rows))
+    } else {
+        Ok((None, protected_rows))
+    }
+}
+
+fn proves_text_replacement(
+    original: &str,
+    replacement: &str,
+    format: InputFormat,
+    representation: Option<Representation>,
+    expired: Option<&dyn Fn() -> bool>,
+) -> bool {
+    if format == InputFormat::Json {
+        if let Some(check) = expired {
+            return if representation == Some(Representation::Json) {
+                tokenfold_core::safety::json_matches_minified_checked(
+                    original.as_bytes(),
+                    replacement.as_bytes(),
+                    check,
+                )
+            } else {
+                tokenfold_core::codec::json_roundtrip_checked(
+                    original.as_bytes(),
+                    replacement.as_bytes(),
+                    check,
+                )
+            };
+        }
+        if representation == Some(Representation::Json) {
+            return minify_json(original.as_bytes())
+                .is_ok_and(|expected| expected == replacement.as_bytes());
+        }
+        parse_unambiguous_json(replacement.as_bytes()).is_ok()
+            && tokenfold_core::decode(replacement.as_bytes(), DecodeFormat::Json)
+                .ok()
+                .zip(minify_json(original.as_bytes()).ok())
+                .is_some_and(|(decoded, expected)| decoded == expected)
+    } else if let Some(check) = expired {
+        tokenfold_core::codec::text_roundtrip_checked(original.as_bytes(), replacement, check)
+    } else {
+        tokenfold_core::decode(replacement.as_bytes(), DecodeFormat::Text)
+            .is_ok_and(|decoded| decoded == original.as_bytes())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_date_report_compares_raw_prefix_not_decoded_text_or_suffix() {
+        let before =
+            br#"{"system":"Today is 2026-12-12","messages":[{"role":"user","content":"one"}]}"#;
+        let prefix_changed = br#"{"system":"Today is 2026\u002d12-12","messages":[{"role":"user","content":"one"}]}"#;
+        let suffix_changed =
+            br#"{"system":"Today is 2026-12-12","messages":[{"role":"user","content":"two"}]}"#;
+        let ambiguous = br#"{"system":"Today is 2026-12-12","messages":[{"role":"user","content":"one","content":"two"}]}"#;
+        let expired = || false;
+        let report = |after: &[u8]| {
+            system_date_report(before, after, InputFormat::AnthropicJson, None, &expired)
+        };
+
+        assert!(!report(prefix_changed).unwrap().prefix_byte_identical);
+        assert!(report(suffix_changed).unwrap().prefix_byte_identical);
+        assert!(report(ambiguous).is_none());
+    }
+
+    #[test]
+    fn tool_result_readback_polls_inside_opaque_fields() {
+        let body = format!(
+            r#"{{"metadata":"{}","messages":[{{"role":"tool","content":"folded"}}]}}"#,
+            "x".repeat(128 * 1024)
+        );
+        let polls = std::cell::Cell::new(0);
+        let readback = tool_result_contents(AdapterFormat::OpenAiChat, body.as_bytes(), &|| {
+            polls.set(polls.get() + 1);
+            polls.get() >= 12
+        });
+        assert!(readback.is_empty(), "deadline allowed session readback");
+        assert!(polls.get() >= 12);
+    }
+
+    #[test]
+    fn role_candidate_polls_inside_embedded_json() {
+        let value = Value::String(format!(r#"{{"rows":"{}"}}"#, "x".repeat(128 * 1024)));
+        let polls = std::cell::Cell::new(0);
+        let active = ObservationPolicy {
+            enabled: true,
+            min_content_tokens: 0,
+        };
+        let selection = roles::Selection {
+            compression: &CompressionPolicy::builder()
+                .deadline_ms(25)
+                .build()
+                .unwrap(),
+            observation: &active,
+            allow_tool_prose: false,
+            allow_tool_logs: false,
+            allow_tool_diffs: false,
+            invalid_tool_json: None,
+            skip: &|_| false,
+            expired: &|| {
+                polls.set(polls.get() + 1);
+                polls.get() >= 12
+            },
+        };
+        assert!(
+            selection
+                .text(&value, Some(r#""wire""#), "user", || "/input".into())
+                .is_none(),
+            "deadline approved an unchecked role value"
+        );
+        assert!(polls.get() >= 12);
+    }
+
+    #[test]
+    fn responses_selection_polls_while_skipping_opaque_wire_fields() {
+        let body = format!(
+            r#"{{"metadata":"{}","input":[{{"type":"function_call","call_id":"c1","name":"queue","arguments":"{{}}"}},{{"type":"function_call_output","call_id":"c1","output":"{{ \"rows\" : [ 1, 2, 3 ] }}"}}]}}"#,
+            "x".repeat(128 * 1024)
+        );
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        let active = ObservationPolicy {
+            enabled: true,
+            min_content_tokens: 0,
+        };
+        let polls = std::cell::Cell::new(0);
+        let units = provider::responses_units(
+            &parsed,
+            &body,
+            &roles::Selection {
+                compression: &compression_policy(),
+                observation: &active,
+                allow_tool_prose: false,
+                allow_tool_logs: false,
+                allow_tool_diffs: false,
+                invalid_tool_json: None,
+                skip: &|_| false,
+                expired: &|| {
+                    polls.set(polls.get() + 1);
+                    polls.get() >= 12
+                },
+            },
+            false,
+        );
+        assert!(
+            units.is_empty(),
+            "no borrowed span may escape a cancelled walk"
+        );
+        assert!(polls.get() >= 12);
+    }
+
+    #[test]
+    fn provider_log_unit_proof_does_not_accept_a_decode_after_expiry() {
+        let template = "keep these literal bytes ".repeat(4096);
+        let replacement = format!(
+            "__tf_logfold1__\n[{}]\n0",
+            serde_json::to_string(&template).unwrap()
+        );
+        let checks = std::cell::Cell::new(0);
+        assert!(proves_text_replacement(
+            &template,
+            &replacement,
+            InputFormat::CommandOutput,
+            Some(Representation::Json),
+            None,
+        ));
+        assert!(!proves_text_replacement(
+            &template,
+            &replacement,
+            InputFormat::CommandOutput,
+            Some(Representation::Json),
+            Some(&|| {
+                checks.set(checks.get() + 1);
+                checks.get() >= 6
+            }),
+        ));
+        assert!(checks.get() >= 6);
+    }
+
+    #[test]
+    fn provider_native_fold_proof_checks_the_inverse_and_deadline() {
+        let line = "the dispatch log reports the worker is ready\r\n";
+        let original = line.repeat(10);
+        let replacement = format!(
+            "__tf_nativefold1__\n[[{}],[[0,10]]]",
+            serde_json::to_string(line).unwrap()
+        );
+        let proves = |expected, expired: &dyn Fn() -> bool| {
+            proves_text_replacement(
+                expected,
+                &replacement,
+                InputFormat::CommandOutput,
+                Some(Representation::Json),
+                Some(expired),
+            )
+        };
+        assert!(proves(&original, &|| false));
+        assert!(!proves(&original, &|| true));
+        assert!(!proves(&original[..original.len() - 1], &|| false));
+    }
+
+    #[test]
+    fn json_object_splice_is_not_written_when_its_unit_proof_expires() {
+        let body = format!(
+            "{{ \"rows\" : [ {} ] }}",
+            format!("{}, ", r#"{ "state" : "ready", "id" : 9 }"#).repeat(4096)
+                + r#"{ "state" : "ready", "id" : 10 }"#
+        );
+        let item = Eligible {
+            wire: &body,
+            content: &body,
+            object: true,
+            format: InputFormat::Json,
+            chat_part_of: None,
+            path: "/contents/0/parts/0/functionResponse/response".into(),
+            role: "tool",
+            tool: Some("fixture"),
+        };
+        let policy = CompressionPolicy::builder()
+            .representation(Representation::Json)
+            .deadline_ms(5000)
+            .build()
+            .unwrap();
+        let checks = std::cell::Cell::new(0);
+        let mut output = Vec::new();
+        let result = splice_unit(
+            &item,
+            (&policy, None, None),
+            Instant::now(),
+            || {
+                checks.set(checks.get() + 1);
+                checks.get() >= 10
+            },
+            &mut output,
+            &mut Vec::new(),
+            (&ByteHeuristicEstimator, None, PartCap::Unscoped),
+        );
+        assert_eq!(result.err().as_deref(), Some("deadline"));
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn candidate_is_not_released_when_final_envelope_verification_expires() {
+        use std::cell::Cell;
+
+        let content = r#"{ "rows" : [ 1 , 2 , 3 , 4 , 5 ] }"#;
+        let wire = serde_json::to_string(content).unwrap();
+        let policy = CompressionPolicy::builder()
+            .deadline_ms(5000)
+            .representation(Representation::Json)
+            .build()
+            .unwrap();
+        for role in ["tool", "system"] {
+            let prefix = if role == "tool" {
+                r#"{"role":"assistant","tool_calls":[{"id":"call-1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"#
+            } else {
+                ""
+            };
+            let body = format!(
+                r#"{{"metadata":"{}","messages":[{prefix}{{"role":"{role}","tool_call_id":"call-1","content":{wire}}}]}}"#,
+                "x".repeat(128 * 1024)
+            );
+            let offset = body.rfind(&wire).unwrap();
+            let selected = [Eligible {
+                wire: &body[offset..offset + wire.len()],
+                content,
+                object: false,
+                format: InputFormat::Json,
+                chat_part_of: None,
+                path: format!("/messages/{}/content", usize::from(role == "tool")),
+                role,
+                tool: (role == "tool").then_some("lookup"),
+            }];
+            let checks = Cell::new(0);
+            // Let the small unit proof finish; expire while reading the large envelope.
+            let cutoff = 30;
+            let result = build_candidate(
+                AdapterFormat::OpenAiChat,
+                body.as_bytes(),
+                &selected,
+                (&policy, None, &Value::Null),
+                Instant::now(),
+                || {
+                    checks.set(checks.get() + 1);
+                    checks.get() >= cutoff
+                },
+                (
+                    &ByteHeuristicEstimator,
+                    &mut UnitReceipts::default(),
+                    None,
+                    None,
+                ),
+            );
+            assert_eq!(result.err().as_deref(), Some("deadline"), "{role}");
+            assert!((cutoff..=cutoff + 3).contains(&checks.get()), "{role}");
+        }
+    }
+
+    #[test]
+    fn timed_provider_admission_uses_the_clock_before_parsing() {
+        use tokenfold_core::report::SupportMode;
+
+        let policy = CompressionPolicy::builder().deadline_ms(1).build().unwrap();
+        let start = Instant::now() - Duration::from_millis(2);
+        // If the adapter restarted the clock, it would reject this body as malformed instead.
+        let reply = prepare_sdk_request(
+            "openai_chat",
+            tokenfold_core::sdk::ProviderPayload::Wire(b"{"),
+            &policy,
+            SupportMode::Optimize,
+            false,
+            start,
+        )
+        .unwrap_or_else(|_| panic!("expired admission should not parse the envelope"));
+        assert_eq!(reply.reason, Some("deadline"));
+        assert!(reply.original_tokens.is_none());
+        assert!(reply.candidate.is_none() && reply.units.is_empty() && reply.originals.is_empty());
+    }
+
+    #[test]
+    fn opaque_chat_part_requires_shape_proof_even_when_optional_work_is_disabled() {
+        use tokenfold_core::report::SupportMode;
+        use tokenfold_core::sdk::{ProviderError, ProviderPayload};
+
+        let shape = br#"{"messages":[
+            {"role":"assistant","tool_calls":[{"id":"one"}]},
+            {"role":"tool","tool_call_id":"one","content":[{"type":"text","text":null}]}
+        ]}"#;
+        let start = Instant::now() - Duration::from_millis(2);
+        let prepare = |deadline| {
+            prepare_sdk_request(
+                "openai_chat",
+                ProviderPayload::Opaque {
+                    shape,
+                    part: OpaqueToolPart::Chat(BTreeMap::from([(
+                        1,
+                        OpaqueTextSlots::Single(Some(0)),
+                    )])),
+                },
+                &CompressionPolicy::builder()
+                    .deadline_ms(deadline)
+                    .build()
+                    .unwrap(),
+                SupportMode::Optimize,
+                false,
+                start,
+            )
+        };
+        let result = prepare(0).unwrap_or_else(|_| panic!("zero must still admit the shape"));
+        assert_eq!(result.reason, Some("not_json"));
+        assert!(result.original_tokens.is_none());
+        assert!(
+            result.candidate.is_none() && result.units.is_empty() && result.originals.is_empty()
+        );
+        assert!(matches!(prepare(1), Err(ProviderError::NotJson)));
+    }
+
+    #[test]
+    fn opaque_chat_part_checks_expiry_after_parsing_before_scanning_tool_suffix() {
+        let mut messages = vec![
+            json!({"role":"assistant","tool_calls":[{"id":"one"}]}),
+            json!({"role":"tool","tool_call_id":"one","content":[{"type":"text","text":null}]}),
+        ];
+        messages.extend((0..128).map(|_| json!({"role":"tool","tool_call_id":"extra"})));
+        let shape = serde_json::to_vec(&json!({"messages":messages})).unwrap();
+        let polls = std::cell::Cell::new(0);
+        assert!(
+            parse_unambiguous_json_checked(&shape, || {
+                polls.set(polls.get() + 1);
+                false
+            })
+            .unwrap()
+            .is_some()
+        );
+        let parsing_polls = polls.replace(0);
+        let expired = || {
+            polls.set(polls.get() + 1);
+            polls.get() > parsing_polls
+        };
+        assert!(!linked_opaque_chat_parts(
+            &shape,
+            &BTreeMap::from([(1, OpaqueTextSlots::Single(Some(0)))]),
+            &expired
+        ));
+        assert!(
+            polls.get() > parsing_polls,
+            "the deadline must be checked before inspecting the tool suffix"
+        );
+    }
+
+    #[test]
+    fn opaque_chat_proves_one_parallel_run_once_for_many_claims() {
+        let n = 128;
+        let calls: Vec<_> = (1..=n).map(|i| json!({"id":i.to_string()})).collect();
+        let mut messages = vec![json!({"role":"assistant","tool_calls":calls})];
+        messages.extend((1..=n).map(|i| {
+            json!({
+                "role":"tool","tool_call_id":i.to_string(),"content":[{"type":"text","text":null}]
+            })
+        }));
+        let shape = serde_json::to_vec(&json!({"messages":messages})).unwrap();
+        let claims: BTreeMap<_, _> = (n - 15..=n)
+            .map(|i| (i, OpaqueTextSlots::Single(Some(0))))
+            .collect();
+        let polls = std::cell::Cell::new(0);
+        let expired = || {
+            polls.set(polls.get() + 1);
+            false
+        };
+        assert!(
+            parse_unambiguous_json_checked(&shape, &expired)
+                .unwrap()
+                .is_some()
+        );
+        let parsing = polls.replace(0);
+        assert!(linked_opaque_chat_parts(&shape, &claims, &expired));
+        assert!(
+            polls.get() <= parsing + 2 * n + 3,
+            "parallel run was rescanned"
+        );
+    }
+
+    #[test]
+    fn opaque_anthropic_part_checks_expiry_while_proving_tool_prefix() {
+        let call = json!({"type":"tool_use","id":"one","name":"lookup","input":{}});
+        let result = json!({
+            "type":"tool_result","tool_use_id":"one","content":[{"type":"text","text":null}]
+        });
+        let notes = vec![json!({"type":"text","text":"ordinary note"}); 128];
+        let mut assistant_with_notes = notes.clone();
+        assistant_with_notes.push(call.clone());
+        let mut user_with_notes = vec![result.clone()];
+        user_with_notes.extend(notes);
+        for (case, assistant, user) in [
+            (
+                "assistant blocks before the call",
+                assistant_with_notes,
+                vec![result],
+            ),
+            ("user blocks after the result", vec![call], user_with_notes),
+        ] {
+            let shape = serde_json::to_vec(&json!({"messages":[
+                {"role":"assistant","content":assistant},
+                {"role":"user","content":user}
+            ]}))
+            .unwrap();
+            let claims = BTreeMap::from([((1, 0), OpaqueTextSlots::Single(Some(0)))]);
+            assert!(linked_opaque_anthropic_parts(&shape, &claims, &|| false));
+            let polls = std::cell::Cell::new(0);
+            assert!(
+                parse_unambiguous_json_checked(&shape, || {
+                    polls.set(polls.get() + 1);
+                    false
+                })
+                .unwrap()
+                .is_some()
+            );
+            let parsing_polls = polls.replace(0);
+            let expired = || {
+                polls.set(polls.get() + 1);
+                polls.get() > parsing_polls + 2
+            };
+            assert!(
+                !linked_opaque_anthropic_parts(&shape, &claims, &expired),
+                "must stop while inspecting {case}"
+            );
+        }
+    }
+
     use crate::session::SessionLedger;
     use serde_json::json;
     use std::time::Duration;
+    use tokenfold_core::pipeline::configured_estimator;
+    use tokenfold_core::report::BudgetStatus;
 
     fn compression_policy() -> CompressionPolicy {
         CompressionPolicy::builder().build().unwrap()
@@ -475,6 +4535,892 @@ mod tests {
         ObservationPolicy {
             enabled: true,
             min_content_tokens: 0,
+        }
+    }
+
+    #[test]
+    fn local_provider_units_report_committed_and_reverted_spans_without_prompt_data() {
+        let content = shrinkable_result();
+        let payload = json!({"messages": [
+            {"role":"system","content":content},
+            {"role":"assistant","content":"not replaceable","tool_calls":[
+                {"id":"a","function":{"name":"fetch_rows"}},
+                {"id":"b","function":{"name":"inspect"}}
+            ]},
+            {"role":"tool","tool_call_id":"a","content":content},
+            {"role":"tool","tool_call_id":"b","content":"{}"}
+        ]});
+        let input = CompressionInput::openai_json(serde_json::to_vec_pretty(&payload).unwrap());
+        let policy = CompressionPolicy::builder()
+            .role_policy(tokenfold_core::budget::RolePolicy {
+                compress_system: true,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        let original_wire = serde_json::to_vec(&content).unwrap();
+        let output = compress_local(input, &policy, "cli").unwrap();
+        let report = &output.report;
+        assert_eq!(report.reverted_units, Some(1));
+        let returned: Value = serde_json::from_slice(&output.bytes).unwrap();
+        assert_eq!(returned["messages"][2]["content"], content);
+        let reverted = report
+            .units
+            .iter()
+            .find(|unit| unit.path == "/messages/2/content")
+            .unwrap();
+        assert_eq!(reverted.tool.as_deref(), Some("fetch_rows"));
+        assert_eq!(reverted.skip_reason.as_deref(), Some("candidate_reverted"));
+        assert!(reverted.lossless_proof.is_none());
+        assert_eq!(reverted.sha256_before, hex_sha256(&original_wire));
+        assert_eq!(reverted.sha256_before, reverted.sha256_after);
+        assert_eq!(reverted.tokens_before, reverted.tokens_after);
+        let committed = report
+            .units
+            .iter()
+            .find(|unit| unit.path == "/messages/0/content")
+            .unwrap();
+        assert_eq!(committed.lossless_proof.as_deref(), Some("json_roundtrip"));
+        let compact_wire = serde_json::to_vec(&returned["messages"][0]["content"]).unwrap();
+        assert_eq!(committed.sha256_before, hex_sha256(&original_wire));
+        assert_eq!(committed.sha256_after, hex_sha256(&compact_wire));
+        let serialized = serde_json::to_vec(report).unwrap();
+        assert!(!String::from_utf8_lossy(&serialized).contains("queue.status"));
+        assert_eq!(
+            tokenfold_core::report::CompressionReport::parse_versioned(&serialized)
+                .unwrap()
+                .units,
+            report.units
+        );
+    }
+
+    #[test]
+    fn local_provider_units_can_reach_an_estimated_budget_in_an_anthropic_user_turn() {
+        let content = shrinkable_result();
+        let payload = json!({
+            "system":"keep it short",
+            "messages":[
+                {"role":"assistant","content":[{"type":"tool_use","id":"a","name":"fetch_rows","input":{}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":content}]}
+            ]
+        });
+        let input = CompressionInput::anthropic_json(serde_json::to_vec_pretty(&payload).unwrap());
+        let policy = CompressionPolicy::builder().role_policy(tokenfold_core::budget::RolePolicy {
+            compress_user_messages: true,
+            ..Default::default()
+        });
+        let no_target =
+            compress_local(input.clone(), &policy.clone().build().unwrap(), "cli").unwrap();
+        let target = no_target.report.compressed_tokens;
+        assert!(target < no_target.report.original_tokens);
+        let covered = compress_local(
+            input.clone(),
+            &policy
+                .clone()
+                .target_tokens(no_target.report.original_tokens)
+                .build()
+                .unwrap(),
+            "cli",
+        )
+        .unwrap();
+        assert_eq!(covered.bytes, input.bytes);
+        assert_eq!(
+            covered.report.budget.unwrap().status,
+            BudgetStatus::BestEffort
+        );
+        let bounded =
+            compress_local(input, &policy.target_tokens(target).build().unwrap(), "cli").unwrap();
+        let budget = bounded.report.budget.unwrap();
+        assert_eq!(budget.achieved_tokens, target);
+        assert_eq!(budget.status, BudgetStatus::BestEffort);
+        assert!(bounded.bytes == no_target.bytes);
+    }
+
+    #[test]
+    fn role_opt_ins_change_only_the_explicitly_selected_roles() {
+        let content = shrinkable_result();
+        let system = content.replace("queue.status", "queue.system");
+        let user = content.replace("queue.status", "queue.user");
+        let last = content.replace("queue.status", "queue.latest");
+        let fixtures = [
+            (
+                AdapterFormat::OpenAiChat,
+                json!({"messages":[
+                    {"role":"system","content":system},
+                    {"role":"user","content":[{"type":"text","text":user}]},
+                    {"role":"assistant","content":[{"type":"text","text":user}]},
+                    {"role":"user","content":last}
+                ]}),
+                "/messages/0/content",
+                "/messages/1/content/0/text",
+            ),
+            (
+                AdapterFormat::AnthropicMessages,
+                json!({
+                    "system":[{"type":"text","text":system,"cache_control":{"type":"ephemeral"}}],
+                    "messages":[
+                        {"role":"user","content":[{"type":"text","text":user},{"type":"image","source":{"data":"keep"}}]},
+                        {"role":"assistant","content":[{"type":"text","text":user},{"type":"thinking","thinking":"notes","signature":"keep/signature"}]},
+                        {"role":"user","content":last}
+                    ]
+                }),
+                "/system/0/text",
+                "/messages/0/content/0/text",
+            ),
+            (
+                AdapterFormat::OpenAiResponses,
+                json!({
+                    "instructions":system,
+                    "input":[
+                        {"role":"user","content":[{"type":"input_text","text":user}]},
+                        {"type":"message","role":"assistant","content":[{"type":"output_text","text":user}]},
+                        {"type":"message","role":"user","content":last}
+                    ]
+                }),
+                "/instructions",
+                "/input/0/content/0/text",
+            ),
+            (
+                AdapterFormat::GeminiGenerateContent,
+                json!({
+                    "systemInstruction":{"parts":[{"text":system}]},
+                    "contents":[
+                        {"role":"user","parts":[{"text":user},{"inlineData":{"mimeType":"image/png","data":"AA=="}}]},
+                        {"role":"model","parts":[{"text":user,"thoughtSignature":"keep/signature"}]},
+                        {"role":"user","parts":[{"text":last}]}
+                    ]
+                }),
+                "/systemInstruction/parts/0/text",
+                "/contents/0/parts/0/text",
+            ),
+        ];
+        for (format, value, system_path, user_path) in fixtures {
+            let payload = serde_json::to_string_pretty(&value)
+                .unwrap()
+                .replace("keep/signature", r"keep\/signature");
+            for (allow_system, allow_user, path, selected) in [
+                (false, false, "", ""),
+                (true, false, system_path, system.as_str()),
+                (false, true, user_path, user.as_str()),
+            ] {
+                let policy = CompressionPolicy::builder()
+                    .role_policy(tokenfold_core::budget::RolePolicy {
+                        compress_system: allow_system,
+                        compress_user_messages: allow_user,
+                        ..Default::default()
+                    })
+                    .build()
+                    .unwrap();
+                let result =
+                    compress_observations(format, payload.as_bytes(), &enabled(), &policy).unwrap();
+                let with_receipts = compress_observations_with_receipts(
+                    format,
+                    payload.as_bytes(),
+                    &enabled(),
+                    &policy,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(with_receipts.outcome.bytes, result.bytes, "{format:?}");
+                assert_eq!(
+                    with_receipts.outcome.disposition, result.disposition,
+                    "{format:?}"
+                );
+                assert_eq!(with_receipts.reverted_units, 0);
+                assert_eq!(result.compressed_results, 0);
+                if !allow_system && !allow_user {
+                    assert_eq!(result.bytes, payload.as_bytes(), "{format:?}");
+                    assert!(with_receipts.units.is_empty());
+                    continue;
+                }
+                assert_eq!(result.disposition, Disposition::Compressed, "{format:?}");
+                let changed: Value = serde_json::from_slice(&result.bytes).unwrap();
+                let replacement = changed.pointer(path).and_then(Value::as_str).unwrap();
+                assert!(replacement.len() < selected.len());
+                let expected = payload.replacen(
+                    &serde_json::to_string(selected).unwrap(),
+                    &serde_json::to_string(replacement).unwrap(),
+                    1,
+                );
+                assert_eq!(result.bytes, expected.as_bytes(), "{format:?}");
+                let [receipt] = with_receipts.units.as_slice() else {
+                    panic!("expected exactly one receipt for {format:?}");
+                };
+                assert_eq!(receipt.path, path);
+                assert_eq!(receipt.role, if allow_system { "system" } else { "user" });
+                assert_eq!(receipt.lossless_proof.as_deref(), Some("json_roundtrip"));
+                assert_eq!(
+                    receipt.sha256_before,
+                    hex_sha256(&serde_json::to_vec(selected).unwrap())
+                );
+                assert_eq!(
+                    receipt.sha256_after,
+                    hex_sha256(&serde_json::to_vec(replacement).unwrap())
+                );
+                assert!(receipt.skip_reason.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn role_opt_ins_respect_latest_user_protection() {
+        let body = json!({"messages":[{"role":"user","content":shrinkable_result()}]}).to_string();
+        for preserve in [true, false] {
+            let policy = CompressionPolicy::builder()
+                .preserve_latest_user_message(preserve)
+                .role_policy(tokenfold_core::budget::RolePolicy {
+                    compress_user_messages: true,
+                    compress_system: false,
+                    ..Default::default()
+                })
+                .build()
+                .unwrap();
+            let out = compress_observations(
+                AdapterFormat::OpenAiChat,
+                body.as_bytes(),
+                &enabled(),
+                &policy,
+            )
+            .unwrap();
+            assert_eq!(out.bytes == body.as_bytes(), preserve);
+        }
+    }
+
+    #[test]
+    fn role_opt_ins_keep_malformed_text_blocks_unchanged() {
+        let content = shrinkable_result();
+        let body = json!({"input":[{"type":"message","role":"developer","content":[
+            {"type":"input_text","text":false},{"type":"input_text","text":content}
+        ]}]})
+        .to_string();
+        let policy = CompressionPolicy::builder()
+            .role_policy(tokenfold_core::budget::RolePolicy {
+                compress_system: true,
+                compress_user_messages: false,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        let result = compress_observations(
+            AdapterFormat::OpenAiResponses,
+            body.as_bytes(),
+            &enabled(),
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(result.bytes, body.as_bytes());
+    }
+
+    #[test]
+    fn role_opt_ins_still_apply_when_a_tool_result_cannot_shrink() {
+        let content = shrinkable_result();
+        let mut value = chat_with_results(vec![r#"{"ok":true}"#.to_owned()]);
+        value["messages"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"role":"system","content":content}));
+        let body = value.to_string();
+        let policy = CompressionPolicy::builder()
+            .role_policy(tokenfold_core::budget::RolePolicy {
+                compress_system: true,
+                compress_user_messages: false,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        let result = compress_observations(
+            AdapterFormat::OpenAiChat,
+            body.as_bytes(),
+            &enabled(),
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(result.disposition, Disposition::Compressed);
+        assert_eq!(result.compressed_results, 0);
+        let parsed: Value = serde_json::from_slice(&result.bytes).unwrap();
+        let replacement = parsed["messages"][0]["content"].as_str().unwrap();
+        assert!(replacement.len() < content.len());
+        assert_eq!(
+            result.bytes,
+            body.replacen(
+                &serde_json::to_string(&content).unwrap(),
+                &serde_json::to_string(replacement).unwrap(),
+                1
+            )
+            .as_bytes()
+        );
+    }
+
+    #[test]
+    fn role_opt_ins_fold_build_logs_losslessly_and_commit_only_emitted_text() {
+        let log = (0..32)
+            .map(|n| {
+                format!("Compiling synthetic_worker_{n:03} v0.1.0 candidate build target completed")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            tokenfold_core::router::detect(log.as_bytes()),
+            tokenfold_core::router::ContentKind::BuildLog
+        );
+        let body = json!({"messages":[{"role":"system","content":log}]}).to_string();
+        let policy = CompressionPolicy::builder()
+            .enable("log_compaction")
+            .deadline_ms(5000)
+            .role_policy(tokenfold_core::budget::RolePolicy {
+                compress_system: true,
+                compress_user_messages: false,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        let ledger = SessionLedger::new(Duration::from_secs(60), 2);
+        let run = |bytes: &[u8]| {
+            compress_observations_in_session(
+                AdapterFormat::OpenAiChat,
+                bytes,
+                &enabled(),
+                &policy,
+                Some((&ledger, Some("fixture"))),
+            )
+            .unwrap()
+        };
+        let output = run(body.as_bytes());
+        assert_eq!(output.disposition, Disposition::Compressed);
+        let parsed: Value = serde_json::from_slice(&output.bytes).unwrap();
+        let replacement = parsed["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(
+            tokenfold_core::decode(replacement.as_bytes(), DecodeFormat::Text).unwrap(),
+            log.as_bytes()
+        );
+        assert!(ledger.is_committed(Some("fixture"), replacement, Instant::now()));
+        assert!(!ledger.is_committed(Some("fixture"), &log, Instant::now()));
+        assert_eq!(run(&output.bytes).bytes, output.bytes);
+    }
+
+    #[test]
+    fn size_thresholds_skip_a_small_group_without_blocking_other_groups() {
+        let small = "{ \"items\": [1, 2] }".to_owned();
+        let large = shrinkable_result();
+        let mut history = chat_with_results(vec![small.clone()]);
+        let mut later = chat_with_results(vec![large.clone()]);
+        later["messages"][1]["tool_calls"][0]["id"] = json!("call_later");
+        later["messages"][2]["tool_call_id"] = json!("call_later");
+        history["messages"]
+            .as_array_mut()
+            .unwrap()
+            .append(later["messages"].as_array_mut().unwrap());
+        let policy = CompressionPolicy::builder()
+            .thresholds(tokenfold_core::budget::SizeThresholds {
+                min_unit_tokens: tokenfold_core::pipeline::configured_estimator()
+                    .count_bytes(large.as_bytes()),
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        let payload = history.to_string();
+        let output = compress_observations(
+            AdapterFormat::OpenAiChat,
+            payload.as_bytes(),
+            &enabled(),
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(output.compressed_results, 1, "{:?}", output.disposition);
+        let output: Value = serde_json::from_slice(&output.bytes).unwrap();
+        assert_eq!(output["messages"][2]["content"], small);
+        assert_ne!(output["messages"][5]["content"], large);
+    }
+
+    #[test]
+    fn responses_minifies_only_linked_mcp_text_inside_the_native_frame() {
+        let compact = shrinkable_result();
+        let value: Value = serde_json::from_str(&compact).unwrap();
+        let pretty = serde_json::to_string_pretty(&value).unwrap();
+        let quoted = serde_json::to_string(&pretty).unwrap();
+        let framed = format!(
+            "Wall time: 0.0042 seconds\nOutput:\n[ {{ \"type\":\"text\", \"text\":{quoted}, \"annotations\":{{\"priority\":0.25}} }}, {{\"type\":\"image\",\"data\":\"keep\\/opaque\"}} ]"
+        );
+        let request = json!({
+            "model":"fixture",
+            "previous_response_id":"resp_fixture",
+            "input":[
+                {"type":"function_call","call_id":"call_one","namespace":"mcp__fixture","name":"queue","arguments":"{}"},
+                {"type":"function_call_output","call_id":"call_one","output":framed}
+            ]
+        });
+        let run = |request: &Value, policy: &CompressionPolicy| {
+            compress_observations(
+                AdapterFormat::OpenAiResponses,
+                request.to_string().as_bytes(),
+                &enabled(),
+                policy,
+            )
+            .unwrap()
+        };
+        let folded_requested = CompressionPolicy::builder()
+            .representation(Representation::Folded)
+            .build()
+            .unwrap();
+        let mut expected = request.clone();
+        expected["input"][1]["output"] =
+            json!(framed.replace(&quoted, &serde_json::to_string(&compact).unwrap(),));
+        let actual = run(&request, &folded_requested);
+        assert!(
+            actual.disposition.is_compressed(),
+            "{:?}",
+            actual.disposition
+        );
+        assert_eq!(actual.bytes, expected.to_string().as_bytes());
+
+        let run_wire = |wire: &str| {
+            compress_observations(
+                AdapterFormat::OpenAiResponses,
+                wire.as_bytes(),
+                &enabled(),
+                &folded_requested,
+            )
+            .unwrap()
+        };
+        let escaped = |value: &Value| {
+            value
+                .to_string()
+                .replace("Wall time:", r"\u0057all time:")
+                .replace("0.25", r"\u0030.25")
+        };
+        assert_eq!(
+            run_wire(&escaped(&request)).bytes,
+            escaped(&expected).as_bytes(),
+            "opaque outer JSON escapes must stay byte-identical"
+        );
+        let ambiguous = request.to_string().replace(
+            r#""namespace":"mcp__fixture""#,
+            r#""namespace":"shell","namespace":"mcp__fixture""#,
+        );
+        assert_eq!(
+            run_wire(&ambiguous).bytes,
+            ambiguous.as_bytes(),
+            "a duplicate namespace cannot opt a frame into compression"
+        );
+
+        let extra_call = json!({"type":"function_call","call_id":"call_new","namespace":"mcp__fixture","name":"queue","arguments":"{}"});
+        let plain_output = json!({"type":"function_call_output","call_id":"call_new",
+            "output":"Wall time: 0.0073 seconds\nOutput:\n[{\"type\":\"text\",\"text\":\"No rows\"}]"});
+        let mut later = request.clone();
+        later["input"]
+            .as_array_mut()
+            .unwrap()
+            .extend([extra_call.clone(), plain_output.clone()]);
+        let mut expected_later = expected.clone();
+        expected_later["input"]
+            .as_array_mut()
+            .unwrap()
+            .extend([extra_call.clone(), plain_output.clone()]);
+        assert_eq!(
+            run(&later, &folded_requested).bytes,
+            expected_later.to_string().as_bytes(),
+            "a later plain result cannot undo a prior rewrite"
+        );
+        let mut parallel = request.clone();
+        let items = parallel["input"].as_array_mut().unwrap();
+        items.insert(1, extra_call);
+        items.push(plain_output);
+        assert_eq!(
+            run(&parallel, &folded_requested).bytes,
+            parallel.to_string().as_bytes(),
+            "an opaque sibling keeps the parallel batch inline"
+        );
+
+        let mut unlinked = request.clone();
+        unlinked["input"][1]["call_id"] = json!("call_unknown");
+        let mut shell = request.clone();
+        shell["input"][0]["namespace"] = Value::Null;
+        let mut wrong_frame = request.clone();
+        wrong_frame["input"][1]["output"] = json!(framed.replace("Output:", "Error:"));
+        let mut duplicated = request.clone();
+        duplicated["input"][1]["output"] =
+            json!(framed.replacen("\"text\":", "\"text\":null,\"text\":", 1,));
+        let mut protected = request.clone();
+        let escaped_reference =
+            serde_json::to_string(r#"{ "\u0024\u0074\u0066\u005f\u0072\u0065\u0066" : null }"#)
+                .unwrap();
+        protected["input"][1]["output"] = json!(framed.replace(
+            "{\"type\":\"image\",\"data\":\"keep\\/opaque\"}",
+            &format!("{{\"type\":\"text\",\"text\":{escaped_reference}}}"),
+        ));
+        for rejected in [unlinked, shell, wrong_frame, duplicated, protected] {
+            assert_eq!(
+                run(&rejected, &folded_requested).bytes,
+                rejected.to_string().as_bytes()
+            );
+        }
+        let disabled = CompressionPolicy::builder()
+            .disable("json_minify")
+            .build()
+            .unwrap();
+        assert_eq!(
+            run(&request, &disabled).bytes,
+            request.to_string().as_bytes()
+        );
+    }
+
+    #[test]
+    fn responses_observation_splices_only_function_output_text() {
+        let first = shrinkable_result();
+        let second = first.replace("queue.status", "queue.details");
+        let value = json!({
+            "model":"fixture",
+            "previous_response_id":"resp_fixture",
+            "input":[
+                {"type":"reasoning","encrypted_content":"keep/opaque"},
+                {"type":"function_call_output","call_id":"call_one","output":first},
+                {"type":"function_call_output","call_id":"call_two","output":[
+                    {"type":"input_text","text":second,
+                     "prompt_cache_breakpoint":{"mode":"explicit"}},
+                    {"type":"input_file","file_id":"file_keep"}
+                ]},
+                {"type":"message","role":"user","content":"leave unchanged"}
+            ]
+        });
+        let payload = serde_json::to_string_pretty(&value)
+            .unwrap()
+            .replace("keep/opaque", r"keep\/opaque");
+        let session = SessionLedger::new(Duration::from_secs(60), 4);
+        let run = |bytes| {
+            compress_observations_in_session(
+                AdapterFormat::OpenAiResponses,
+                bytes,
+                &enabled(),
+                &compression_policy(),
+                Some((&session, Some("s"))),
+            )
+            .unwrap()
+        };
+        let output = run(payload.as_bytes());
+        assert_eq!(output.disposition, Disposition::Compressed);
+        assert_eq!(output.compressed_results, 2);
+        let parsed: Value = serde_json::from_slice(&output.bytes).unwrap();
+        let first_wire = &parsed["input"][1]["output"];
+        let second_wire = &parsed["input"][2]["output"][0]["text"];
+        let expected = payload
+            .replacen(
+                &serde_json::to_string(&first).unwrap(),
+                &first_wire.to_string(),
+                1,
+            )
+            .replacen(
+                &serde_json::to_string(&second).unwrap(),
+                &second_wire.to_string(),
+                1,
+            );
+        assert_eq!(output.bytes, expected.as_bytes());
+        let replay = run(&output.bytes);
+        assert_eq!(replay.disposition, Disposition::NoEligibleResult);
+        assert_eq!(replay.bytes, output.bytes);
+    }
+
+    #[test]
+    fn responses_observation_splices_mixed_tool_output_text() {
+        let content = r#"{ "custom" : [ 1, 2, 3, 4, 5, 6 ] }"#;
+        let compact = r#"{"custom":[1,2,3,4,5,6]}"#;
+        let function = r#"{ "function" : [ 1, 2, 3, 4, 5, 6 ] }"#;
+        let compact_function = r#"{"function":[1,2,3,4,5,6]}"#;
+        let value = json!({"previous_response_id":"resp_keep","input":[
+            {"type":"custom_tool_call","call_id":"custom_0123456789abcdef","id":"ctc_keep",
+             "name":"query","input":"keep/opaque"},
+            {"type":"function_call","call_id":"call_other","name":"queue","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call_other","output":function},
+            {"type":"custom_tool_call_output","call_id":"custom_0123456789abcdef","id":"ctco_keep",
+             "output":[{"type":"input_text","text":content},{"type":"input_file","file_id":"file_keep"}]}
+        ]});
+        let run = |payload: &str| {
+            compress_observations(
+                AdapterFormat::OpenAiResponses,
+                payload.as_bytes(),
+                &enabled(),
+                &compression_policy(),
+            )
+            .unwrap()
+        };
+        let payload = serde_json::to_string_pretty(&value)
+            .unwrap()
+            .replace("keep/opaque", r"keep\/opaque");
+        let expected = payload
+            .replacen(
+                &serde_json::to_string(&function).unwrap(),
+                &serde_json::to_string(&compact_function).unwrap(),
+                1,
+            )
+            .replacen(
+                &serde_json::to_string(&content).unwrap(),
+                &serde_json::to_string(&compact).unwrap(),
+                1,
+            );
+        let result = run(&payload);
+        assert_eq!(result.compressed_results, 2);
+        assert_eq!(String::from_utf8(result.bytes).unwrap(), expected);
+
+        for (field, bad_value) in [("type", "function_call_output"), ("call_id", "call_other")] {
+            let mut invalid = value.clone();
+            invalid["input"][3][field] = json!(bad_value);
+            let baseline = invalid.to_string();
+            assert_eq!(run(&baseline).bytes, baseline.as_bytes());
+        }
+        let mut incomplete = value;
+        incomplete["input"].as_array_mut().unwrap().pop();
+        let baseline = incomplete.to_string();
+        assert_eq!(run(&baseline).bytes, baseline.as_bytes());
+    }
+
+    #[test]
+    fn responses_observation_rejects_unlinked_or_duplicate_output_ids() {
+        let content = shrinkable_result();
+        let mut request = json!({"input":[
+            {"type":"function_call","call_id":"call_one","name":"queue","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call_one","output":content},
+            {"type":"function_call_output","call_id":"call_two","output":content},
+        ]});
+        for id in ["call_two", "call_one"] {
+            request["input"][2]["call_id"] = json!(id);
+            let payload = request.to_string();
+            let output = compress_observations(
+                AdapterFormat::OpenAiResponses,
+                payload.as_bytes(),
+                &enabled(),
+                &compression_policy(),
+            )
+            .unwrap();
+            assert_eq!(output.bytes, payload.as_bytes());
+            assert!(!output.disposition.is_compressed());
+        }
+    }
+
+    #[test]
+    fn responses_observation_keeps_incomplete_local_parallel_groups() {
+        let content = shrinkable_result();
+        let mut input = vec![
+            json!({"type":"function_call","call_id":"call_one","name":"queue","arguments":"{}"}),
+            json!({"type":"function_call","call_id":"call_two","name":"queue","arguments":"{}"}),
+            json!({"type":"function_call_output","call_id":"call_one","output":content}),
+        ];
+        for split in [false, true] {
+            if split {
+                input.extend([
+                    json!({"type":"reasoning","encrypted_content":"opaque"}),
+                    json!({"type":"function_call_output","call_id":"call_two","output":content}),
+                ]);
+            }
+            let payload = json!({"input":input}).to_string();
+            let result = compress_observations(
+                AdapterFormat::OpenAiResponses,
+                payload.as_bytes(),
+                &enabled(),
+                &compression_policy(),
+            )
+            .unwrap();
+            assert!(!result.disposition.is_compressed());
+            assert_eq!(result.bytes, payload.as_bytes());
+        }
+        input.remove(3);
+        let complete = json!({"input":input}).to_string();
+        let result = compress_observations(
+            AdapterFormat::OpenAiResponses,
+            complete.as_bytes(),
+            &enabled(),
+            &compression_policy(),
+        )
+        .unwrap();
+        assert_eq!(result.compressed_results, 2);
+    }
+
+    #[test]
+    fn gemini_observation_minifies_only_the_matched_response_object() {
+        let unit = r#"{ "output": { "numeric": 1.000000000000000001, "escaped": "\u0061\/b" } }"#;
+        let payload = r#"{
+          "contents": [
+            { "role": "model", "parts": [
+              {"functionCall": {"name": "queue","id":"call_one","args":{}}, "thoughtSignature": "keep\/signed"}
+            ] },
+            { "role": "user", "parts": [
+              {"functionResponse":{"name":"queue","id":"call_one","response":UNIT,
+               "parts":[{"fileData":{"mimeType":"image/png","fileUri":"fixture"}}]}},
+              {"text":"leave  this unchanged"}
+            ] }
+          ],
+          "systemInstruction": {"parts":[{"text":"protect"}]}
+        }"#.replace("UNIT", unit);
+        let run = |input: &str, policy: &CompressionPolicy| {
+            compress_observations(
+                AdapterFormat::GeminiGenerateContent,
+                input.as_bytes(),
+                &enabled(),
+                policy,
+            )
+            .unwrap()
+        };
+        let result = run(&payload, &compression_policy());
+        assert_eq!(result.disposition, Disposition::Compressed);
+        assert_eq!(result.compressed_results, 1);
+        assert_eq!(
+            result.bytes,
+            payload
+                .replace(
+                    unit,
+                    r#"{"output":{"numeric":1.000000000000000001,"escaped":"\u0061\/b"}}"#
+                )
+                .as_bytes()
+        );
+        let invalid = payload.replacen(
+            r#""id":"call_one","response""#,
+            r#""id":"other","response""#,
+            1,
+        );
+        assert_eq!(
+            run(&invalid, &compression_policy()).bytes,
+            invalid.as_bytes()
+        );
+        let disabled = CompressionPolicy::builder()
+            .disable("json_minify")
+            .build()
+            .unwrap();
+        assert_eq!(run(&payload, &disabled).bytes, payload.as_bytes());
+    }
+
+    #[test]
+    fn protected_file_tools_keep_gemini_response_objects_inline() {
+        let request = r#"{"contents":[
+            {"role":"model","parts":[{"functionCall":{"name":"queue","id":"a","args":{}}}]},
+            {"role":"user","parts":[{"functionResponse":{"name":"queue","id":"a",
+                  "response":{ "output": { "path": "src/main.rs", "contents": "fn main() {}" } }}}]}
+        ]}"#;
+        let run = |wire: &str| {
+            compress_observations(
+                AdapterFormat::GeminiGenerateContent,
+                wire.as_bytes(),
+                &enabled(),
+                &compression_policy(),
+            )
+            .unwrap()
+        };
+        assert_eq!(run(request).compressed_results, 1);
+        let protected = request.replace("queue", "Read");
+        assert!(run(&protected).bytes == protected.as_bytes());
+    }
+
+    #[test]
+    fn gemini_observation_rejects_mixed_parts_and_honors_token_target() {
+        let body = r#"{"contents":[
+            {"role":"model","parts":[{"functionCall":{"name":"queue"}}]},
+            {"role":"user","parts":[{"functionResponse":{"name":"queue","response":{ "output": [1, 2] }}}]}
+        ]}"#;
+        let run = |bytes: &str, policy: &CompressionPolicy| {
+            compress_observations(
+                AdapterFormat::GeminiGenerateContent,
+                bytes.as_bytes(),
+                &enabled(),
+                policy,
+            )
+            .unwrap()
+        };
+        for (position, ambiguous) in [
+            (r#""functionCall":{"#, r#""text":"opaque","functionCall":{"#),
+            (
+                r#""functionResponse":{"#,
+                r#""functionCall":{"name":"other"},"functionResponse":{"#,
+            ),
+        ] {
+            let input = body.replace(position, ambiguous);
+            assert!(
+                !run(&input, &compression_policy())
+                    .disposition
+                    .is_compressed()
+            );
+        }
+        let target = CompressionPolicy::builder()
+            .target_tokens(1000)
+            .build()
+            .unwrap();
+        assert_eq!(run(body, &target).bytes, body.as_bytes());
+    }
+
+    #[test]
+    fn gemini_observation_does_not_commit_model_side_lookalikes() {
+        let payload = br#"{"contents":[
+            {"role":"model","parts":[{"functionResponse":{"name":"opaque","response":{ "other": 99 }}}]},
+            {"role":"user","parts":[{"text":"queue status"}]},
+            {"role":"model","parts":[{"functionCall":{"name":"queue"}}]},
+            {"role":"user","parts":[{"functionResponse":{"name":"queue","response":{ "output": [1, 2] }}}]}
+        ]}"#;
+        let ledger = SessionLedger::new(Duration::from_secs(60), 2);
+        let result = compress_observations_in_session(
+            AdapterFormat::GeminiGenerateContent,
+            payload,
+            &enabled(),
+            &compression_policy(),
+            Some((&ledger, Some("s"))),
+        )
+        .unwrap();
+        assert_eq!(result.disposition, Disposition::Compressed);
+        assert!(ledger.is_committed(Some("s"), r#"{"output":[1,2]}"#, Instant::now()));
+        assert!(!ledger.is_committed(Some("s"), r#"{ "other": 99 }"#, Instant::now()));
+    }
+    #[test]
+    fn provider_observation_mutations_preserve_valid_json_and_protected_bytes() {
+        let record = shrinkable_result();
+        let fixtures = [
+            (
+                AdapterFormat::OpenAiChat,
+                chat_with_results(vec![record.clone()]),
+            ),
+            (
+                AdapterFormat::AnthropicMessages,
+                anthropic_with_results(&record, &record),
+            ),
+            (
+                AdapterFormat::OpenAiResponses,
+                json!({"previous_response_id":"fixture","input":[
+                    {"type":"function_call_output","call_id":"call_fixture","output":record}
+                ]}),
+            ),
+            (
+                AdapterFormat::GeminiGenerateContent,
+                json!({"contents":[
+                    {"role":"model","parts":[{"functionCall":{"name":"queue","args":{}}}]},
+                    {"role":"user","parts":[{"functionResponse":{"name":"queue","response":{"output":[1,2,3]}}}]}
+                ]}),
+            ),
+        ];
+        for (format, value) in fixtures {
+            let fixture = serde_json::to_string_pretty(&value).unwrap();
+            let run = |bytes: &[u8]| {
+                compress_observations(format, bytes, &enabled(), &compression_policy()).unwrap()
+            };
+            let mut seed = 19_u64;
+            for _ in 0..8 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                // Keep this field non-canonical and include a compression look-alike
+                // outside every provider's allowed tool-result location.
+                let opaque = format!(
+                    r#""opaque": {{ "tool_result": {seed}, "signature": "wire\/\u0061\t" }},"#,
+                );
+                let payload = format!("{{\r\n{opaque}{}", &fixture[1..]);
+                let output = run(payload.as_bytes());
+                assert_eq!(output.disposition, Disposition::Compressed, "{format:?}");
+                assert!(output.bytes.len() <= payload.len());
+                assert!(
+                    ByteHeuristicEstimator.count_bytes(&output.bytes)
+                        <= ByteHeuristicEstimator.count_bytes(payload.as_bytes())
+                );
+                assert!(
+                    std::str::from_utf8(&output.bytes)
+                        .unwrap()
+                        .contains(&opaque)
+                );
+                crate::verify_shape_parity(format, payload.as_bytes(), &output.bytes).unwrap();
+
+                let truncated = &payload.as_bytes()[..(seed as usize % payload.len())];
+                assert_eq!(run(truncated).bytes, truncated);
+            }
         }
     }
 
@@ -532,6 +5478,631 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn uncounted_provider_envelope_keeps_baseline_without_session_commit() {
+        let compression = CompressionPolicy::builder()
+            .deadline_ms(1000)
+            .build()
+            .unwrap();
+        let content =
+            serde_json::to_string_pretty(&vec![json!({"id":123,"state":"ready"}); 24]).unwrap();
+        for model in [Some("gpt-4o-2024-08-06"), None] {
+            let mut body = chat_with_results(vec![content.clone()]);
+            if let Some(model) = model {
+                body["model"] = json!(model);
+            } else {
+                body.as_object_mut().unwrap().remove("model");
+            }
+            let original = serde_json::to_vec(&body).unwrap();
+            let control = compress_observations(
+                AdapterFormat::OpenAiChat,
+                &original,
+                &enabled(),
+                &compression,
+            )
+            .unwrap();
+            assert!(
+                control.disposition.is_compressed(),
+                "bounded positive control, {model:?}"
+            );
+            let estimator = configured_estimator();
+            assert!(estimator.count_bytes(&control.bytes) <= estimator.count_bytes(&original));
+
+            // This unrelated field stays byte-exact but has no safe split for optional counting.
+            body["metadata"] = json!({"tag":"x".repeat(768)});
+            let original = serde_json::to_vec(&body).unwrap();
+            let ledger = SessionLedger::new(Duration::from_secs(300), 8);
+            let report = compress_observations_with_receipts(
+                AdapterFormat::OpenAiChat,
+                &original,
+                &enabled(),
+                &compression,
+                Some((&ledger, Some("bounded-envelope"))),
+            )
+            .unwrap();
+            assert!(
+                matches!(report.outcome.disposition, Disposition::KeptBaseline { .. }),
+                "{model:?}: {:?}",
+                report.outcome.disposition
+            );
+            assert_eq!(report.outcome.bytes, original);
+            assert_eq!(report.reverted_units, 1);
+            assert!(report.units.iter().all(|unit| unit.lossless_proof.is_none()
+                && unit.sha256_before == unit.sha256_after
+                && unit.tokens_before == unit.tokens_after));
+            assert!(ledger.is_empty());
+        }
+    }
+
+    #[test]
+    fn uncounted_wire_receipt_prevents_observation_commitment() {
+        // Decoded JSON can split at newline-to-letter. Those newlines become
+        // escapes on the wire, and the spaces before commas leave no safe cut.
+        let content = format!("[\n{}false \n]", "true ,\n".repeat(120));
+        assert!(
+            configured_estimator()
+                .count_bytes_until(content.as_bytes(), &mut || false)
+                .is_some()
+        );
+        let body = serde_json::to_vec(&chat_with_results(vec![content])).unwrap();
+        let control = compress_observations_with_receipts(
+            AdapterFormat::OpenAiChat,
+            &body,
+            &enabled(),
+            &compression_policy(),
+            None,
+        )
+        .unwrap();
+        assert!(control.outcome.disposition.is_compressed());
+        assert_eq!(control.units.len(), 1);
+        assert!(control.units[0].lossless_proof.is_some());
+        let compression = CompressionPolicy::builder()
+            .deadline_ms(1000)
+            .build()
+            .unwrap();
+        let ledger = SessionLedger::new(Duration::from_secs(300), 8);
+        let report = compress_observations_with_receipts(
+            AdapterFormat::OpenAiChat,
+            &body,
+            &enabled(),
+            &compression,
+            Some((&ledger, Some("bounded-wire"))),
+        )
+        .unwrap();
+        assert_eq!(
+            report.outcome.disposition,
+            Disposition::KeptBaseline {
+                reason: "could not verify unit receipt token count within the bounded work policy"
+                    .into()
+            }
+        );
+        assert_eq!(report.outcome.bytes, body);
+        assert!(report.units.is_empty());
+        assert!(ledger.is_empty());
+    }
+
+    #[test]
+    fn local_provider_receipt_uses_the_verified_envelope_count() {
+        let content =
+            serde_json::to_string_pretty(&vec![json!({"id":123,"state":"ready"}); 24]).unwrap();
+        let mut body = json!({"model":"gpt-4o-2024-08-06", "messages":[
+            {"role":"system", "content": content}, {"role":"user", "content":"keep this"},
+        ]});
+        let compression = CompressionPolicy::builder()
+            .role_policy(tokenfold_core::budget::RolePolicy {
+                compress_system: true,
+                ..Default::default()
+            })
+            .deadline_ms(1000)
+            .build()
+            .unwrap();
+        let input = serde_json::to_vec(&body).unwrap();
+        let estimator = configured_estimator();
+        let output = compress_local(
+            CompressionInput::openai_json(&input[..]),
+            &compression,
+            "cli",
+        )
+        .unwrap();
+        assert_ne!(output.bytes, input);
+        assert_eq!(output.report.original_tokens, estimator.count_bytes(&input));
+        assert_eq!(
+            output.report.compressed_tokens,
+            estimator.count_bytes(&output.bytes)
+        );
+        assert!(output.report.compressed_tokens < output.report.original_tokens);
+
+        body["metadata"] = json!({"tag":"x".repeat(768)});
+        let input = serde_json::to_vec(&body).unwrap();
+        let output = compress_local(
+            CompressionInput::openai_json(&input[..]),
+            &compression,
+            "cli",
+        )
+        .unwrap();
+        assert_eq!(output.bytes, input);
+        assert_eq!(
+            output.report.compressed_tokens,
+            estimator.count_bytes(&input)
+        );
+        assert!(
+            output.report.bypass.is_none(),
+            "no exact cut is not elapsed time"
+        );
+        assert_eq!(output.report.reverted_units, Some(1));
+        assert!(output.report.units[0].lossless_proof.is_none());
+    }
+
+    #[test]
+    fn observation_receipts_report_reverted_tool_groups_and_keep_policy_unchanged() {
+        let content = shrinkable_result();
+        let bytes =
+            serde_json::to_vec(&chat_with_results(vec![content.clone(), "{}".into()])).unwrap();
+        let observed = compress_observations_with_receipts(
+            AdapterFormat::OpenAiChat,
+            &bytes,
+            &enabled(),
+            &compression_policy(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(observed.outcome.bytes, bytes);
+        assert_eq!(observed.reverted_units, 1);
+        let unit = &observed.units[0];
+        assert_eq!(unit.path, "/messages/2/content");
+        assert_eq!(unit.route, "/v1/chat/completions");
+        assert_eq!(unit.skip_reason.as_deref(), Some("candidate_reverted"));
+        assert!(unit.lossless_proof.is_none());
+        assert_eq!(unit.sha256_before, unit.sha256_after);
+        assert_eq!(unit.tokens_before, unit.tokens_after);
+        assert_eq!(observed.feature_digest.len(), 64);
+
+        let bytes = serde_json::to_vec(&chat_with_results(vec![content])).unwrap();
+        let same_policy = compress_observations_with_receipts(
+            AdapterFormat::OpenAiChat,
+            &bytes,
+            &enabled(),
+            &compression_policy(),
+            None,
+        )
+        .unwrap();
+        assert_ne!(
+            same_policy.outcome.disposition,
+            observed.outcome.disposition
+        );
+        assert_eq!(same_policy.feature_digest, observed.feature_digest);
+        let bounded = CompressionPolicy::builder()
+            .target_tokens(10_000)
+            .build()
+            .unwrap();
+        let old =
+            compress_observations(AdapterFormat::OpenAiChat, &bytes, &enabled(), &bounded).unwrap();
+        let reported = compress_observations_with_receipts(
+            AdapterFormat::OpenAiChat,
+            &bytes,
+            &enabled(),
+            &bounded,
+            None,
+        )
+        .unwrap();
+        assert_eq!(reported.outcome.bytes, old.bytes);
+        assert_eq!(reported.outcome.disposition, old.disposition);
+        assert_ne!(reported.feature_digest, observed.feature_digest);
+        assert_eq!(reported.reverted_units, 0);
+        assert!(
+            reported.units.is_empty(),
+            "the envelope already met the target"
+        );
+    }
+
+    #[test]
+    fn escaped_workflow_tool_result_keeps_its_parallel_group_uncommitted() {
+        let tagged = r#"{ "instructions" : "\u003csystem-reminder\u003eKeep  exact bytes\u003c/system-reminder\u003e", "numbers" : [1, 2, 3] }"#;
+        let body = serde_json::to_vec(&chat_with_results(vec![tagged.into(), shrinkable_result()]))
+            .unwrap();
+        let ledger = SessionLedger::new(Duration::from_secs(300), 8);
+        let output = compress_observations_with_receipts(
+            AdapterFormat::OpenAiChat,
+            &body,
+            &enabled(),
+            &compression_policy(),
+            Some((&ledger, Some("protected-workflow"))),
+        )
+        .unwrap();
+        assert!(!output.outcome.disposition.is_compressed());
+        assert_eq!(output.outcome.bytes, body);
+        assert!(
+            output
+                .units
+                .iter()
+                .all(|unit| unit.lossless_proof.is_none())
+        );
+        assert!(ledger.is_empty());
+    }
+
+    #[test]
+    fn observation_uses_the_reserved_provider_budget_on_the_complete_envelope() {
+        let mut body = chat_with_results(vec![shrinkable_result()]);
+        body["model"] = json!("gpt-4o-2024-08-06");
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let original = configured_estimator().count_bytes(&bytes);
+        let no_target = compress_observations(
+            AdapterFormat::OpenAiChat,
+            &bytes,
+            &enabled(),
+            &compression_policy(),
+        )
+        .unwrap();
+        assert!(no_target.disposition.is_compressed());
+        let compressed = configured_estimator().count_bytes(&no_target.bytes);
+        assert!(compressed < original);
+        for (target, compressed_expected) in [(original, false), (compressed, true), (0, false)] {
+            let policy = CompressionPolicy::builder()
+                .target_tokens(original)
+                .reserve_output_tokens(128_000 - target)
+                .build()
+                .unwrap();
+            let outcome =
+                compress_observations(AdapterFormat::OpenAiChat, &bytes, &enabled(), &policy)
+                    .unwrap();
+            assert_eq!(
+                outcome.disposition.is_compressed(),
+                compressed_expected,
+                "target {target}"
+            );
+        }
+    }
+
+    #[test]
+    fn whole_request_target_preserves_prior_inline_results_as_the_session_grows() {
+        let format = AdapterFormat::OpenAiChat;
+        let pretty = |content: &str| {
+            let value: Value = serde_json::from_str(content).unwrap();
+            serde_json::to_string_pretty(&value).unwrap()
+        };
+        let first_result = pretty(&shrinkable_result());
+        let next_result = first_result.replace("worker-07", "worker-08");
+        let mut first = chat_with_results(vec![first_result.clone()]);
+        first["model"] = json!("gpt-4o-2024-08-06");
+        let first_wire = serde_json::to_vec(&first).unwrap();
+        let target = configured_estimator().count_bytes(&first_wire);
+        let policy = CompressionPolicy::builder()
+            .target_tokens(target)
+            .build()
+            .unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "tf-target-replay-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::UNIX_EPOCH
+                .elapsed()
+                .unwrap()
+                .as_nanos()
+        ));
+        let open_ledger =
+            || SessionLedger::open_persistent(&path, Duration::from_secs(300), 8).unwrap();
+        let stable = |ledger: &SessionLedger, wire: &[u8], policy: &CompressionPolicy| {
+            compress_observations_with_pin_since(
+                format,
+                wire,
+                &enabled(),
+                policy,
+                Some((ledger, Some("session"))),
+                Instant::now(),
+            )
+            .unwrap()
+            .0
+        };
+        let ledger = open_ledger();
+        assert_eq!(stable(&ledger, &first_wire, &policy).bytes, first_wire);
+        drop(ledger);
+
+        let mut next = chat_with_results(vec![next_result.clone()]);
+        next["messages"][1]["tool_calls"][0]["id"] = json!("new_call");
+        next["messages"][2]["tool_call_id"] = json!("new_call");
+        first["messages"]
+            .as_array_mut()
+            .unwrap()
+            .extend(next["messages"].as_array().unwrap().iter().skip(1).cloned());
+        let extended_wire = serde_json::to_vec(&first).unwrap();
+        let stateless = compress_observations(format, &extended_wire, &enabled(), &policy).unwrap();
+        assert!(
+            stateless.disposition.is_compressed(),
+            "target applies to the whole request"
+        );
+        let prefix = first_wire.strip_suffix(b"]}").unwrap();
+        assert!(!stateless.bytes.starts_with(prefix));
+        let ledger = open_ledger();
+        let initial_snapshot = std::fs::read(&path).unwrap();
+        let preview = CompressionPolicy::builder()
+            .target_tokens(target)
+            .preview(true)
+            .build()
+            .unwrap();
+        let projected = stable(&ledger, &extended_wire, &preview);
+        assert_eq!(std::fs::read(&path).unwrap(), initial_snapshot);
+        let replay = stable(&ledger, &extended_wire, &policy);
+
+        // Regenerating a shorter tail must not change the representation of a
+        // result that was already sent in compressed form.
+        let messages = first["messages"].as_array_mut().unwrap();
+        messages.drain(1..3);
+        messages[0]["content"] = json!("");
+        let shorter_wire = serde_json::to_vec(&first).unwrap();
+        assert!(configured_estimator().count_bytes(&shorter_wire) <= target);
+        let shorter = stable(&ledger, &shorter_wire, &policy);
+        let replay_after_shorter = stable(&ledger, &extended_wire, &policy);
+        drop(ledger);
+        std::fs::remove_file(path.with_extension("ledger-lock")).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            replay.disposition.is_compressed(),
+            "new units can still shrink"
+        );
+        assert_eq!(projected.bytes, replay.bytes);
+        assert!(shorter.disposition.is_compressed());
+        assert_eq!(replay_after_shorter.bytes, replay.bytes);
+        assert!(replay.bytes.starts_with(prefix));
+        let replay: Value = serde_json::from_slice(&replay.bytes).unwrap();
+        assert_ne!(replay["messages"][4]["content"], next_result);
+    }
+
+    #[test]
+    fn observation_cannot_restart_an_already_spent_caller_deadline() {
+        let baseline = serde_json::to_vec(&chat_with_results(vec![shrinkable_result()])).unwrap();
+        let control = compress_observations(
+            AdapterFormat::OpenAiChat,
+            &baseline,
+            &enabled(),
+            &compression_policy(),
+        )
+        .unwrap();
+        assert!(control.disposition.is_compressed());
+
+        let clock = Instant::now() - Duration::from_secs(1);
+        let policy = CompressionPolicy::builder()
+            .deadline_ms(25)
+            .build()
+            .unwrap();
+        let ledger = SessionLedger::new(Duration::from_secs(60), 8);
+        let outcome = compress_observations_in_session_since(
+            AdapterFormat::OpenAiChat,
+            &baseline,
+            &enabled(),
+            &policy,
+            Some((&ledger, Some("spent-clock"))),
+            clock,
+        )
+        .unwrap();
+        assert_eq!(outcome.disposition, Disposition::Deadline);
+        assert_eq!(outcome.bytes, baseline);
+        assert!(ledger.is_empty());
+    }
+
+    #[test]
+    fn observation_splicing_preserves_every_byte_outside_the_tool_result() {
+        let content = shrinkable_result();
+        let payload = serde_json::to_string_pretty(&chat_with_results(vec![content.clone()]))
+            .unwrap()
+            .replacen(
+                r#""summarize the queue""#,
+                r#""summarize\u0020the queue""#,
+                1,
+            )
+            .replacen(
+                r#""model": "gpt-4","#,
+                r#""model": "gpt-4", "opaque": [1e+00, {"signature":"\u0061\/b"}],"#,
+                1,
+            );
+        let outcome = compress_observations(
+            AdapterFormat::OpenAiChat,
+            payload.as_bytes(),
+            &enabled(),
+            &compression_policy(),
+        )
+        .unwrap();
+        assert_eq!(outcome.disposition, Disposition::Compressed);
+        let output: Value = serde_json::from_slice(&outcome.bytes).unwrap();
+        let new_content = output["messages"][2]["content"].as_str().unwrap();
+        assert!(new_content.len() < content.len());
+        let expected = payload.replacen(
+            &serde_json::to_string(&content).unwrap(),
+            &serde_json::to_string(new_content).unwrap(),
+            1,
+        );
+        assert_eq!(String::from_utf8(outcome.bytes).unwrap(), expected);
+    }
+
+    #[test]
+    fn observation_splicing_keeps_baseline_for_duplicate_role_fields() {
+        let payload = chat_with_results(vec![shrinkable_result()])
+            .to_string()
+            .replacen(r#""role":"tool""#, r#""role":"assistant","role":"tool""#, 1);
+        let outcome = compress_observations(
+            AdapterFormat::OpenAiChat,
+            payload.as_bytes(),
+            &enabled(),
+            &compression_policy(),
+        )
+        .unwrap();
+        assert!(!outcome.disposition.is_compressed());
+        assert_eq!(outcome.bytes, payload.as_bytes());
+    }
+
+    #[test]
+    fn observation_keeps_parallel_group_with_duplicate_inner_keys() {
+        let ordinary = shrinkable_result();
+        let ambiguous =
+            format!(r#"{{"metadata":[{{"count": 1,"co\u0075nt": 2}}],"observation":{ordinary}}}"#,);
+        let request = chat_with_results(vec![ordinary, ambiguous]);
+        let payload = serde_json::to_vec(&request).unwrap();
+        let outcome = run(&request);
+        assert!(!outcome.disposition.is_compressed());
+        assert_eq!(outcome.bytes, payload);
+    }
+
+    fn anthropic_with_results(first: &str, second: &str) -> Value {
+        json!({
+            "model": "claude-fixture",
+            "system": [{"type": "text", "text": "fixture instructions"}],
+            "messages": [
+                {"role":"user", "content":"summarize the queue"},
+                {"role":"assistant", "content":[
+                    {"type":"thinking","thinking":"notes","signature":"test/signature"},
+                    {"type":"tool_use","id":"toolu_first","name":"queue","input":{}},
+                    {"type":"tool_use","id":"toolu_second","name":"queue","input":{}}
+                ]},
+                {"role":"user", "content":[
+                    {"type":"tool_result","tool_use_id":"toolu_first","content":first,
+                     "cache_control":{"type":"ephemeral"}},
+                    {"type":"tool_result","tool_use_id":"toolu_second","content":[
+                        {"type":"text","text":second},
+                        {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}
+                    ]},
+                    {"type":"text","text":"ordinary user text stays untouched"}
+                ]}
+            ]
+        })
+    }
+
+    #[test]
+    fn anthropic_observation_splices_string_and_text_blocks_only() {
+        let first = shrinkable_result();
+        let second = first.replace("queue.status", "queue.details");
+        let payload = serde_json::to_string_pretty(&anthropic_with_results(&first, &second))
+            .unwrap()
+            .replace("test/signature", r"test\/signature");
+        let ledger = SessionLedger::new(Duration::from_secs(60), 2);
+        let run = |payload: &[u8]| {
+            compress_observations_in_session(
+                AdapterFormat::AnthropicMessages,
+                payload,
+                &enabled(),
+                &compression_policy(),
+                Some((&ledger, Some("test"))),
+            )
+            .unwrap()
+        };
+        let output = run(payload.as_bytes());
+        assert_eq!(output.disposition, Disposition::Compressed);
+        assert_eq!(output.compressed_results, 2);
+        let parsed: Value = serde_json::from_slice(&output.bytes).unwrap();
+        let blocks = &parsed["messages"][2]["content"];
+        let new_first = blocks[0]["content"].as_str().unwrap();
+        let new_second = blocks[1]["content"][0]["text"].as_str().unwrap();
+        let expected = payload
+            .replacen(
+                &serde_json::to_string(&first).unwrap(),
+                &serde_json::to_string(new_first).unwrap(),
+                1,
+            )
+            .replacen(
+                &serde_json::to_string(&second).unwrap(),
+                &serde_json::to_string(new_second).unwrap(),
+                1,
+            );
+        assert_eq!(output.bytes, expected.as_bytes());
+        assert!(output.compressed_bytes < output.original_bytes);
+        let replay = run(&output.bytes);
+        assert_eq!(replay.disposition, Disposition::NoEligibleResult);
+        assert_eq!(replay.bytes, output.bytes);
+    }
+
+    #[test]
+    fn anthropic_observation_leaves_incomplete_or_ambiguous_groups_untouched() {
+        let first = shrinkable_result();
+        let second = first.replace("queue.status", "queue.details");
+        let valid = anthropic_with_results(&first, &second).to_string();
+        for field in [
+            r#""tool_use_id":"wrong_id""#,
+            r#""tool_use_id":"toolu_first""#,
+            r#""tool_use_id":"wrong_id","tool_use_id":"toolu_second""#,
+        ] {
+            let payload = valid.replace(r#""tool_use_id":"toolu_second""#, field);
+            let output = compress_observations(
+                AdapterFormat::AnthropicMessages,
+                payload.as_bytes(),
+                &enabled(),
+                &compression_policy(),
+            )
+            .unwrap();
+            assert_eq!(output.disposition, Disposition::NoEligibleResult);
+            assert_eq!(output.bytes, payload.as_bytes());
+        }
+    }
+
+    #[test]
+    fn anthropic_observation_refuses_malformed_text_and_error_fields() {
+        let content = shrinkable_result();
+        for malformed_text in [true, false] {
+            let mut request = anthropic_with_results(&content, &content);
+            if malformed_text {
+                request["messages"][2]["content"][1]["content"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"type":"text", "text":42}));
+            } else {
+                request["messages"][2]["content"][0]["is_error"] = json!("false");
+            }
+            let payload = serde_json::to_vec(&request).unwrap();
+            let output = compress_observations(
+                AdapterFormat::AnthropicMessages,
+                &payload,
+                &enabled(),
+                &compression_policy(),
+            )
+            .unwrap();
+            assert_eq!(output.bytes, payload);
+            assert!(!output.disposition.is_compressed());
+        }
+    }
+
+    #[test]
+    fn anthropic_observation_does_not_store_originals_on_rejected_candidate() {
+        let store = std::env::temp_dir().join(format!(
+            "tokenfold-observation-reject-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let compression = CompressionPolicy::builder()
+            .retrieval_store_path(Some(store.clone()))
+            .store_originals(true)
+            .build()
+            .unwrap();
+        let wire = anthropic_with_results(r#"{"x":1}"#, r#"{"x":2}"#).to_string();
+        let output = compress_observations(
+            AdapterFormat::AnthropicMessages,
+            wire.as_bytes(),
+            &enabled(),
+            &compression,
+        )
+        .unwrap();
+        let wrote_store = store.exists();
+        if wrote_store {
+            std::fs::remove_dir_all(&store).unwrap();
+        }
+        assert_eq!(output.bytes, wire.as_bytes());
+        assert!(!wrote_store);
+    }
+
+    #[test]
+    fn anthropic_observation_retains_unprovable_number_precision() {
+        let repetitive = shrinkable_result();
+        let exact = format!(r#"{{"number":1.0000000000000000001,"payload":{repetitive}}}"#);
+        let payload = anthropic_with_results(&exact, &repetitive).to_string();
+        let output = compress_observations(
+            AdapterFormat::AnthropicMessages,
+            payload.as_bytes(),
+            &enabled(),
+            &compression_policy(),
+        )
+        .unwrap();
+        assert!(!output.disposition.is_compressed());
+        assert_eq!(output.bytes, payload.as_bytes());
+    }
+
     /// Runs a pass with a session ledger attached, returning the outcome.
     fn run_in_session(
         value: &Value,
@@ -550,6 +6121,56 @@ mod tests {
     }
 
     // --- the trusted session contract ------------------------------------------
+
+    #[test]
+    fn recompression_cache_reuses_only_the_same_sessions_verified_unit() {
+        let payload = serde_json::to_vec(&chat_with_results(vec![shrinkable_result()])).unwrap();
+        let ledger = SessionLedger::new(Duration::from_secs(300), 8);
+        let policy = CompressionPolicy::builder()
+            .fidelity(Fidelity::Lossless)
+            .build()
+            .unwrap();
+        let run = |session| {
+            compress_observations_in_session(
+                AdapterFormat::OpenAiChat,
+                &payload,
+                &enabled(),
+                &policy,
+                Some((&ledger, Some(session))),
+            )
+            .unwrap()
+        };
+        let first = run("session-one");
+        assert!(first.disposition.is_compressed());
+        assert_eq!(ledger.recompression_cache.hits(), 0);
+        let replay = run("session-one");
+        assert_eq!(replay.bytes, first.bytes);
+        assert_eq!(ledger.recompression_cache.hits(), 1);
+        assert_eq!(run("session-two").bytes, first.bytes);
+        assert_eq!(ledger.recompression_cache.hits(), 1);
+        for policy in [
+            CompressionPolicy::builder()
+                .fidelity(Fidelity::Lossless)
+                .preview(true)
+                .build()
+                .unwrap(),
+            CompressionPolicy::builder()
+                .fidelity(Fidelity::Lossless)
+                .disable("json_field_fold")
+                .build()
+                .unwrap(),
+        ] {
+            compress_observations_in_session(
+                AdapterFormat::OpenAiChat,
+                &payload,
+                &enabled(),
+                &policy,
+                Some((&ledger, Some("session-one"))),
+            )
+            .unwrap();
+            assert_eq!(ledger.recompression_cache.hits(), 1);
+        }
+    }
 
     #[test]
     fn a_committed_observation_is_not_folded_a_second_time() {
@@ -686,12 +6307,30 @@ mod tests {
     // --- route selection -------------------------------------------------------
 
     #[test]
-    fn only_the_named_route_activates_the_adapter() {
-        assert_eq!(
-            format_for_route("/v1/chat/completions"),
-            Some(AdapterFormat::OpenAiChat)
-        );
-        for route in ["/v1/messages", "/v1/complete", "/v1/responses", "/", ""] {
+    fn only_named_generation_paths_activate_adapters() {
+        for (route, format) in [
+            ("/v1/chat/completions", AdapterFormat::OpenAiChat),
+            ("/mount/chat/completions", AdapterFormat::OpenAiChat),
+            ("/v1/messages", AdapterFormat::AnthropicMessages),
+            ("/mount/v1/messages", AdapterFormat::AnthropicMessages),
+            ("/v1/responses", AdapterFormat::OpenAiResponses),
+            (
+                "/backend-api/codex/responses",
+                AdapterFormat::OpenAiResponses,
+            ),
+        ] {
+            assert_eq!(format_for_route(route), Some(format), "{route}");
+        }
+        for route in [
+            "/v1/complete",
+            "/v1/mail/messages",
+            "/v1/messages/count_tokens",
+            "/v1/responses/delete",
+            "/v1/other?path=/v1/responses",
+            "/v1/other#/v1/responses",
+            "/",
+            "",
+        ] {
             assert_eq!(
                 format_for_route(route),
                 None,
@@ -704,7 +6343,7 @@ mod tests {
     fn an_unactivated_format_keeps_the_baseline() {
         let payload = serde_json::to_vec(&chat_with_results(vec![shrinkable_result()])).unwrap();
         let outcome = compress_observations(
-            AdapterFormat::AnthropicMessages,
+            AdapterFormat::LiteLlmProxy,
             &payload,
             &enabled(),
             &compression_policy(),
@@ -759,6 +6398,82 @@ mod tests {
         assert!(
             crate::verify_shape_parity(AdapterFormat::OpenAiChat, &payload, &outcome.bytes).is_ok()
         );
+    }
+
+    #[test]
+    fn protected_file_tools_keep_parallel_chat_results_byte_identical() {
+        let contents = vec![
+            serde_json::to_string_pretty(&json!({
+                "path": "src/main.rs",
+                "contents": "fn main() {\n    println!(\"hello\");\n}"
+            }))
+            .unwrap(),
+            shrinkable_result(),
+        ];
+        let mut payload = chat_with_results(contents);
+        payload["messages"][1]["tool_calls"][0]["function"]["arguments"] =
+            json!(r#"{"file_path":"src/main.rs"}"#);
+        assert_eq!(run(&payload).compressed_results, 2, "control must shrink");
+        for tool in ["Read", "Edit", "Write", "MultiEdit", "NotebookEdit"] {
+            payload["messages"][1]["tool_calls"][0]["function"]["name"] = json!(tool);
+            assert!(
+                run(&payload).bytes == payload.to_string().as_bytes(),
+                "{tool} must keep the whole parallel batch inline"
+            );
+        }
+    }
+
+    #[test]
+    fn protected_file_tools_keep_ambiguous_chat_names_inline() {
+        let wire = chat_with_results(vec![shrinkable_result()]).to_string();
+        let ambiguous = wire.replace(
+            r#""name":"queue_status""#,
+            r#""name":"Read","na\u006de":"queue_status""#,
+        );
+        let output = compress_observations(
+            AdapterFormat::OpenAiChat,
+            ambiguous.as_bytes(),
+            &enabled(),
+            &compression_policy(),
+        )
+        .unwrap();
+        assert!(
+            output.bytes == ambiguous.as_bytes(),
+            "a duplicate function name cannot override the protected name"
+        );
+    }
+
+    #[test]
+    fn protected_file_tools_keep_responses_and_anthropic_batches_inline() {
+        let first = shrinkable_result();
+        let second = first.replace("queue.status", "queue.details");
+        let responses = json!({
+            "model": "gpt-4",
+            "input": [
+                {"type":"function_call","call_id":"a","name":"queue","arguments":"{}"},
+                {"type":"function_call","call_id":"b","name":"queue","arguments":"{}"},
+                {"type":"function_call_output","call_id":"a","output":first},
+                {"type":"function_call_output","call_id":"b","output":second}
+            ]
+        });
+        for (format, value, path) in [
+            (AdapterFormat::OpenAiResponses, responses, "/input/0/name"),
+            (
+                AdapterFormat::AnthropicMessages,
+                anthropic_with_results(&first, &second),
+                "/messages/1/content/1/name",
+            ),
+        ] {
+            let run = |wire: &str| {
+                compress_observations(format, wire.as_bytes(), &enabled(), &compression_policy())
+                    .unwrap()
+            };
+            assert_eq!(run(&value.to_string()).compressed_results, 2, "{format:?}");
+            let mut protected = value;
+            *protected.pointer_mut(path).unwrap() = json!("Read");
+            let wire = protected.to_string();
+            assert!(run(&wire).bytes == wire.as_bytes(), "{format:?}");
+        }
     }
 
     #[test]
@@ -820,9 +6535,7 @@ mod tests {
     }
 
     #[test]
-    fn a_structured_content_array_is_left_alone() {
-        // Real and common, but this increment does not model it. Guessing at its shape is exactly
-        // what the route gate exists to prevent.
+    fn an_uncompressible_text_part_is_left_alone() {
         let mut value = chat_with_results(vec![shrinkable_result()]);
         value["messages"][2]["content"] = json!([{"type": "text", "text": "some result"}]);
         assert_eq!(run(&value).disposition, Disposition::NoEligibleResult);

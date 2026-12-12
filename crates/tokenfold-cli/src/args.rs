@@ -1,6 +1,6 @@
 use clap::ValueEnum;
 use serde::Deserialize;
-use tokenfold_core::{DecodeFormat, OutputEncoding, Preset, TaskScope};
+use tokenfold_core::{OutputEncoding, Preset, TaskScope};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,17 +34,11 @@ pub enum DecodeFormatArg {
     Json,
     Toon,
     Text,
-}
-
-impl DecodeFormatArg {
-    pub fn to_core(self) -> DecodeFormat {
-        match self {
-            Self::Auto => DecodeFormat::Auto,
-            Self::Json => DecodeFormat::Json,
-            Self::Toon => DecodeFormat::Toon,
-            Self::Text => DecodeFormat::Text,
-        }
-    }
+    #[value(name = "openai_chat")]
+    OpenAiChat,
+    #[value(name = "openai_responses")]
+    OpenAiResponses,
+    AnthropicMessages,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]

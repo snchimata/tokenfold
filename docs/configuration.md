@@ -2,7 +2,60 @@
 
 CLI flags override environment variables, which override `tokenfold.toml` / `.tokenfoldrc`, which
 override built-in defaults. Boolean environment values accept `1/0`, `true/false`, `yes/no`, and
-`on/off` (case-insensitive). Comma-separated transform lists ignore empty items.
+`on/off` (case-insensitive). Comma-separated environment lists ignore empty items.
+
+## Config and data directories
+
+| Root | First choice | Fallbacks | Files under the root |
+| --- | --- | --- | --- |
+| Config | `TOKENFOLD_CONFIG_DIR` | `XDG_CONFIG_HOME/tokenfold`, then `~/.config/tokenfold` | `config.toml`, `models.toml`, `filters.toml` |
+| Data | `TOKENFOLD_DATA_DIR` | `XDG_DATA_HOME/tokenfold`, then `~/.local/share/tokenfold` | `retrieve/`, `ledger.db`, `trusted_filters.json` |
+
+Set directory variables to absolute paths; empty and relative values are ignored.
+Tokenfold uses the explicit roots as-is: it does not append `tokenfold` or move
+existing files. Home discovery uses `HOME`, then `USERPROFILE`.
+
+For the main config file, `--config` and `TOKENFOLD_CONFIG` take precedence.
+Local CLI commands still discover `tokenfold.toml` or `.tokenfoldrc` in the
+working directory before consulting the user config root. The proxy and MCP
+do not discover those project files. Without `TOKENFOLD_CONFIG_DIR`, the legacy
+`~/.tokenfoldrc` is tried if the user config file is absent. An explicit root
+does not fall back to an older user config in another directory.
+
+Existing file-specific settings (such as `TOKENFOLD_RETRIEVAL_STORE_PATH`,
+`TOKENFOLD_ANALYTICS_LEDGER_DB`, and filter path overrides) still take precedence
+over the default paths under these roots.
+
+## Claude Code Bash output hook
+
+To opt in on Claude Code 2.1.139 or later, run these in a trusted project:
+
+```sh
+tokenfold init --agent claude-code --output-hook --dry-run
+tokenfold init --agent claude-code --output-hook
+tokenfold uninit --agent claude-code --output-hook
+```
+
+This edits only `.claude/settings.local.json`, with the absolute path to the
+native Tokenfold executable. It does not change MCP or global configuration.
+The preview creates no files. Undo restores the original settings bytes, or
+removes the file if Tokenfold created it. If the file changed after setup, undo
+refuses and keeps the recovery copy. `uninit --all` removes owned hook and MCP
+settings as separate transactions, not one atomic operation. A manual hook
+is not adopted or removed by Tokenfold. The journal supports recovery after
+process interruption, not a power-loss guarantee. Do not edit or replace
+the settings or their directories concurrently with install or undo.
+
+The [PostToolUse hook](https://code.claude.com/docs/en/hooks#posttooluse-decision-control)
+folds only supported Bash text stdout when it can recover the original bytes
+exactly. It leaves stderr and the other result fields alone. Unsupported,
+secret-matching, or oversized events are unchanged; the hook does not log,
+store, or send their contents. This is not redaction: Claude Code or its host
+may already have observed the original output before the callback. Freshness
+relies on Claude Code delivering the callback, not on replay detection.
+Input is capped at 256 KiB, with a 250 ms
+cooperative budget for optional work. That budget cannot interrupt blocked
+stdin or stdout; the host's `timeout` limits the hook invocation.
 
 ## MCP stdio clients
 
@@ -13,6 +66,9 @@ tokenfold mcp serve
 ```
 
 The server targets the [MCP 2025-11-25 protocol](https://modelcontextprotocol.io/specification/2025-11-25/schema).
+The [MCP registry descriptor](../server.json) specifies the same `mcp serve`
+command through the versioned `tokenfold` npm binary. A descriptor in the
+repository does not mean that version has been published to the MCP Registry.
 
 Claude Code project configuration (`.mcp.json`), also installed by
 `tokenfold init --agent claude-code`:
@@ -41,28 +97,440 @@ args = ["mcp", "serve"]
 enabled = true
 ```
 
-The server exposes `tokenfold_compress`, `tokenfold_inspect`, `tokenfold_retrieve`, and
-`tokenfold_stats`. `tokenfold_retrieve` and `tokenfold_stats` intentionally read only their listed
+The server exposes `tokenfold_compress`, `tokenfold_inspect`, `tokenfold_detect`,
+`tokenfold_retrieve`, and `tokenfold_stats`. `tokenfold_detect` takes a `content` string
+and returns only its detected kind without storing the input. `tokenfold_retrieve` and
+`tokenfold_stats` intentionally read only their listed
 environment overrides; MCP compression arguments do not load a project config file.
+
+### Opt-in workspace reads
+
+To expose `tokenfold_read`, set both variables in the MCP server's trusted host environment:
+
+| Variable | Value |
+| --- | --- |
+| `TOKENFOLD_MCP_READ` | Exactly `1`. Otherwise the tool is hidden and cannot be called. |
+| `TOKENFOLD_MCP_READ_ROOTS` | One to 16 existing absolute workspace directories, separated like `PATH` (`:` on macOS/Linux, `;` on Windows). Invalid roots prevent startup. Choose trusted paths and ancestors; do not authorize home directories, system directories, or directories writable by untrusted users. |
+
+Call with `{"path":"src/notes.txt"}`. The path is relative to the first configured
+root, with `/` separators on all platforms; pass `"root":1` to select the second root.
+No client argument can add roots. The tool rejects absolute paths, traversal, symlinks,
+Windows reparse points, alternate file streams, hard links, and other non-regular files. It reads a whole
+UTF-8 text file up to 256 KiB without truncation. `structuredContent` contains `content`
+and the standard `report` receipt. Text is unchanged except for mandatory secret redaction;
+the tool does not write files, store originals, or contact a provider. Redaction is not a
+substitute for restricting roots to files you are willing to share with the MCP client.
+On Linux, the opt-in feature requires a kernel that allows `openat2` (5.6 or newer);
+on macOS, use macOS 11 or newer. The rest of the MCP server does not require this opt-in.
+
+### Recoverable pruning
 
 For recoverable MCP pruning, configure `TOKENFOLD_RETRIEVAL_STORE_PATH` in the host's
 MCP server environment. Compression and retrieval use this same trusted root, including
 after restart. A tool argument cannot select another root. Without an override, both use
-the default persistent store. Pruning requires the `filesystem` backend, and configured
+the default persistent store. Enabled pruning requires the `filesystem` backend, and configured
 `TOKENFOLD_RETRIEVAL_AUTHORIZED_NAMESPACES` restricts writes as well as reads. A request
 for another root or an unauthorized namespace returns a tool error before any write.
+Set the lifetime of MCP pruning originals with the host's `--retrieval-ttl-secs`
+flag or `TOKENFOLD_RETRIEVAL_TTL_SECONDS` environment variable. The flag wins.
+The default is seven days; pruning refuses a lifetime below one day. Tool
+arguments cannot override this setting.
 This is explicit payload/retrieval integration, not automatic history mutation or tool replay.
+
+## Compression deadline
+
+```toml
+[policy]
+deadline_ms = 250
+```
+
+The budget stops optional compression at checkpoints and keeps the last verified
+output. Zero runs no optional transforms; mandatory redaction still applies.
+This is not a whole-request timeout: admission, mandatory screening and baseline
+token counting, and explicit codec work can still take longer than this budget.
+For optional lossless candidates and pruning, the bundled tokenizer only splits
+work at boundaries that preserve its exact token count. If an input cannot be
+split safely, the pipeline keeps the last verified bytes rather than estimating
+or storing original items for an unverified prune.
+Column folding and its round-trip check can stop early to leave time to discard
+unfinished JSON trees. A canceled check cannot approve the folded output.
+The legacy JSON dictionary encoder and verifier also stop on the same deadline
+when an older caller enables them.
+Opt-in schema compaction and its key-order and protected-byte checks stop on
+the same deadline. Incomplete checks retain the last verified request.
+On provider forwarding, one compression clock covers request-shape inspection
+and the observation adapter's envelope and requested receipt counts. Expiry
+still permits mandatory redaction. An unverified rewrite is not sent or
+recorded in the session ledger.
+When forwarding compression has a configured deadline, the proxy initializes
+its default tokenizer before listening. With bundled tokenizers enabled, it
+also loads the trusted model table at startup and initializes CL100k if a model
+selects it. Invalid overrides still fail when a compression request needs the
+table. Other local tokenizer backends are still lazy. Whole-body forwarding
+on `/v1/messages` consults the Anthropic model table even if the request omits
+`system`.
+`wrap` defaults to 250 ms for local work after the child returns. The CLI,
+MCP, and proxy otherwise have no compression deadline unless configured.
+MCP and proxy use only host configuration and environment, not project discovery.
+Any configured proxy compression deadline, including zero, disables automatic
+launcher reuse for both the launch and the serving proxy.
+
+Workflow tags (`workflow`, `workflow-*`, `system-reminder`, and
+`task-notification`) keep the containing unit byte-exact apart from mandatory
+secret redaction, including when a tag is escaped in JSON. They do not grant
+authority or change the detector's content classes. `wrap` skips its own
+filters for tagged captures. With RTK, it can recover hidden tags only when
+`--rtk-capture-raw` produces a complete original capture. Explicit TOON output
+is refused for these protected units because it would change the bytes.
+
+A timeout records `deadline` in the receipt and the proxy's
+`X-TokenFold-Skip-Reason`. The deadline does not replace the upstream HTTP
+timeout. A positive deadline that expires before an explicitly requested TOON
+output is verified refuses the call; it does not return JSON or write a
+retrieval entry. With automatic input format, classifying and validating
+generic JSON containers uses that same deadline. A deadline of zero still
+disables optional transforms without skipping the requested codec. The
+deadline cannot interrupt the TOON library's
+encode/decode calls or an already-running atomic storage operation.
+If an already-verified retrieval candidate commits just after the deadline, its
+markers are retained rather than orphaning the stored originals.
+
+## Compression size thresholds
+
+```toml
+[policy]
+min_unit_tokens = 0
+min_lossy_tokens = 0
+min_items = 0
+shell_lossy_min_chars = 0
+```
+
+Zero disables that threshold. An input at the minimum qualifies.
+
+| Key | What it gates |
+| --- | --- |
+| `min_unit_tokens` | Optional compression by the original unit's local token count. For observation compression the gate is per tool-result unit, not a count of the provider envelope. Mandatory redaction still runs. |
+| `min_lossy_tokens` | Optional lossy stages by the original unit's local token count. Lossless compression can still run. |
+| `min_items` | Recoverable JSON pruning by the number of items in each candidate array. The built-in pruning safety minimum remains in effect. |
+| `shell_lossy_min_chars` | Native lossy shell-output transforms and bounded `wrap` filters by Unicode character count. It does not configure an external RTK process. |
+
+MCP and proxy load these thresholds from host settings, not discovered project
+files. The proxy's existing observation minimum-byte flag remains independent.
+Pruning excluded by these thresholds does not implicitly store the full input.
+When a receipt lists a lossy stage skipped by a configured size gate, it uses
+the existing `disabled_by_user` reason.
+
+## Provider observation roles
+
+```toml
+[policy]
+compress_user_messages = false
+compress_system = false
+```
+
+Provider observations select tool results by default. These independent opt-ins
+also allow lossless compression of older user text or system/developer
+instructions. Assistant text, reasoning, media, and tool metadata are not
+eligible as role text. The newest user text remains protected unless the caller
+explicitly clears the adapter's latest-user protection.
+
+The provider observation adapter leaves matched `Read`, `Edit`, `Write`,
+`MultiEdit`, `NotebookEdit`, and `retrieve` results inline. Add exact,
+case-sensitive names in trusted configuration:
+
+```toml
+[policy]
+exclude_tools = ["read_repository_file"]
+protect_reads = true
+
+[policy.tools.lookup_fixture]
+skip = true
+
+[policy.tools.search_records]
+max_items = 12
+keep_ratio = 0.5
+```
+
+`skip = true` adds a protection; `skip = false` cannot remove one.
+An auto-discovered worktree config cannot replace the trusted exclusion list.
+If a parallel batch includes an excluded tool, the adapter keeps the whole
+batch byte-for-byte after mandatory secret redaction. Provider SDK calls can
+also add names with `policy.exclude_tools` (Python) or `policy.excludeTools`
+(TypeScript); these lists cannot clear trusted exclusions.
+
+For an already authorized pruning request, a matched tool's `keep_ratio`
+overrides the request's general ratio. `max_items` caps the number of inline
+items across eligible arrays in that result. Protected items are never dropped
+to fit the cap, so they can make the result exceed it. Reversible references do
+not count as inline items. Lossless requests ignore both pruning limits, and
+excluded or protected file reads are not pruned.
+
+`protect_reads` defaults to `true`. In pruning modes, recognized file reads
+such as `read_file`, `read_text_file`, and namespaced MCP equivalents stay
+inline unless the matched call supplies one explicit JSON, JSONL, NDJSON, CSV,
+or TSV path and the result meets the existing structured-result checks.
+Code paths, ambiguous paths, and multi-file reads stay inline. Set
+`protect_reads = false` in trusted configuration to disable this additional
+guard, not the built-in or configured exclusions. The SDK controls are
+`policy.protect_reads` (Python) and `policy.protectReads` (TypeScript).
+
+In Chat Completions, tool results must match the preceding assistant's call
+IDs exactly and in order. An incomplete batch, duplicate ID, or result with
+no matching call is left unchanged by the observation adapter. Results can
+be strings or arrays of text parts. Each rewritten part keeps its position and
+metadata; ordinary notes stay inline. A malformed, non-text, or explicit cache
+breakpoint part keeps the whole parallel batch unchanged. Recognized build
+logs can be folded only when the exact text round trip and savings are verified;
+they do not produce retrieval references.
+
+The flags apply to explicitly selected Rust provider adapters, the
+[proxy observation routes](#provider-observation-routes), and local Chat
+Completions and Anthropic Messages compression through CLI `compress` and
+`inspect`, MCP, and proxy `/v1/compress`. They do not enable new forwarding
+routes. Set them in trusted configuration; an implicitly discovered worktree
+file cannot opt the CLI in. Use `--config` or `TOKENFOLD_CONFIG` to explicitly
+select a file.
+
+Local provider-unit receipts use additive schema **2.1** when they have unit
+diagnostics. These list JSON Pointer locations, roles, eligible tool names,
+token counts and SHA-256 hashes of the encoded values after mandatory redaction,
+elapsed time and either a lossless proof or a skip reason. A reverted unit
+reports identical before/after values and counts toward `reverted_units`.
+Whole-payload counts are measured on the complete input and returned output,
+not added up from units. Native receipts with fidelity use schema 2.2 whether
+or not they include unit diagnostics; legacy core receipts retain 2.0/2.1.
+Rust callers that already hold an authorized, redacted provider body can use
+`observation::compress_observations_with_receipts` for the same diagnostics
+across Chat Completions, Anthropic Messages, Responses and Gemini. The regular
+observation entrypoints do not calculate unit hashes or counts.
+
+## JSON representation
+
+The 0.7 default for native compression is `json`. After mandatory secret
+redaction, it minifies JSON without changing its data or requiring a decode
+step. Already-compact JSON can come back unchanged. Use
+`tokenfold compress --representation folded` for column
+folding with inline values. It never emits a value dictionary. If the receipt
+shows that `json_field_fold` was applied, `tokenfold decode` restores the
+compact original. If it wasn't applied, the JSON remains readable as-is.
+Explicit folding refuses input that already uses Tokenfold frame syntax;
+use the default JSON representation to treat those fields as literal data.
+
+The local proxy's `/v1/compress` endpoint and MCP accept
+`"representation":"folded"` in their arguments. On the forwarding path,
+the proxy operator must opt in with `--representation folded`;
+this only changes eligible text, not the provider envelope.
+
+## Compression fidelity
+
+Fidelity controls what may be removed, independently of how JSON is represented.
+Mandatory secret redaction runs in every mode.
+Payload redaction uses compact masks when a descriptive marker would increase
+byte size or the local token count. An unsafe mask is refused rather than
+releasing the original credential.
+Optional compression candidates must not increase payload byte size, even if
+they save tokens. Byte-growing prune candidates are refused before publishing
+per-item retrieval evidence.
+
+| CLI mode | What can leave the payload |
+| --- | --- |
+| `--fidelity lossless` (default) | No data is pruned. The default JSON representation remains readable; explicit folding needs decoding. |
+| `--fidelity reversible` (`--prune` is an alias) | Selected JSON array items are replaced by retrieval markers only after all marked items have been accepted by the durable evidence store. Failed storage keeps the items inline. |
+| `--fidelity lossy --allow-unrecoverable` | Selected JSON array items are removed without a marker. Do not use this when you need to recover the original. |
+
+Use `--keep-ratio` (the approximate share to retain) or `--target-tokens`
+with a pruning mode. Pruning never replaces or removes rows with recognized
+structural error fields, regardless of the ratio, for example `"success": false`, a positive
+`error_count`, an HTTP error status, or an explicit error severity. An
+unreachable hard target does not authorize dropping them. When a lossless
+fold is selected instead, those rows can still be decoded as ordinary JSON.
+Repeat `--preserve PATH` for arrays that must stay intact.
+Repeat `--preserve-pattern REGEX` to protect matching rows. Patterns match
+decoded JSON keys and scalar values. If pruning would drop a matching row,
+Tokenfold keeps that entire array inline and adds a receipt warning, without
+writing per-row retrieval entries for that array. An independently authorized
+whole-input backup is unaffected. Other arrays can still be pruned. Patterns
+are limited to 32 expressions and 4,096 bytes total; they do not enable pruning.
+The MCP and local `/v1/compress` option is `preserve_patterns` (an array of
+strings). This is separate from the legacy path-based protection.
+Trusted config can set `[policy].keep_ratio = 0.7` as a default for the CLI,
+MCP, and local proxy. It is a best-effort retention hint, not a hard output
+limit. The value must be greater than zero and at most one.
+An explicit request ratio wins, followed by the direct policy setting and
+then the selected savings profile. None of these defaults grant pruning
+permission, and lossless requests ignore them.
+Provider request envelopes are not pruned. With an explicit OpenAI or
+Anthropic format, reversible pruning can reduce eligible tool-result text
+when the request already declares a compatible retrieval tool. This mode
+does not inject that tool or store the whole provider request.
+`--require-target` exits 7 if the
+target cannot be verified with an exact count; it writes the receipt but
+publishes neither the payload nor pruning evidence or a whole-input backup.
+TOON cannot be combined with pruning. Explicit TOON compression refuses output
+that would exceed the original input's byte size or local token count, or whose
+round trip changes JSON literals, including a decimal it would round. Refusal
+writes neither a payload nor a retrieval entry.
+
+MCP accepts `lossless` and `reversible` only and uses the host-configured
+retrieval store. The local proxy also refuses irreversible requests, and
+reversible pruning requires `X-TokenFold-Store-Originals: true`.
+Reversible pruning refuses a namespace outside the configured retrieval
+allowlist.
+
+Native compression receipts use schema 2.2. The `fidelity` field records
+the permission requested, not proof that pruning ran. Check `pruning.applied`
+and `pruning.evidence_refs` for standalone data, or per-unit fidelity and the
+retrieval report for provider tool results. The evidence count includes only
+references published by this run, not existing input markers. A preview
+reports projected drops, but it publishes no evidence. In `wrap`, the field describes
+Tokenfold's core compression stage, not an external filter or command capture.
+
+### Named savings profiles
+
+To reuse a measured and approved set of savings defaults, select exactly one
+profile in trusted config (an explicit `--config`, an environment-selected config,
+or the user-global config). For example, with illustrative measurements:
+
+```toml
+[policy]
+savings_profile = "reviewed-feed"
+
+[policy.savings_profiles.reviewed-feed]
+quality_score = 0.98
+cost = 0.01
+approved_by = "compression-reviewer"
+keep_ratio = 0.70
+target_tokens = 1024
+```
+
+The selected profile needs a named approver, measured quality of at least
+`0.95` on a 0–1 scale, a finite nonnegative measured cost, and at least one
+of the two savings settings. Unselected profiles are inactive. Removing
+`savings_profile` restores the previous defaults; it does not change the
+`conservative`, `balanced`, or `aggressive` preset.
+
+Existing targets and explicit or direct policy keep ratios take precedence in
+the CLI, MCP and local proxy. The keep ratio is only used when a request separately opts
+in to pruning, with all existing retrieval and fidelity requirements still
+enforced. The proxy's provider forwarding path does not prune.
+`tokenfold config show` reports the selected name and effective sources
+without showing the approval identity or measurements. A config found
+automatically in a project directory cannot select a profile.
+
+## Model output reserve
+
+```toml
+[policy]
+reserve_output_tokens = 4096
+```
+
+The default is zero (off). For a recognized OpenAI or Anthropic request with a
+model ID in the [bundled model table](../crates/tokenfold-core/models.toml), a
+nonzero reserve caps the input budget at the model context window minus the
+reserve. A lower explicit input target wins. Unknown models and generic JSON
+keep their original budget. The reserve never changes the provider's generation
+parameters and does not guarantee how many tokens the provider will count.
+
+The CLI requires trusted configuration for this setting, as do MCP and the
+proxy. For MCP and proxy `/v1/compress`, pass the complete provider envelope
+as `content`: the `messages` shortcut has no model ID. To override limits for
+exact model IDs, put a `models.toml` containing
+`[models."<model-id>"]` tables in `$TOKENFOLD_CONFIG_DIR` or the normal user
+configuration directory. Use the same fields as the bundled table without
+its top-level date. Model overrides are read once per process when needed.
+For a matched provider request, the selected local encoding also drives
+compression and unit counts, even when the reserve is off. Approximate
+models and overrides with `is_exact = false` are reported as estimates.
+Provider envelopes without an unambiguous registered model also report a
+local fallback estimate; it cannot satisfy a required exact target.
+For an estimated count, a requested budget reports `best_effort` rather than
+`met`, even below the target. A reserve that leaves no input budget still
+reports `unreachable`.
+These counts describe the serialized input, not provider framing or billing.
+
+The explicit Rust Gemini GenerateContent adapter can take the model ID from
+the route via `compress_gemini_observations_with_receipts`. For Gemini,
+`context_tokens` is the independent input limit: a valid output reserve does
+not subtract from it. If the reserve exceeds `max_output_tokens` or a hard
+target cannot be verified from the local estimate, the adapter keeps the
+baseline. No generation parameters are modified. Proxy forwarding uses its
+separate [Gemini route opt-in](#gemini-native-forwarding).
+
+For OpenAI-compatible local requests that name
+`HuggingFaceTB/SmolLM2-135M-Instruct`, an opt-in Rust build can use the
+[pinned SmolLM2 tokenizer](../crates/tokenfold-core/tokenizers/README.md).
+For example, build the CLI with
+`cargo build --locked -p tokenfold-cli --features tokenfold-core/hf-tokenizer`.
+It counts UTF-8 text with the tokenizer's full vocabulary, without added tokens,
+padding, truncation, or a chat template. The serialized request count is not the
+serving engine's prompt count. Default builds use an approximate fallback with
+an adjustment for ASCII digits. It cannot pass a required target. Token
+counting never downloads model assets.
+
+## Explicit provider shape on `/v1/compress`
+
+Set `shape` in the JSON request body to `openai_chat`, `anthropic_messages`, or
+`openai_responses` to select the provider adapter without auto-detection. Pass
+the complete provider envelope as a JSON **string** in `content`; the response
+contains the prepared `content` and its `report`. For example:
+
+```json
+{"shape":"openai_responses","content":"{\"model\":\"gpt-4o\",\"input\":\"Hello\"}"}
+```
+
+Chat and Anthropic also accept the existing `messages` array instead of
+`content`. For signed Anthropic thinking, use the full `content` string so the
+transmitted block can be kept byte-for-byte. Do not combine `shape` and `format`.
+The endpoint rejects invalid JSON, duplicate keys in the provider envelope, and
+envelopes that do not match the selected shape. It never sends the request
+upstream; local redaction, budgets, retrieval consent and session rules still apply.
+
+## Compressor controls
+
+```toml
+[compression]
+compressors = ["json_minify", "json_field_fold"]
+disabled = ["json_field_fold"]
+```
+
+The CLI and proxy accept comma-separated `--compressors` and `--disable` flags.
+The MCP `tokenfold_compress` and `tokenfold_inspect` tools accept the same controls
+as arrays of strings, for example `{"compressors":["json_minify"]}`.
+An allowlist narrows the compressors selected by the preset and format; it does
+not opt into experimental or pruning behavior. A disable always wins, and
+`compressors = []` in config or MCP runs no optional compressor.
+Effective compressor restrictions disable automatic launcher reuse, so a launch
+cannot silently inherit different controls from an existing proxy.
+New launchers require the current reuse contract revision in both the proxy's run
+record and `/health`, even when the package versions match. Older launchers retain
+their previous behavior. Update both binaries and restart the proxy to use the
+new check.
+
+Known IDs: `json_minify`, `json_field_fold`, `json_value_dict`,
+`schema_compaction`, `log_field_fold`, `log_compaction`, `diff_compaction`, and
+`json_prune`. `secret_redaction` is also a known ID but cannot be disabled.
+Explicit output codecs and wrap's separately configured filters are not compressor
+IDs.
+
+MCP and proxy settings come from the host, not discovered project files; a tool
+call cannot widen the host selection. `TOKENFOLD_COMPRESSION_DISABLED` overrides
+the file's disabled list, while a flag or tool call can further restrict it.
+Unknown IDs on a flag exit with code 2; unknown IDs in config exit with code 5.
+MCP tool arguments with unknown IDs or invalid types return a tool error.
 
 ## Environment overrides
 
 | Variable | Value | Applies to MCP |
 | --- | --- | --- |
-| `TOKENFOLD_CONFIG` | Explicit config-file path | No |
+| `TOKENFOLD_CONFIG` | Explicit config-file path | Yes; host config only |
+| `TOKENFOLD_CONFIG_DIR` | Absolute user config directory | Yes; host config only |
+| `TOKENFOLD_DATA_DIR` | Absolute default state directory | Yes; retrieval and analytics |
 | `TOKENFOLD_COMPRESSION_MODE` | `conservative`, `balanced`, `aggressive` | No; use tool argument |
 | `TOKENFOLD_COMPRESSION_TARGET_TOKENS` | Non-negative integer | No; use tool argument |
+| `TOKENFOLD_POLICY_DEADLINE_MS` | Non-negative milliseconds; overrides `[policy].deadline_ms` | Yes; host only |
 | `TOKENFOLD_COMPRESSION_FORMAT` | CLI format name | No; use tool argument |
 | `TOKENFOLD_COMPRESSION_TASK_SCOPE` | Task-scope name | No |
-| `TOKENFOLD_COMPRESSION_DISABLED` | Comma-separated transform IDs | No |
+| `TOKENFOLD_COMPRESSION_DISABLED` | Comma-separated compressor IDs; overrides `[compression].disabled` | Yes; host only |
 | `TOKENFOLD_COMPRESSION_ENABLE` | Comma-separated transform IDs | No |
 | `TOKENFOLD_COMPRESSION_EXPERIMENTAL` | Boolean | No |
 | `TOKENFOLD_COMPRESSION_PRESERVE_LATEST_USER_MESSAGE` | Boolean | No |
@@ -121,6 +589,36 @@ recovered context, so the budget refuses rather than cuts.
 Authorization is evaluated before the budget, so an unauthorized caller never learns an
 entry's size.
 
+### Retrieval strategy metadata
+
+Successful HTTP and MCP retrievals include a `strategies` array of
+`{"id":"json_prune","version":"1.1.0"}`-style records. The version identifies
+the rule that produced the marker; older marker formats remain readable. For the CLI, use
+`tokenfold --json retrieve <hash-or-marker>` to write the same metadata to
+stderr. Restored bytes still go to stdout or `--output` unchanged.
+
+Older originals with no recorded strategy return an empty array. Identical
+bytes in the same namespace share a hash, so one original may list more than
+one known producer. A refusal, expired entry or missing entry does not expose
+strategy metadata. Upgrade all writers sharing a store before relying on
+provenance; older writers may drop the new field when updating metadata.
+
+### Restoring a payload in Rust
+
+`tokenfold_core::retrieval_store::resolve_markers` accepts a standalone hash or
+marker, JSON containing `$tf_ref` row markers, or a wrap capture ending in the
+complete legacy marker line. A standalone JSON reference can be the outer
+`$tf_ref` object or the inner `hash`/`alg`/`namespace` object. A wrap capture
+restores the entire original rather than inserting a duplicate of the head
+and tail. The result includes the marker kind and count. Plain input is
+returned unchanged; use `decode` separately for a folded representation.
+
+The resolver checks the namespace, expiry, and content hash of every stored
+original. If any lookup fails or the cumulative restore budget would be
+exceeded, it returns no payload. Markers inside retrieved originals are not
+followed. JSON whose literals cannot be preserved is refused rather than
+silently normalized.
+
 ### Leases and store upgrades
 
 `RetrievalStore` metadata is versioned. An entry written before versioning existed carries no
@@ -128,6 +626,25 @@ lease field and cannot be shown to be unleased, so it is treated conservatively:
 size-evicted before its own TTL has actually elapsed, and it is removed normally once that TTL
 passes. Upgrading therefore needs no migration step and no downtime — existing entries keep
 working.
+
+`--retrieval-ttl-secs` overrides `TOKENFOLD_RETRIEVAL_TTL_SECONDS` and
+`[retrieval].ttl_seconds` for new CLI originals; it does not grant consent to
+store anything. Marker-backed pruning and wrap truncation still enforce
+their minimum recoverable lifetime. Re-storing an existing original does not
+shorten an active lease or its existing expiry.
+
+`tokenfold retrieve gc` collects the entire configured store. Add
+`--retrieval-store PATH` to select its root or `--json` for the counts. This
+operation refuses retrieval settings found in an auto-discovered project
+file; pass `--config PATH` if you trust that file. GC respects live leases
+and the configured store-size cap. It removes expired original bytes and
+retains a metadata-only expiry record for seven days after collection, so
+authorized lookups still return `expired`, not `missing`, during that
+window. The record carries no content or strategy metadata and consumes no
+payload quota. Size eviction does not leave an expiry record.
+On a case-insensitive filesystem, use the directory's exact namespace
+spelling for allowlisted reads and new recoverable markers. A case alias
+does not grant access to another namespace.
 
 A **lease** is a durable promise that an entry stays retrievable until a given time, recorded
 in the entry's own metadata. This is what lets a reference outlive the process that created
@@ -165,9 +682,558 @@ references or fail the entire compression. A full original receipt also consumes
 Preview cannot know durable occupancy and conservatively projects no drops when a quota
 is configured. Upgrade all writers/GC together before relying on retention.
 
+## Compression feature status
+
+Run `tokenfold features status --json` to see the resolved compression feature
+policy, including each transform's version, availability and reason. Status
+uses the same preset, fidelity, representation and compressor controls as
+`compress`. Redaction is always on. Disables win over explicit opt-ins, and
+experimental, fidelity and preset restrictions cannot be overridden by an
+allowlist. An unknown ID in a flag exits 2; one inherited from configuration
+exits 5.
+
+For example, `tokenfold features status --json --disable json_minify` reports
+why minification is off under that policy. Match the optional `feature_digest`
+in a compression receipt against the digest in feature status to identify the
+policy used. This digest describes requested features and limits, not which
+transforms actually ran or saved tokens. A `preset_bound` feature cannot
+contribute savings under that preset. MCP reads selection controls from its
+trusted host configuration and startup flags, not the working directory.
+The digest does not include input bytes,
+timings, credentials, paths or retrieval namespaces. Archived receipts can omit
+the field.
+
+## Proxy startup settings
+
+The proxy accepts flags, `TOKENFOLD_PROXY_<FLAG>` environment variables, and
+a trusted `[proxy]` TOML table, in that order. TOML keys use snake case
+(`upstream`, `max_body_bytes`, `observation_ledger_path`); repeatable host
+names use `allowed_hosts = ["localhost"]`. Use arrays for list settings and
+booleans for switches. Environment names use the uppercase flag spelling,
+for example `TOKENFOLD_PROXY_MAX_BODY_BYTES` or
+`TOKENFOLD_PROXY_ALLOWED_HOST` (comma-separated for host names).
+
+With `--config PATH` or `TOKENFOLD_PROXY_CONFIG`, the selected file is shared
+by the host loaders. Without explicit selection, the proxy can read
+`TOKENFOLD_CONFIG` or user-global settings, but not worktree-local defaults.
+Upstream destinations come from trusted startup settings, never from a request.
+Request-specific preset and target headers still apply only to that request
+and are stripped before forwarding.
+
+Use `X-TokenFold-Mode: passthrough` or the existing `X-TokenFold-Bypass: true`
+to skip compression for a single request. On a forwarding route the body is
+sent unchanged, including skipping redaction. On local `/v1/compress`, bypass
+skips optional transforms and storage but still masks detected secrets. A
+bypassed response reports `X-TokenFold-Skip-Reason: client_bypass` unless
+another early skip reason applies, such as an encoded forwarding body.
+The control headers are never sent upstream; invalid or repeated mode
+headers on these routes return HTTP 400.
+
+### Local proxy health check
+
+Run `tokenfold-proxy --healthcheck --bind 127.0.0.1:8787` to check a running
+proxy. It uses the effective `bind` setting, probes `/health` over numeric
+loopback only, and exits `0` for a healthy Tokenfold proxy or `1` if the probe
+fails. Wildcard binds are checked through their matching loopback address;
+port `0` is not a probe target. The check has a one-second timeout, ignores
+ambient HTTP proxies, and does not follow redirects or start a second proxy.
+`--healthcheck` is a command-line switch, not a persistent setting. Argument
+parser errors still exit `2` and configuration resolution errors still exit `5`.
+An unusable effective probe address counts as a failed probe (`1`).
+
+### Unix-socket proxy
+
+On Unix, `tokenfold-proxy --uds <absolute-path> --upstream <url>` listens only
+on the named Unix socket (mode `0600`). The path must name a file directly in
+the proxy run directory, `<data-dir>/run`. The proxy can create missing private
+directories. It refuses a symlink, an unsafe or unverifiable parent chain, or
+an existing socket/file rather than replacing it or changing directory modes.
+The run directory must belong to the proxy user with mode `0700`; on macOS
+an extended ACL on the path is also grounds for refusal. Use a verified private
+`TOKENFOLD_DATA_DIR` if your existing directory is unsuitable. Use the real
+path, not a symlink alias, and keep it short enough for the OS socket limit.
+
+A client can use `curl --unix-socket <absolute-path> http://localhost/health`.
+Socket clients are local for token checks, but Host, Origin, framing and body
+limits still apply. This mode creates no TCP discovery or reuse record. It is
+not compatible with `--bind`, TCP `--healthcheck`, or launcher-owned proxy
+mode, and Windows reports it as unsupported (exit `2`).
+
+Graceful shutdown removes the socket; after an abrupt stop, confirm that no
+process still owns it before removing it yourself. While the proxy runs, do not
+replace the socket or its directories from another same-user or root process.
+
+### Proxy metrics
+
+Scrape `GET /metrics` for Prometheus text metrics. Loopback callers need no
+token; remote callers must send the configured `X-TokenFold-Proxy-Token`, even
+when `--allow-unauthenticated-bind` is set. The usual Host and Origin checks
+still apply. Scrapes are served locally, never forwarded upstream. Unlike the
+liveness endpoints, this endpoint shares the worker queue and can return 503
+when the queue is full.
+
+The metrics reset when the proxy restarts. The worker request counter and
+duration histogram exclude control routes and queue wait. The queue rejection
+counter includes any request rejected because the queue was full, including
+scrapes. The preparation duration histogram measures local provider request
+work, including observe-mode preparation. The savings histogram records the
+nonnegative fraction of local input tokens saved only when exact before and
+after counts and a nonzero input count are available. It excludes estimates
+and observe mode, and measures preparation rather than delivery or billing.
+Upstream retries do not count as new preparations. The only label is the fixed
+histogram bucket bound; scraping does not read the analytics ledger.
+
+### Passive provider quota
+
+`GET /quota` shows recent upstream rate-limit headers observed on OpenAI Chat
+Completions and Responses, and Anthropic Messages requests. It is available
+only to an actual loopback TCP peer, not over a Unix-domain socket or with a
+remote proxy token. The usual Host and Origin checks apply. Local TCP `/stats`
+also includes counts of current quota snapshots by header family; nonlocal and
+Unix-socket callers do not receive that field.
+
+The proxy observes only the final successful or 429 response, including for
+streaming requests, without delaying until the body ends. Headers still reach
+the caller unchanged. Snapshots are advisory: the proxy neither polls the
+provider nor enforces a quota, and these values are not usage or billing data.
+Missing, ambiguous or malformed fields are omitted; a reported zero is not
+missing. OpenAI resets are relative milliseconds at observation time;
+Anthropic resets are validated UTC timestamps. Use `age_seconds` to judge
+freshness; remaining counters do not tick down locally.
+
+Up to 64 snapshots are retained in memory for five minutes, with the oldest
+evicted first. Requests without a provable credential and model scope are not
+observed. Rows contain only the header family, validated quota fields, and age:
+no credentials, identifiers, upstream URL, model, or payload. Nothing is saved
+to disk. On a shared host, any local client admitted by the proxy can see these
+rows, including those from other credentials. A reverse proxy that connects
+over loopback makes its remote clients appear local; do not expose `/quota`
+or local `/stats` through such a proxy to untrusted users.
+
+### Proxy workers and upstream connection pool
+
+The proxy defaults to twice the available CPU count, with 4–16 workers, to
+allow for requests that spend most of their time waiting for upstream I/O.
+Set `--workers` to override it, including `--workers 1` for constrained hosts.
+The pending queue defaults to twice the effective worker count; set
+`--queue-capacity` to override it.
+
+The upstream pool retains at most 10 idle connections in total and 3 per
+endpoint by default. `--upstream-pool-max-idle` and
+`--upstream-pool-max-idle-per-host` accept 0–256; a zero for either disables
+idle reuse without limiting active exchanges. The same settings are available
+under `[proxy]` as `upstream_pool_max_idle` and `upstream_pool_max_idle_per_host`,
+or via `TOKENFOLD_PROXY_UPSTREAM_POOL_MAX_IDLE` and
+`TOKENFOLD_PROXY_UPSTREAM_POOL_MAX_IDLE_PER_HOST`. `config show` reports the
+effective values and their sources. Proxies with a nondefault pool are not
+eligible for launcher reuse.
+
+### Private provider attempt log
+
+`--log-file PATH` writes one JSON line per completed provider attempt, including
+retry attempts. It keeps the existing stderr output unchanged. Use a dedicated
+path in a directory you control. The proxy omits model names, uses a separate
+proxy-generated ID across retries, and never writes bodies, headers, upstream URLs or credentials to this
+file. `config show` reports only whether it is configured and its source.
+
+The proxy requires owner-only permissions, refuses links and foreign file
+formats, and reserves `PATH.lock` for its writer lock and `PATH.1` for its one
+rotated generation. Each active generation is capped at 4 MiB. The proxy writes
+after responding, so an abrupt stop can lose pending attempt records. An ongoing
+write failure stops diagnostic logging with a warning; it does not change the
+provider response. `--stateless` cannot use the attempt log, and a proxy with
+file logging is not eligible for launcher reuse.
+
+Use `[proxy].log_file` in trusted TOML or `TOKENFOLD_PROXY_LOG_FILE` in the
+environment. `TOKENFOLD_LOG` is a fallback path when the explicit environment
+variable is not set. The command-line flag takes precedence over both.
+
+### Opt-in compression receipts
+
+Use `--receipts-dir PATH`, `[proxy].receipts_dir`, or
+`TOKENFOLD_PROXY_RECEIPTS_DIR` to store metadata-only receipts in an existing,
+dedicated directory that other users cannot write. A successful local
+compression or a forwarded request with an applied rewrite and an upstream
+response can carry an opaque
+`X-TokenFold-Receipt-Id` header. Look for `<id>.receipt.json`; when the attempt
+log is enabled, a forwarded request uses that same ID there. Caller-supplied
+request IDs are not used as filenames. Forwarding in observe mode and provider
+token-count requests do not create receipts; explicit local calls still do.
+
+Files contain compression status, available token counts, budget and retrieval
+metadata, and the policy digest sent in `X-TokenFold-Feature-Digest`. Older files
+without the digest remain readable. Files do not contain request or response
+bodies, tool names, paths, original content, or credentials. The proxy writes owner-only files
+after responding; a stopped process or file error can leave a header without
+a saved receipt. It keeps the latest 256 receipts and reserves the
+`.tokenfold-receipts.lock` and `.tokenfold-receipt.pending` names for its use.
+If an interrupted write leaves an unreadable pending file, startup refuses
+the directory rather than deleting a file it cannot verify.
+Stateless proxies cannot write receipts; proxies configured to write them are
+not eligible for launcher reuse.
+
+### Upstream timeouts
+
+`--upstream-timeout-secs` caps the whole upstream exchange, including response
+streaming. The default is 300 seconds for standalone proxies and Codex, and 660
+seconds for a proxy started by `tokenfold launch claude`. An explicit setting
+still wins. Further optional phase limits can expire first:
+
+| Flag | Phase |
+| --- | --- |
+| `--connect-timeout-secs` | Establish the upstream socket, including the TLS handshake. |
+| `--response-timeout-secs` | Receive the complete response headers. |
+| `--stream-timeout-secs` | Receive the response body, buffered or streamed. This is a total body deadline, not an idle timeout. |
+
+Each accepts 1–86400 seconds and the standard proxy env and TOML spellings.
+A timeout before response delivery returns HTTP 504. A timeout after streaming
+has begun ends the stream and records a timed-out attempt without rewriting
+its status. Automatic launcher reuse requires the matching default exchange
+cap and no custom phase limits. To offer a standalone proxy for Claude reuse,
+configure `--client-usage uncompressed --upstream-timeout-secs 660` and leave
+the other reuse settings at their defaults.
+
+### Upstream retries
+
+The proxy does not retry by default. Set `--retry-max-attempts N` (0–3 extra
+attempts) in trusted startup configuration to retry HTTP 429, HTTP 529 or a
+temporary failure while establishing the upstream connection. The proxy
+resends the same admitted bytes to the same destination. Transport failures
+after sending the request, including read errors and stalls in a started
+response body, are not retried.
+
+The proxy honors both forms of [`Retry-After`](https://www.rfc-editor.org/rfc/rfc9110.html#name-retry-after):
+delay seconds and an HTTP date. The whole-exchange deadline includes the wait
+and all attempts. Invalid or repeated hints, waits over 30 seconds, or waits
+that will not fit the remaining deadline leave the original upstream response
+intact. Without a hint (or after a connection failure), the proxy waits
+100 milliseconds before retrying. Enabling retries prevents automatic reuse on
+both sides: a retry-enabled proxy isn't offered, and a retry-enabled launch
+won't borrow a default proxy.
+
+Measurement events share the request ID and number each actual attempt
+starting at 1. An intermediate refusal body that the proxy discards cannot
+report usage. The analytics ledger keeps one row per client request.
+
+### Local proxy discovery
+
+Once bound, the native proxy publishes its actual socket in
+`run/proxy-<port>.json` under the Tokenfold data root. Set
+`TOKENFOLD_DATA_DIR` to an absolute path to choose that root. The proxy holds
+the port's lock until it exits. The record and `/health` share the
+service identity, version, preset, process and instance IDs, and a hash
+of the parsed upstream base URL. The hash includes the mount path without
+publishing it in the registry. Treat the record as a discovery hint, not
+proof that the process is still running.
+
+`--idle-exit-secs N` stops the proxy after that many seconds with no active
+or queued requests. Health and readiness polling do not reset the timer.
+Active requests, including streaming responses, can finish before the
+timer starts. A normal exit removes the run record; after a forced exit,
+the next lock owner can replace a stale record. The lock filename can
+remain even when no process holds it.
+
+`--stateless` skips the run file and analytics ledger and uses in-memory
+retrieval and observation state. It cannot be combined with a persistent
+store, an observation ledger path, an observation cache directory, or reversible forwarding. Use it when
+there is no writable absolute data root or the proxy must not publish state.
+
+### Observe mode
+
+Run `tokenfold-proxy --upstream https://api.openai.com --observe` to see what
+compression might save before enabling rewrites. Set the same mode with
+`TOKENFOLD_PROXY_OBSERVE=true` or `observe = true` in trusted `[proxy]` settings.
+Do not combine it with `--no-compress`, which skips the compression pass entirely.
+
+Observe mode always sends admitted provider request bodies **byte for byte**.
+That also means it **does not redact the forwarded body**; use it only with
+an upstream that is already trusted to receive the original input. It does
+not change local `/v1/compress`, upload limits, or provider response bodies. It
+does not retain originals or update observation sessions. Encoded, oversized,
+client-bypassed, malformed, or unmeasurable requests do not get projections.
+
+Look for `"status":"observed"` in the proxy's terminal measurement log and
+in `recent_requests` from `GET /stats` when analytics is enabled.
+`projected_saved_tokens`, when present, is an estimate from the dry run,
+not a reduction in billed or transmitted tokens. The run records zero actual
+savings in the ledger and does not alter provider usage. The provider unit
+adapter projects a byte-based estimate without using session history.
+
+### Claude client usage
+
+`tokenfold-proxy --client-usage provider` (the default) leaves the provider's
+response usage unchanged. Opt into `--client-usage uncompressed` to help
+Claude Code compact when it would have without the proxy. The equivalent trusted
+settings are `TOKENFOLD_PROXY_CLIENT_USAGE=uncompressed` and
+`client_usage = "uncompressed"` in `[proxy]`.
+`tokenfold launch claude` selects this mode and reports it in `--dry-run`.
+
+After compressing an Anthropic Messages request, Tokenfold adds its estimated
+savings to client-facing `input_tokens` in buffered JSON or in eligible
+`message_start` and cumulative `message_delta` events over HTTP/1.1. Tokenfold
+does not change cache counters, output tokens, provider measurement, or the ledger.
+`X-TokenFold-Client-Usage: uncompressed-estimate` indicates the projection for
+JSON or that it is enabled for an SSE response; it is not a billing figure or
+guarantee that the estimate matches Claude's tokenizer. Observe mode, upstream
+errors, encoded responses, and integrity-protected responses are not rewritten.
+
+### Anthropic context-limit warnings
+
+On a successful Messages request with an estimated forwarded input of at least
+90% of its known context window, the proxy adds
+`X-TokenFold-Context-Warning: estimated-input=N; limit=M; source=provider`
+(or `source=registry`). The input count is a byte-based estimate of the whole
+request, including any cached prefix. The warning never rejects or shrinks a
+request, and it does not add `max_tokens` to the input estimate.
+
+The proxy remembers numeric context-overflow errors for up to 30 minutes,
+scoped to the upstream URL, model, credentials, and protocol/beta headers.
+Otherwise it uses the trusted model table when available. `Anthropic-Beta`
+is forwarded unchanged and uses a separate learned scope; the
+`context-1m-2025-08-07` header alone does not assume a million-token limit.
+Learning is in-memory only and does not log provider error text.
+This advisory inspects admitted JSON requests up to 8 MiB (independent of the
+compression cap) and error responses up to 16 KiB.
+
+### Trusted upstream routing
+
+`--upstream` remains required and handles forwarding requests with no matching
+route. Add repeatable `--route PREFIX=URL[,name=N][,provider=LABEL]` settings to select other
+upstreams by path:
+
+```sh
+tokenfold-proxy --upstream https://api.openai.com \
+  --route '/v1/messages=https://api.anthropic.com,name=anthropic'
+```
+
+The longest whole-segment prefix wins: `/v1/messages` matches itself and
+`/v1/messages/batches`, not `/v1/messages-extra`. Matching is case-sensitive,
+does not decode escaped separators, and ignores the query. Trailing slashes in
+configured prefixes do not change the match. `/` matches every forwarding path.
+The proxy appends the **entire incoming path and query** to the selected base URL.
+Local control endpoints always stay local, and provider errors do not fall back
+to the default.
+
+Every destination follows the same validation as `--upstream` (no credentials,
+query, or fragment; non-loopback HTTP requires `--insecure-upstream`). A literal comma in a
+base URL path must be encoded as `%2C`. Prefixes and optional names must be
+unique; names use ASCII letters, digits, hyphens, or underscores.
+Only route count and source appear in
+`config show`. The other trusted sources are newline-separated
+`TOKENFOLD_PROXY_ROUTE` and the `routes` array under the `[proxy]` TOML table.
+Each higher-priority source replaces the entire route list.
+
+Clients can select a named route with `X-TokenFold-Upstream: anthropic`.
+To also allow origin selectors, configure repeatable
+`--allow-client-upstream https://api.example.com`. The trusted TOML setting is
+`[proxy].allow_client_upstream` (an array of origins); the corresponding
+`TOKENFOLD_PROXY_ALLOW_CLIENT_UPSTREAM` is comma-separated.
+
+An allowed origin matches by scheme, literal host (case-insensitive), and
+effective port. It cannot include credentials, a path beyond `/`, a query,
+or a fragment. The proxy always connects to the configured destination;
+the client's selector is never forwarded, used as a connection URL, or
+echoed. With client selection configured, unknown or repeated selectors give
+HTTP 400 before forwarding. Without any named routes or allowlisted origins,
+the header is ignored and stripped as before. Explicit forwarding-session
+pins are isolated by the selected base URL when this feature is enabled.
+
+### Local OpenAI-compatible servers
+
+Use a numeric loopback address (`127.0.0.1` or `[::1]`) for plaintext upstreams
+on the same machine. Without `--insecure-upstream`, these connections always
+go directly to loopback, even when other upstreams use an outbound proxy.
+Hostnames, including `localhost`, do not qualify for this exception.
+
+For a server already running on your machine, choose the corresponding
+Tokenfold command and point the OpenAI-compatible client at
+`http://127.0.0.1:8765/v1`. Do not append `/v1` to the upstream URL: the client
+already sends `/v1/chat/completions` or `/v1/models`.
+
+| Backend | Example Tokenfold command (adjust the upstream port if needed) |
+| --- | --- |
+| [Ollama](https://github.com/ollama/ollama/blob/main/docs/api/openai-compatibility.mdx) | `tokenfold-proxy --bind 127.0.0.1:8765 --upstream http://127.0.0.1:11434 --upstream-provider ollama` |
+| [vLLM](https://docs.vllm.ai/en/stable/getting_started/quickstart/) | `tokenfold-proxy --bind 127.0.0.1:8765 --upstream http://127.0.0.1:8000 --upstream-provider vllm` |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) | `tokenfold-proxy --bind 127.0.0.1:8765 --upstream http://127.0.0.1:9931 --upstream-provider llama.cpp` |
+
+These local backend labels only appear as `provider_label` in forwarding
+measurements; they do not change protocol detection or infer token usage. Use
+`--upstream-provider openai-compatible` for another compatible backend, or set
+the default label in `[proxy].upstream_provider` or `TOKENFOLD_PROXY_UPSTREAM_PROVIDER`.
+For a named route, set `provider=LABEL` in the route entry. An exact-origin
+selector does not inherit a label even if it matches the same origin.
+The proxy tests the shared wire contract against loopback fixtures; supported
+model features still depend on the backend and model you run.
+
+### Operator-supplied route headers
+
+Set `--route-header Authorization=ENV:PROVIDER_AUTH` for the default upstream.
+For a route configured with `name=anthropic`, set
+`--route-header anthropic:X-Api-Key=ENV:ANTHROPIC_API_KEY` instead. Repeat the
+flag for additional fields. Trusted configuration can also use a
+`[proxy].route_headers` array or comma-separated `TOKENFOLD_PROXY_ROUTE_HEADER`.
+As with routes, a higher-priority source replaces the whole list.
+
+The proxy reads the values from its own environment at startup and replaces all
+client copies of the configured fields, ignoring header-name case. A named
+route gets its own headers whether selected by path or by name. An allowlisted
+origin selected by URL does not inherit those headers, even at the same origin.
+Missing or invalid values, duplicate fields on one route, and transport,
+framing, or proxy-control fields are rejected at startup. `config show` lists
+only the count and source. Restart the proxy to rotate a value; the route will
+not reuse replay state or learned limits from its previous headers.
+
+Use HTTPS for credential-bearing upstreams. Admitted forwarding clients can
+use the configured credentials on routes they can select or reach by path;
+do not expose those routes to clients you do not trust.
+The proxy forwards upstream responses rather than screening them for credentials,
+so use only trusted upstreams that do not echo secret request headers.
+`tokenfold launch` shares its environment with the launched client; run the
+proxy separately if that client process must not have access to the variables.
+
+### Outbound corporate proxy
+
+Set `--http-proxy https://proxy.example.com:8443`,
+`TOKENFOLD_PROXY_HTTP_PROXY`, or `http_proxy` under `[proxy]` to use an
+HTTP(S) CONNECT proxy for outbound provider requests. Local control endpoints
+and plaintext numeric-loopback upstreams admitted without `--insecure-upstream`
+never use it. An explicit proxy overrides the ambient proxy and its bypass
+list. Use a trusted environment or config file for proxy credentials rather
+than putting them on the command line. Use HTTPS to protect proxy credentials
+in transit; Tokenfold does not include the proxy URL in `config show` or errors.
+
+With no explicit proxy, the default honors `ALL_PROXY`, `HTTPS_PROXY`,
+`HTTP_PROXY` and their lowercase variants, plus `NO_PROXY`. A numeric-loopback
+default without path routes stays direct when no explicit proxy is configured,
+even if other origins are allowlisted. Use
+`--no-env-proxy`, `TOKENFOLD_PROXY_NO_ENV_PROXY=true`, or `no_env_proxy = true`
+under `[proxy]` to ignore ambient settings. This does not disable a proxy
+configured explicitly. Launcher-owned plaintext upstreams must be direct
+numeric loopback, and the launcher will not borrow a proxy with custom egress.
+Explicit proxy URLs support simple Basic credentials in userinfo; percent
+escapes there are rejected rather than sent as literal password characters.
+CONNECT setup is checked against the connect deadline, including HTTPS gateway
+TLS. HTTPS providers still require a separate, verified origin TLS handshake.
+
+### Upstream TLS trust
+
+HTTPS uses the bundled Mozilla roots plus the operating system's trusted roots:
+the Windows certificate store, the macOS keychain, or the system CA bundle on
+Linux. The system loader honors `SSL_CERT_FILE` and `SSL_CERT_DIR` as overrides
+for the **system** source; the bundled roots still apply.
+
+For a private CA, set `--ca-bundle PATH`, `TOKENFOLD_PROXY_CA_BUNDLE`, or
+`ca_bundle` in the trusted `[proxy]` table. The file must contain one or more
+valid PEM CA certificates, not private keys. That bundle adds trust for
+**all** configured upstreams and any HTTPS CONNECT proxy; it does not replace
+the other roots or disable hostname verification. An unreadable or invalid
+explicit bundle stops startup.
+The proxy reads trust roots at startup; restart after changing them.
+An explicit CA bundle, or either `SSL_CERT_FILE` or `SSL_CERT_DIR` being set,
+disables automatic launcher reuse on both sides, even if the value is empty.
+`tokenfold config show` reports only whether the bundle is configured and its
+source. `--insecure-upstream` permits explicitly configured HTTP destinations
+but does not weaken HTTPS checks.
+
+### Forwarding size limits
+
+`--max-body-bytes` is the admission limit (100 MiB by default). The proxy
+rejects requests above it with HTTP 413. A custom admission or compression
+inspection limit disables automatic launcher reuse, so a launch cannot silently
+inherit different limits from a running proxy. `--max-compress-bytes` instead limits
+inspection and compression of bodies admitted for forwarding. It defaults to
+256 KiB (262,144 bytes). Over that cap, the proxy sends the body byte-for-byte
+unchanged, without compression-path parsing, redaction, or local storage.
+The independently bounded context advisory can still inspect Anthropic
+Messages. The proxy returns the
+upstream response with `X-TokenFold-Skip-Reason: oversized`, unless another
+passthrough reason applies. A body exactly at the cap is still eligible for
+compression. Set the cap to `0` to skip inspection of all nonempty forwarding
+bodies. The cap does not change local `/v1/compress` or retrieval.
+
+Configure it with the flag, `TOKENFOLD_PROXY_MAX_COMPRESS_BYTES`, or
+`[proxy].max_compress_bytes`. The local Windows release-build pilot used one
+worker and synthetic tool schemas over loopback. At 256 KiB, its observed p95
+was 145–170 ms in two short runs, versus 229–243 ms at 512 KiB. This informed
+the default, not a hosted latency or allocation guarantee. Reproduce the
+uncapped pilot with `python eval/research/measure_proxy_compression_cap.py
+<proxy-binary> --cap 104857600`.
+
+Run `tokenfold config show` (optionally with `--config PATH`) for a JSON
+snapshot of local CLI settings and trusted proxy startup settings, including
+their policy and analytics settings. Values are labeled by source: flag,
+environment, config file, or default. The effective local compressor deny
+list can combine sources. Paths, namespaces, URLs and host lists are shown
+as presence or counts rather than raw values.
+
+`--preset`, `--target-tokens` and `--format` preview local CLI options.
+`--request-preset` and `--request-target-tokens` instead preview the
+corresponding proxy request headers in `proxy_request`:
+
+```sh
+tokenfold config show --target-tokens 1000 --request-preset conservative --request-target-tokens 800
+```
+
+The snapshot does not read a payload, make a request, inspect a running
+daemon's flags, or authorize storage or a transform. Command-specific safety
+checks still apply when the actual command runs.
+
+### Proxy retention
+
+The proxy uses one store for publication, lookup and cleanup. The
+`memory` backend lasts only as long as that proxy process; reversible
+pruning still requires a durable filesystem store.
+Choose the backend and root with `--retrieval-backend` and
+`--retrieval-store-path`. Their `TOKENFOLD_PROXY_*` environment twins
+override the corresponding `TOKENFOLD_RETRIEVAL_BACKEND` /
+`TOKENFOLD_RETRIEVAL_STORE_PATH` aliases. In trusted config, the corresponding
+`[proxy]` keys beat the shared `[retrieval].backend` /
+`[retrieval].store_path` defaults. Implicit global config discovery requires an
+absolute config root. An implicit filesystem store requires an absolute data root;
+otherwise pass `--retrieval-store-path`.
+
+The proxy accepts `--retrieval-ttl-secs` and `--retrieval-max-store-bytes`.
+Shared `TOKENFOLD_RETRIEVAL_TTL_SECONDS`, `TOKENFOLD_RETRIEVAL_MAX_STORE_BYTES`,
+`[retrieval].ttl_seconds`, and `[retrieval].max_store_bytes` remain supported
+as fallbacks in their environment or file layers. Clients cannot override
+TTL or quota.
+
+Background GC runs outside request handlers every hour by default. Set
+`--retrieval-gc-interval-secs` or its corresponding `TOKENFOLD_PROXY_*` or
+`[proxy]` setting. `TOKENFOLD_RETRIEVAL_GC_INTERVAL_SECS` and
+`[retrieval].gc_interval_secs` remain supported fallbacks;
+`0` disables it. Each scheduled attempt skips a busy store instead of
+waiting for its lock. Failed cleanup leaves the proxy serving requests and
+is retried at the next interval.
+
+### Filter a referenced original
+
+Use `tokenfold retrieve <hash-or-marker> --query "parser EOF"`,
+`GET /v1/retrieve/<hash>?query=parser+EOF`, or a `query` string in the JSON
+body of `POST /v1/retrieve`. The MCP `tokenfold_retrieve` tool accepts the
+same filter alongside a `hash` or `marker`.
+
+A case-insensitive whole-word match on any query term returns the complete
+original; a nonmatch returns the usual missing result, with no content.
+Queries must contain a word and fit in 4096 UTF-8 bytes. Authorization,
+expiry and restore-size checks still apply before matching. This filter
+never searches other entries or returns snippets.
+
+### Retrieval activity
+
+`GET /v1/retrieve/stats` and unfiltered `GET /stats` report the proxy's
+in-memory `retrieval.hits`, `retrieval.misses` and `retrieval.expired`.
+Unfiltered MCP `tokenfold_stats` reports the same counters for that stdio
+session. Each explicit lookup counts once after query filtering. Invalid
+requests, namespace denials, byte-limit refusals and corpus discovery are
+not counted. No query text, hashes or original content are stored by these
+counters. They start at zero on restart and are not included in scoped or
+windowed ledger queries.
+
 ### Host-published MCP evidence search
 
-`tokenfold_retrieve` also accepts `query`, `namespace` and `top_k` (default 5, maximum 20).
+Without a hash or marker, `tokenfold_retrieve` accepts `query`,
+`namespace` and `top_k` (default 5, maximum 20) for ranked search.
 Search is opt-in: set `TOKENFOLD_RETRIEVAL_SEARCH_MANIFEST` to a host-owned JSON file:
 
 ```json
@@ -187,12 +1253,226 @@ absolute 64 KiB ceiling. Oversized hits are omitted with `over_budget`; no match
 Exact-hash retrieval remains available separately. Neither path re-executes a tool.
 
 
+### Provider observation routes
+
+The proxy identifies supported JSON `POST` routes using the path suffix:
+
+| Suffix | Adapter |
+| --- | --- |
+| `/chat/completions` | OpenAI Chat Completions |
+| `/v1/messages` | Anthropic Messages |
+| `/v1/responses`, `/backend-api/codex/responses` | OpenAI Responses |
+
+An upstream prefix can precede the suffix. Query parameters and request-body
+fields do not select a provider; the requested model is resolved within the
+selected provider. In the default `--cache-mode stable`, the adapter rewrites
+only eligible units and leaves the surrounding JSON untouched. Recognized
+sessions pin their first accepted lossless policy. Unit rewrites report a
+local byte-based estimate, not an exact provider token count. Unrelated routes
+and look-alike paths do not enable optional compression. Mandatory masking
+remains separate from route selection.
+
+For recurring agent tasks, see [how to keep the prompt layout stable](cache-layout.md).
+
+On Responses routes, eligible text in function and custom tool outputs can be
+compressed. The adapter preserves call IDs, tool inputs, item order, non-text
+parts and `previous_response_id`. Incomplete or mismatched visible call batches
+are kept unchanged.
+
+A wrapped Codex MCP result can be minified when it
+matches an MCP function call visible in the request. Only the JSON inside
+its text blocks is minified. Timing, framing, non-text blocks, and other
+fields stay intact. The proxy does not fold these frames or publish retrieval
+references inside them.
+
+Tokenfold does not relay WebSockets yet. After admission, a Responses WebSocket
+handshake receives a local `426`, the signal compatible Codex clients use to
+retry over HTTP/SSE. This is a client compatibility signal, not an advertisement
+of a supported upgrade. No upgrade is forwarded to the provider.
+
+`--cache-mode token` uses the current unit policy without reading or writing
+stable forwarding commitments. For the previous whole-envelope minifier on
+Chat Completions and Messages, use `--cache-mode token --envelope-minify`.
+Responses still uses its unit adapter. The old `--observations` switch is
+accepted but no longer required. Whole-envelope minification cannot be combined
+with that switch, reversible fidelity or a frozen prefix. The old whole-body
+compression receipt headers (such as `X-TokenFold-Status` and
+`X-TokenFold-Original-Tokens`) are not emitted for unit-only rewrites. To
+retain an entire forwarded Chat or Messages request with
+`X-TokenFold-Store-Originals: true`, use the explicit envelope mode. Lossless
+unit mode does not store whole requests; reversible forwarding can store
+selected originals only under its separate consent rules.
+
+A best-effort token target applies to the whole provider request, not each tool
+result. A new stable session can leave eligible results inline when it already
+meets its target, recording only fingerprints. After that, the stable session
+prioritizes the pinned representation over the soft target, even if a later
+turn becomes shorter. Previously sent inline results stay inline; new results
+can still compress.
+
+Set the same options with `cache_mode` and `envelope_minify` in trusted
+`[proxy]` settings, or use `TOKENFOLD_PROXY_CACHE_MODE` and
+`TOKENFOLD_PROXY_ENVELOPE_MINIFY`.
+
+#### Recompression result cache
+
+Stable sessions can reuse a previously verified lossless tool-result edit.
+The cache is scoped to the session, exact input unit, compressor policy and
+versions, and estimator. A hit still has to pass the round-trip check and the
+current envelope budget. It does not replay requests or reuse reversible
+retrieval references. Preview calls do not read or write this cache.
+
+The in-memory cache holds up to 64 results for at most five minutes or the
+configured session TTL, whichever is shorter. The input and result must each
+fit within 16 KiB. For restart reuse, set `--observation-cache-dir` (trusted
+`[proxy].observation_cache_dir`, or `TOKENFOLD_PROXY_OBSERVATION_CACHE_DIR`) to a
+dedicated private directory. The disk snapshot contains compressed tool-result
+text, not entire requests; it can still contain sensitive data. Recognized
+secrets are excluded. Timed requests perform no cache file I/O. Expired entries
+cannot be reused, but expiration is not secure erasure of an old snapshot.
+
+### Gemini native forwarding
+
+For a trusted Gemini upstream, use `--upstream-provider gemini` for the
+default upstream or `provider=gemini` in the operator's `--route` entry.
+The request and upstream paths must both be native
+`POST /v1beta/models/<model>:generateContent` or `:streamGenerateContent`
+paths. A matching path alone never enables rewriting. Vertex is not covered.
+
+With `--cache-mode token`, only the latest completely matched tool exchange
+is eligible. The default stable mode also requires an explicit
+`X-TokenFold-Session-Id` and one unambiguous upstream credential. Stable replay
+is scoped to the routed destination, model, operation, query and credentials.
+For a live session, later calls must append to the prior `contents` and keep
+other wire bytes unchanged. If Tokenfold cannot establish the prior wire
+prefix, including when the request grows past the compression limit, it
+returns a local `409` instead of sending incompatible history. A request
+bypass, host `--no-compress`, or Observe mode opts out; no continuity is
+claimed across that gap. Start a new session to establish a fresh baseline.
+Without a session, stable mode passes the body through. Only fingerprints
+are kept in the bounded session ledger. Expiry, eviction, or an in-memory
+restart without the optional ledger starts a new, unqualified history; this
+does not prove a provider cache hit.
+
+Only function-response JSON can have whitespace removed; replay applies only
+the exact edit previously proved at that position. Unknown earlier results,
+role text, media and signed parts are kept byte-for-byte. During opted-in
+rewriting, Tokenfold rejects
+requests locally if it cannot prove the protected parts unambiguously, detects
+a secret in one, or would have to change one to mask a secret. Gemini does
+not publish reversible originals. Local savings are estimated; the model
+comes from the path, not the JSON body.
+
+Native Gemini response accounting is separate and also works without opting
+into rewriting. Successful JSON-object or SSE responses (`?alt=sse`) stay
+byte-for-byte unchanged. SSE usage requires one JSON `data` line per event
+and a blank line (LF or CRLF). Tokenfold uses an explicit `totalTokenCount`
+from the latest snapshot, never a derived total. Cache-read and reasoning
+counts are recorded only when reported. JSON-array streams are not covered.
+
+### Anthropic cache layout diagnostics
+
+The proxy checks [Anthropic Messages cache markers](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
+on eligible JSON generation and count requests. It reports the first definite
+layout issue to stderr: an invalid marker, unsupported placement, too many
+breakpoints, out-of-order TTLs, or a conflicting automatic TTL. The check runs
+after the proxy chooses the outgoing bytes, uses only spare inspection time,
+and skips ambiguous JSON or uncertain automatic targets. It never moves or
+inserts a marker, retries a provider call, or rejects the request. No warning
+does not prove provider acceptance or a cache hit.
+
+As a separate advisory, a standalone ISO date in Anthropic system text may
+produce `system_prompt_date`, since changing early prompt text can reduce cache
+reuse. The diagnostic does not log the prompt or change forwarded bytes. It
+only inspects bounded text within the available inspection time.
+
+### Freeze the provider prefix
+
+Set `frozen_prefix_messages` under `[policy]` to leave the first N entries in
+`messages` (or provider `input`/`contents`) unchanged by optional rewrites.
+The default is `0`. A nonzero value is incompatible with whole-envelope
+minification. A parallel result batch that crosses the
+boundary stays entirely inline. Top-level system instructions and the tool
+catalog also stay unchanged; to prune reversibly with a frozen prefix, declare
+the compatible retrieval tool before freezing it.
+
+`/v1/compress` accepts `frozen_prefix_messages` as a nonnegative integer. A
+request can raise but cannot lower the host's minimum. For byte-exact input
+formatting, use a provider envelope as `content`, rather than the `messages`
+shortcut (which accepts parsed JSON). Mandatory masking may still change a
+frozen value. The setting is an explicit boundary, not automatic cache-lineage
+detection.
+
+### Anthropic token counts
+
+Anthropic `POST /v1/messages/count_tokens` uses the matching Messages route's
+compression policy and reads the same session context. It forwards to the
+count endpoint, not the generation endpoint, and never publishes observation
+commitments or stored originals. A provider count response is not billed use.
+With reversible forwarding and storage consent, the count can reuse a plan
+only if every reference it adds points to a verified live original in the
+allowed store and the host quota admits it. If verification fails or originals have
+not been stored yet, the proxy counts the unpruned input and reports
+`X-TokenFold-Skip-Reason: count_originals_unavailable` (or `deadline` when the
+check expires). That count does not predict a later request that successfully
+publishes new originals. A count is not a reservation of storage or policy.
+
+### Opt in to reversible provider forwarding
+
+Set `--fidelity reversible` (or `[proxy] fidelity = "reversible"`) to enable
+adapter-based forwarding. The default is `lossless`; this setting does not
+change the local `/v1/compress` endpoint. On a supported generation route, the
+client must also send `X-TokenFold-Store-Originals: true` and use an allowed
+namespace (`X-TokenFold-Retrieve-Store`, or `default` when omitted). Restrict namespaces with
+`TOKENFOLD_RETRIEVAL_AUTHORIZED_NAMESPACES` on a shared proxy. Reversible
+pruning needs a filesystem store and uses the host retention limits and
+`[policy] keep_ratio` (default `0.5` for this forwarding path).
+
+The proxy sends new references only after it stores the selected records as
+one batch. If a declaration is needed, `tokenfold_retrieve` is included in
+the byte and token savings check. It is not executed on the response path by
+this setting. The proxy does not store records from a request it had to mask,
+and bypassed, observe-only, and count-only calls cannot publish new references.
+
+A client-provided retrieval declaration is left unchanged. Only the known
+Tokenfold argument schema can authorize new references through a direct
+declaration. A recognized MCP alias suppresses duplicate injection; the name
+alone does not prove that the client can execute it or access the same store.
+Replayed tool results containing retrieval references, and results answering
+the retrieval tool itself, are kept byte-for-byte by the observation adapter.
+
+### Local compression sessions
+
+Set `session_id` in a `/v1/compress` JSON request, or use
+`X-TokenFold-Session-Id`. If you send both, they must match. Use a distinct ID
+for each conversation. A session selects the observation adapter for provider
+payloads. Generic data remains stateless; calls that keep the baseline or reject
+the request do not make commitments. The forwarding `--observe` flag does not change local
+compression calls.
+
+Replay the returned provider bytes under the same session ID. Already
+committed tool results and approved role replacements stay byte-for-byte as
+supplied, even if a later request changes representation. New results can
+still be compressed. The ledger does not reconstruct a caller-edited prefix,
+and unknown, expired or evicted sessions have no replay guarantee. Combine
+this with `frozen_prefix_messages` when the caller knows the prefix boundary.
+
+Explicit reversible provider requests use the same replay contract when pruning
+is authorized and the request declares a compatible retrieval tool. The proxy
+returns new retrieval references only after it stores the originals and records
+the verified session output. If either step fails, it returns the masked
+baseline without new references. Preview does not write either store.
+Reversible edits that would exceed the session's fingerprint capacity also keep
+the baseline rather than returning output that the session cannot record.
+
 ### Restart-safe observation commitments
 
-`tokenfold-proxy --observations --observation-ledger-path <host-owned-file>` opts into
-restart-safe observation idempotence. The default remains in-memory. The snapshot contains
-only SHA-256 session/content fingerprints and expiry metadata, never raw session IDs or
-observation text. The host must protect this file and its directory with service-account
+Set `--observation-ledger-path <host-owned-file>` to retain explicit session
+commitments across restarts for local compression sessions and stable provider
+forwarding. The default remains in-memory. The snapshot contains SHA-256 session/content
+fingerprints, expiry metadata and, for lossless upstream observations, the
+pinned compression settings. It never contains raw session IDs or observation
+text. The host must protect this file and its directory with service-account
 permissions. One proxy owns an OS file lock for its lifetime; simultaneous owners refuse
 startup rather than overwrite each other's commitments.
 
@@ -202,6 +1482,27 @@ TTLs are applied to original commitment age. Corruption, incompatible versions o
 wall-clock metadata refuse startup. A failed write clears trust and stops new commitments
 until restart. With a regressed wall clock, operators must not restore an older snapshot as
 an authoritative current ledger. This does not promise provider cache hits or compact history.
+With a positive compression deadline, a busy ledger or unfinished fingerprinting keeps
+the verified baseline. Persistent snapshots stream into a temporary file. For a timed request,
+staging stops early to leave up to 10 ms (at most half of the compression deadline) for
+synchronous disk flush and replacement. The deadline is checked again before replacing the
+previous snapshot; a canceled write leaves that snapshot intact. Individual disk operations
+can still add latency; the compression deadline does not bound filesystem or network I/O.
+
+In stable mode, the proxy can also recognize replay without an
+explicit session ID. It requires a supported bearer/API-key credential, the same
+upstream route and model, and a usable provider conversation ID or first visible
+assistant tool-call ID. A changing `previous_response_id` alone is not a lineage.
+Ambiguous envelopes, anonymous requests, and unsupported credentials do not gain
+inferred session state. Scope includes the outbound credential and account
+headers; neither is written to the ledger. A recognized lossless session pins
+its first accepted observation policy, including representation and preset,
+so the original input can be reprocessed with the same settings after restart.
+Current deadlines and stricter host protections still apply. Count requests may
+reuse a pin but never create or renew one; provider observe calls do not publish
+commitments. Older digest-only snapshots remain readable but cannot reconstruct a
+historical policy. This does not verify provider cache hits or freeze future
+engine versions. Reversible forwarding retains its separate storage admission.
 
 ### Explicit context selection (experimental)
 

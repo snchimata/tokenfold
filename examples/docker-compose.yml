@@ -1,0 +1,14 @@
+services:
+  tokenfold:
+    image: ${TOKENFOLD_IMAGE:?Set TOKENFOLD_IMAGE to a verified image reference}
+    environment:
+      TOKENFOLD_PROXY_TOKEN: ${TOKENFOLD_PROXY_TOKEN:?Set TOKENFOLD_PROXY_TOKEN}
+      TOKENFOLD_PROXY_UPSTREAM: ${TOKENFOLD_PROXY_UPSTREAM:?Set TOKENFOLD_PROXY_UPSTREAM}
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - tokenfold-data:/data
+    read_only: true
+
+volumes:
+  tokenfold-data:

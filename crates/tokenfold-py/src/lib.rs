@@ -23,7 +23,7 @@ use pyo3::IntoPyObjectExt;
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyOSError, PyUnicodeDecodeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList};
+use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 
 use tokenfold_core::retrieval_store::{RetrievalOutcome, RetrievalStore};
 use tokenfold_core::{
@@ -556,9 +556,7 @@ pub struct PyCompressionReport {
 /// Reads a receipt from `bytes` using the versioned reader.
 ///
 /// Exposed so a binding caller can read an *archived* receipt, not just one this process just
-/// produced. Going through the versioned reader is the point: an unrecognized `schema_version` is
-/// refused rather than best-effort parsed, so a caller can never be handed numbers from a contract
-/// this build does not actually read.
+/// produced. The versioned reader accepts the additive 2.x family and refuses unknown majors.
 ///
 /// v1 receipts are normalized on the way in (`mode` -> `preset`, plus the sections v1 predates),
 /// so an old receipt stays readable without ever inventing a measurement for a section that was
@@ -568,6 +566,155 @@ fn parse_report<'py>(py: Python<'py>, bytes: &[u8]) -> PyResult<Py<PyCompression
     let report = tokenfold_core::report::CompressionReport::parse_versioned(bytes)
         .map_err(|error| InvalidInputError::new_err(error.to_string()))?;
     report_to_py(py, &report)
+}
+
+/// Reads the JSON payload of a 1.x provider measurement event.
+#[pyfunction]
+fn parse_measurement_event(py: Python<'_>, bytes: &[u8]) -> PyResult<Py<PyAny>> {
+    let json = std::str::from_utf8(bytes)
+        .map_err(|_| InvalidInputError::new_err("measurement event is not UTF-8"))?;
+    let event = tokenfold_core::measurement::parse_event(json)
+        .map_err(|error| InvalidInputError::new_err(error.to_string()))?;
+    let value = serde_json::to_value(event).map_err(|e| InternalError::new_err(e.to_string()))?;
+    json_to_py(py, &value)
+}
+
+#[pyfunction(name = "_sdk_prepare_json")]
+fn sdk_prepare_json(py: Python<'_>, wire: String) -> PyResult<String> {
+    py.detach(move || tokenfold_adapters::sdk::prepare_json(&wire))
+        .map_err(|_| InternalError::new_err("native preparation failed"))
+}
+
+#[pyfunction(name = "_sdk_prepare_request_json")]
+fn sdk_prepare_request_json(py: Python<'_>, wire: String) -> PyResult<String> {
+    py.detach(move || tokenfold_adapters::sdk::prepare_request_json(&wire))
+        .map_err(|_| InternalError::new_err("native preparation failed"))
+}
+
+#[pyfunction(name = "_sdk_restore_json")]
+fn sdk_restore_json(py: Python<'_>, wire: String) -> PyResult<String> {
+    py.detach(move || tokenfold_adapters::sdk::restore_json(&wire))
+        .map_err(|_| InternalError::new_err("native restore failed"))
+}
+
+#[pyfunction(name = "_sdk_retrieve_tool_json")]
+fn sdk_retrieve_tool_json(protocol: &str) -> Option<String> {
+    tokenfold_adapters::sdk::retrieve_tool_json(protocol)
+}
+
+#[pyclass(name = "_SdkClient", frozen)]
+struct SdkClient(tokenfold_adapters::sdk::SdkClient);
+
+#[pymethods]
+impl SdkClient {
+    #[new]
+    fn new(options: &str) -> PyResult<Self> {
+        tokenfold_adapters::sdk::SdkClient::open(options)
+            .map(Self)
+            .map_err(InvalidInputError::new_err)
+    }
+
+    fn prepare_json(&self, py: Python<'_>, wire: String) -> PyResult<String> {
+        py.detach(|| self.0.prepare_json(&wire))
+            .map_err(|_| InternalError::new_err("native preparation failed"))
+    }
+
+    fn prepare_request_json(&self, py: Python<'_>, wire: String) -> PyResult<String> {
+        py.detach(|| tokenfold_adapters::sdk::client_prepare_request_json(&self.0, &wire))
+            .map_err(|_| InternalError::new_err("native preparation failed"))
+    }
+
+    fn validate_wrapper_options_json(&self, py: Python<'_>, wire: String) -> PyResult<String> {
+        py.detach(|| self.0.validate_wrapper_options_json(&wire))
+            .map_err(|_| InternalError::new_err("native wrapper validation failed"))
+    }
+
+    fn prepare_wrapper_json(&self, py: Python<'_>, wire: String) -> PyResult<String> {
+        py.detach(|| tokenfold_adapters::sdk::client_prepare_wrapper_json(&self.0, &wire))
+            .map_err(|_| InternalError::new_err("native wrapper preparation failed"))
+    }
+
+    fn begin_prepare(
+        &self,
+        py: Python<'_>,
+        wire: String,
+        counter_id: String,
+        request: bool,
+    ) -> PyResult<SdkPreparation> {
+        py.detach(|| {
+            tokenfold_adapters::sdk::client_begin_prepare(&self.0, &wire, &counter_id, request)
+        })
+        .map(|session| SdkPreparation(std::sync::Mutex::new(session)))
+        .map_err(InvalidInputError::new_err)
+    }
+
+    fn restore_json(&self, py: Python<'_>, wire: String) -> PyResult<String> {
+        py.detach(|| tokenfold_adapters::sdk::client_restore_json(&self.0, &wire))
+            .map_err(|_| InternalError::new_err("native restore failed"))
+    }
+
+    fn stats_json(&self) -> PyResult<String> {
+        self.0
+            .stats_json()
+            .map_err(|_| InternalError::new_err("native stats failed"))
+    }
+
+    fn doctor_json(&self, py: Python<'_>, facts: String) -> PyResult<String> {
+        py.detach(|| tokenfold_adapters::checks::sdk_json(&self.0, &facts))
+            .map_err(|_| InternalError::new_err("native doctor failed"))
+    }
+
+    fn close(&self) {
+        self.0.close();
+    }
+}
+
+#[pyclass(name = "_SdkPreparation", frozen)]
+struct SdkPreparation(std::sync::Mutex<tokenfold_adapters::sdk::PrepareSession>);
+
+#[pymethods]
+impl SdkPreparation {
+    fn action(&self, py: Python<'_>) -> PyResult<String> {
+        py.detach(|| self.0.lock().map_err(|_| "InvalidSdkStep")?.action())
+            .map_err(InvalidInputError::new_err)
+    }
+    fn step(&self, py: Python<'_>, reply: String) -> PyResult<String> {
+        py.detach(|| self.0.lock().map_err(|_| "InvalidSdkStep")?.step(&reply))
+            .map_err(InvalidInputError::new_err)
+    }
+    fn finish(&self, py: Python<'_>) -> PyResult<String> {
+        py.detach(|| self.0.lock().map_err(|_| "InvalidSdkStep")?.finish())
+            .map_err(InvalidInputError::new_err)
+    }
+}
+
+#[pyfunction(name = "_sdk_begin_prepare")]
+fn sdk_begin_prepare(
+    py: Python<'_>,
+    wire: String,
+    counter_id: String,
+    request: bool,
+) -> PyResult<SdkPreparation> {
+    py.detach(move || tokenfold_adapters::sdk::begin_prepare(&wire, &counter_id, request))
+        .map(|session| SdkPreparation(std::sync::Mutex::new(session)))
+        .map_err(InvalidInputError::new_err)
+}
+
+/// Classify text or bytes without changing the input.
+#[pyfunction]
+fn detect(payload: &Bound<'_, PyAny>) -> PyResult<String> {
+    let bytes = if let Ok(bytes) = payload.cast::<PyBytes>() {
+        bytes.as_bytes()
+    } else if let Ok(text) = payload.cast::<PyString>() {
+        text.to_str()
+            .map_err(|_| InvalidInputError::new_err("detector text is not well-formed Unicode"))?
+            .as_bytes()
+    } else {
+        return Err(InvalidInputError::new_err(
+            "detector input must be str or bytes",
+        ));
+    };
+    Ok(tokenfold_core::router::detect(bytes).to_string())
 }
 
 fn report_to_py(
@@ -866,7 +1013,8 @@ fn run_compress(
         format,
         bytes: bytes.clone(),
     };
-    let out = tokenfold_core::compress(input, &resolved_policy).map_err(map_err)?;
+    let out =
+        tokenfold_core::pipeline::compress_resolved(input, &resolved_policy).map_err(map_err)?;
     check_estimator_budget_gate(
         &out.report,
         resolved_policy.target_tokens,
@@ -1136,6 +1284,15 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compress, m)?)?;
     m.add_function(wrap_pyfunction!(inspect, m)?)?;
     m.add_function(wrap_pyfunction!(parse_report, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_measurement_event, m)?)?;
+    m.add_function(wrap_pyfunction!(sdk_prepare_json, m)?)?;
+    m.add_function(wrap_pyfunction!(sdk_prepare_request_json, m)?)?;
+    m.add_function(wrap_pyfunction!(sdk_begin_prepare, m)?)?;
+    m.add_function(wrap_pyfunction!(sdk_restore_json, m)?)?;
+    m.add_function(wrap_pyfunction!(sdk_retrieve_tool_json, m)?)?;
+    m.add_class::<SdkClient>()?;
+    m.add_class::<SdkPreparation>()?;
+    m.add_function(wrap_pyfunction!(detect, m)?)?;
     m.add_function(wrap_pyfunction!(decode, m)?)?;
     m.add_function(wrap_pyfunction!(retrieve, m)?)?;
     fit::register(py, m)?;

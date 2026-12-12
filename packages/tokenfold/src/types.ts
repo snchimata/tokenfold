@@ -1,3 +1,4 @@
+import { types as nodeTypes } from 'node:util';
 import { AccountingError, BudgetIndeterminateError, BudgetUnmetError, InvalidInputError, nativeError } from './errors.js';
 import { native } from './native.js';
 
@@ -24,6 +25,7 @@ export interface FitWarning { readonly code: string; readonly message: string }
 export interface TimingsMs { readonly total: number | null; readonly core: number | null; readonly accounting: number | null; readonly scoreQueue: number | null; readonly startup: number | null; readonly scoring: number | null }
 export interface Receipt {
   readonly kind: 'tokenfold.fit'; readonly schemaVersion: '1.0'; readonly format: FitFormat;
+  readonly featureDigest?: string;
   readonly budgetMode: BudgetMode; readonly budgetStatus: BudgetStatus; readonly reason: FitReason | null;
   readonly targetTokens: number; readonly originalTokens: number | null; readonly baselineTokens: number | null; readonly finalTokens: number | null;
   readonly accounting: Accounting; readonly coreTransforms: readonly string[]; readonly scorerAttempted: boolean; readonly scorerSucceeded: boolean;
@@ -76,32 +78,68 @@ export function freeze<T>(value: T): T {
   if (value && typeof value === 'object') { for (const child of Object.values(value)) freeze(child); Object.freeze(value); }
   return value;
 }
+function hasJsonHook(prototype: object): boolean {
+  const descriptor = Object.getOwnPropertyDescriptor(prototype, 'toJSON');
+  return descriptor !== undefined && (Object.hasOwn(descriptor, 'value')
+    ? typeof descriptor.value === 'function'
+    : descriptor.get !== undefined);
+}
+// A plain prototype does not erase these internal brands.
+export function hasOpaqueToolBrand(value: object): boolean {
+  return nodeTypes.isDate(value) || nodeTypes.isUint8Array(value);
+}
 /** Reject JSON coercions before serialization; native code owns source limits and policy. */
-export function json(value: unknown): string {
+export function json(value: unknown, pathErrors = false): string {
   const active = new Set<object>();
+  const path: Array<[number, boolean]> = [];
+  let diagnostic: InvalidInputError | undefined;
+  const invalid = (kind: string): never => {
+    // Positions avoid logging arbitrary object keys or host type names.
+    const where = pathErrors ? ` at $${path.map(([i, member]) => `[${member ? 'member ' : ''}${i}]`).join('')}` : '';
+    diagnostic = new InvalidInputError(`${kind}${where}`);
+    throw diagnostic;
+  };
   const walk = (v: unknown, depth: number): void => {
-    if (depth > 70) throw new InvalidInputError('invalid JSON depth');
+    if (depth > (pathErrors ? 64 : 70)) invalid('invalid JSON depth');
     if (v === null || typeof v === 'boolean') return;
-    if (typeof v === 'string') { if (!v.isWellFormed()) throw new InvalidInputError('invalid Unicode'); return; }
+    if (typeof v === 'string') { if (!v.isWellFormed()) invalid('invalid Unicode string'); return; }
     if (typeof v === 'number') {
-      if (!Number.isFinite(v) || (Number.isInteger(v) && !Number.isSafeInteger(v))) throw new InvalidInputError('invalid JSON number');
+      if (!Number.isFinite(v)) invalid('non-finite number');
+      if (Number.isInteger(v) && !Number.isSafeInteger(v)) invalid('unsafe integer');
       return;
     }
-    if (!v || typeof v !== 'object' || active.has(v)) throw new InvalidInputError('invalid JSON value');
+    if (typeof v !== 'object' || v === null) return invalid(`unsupported ${typeof v}`);
+    if (nodeTypes.isProxy(v) || hasOpaqueToolBrand(v)) invalid('unsupported object');
+    if (active.has(v)) invalid('cyclic object');
+    const array = Array.isArray(v);
     const proto = Object.getPrototypeOf(v);
-    if (!Array.isArray(v) && proto !== Object.prototype && proto !== null) throw new InvalidInputError('expected plain JSON');
-    active.add(v);
-    for (const key of Reflect.ownKeys(v)) {
-      if (Array.isArray(v) && key === 'length') continue;
-      const descriptor = Object.getOwnPropertyDescriptor(v, key)!;
-      if (typeof key !== 'string' || !descriptor.enumerable || !('value' in descriptor)) throw new InvalidInputError('invalid JSON property');
-      walk(key, depth); walk(descriptor.value, depth + 1);
+    if (array ? proto !== Array.prototype : proto !== Object.prototype && proto !== null) {
+      invalid('unsupported object');
     }
-    if (Array.isArray(v) && (Object.keys(v).length !== v.length || !Object.keys(v).every((key,index) => key === String(index)))) throw new InvalidInputError('sparse JSON array');
+    active.add(v);
+    let index = 0;
+    for (const key of Reflect.ownKeys(v)) {
+      if (array && key === 'length') continue;
+      if (pathErrors) path.push([index++, !array]);
+      const descriptor = Object.getOwnPropertyDescriptor(v, key);
+      if (typeof key !== 'string' || !descriptor?.enumerable || !('value' in descriptor)) return invalid('invalid JSON property');
+      walk(key, depth); walk(descriptor.value, depth + 1);
+      if (pathErrors) path.pop();
+    }
+    if (array && (Object.keys(v).length !== v.length || !Object.keys(v).every((key,i) => key === String(i)))) invalid('sparse JSON array');
     active.delete(v);
   };
-  try { walk(value, 0); return JSON.stringify(value); }
-  catch { throw new InvalidInputError('invalid JSON input'); }
+  try {
+    // JSON.stringify consults inherited toJSON even on a validated plain object.
+    if (Object.getPrototypeOf(Array.prototype) !== Object.prototype ||
+        hasJsonHook(Object.prototype) || hasJsonHook(Array.prototype)) invalid('unsupported JSON serializer hook');
+    walk(value, 0);
+    return JSON.stringify(value);
+  }
+  catch (error) {
+    if (pathErrors && diagnostic && error === diagnostic) throw diagnostic;
+    throw new InvalidInputError('invalid JSON input');
+  }
 }
 export function tokenCount(value: unknown): TokenCount {
   if (!value || typeof value !== 'object') throw new AccountingError('invalid token count');

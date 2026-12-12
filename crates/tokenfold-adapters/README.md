@@ -2,9 +2,11 @@
 
 Explicit provider-wire adapters for Tokenfold. No provider SDK or model runtime is required.
 
-- `compress_for` and `verify_shape_parity`: OpenAI/Anthropic wire-shape checks.
-- `observation`: opt-in OpenAI tool-result JSON compression with envelope validation,
-  protected content, thresholds and no-growth fallback.
+- `compress_for`: legacy OpenAI Chat Completions and Anthropic Messages path.
+- `observation`: opt-in, byte-preserving tool-result splicing for explicit OpenAI Chat
+  Completions, OpenAI Responses, Anthropic Messages, and Gemini GenerateContent formats.
+  Gemini only minifies matched response objects, keeping their keys and values intact.
+  These adapters do not activate new proxy routes.
 - `session`: in-process commitments or opt-in locked, bounded fingerprint snapshots
   for restart-safe observation idempotence; not durable history compaction.
 - `dedup`: conservative duplicate encoding with public-decoder byte round-trip checks.
@@ -21,7 +23,8 @@ Explicit provider-wire adapters for Tokenfold. No provider SDK or model runtime 
 Policies are disabled by default. Callers own task association, authorized catalogs,
 discovery execution, prompt insertion and recovery. No host hooks are installed.
 Framework names denote compatible wire shapes, not independently qualified SDK integrations.
-JSON value preservation does not promise preservation of original JSON whitespace.
+The legacy path preserves JSON values, not whitespace. Observation splicing preserves
+all bytes outside the selected tool-result spans.
 
 ```rust
 use tokenfold_adapters::{compress_for, AdapterFormat};

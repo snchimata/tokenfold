@@ -1,0 +1,109 @@
+{
+  "agent": "Claude Code 2.1.178",
+  "route": "/v1/messages",
+  "history_key": "messages",
+  "envelope": {
+    "model": "claude-sonnet-4-6",
+    "max_tokens": 32000,
+    "tools": [
+      {
+        "name": "mcp__fixture__queue",
+        "description": "Return the synthetic fixture queue.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      }
+    ],
+    "system": [
+      {
+        "type": "text",
+        "text": "Synthetic replay fixture. Keep tool results readable.",
+        "cache_control": {
+          "type": "ephemeral",
+          "ttl": "1h"
+        }
+      }
+    ]
+  },
+  "appended": [
+    [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Call the fixture queue tool twice, first for alpha and then for bravo; then say Fixture complete."
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_000000000000000000000000",
+            "name": "mcp__fixture__queue",
+            "input": {
+              "name": "alpha"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "tool_use_id": "toolu_000000000000000000000000",
+            "type": "tool_result",
+            "content": [
+              {
+                "type": "text",
+                "text": "{\n  \"name\": \"alpha\",\n  \"jobs\": [\n    {\n      \"id\": 0,\n      \"worker\": \"fixture\",\n      \"ready\": true,\n      \"tags\": [\n        \"local\",\n        \"synthetic\"\n      ]\n    },\n    {\n      \"id\": 1,\n      \"worker\": \"fixture\",\n      \"ready\": true,\n      \"tags\": [\n        \"local\",\n        \"synthetic\"\n      ]\n    },\n    {\n      \"id\": 2,\n      \"worker\": \"fixture\",\n      \"ready\": true,\n      \"tags\": [\n        \"local\",\n        \"synthetic\"\n      ]\n    },\n    {\n      \"id\": 3,\n      \"worker\": \"fixture\",\n      \"ready\": true,\n      \"tags\": [\n        \"local\",\n        \"synthetic\"\n      ]\n    },\n    {\n      \"id\": 4,\n      \"worker\": \"fixture\",\n      \"ready\": true,\n      \"tags\": [\n        \"local\",\n        \"synthetic\"\n      ]\n    },\n    {\n      \"id\": 5,\n      \"worker\": \"fixture\",\n      \"ready\": true,\n      \"tags\": [\n        \"local\",\n        \"synthetic\"\n      ]\n    },\n    {\n      \"id\": 6,\n      \"worker\": \"fixture\",\n      \"ready\": true,\n      \"tags\": [\n        \"local\",\n        \"synthetic\"\n      ]\n    },\n    {\n      \"id\": 7,\n      \"worker\": \"fixture\",\n      \"ready\": true,\n      \"tags\": [\n        \"local\",\n        \"synthetic\"\n      ]\n    },\n    {\n      \"id\": 8,\n      \"worker\": \"fixture\",\n      \"ready\": true,\n      \"tags\": [\n        \"local\",\n        \"synthetic\"\n      ]\n    },\n    {\n      \"id\": 9,\n      \"worker\": \"fixture\",\n      \"ready\": true,\n      \"tags\": [\n        \"local\",\n        \"synthetic\"\n      ]\n    },\n    {\n      \"id\": 10,\n      \"worker\": \"fixture\",\n      \"ready\": true,\n      \"tags\": [\n        \"local\",\n        \"synthetic\"\n      ]\n    },\n    {\n      \"id\": 11,\n      \"worker\": \"fixture\",\n      \"ready\": true,\n      \"tags\": [\n        \"local\",\n        \"synthetic\"\n      ]\n    }\n  ]\n}"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_000000000000000000000001",
+            "name": "mcp__fixture__queue",
+            "input": {
+              "name": "bravo"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "tool_use_id": "toolu_000000000000000000000001",
+            "type": "tool_result",
+            "content": [
+              {
+                "type": "text",
+                "text": "{\n  \"name\": \"bravo\",\n  \"jobs\": [\n    {\n      \"id\": 0,\n      \"worker\": \"fixture\",\n      \"ready\": true,\n      \"tags\": [\n        \"local\",\n        \"synthetic\"\n      ]\n    },\n    {\n      \"id\": 1,\n      \"worker\": \"fixture\",\n      \"ready\": true,\n      \"tags\": [\n        \"local\",\n        \"synthetic\"\n      ]\n    },\n    {\n      \"id\": 2,\n      \"worker\": \"fixture\",\n      \"ready\": true,\n      \"tags\": [\n        \"local\",\n        \"synthetic\"\n      ]\n    },\n    {\n      \"id\": 3,\n      \"worker\": \"fixture\",\n      \"ready\": true,\n      \"tags\": [\n        \"local\",\n        \"synthetic\"\n      ]\n    },\n    {\n      \"id\": 4,\n      \"worker\": \"fixture\",\n      \"ready\": true,\n      \"tags\": [\n        \"local\",\n        \"synthetic\"\n      ]\n    },\n    {\n      \"id\": 5,\n      \"worker\": \"fixture\",\n      \"ready\": true,\n      \"tags\": [\n        \"local\",\n        \"synthetic\"\n      ]\n    },\n    {\n      \"id\": 6,\n      \"worker\": \"fixture\",\n      \"ready\": true,\n      \"tags\": [\n        \"local\",\n        \"synthetic\"\n      ]\n    },\n    {\n      \"id\": 7,\n      \"worker\": \"fixture\",\n      \"ready\": true,\n      \"tags\": [\n        \"local\",\n        \"synthetic\"\n      ]\n    },\n    {\n      \"id\": 8,\n      \"worker\": \"fixture\",\n      \"ready\": true,\n      \"tags\": [\n        \"local\",\n        \"synthetic\"\n      ]\n    },\n    {\n      \"id\": 9,\n      \"worker\": \"fixture\",\n      \"ready\": true,\n      \"tags\": [\n        \"local\",\n        \"synthetic\"\n      ]\n    },\n    {\n      \"id\": 10,\n      \"worker\": \"fixture\",\n      \"ready\": true,\n      \"tags\": [\n        \"local\",\n        \"synthetic\"\n      ]\n    },\n    {\n      \"id\": 11,\n      \"worker\": \"fixture\",\n      \"ready\": true,\n      \"tags\": [\n        \"local\",\n        \"synthetic\"\n      ]\n    }\n  ]\n}"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  ]
+}

@@ -1,0 +1,201 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import * as tf from '../dist/index.js';
+import { native } from '../dist/native.js';
+
+const fixtureRoot = new URL('../../../tests/fixtures/sdk-prepare/', import.meta.url);
+
+test('public root exposes the new in-process SDK, not the old CLI or fit API', async () => {
+  for (const name of ['prepare', 'prepareRequest', 'restore', 'retrieveTool', 'stats', 'Tokenfold']) {
+    assert.equal(typeof tf[name], 'function', name);
+  }
+  for (const name of ['fit', 'Receipt', 'EncodingCounter', 'InstallationError']) {
+    assert.equal(name in tf, false, name);
+  }
+  await assert.rejects(import('tokenfold/cli'), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
+  const lowlevel = await import('tokenfold/lowlevel');
+  assert.equal(lowlevel.detect(Uint8Array.of(0, 255)), 'binary');
+  assert.equal((await tf.prepare({ answer: 42 })).output, '{"answer":42}');
+});
+
+function withoutUnitTiming(reply) {
+  for (const unit of reply.receipt.units ?? []) {
+    assert.ok(Number.isSafeInteger(unit.elapsed_micros));
+    delete unit.elapsed_micros;
+  }
+  return reply;
+}
+
+test('private prepare matches the shared wire fixtures and optional installed Python', async () => {
+  const fixtures = ['lossless.json', 'modes.json', 'requests.json'].flatMap(name =>
+    JSON.parse(readFileSync(new URL(name, fixtureRoot), 'utf8')));
+  const callInputs = fixtures.map(({ call }) => [Object.hasOwn(call, 'protocol'), JSON.stringify(call)]);
+  const python = process.env.TOKENFOLD_TEST_PARITY_PYTHON;
+  const fromPython = python ? JSON.parse(execFileSync(python, ['-I', '-c', `
+import json, sys
+from tokenfold import _native
+print(json.dumps([json.loads((_native._sdk_prepare_request_json if is_request else _native._sdk_prepare_json)(wire))
+                  for is_request, wire in json.load(sys.stdin)]))
+`], { input: JSON.stringify(callInputs), encoding: 'utf8' })) : undefined;
+  const addon = native();
+  for (const [index, fixture] of fixtures.entries()) {
+    const [isRequest, wire] = callInputs[index];
+    const prepare = isRequest ? addon._sdkPrepareRequestJson : addon._sdkPrepareJson;
+    const reply = JSON.parse(await prepare(wire));
+    for (const [key, expected] of Object.entries(fixture.expected)) {
+      assert.deepEqual(reply[key], expected, `${fixture.name}: ${key}`);
+    }
+    assert.equal(reply.receipt.schema_version, '2.2');
+    assert.match(reply.receipt.feature_digest, /^[0-9a-f]{64}$/);
+    if (reply.mode !== 'optimize') {
+      assert.equal(reply.receipt.mode, reply.mode);
+      assert.equal(reply.receipt.would_save ?? null, reply.would_save);
+    }
+    if (isRequest) assert.equal(reply.receipt.units.length, 1);
+    withoutUnitTiming(reply);
+    assert.deepEqual(withoutUnitTiming(JSON.parse(await prepare(wire))), reply);
+    if (fromPython) assert.deepEqual(withoutUnitTiming(fromPython[index]), reply, fixture.name);
+  }
+});
+
+test('private custom counting follows the shared text and request transcripts', async () => {
+  const fixtures = JSON.parse(readFileSync(new URL('counter.json', fixtureRoot), 'utf8'));
+  for (const fixture of fixtures) {
+    const session = await native()._sdkBeginPrepare(JSON.stringify(fixture.call), fixture.counter_id, fixture.request);
+    await assert.rejects(session.finish(), /InvalidSdkStep/);
+    let action = JSON.parse(await session.action());
+    for (const [index, expected] of fixture.actions.entries()) {
+      assert.deepEqual(action, { action: 'count', candidate_id: index + 1, counter_id: fixture.counter_id,
+        purpose: expected.purpose, scope: fixture.scope, payload: expected.payload });
+      action = JSON.parse(await session.step(JSON.stringify({ candidate_id: action.candidate_id,
+        counter_id: fixture.counter_id, tokens: expected.tokens, basis: 'exact' })));
+    }
+    assert.deepEqual(action, {action: 'done'});
+    const reply = JSON.parse(await session.finish());
+    for (const [key, expected] of Object.entries(fixture.expected)) assert.deepEqual(reply[key], expected);
+    assert.equal(reply.receipt.sdk_accounting.counter_id, fixture.counter_id);
+    assert.equal(reply.receipt.budget, null);
+    await assert.rejects(session.finish(), /InvalidSdkStep/);
+  }
+});
+
+test('private restore follows the shared wire fixtures', async () => {
+  const fixtures = JSON.parse(readFileSync(new URL('restore.json', fixtureRoot), 'utf8'));
+  for (const { name, call, expected } of fixtures) {
+    assert.deepEqual(JSON.parse(await native()._sdkRestoreJson(JSON.stringify(call))), expected, name);
+  }
+});
+
+test('private restore refuses oversized expansion without output', async () => {
+  const text = `__tf_logfold1__\n["${'a'.repeat(1024)}"]${'\n0'.repeat(8193)}`;
+  const reply = JSON.parse(await native()._sdkRestoreJson(JSON.stringify({text})));
+  assert.deepEqual(Object.keys(reply), ['error']);
+  assert.equal(reply.error.code, 'too_large');
+  assert.equal(reply.error.class, 'refused_error');
+});
+
+test('private retrieval tool definitions match shared wire fixtures', () => {
+  for (const {protocol, expected} of JSON.parse(readFileSync(new URL('retrieval-tools.json', fixtureRoot), 'utf8'))) {
+    const definition = native()._sdkRetrieveToolJson(protocol);
+    assert.deepEqual(definition == null ? null : JSON.parse(definition), expected, protocol);
+  }
+});
+
+test('composed native client counts stepped results and closes', async () => {
+  const Client = native()._SdkClient;
+  const client = new Client('{"defaults":{"mode":"observe"}}');
+  const wire = JSON.stringify({input: {kind: 'text', text: '{ "a" : 1 }'}});
+  assert.equal(JSON.parse(await client.prepareJson(wire)).mode, 'observe');
+  const session = await client.beginPrepare(wire, 'test', false);
+  for (const [index, tokens] of [10, 6].entries()) {
+    await session.step(JSON.stringify({candidate_id: index + 1, counter_id: 'test', tokens, basis: 'exact'}));
+  }
+  assert.equal(JSON.parse(await session.finish()).would_save, 4);
+  const totals = JSON.parse(client.statsJson());
+  assert.equal(totals.calls, 2);
+  assert.equal(totals.saved, 0);
+  assert.ok(totals.would_save >= 4);
+  client.close();
+  assert.equal(JSON.parse(await client.prepareJson(wire)).error.code, 'closed');
+  assert.deepEqual(JSON.parse(client.statsJson()), totals);
+});
+
+test('private reversible prepare publishes restorable markers', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tokenfold-native-reversible-'));
+  try {
+    const detail = JSON.stringify('Keep the entire original record. '.repeat(24));
+    const rows = Array.from({length: 20}, (_, i) =>
+      `{"id":${18446744073709551615n - BigInt(i)},"detail":${detail}}`);
+    const text = `{"rows":[${rows.join(',')}]}`;
+    const store = {namespace: 'sdk', data_dir: dataDir};
+    const decision = JSON.parse(await native()._sdkPrepareJson(JSON.stringify({
+      input: {kind: 'text', text}, store, options: {fidelity: 'reversible', policy: {keep_ratio: 0.4}},
+    })));
+    assert.ok(decision.receipt.retrieval.marker_count > 1);
+    const restored = await native()._sdkRestoreJson(JSON.stringify({text: decision.output, store}));
+    assert.deepEqual(JSON.parse(restored), {output: text});
+
+    const request = JSON.stringify({
+      model: 'gpt-4o-2024-08-06',
+      messages: [
+        {role: 'assistant', tool_calls: [{id: 'result-1', type: 'function', function: {name: 'queue', arguments: '{}'}}]},
+        {role: 'tool', tool_call_id: 'result-1', content: text},
+      ],
+      tools: [JSON.parse(native()._sdkRetrieveToolJson('openai_chat'))],
+    });
+    const requestStore = {...store, data_dir: join(dataDir, 'request')};
+    const Client = native()._SdkClient;
+    const restoreClient = new Client(JSON.stringify({store: true, ...requestStore,
+      defaults: {format: 'json', fidelity: 'reversible', policy: {keep_ratio: 0.4}},
+    }));
+    const other = new Client('{}');
+    const prepared = JSON.parse(await restoreClient.prepareRequestJson(JSON.stringify({protocol: 'openai_chat', request})));
+    assert.ok(prepared.receipt.retrieval.marker_count > 1);
+    const marked = JSON.parse(prepared.output).messages[1].content;
+    assert.equal(prepared.output, request.replace(JSON.stringify(text), JSON.stringify(marked)));
+    assert.deepEqual(JSON.parse(await native()._sdkRestoreJson(
+      JSON.stringify({text: marked, store: requestStore}))), {output: text});
+    const markedRows = JSON.parse(marked).rows;
+    const index = markedRows.findIndex(row => '$tf_ref' in row);
+    const args = {ref: JSON.stringify(markedRows[index].$tf_ref), query: 'record'};
+    const retrieved = JSON.parse(await restoreClient.restoreJson(
+      JSON.stringify({text: args.ref, query: args.query}))).output;
+    assert.equal(retrieved, rows[index]);
+    const miss = JSON.parse(await restoreClient.restoreJson(
+      JSON.stringify({text: args.ref, query: 'nonmatching'})));
+    assert.equal(miss.error.code, 'not_found');
+    const stats = JSON.parse(restoreClient.statsJson());
+    assert.equal(stats.calls, 1);
+    assert.equal(stats.changed, 1);
+    assert.deepEqual(stats.retrieval, {hit: 1, miss: 1, expired: 0});
+    assert.deepEqual(JSON.parse(other.statsJson()).retrieval, {hit: 0, miss: 0, expired: 0});
+    const body = JSON.parse(prepared.output);
+    body.messages.push(
+      {role: 'assistant', tool_calls: [{id: 'retrieve-1', type: 'function',
+        function: {name: body.tools[0].function.name, arguments: JSON.stringify(args)}}]},
+      {role: 'tool', tool_call_id: 'retrieve-1', content: retrieved},
+    );
+    const followUp = JSON.stringify(body);
+    const guarded = JSON.parse(await native()._sdkPrepareRequestJson(JSON.stringify({
+      protocol: 'openai_chat', request: followUp, store: requestStore,
+      options: {fidelity: 'reversible', policy: {keep_ratio: 0.4}},
+    })));
+    assert.equal(guarded.output, followUp);
+    assert.equal(guarded.receipt.units.at(-1).skip_reason, 'retrieve_loop_guard');
+
+    body.messages.at(-2).tool_calls[0].function.name = 'queue';
+    const unnamedReplay = JSON.stringify(body);
+    const byHash = JSON.parse(await native()._sdkPrepareRequestJson(JSON.stringify({
+      protocol: 'openai_chat', request: unnamedReplay, store: requestStore,
+      options: {fidelity: 'reversible', policy: {keep_ratio: 0.4}},
+    })));
+    assert.equal(byHash.output, unnamedReplay);
+    assert.equal(byHash.receipt.units.at(-1).skip_reason, 'stored_original');
+  } finally {
+    rmSync(dataDir, {recursive: true});
+  }
+});
