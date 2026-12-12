@@ -1693,6 +1693,41 @@ fn claude_config_never_overwrites_or_removes_foreign_and_edited_entries() {
 }
 
 #[test]
+fn claude_config_uninit_keeps_backup_when_installed_target_is_missing() {
+    let dir = unique_temp_dir("claude_missing_mcp");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join(".mcp.json");
+    let before = b"{\r\n  /* original settings */ \"keep\" : true\r\n}\r\n";
+    std::fs::write(&path, before).unwrap();
+    assert!(run_agent_config(&dir, "init", &[]).status.success());
+    let installed = std::fs::read(&path).unwrap();
+    let state = std::fs::read_dir(dir.join("test-data/agent-config"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let backup = state.join("original");
+    let journal = state.join("install.json");
+    let manifest = std::fs::read(&journal).unwrap();
+    assert_eq!(std::fs::read(&backup).unwrap(), before);
+
+    std::fs::remove_file(&path).unwrap();
+    let undo = run_agent_config(&dir, "uninit", &[]);
+    assert_eq!(undo.status.code(), Some(5), "{undo:?}");
+    assert!(!path.exists());
+    assert_eq!(std::fs::read(&backup).unwrap(), before);
+    assert_eq!(std::fs::read(&journal).unwrap(), manifest);
+
+    std::fs::write(&path, installed).unwrap();
+    let undo = run_agent_config(&dir, "uninit", &[]);
+    assert!(undo.status.success(), "{undo:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(!backup.exists());
+    assert!(!journal.exists());
+}
+
+#[test]
 fn claude_config_recovers_interrupted_install_and_undo_from_disk() {
     let dir = unique_temp_dir("claude_config_recovery");
     std::fs::create_dir(&dir).unwrap();

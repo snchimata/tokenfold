@@ -270,8 +270,9 @@ pub(super) fn uninstall(path: &Path) -> Result<bool, TokenFoldError> {
         return Ok(false);
     }
     let Some(bytes) = current.as_deref() else {
-        state.finish()?;
-        return Ok(false);
+        return Err(config_error(
+            "installed MCP config is missing; keeping recovery files",
+        ));
     };
     if hex_sha256(bytes) == manifest.installed {
         match (&manifest.original, &backup) {

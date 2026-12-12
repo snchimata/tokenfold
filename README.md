@@ -172,6 +172,8 @@ other settings. Use `--dry-run` to preview the change without writing or printin
 It checks for existing transaction conflicts but does not reserve files or guarantee write access.
 `uninit` restores the original bytes if the file is unchanged; if you edited other settings,
 it removes only Tokenfold's unchanged entry. It refuses edited or manually configured entries.
+If the config existed before installation but is now missing, `uninit` leaves it absent and
+keeps the recovery files.
 The ownership manifest and original backup are stored under Tokenfold's data directory; keep
 that directory private, since the backup may contain credentials. `uninit --all` applies only
 to supported, owned integrations in the current project. `tokenfold doctor --agent claude-code`
