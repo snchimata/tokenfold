@@ -247,31 +247,44 @@ mod tests {
     fn query_ranked_log_skips_oversized_candidates_and_keeps_the_earliest_tie() {
         let diagnostic = "error: build failed\r\n";
         let long = format!("{}details\r\n", "artifact ".repeat(32));
+        let chosen = "artifact artifact start\r\n";
+        let no_longer_fits = "artifact artifact q x\r\n";
         let first = "artifact alpha\r\n";
         let second = "artifact bravo\r\n";
-        let rows = [diagnostic, long.as_str(), first, second];
+        let rows = [
+            diagnostic,
+            long.as_str(),
+            chosen,
+            no_longer_fits,
+            first,
+            second,
+        ];
         let input = rows.concat();
         let scores = score_prose_checked(rows.into_iter(), "artifact", &|| false).unwrap();
-        assert!(scores[1] > scores[2]);
-        assert_eq!(scores[2], scores[3]);
+        assert!(scores[1] > scores[2] && scores[2] > scores[3] && scores[3] > scores[4]);
+        assert_eq!(scores[4], scores[5]);
+
+        let optional_budget = chosen.len() + first.len();
+        assert!(long.len() > optional_budget);
+        assert!(no_longer_fits.len() <= optional_budget && no_longer_fits.len() > first.len());
 
         let (spans, kept) = select_spans(
             &input,
             "artifact",
-            diagnostic.len() + first.len(),
-            Some(2),
+            diagnostic.len() + optional_budget,
+            Some(3),
             true,
             &|| false,
         )
-        .expect("the second-ranked line fits after skipping a larger line");
-        assert_eq!(kept, 2);
+        .expect("lower-ranked lines can still fit after skipping oversized lines");
+        assert_eq!(kept, 3);
         assert_eq!(
             spans
                 .iter()
                 .filter(|span| span.keep)
                 .map(|span| &input[span.range.clone()])
                 .collect::<Vec<_>>(),
-            [diagnostic, first]
+            [diagnostic, chosen, first]
         );
     }
 
