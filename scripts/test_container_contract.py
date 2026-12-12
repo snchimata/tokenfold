@@ -4,10 +4,45 @@ import ssl
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
+from queue import Queue
+from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 class ContainerContract(unittest.TestCase):
+    def test_image_smoke_requires_pre_http_tls_refusal_and_scoped_ca_success(self):
+        import smoke_container_https as smoke
+
+        for status, refusal, success in (
+            (502, [('tls', 'TLSV1_ALERT_UNKNOWN_CA')], True),
+            (502, [('tls', 'UNEXPECTED_EOF_WHILE_READING')], True),
+            (502, [('tls', 'UNEXPECTED_EOF_WHILE_READING'), ('http', 'GET', '/v1/models')], False),
+            (502, [('tls', 'WRONG_VERSION_NUMBER')], False),
+            (200, [('tls', 'UNEXPECTED_EOF_WHILE_READING')], False),
+        ):
+            with self.subTest(status=status, refusal=refusal):
+                events = Queue()
+
+                @contextmanager
+                def fixture(_ca):
+                    yield 12345, events
+
+                def exchange(_image, _name, _port, ca=None):
+                    if ca is None:
+                        for event in refusal:
+                            events.put(event)
+                        return status, b''
+                    events.put(('http', 'GET', '/v1/models'))
+                    return 200, smoke.BODY
+
+                with patch.object(smoke, 'https_fixture', fixture), patch.object(smoke, 'proxy_exchange', exchange):
+                    if success:
+                        smoke.main('fixture-image', 'fixture-container')
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, 'before HTTP'):
+                            smoke.main('fixture-image', 'fixture-container')
+
     @unittest.skipUnless(sys.platform == 'linux', 'the rehearsal verifies Linux TLS alert delivery')
     def test_https_fixture_distinguishes_rejected_chain_from_forwarded_request(self):
         from smoke_container_https import https_fixture

@@ -114,14 +114,17 @@ def main(image, name):
         with https_fixture(ca) as (port, events):
             status, _ = proxy_exchange(image, name, port)
             failure = events.get(timeout=3)
-            if status != 502 or failure != ('tls', 'TLSV1_ALERT_UNKNOWN_CA') or not events.empty():
+            # The client may close after rejecting the certificate without delivering an alert.
+            # EOF is only evidence here with 502, no origin HTTP, and the trusted-CA control below.
+            refusals = {('tls', 'TLSV1_ALERT_UNKNOWN_CA'), ('tls', 'UNEXPECTED_EOF_WHILE_READING')}
+            if status != 502 or failure not in refusals or not events.empty():
                 raise RuntimeError(f'Expected untrusted CA rejection before HTTP, got {status}, {failure!r}')
 
             result = proxy_exchange(image, name, port, ca)
             request = events.get(timeout=3)
             if result != (200, BODY) or request != ('http', 'GET', '/v1/models') or not events.empty():
                 raise RuntimeError(f'Expected one trusted HTTPS request, got {result!r}, {request!r}')
-    print('Image loopback HTTPS smoke passed: unknown CA rejected; mounted CA trusted.')
+    print('Image loopback HTTPS smoke passed: untrusted chain rejected; mounted CA trusted.')
 
 
 if __name__ == '__main__':
