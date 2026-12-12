@@ -12,6 +12,7 @@ mod render;
 mod retrieval_maintenance;
 mod rtk;
 mod select_cmd;
+mod service;
 mod simulate_cmd;
 mod stats_cmd;
 mod telemetry;
@@ -294,6 +295,11 @@ enum Command {
     Telemetry {
         #[command(subcommand)]
         action: telemetry::Action,
+    },
+    /// Manage the per-user Tokenfold proxy service on Linux.
+    Service {
+        #[command(subcommand)]
+        action: service::Action,
     },
     /// Aggregate ad-hoc `CompressionReport` JSON files and/or the local ledger.
     #[command(hide = true)]
@@ -620,6 +626,7 @@ fn main() {
         } => config::show::run(&global, args),
         Command::Features { action } => cmd_features(&global, action),
         Command::Telemetry { action } => telemetry::run(&global, action),
+        Command::Service { action } => service::run(action, global.config.as_deref(), global.json),
         Command::Mcp {
             action: McpAction::Serve,
         } => mcp::serve(

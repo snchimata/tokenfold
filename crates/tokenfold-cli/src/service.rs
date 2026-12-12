@@ -1,0 +1,777 @@
+use std::path::{Path, PathBuf};
+
+use clap::Subcommand;
+use tokenfold_core::TokenFoldError;
+
+#[derive(Subcommand)]
+pub(super) enum Action {
+    /// Install and enable the service without starting it.
+    Install {
+        /// Absolute path to the trusted tokenfold-proxy executable.
+        #[arg(long)]
+        proxy: PathBuf,
+    },
+    /// Install, enable, and start the service if needed.
+    Ensure {
+        /// Absolute path to the trusted tokenfold-proxy executable.
+        #[arg(long)]
+        proxy: PathBuf,
+    },
+    Start,
+    Stop,
+    Restart,
+    Status,
+    Uninstall,
+}
+
+impl Action {
+    fn installation_proxy(&self) -> Option<&Path> {
+        match self {
+            Self::Install { proxy } | Self::Ensure { proxy } => Some(proxy),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn run(
+    action: Action,
+    config: Option<&Path>,
+    json: bool,
+) -> Result<i32, TokenFoldError> {
+    let proxy = action.installation_proxy();
+    #[cfg(target_os = "linux")]
+    return linux::run(&action, proxy, config, json);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (proxy, config, json);
+        Err(TokenFoldError::ConfigError(
+            "native service management currently requires Linux with a systemd user manager".into(),
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use serde::Serialize;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{self, Read, Write};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, symlink};
+    use std::process::Command;
+
+    const UNIT: &str = "tokenfold.service";
+    const HEADER: &str = "# Tokenfold managed unit v1\n[Unit]\nDescription=Tokenfold loopback proxy\n\n[Service]\nType=exec\nExecStart=\"";
+    const ARG: &str = "\" --config \"";
+    const FOOTER: &str = "\" --bind 127.0.0.1:8787\nRestart=on-failure\nRestartSec=2s\n\n[Install]\nWantedBy=default.target\n";
+    const SHOW: &[&str] = &[
+        "show",
+        "--all",
+        "--property=LoadState,ActiveState,FragmentPath,DropInPaths,NeedDaemonReload",
+        UNIT,
+    ];
+    const MAX_UNIT: usize = 4096;
+    const FOREIGN: &str = "refusing to manage a foreign, edited, or overridden tokenfold.service";
+
+    fn problem(reason: &'static str) -> TokenFoldError {
+        TokenFoldError::ConfigError(reason.into())
+    }
+
+    pub(super) fn run(
+        action: &Action,
+        proxy: Option<&Path>,
+        config: Option<&Path>,
+        json: bool,
+    ) -> Result<i32, TokenFoldError> {
+        let uid = fs::metadata("/proc/self")?.uid();
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|value| PathBuf::from(value).join(".config")))
+            .ok_or_else(|| {
+                problem("set an absolute HOME or XDG_CONFIG_HOME to manage a user service")
+            })?;
+        let mut service = Service {
+            paths: Paths::new(base, uid)?,
+            run: systemctl,
+        };
+        let state = service.handle(action, proxy, config)?;
+        if json {
+            println!("{}", crate::json_pretty(&state)?);
+        } else {
+            println!(
+                "Tokenfold user service: {} (enabled: {})",
+                state.state, state.enabled
+            );
+        }
+        Ok(0)
+    }
+
+    fn systemctl(args: &[&str]) -> Result<String, TokenFoldError> {
+        let output = Command::new("/usr/bin/systemctl")
+            .args(["--user", "--no-pager", "--no-ask-password"])
+            .args(args)
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .env_remove("DBUS_SYSTEM_BUS_ADDRESS")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|_| {
+                problem("could not run /usr/bin/systemctl; a systemd user manager is required")
+            })?;
+        if !output.status.success() {
+            return Err(problem(
+                "systemctl --user failed; verify that the local user manager is running",
+            ));
+        }
+        String::from_utf8(output.stdout)
+            .map_err(|_| problem("invalid systemd user manager response"))
+    }
+
+    pub(super) struct Paths {
+        base: PathBuf,
+        uid: u32,
+        pub(super) unit: PathBuf,
+        pub(super) enable: PathBuf,
+    }
+
+    impl Paths {
+        pub(super) fn new(base: PathBuf, uid: u32) -> Result<Self, TokenFoldError> {
+            if !base.is_absolute() || base.parent().is_none() {
+                return Err(problem(
+                    "service configuration requires an absolute user config directory",
+                ));
+            }
+            let user = base.join("systemd/user");
+            Ok(Self {
+                base,
+                uid,
+                unit: user.join(UNIT),
+                enable: user.join("default.target.wants").join(UNIT),
+            })
+        }
+
+        fn directories(&self, create: bool) -> Result<(), TokenFoldError> {
+            let user = self.unit.parent().unwrap();
+            for dir in [
+                &self.base,
+                user.parent().unwrap(),
+                user,
+                self.enable.parent().unwrap(),
+            ] {
+                if optional_metadata(dir)?.is_none() {
+                    if !create {
+                        return Ok(());
+                    }
+                    self.checked_directory(dir.parent().unwrap())?;
+                    match fs::create_dir(dir) {
+                        Ok(()) => (),
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                self.checked_directory(dir)?;
+            }
+            Ok(())
+        }
+
+        fn checked_directory(&self, dir: &Path) -> Result<(), TokenFoldError> {
+            let metadata = fs::symlink_metadata(dir)?;
+            if !metadata.file_type().is_dir()
+                || metadata.uid() != self.uid
+                || metadata.mode() & 0o022 != 0
+                || fs::canonicalize(dir)? != dir
+            {
+                return Err(problem(
+                    "service directory must be ordinary and writable only by the current user",
+                ));
+            }
+            Ok(())
+        }
+
+        fn read_unit(&self) -> Result<Option<String>, TokenFoldError> {
+            let Some(before) = optional_metadata(&self.unit)? else {
+                return Ok(None);
+            };
+            if !owned_unit_file(&before, self.uid) {
+                return Err(problem(FOREIGN));
+            }
+            let file = File::from(
+                rustix::fs::open(
+                    &self.unit,
+                    rustix::fs::OFlags::RDONLY
+                        | rustix::fs::OFlags::NOFOLLOW
+                        | rustix::fs::OFlags::NONBLOCK
+                        | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                )
+                .map_err(io::Error::from)?,
+            );
+            let actual = file.metadata()?;
+            if !owned_unit_file(&actual, self.uid)
+                || (before.dev(), before.ino()) != (actual.dev(), actual.ino())
+            {
+                return Err(problem(FOREIGN));
+            }
+            let mut bytes = String::new();
+            file.take(MAX_UNIT as u64 + 1)
+                .read_to_string(&mut bytes)
+                .map_err(|_| problem(FOREIGN))?;
+            if bytes.len() > MAX_UNIT || unit_paths(&bytes).is_none() {
+                return Err(problem(FOREIGN));
+            }
+            Ok(Some(bytes))
+        }
+
+        fn enabled(&self) -> Result<bool, TokenFoldError> {
+            let Some(meta) = optional_metadata(&self.enable)? else {
+                return Ok(false);
+            };
+            if meta.uid() != self.uid
+                || !meta.file_type().is_symlink()
+                || fs::read_link(&self.enable)? != self.unit
+            {
+                return Err(problem("refusing to replace a foreign service enable link"));
+            }
+            Ok(true)
+        }
+
+        fn install_file(&self, body: &str) -> Result<(), TokenFoldError> {
+            let stage = self.unit.with_extension(format!(
+                "service.{}.tmp",
+                tokenfold_core::stats::generate_request_id()
+            ));
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&stage)?;
+            let original = file.metadata();
+            let result = file
+                .write_all(body.as_bytes())
+                .and_then(|()| file.sync_all())
+                .and_then(|()| fs::hard_link(&stage, &self.unit));
+            drop(file);
+            let cleanup = fs::remove_file(&stage);
+            result?;
+            if let Err(error) = cleanup {
+                if let (Ok(original), Ok(current)) = (original, fs::symlink_metadata(&self.unit))
+                    && current.is_file()
+                    && current.dev() == original.dev()
+                    && current.ino() == original.ino()
+                {
+                    let _ = fs::remove_file(&self.unit);
+                }
+                return Err(error.into());
+            }
+            Ok(())
+        }
+    }
+
+    fn owned_unit_file(metadata: &fs::Metadata, uid: u32) -> bool {
+        metadata.file_type().is_file()
+            && metadata.uid() == uid
+            && metadata.nlink() == 1
+            && metadata.mode() & 0o022 == 0
+            && metadata.len() <= MAX_UNIT as u64
+    }
+
+    fn optional_metadata(path: &Path) -> Result<Option<fs::Metadata>, TokenFoldError> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => Ok(Some(meta)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn safe_unit_path(path: &Path) -> Option<&str> {
+        path.is_absolute()
+            .then_some(path.to_str())
+            .flatten()
+            .filter(|text| {
+                !text
+                    .chars()
+                    .any(|ch| ch.is_control() || matches!(ch, '"' | '\\' | '%' | '$'))
+            })
+    }
+
+    fn unit_paths(body: &str) -> Option<(&Path, &Path)> {
+        let (proxy, config) = body
+            .strip_prefix(HEADER)?
+            .strip_suffix(FOOTER)?
+            .split_once(ARG)?;
+        let (proxy, config) = (Path::new(proxy), Path::new(config));
+        safe_unit_path(proxy)?;
+        safe_unit_path(config)?;
+        Some((proxy, config))
+    }
+
+    fn trusted_file(input: &Path, uid: u32, executable: bool) -> Result<PathBuf, TokenFoldError> {
+        if safe_unit_path(input).is_none() {
+            return Err(problem(
+                "service proxy and config require literal absolute paths",
+            ));
+        }
+        let path = fs::canonicalize(input)?;
+        let meta = fs::symlink_metadata(&path)?;
+        if safe_unit_path(&path).is_none()
+            || !meta.file_type().is_file()
+            || (meta.uid() != uid && meta.uid() != 0)
+            || meta.mode() & 0o022 != 0
+            || (executable && meta.mode() & 0o111 == 0)
+        {
+            return Err(problem(
+                "service proxy and config must be trusted ordinary files",
+            ));
+        }
+        Ok(path)
+    }
+
+    #[derive(Serialize)]
+    pub(super) struct State {
+        pub(super) state: &'static str,
+        enabled: bool,
+    }
+
+    pub(super) struct Service<R> {
+        pub(super) paths: Paths,
+        pub(super) run: R,
+    }
+
+    impl<R: FnMut(&[&str]) -> Result<String, TokenFoldError>> Service<R> {
+        fn inspect(&mut self, owned: bool, enabled: bool) -> Result<State, TokenFoldError> {
+            let output = (self.run)(SHOW)?;
+            let mut values = [None; 5];
+            for line in output.lines() {
+                let (key, value) = line
+                    .split_once('=')
+                    .ok_or_else(|| problem("invalid systemd user manager response"))?;
+                let slot = match key {
+                    "LoadState" => &mut values[0],
+                    "ActiveState" => &mut values[1],
+                    "FragmentPath" => &mut values[2],
+                    "DropInPaths" => &mut values[3],
+                    "NeedDaemonReload" => &mut values[4],
+                    _ => continue,
+                };
+                if slot.replace(value).is_some() {
+                    return Err(problem("invalid systemd user manager response"));
+                }
+            }
+            let [
+                Some(load),
+                Some(active),
+                Some(fragment),
+                Some(""),
+                Some(reload),
+            ] = values
+            else {
+                return Err(problem(FOREIGN));
+            };
+            let state = match (load, active, fragment, reload) {
+                ("not-found", "inactive", "", "no" | "") => {
+                    if owned {
+                        "not_loaded"
+                    } else {
+                        "not_installed"
+                    }
+                }
+                ("loaded", active, path, "no") if owned && Path::new(path) == self.paths.unit => {
+                    match active {
+                        "active" => "active",
+                        "inactive" => "inactive",
+                        "failed" => "failed",
+                        "activating" => "activating",
+                        "deactivating" => "deactivating",
+                        "reloading" => "reloading",
+                        _ => "unknown",
+                    }
+                }
+                _ => return Err(problem(FOREIGN)),
+            };
+            Ok(State { state, enabled })
+        }
+
+        pub(super) fn handle(
+            &mut self,
+            action: &Action,
+            proxy: Option<&Path>,
+            config: Option<&Path>,
+        ) -> Result<State, TokenFoldError> {
+            self.paths.directories(false)?;
+            let owned = self.paths.read_unit()?;
+            let enabled = self.paths.enabled()?;
+            if enabled && owned.is_none() {
+                return Err(problem(FOREIGN));
+            }
+            let state = self.inspect(owned.is_some(), enabled)?;
+            let args = match action {
+                Action::Install { .. } | Action::Ensure { .. } => {
+                    return self.install(
+                        proxy.ok_or_else(|| problem("service install requires --proxy"))?,
+                        config.ok_or_else(|| {
+                            problem("service install requires an explicit trusted --config")
+                        })?,
+                        matches!(action, Action::Ensure { .. }),
+                        owned.as_deref(),
+                        &state,
+                    );
+                }
+                Action::Status => return Ok(state),
+                Action::Uninstall => {
+                    let Some(body) = owned else { return Ok(state) };
+                    if state.state != "not_loaded" {
+                        (self.run)(&["stop", UNIT])?;
+                    }
+                    self.remove_owned(&body, enabled, true)?;
+                    (self.run)(&["daemon-reload"])?;
+                    return self.inspect(false, false);
+                }
+                Action::Start => "start",
+                Action::Stop => "stop",
+                Action::Restart => "restart",
+            };
+            if matches!(state.state, "not_loaded" | "not_installed") {
+                return Err(problem(
+                    "service is not loaded; use service ensure with trusted proxy and config paths",
+                ));
+            }
+            if args != "stop" {
+                let (proxy, config) = unit_paths(owned.as_deref().ok_or_else(|| problem(FOREIGN))?)
+                    .ok_or_else(|| problem(FOREIGN))?;
+                if trusted_file(proxy, self.paths.uid, true)? != proxy
+                    || trusted_file(config, self.paths.uid, false)? != config
+                {
+                    return Err(problem(
+                        "service proxy or config has changed path; reinstall the service",
+                    ));
+                }
+            }
+            (self.run)(&[args, UNIT])?;
+            self.inspect(true, enabled)
+        }
+
+        fn install(
+            &mut self,
+            proxy: &Path,
+            config: &Path,
+            start: bool,
+            owned: Option<&str>,
+            state: &State,
+        ) -> Result<State, TokenFoldError> {
+            let proxy = trusted_file(proxy, self.paths.uid, true)?;
+            let config = trusted_file(config, self.paths.uid, false)?;
+            let proxy =
+                safe_unit_path(&proxy).ok_or_else(|| problem("invalid service proxy path"))?;
+            let config =
+                safe_unit_path(&config).ok_or_else(|| problem("invalid service config path"))?;
+            let body = format!("{HEADER}{proxy}{ARG}{config}{FOOTER}");
+            if body.len() > MAX_UNIT || owned.is_some_and(|old| old != body) {
+                return Err(problem(
+                    "service differs from this configuration; uninstall before reinstalling",
+                ));
+            }
+            self.paths.directories(true)?;
+            let mut created_unit = false;
+            let mut created_link = false;
+            let mut attempted_start = false;
+            let outcome = (|| {
+                if owned.is_none() {
+                    self.paths.install_file(&body)?;
+                    created_unit = true;
+                }
+                if !state.enabled {
+                    symlink(&self.paths.unit, &self.paths.enable)?;
+                    created_link = true;
+                }
+                if created_unit || created_link || state.state == "not_loaded" {
+                    (self.run)(&["daemon-reload"])?;
+                }
+                let loaded = self.inspect(true, true)?;
+                if loaded.state == "not_loaded" {
+                    return Err(problem("the manager did not load the installed service"));
+                }
+                if start && loaded.state != "active" {
+                    attempted_start = true;
+                    (self.run)(&["start", UNIT])?;
+                    return self.inspect(true, true);
+                }
+                Ok(loaded)
+            })();
+            if outcome.is_err() && (created_unit || created_link) {
+                if created_unit && attempted_start && self.inspect(true, true).is_ok() {
+                    let _ = (self.run)(&["stop", UNIT]);
+                }
+                if self
+                    .remove_owned(&body, created_link, created_unit)
+                    .is_err()
+                {
+                    return Err(problem(
+                        "service install failed and owned-file rollback could not finish",
+                    ));
+                }
+                let _ = (self.run)(&["daemon-reload"]);
+            }
+            outcome
+        }
+
+        fn remove_owned(&self, body: &str, link: bool, unit: bool) -> Result<(), TokenFoldError> {
+            self.paths.directories(false)?;
+            if self.paths.read_unit()?.as_deref() != Some(body) {
+                return Err(problem(FOREIGN));
+            }
+            if link && self.paths.enabled()? {
+                fs::remove_file(&self.paths.enable)?;
+            }
+            if unit {
+                fs::remove_file(&self.paths.unit)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::linux::{Paths, Service};
+    use super::{Action, Path, PathBuf, TokenFoldError};
+    use std::cell::{Cell, RefCell};
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "tokenfold-service-{}",
+                tokenfold_core::stats::generate_request_id()
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn fake_manager_lifecycle_only_touches_the_owned_unit_and_enable_link() {
+        let root = Scratch::new();
+        let paths =
+            Paths::new(root.0.join("config"), fs::metadata(&root.0).unwrap().uid()).unwrap();
+        let unit = paths.unit.clone();
+        let enable = paths.enable.clone();
+        let calls = RefCell::new(Vec::<Vec<String>>::new());
+        let active = Cell::new(false);
+        let run = |args: &[&str]| {
+            calls
+                .borrow_mut()
+                .push(args.iter().map(|arg| (*arg).into()).collect());
+            match args[0] {
+                "show" => Ok(fake_show(
+                    unit.is_file().then_some(unit.as_path()),
+                    active.get(),
+                    "",
+                )),
+                "start" | "restart" => {
+                    active.set(true);
+                    Ok(String::new())
+                }
+                "stop" => {
+                    active.set(false);
+                    Ok(String::new())
+                }
+                "daemon-reload" => Ok(String::new()),
+                _ => panic!("unexpected manager call: {args:?}"),
+            }
+        };
+        let proxy = root.0.join("trusted proxy");
+        let config = root.0.join("proxy settings.toml");
+        fs::write(&proxy, "synthetic executable").unwrap();
+        fs::set_permissions(&proxy, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&config, "[proxy]\nbind = '0.0.0.0:9000'\n").unwrap();
+
+        let mut service = Service { paths, run };
+        assert_eq!(
+            service.handle(&Action::Status, None, None).unwrap().state,
+            "not_installed"
+        );
+        assert!(!unit.exists());
+        let install = Action::Install {
+            proxy: proxy.clone(),
+        };
+        service
+            .handle(&install, Some(&proxy), Some(&config))
+            .unwrap();
+        assert!(!active.get());
+        let bytes = fs::read_to_string(&unit).unwrap();
+        assert!(bytes.contains("--bind 127.0.0.1:8787"));
+        assert!(bytes.contains("Type=exec\nExecStart="));
+        assert!(bytes.contains("Restart=on-failure"));
+        assert!(bytes.contains("\" --config \""));
+        assert_eq!(fs::read_link(&enable).unwrap(), unit);
+        let ensure = Action::Ensure {
+            proxy: proxy.clone(),
+        };
+        service
+            .handle(&ensure, Some(&proxy), Some(&config))
+            .unwrap();
+        assert!(active.get());
+        assert_eq!(fs::read_to_string(&unit).unwrap(), bytes);
+        service.handle(&Action::Restart, None, None).unwrap();
+        service.handle(&Action::Stop, None, None).unwrap();
+        assert!(!active.get());
+        service.handle(&Action::Start, None, None).unwrap();
+        service.handle(&Action::Uninstall, None, None).unwrap();
+        assert!(!active.get());
+        assert!(!unit.exists() && fs::symlink_metadata(enable).is_err());
+        assert!(calls.borrow().iter().all(|args| args[0] == "daemon-reload"
+            || (args.last().unwrap() == "tokenfold.service"
+                && (args[0] != "show" || args.iter().any(|arg| arg == "--all")))));
+    }
+
+    #[test]
+    fn fake_manager_refuses_foreign_units_drop_ins_and_links_and_rolls_back_failures() {
+        let root = Scratch::new();
+        let paths =
+            Paths::new(root.0.join("config"), fs::metadata(&root.0).unwrap().uid()).unwrap();
+        let unit = paths.unit.clone();
+        let enable = paths.enable.clone();
+        let proxy = root.0.join("proxy");
+        let config = root.0.join("proxy.toml");
+        fs::write(&proxy, "synthetic executable").unwrap();
+        fs::set_permissions(&proxy, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&config, "[proxy]\n").unwrap();
+        let install = Action::Install {
+            proxy: proxy.clone(),
+        };
+        let fail_reload = Cell::new(true);
+        let drops = Cell::new("");
+        let needs_reload = Cell::new(false);
+        let foreign = Cell::new(false);
+        let run = |args: &[&str]| match args[0] {
+            "show" => Ok(fake_show(
+                if foreign.get() {
+                    Some(proxy.as_path())
+                } else {
+                    unit.is_file().then_some(unit.as_path())
+                },
+                false,
+                drops.get(),
+            )
+            .replace(
+                "NeedDaemonReload=no",
+                if needs_reload.get() {
+                    "NeedDaemonReload=yes"
+                } else {
+                    "NeedDaemonReload=no"
+                },
+            )),
+            "daemon-reload" if fail_reload.get() => {
+                Err(TokenFoldError::ConfigError("fixture reload failure".into()))
+            }
+            "daemon-reload" => Ok(String::new()),
+            _ => panic!("unexpected manager call: {args:?}"),
+        };
+        let mut service = Service { paths, run };
+        foreign.set(true);
+        assert!(
+            service
+                .handle(&install, Some(&proxy), Some(&config))
+                .is_err()
+        );
+        assert!(!unit.exists());
+        foreign.set(false);
+        assert!(
+            service
+                .handle(&install, Some(&proxy), Some(&config))
+                .is_err()
+        );
+        assert!(!unit.exists() && fs::symlink_metadata(&enable).is_err());
+        fail_reload.set(false);
+        std::os::unix::fs::symlink(&proxy, &enable).unwrap();
+        assert!(
+            service
+                .handle(&install, Some(&proxy), Some(&config))
+                .is_err()
+        );
+        assert_eq!(fs::read_link(&enable).unwrap(), proxy);
+        assert!(!unit.exists());
+        fs::remove_file(&enable).unwrap();
+        fs::write(&unit, "[Service]\nExecStart=/foreign\n").unwrap();
+        assert!(
+            service
+                .handle(&install, Some(&proxy), Some(&config))
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(&unit).unwrap(),
+            "[Service]\nExecStart=/foreign\n"
+        );
+        fs::remove_file(&unit).unwrap();
+        service
+            .handle(&install, Some(&proxy), Some(&config))
+            .unwrap();
+        needs_reload.set(true);
+        assert!(service.handle(&Action::Start, None, None).is_err());
+        needs_reload.set(false);
+        drops.set("/foreign/override.conf");
+        assert!(service.handle(&Action::Uninstall, None, None).is_err());
+        assert!(unit.exists());
+    }
+
+    fn fake_show(path: Option<&Path>, active: bool, dropins: &str) -> String {
+        format!(
+            "LoadState={}\nActiveState={}\nFragmentPath={}\nDropInPaths={}\nNeedDaemonReload=no\n",
+            if path.is_some() {
+                "loaded"
+            } else {
+                "not-found"
+            },
+            if active { "active" } else { "inactive" },
+            path.and_then(Path::to_str).unwrap_or_default(),
+            dropins
+        )
+    }
+
+    #[test]
+    fn confusing_systemd_path_characters_are_refused_before_manager_mutation() {
+        let root = Scratch::new();
+        let paths =
+            Paths::new(root.0.join("config"), fs::metadata(&root.0).unwrap().uid()).unwrap();
+        let unit = paths.unit.clone();
+        let proxy = root.0.join("tokenfold-proxy");
+        fs::write(&proxy, "synthetic executable").unwrap();
+        fs::set_permissions(&proxy, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut service = Service {
+            paths,
+            run: |args: &[&str]| {
+                assert_eq!(args[0], "show");
+                Ok(fake_show(None, false, ""))
+            },
+        };
+        for name in [
+            "has%i.toml",
+            "has$VAR.toml",
+            "a\"b.toml",
+            "newline\narg.toml",
+        ] {
+            let config = root.0.join(name);
+            fs::write(&config, "[proxy]\n").unwrap();
+            assert!(
+                service
+                    .handle(
+                        &Action::Install {
+                            proxy: proxy.clone()
+                        },
+                        Some(&proxy),
+                        Some(&config)
+                    )
+                    .is_err()
+            );
+            assert!(!unit.exists());
+        }
+    }
+}

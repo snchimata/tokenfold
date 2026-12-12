@@ -8,9 +8,11 @@ proxy is not an offline provider.
 ## Native service
 
 Install a verified CLI/proxy pair for your [platform](platform-support.md).
-Run it in the foreground under your normal service manager and a dedicated
-account. Set a private, absolute `TOKENFOLD_DATA_DIR` and keep configuration
-outside the project checkout. Start with the [proxy configuration reference](configuration.md#proxy-startup-settings):
+On Linux, you can use the [systemd user service](service.md) for the local
+loopback proxy. For a managed team service, run it in the foreground under
+your normal service manager and a dedicated account. Set a private, absolute
+`TOKENFOLD_DATA_DIR` and keep configuration outside the project checkout.
+Start with the [proxy configuration reference](configuration.md#proxy-startup-settings):
 
 ```toml
 [proxy]
