@@ -251,7 +251,11 @@ def _method(method, protocol, options, native, skip, notify, template):
             return bypass(kwargs, "unsupported_shape")
         try:
             reply = _reply(native.prepare_wrapper_json(wire))
-            return _apply(kwargs, baseline, reply["patches"]), reply["receipt"]
+            patches = reply["patches"]
+            # Native preparation can release the GIL; a sibling may no longer be eligible.
+            if patches and _Projection(cap, retrieve_schema).request(protocol, kwargs) != baseline:
+                return kwargs, "preparation_failed"
+            return _apply(kwargs, baseline, patches), reply["receipt"]
         except Exception:
             return kwargs, "preparation_failed"
 

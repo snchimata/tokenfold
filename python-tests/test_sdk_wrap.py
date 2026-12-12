@@ -209,6 +209,34 @@ class TestProviderWrappers(unittest.TestCase):
                 self.assertIs(sent["messages"], args["messages"])
                 self.assertEqual(len(source.sent), 1)
 
+    def test_chat_tool_part_mutation_during_native_preparation_discards_patch(self):
+        for change in ({"prompt_cache_breakpoint": object()}, {"type": "input_audio"}):
+            with self.subTest(change=change):
+                source, patches = SyncChat(), []
+                parts = [{"type": "text", "text": ORIGINAL}, {"type": "text", "text": "Inline sibling."}]
+                args = chat_args(parts)
+                with Tokenfold(policy={"deadline_ms": 3000}) as tf:
+                    native = tf._client
+
+                    class Spy:
+                        def __getattr__(self, name):
+                            return getattr(native, name)
+
+                        def prepare_wrapper_json(self, wire):
+                            reply = native.prepare_wrapper_json(wire)
+                            patches.extend(json.loads(reply)["patches"])
+                            # Change a sibling after the native selector approved the whole result.
+                            parts[1].update(change)
+                            return reply
+
+                    tf._client = Spy()
+                    sent = tf.wrap(source).chat.completions.create(**args)
+
+                self.assertEqual(patches, [{"path": "/messages/2/content/0/text", "text": PATCHED}])
+                self.assertIs(sent["messages"], args["messages"])
+                self.assertEqual(parts[0]["text"], ORIGINAL)
+                self.assertEqual(len(source.sent), 1)
+
     def test_responses_custom_tool_output_patches_only_text(self):
         source = SyncResponses()
         custom = {"type": "custom_tool_call", "id": "ctc_keep", "call_id": "custom-one",
