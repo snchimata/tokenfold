@@ -514,6 +514,7 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
             .env_remove("TOKENFOLD_PROXY_RESPONSE_TIMEOUT_SECS")
             .env_remove("TOKENFOLD_PROXY_STREAM_TIMEOUT_SECS")
             .env_remove("TOKENFOLD_PROXY_RETRY_MAX_ATTEMPTS")
+            .env_remove("TOKENFOLD_POLICY_DEADLINE_MS")
             .env_remove("ALL_PROXY")
             .env_remove("all_proxy")
             .env_remove("HTTPS_PROXY")
@@ -575,7 +576,7 @@ fn launch_reuse_checks(
         "service": "tokenfold-proxy", "version": env!("CARGO_PKG_VERSION"),
         "preset": "balanced", "pid": std::process::id(), "instance_id": "independent-fixture",
         "upstream_sha256": tokenfold_core::retrieval_store::hex_sha256(b"https://api.anthropic.com"),
-        "registered": true, "reusable": true, "reuse_contract": 1, "uncompressed_client_usage": true,
+        "registered": true, "reusable": true, "reuse_contract": 2, "uncompressed_client_usage": true,
     });
     let health = Arc::new(Mutex::new(identity.clone()));
     let stopping = Arc::new(AtomicBool::new(false));
@@ -626,15 +627,22 @@ fn launch_reuse_checks(
         std::fs::remove_file(ended).unwrap();
     }
     // An old process can have the same package version and matching live health.
-    let mut legacy = identity.clone();
-    legacy.as_object_mut().unwrap().remove("reuse_contract");
-    *health.lock().unwrap() = legacy.clone();
-    publish(&legacy);
-    let legacy_launch = run(env!("CARGO_PKG_VERSION"), 0, false, None);
-    let legacy_owned = ended.exists();
-    if legacy_owned {
-        std::fs::remove_file(ended).unwrap();
-    }
+    let legacy = [None, Some(1)].map(|contract| {
+        let mut legacy = identity.clone();
+        if let Some(contract) = contract {
+            legacy["reuse_contract"] = serde_json::json!(contract);
+        } else {
+            legacy.as_object_mut().unwrap().remove("reuse_contract");
+        }
+        *health.lock().unwrap() = legacy.clone();
+        publish(&legacy);
+        let output = run(env!("CARGO_PKG_VERSION"), 0, false, None);
+        let owned = ended.exists();
+        if owned {
+            std::fs::remove_file(ended).unwrap();
+        }
+        (contract, output, owned)
+    });
     *health.lock().unwrap() = identity.clone();
     publish(&identity);
 
@@ -652,6 +660,8 @@ fn launch_reuse_checks(
         "[proxy]\ndisable = [\"json_minify\"]",
         "[proxy]\ncompressors = []",
         "[compression]\ndisabled = [\"json_minify\"]",
+        "[policy]\ndeadline_ms = 0",
+        "[policy]\ndeadline_ms = 20",
     ]
     .map(|setting| {
         std::fs::write(&config, setting).unwrap();
@@ -702,9 +712,14 @@ fn launch_reuse_checks(
     assert_eq!(fresh.status.code(), Some(47), "{fresh:?}");
     assert!(stateless_created);
     assert!(!String::from_utf8_lossy(&fresh.stdout).contains(&expected));
-    assert_eq!(legacy_launch.status.code(), Some(47), "{legacy_launch:?}");
-    assert!(legacy_owned, "borrowed a proxy with no reuse contract");
-    assert!(!String::from_utf8_lossy(&legacy_launch.stdout).contains(&expected));
+    for (contract, output, owned) in legacy {
+        assert_eq!(output.status.code(), Some(47), "{contract:?}: {output:?}");
+        assert!(
+            owned,
+            "borrowed a proxy with legacy reuse contract {contract:?}"
+        );
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(&expected));
+    }
     for (setting, output, owned) in custom {
         assert_eq!(output.status.code(), Some(47), "{setting}: {output:?}");
         assert!(

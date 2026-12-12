@@ -288,6 +288,7 @@ fn main() {
         && cli.fidelity == "lossless"
         && default_forwarding_limits
         && default_upstream_transport
+        && deadline_ms.is_none()
         && (default_uses_tls || direct_loopback);
     identity.reuse_contract = identity.reusable.then_some(LAUNCH_REUSE_CONTRACT);
     let tool_policy = host_policy.tool_policy().unwrap_or_else(|error| {

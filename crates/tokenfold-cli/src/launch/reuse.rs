@@ -31,6 +31,7 @@ pub(super) fn find(port: u16, upstream: &str, options: &[OsString]) -> Option<So
         || args.no_env_proxy
         || !args.uses_default_forwarding_limits()
         || !args.uses_default_upstream_transport()
+        || resolved.policy.deadline_ms().ok()?.is_some()
         || ureq::Proxy::try_from_env().is_some_and(|proxy| ambient_proxy_applies(upstream, &proxy))
         || args.cache_mode != "stable"
         || args.fidelity != "lossless"

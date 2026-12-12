@@ -2358,7 +2358,7 @@ fn registers_the_actual_bound_proxy_and_client_usage_under_the_explicit_data_roo
     assert_eq!(record["service"], "tokenfold-proxy");
     assert_eq!(record["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(record["reusable"], true);
-    assert_eq!(record["reuse_contract"], 1);
+    assert_eq!(record["reuse_contract"], 2);
     assert_eq!(record["uncompressed_client_usage"], true);
     assert_eq!(
         record["upstream_sha256"],
@@ -2723,6 +2723,23 @@ fn custom_transport_or_lifetime_proxies_do_not_offer_launcher_reuse() {
     }
     std::fs::remove_file(attempt_log.with_extension("jsonl.lock")).unwrap();
     std::fs::remove_file(attempt_log).unwrap();
+}
+
+#[test]
+fn compression_deadline_proxies_do_not_offer_launcher_reuse() {
+    for deadline in ["0", "20"] {
+        let proxy = ProxyProcess::start_with_env(
+            "https://example.invalid",
+            &[],
+            &[("TOKENFOLD_POLICY_DEADLINE_MS", deadline)],
+        );
+        let health: tokenfold_core::proxy_registry::ProxyIdentity =
+            serde_json::from_str(&body_text(ureq::get(proxy.url("/health")).call().unwrap()))
+                .unwrap();
+        assert!(health.registered);
+        assert!(!health.reusable, "deadline {deadline} cannot be offered");
+        assert!(health.reuse_contract.is_none());
+    }
 }
 
 #[test]

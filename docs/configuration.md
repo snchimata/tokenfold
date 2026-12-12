@@ -141,6 +141,8 @@ on `/v1/messages` consults the Anthropic model table even if the request omits
 `wrap` defaults to 250 ms for local work after the child returns. The CLI,
 MCP, and proxy otherwise have no compression deadline unless configured.
 MCP and proxy use only host configuration and environment, not project discovery.
+Any configured proxy compression deadline, including zero, disables automatic
+launcher reuse for both the launch and the serving proxy.
 
 Workflow tags (`workflow`, `workflow-*`, `system-reminder`, and
 `task-notification`) keep the containing unit byte-exact apart from mandatory
