@@ -273,6 +273,7 @@ reuses one optimized Core benchmark build on a shared Ubuntu runner:
   25 ms deadline and 27.5 ms diagnostic ceiling. Misses are listed in the job
   summary and warned about; correctness failures and incomplete probe reports
   still fail the job.
+- **C10 exact JSON:** Twenty-one warm measurements on the fixed 2 MB fixture; the allocation limit measures peak live bytes including input, not RSS.
 - **C13 reversible preview:** Nine warm measurements of the 1,000-row
   no-store-write preview. The reported sample p95 is the maximum of those nine
   observations; a value at or above 20 ms fails this optional job.

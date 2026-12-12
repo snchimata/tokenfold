@@ -166,6 +166,12 @@ jobs:
       - name: C13 Core reversible preview (no store writes)
         if: ${{ !cancelled() && (steps.deadline_probe.outcome == 'success' || steps.deadline_probe.outcome == 'failure') }}
         run: cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c13-preview
+      - name: C10 exact 2 MB JSON diagnostic (21 warm samples)
+        if: ${{ !cancelled() && (steps.deadline_probe.outcome == 'success' || steps.deadline_probe.outcome == 'failure') }}
+        run: |
+          printf '%s\n' '' 'C10: seed 42, 21 warm samples; exact output and counts, p95 latency, and peak live allocation including input (not RSS).' \
+            'This shared-runner candidate sample does not qualify RC or GA.' >> "$GITHUB_STEP_SUMMARY"
+          cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c10 42
 
   sdk-artifacts:
     uses: ./.github/workflows/sdk-artifacts.yml

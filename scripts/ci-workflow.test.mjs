@@ -134,14 +134,14 @@ test("Rust caches follow toolchain setup and only trusted main pushes save them"
   }
 });
 
-test("the fixed 2 MB JSON benchmark only adds work to the existing main benchmark lane", () => {
+test("the fixed 2 MB JSON benchmark stays in main and explicitly labeled diagnostics", () => {
   const bench = job("bench-smoke");
   assert.match(workflow, /^  push:\n    branches: \[main\]$/m);
   assert.match(bench, /^    if: github\.event_name == 'push'$/m);
   assert.match(bench, /^    continue-on-error: true$/m);
   assert.match(bench, /- name: C10 exact 2 MB JSON qualification\n +if: \$\{\{ !cancelled\(\) \}\}\n +run: cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c10 42/);
   assert.match(bench, /run: cargo bench --workspace --locked/);
-  assert.equal((workflow.match(/--c10 42/g) ?? []).length, 1);
+  assert.equal((workflow.match(/--c10 42/g) ?? []).length, 2);
 });
 
 test("the C24 planner latency profile runs only in the main benchmark lane", () => {
@@ -159,7 +159,7 @@ test("the advisory main benchmark lane still runs the C13 no-write preview", () 
   assert.equal((bench.match(/--c13-preview\b/g) ?? []).length, 1);
 });
 
-test("Core latency diagnostics run only the two existing bench profiles on labeled same-repo PRs", () => {
+test("Core latency diagnostics run only the selected bench profiles on labeled same-repo PRs", () => {
   const diagnostics = job("core-latency-diagnostics");
   assert.match(workflow, /^  pull_request:\n    branches: \[main\]\n\n/m);
   assert.match(diagnostics, /github.event_name == 'pull_request' &&\s+github.event.pull_request.head.repo.full_name == github.repository &&\s+contains\(github.event.pull_request.labels\.\*\.name, 'core-latency-diagnostics'\)/);
@@ -169,12 +169,14 @@ test("Core latency diagnostics run only the two existing bench profiles on label
   assert.deepEqual(
     [...diagnostics.matchAll(/cargo bench (.*)/g)].map(([, args]) => args.replace(/\)"$/, "")),
     ["--locked -j 1 -p tokenfold-core --bench compression_bench -- --deadline-probe",
-     "--locked -j 1 -p tokenfold-core --bench compression_bench -- --c13-preview"],
+     "--locked -j 1 -p tokenfold-core --bench compression_bench -- --c13-preview",
+     "--locked -j 1 -p tokenfold-core --bench compression_bench -- --c10 42"],
   );
   assert.match(diagnostics, /id: deadline_probe/);
   assert.match(diagnostics, /!cancelled\(\) && \(steps.deadline_probe.outcome == 'success' \|\| steps.deadline_probe.outcome == 'failure'\)/);
   assert.match(diagnostics, /within_tolerance/);
   assert.match(diagnostics, /\$GITHUB_STEP_SUMMARY/);
+  assert.match(diagnostics, /- name: C10 exact 2 MB JSON diagnostic \(21 warm samples\)\n +if: \$\{\{ !cancelled\(\) && \(steps.deadline_probe.outcome == 'success' \|\| steps.deadline_probe.outcome == 'failure'\) \}\}\n +run: \|\n[\s\S]*peak live allocation including input \(not RSS\)[\s\S]*shared-runner candidate sample does not qualify RC or GA\.[\s\S]*\n +cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c10 42$/m);
   assert.equal((workflow.match(/--c13-preview\b/g) ?? []).length, 2);
 });
 
