@@ -248,6 +248,23 @@ pub fn resolve_trusted(explicit_config: Option<&Path>) -> Result<Effective, Toke
     resolve_loaded(&CliOverrides::default(), cfg, None, false).map(|resolved| resolved.effective)
 }
 
+pub fn resolve_ledger_reset_path(explicit: Option<&Path>) -> Result<PathBuf, TokenFoldError> {
+    let (local, _, from_project) = load_local_config_with_project_source::<RawConfig>(explicit)?;
+    let ledger = local.analytics.resolve()?.ledger_path;
+    if from_project {
+        let host = load_host_config::<RawConfig>(None)?
+            .analytics
+            .resolve()?
+            .ledger_path;
+        if ledger != host {
+            return Err(TokenFoldError::ConfigError(
+                "ledger reset refuses a project-selected ledger; select a trusted --config".into(),
+            ));
+        }
+    }
+    Ok(ledger)
+}
+
 fn resolve_loaded(
     overrides: &CliOverrides,
     cfg: RawConfig,

@@ -22,7 +22,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -857,6 +857,68 @@ impl LedgerStore {
         }))
     }
 
+    /// Clear an existing valid ledger under its writer lock without deleting the ledger path.
+    /// The caller must select a trusted local ledger, with trusted ancestor directories.
+    pub fn reset(&self) -> Result<usize, TokenFoldError> {
+        const MAX_RECORD_BYTES: u64 = 64 * 1024;
+        let invalid = || {
+            TokenFoldError::InvalidInput(
+                "reset requires an ordinary local ledger containing only valid records (up to 64 KiB each)"
+                    .into(),
+            )
+        };
+        match fs::symlink_metadata(&self.path) {
+            Ok(metadata) if ordinary_probe_file(&metadata) => (),
+            Ok(_) => return Err(invalid()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error.into()),
+        }
+        let (path, lock) = self.open_lock()?;
+        let _lock = match lock.try_lock() {
+            Ok(()) => LedgerLock(lock),
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(TokenFoldError::InvalidInput(
+                    "the local ledger is busy; retry the reset when writes are idle".into(),
+                ));
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+        };
+        if !ordinary_probe_file(&fs::symlink_metadata(&self.path)?) {
+            return Err(invalid());
+        }
+        let file = File::open(&path)?;
+        if !ordinary_probe_file(&file.metadata()?) {
+            return Err(invalid());
+        }
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        let mut records = 0;
+        let mut has_bytes = false;
+        loop {
+            line.clear();
+            let len = (&mut reader)
+                .take(MAX_RECORD_BYTES + 1)
+                .read_until(b'\n', &mut line)?;
+            if len == 0 {
+                break;
+            }
+            if len as u64 > MAX_RECORD_BYTES {
+                return Err(invalid());
+            }
+            has_bytes = true;
+            if !line.iter().all(u8::is_ascii_whitespace) {
+                serde_json::from_slice::<LedgerRecord>(&line).map_err(|_| invalid())?;
+                records += 1;
+            }
+        }
+        drop(reader);
+        if has_bytes {
+            remove_stale_ledger_stage(&path)?;
+            rewrite_ledger(&path, |_| Ok(()))?;
+        }
+        Ok(records)
+    }
+
     /// Rewrites the ledger file keeping only records whose `timestamp` is within
     /// `retention_days` of now; records with an unparsable timestamp are kept (fail safe rather
     /// than silently discarding data this can't confidently date). Survivors keep their original
@@ -1035,12 +1097,16 @@ fn read_ledger(path: &Path) -> io::Result<Vec<u8>> {
     }
 }
 
-fn gc_ledger(path: &Path, retention_days: u64) -> io::Result<LedgerGcOutcome> {
+fn remove_stale_ledger_stage(path: &Path) -> io::Result<()> {
     // The reserved staging path can only be in use by the holder of this ledger's lock.
     match fs::remove_file(ledger_sidecar(path, ".gc.tmp")) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
     }
+}
+
+fn gc_ledger(path: &Path, retention_days: u64) -> io::Result<LedgerGcOutcome> {
+    remove_stale_ledger_stage(path)?;
     let bytes = read_ledger(path)?;
     let now = now_unix();
     let cutoff_secs = retention_days.saturating_mul(86_400);
@@ -1760,6 +1826,50 @@ mod tests {
         assert_eq!(store.read_all().unwrap(), vec![record]);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("db.lock"));
+    }
+
+    #[test]
+    fn reset_waits_for_idle_writers_and_preserves_an_unrecognized_ledger() {
+        let path = temp_ledger_path("reset_guard");
+        let store = LedgerStore::new(&path);
+        let record = sample_record("before-reset", "2026-01-01T00:00:00Z");
+        store.append(&record).unwrap();
+        let before = fs::read(&path).unwrap();
+        let (_, lock) = store.lock().unwrap();
+        assert!(store.reset().unwrap_err().to_string().contains("busy"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        drop(lock);
+
+        let mut oversized = before.clone();
+        oversized.extend(vec![b' '; 64 * 1024 + 1]);
+        fs::write(&path, &oversized).unwrap();
+        assert!(store.reset().is_err());
+        assert_eq!(fs::read(&path).unwrap(), oversized);
+        fs::write(&path, before).unwrap();
+        assert_eq!(store.reset().unwrap(), 1);
+        assert!(fs::read(&path).unwrap().is_empty());
+        store.append(&record).unwrap();
+        assert_eq!(store.read_all().unwrap(), vec![record]);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(ledger_sidecar(&path, ".lock"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reset_refuses_to_follow_a_linked_ledger() {
+        let path = temp_ledger_path("reset_link");
+        let linked = path.with_extension("linked.db");
+        let store = LedgerStore::new(&path);
+        store
+            .append(&sample_record("keep", "2026-01-01T00:00:00Z"))
+            .unwrap();
+        std::os::unix::fs::symlink(&path, &linked).unwrap();
+        assert!(LedgerStore::new(&linked).reset().is_err());
+        assert_eq!(store.read_all().unwrap().len(), 1);
+        assert!(!ledger_sidecar(&linked, ".lock").exists());
+        let _ = fs::remove_file(&linked);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(ledger_sidecar(&path, ".lock"));
     }
 
     #[test]

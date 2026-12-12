@@ -24,6 +24,8 @@ executables and packages from the release you intend to install.
   or AppImage is a different distribution path from a wheel or Node addon;
   passing one path does not qualify another.
 
+See the [team deployment guide](deployment.md) for native and container setup.
+
 Sources: [SDK installed-artifact workflow](../.github/workflows/sdk-artifacts.yml),
 [musl SDK workflow](../.github/workflows/sdk-musl.yml), and
 [release workflow](../.github/workflows/release.yml).

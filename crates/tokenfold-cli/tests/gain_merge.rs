@@ -276,3 +276,91 @@ fn merge_rejects_oversized_file_lists_and_overflowing_totals() {
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("requires 2 to 16"));
 }
+
+#[test]
+fn gain_reset_requires_confirmation_and_only_clears_the_trusted_ledger() {
+    let sandbox = Sandbox::new();
+    let local_row = format!("{}\n", row("reset-local", 0, 100, 50, false));
+    let local = sandbox.write("ledger.db", &local_row);
+    let other = sandbox.write("other.db", &local_row);
+    let config = sandbox.write(
+        "trusted.toml",
+        format!(
+            "[analytics]\nenabled = true\nledger_db = {:?}\n",
+            local.to_string_lossy().replace('\\', "/")
+        ),
+    );
+    sandbox.write(
+        "tokenfold.toml",
+        format!(
+            "[analytics]\nledger_db = {:?}\n",
+            other.to_string_lossy().replace('\\', "/")
+        ),
+    );
+    let run = |flags: &[&str]| {
+        cli()
+            .current_dir(&sandbox.0)
+            .env("TOKENFOLD_DATA_DIR", &sandbox.0)
+            .env_remove("TOKENFOLD_CONFIG")
+            .env_remove("TOKENFOLD_ANALYTICS_LEDGER_DB")
+            .env_remove("TOKENFOLD_ANALYTICS_ENABLED")
+            .args(["--json", "gain"])
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+
+    assert_eq!(run(&["--reset"]).status.code(), Some(2));
+    assert_eq!(run(&["--yes"]).status.code(), Some(2));
+    assert_eq!(
+        run(&["--reset", "--yes", "--since", "7d"]).status.code(),
+        Some(2)
+    );
+    assert_eq!(fs::read(&local).unwrap(), local_row.as_bytes());
+    let flags = ["--config", config.to_str().unwrap(), "--reset", "--yes"];
+    assert_eq!(
+        read_json(&run(&flags)),
+        json!({"reset": true, "removed_records": 1})
+    );
+    assert_eq!(fs::read(&local).unwrap(), b"");
+    assert_eq!(read_json(&run(&flags))["removed_records"], 0);
+    assert_eq!(fs::read(&other).unwrap(), local_row.as_bytes());
+
+    fs::write(&local, "not a ledger\n").unwrap();
+    let rejected = run(&flags);
+    assert!(!rejected.status.success(), "{rejected:?}");
+    assert_eq!(fs::read(&local).unwrap(), b"not a ledger\n");
+}
+
+#[test]
+fn gain_reset_refuses_a_project_selected_ledger_and_does_not_create_a_missing_ledger() {
+    let sandbox = Sandbox::new();
+    let project = sandbox.write("worktree-owned.db", "project-owned data\n");
+    sandbox.write(
+        "tokenfold.toml",
+        format!(
+            "[analytics]\nledger_db = {:?}\n",
+            project.to_string_lossy().replace('\\', "/")
+        ),
+    );
+    let command = || {
+        cli()
+            .current_dir(&sandbox.0)
+            .env("TOKENFOLD_DATA_DIR", sandbox.0.join("unused-data"))
+            .env_remove("TOKENFOLD_CONFIG")
+            .env_remove("TOKENFOLD_ANALYTICS_LEDGER_DB")
+            .env_remove("TOKENFOLD_ANALYTICS_ENABLED")
+            .args(["--json", "gain", "--reset", "--yes"])
+            .output()
+            .unwrap()
+    };
+    let refused = command();
+    assert_eq!(refused.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("project-selected ledger"));
+    assert!(!sandbox.0.join("unused-data").exists());
+    fs::remove_file(sandbox.0.join("tokenfold.toml")).unwrap();
+    let result = command();
+    assert_eq!(read_json(&result)["removed_records"], 0);
+    assert!(!sandbox.0.join("unused-data").exists());
+    assert_eq!(fs::read(&project).unwrap(), b"project-owned data\n");
+}

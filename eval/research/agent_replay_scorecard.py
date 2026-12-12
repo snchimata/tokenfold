@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""Capture and compare byte-level proxy replay on two public synthetic agent sessions."""
+
+import argparse
+import hashlib
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+import os
+from pathlib import Path
+from queue import Empty, Full, Queue
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+from contextlib import contextmanager, suppress
+from threading import Thread
+from time import perf_counter
+
+from measure_proxy_compression_cap import find_port
+
+
+FIXTURES = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "agent-replay"
+CASES = {"claude": "/v1/messages", "codex": "/v1/responses"}
+MAX_BODY = 64 * 1024
+MAX_REPORT = 16 * 1024
+MAX_RESULT = 32 * 1024
+TIMEOUT = 4
+REPLY = b'{"echo":true}'
+
+
+def wire_json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def load_cases():
+    cases = []
+    for case, route in CASES.items():
+        source = json.loads((FIXTURES / f"{case}.json").read_bytes())
+        envelope = source["envelope"]
+        static = wire_json(envelope)[:-1]
+        history = envelope[source["history_key"]] = []
+        turns = []
+        for added in source["appended"]:
+            history.extend(added)
+            turns.append(wire_json(envelope))
+        if source["route"] != route or not 2 <= len(turns) <= 8 or any(len(x) > MAX_BODY for x in turns):
+            raise ValueError("unexpected pinned fixture shape")
+        cases.append({"id": case, "route": route, "static": static, "turns": turns})
+    return cases
+
+
+def prefix_checks(static, previous, body):
+    # Drop only the two known closing delimiters of the append-only fixture.
+    return (
+        body.startswith(static),
+        body.startswith(previous) if previous is not None else None,
+        body[:-2] if body.endswith(b"]}") else body,
+    )
+
+
+@contextmanager
+def fake_upstream(port=0):
+    captures = Queue(maxsize=2)
+
+    class Upstream(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def setup(self):
+            super().setup()
+            self.connection.settimeout(TIMEOUT)
+
+        def handle(self):
+            # A client can reset its now-idle connection after reading the reply.
+            with suppress(ConnectionResetError, BrokenPipeError):
+                super().handle()
+
+        def do_POST(self):
+            lengths = self.headers.get_all("Content-Length") or []
+            if (self.path not in CASES.values() or self.headers.get("Transfer-Encoding")
+                or len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,6}", lengths[0])
+                or not 1 <= int(lengths[0]) <= MAX_BODY):
+                self.send_error(400)
+                return
+            size = int(lengths[0])
+            try:
+                body = self.rfile.read(size)
+                if len(body) != size:
+                    self.close_connection = True
+                    return
+                captures.put_nowait((self.path, body))
+            except (Full, TimeoutError):
+                self.send_error(400)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(REPLY)))
+            self.end_headers()
+            self.wfile.write(REPLY)
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", port), Upstream) as upstream:
+        thread = Thread(target=upstream.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield upstream.server_port, captures
+        finally:
+            upstream.shutdown()
+            thread.join()
+
+
+def require_loopback_only():
+    if sys.platform != "linux" or {name for _, name in socket.if_nameindex()} != {"lo"}:
+        raise ValueError("external capture requires a Linux loopback-only network namespace")
+
+
+@contextmanager
+def tokenfold_proxy(binary, upstream_port):
+    with tempfile.TemporaryDirectory(prefix="tokenfold-agent-scorecard-") as cwd:
+        config = Path(cwd) / "empty.toml"
+        config.touch()
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("TOKENFOLD_")}
+        env.update(TOKENFOLD_DATA_DIR=cwd, TOKENFOLD_ANALYTICS_ENABLED="false")
+        command = [str(binary), "--bind", "127.0.0.1:0", "--upstream", f"http://127.0.0.1:{upstream_port}",
+                   "--config", str(config), "--insecure-upstream", "--no-env-proxy", "--stateless"]
+        with subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE, text=True) as proxy:
+            try:
+                ports = Queue()
+                reader = Thread(target=find_port, args=(proxy.stderr, ports), daemon=True)
+                reader.start()
+                try:
+                    yield ports.get(timeout=10)
+                except Empty:
+                    raise ValueError("managed proxy did not announce a loopback port") from None
+            finally:
+                if proxy.poll() is None:
+                    proxy.kill()
+                proxy.wait(timeout=5)
+                reader.join(timeout=1)
+
+
+def replay(port, captures, cases):
+    rows = []
+    for case in cases:
+        previous = None
+        for turn, body in enumerate(case["turns"], 1):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=TIMEOUT)
+            response_ok = False
+            start = perf_counter()
+            try:
+                conn.request("POST", case["route"], body, {"Content-Type": "application/json",
+                             "Authorization": "Bearer synthetic-local-" + case["id"]})
+                response = conn.getresponse()
+                response_ok = response.status == 200 and response.read(len(REPLY) + 1) == REPLY
+            except (OSError, http.client.HTTPException):
+                pass
+            finally:
+                conn.close()
+            elapsed = round((perf_counter() - start) * 1000, 3)
+            forwarded = []
+            while not captures.empty():
+                forwarded.append(captures.get_nowait())
+            actual = forwarded[0][1] if len(forwarded) == 1 and forwarded[0][0] == case["route"] else None
+            static = prior = None
+            if actual is not None:
+                static, prior, previous = prefix_checks(case["static"], previous, actual)
+            else:
+                previous = None
+            rows.append({"case": case["id"], "turn": turn, "route": case["route"],
+                         "input_sha256": digest(body), "input_bytes": len(body),
+                         "forwarded_sha256": digest(actual) if actual else None,
+                         "forwarded_bytes": len(actual) if actual else None, "response_ok": response_ok,
+                         "static_prefix_equal": static, "prior_prefix_equal": prior, "loopback_ms": elapsed})
+    return rows
+
+
+def pinned(value, digits):
+    return isinstance(value, str) and re.fullmatch(rf"[a-f0-9]{{{digits}}}", value)
+
+
+def make_report(implementation, revision, sha256, rows, setup):
+    return {"schema": "tokenfold.agent-replay.v1", "implementation": implementation, "revision": revision,
+            "artifact_sha256": sha256, "setup": setup, "rows": rows}
+
+
+def validate_report(report, cases):
+    fields = {"schema", "implementation", "revision", "artifact_sha256", "setup", "rows"}
+    if (not isinstance(report, dict) or report.keys() != fields or report["schema"] != "tokenfold.agent-replay.v1"
+        or not isinstance(report["implementation"], str) or not re.fullmatch(r"[a-z0-9_-]{1,32}", report["implementation"])
+        or not pinned(report["revision"], 40) or not pinned(report["artifact_sha256"], 64)
+        or report["setup"] not in ("managed_tokenfold", "isolated_external")):
+        raise ValueError("invalid capture provenance")
+    expected = [(c["id"], turn, c["route"], digest(b), len(b)) for c in cases
+                for turn, b in enumerate(c["turns"], 1)]
+    rows = report["rows"]
+    if not isinstance(rows, list) or len(rows) != len(expected):
+        raise ValueError("capture does not match pinned fixture rows")
+    input_fields = ("case", "turn", "route", "input_sha256", "input_bytes")
+    output_fields = {"forwarded_sha256", "forwarded_bytes", "response_ok", "static_prefix_equal",
+                     "prior_prefix_equal", "loopback_ms"}
+    for row, pin in zip(rows, expected):
+        if (not isinstance(row, dict) or row.keys() != set(input_fields) | output_fields
+            or type(row["turn"]) is not int or type(row["input_bytes"]) is not int
+            or tuple(row[k] for k in input_fields) != pin):
+            raise ValueError("capture does not match pinned fixture rows")
+        size, sha = row["forwarded_bytes"], row["forwarded_sha256"]
+        timing = row["loopback_ms"]
+        if (type(row["response_ok"]) is not bool or type(timing) not in (int, float)
+            or not 0 <= timing <= 60_000 or not math.isfinite(timing)
+            or any(type(row[k]) not in (bool, type(None)) for k in ("static_prefix_equal", "prior_prefix_equal"))
+            or (row["turn"] == 1 and row["prior_prefix_equal"] is not None)
+            or (size is None and (sha is not None or row["static_prefix_equal"] is not None
+                                  or row["prior_prefix_equal"] is not None))
+            or (size is not None and (type(size) is not int or not 1 <= size <= MAX_BODY or not pinned(sha, 64)
+                                      or type(row["static_prefix_equal"]) is not bool))):
+            raise ValueError("invalid capture measurement")
+
+
+def compare(left, right, cases):
+    validate_report(left, cases)
+    validate_report(right, cases)
+    failed = {row["case"] for arm in (left, right) for row in arm["rows"]
+              if row["forwarded_bytes"] is None or not row["response_ok"] or not row["static_prefix_equal"]
+              or (row["turn"] > 1 and row["prior_prefix_equal"] is not True)}
+    rows = []
+    for a, b in zip(left["rows"], right["rows"]):
+        comparable = a["case"] not in failed
+        rows.append({"case": a["case"], "turn": a["turn"], "left": a, "right": b, "comparable": comparable,
+                     "forwarded_byte_delta": a["forwarded_bytes"] - b["forwarded_bytes"] if comparable else None})
+    return {"schema": "tokenfold.agent-replay-comparison.v1",
+            "left": {k: v for k, v in left.items() if k != "rows"},
+            "right": {k: v for k, v in right.items() if k != "rows"},
+            "rows": rows, "token_counts": None, "provider_cache_hits": None, "model_quality": None}
+
+
+def read_report(path):
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate report field")
+        return obj
+
+    with path.open("rb") as stream:
+        body = stream.read(MAX_REPORT + 1)
+    if len(body) > MAX_REPORT:
+        raise ValueError("capture report exceeds size limit")
+    return json.loads(body, object_pairs_hook=unique)
+
+
+def capture(args, cases):
+    if not pinned(args.revision, 40) or not pinned(args.sha256, 64):
+        raise ValueError("capture requires a full lowercase revision and SHA-256")
+    artifact = args.artifact.resolve(strict=True)
+    if not artifact.is_file():
+        raise ValueError("artifact must be a local file")
+    with artifact.open("rb") as stream:
+        sha = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            sha.update(chunk)
+    if sha.hexdigest() != args.sha256:
+        raise ValueError("artifact does not match pinned SHA-256")
+    if not re.fullmatch(r"[a-z0-9_-]{1,32}", args.implementation):
+        raise ValueError("implementation must be a short ASCII label")
+    external = args.proxy_port is not None
+    if external:
+        require_loopback_only()
+        if (args.upstream_port is None or not 1024 <= args.proxy_port <= 65535
+            or not 1024 <= args.upstream_port <= 65535 or args.proxy_port == args.upstream_port):
+            raise ValueError("external capture requires distinct proxy and upstream ports in [1024,65535]")
+    elif args.implementation != "tokenfold" or args.upstream_port is not None:
+        raise ValueError("only the Tokenfold launch is managed; use isolated external capture otherwise")
+    with fake_upstream(args.upstream_port or 0) as (upstream, captures):
+        if external:
+            rows = replay(args.proxy_port, captures, cases)
+        else:
+            with tokenfold_proxy(artifact, upstream) as port:
+                rows = replay(port, captures, cases)
+    setup = "isolated_external" if external else "managed_tokenfold"
+    report = make_report(args.implementation, args.revision, args.sha256, rows, setup)
+    validate_report(report, cases)
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="mode", required=True)
+    record = commands.add_parser("capture")
+    record.add_argument("--implementation", required=True)
+    record.add_argument("--artifact", required=True, type=Path)
+    record.add_argument("--revision", required=True)
+    record.add_argument("--sha256", required=True)
+    record.add_argument("--proxy-port", type=int)
+    record.add_argument("--upstream-port", type=int)
+    cmp = commands.add_parser("compare")
+    cmp.add_argument("left", type=Path)
+    cmp.add_argument("right", type=Path)
+    args = parser.parse_args()
+    try:
+        cases = load_cases()
+        report = (capture(args, cases) if args.mode == "capture"
+                  else compare(read_report(args.left), read_report(args.right), cases))
+        encoded = json.dumps(report, indent=2, allow_nan=False)
+        limit = MAX_REPORT if args.mode == "capture" else MAX_RESULT
+        if len(encoded) + 1 > limit:
+            raise ValueError("result exceeds size limit")
+        print(encoded)
+    except (OSError, ValueError, RecursionError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    main()

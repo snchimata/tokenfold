@@ -325,6 +325,12 @@ enum Command {
         /// Roll up two or more JSON gain snapshots without reading the local ledger.
         #[arg(long, value_name = "FILE", num_args = 2..)]
         merge: Vec<PathBuf>,
+        /// Clear the local savings ledger. Requires --yes.
+        #[arg(long, requires = "yes", conflicts_with_all = ["scope", "since", "csv", "merge"])]
+        reset: bool,
+        /// Confirm the irreversible local ledger reset.
+        #[arg(long, requires = "reset")]
+        yes: bool,
     },
     /// Host-session command-wrapping coverage from the local ledger.
     #[command(hide = true)]
@@ -636,7 +642,15 @@ fn main() {
             since,
             csv,
             merge,
-        } => cmd_gain(&global, scope, since, csv, &merge),
+            reset,
+            yes: _,
+        } => {
+            if reset {
+                cmd_gain_reset(&global)
+            } else {
+                cmd_gain(&global, scope, since, csv, &merge)
+            }
+        }
         Command::Session { recent } => cmd_session(&global, recent),
         Command::Filters { action } => cmd_filters(&global, action),
         Command::OutputSavings {
@@ -2702,6 +2716,21 @@ fn cmd_gain(
     summary.window = since_arg;
 
     stats_cmd::print_summary(&summary, global.json, csv)?;
+    Ok(0)
+}
+
+fn cmd_gain_reset(global: &GlobalFlags) -> Result<i32, TokenFoldError> {
+    let ledger = config::resolve_ledger_reset_path(global.config.as_deref())?;
+    let store = tokenfold_core::stats::LedgerStore::new(ledger);
+    let removed = store.reset()?;
+    if global.json {
+        println!(
+            "{}",
+            serde_json::json!({"reset": true, "removed_records": removed})
+        );
+    } else {
+        println!("Ledger records removed: {removed}");
+    }
     Ok(0)
 }
 

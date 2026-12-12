@@ -37,3 +37,17 @@ re-run with the original snapshots instead.
   and project or model labels. They do not contain the original prompts or responses. Only
   the combined counts are printed; savings follow the ledger's token accounting and may
   include estimates, not verified billing savings.
+
+## Clear the local ledger
+
+To irreversibly clear the savings ledger, run `tokenfold gain --reset --yes`.
+It uses your host configuration, `TOKENFOLD_CONFIG`, or an explicit trusted
+`--config PATH`, and refuses to proceed if an automatically discovered project file would select a different ledger.
+It does not contact providers or change configuration, exported reports, or the retrieval
+store. An absent ledger is a no-op; an invalid or busy ledger is left intact.
+A later operation with analytics enabled can still append new records. If you
+need a stable empty ledger, stop its writers before clearing it.
+
+Use `--json` for `{"reset":true,"removed_records":N}`. Reset cannot be combined
+with reporting options or `--merge`. Export any report you intend to keep before
+resetting, and store exported metadata privately.

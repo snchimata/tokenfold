@@ -44,3 +44,89 @@ Nothing here is on a served compression path.
 
 These small tools establish evidence cheaply; add embeddings, provider APIs, or a served selector
 only when the deterministic baselines show a measurable gap they can close.
+
+## Offline recorded-agent proxy scorecard
+
+`agent_replay_scorecard.py` sends the checked-in
+[Claude and Codex loopback fixtures](../../tests/fixtures/FIXTURES.md#fixture-set-testsfixturesagent-replay)
+to a local proxy in their original append order, using the same compact UTF-8
+serialization for both arms. The only upstream is a stdlib HTTP responder on
+numeric loopback. The fixed synthetic bearer identifies a fixture; it is not a
+provider credential. The harness sends no real provider requests, follows no
+redirects and does not use ambient HTTP proxy settings. There is no install or
+build step.
+
+### Capture a pinned Tokenfold proxy
+
+Use a local binary whose source revision and digest you know. Keep that
+provenance with the report; a revision label cannot authenticate a build.
+
+```sh
+proxy=/absolute/path/to/tokenfold-proxy
+rev=FULL_40_HEX_SOURCE_REVISION
+sha=EXPECTED_64_HEX_ARTIFACT_SHA256
+python3 eval/research/agent_replay_scorecard.py capture --implementation tokenfold \
+  --artifact "$proxy" --revision "$rev" --sha256 "$sha" > tokenfold-replay.json
+```
+
+The capture verifies the binary SHA-256, starts it with an OS-assigned TCP
+loopback port, a temporary empty config, and stateless mode with analytics and
+ambient upstream proxies disabled. It does not set compression policy, cache
+mode, deadline, or worker flags. Both sessions stay in one process; persistent
+ledger or restart replay is a separate existing proxy integration test.
+
+### Capture a second local proxy (optional)
+
+The tool never downloads or launches a third-party proxy. In a **new
+network namespace with only `lo`**, bring the loopback link up (for example
+with `unshare --user --map-root-user --net sh`, then `ip link set lo up` when
+pre-existing local tools and kernel policy permit). From **the same isolated
+shell**, start the trusted, pinned comparator in the background on
+`127.0.0.1:8876`, with both supported routes pointed to
+`http://127.0.0.1:8877`. Use a clean temporary working/config directory,
+no real credentials and no real fallback upstream. Enable no optional
+compression flags; document the precise startup flags and any required
+operational differences. The capture does not choose or verify the
+comparator's effective configuration or bind the stated artifact to the
+external process. Record that provenance separately. If the isolated setup,
+the routes, or the synthetic upstream contract are not supported, report
+that scope as unavailable, not a win.
+
+Once the comparator is listening (stop it after the capture):
+
+```sh
+python3 eval/research/agent_replay_scorecard.py capture --implementation headroom \
+  --artifact "$local_comparator" --revision "$comparator_rev" --sha256 "$comparator_sha" \
+  --proxy-port 8876 --upstream-port 8877 > headroom-replay.json
+python3 eval/research/agent_replay_scorecard.py compare tokenfold-replay.json headroom-replay.json
+```
+
+The external capture refuses to run unless Linux reports exactly the
+loopback interface. This is a guard, not sandbox setup or an attestation:
+run the comparator in the same new namespace, do not hand it preopened
+network connections, and stop if isolation is unavailable. The responder
+accepts only the fixture routes and bounded, unchunked POSTs. Missing,
+duplicate, and incompatible forwards do not count as zero bytes.
+
+### Interpret the output
+
+The report contains input and forwarded SHA-256/UTF-8 byte counts, a fixed
+response check, elapsed local round-trip time, and exact checks of the static
+and earlier forwarded prefixes. No request or response payloads are written
+to the report. Compare requires the same pinned request sequence and emits
+left-minus-right byte deltas **only if both arms pass the entire session's
+transport and prefix checks**. Failed rows remain visible. A JSON value
+preserved with different wire bytes can fail this intentionally strict
+prefix oracle.
+
+Those numbers are raw forwarded bytes, not token counts. A token comparison
+needs both captures measured with the same pinned tokenizer; this tool
+reports tokens as unavailable. Single loopback timings include cold startup
+effects and are not percentiles or production latency. Prefix equality is
+not a live provider cache hit. There is no billing, downstream task quality,
+or overall winner assertion, and this is not the historical generic JSON
+benchmark above.
+
+```sh
+python3 eval/research/test_agent_replay_scorecard.py
+```
