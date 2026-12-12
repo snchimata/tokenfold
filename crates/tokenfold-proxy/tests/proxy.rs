@@ -10628,6 +10628,333 @@ fn claude_and_gemini_local_usage_is_estimated_but_provider_usage_is_untouched() 
 }
 
 #[test]
+fn gemini_usage_is_reported_only_on_exact_native_generation_routes() {
+    use tokenfold_core::measurement::ProviderUsage;
+
+    const REQUEST: &str = r#"{ "contents":[{"role":"user","parts":[{"text":"keep\/\u0061"}]}] }"#;
+    const GENERATE: &str = "/v1beta/models/gemini-2.5-flash:generateContent";
+    const USAGE: &str = r#"{ "usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":7,"cachedContentTokenCount":0,"thoughtsTokenCount":3,"toolUsePromptTokenCount":5,"totalTokenCount":26}, "responseId":"keep\/\u0062" }"#;
+    let usage = ProviderUsage {
+        prompt_tokens: Some(11),
+        completion_tokens: Some(7),
+        total_tokens: Some(26),
+        cache_read_tokens: Some(0),
+        reasoning_tokens: Some(3),
+        ..ProviderUsage::default()
+    };
+    let cases = [
+        (
+            "POST",
+            "/v1beta/models/gemini-2.5-flash:generateContent?fixture=1",
+            USAGE,
+            UsageDisposition::Reported,
+            Some(usage),
+        ),
+        ("GET", GENERATE, USAGE, UsageDisposition::Absent, None),
+        (
+            "POST",
+            "/compat/v1beta/models/gemini-2.5-flash:generateContent",
+            USAGE,
+            UsageDisposition::Absent,
+            None,
+        ),
+        (
+            "POST",
+            "/v1beta/models/team/gemini-2.5-flash:generateContent",
+            USAGE,
+            UsageDisposition::Absent,
+            None,
+        ),
+        (
+            "POST",
+            "/v1beta/models/gemini-2.5-flash:generateContent/",
+            USAGE,
+            UsageDisposition::Absent,
+            None,
+        ),
+        (
+            "POST",
+            GENERATE,
+            r#"{"nested":{"usageMetadata":{"totalTokenCount":26}}}"#,
+            UsageDisposition::Absent,
+            None,
+        ),
+        (
+            "POST",
+            GENERATE,
+            r#"{"usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":7,"thoughtsTokenCount":3}}"#,
+            UsageDisposition::Malformed,
+            None,
+        ),
+        (
+            "POST",
+            GENERATE,
+            r#"{"usageMetadata":{"promptTokenCount":-1,"totalTokenCount":26}}"#,
+            UsageDisposition::Malformed,
+            None,
+        ),
+        (
+            "POST",
+            GENERATE,
+            r#"{"usageMetadata":{"totalTokenCount":25,"totalTokenCount":26}}"#,
+            UsageDisposition::Malformed,
+            None,
+        ),
+        (
+            "POST",
+            GENERATE,
+            r#"{"usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":7,"thoughtsTokenCount":3,"totalTokenCount":20}}"#,
+            UsageDisposition::Malformed,
+            None,
+        ),
+        (
+            "POST",
+            GENERATE,
+            r#"{"usageMetadata":{"promptTokenCount":11,"cachedContentTokenCount":12,"totalTokenCount":26}}"#,
+            UsageDisposition::Malformed,
+            None,
+        ),
+        (
+            "POST",
+            GENERATE,
+            r#"{"usageMetadata":{"cachedContentTokenCount":8,"candidatesTokenCount":7,"totalTokenCount":10}}"#,
+            UsageDisposition::Malformed,
+            None,
+        ),
+    ];
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(
+        &format!("http://{}", upstream.server_addr()),
+        &["--no-env-proxy"],
+    );
+    let provider =
+        thread::spawn(move || {
+            for (method, path, body, ..) in cases {
+                let mut request = upstream
+                    .recv_timeout(Duration::from_secs(6))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(request.method().as_str(), method);
+                assert_eq!(request.url(), path);
+                let mut received = Vec::new();
+                request.as_reader().read_to_end(&mut received).unwrap();
+                assert_eq!(
+                    received,
+                    if method == "POST" {
+                        REQUEST.as_bytes()
+                    } else {
+                        b""
+                    }
+                );
+                request
+                    .respond(Response::from_string(body).with_header(
+                        Header::from_bytes("Content-Type", "application/json").unwrap(),
+                    ))
+                    .unwrap();
+            }
+        });
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
+        .into();
+    for (method, path, body, ..) in cases {
+        let response = if method == "POST" {
+            client
+                .post(proxy.url(path))
+                .header("Content-Type", "application/json")
+                .send(REQUEST.as_bytes())
+        } else {
+            client.get(proxy.url(path)).call()
+        }
+        .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(body_text(response), body, "{method} {path}");
+    }
+    provider.join().unwrap();
+    let events = wait_for_events(&proxy, cases.len());
+    assert_eq!(events.len(), cases.len());
+    for (event, (method, path, body, disposition, usage)) in events.into_iter().zip(cases) {
+        assert_eq!(event.completion, CompletionState::Completed);
+        assert_eq!(event.upstream_status, Some(200));
+        assert_eq!(
+            event.usage_disposition, disposition,
+            "{method} {path}: {body}"
+        );
+        assert_eq!(event.provider_usage, usage, "{method} {path}: {body}");
+        assert_eq!(event.provider_delta_tokens, None);
+    }
+}
+
+#[test]
+fn gemini_stream_merges_usage_snapshots_without_rewriting_events() {
+    let chunks = vec![
+        "data: {\"usageMetadata\":{\"promptTokenCount\":11,\"cachedContentTokenCount\":4}}\r\n\r\n",
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"keep\\/\\u0062\"}]}}]}\n\n",
+        "data: {\"usageMetadata\":{\"candidatesTokenCount\":7,\"thoughtsTokenCount\":0,\"totalTokenCount\":18}}\n\n",
+        "data: {\"usageMetadata\":{\"candidatesTokenCount\":7,\"thoughtsTokenCount\":0,\"totalTokenCount\":18}}\n\n",
+    ];
+    let expected = chunks.concat();
+    let upstream = spawn_sse_upstream(chunks);
+    let proxy = ProxyProcess::start(&format!("http://{upstream}"), &["--no-env-proxy"]);
+    let reply =
+        ureq::post(proxy.url("/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"))
+            .header("Content-Type", "application/json")
+            .send(br#"{"contents":[{"role":"user","parts":[{"text":"fixture"}]}]}"#)
+            .unwrap();
+    assert_eq!(reply.status(), 200);
+    assert_eq!(body_text(reply), expected);
+
+    let events = wait_for_events(&proxy, 1);
+    assert_eq!(events.len(), 1);
+    let event = &events[0];
+    assert_eq!(event.completion, CompletionState::Completed);
+    assert_eq!(event.usage_disposition, UsageDisposition::Reported);
+    let usage = event.provider_usage.unwrap();
+    assert_eq!(usage.prompt_tokens, Some(11));
+    assert_eq!(usage.completion_tokens, Some(7));
+    assert_eq!(usage.cache_read_tokens, Some(4));
+    assert_eq!(usage.reasoning_tokens, Some(0));
+    assert_eq!(usage.total_tokens, Some(18)); // Cache reads are included in prompt tokens.
+    assert_eq!(usage.cache_write_tokens, None);
+}
+
+#[test]
+fn gemini_stream_does_not_reuse_an_earlier_total_after_usage_changes() {
+    for restore in [false, true] {
+        let mut chunks = vec![
+            "data: {\"usageMetadata\":{\"promptTokenCount\":10,\"totalTokenCount\":10}}\n\n",
+            "data: {\"usageMetadata\":{\"candidatesTokenCount\":7}}\n\n",
+        ];
+        if restore {
+            chunks.push("data: {\"usageMetadata\":{\"totalTokenCount\":20}}\n\n");
+        }
+        // A subsequent event without usage does not change the latest usage attestation.
+        chunks.push("data: {\"candidates\":[]}\n\n");
+        let expected = chunks.concat();
+        let upstream = spawn_sse_upstream(chunks);
+        let proxy = ProxyProcess::start(&format!("http://{upstream}"), &["--no-env-proxy"]);
+        let reply =
+            ureq::post(proxy.url("/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"))
+                .header("Content-Type", "application/json")
+                .send(br#"{"contents":[{"role":"user","parts":[{"text":"fixture"}]}]}"#)
+                .unwrap();
+        assert_eq!(body_text(reply), expected);
+
+        let events = wait_for_events(&proxy, 1);
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        if restore {
+            assert_eq!(event.usage_disposition, UsageDisposition::Reported);
+            let usage = event.provider_usage.unwrap();
+            assert_eq!(usage.prompt_tokens, Some(10));
+            assert_eq!(usage.completion_tokens, Some(7));
+            assert_eq!(usage.total_tokens, Some(20));
+        } else {
+            assert_eq!(event.usage_disposition, UsageDisposition::Malformed);
+            assert_eq!(event.provider_usage, None);
+        }
+    }
+}
+
+#[test]
+fn gemini_usage_does_not_treat_two_data_lines_as_two_events() {
+    let chunks = vec![
+        "data: {\"usageMetadata\":{\"totalTokenCount\":10}}\r\n",
+        ": comment within the same event\r\n",
+        " \r\n", // A whitespace field is not an empty SSE separator.
+        "data: {\"usageMetadata\":{\"totalTokenCount\":20}}\r\n\r\n",
+    ];
+    let expected = chunks.concat();
+    let upstream = spawn_sse_upstream(chunks);
+    let proxy = ProxyProcess::start(&format!("http://{upstream}"), &["--no-env-proxy"]);
+    let reply =
+        ureq::post(proxy.url("/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"))
+            .header("Content-Type", "application/json")
+            .send(br#"{"contents":[{"role":"user","parts":[{"text":"fixture"}]}]}"#)
+            .unwrap();
+    assert_eq!(body_text(reply), expected);
+    let events = wait_for_events(&proxy, 1);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].usage_disposition, UsageDisposition::Malformed);
+    assert_eq!(events[0].provider_usage, None);
+}
+
+#[test]
+fn gemini_usage_requires_a_blank_line_to_complete_the_sse_event() {
+    for (chunks, disposition, total) in [
+        (
+            vec!["data: {\"usageMetadata\":{\"totalTokenCount\":20}}\n"],
+            UsageDisposition::Malformed,
+            None,
+        ),
+        (
+            vec![
+                "data: {\"usageMetadata\":{\"totalTokenCount\":20}}\r\n\r\n",
+                "data\r",
+            ],
+            UsageDisposition::Malformed,
+            None,
+        ),
+        (
+            vec![
+                "data: {\"usageMetadata\":{\"totalTokenCount\":20}}\n\n",
+                "data: {\"candidates\":[]}\n\n",
+            ],
+            UsageDisposition::Reported,
+            Some(20),
+        ),
+    ] {
+        let expected = chunks.concat();
+        let upstream = spawn_sse_upstream(chunks);
+        let proxy = ProxyProcess::start(&format!("http://{upstream}"), &["--no-env-proxy"]);
+        let reply =
+            ureq::post(proxy.url("/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"))
+                .header("Content-Type", "application/json")
+                .send(br#"{"contents":[{"role":"user","parts":[{"text":"fixture"}]}]}"#)
+                .unwrap();
+        assert_eq!(body_text(reply), expected);
+        let events = wait_for_events(&proxy, 1);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].usage_disposition, disposition);
+        assert_eq!(
+            events[0]
+                .provider_usage
+                .and_then(|usage| usage.total_tokens),
+            total
+        );
+    }
+}
+
+#[test]
+fn gemini_usage_respects_the_advertised_response_framing() {
+    for (content_type, body, disposition) in [
+        (
+            "application/json",
+            "data: {\"usageMetadata\":{\"totalTokenCount\":26}}\n\n",
+            UsageDisposition::Malformed,
+        ),
+        (
+            "text/event-stream",
+            "{\"usageMetadata\":{\"totalTokenCount\":26}}\n\n",
+            UsageDisposition::Absent,
+        ),
+    ] {
+        let upstream = spawn_json_upstream(body, content_type);
+        let proxy = ProxyProcess::start(&format!("http://{upstream}"), &["--no-env-proxy"]);
+        let reply = ureq::post(proxy.url("/v1beta/models/gemini-2.5-flash:generateContent"))
+            .header("Content-Type", "application/json")
+            .send(br#"{"contents":[{"role":"user","parts":[{"text":"fixture"}]}]}"#)
+            .unwrap();
+        assert_eq!(body_text(reply), body);
+        let events = wait_for_events(&proxy, 1);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].usage_disposition, disposition, "{content_type}");
+        assert_eq!(events[0].provider_usage, None, "{content_type}");
+    }
+}
+
+#[test]
 fn a_malformed_usage_payload_disables_accounting_without_breaking_the_stream() {
     let chunks = vec![
         "data: {\"usage\":{\"total_tokens\":7}}\n\n",

@@ -1190,6 +1190,15 @@ local byte-based estimate, not an exact provider token count. Unrelated routes
 and look-alike paths do not enable optional compression. Mandatory masking
 remains separate from route selection.
 
+For incoming Gemini-style `POST /v1beta/models/<model>:generateContent` and
+`:streamGenerateContent` paths, the proxy also reads usage from successful JSON
+objects or SSE streams (`?alt=sse`). The path selects accounting; it does not
+verify the upstream provider or enable request rewrites. Vertex paths and JSON
+array streams are not covered. SSE usage requires a single JSON `data` line per
+event followed by a blank line (LF or CRLF). The latest usage snapshot must
+supply an explicit `totalTokenCount`; Tokenfold never derives it from other
+counters. Cache-read and reasoning counts are recorded only when reported.
+
 For recurring agent tasks, see [how to keep the prompt layout stable](cache-layout.md).
 
 On Responses routes, eligible text in function and custom tool outputs can be

@@ -390,6 +390,8 @@ struct UsageScanner {
     pending: Vec<u8>,
     mode: ScanMode,
     usage: ProviderUsage,
+    gemini: bool,
+    gemini_data_line: bool,
     saw_usage: bool,
     malformed: bool,
     stopped: bool,
@@ -412,10 +414,22 @@ enum ScanMode {
 }
 
 impl UsageScanner {
+    fn parse(&self, bytes: &[u8]) -> serde_json::Result<Value> {
+        if self.gemini {
+            crate::safety::parse_unambiguous_json(bytes)
+        } else {
+            serde_json::from_slice(bytes)
+        }
+    }
+
     /// Feeds bytes as they pass through. Retains at most one unterminated line, or one bounded
     /// JSON document.
     fn push(&mut self, chunk: &[u8]) {
         if self.stopped || chunk.is_empty() {
+            return;
+        }
+        if self.gemini {
+            self.push_gemini(chunk);
             return;
         }
         self.pending.extend_from_slice(chunk);
@@ -443,6 +457,35 @@ impl UsageScanner {
         self.enforce_bound();
     }
 
+    fn push_gemini(&mut self, chunk: &[u8]) {
+        if self.mode == ScanMode::Document {
+            self.append_gemini(chunk);
+            return;
+        }
+        for part in chunk.split_inclusive(|&byte| byte == b'\n') {
+            let complete = part.strip_suffix(b"\n");
+            if !self.append_gemini(complete.unwrap_or(part)) {
+                return;
+            }
+            if complete.is_some() {
+                let mut line = std::mem::take(&mut self.pending);
+                self.read_line(&line);
+                line.clear();
+                self.pending = line;
+            }
+        }
+    }
+
+    fn append_gemini(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() > MAX_SCAN_BYTES - self.pending.len() {
+            self.stopped = true;
+            self.pending.clear();
+            return false;
+        }
+        self.pending.extend_from_slice(bytes);
+        true
+    }
+
     /// ponytail: bounded scan, not a bounded stream — the body is still forwarded in full; only
     /// this attempt's accounting is abandoned. Providers publish usage last, so a body past the
     /// bound could not be read with a bigger window either.
@@ -462,6 +505,11 @@ impl UsageScanner {
         let pending = std::mem::take(&mut self.pending);
         match self.mode {
             ScanMode::Document => self.read_document(&pending),
+            ScanMode::Events if self.gemini => {
+                // EOF cannot complete a pending data field or close the event.
+                let pending = pending.strip_suffix(b"\r").unwrap_or(&pending);
+                self.malformed |= pending == b"data" || pending.starts_with(b"data:");
+            }
             ScanMode::Events | ScanMode::Undecided => self.read_line(&pending),
         }
     }
@@ -470,8 +518,9 @@ impl UsageScanner {
     /// (the Ollama NDJSON shape). A body where no line parses as an object is malformed: a broken
     /// document must never read as a clean "absent".
     fn read_document(&mut self, pending: &[u8]) {
-        match serde_json::from_slice::<Value>(pending) {
+        match self.parse(pending) {
             Ok(value) => self.read_usage(&value),
+            Err(_) if self.gemini => self.malformed = true,
             Err(_) => {
                 let mut saw_object = false;
                 for line in pending.split(|b| *b == b'\n') {
@@ -497,21 +546,51 @@ impl UsageScanner {
     /// One server-sent event line. `data:` lines carry the JSON; comments, `event:`/`id:` fields
     /// and the terminal `[DONE]` sentinel carry none.
     fn read_line(&mut self, line: &[u8]) {
-        let line = trim_ascii(line);
-        let Some(payload) = line.strip_prefix(b"data:") else {
+        let line = if self.gemini {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.is_empty() {
+                self.gemini_data_line = false;
+                return;
+            }
+            line
+        } else {
+            trim_ascii(line)
+        };
+        let Some(payload) = line
+            .strip_prefix(b"data:")
+            .or_else(|| (self.gemini && line == b"data").then_some(&[][..]))
+        else {
             return;
         };
-        let payload = trim_ascii(payload);
-        if payload == b"[DONE]" {
+        // A second data field belongs to this event, not to an independent JSON snapshot.
+        if self.gemini && std::mem::replace(&mut self.gemini_data_line, true) {
+            self.malformed = true;
             return;
         }
-        match serde_json::from_slice::<Value>(payload) {
+        let payload = trim_ascii(payload);
+        if payload == b"[DONE]" || (self.gemini && payload.is_empty()) {
+            return;
+        }
+        match self.parse(payload) {
             Ok(value) => self.read_usage(&value),
             Err(_) => self.malformed = true,
         }
     }
 
     fn read_usage(&mut self, value: &Value) {
+        if self.gemini {
+            if let Some(raw) = value.get("usageMetadata").filter(|raw| !raw.is_null()) {
+                if let Some(usage) = gemini_usage_from_json(raw) {
+                    self.usage.merge(usage);
+                    // The newest usage-bearing snapshot must attest the total itself.
+                    self.usage.total_tokens = usage.total_tokens;
+                    self.saw_usage = true;
+                } else {
+                    self.malformed = true;
+                }
+            }
+            return;
+        }
         let raw = [
             value.get("usage"),
             value.pointer("/message/usage"),
@@ -546,13 +625,37 @@ impl UsageScanner {
     fn outcome(&self) -> (UsageDisposition, Option<ProviderUsage>) {
         if self.stopped {
             (UsageDisposition::Oversized, None)
-        } else if self.malformed {
+        } else if self.malformed
+            || (self.gemini
+                && (self.gemini_data_line || (self.saw_usage && !self.gemini_total_is_valid())))
+        {
             (UsageDisposition::Malformed, None)
         } else if self.saw_usage {
             (UsageDisposition::Reported, Some(self.usage))
         } else {
             (UsageDisposition::Absent, None)
         }
+    }
+
+    fn gemini_total_is_valid(&self) -> bool {
+        let Some(total) = self.usage.total_tokens else {
+            return false;
+        };
+        let known = [
+            self.usage.prompt_tokens.or(self.usage.cache_read_tokens),
+            self.usage.completion_tokens,
+            self.usage.reasoning_tokens,
+        ]
+        .into_iter()
+        .flatten()
+        .try_fold(0_usize, usize::checked_add);
+        // Cache reads bound an unknown prompt from below, but never get counted twice.
+        known.is_some_and(|sum| sum <= total)
+            && self
+                .usage
+                .cache_read_tokens
+                .zip(self.usage.prompt_tokens)
+                .is_none_or(|(cached, prompt)| cached <= prompt)
     }
 }
 
@@ -588,6 +691,24 @@ fn usage_from_json(raw: &Value) -> Option<ProviderUsage> {
     } else {
         Some(usage)
     }
+}
+
+fn gemini_usage_from_json(raw: &Value) -> Option<ProviderUsage> {
+    let fields = raw.as_object()?;
+    let counter = |key| match fields.get(key) {
+        Some(value) => Some(Some(usize::try_from(value.as_u64()?).ok()?)),
+        None => Some(None),
+    };
+    let usage = ProviderUsage {
+        prompt_tokens: counter("promptTokenCount")?,
+        completion_tokens: counter("candidatesTokenCount")?,
+        // Gemini's total includes tool-use inputs and thoughts. Never reconstruct it.
+        total_tokens: counter("totalTokenCount")?,
+        cache_read_tokens: counter("cachedContentTokenCount")?,
+        reasoning_tokens: counter("thoughtsTokenCount")?,
+        ..ProviderUsage::default()
+    };
+    (usage != ProviderUsage::default()).then_some(usage)
 }
 
 fn token_count(value: &Value, key: &str) -> Option<usize> {
@@ -634,6 +755,20 @@ impl<R: Read> MeasurementReader<R> {
     /// Keep transfer telemetry and forward bytes, but do not interpret them as usage data.
     pub fn without_usage_scan(mut self) -> Self {
         self.scanner = None;
+        self
+    }
+
+    /// On an explicitly selected Gemini generation route, scan only native usage metadata.
+    #[doc(hidden)]
+    pub fn with_gemini_usage(mut self, stream: bool) -> Self {
+        if let Some(scanner) = self.scanner.as_mut() {
+            scanner.gemini = true;
+            scanner.mode = if stream {
+                ScanMode::Events
+            } else {
+                ScanMode::Document
+            };
+        }
         self
     }
 
@@ -708,6 +843,33 @@ mod tests {
         drop(reader);
         let emitted = events.lock().unwrap().clone();
         (forwarded, emitted)
+    }
+
+    #[test]
+    fn gemini_usage_bounds_document_whitespace_and_complete_sse_lines() {
+        let whitespace = vec![b' '; MAX_SCAN_BYTES + 1];
+        let (events, sink) = collector();
+        let mut reader =
+            MeasurementReader::new(Cursor::new(&whitespace), spec(), sink).with_gemini_usage(false);
+        let mut forwarded = Vec::new();
+        reader.read_to_end(&mut forwarded).unwrap();
+        assert_eq!(forwarded, whitespace);
+        assert_eq!(
+            events.lock().unwrap()[0].usage_disposition,
+            UsageDisposition::Oversized
+        );
+        drop(reader);
+
+        let mut scanner = UsageScanner {
+            gemini: true,
+            mode: ScanMode::Events,
+            ..UsageScanner::default()
+        };
+        let mut chunk = whitespace;
+        chunk.extend_from_slice(b"\ndata: {\"usageMetadata\":{\"totalTokenCount\":26}}\n\n");
+        scanner.push(&chunk);
+        assert_eq!(scanner.outcome(), (UsageDisposition::Oversized, None));
+        assert!(scanner.pending.is_empty());
     }
 
     /// Yields one byte per `read` call: the worst-case fragmentation a streaming body can have.

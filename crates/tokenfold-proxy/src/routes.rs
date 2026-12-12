@@ -18,6 +18,24 @@ pub(crate) fn provider_adapter(method: &Method, path: &str) -> Option<AdapterFor
     }
 }
 
+/// Recognize native generation for response accounting only, without enabling request rewriting.
+pub(crate) fn gemini_generation(method: &Method, path: &str) -> bool {
+    *method == Method::Post
+        && path
+            .strip_prefix("/v1beta/models/")
+            .and_then(|suffix| suffix.split_once(':'))
+            .is_some_and(|(model, operation)| {
+                model
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                    && model.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+                    })
+                    && matches!(operation, "generateContent" | "streamGenerateContent")
+            })
+}
+
 pub(crate) fn count_generation_path<'a>(method: &Method, path: &'a str) -> Option<&'a str> {
     let generation = path.strip_suffix("/count_tokens")?;
     (provider_adapter(method, generation) == Some(AdapterFormat::AnthropicMessages))

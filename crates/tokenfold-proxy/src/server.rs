@@ -58,7 +58,7 @@ use crate::{
     control::Metrics,
     guard,
     receipt_store::{Receipt, ReceiptStore},
-    routes::{Routes, count_generation_path, provider_adapter},
+    routes::{Routes, count_generation_path, gemini_generation, provider_adapter},
     thinking,
     upstream::should_forward_header,
 };
@@ -2140,6 +2140,8 @@ fn handle_passthrough(
         ResponseMode::Head
     } else if count_only {
         ResponseMode::TokenCount
+    } else if gemini_generation(&method, path) {
+        ResponseMode::GeminiUsage
     } else if config.identity.uncompressed_client_usage
         && adapter == Some(AdapterFormat::AnthropicMessages)
         && skip_reason.is_none()
@@ -2608,6 +2610,7 @@ enum ResponseMode {
     Standard,
     Head,
     TokenCount,
+    GeminiUsage,
     AnthropicClientUsage { saved: u64, allow_stream: bool },
 }
 
@@ -2748,6 +2751,15 @@ fn build_response_from_reader(
     let measured = MeasurementReader::new(body, spec, sink);
     let mut measured: BodyReader = Box::new(if encoded || mode == ResponseMode::TokenCount {
         measured.without_usage_scan()
+    } else if mode == ResponseMode::GeminiUsage {
+        if is_success
+            && parts.headers.get_all("content-type").iter().count() == 1
+            && matches!(media_type, "application/json" | "text/event-stream")
+        {
+            measured.with_gemini_usage(media_type == "text/event-stream")
+        } else {
+            measured.without_usage_scan()
+        }
     } else {
         measured
     });
