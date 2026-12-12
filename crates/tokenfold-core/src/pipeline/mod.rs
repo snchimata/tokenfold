@@ -500,6 +500,7 @@ fn compress_inner(
     let validate_in_route = timed_toon_requested
         && input.format == InputFormat::Auto
         && matches!(path, CompressionPath::Detect(..));
+    let declared_format = input.format;
     input.format = match path {
         CompressionPath::Detect(..) if validate_in_route => {
             let generic = crate::router::is_generic_json_container_checked(&input.bytes, || {
@@ -615,21 +616,43 @@ fn compress_inner(
     };
     let (passthrough, audio_inspection_incomplete) = match path {
         CompressionPath::RedactOnly {
-            openai_responses: Some(responses),
-            ..
-        } => {
+            check_json: true,
+            openai_responses,
+        } if openai_responses.is_some()
+            || matches!(
+                declared_format,
+                InputFormat::OpenAiJson | InputFormat::AnthropicJson
+            ) =>
+        {
             // Redact-only keeps its plain-text baseline. Inspect only media metadata
-            // from the validated envelope, without changing redaction or its clock.
+            // without changing redaction or its clock.
             let expired = || {
                 deadline
                     .clock
                     .is_some_and(|(start, limit)| !limit.is_zero() && start.elapsed() >= limit)
             };
-            match transforms::json::parse_json_checked(&input.bytes, expired) {
-                Ok(Some(body)) => (
-                    crate::provider_media::openai_audio_passthrough(&body, responses),
-                    false,
-                ),
+            let parsed = if openai_responses.is_some() {
+                transforms::json::parse_json_checked(&input.bytes, expired)
+            } else {
+                safety::parse_unambiguous_json_checked(&input.bytes, expired)
+            };
+            match parsed {
+                Ok(Some(body)) => match openai_responses {
+                    Some(responses) => (
+                        crate::provider_media::openai_audio_passthrough(&body, responses),
+                        false,
+                    ),
+                    None if declared_format == InputFormat::OpenAiJson
+                        && body["messages"].is_array()
+                        && (body["input"].is_array() || body["input"].is_string()) =>
+                    {
+                        (Vec::new(), true)
+                    }
+                    None => (
+                        crate::provider_media::audio_passthrough(&body, declared_format),
+                        false,
+                    ),
+                },
                 _ => (Vec::new(), true),
             }
         }

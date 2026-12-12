@@ -3,6 +3,83 @@ use crate::budget::{CompressionPolicy, SizeThresholds};
 use crate::token_estimator::ByteHeuristicEstimator;
 
 #[test]
+fn legacy_provider_safety_fallbacks_report_audio_without_changing_redaction() {
+    let policy = CompressionPolicy::builder().build().unwrap();
+    let secret = "sk-proj-synthetic-passthrough-not-a-key";
+    for (format, items, audio_path) in [
+        (
+            InputFormat::OpenAiJson,
+            r#""messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"QQ\u003d\u003d","format":"wav"}}]}]"#,
+            "/messages/0/content/0",
+        ),
+        (
+            InputFormat::OpenAiJson,
+            r#""input":[{"type":"message","role":"user","content":[{"type":"input_audio","input_audio":{"data":"QQ\u003d\u003d","format":"wav"}}]}]"#,
+            "/input/0/content/0",
+        ),
+        (
+            InputFormat::AnthropicJson,
+            r#""messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"fixture","content":[{"type":"audio","source":{"type":"base64","data":"QQ\u003d\u003d"}}]}]}]"#,
+            "/messages/0/content/0/content/0",
+        ),
+    ] {
+        let wire = format!(r#"{{{items},"note":"{secret}"}}"#);
+        for panic in [false, true] {
+            let run = |text: &str| {
+                let input = CompressionInput {
+                    format,
+                    bytes: text.as_bytes().to_vec(),
+                };
+                if panic {
+                    compress_panic_fallback(input, &policy, "test")
+                } else {
+                    compress_client_bypass(input, &policy, "test")
+                }
+                .unwrap()
+            };
+            let malformed = wire.strip_suffix('}').unwrap();
+            let output = run(malformed);
+            assert_eq!(
+                output.bytes,
+                malformed.replace(secret, "[REDACTED:api_key]").as_bytes()
+            );
+            assert!(output.report.passthrough.is_empty());
+
+            let output = run(&wire);
+            assert_eq!(
+                output.bytes,
+                wire.replace(secret, "[REDACTED:api_key]").as_bytes()
+            );
+            assert_eq!(
+                serde_json::to_value(&output.report.passthrough).unwrap(),
+                serde_json::json!([{
+                    "kind":"audio",
+                    "path":audio_path,
+                    "token_count":{"basis":"unavailable","tokens":null}
+                }]),
+                "{format:?} panic={panic} route-free audio"
+            );
+            assert!(!output.report.estimator.is_exact);
+        }
+    }
+
+    for ambiguous in [
+        r#"{"messages":[],"input":[{"role":"user","content":[{"type":"input_audio"}]}]}"#,
+        r#"{"messages":[],"messages":[{"role":"user","content":[{"type":"input_audio"}]}]}"#,
+    ] {
+        let output = compress_client_bypass(
+            CompressionInput::openai_json(ambiguous.as_bytes()),
+            &policy,
+            "test",
+        )
+        .unwrap();
+        assert_eq!(output.bytes, ambiguous.as_bytes());
+        assert!(output.report.passthrough.is_empty());
+        assert!(!output.report.estimator.is_exact);
+    }
+}
+
+#[test]
 fn toon_literal_proof_preserves_the_untimed_and_timed_contract() {
     let value = serde_json::json!({"__tf_cols__":["label"],"__tf_rows__":[["Ada"],["Lin"]]});
     let original = br#"[ { "label" : "Ada" }, { "label" : "Lin" } ]"#;
