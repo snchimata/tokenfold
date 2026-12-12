@@ -1676,6 +1676,70 @@ fn raw_request(addr: &str, raw: &str) -> String {
     String::new()
 }
 
+fn small_framed_response(reader: &mut impl BufRead, phase: &str) -> (String, String, Vec<u8>) {
+    // Validate the HTTP frame without depending on raw TCP EOF delivery on Windows.
+    let mut status = String::new();
+    let count = reader
+        .read_line(&mut status)
+        .unwrap_or_else(|error| panic!("{phase}: status read failed: {error}"));
+    assert!(count > 0, "{phase}: EOF before status");
+    let mut headers = String::new();
+    loop {
+        let mut line = String::new();
+        let count = reader
+            .read_line(&mut line)
+            .unwrap_or_else(|error| panic!("{phase}: header read failed: {error}"));
+        assert!(count > 0, "{phase}: EOF before complete headers");
+        if line == "\r\n" {
+            break;
+        }
+        headers.push_str(&line);
+    }
+    let length = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length").then(|| {
+                value
+                    .trim()
+                    .parse::<usize>()
+                    .unwrap_or_else(|_| panic!("{phase}: invalid response body length"))
+            })
+        })
+        .unwrap_or_else(|| panic!("{phase}: missing exact response body length"));
+    assert!(
+        length <= 1024,
+        "{phase}: unexpected response length: {length}"
+    );
+    let mut body = vec![0; length];
+    reader
+        .read_exact(&mut body)
+        .unwrap_or_else(|error| panic!("{phase}: body read failed: {error}"));
+    (status, headers, body)
+}
+
+#[test]
+fn ordinary_websocket_offer_gets_the_complete_http_fallback_response() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(
+        &format!("http://{}", upstream.server_addr()),
+        &["--stateless"],
+    );
+    let mut client = TcpStream::connect(&proxy.addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    client.write_all(b"GET /v1/responses HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").unwrap();
+    let (status, _, body) =
+        small_framed_response(&mut BufReader::new(client), "HTTP fallback response");
+    assert!(status.starts_with("HTTP/1.1 426 "), "{status}");
+    assert_eq!(
+        body,
+        br#"{"error":"WebSocket relay is unavailable; use Responses HTTP streaming"}"#
+    );
+    assert!(upstream.try_recv().unwrap().is_none());
+}
+
 #[test]
 fn responses_upgrade_signals_http_fallback_without_waiting_for_a_body() {
     let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
@@ -1773,29 +1837,60 @@ fn owned_codex_proxy_requires_the_launch_bearer_for_upstream_requests() {
     let proxy = ProxyProcess::spawn_configured(command);
     let client: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(5)))
         .build()
         .into();
+    fn request_failed(case: &str, error: ureq::Error) -> ! {
+        match error {
+            ureq::Error::Timeout(phase) => panic!("{case}: proxy response timed out in {phase:?}"),
+            ureq::Error::Io(error) => {
+                panic!(
+                    "{case}: loopback I/O {:?} ({:?})",
+                    error.kind(),
+                    error.raw_os_error()
+                )
+            }
+            _ => panic!("{case}: loopback request failed"),
+        }
+    }
+
     const AUTH: (&str, &str) = ("Authorization", "Bearer fixture-launch-api-key");
-    for headers in [
-        &[][..],
-        &[("Authorization", "Bearer unexpected-fixture-auth")],
-        &[AUTH, AUTH],
-        &[AUTH, ("X-Api-Key", "another-fixture")],
-        &[AUTH, ("Cookie", "account=another-fixture")],
+    for (case, headers) in [
+        ("missing bearer", &[][..]),
+        (
+            "incorrect bearer",
+            &[("Authorization", "Bearer unexpected-fixture-auth")][..],
+        ),
+        ("duplicate bearer", &[AUTH, AUTH][..]),
+        (
+            "alternate API key",
+            &[AUTH, ("X-Api-Key", "another-fixture")][..],
+        ),
+        (
+            "alternate cookie",
+            &[AUTH, ("Cookie", "account=another-fixture")][..],
+        ),
     ] {
         let mut request = client.post(proxy.url("/v1/responses"));
         for &(name, value) in headers {
             request = request.header(name, value);
         }
-        let rejected = request.send(b"{}".as_slice()).unwrap();
-        assert_eq!(rejected.status(), 401, "{headers:?}");
+        let rejected = request
+            .send(b"{}".as_slice())
+            .unwrap_or_else(|error| request_failed(case, error));
+        assert_eq!(rejected.status(), 401, "{case}");
     }
     let authorized = client
         .post(proxy.url("/v1/responses"))
         .header("Authorization", "Bearer fixture-launch-api-key")
         .send(b"{}".as_slice())
-        .unwrap();
-    assert_eq!(body_text(authorized), "provider reached");
+        .unwrap_or_else(|error| request_failed("authorized bearer", error));
+    assert_eq!(authorized.status(), 200, "authorized bearer");
+    assert!(
+        body_text(authorized) == "provider reached",
+        "authorized bearer did not reach the upstream fixture"
+    );
     provider.join().unwrap();
 }
 
@@ -7873,7 +7968,7 @@ fn held_open_sse_does_not_block_health_checks() {
             ));
         }
     });
-    let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), &[]);
+    let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), &["--workers", "1"]);
     let stream_url = proxy.url("/v1/chat/completions");
     let stream = thread::spawn(move || {
         let mut response = ureq::get(stream_url).call().unwrap();
@@ -8154,6 +8249,97 @@ fn oversized_request_bodies_are_rejected_with_a_reason_before_forwarding() {
         );
     }
     assert!(upstream.try_recv().unwrap().is_none());
+}
+
+#[test]
+fn a_full_worker_queue_refuses_a_normal_expect_request_before_continue() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(
+        &format!("http://{}", upstream.server_addr()),
+        &["--stateless", "--workers", "1", "--queue-capacity", "1"],
+    );
+    let (active, proxy_active) = std::sync::mpsc::channel();
+    let (release, finish_uploads) = std::sync::mpsc::channel();
+    let provider = thread::spawn(move || {
+        let first = upstream
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        active.send(()).unwrap();
+        finish_uploads.recv_timeout(Duration::from_secs(5)).unwrap();
+        first.respond(Response::from_string("first")).unwrap();
+        let mut second = upstream
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        assert!(!second.headers().iter().any(|h| h.field.equiv("expect")));
+        let mut body = String::new();
+        second.as_reader().read_to_string(&mut body).unwrap();
+        assert_eq!(body, "hello");
+        second.respond(Response::from_string("second")).unwrap();
+    });
+    let url = proxy.url("/fixture");
+    let first = thread::spawn(move || body_text(ureq::get(url).call().unwrap()));
+    proxy_active.recv_timeout(Duration::from_secs(3)).unwrap();
+
+    let pending_upload = || {
+        let mut client = TcpStream::connect(&proxy.addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        client.write_all(b"POST /fixture HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n").unwrap();
+        BufReader::new(client)
+    };
+    let mut queued = pending_upload();
+    let mut intake = String::new();
+    queued.read_line(&mut intake).unwrap();
+    assert!(intake.starts_with("HTTP/1.1 100 "), "{intake}");
+    intake.clear();
+    queued.read_line(&mut intake).unwrap();
+    assert_eq!(intake, "\r\n");
+    queued.get_mut().write_all(b"hello").unwrap();
+
+    let (status, headers, body) =
+        small_framed_response(&mut pending_upload(), "refused Expect request");
+    assert!(status.starts_with("HTTP/1.1 503 "), "{status}");
+    let headers = headers.to_ascii_lowercase();
+    assert!(headers.contains("retry-after: 1\r\n"), "{headers}");
+    assert!(headers.contains("connection: close\r\n"), "{headers}");
+    assert_eq!(body, br#"{"error":"proxy queue is full"}"#);
+
+    release.send(()).unwrap();
+    assert_eq!(first.join().unwrap(), "first");
+    let (status, _, body) = small_framed_response(&mut queued, "admitted queued request");
+    assert!(status.starts_with("HTTP/1.1 200 "), "{status}");
+    assert_eq!(body, b"second");
+    provider.join().unwrap();
+}
+
+#[test]
+fn declared_body_limit_is_checked_before_continue() {
+    let proxy = ProxyProcess::start("http://127.0.0.1:1", &["--max-body-bytes", "10"]);
+    let client = TcpStream::connect(&proxy.addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut client = BufReader::new(client);
+    client
+        .get_mut()
+        .write_all(
+            b"POST /v1/compress HTTP/1.1\r\nHost: localhost\r\nContent-Length: 11\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+
+    let mut status = String::new();
+    client.read_line(&mut status).unwrap();
+    if status.contains(" 100 ") {
+        // Complete the ordinary upload before reporting the unexpected handshake.
+        client.get_mut().write_all(b"elevenbytes").unwrap();
+    }
+    assert!(
+        status.contains(" 413 "),
+        "unexpected first response: {status:?}"
+    );
 }
 
 #[test]

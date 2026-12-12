@@ -4,6 +4,7 @@ mod client_usage;
 mod context_limit;
 mod control;
 mod guard;
+mod ingress;
 mod private_file;
 mod quota;
 mod receipt_store;
@@ -443,7 +444,7 @@ fn main() {
         tokenfold_core::models::prepare_forwarding_estimators();
     }
 
-    let tcp = || tiny_http::Server::http(bind_addr);
+    let tcp = || ingress::Listener::tcp(bind_addr);
     #[cfg(unix)]
     let listener = socket.as_deref().map_or_else(tcp, uds::listen);
     #[cfg(not(unix))]
@@ -468,7 +469,7 @@ fn main() {
         std::process::exit(6);
     }
     // Publish and report the address assigned by the kernel, not the requested port zero.
-    let tcp_address = http_server.server_addr().to_ip();
+    let tcp_address = http_server.tcp_address();
     let registration = tcp_address.filter(|_| config.identity.registered).map(|address| {
         ProxyRegistration::publish(address, &config.identity).unwrap_or_else(|_| {
             eprintln!("error: could not publish proxy run file; check the data directory or use --stateless");
@@ -503,8 +504,12 @@ fn main() {
         config.routes.default_host()
     );
     let _maintenance = config.analytics.start_maintenance();
-    server::run(&config, &http_server, &stopping);
+    let result = server::run(Arc::new(config), http_server, stopping, grace);
     drop(registration);
+    if let Err(error) = result {
+        eprintln!("error: proxy ingress stopped: {error}");
+        std::process::exit(6);
+    }
 }
 
 #[cfg(test)]

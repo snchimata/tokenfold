@@ -10,7 +10,8 @@
 //! `/stats/reset`, `/cache/clear`, and the `/admin/*`/`/debug/*` dev surfaces.
 
 use std::cell::Cell;
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Cursor, Read};
+use std::net::SocketAddr;
 use std::panic::{self, AssertUnwindSafe};
 #[cfg(test)]
 use std::path::PathBuf;
@@ -19,7 +20,7 @@ use std::sync::{Arc, Mutex, Once, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use tiny_http::{Header, Method, Request, Response, StatusCode};
+use tiny_http::{Header, Method, Response, StatusCode};
 use tokenfold_adapters::observation::{
     Disposition, compress_gemini_observations_since, compress_gemini_stable_since,
     compress_observations_with_pin_since, gemini_protected_parts, observation_policy_revision,
@@ -58,6 +59,7 @@ use crate::{
     cache_layout,
     control::Metrics,
     guard,
+    ingress::{self, Job, Queue, Reply},
     quota::{Family as QuotaFamily, Quota},
     receipt_store::{Receipt, ReceiptStore},
     routes::{
@@ -67,13 +69,11 @@ use crate::{
     upstream::should_forward_header,
 };
 
-type BodyReader = Box<dyn Read>;
+pub(crate) type BodyReader = Box<dyn Read>;
 const MAX_BUFFERED_RESPONSE_BYTES: usize = 1024 * 1024;
 const ANTHROPIC_MESSAGES_ROUTE: &str = "/v1/messages";
 const GEMINI_CONFLICT: (u16, &str) = (422, "cannot safely rewrite protected Gemini thought parts");
 const GEMINI_REPLAY_CONFLICT: &str = "Gemini stable prefix could not be verified or committed";
-// Raising the accepted body limit must not raise the application's explicit post-refusal drain.
-const MAX_REFUSAL_DRAIN_BYTES: usize = 10_000_000;
 
 thread_local! {
     static PRIVATE_WORK: Cell<bool> = const { Cell::new(false) };
@@ -162,7 +162,7 @@ pub struct ProxyConfig {
     pub(crate) panic_next_compression: AtomicBool,
 }
 
-struct IdleExit {
+pub(crate) struct IdleExit {
     limit: Duration,
     activity: Mutex<(usize, Instant)>,
 }
@@ -175,14 +175,14 @@ impl IdleExit {
         }
     }
 
-    fn queued(&self) {
+    pub(crate) fn queued(&self) {
         self.activity
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .0 += 1;
     }
 
-    fn finished(&self) {
+    pub(crate) fn finished(&self) {
         let mut activity = self
             .activity
             .lock()
@@ -193,7 +193,7 @@ impl IdleExit {
         }
     }
 
-    fn elapsed(&self) -> bool {
+    pub(crate) fn elapsed(&self) -> bool {
         let (pending, since) = *self
             .activity
             .lock()
@@ -202,14 +202,16 @@ impl IdleExit {
     }
 }
 
-pub fn run(config: &ProxyConfig, server: &tiny_http::Server, stopping: &AtomicBool) {
+pub fn run(
+    config: Arc<ProxyConfig>,
+    listener: ingress::Listener,
+    stopping: Arc<AtomicBool>,
+    grace: Duration,
+) -> io::Result<()> {
     let workers = config.workers;
-    let unix_listener = server.server_addr().to_ip().is_none();
-    let (tx, rx) = mpsc::sync_channel::<Request>(config.queue_capacity);
-    let rx = Arc::new(Mutex::new(rx));
+    let queue = Arc::new(Queue::new(config.queue_capacity));
     let gc_cancelled = &AtomicBool::new(false);
-    let idle = config.idle_exit.map(IdleExit::new);
-    let idle = idle.as_ref();
+    let idle = config.idle_exit.map(IdleExit::new).map(Arc::new);
     let (gc_wake, gc_stop) = mpsc::channel::<()>();
     let gc_interval = Duration::from_secs(
         config
@@ -220,6 +222,8 @@ pub fn run(config: &ProxyConfig, server: &tiny_http::Server, stopping: &AtomicBo
 
     std::thread::scope(|scope| {
         if !gc_interval.is_zero() {
+            let config = Arc::clone(&config);
+            let stopping = Arc::clone(&stopping);
             scope.spawn(move || {
                 let cancelled =
                     || gc_cancelled.load(Ordering::Relaxed) || stopping.load(Ordering::Relaxed);
@@ -241,227 +245,180 @@ pub fn run(config: &ProxyConfig, server: &tiny_http::Server, stopping: &AtomicBo
             });
         }
         for _ in 0..workers {
-            let rx = Arc::clone(&rx);
+            let queue = &queue;
+            let config = &config;
+            let stopping = &stopping;
             scope.spawn(move || {
                 loop {
-                    let request = {
-                        let receiver = rx.lock().unwrap_or_else(|e| e.into_inner());
-                        receiver.recv()
-                    };
-                    let Ok(request) = request else { break };
-                    let start = Instant::now();
-                    let method = match request.method() {
+                    let Some(job) = queue.receive() else { break };
+                    let Job {
+                        admitted,
+                        start,
+                        body,
+                        reply,
+                        _activity,
+                    } = job;
+                    let now = Instant::now();
+                    let method = match &admitted.method {
                         Method::NonStandard(_) => "OTHER",
                         method => method.as_str(),
                     }
                     .to_owned();
-                    let path = request.url().split('?').next().unwrap_or("");
+                    let path = admitted.target.path();
                     let control = guard::control_route(path);
                     let route = control.unwrap_or_else(|| provider_route(path));
-                    let status = if stopping.load(Ordering::SeqCst) {
-                        reject_busy(request, "proxy is shutting down")
+                    let accepting = !stopping.load(Ordering::SeqCst);
+                    let status = if start.send(accepting).is_err() || !accepting {
+                        503
+                    } else if let Ok(body) = body.blocking_recv() {
+                        match body {
+                            Ok(body) => recover_private(|| handle(config, admitted, body, reply))
+                                .unwrap_or_else(|| {
+                                    // I/O may already have begun. Do not replay the request.
+                                    eprintln!(
+                                        "warning: proxy request stopped after an internal panic"
+                                    );
+                                    500
+                                }),
+                            Err(status) => status,
+                        }
                     } else {
-                        recover_private(|| handle(config, request, unix_listener)).unwrap_or_else(
-                            || {
-                                // I/O may already have begun. Do not replay the request.
-                                eprintln!("warning: proxy request stopped after an internal panic");
-                                500
-                            },
-                        )
+                        503
                     };
-                    let elapsed = start.elapsed();
                     if control.is_none() {
-                        config.metrics.record_request(elapsed);
+                        config.metrics.record_request(now.elapsed());
                     }
-                    log_access(&method, route, status, elapsed);
-                    if let Some(idle) = idle {
-                        idle.finished();
-                    }
+                    log_access(&method, route, status, now.elapsed());
                 }
             });
         }
-        let mut idle_fence = false;
-        while !stopping.load(Ordering::SeqCst) {
-            if !idle_fence && idle.is_some_and(IdleExit::elapsed) {
-                // tiny_http queues its unblock after the already-ready requests.
-                // Later health polls cannot indefinitely extend this drain.
-                server.unblock();
-                idle_fence = true;
-            }
-            let next = if idle_fence {
-                server.try_recv()
-            } else {
-                server.recv_timeout(Duration::from_millis(100))
-            };
-            let request = match next {
-                Ok(Some(request)) => request,
-                Ok(None) if idle_fence && idle.is_some_and(IdleExit::elapsed) => {
-                    eprintln!("idle timeout reached; stopping proxy");
-                    break;
-                }
-                Ok(None) => {
-                    idle_fence = false;
-                    continue;
-                }
-                Err(_) => break,
-            };
-            if stopping.load(Ordering::SeqCst) {
-                reject_busy(request, "proxy is shutting down");
-                break;
-            }
-            // Liveness is independent of upstream workers. Framing checks still run in handle.
-            if request.method() == &Method::Get
-                && matches!(
-                    request.url().split('?').next(),
-                    Some("/livez" | "/readyz" | "/health")
-                )
-                && guard::request_target(request.url()).is_some()
-                && header_value(request.headers(), "content-length").is_none_or(|len| len == "0")
-                && header_value(request.headers(), "transfer-encoding").is_none()
-                && check_framing(request.headers()).is_ok()
-            {
-                handle(config, request, unix_listener);
-                continue;
-            }
-            if let Some(idle) = idle {
-                idle.queued();
-            }
-            let queued = tx.try_send(request);
-            if queued.is_err()
-                && let Some(idle) = idle
-            {
-                idle.finished();
-            }
-            match queued {
-                Ok(()) => {}
-                Err(mpsc::TrySendError::Full(request)) => {
-                    config.metrics.record_queue_rejection();
-                    reject_busy(request, "proxy queue is full");
-                }
-                Err(mpsc::TrySendError::Disconnected(request)) => {
-                    reject_busy(request, "proxy workers unavailable");
-                    break;
-                }
-            }
-        }
-        // Close before scoped threads join, otherwise idle workers wait forever in recv().
-        drop(tx);
+        let result = ingress::run(
+            listener,
+            Arc::clone(&config),
+            Arc::clone(&queue),
+            idle.clone(),
+            Arc::clone(&stopping),
+            grace,
+        );
+        queue.stop();
         gc_cancelled.store(true, Ordering::Relaxed);
         drop(gc_wake);
-    });
+        result
+    })
 }
 
-fn reject_busy(request: Request, message: &str) -> u16 {
-    let (status, mut response) = error_response(503, message);
+pub(crate) fn busy_response(message: &str) -> Response<BodyReader> {
+    let (_, mut response) = error_response(503, message);
     response.add_header(Header::from_bytes("Retry-After", "1").unwrap());
-    let _ = request.respond(response);
-    status
+    response
 }
 
-fn handle(config: &ProxyConfig, mut request: Request, unix_listener: bool) -> u16 {
-    let method = request.method().clone();
-    let url = request.url().to_string();
-    let headers = request.headers().to_vec();
+pub(crate) struct Admitted {
+    method: Method,
+    url: String,
+    headers: Vec<Header>,
+    peer: Option<SocketAddr>,
+    target: PathAndQuery,
+    http11: bool,
+    pub(crate) retain_body: bool,
+}
+
+pub(crate) struct RequestHead {
+    pub(crate) method: Method,
+    pub(crate) url: String,
+    pub(crate) headers: Vec<Header>,
+    pub(crate) peer: Option<SocketAddr>,
+    pub(crate) http11: bool,
+}
+
+pub(crate) fn admit(
+    config: &ProxyConfig,
+    RequestHead {
+        method,
+        url,
+        headers,
+        peer,
+        http11,
+    }: RequestHead,
+    unix_listener: bool,
+) -> Result<Admitted, Response<BodyReader>> {
+    let target = check_framing(&headers)
+        .and_then(|()| {
+            guard::request_target(&url).ok_or_else(|| "invalid HTTP request target".to_string())
+        })
+        .map_err(|message| error_response(400, &message).1)?;
+    let path = target.path();
+    config
+        .admission
+        .check(&headers, peer, unix_listener, path)
+        .map_err(|(status, message)| error_response(status, message).1)?;
+
+    let is_control = guard::control_route(path).is_some();
     let upgrade_requested = headers
         .iter()
         .filter(|header| header.field.equiv("connection"))
         .flat_map(|header| header.value.as_str().split(','))
         .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
-    // tiny_http also treats any substring match in the first field as a raw socket reader.
-    let upgrading = upgrade_requested
+    // Preserve the legacy refusal for ambiguous Connection values without entering upgrade mode.
+    if upgrade_requested
         || header_value(&headers, "connection")
-            .is_some_and(|value| value.to_ascii_lowercase().contains("upgrade"));
-
-    let target = check_framing(&headers).and_then(|()| {
-        guard::request_target(&url).ok_or_else(|| "invalid HTTP request target".to_string())
-    });
-    let target = match target {
-        Ok(target) => target,
-        Err(message) => {
-            // Drain already-sent bodies to avoid a connection reset, but never send 100 Continue
-            // for a rejected request merely to obtain a body we don't need.
-            if !upgrading
-                && !header_value(&headers, "expect")
-                    .is_some_and(|value| value.eq_ignore_ascii_case("100-continue"))
-            {
-                discard_body(&mut request, config.max_body_bytes);
-            }
-            let (status, resp) = error_response(400, &message);
-            let _ = request.respond(resp);
-            return status;
-        }
-    };
-
-    let peer = request.remote_addr().copied();
-    if let Err((status, message)) =
-        config
-            .admission
-            .check(&headers, peer, unix_listener, target.path())
+            .is_some_and(|value| value.to_ascii_lowercase().contains("upgrade"))
     {
-        // Don't solicit a body for a request rejected by admission policy.
-        // The transport may still drain unread data after sending the response.
-        let (_, response) = error_response(status, message);
-        let _ = request.respond(response);
-        return status;
-    }
-    let path = target.path();
-    let is_control = guard::control_route(path).is_some();
-    if upgrading {
-        let (status, response) = if !is_control
-            && method == Method::Get
-            && upgrade_requested
-            && header_value(&headers, "upgrade")
-                .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
-            && provider_adapter(&Method::Post, path) == Some(AdapterFormat::OpenAiResponses)
-            && header_value(&headers, "content-length").is_none_or(|length| length == "0")
-            && header_value(&headers, "transfer-encoding").is_none()
-        {
-            // The stock Responses client treats this status as an explicit HTTP/SSE fallback.
-            error_response(
-                426,
-                "WebSocket relay is unavailable; use Responses HTTP streaming",
-            )
-        } else {
-            error_response(501, "protocol upgrades are not supported")
-        };
-        let _ = request.respond(response);
-        return status;
+        return Err(
+            if !is_control
+                && method == Method::Get
+                && upgrade_requested
+                && header_value(&headers, "upgrade")
+                    .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+                && provider_adapter(&Method::Post, path) == Some(AdapterFormat::OpenAiResponses)
+                && header_value(&headers, "content-length").is_none_or(|length| length == "0")
+                && header_value(&headers, "transfer-encoding").is_none()
+            {
+                // The stock Responses client treats this status as an explicit HTTP/SSE fallback.
+                error_response(
+                    426,
+                    "WebSocket relay is unavailable; use Responses HTTP streaming",
+                )
+                .1
+            } else {
+                error_response(501, "protocol upgrades are not supported").1
+            },
+        );
     }
     if !is_control && !config.admission.matches_codex_key(&headers) {
-        let (_, response) = error_response(
+        return Err(error_response(
             401,
             "the owned Codex proxy requires the launch API key without alternate credentials",
-        );
-        let _ = request.respond(response);
-        return 401;
+        )
+        .1);
     }
     let retain_body =
         !is_control || (method == Method::Post && matches!(path, "/v1/compress" | "/v1/retrieve"));
-    let body = match read_body_or_refuse(&mut request, config.max_body_bytes, retain_body) {
-        Ok(body) => body,
-        Err((status, response)) => {
-            let _ = request.respond(response);
-            return status;
-        }
-    };
-    let log_attempts = config.attempt_log.is_some() && !is_control;
-    let save_receipt = config.receipts.is_some() && (!is_control || path == "/v1/compress");
-    let mut accounting = ResponseAccounting {
-        ledger: None,
-        attempts: log_attempts.then(Arc::default),
-        trace_key: (log_attempts || save_receipt).then(|| {
-            let sequence = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-            format!("{}:{sequence}", config.identity.instance_id)
-        }),
-        receipt: None,
-    };
-    let (status, mut resp) = match (method.clone(), path) {
-        (Method::Get, "/livez") => text_response(200, "ok"),
-        (Method::Get, "/readyz") => json_response(
+    Ok(Admitted {
+        method,
+        url,
+        headers,
+        peer,
+        target,
+        http11,
+        retain_body,
+    })
+}
+
+pub(crate) fn health_response(
+    config: &ProxyConfig,
+    head: &Admitted,
+) -> Option<Response<BodyReader>> {
+    if head.method != Method::Get {
+        return None;
+    }
+    Some(match head.target.path() {
+        "/livez" => text_response(200, "ok"),
+        "/readyz" => json_response(
             200,
             &json!({"ready": true, "upstream": config.routes.default_host(), "version": env!("CARGO_PKG_VERSION")}),
         ),
-        (Method::Get, "/health") => {
+        "/health" => {
             let mut health = json!({
                 "status": "ok", "upstream": config.routes.default_host(),
                 "version": config.identity.version, "feature_digest": host_feature_digest(config),
@@ -478,36 +435,73 @@ fn handle(config: &ProxyConfig, mut request: Request, unix_listener: bool) -> u1
             }
             json_response(200, &health)
         }
-        (Method::Post, "/v1/compress") => handle_compress(config, &headers, &body, &mut accounting),
-        (Method::Post, "/v1/retrieve") => handle_retrieve_post(config, &headers, &body),
-        (Method::Get, "/v1/retrieve/stats") => handle_retrieve_stats(config),
-        (Method::Get, p) if p.starts_with("/v1/retrieve/") => {
-            handle_retrieve_get(config, &headers, p, &url)
+        _ => return None,
+    }.1)
+}
+
+fn handle(config: &ProxyConfig, admitted: Admitted, body: Vec<u8>, reply: Reply) -> u16 {
+    let health = health_response(config, &admitted);
+    let Admitted {
+        method,
+        url,
+        headers,
+        peer,
+        target,
+        http11,
+        ..
+    } = admitted;
+    let path = target.path();
+    let is_control = guard::control_route(path).is_some();
+    let has_body = method != Method::Head;
+    let log_attempts = config.attempt_log.is_some() && !is_control;
+    let save_receipt = config.receipts.is_some() && (!is_control || path == "/v1/compress");
+    let mut accounting = ResponseAccounting {
+        ledger: None,
+        attempts: log_attempts.then(Arc::default),
+        trace_key: (log_attempts || save_receipt).then(|| {
+            let sequence = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            format!("{}:{sequence}", config.identity.instance_id)
+        }),
+        receipt: None,
+    };
+    let (status, mut resp) = if let Some(response) = health {
+        (200, response)
+    } else {
+        match (method.clone(), path) {
+            (Method::Post, "/v1/compress") => {
+                handle_compress(config, &headers, &body, &mut accounting)
+            }
+            (Method::Post, "/v1/retrieve") => handle_retrieve_post(config, &headers, &body),
+            (Method::Get, "/v1/retrieve/stats") => handle_retrieve_stats(config),
+            (Method::Get, p) if p.starts_with("/v1/retrieve/") => {
+                handle_retrieve_get(config, &headers, p, &url)
+            }
+            (Method::Get, "/stats") => handle_stats(config, &url, guard::tcp_loopback(peer)),
+            (Method::Get, "/quota") => {
+                let (status, mut response) =
+                    json_response(200, &config.quota.report(Instant::now()));
+                response.add_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+                (status, response)
+            }
+            (Method::Get, "/metrics") => {
+                let (status, mut response) = text_response(200, &config.metrics.render());
+                response.add_header(
+                    Header::from_bytes("Content-Type", "text/plain; version=0.0.4").unwrap(),
+                );
+                response.add_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+                (status, response)
+            }
+            _ if is_control => error_response(404, "unknown control route"),
+            _ => handle_passthrough(
+                config,
+                method,
+                &target,
+                &headers,
+                body,
+                http11,
+                &mut accounting,
+            ),
         }
-        (Method::Get, "/stats") => handle_stats(config, &url, guard::tcp_loopback(peer)),
-        (Method::Get, "/quota") => {
-            let (status, mut response) = json_response(200, &config.quota.report(Instant::now()));
-            response.add_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
-            (status, response)
-        }
-        (Method::Get, "/metrics") => {
-            let (status, mut response) = text_response(200, &config.metrics.render());
-            response.add_header(
-                Header::from_bytes("Content-Type", "text/plain; version=0.0.4").unwrap(),
-            );
-            response.add_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
-            (status, response)
-        }
-        _ if is_control => error_response(404, "unknown control route"),
-        _ => handle_passthrough(
-            config,
-            method,
-            &target,
-            &headers,
-            body,
-            *request.http_version() == (1, 1),
-            &mut accounting,
-        ),
     };
     if let Some(receipt) = accounting.receipt.as_ref() {
         resp.add_header(
@@ -515,7 +509,7 @@ fn handle(config: &ProxyConfig, mut request: Request, unix_listener: bool) -> u1
                 .expect("receipt IDs are hex"),
         );
     }
-    let _ = respond(request, resp);
+    reply.respond(resp, has_body);
     if let Some(ledger) = accounting.ledger {
         ledger.publish(accounting.attempts.as_deref());
     }
@@ -533,51 +527,6 @@ fn handle(config: &ProxyConfig, mut request: Request, unix_listener: bool) -> u1
         store.record(&receipt);
     }
     status
-}
-
-fn respond(request: Request, response: Response<BodyReader>) -> io::Result<()> {
-    let status = response.status_code();
-    if *request.http_version() != (1, 1)
-        || *request.method() == Method::Head
-        || matches!(status.0, 100..=199 | 204 | 304)
-        || !header_value(response.headers(), "content-type").is_some_and(|value| {
-            value
-                .split(';')
-                .next()
-                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
-        })
-    {
-        return request.respond(response);
-    }
-
-    // tiny_http's usual writer waits for an 8 KiB chunk and then buffers the
-    // socket. Flush headers and each available SSE chunk without changing payload bytes.
-    let version = request.http_version().clone();
-    let mut writer = request.into_writer();
-    Response::new(status, response.headers().to_vec(), io::empty(), None, None).raw_print(
-        &mut writer,
-        version,
-        &[],
-        true,
-        None,
-    )?;
-    writer.flush()?;
-
-    let mut body = response.into_reader();
-    let copied = (|| {
-        let mut chunks = chunked_transfer::Encoder::with_flush_after_write(&mut writer);
-        let mut buffer = [0; 8192];
-        loop {
-            let len = body.read(&mut buffer)?;
-            if len == 0 {
-                return Ok(());
-            }
-            chunks.write_all(&buffer[..len])?;
-            chunks.get_mut().flush()?;
-        }
-    })();
-    // The existing chunk framing ends when the encoder drops; do not synthesize SSE events.
-    copied.and(writer.flush())
 }
 
 fn provider_route(path: &str) -> &'static str {
@@ -627,69 +576,14 @@ fn check_framing(headers: &[Header]) -> Result<(), String> {
     Ok(())
 }
 
-/// Reads and throws away a rejected request's body, bounded by `max_bytes`. Best-effort: a peer
-/// that sent fewer bytes than it declared simply ends the read early, and a socket error is not
-/// worth reporting — the request is already being refused either way.
-fn discard_body(request: &mut Request, max_bytes: usize) {
-    let _ = std::io::copy(
-        &mut request
-            .as_reader()
-            .take(max_bytes.min(MAX_REFUSAL_DRAIN_BYTES) as u64),
-        &mut std::io::sink(),
-    );
-}
-
-/// [`read_body`], but a refusal is also delivered instead of a connection reset.
-///
-/// An oversized body is only partly read before the 413, so the socket still holds unread bytes
-/// when the connection closes; that turns the 413 into a reset on the client, which cannot tell a
-/// refusal from a network fault. Draining here can help deliver the refusal. This explicit drain
-/// is bounded independently; tiny_http may separately drain unread data on request drop.
-fn read_body_or_refuse(
-    request: &mut Request,
-    max_bytes: usize,
-    retain: bool,
-) -> Result<Vec<u8>, (u16, Response<BodyReader>)> {
-    match read_body(request, max_bytes, retain) {
-        Ok(body) => Ok(body),
-        Err(status) => {
-            discard_body(request, max_bytes);
-            if status == 413 {
-                let (status, mut response) =
-                    error_response(status, "request body exceeds max_body_bytes");
-                response.add_header(
-                    Header::from_bytes("X-TokenFold-Skip-Reason", "oversized").unwrap(),
-                );
-                Err((status, response))
-            } else {
-                Err(error_response(status, "could not read request body"))
-            }
-        }
-    }
-}
-
-fn read_body(request: &mut Request, max_bytes: usize, retain: bool) -> Result<Vec<u8>, u16> {
-    let mut buf = Vec::new();
-    if !retain
-        && request.body_length().unwrap_or(0) == 0
-        && header_value(request.headers(), "transfer-encoding").is_none()
-    {
-        return Ok(buf);
-    }
-    let mut limited = request
-        .as_reader()
-        .take((max_bytes as u64).saturating_add(1));
-    let read = if retain {
-        limited.read_to_end(&mut buf).map(|length| length as u64)
+pub(crate) fn body_refusal(status: u16) -> Response<BodyReader> {
+    if status == 413 {
+        let (_, mut response) = error_response(status, "request body exceeds max_body_bytes");
+        response.add_header(Header::from_bytes("X-TokenFold-Skip-Reason", "oversized").unwrap());
+        response
     } else {
-        // Read-only routes still enforce the ceiling without allocating for an unused body.
-        std::io::copy(&mut limited, &mut std::io::sink())
+        error_response(status, "could not read request body").1
     }
-    .map_err(|_| 400u16)?;
-    if read > max_bytes as u64 {
-        return Err(413);
-    }
-    Ok(buf)
 }
 
 fn header_value<'a>(headers: &'a [Header], name: &str) -> Option<&'a str> {
@@ -2851,7 +2745,8 @@ fn upstream_request<B>(
         let name = header.field.as_str().as_str();
         let lower = name.to_ascii_lowercase();
         if should_forward_header(name)
-            && !matches!(lower.as_str(), "accept-encoding" | "forwarded")
+            // The inbound server has already completed any Expect handshake.
+            && !matches!(lower.as_str(), "accept-encoding" | "expect" | "forwarded")
             && !lower.starts_with("x-forwarded-")
         {
             builder = builder.header(name, header.value.as_str());
@@ -3403,7 +3298,7 @@ fn text_response(status: u16, body: &str) -> (u16, Response<BodyReader>) {
     )
 }
 
-fn error_response(status: u16, message: &str) -> (u16, Response<BodyReader>) {
+pub(crate) fn error_response(status: u16, message: &str) -> (u16, Response<BodyReader>) {
     json_response(status, &json!({"error": message}))
 }
 
@@ -3692,7 +3587,7 @@ mod response_tests {
         for (observations, observe) in [(false, false), (true, false), (false, true), (true, true)]
         {
             let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
-            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let server = ingress::Listener::tcp("127.0.0.1:0".parse().unwrap()).unwrap();
             let timeout = Duration::from_secs(5);
             let timeouts = crate::upstream::Timeouts {
                 exchange: timeout,
@@ -3799,7 +3694,8 @@ mod response_tests {
                 assert!(!report.estimator.is_exact);
                 config.panic_next_compression.store(true, Ordering::Relaxed);
             }
-            let stopping = AtomicBool::new(false);
+            let config = Arc::new(config);
+            let stopping = Arc::new(AtomicBool::new(false));
             let client = crate::upstream::agent(
                 timeouts,
                 ureq::tls::RootCerts::WebPki,
@@ -3807,7 +3703,7 @@ mod response_tests {
                 false,
                 crate::upstream::PoolLimits::default(),
             );
-            let url = format!("http://{}", server.server_addr());
+            let url = format!("http://{}", server.tcp_address().unwrap());
             let (first, second, with_secret, local, blocked_provider, blocked_local, seen) =
                 std::thread::scope(|scope| {
                     let capture = scope.spawn(|| {
@@ -3828,7 +3724,9 @@ mod response_tests {
                         }
                         seen
                     });
-                    scope.spawn(|| run(&config, &server, &stopping));
+                    let shutdown = Arc::clone(&stopping);
+                    let proxy_config = Arc::clone(&config);
+                    scope.spawn(move || run(proxy_config, server, shutdown, timeout).unwrap());
                     let post = |path: &str, body: &[u8]| {
                         client
                             .post(format!("{url}{path}"))
