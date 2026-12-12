@@ -1743,6 +1743,10 @@ fn handle_passthrough(
     } else {
         config.routes.upstream(path)
     };
+    let vertex_model = match config.routes.vertex_model(upstream, &method, target) {
+        Ok(model) => model,
+        Err(message) => return error_response(400, message),
+    };
     let Some(uri) = upstream.request_uri(target) else {
         return error_response(400, "invalid HTTP request target");
     };
@@ -1773,10 +1777,11 @@ fn handle_passthrough(
         Err(message) => return error_response(400, &message),
     };
     let oversized = body.len() > config.max_compress_bytes;
-    let native_gemini = (upstream.provider_label.as_deref() == Some("gemini")
-        && uri.path() == path)
-        .then(|| gemini_generation_model(&method, path))
-        .flatten();
+    let native_gemini = vertex_model.or_else(|| {
+        (upstream.provider_label.as_deref() == Some("gemini") && uri.path() == path)
+            .then(|| gemini_generation_model(&method, path))
+            .flatten()
+    });
     let stable_gemini = if config.stable_cache
         && native_gemini.is_some()
         && config.compress
@@ -2274,7 +2279,7 @@ fn handle_passthrough(
     let mut spec = measurement_spec(
         &request_id,
         headers,
-        if gemini_model.is_some() {
+        if gemini_model.is_some() || vertex_model.is_some() {
             None
         } else {
             metadata.model.as_deref()
@@ -2366,7 +2371,17 @@ fn handle_passthrough(
             record.savings_pct = 0.0;
         }
         record.surface = "proxy".into();
-        if gemini_model.is_some() {
+        if vertex_model.is_some() {
+            record.route = Some(
+                if path.ends_with(":streamGenerateContent") {
+                    "/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:streamGenerateContent"
+                } else {
+                    "/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:generateContent"
+                }
+                .into(),
+            );
+            record.model = Some("gemini".into());
+        } else if gemini_model.is_some() {
             record.route = Some(
                 if path.ends_with(":streamGenerateContent") {
                     "/v1beta/models/{model}:streamGenerateContent"
@@ -2391,7 +2406,7 @@ fn handle_passthrough(
         ResponseMode::Head
     } else if count_only {
         ResponseMode::TokenCount
-    } else if gemini_generation(&method, path) {
+    } else if vertex_model.is_some() || gemini_generation(&method, path) {
         ResponseMode::GeminiUsage
     } else if config.identity.uncompressed_client_usage
         && adapter == Some(AdapterFormat::AnthropicMessages)

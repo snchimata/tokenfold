@@ -3,7 +3,10 @@ use std::{cmp::Reverse, collections::HashSet};
 use tiny_http::{Header, Method};
 use tokenfold_adapters::{AdapterFormat, observation::format_for_route};
 use tokenfold_core::config::proxy::UPSTREAM_PROVIDER_LABELS;
-use ureq::http::header::{HeaderName, HeaderValue};
+use ureq::http::{
+    header::{HeaderName, HeaderValue},
+    uri::PathAndQuery,
+};
 
 use crate::{
     guard::{control_route, path_has_prefix, request_target},
@@ -24,17 +27,59 @@ pub(crate) fn gemini_generation(method: &Method, path: &str) -> bool {
 
 /// Only a literal path model identifies a native request; query and JSON fields never do.
 pub(crate) fn gemini_generation_model<'a>(method: &Method, path: &'a str) -> Option<&'a str> {
-    let (model, operation) = path.strip_prefix("/v1beta/models/")?.split_once(':')?;
-    (*method == Method::Post
-        && model
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
+    (*method == Method::Post)
+        .then(|| generation_model(path.strip_prefix("/v1beta/models/")?))
+        .flatten()
+}
+
+fn generation_model(model_operation: &str) -> Option<&str> {
+    let (model, operation) = model_operation.split_once(':')?;
+    (model
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
         && model
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
         && matches!(operation, "generateContent" | "streamGenerateContent"))
     .then_some(model)
+}
+
+/// Derive the standard Google origin exclusively from the operator's literal route prefix.
+fn vertex_origin(prefix: &str) -> Option<String> {
+    let (project, location) = prefix
+        .strip_prefix("/v1/projects/")?
+        .split_once("/locations/")?;
+    let lower = |byte: u8| byte.is_ascii_lowercase();
+    let lowercase_alnum = |byte: u8| lower(byte) || byte.is_ascii_digit();
+    let project_id = (6..=30).contains(&project.len())
+        && project.bytes().next().is_some_and(lower)
+        && project.bytes().last().is_some_and(lowercase_alnum)
+        && project
+            .bytes()
+            .all(|byte| lowercase_alnum(byte) || byte == b'-');
+    let project_number = project
+        .bytes()
+        .next()
+        .is_some_and(|byte| matches!(byte, b'1'..=b'9'))
+        && project.bytes().all(|byte| byte.is_ascii_digit())
+        && project.parse::<u64>().is_ok();
+    if !(project_id || project_number) {
+        return None;
+    }
+    if location == "global" {
+        return Some("https://aiplatform.googleapis.com".into());
+    }
+    // Standard regional names such as us-central1, not distinct multi-region endpoints.
+    let (area, region) = location.split_once('-')?;
+    let region_name = region.trim_end_matches(|ch: char| ch.is_ascii_digit());
+    (location.len() <= 52
+        && !area.is_empty()
+        && area.bytes().all(lower)
+        && !region_name.is_empty()
+        && region_name.bytes().all(lower)
+        && region_name.len() < region.len())
+    .then(|| format!("https://{location}-aiplatform.googleapis.com"))
 }
 
 pub(crate) fn count_generation_path<'a>(method: &Method, path: &'a str) -> Option<&'a str> {
@@ -63,7 +108,7 @@ impl Routes {
         origins: &[String],
         allow_http: bool,
     ) -> Result<Self, &'static str> {
-        const SYNTAX: &str = "--route requires PREFIX=URL[,name=N][,provider=LABEL]";
+        const SYNTAX: &str = "--route requires PREFIX=URL[,name=N][,provider=LABEL] or /v1/projects/PROJECT/locations/LOCATION=vertex[,name=N]";
         let default = Upstream::parse(default, allow_http)?;
         let (mut prefixes, mut names) = (HashSet::new(), HashSet::new());
         let mut by_prefix = Vec::with_capacity(entries.len());
@@ -108,9 +153,18 @@ impl Routes {
                 }
                 name = Some(raw.to_owned());
             }
-            let mut upstream = Upstream::parse(url, allow_http).map_err(|_| {
-                "--route requires an HTTP(S) base URL without credentials, a query, or a fragment (non-loopback HTTP requires --insecure-upstream)"
-            })?;
+            let mut upstream = if url == "vertex" {
+                if provider.is_some() {
+                    return Err("vertex routes set their own provider label");
+                }
+                let origin = vertex_origin(prefix).ok_or("vertex routes require a literal /v1/projects/PROJECT/locations/LOCATION with a standard regional or global location")?;
+                provider = Some("vertex".into());
+                Upstream::parse(&origin, false)?
+            } else {
+                Upstream::parse(url, allow_http).map_err(|_| {
+                    "--route requires an HTTP(S) base URL without credentials, a query, or a fragment (non-loopback HTTP requires --insecure-upstream)"
+                })?
+            };
             upstream.provider_label = provider;
             by_prefix.push(PathRoute {
                 prefix: prefix.to_owned(),
@@ -216,6 +270,39 @@ impl Routes {
             .map_or(&self.default, |route| &route.upstream)
     }
 
+    /// Applies to either prefix routing or explicit name selection, before upstream headers.
+    pub(crate) fn vertex_model<'a>(
+        &self,
+        upstream: &Upstream,
+        method: &Method,
+        target: &'a PathAndQuery,
+    ) -> Result<Option<&'a str>, &'static str> {
+        if upstream.provider_label.as_deref() != Some("vertex") {
+            return Ok(None);
+        }
+        const INVALID: &str = "unsupported request for configured Vertex route";
+        let route = self
+            .by_prefix
+            .iter()
+            .find(|route| std::ptr::eq(upstream, &route.upstream))
+            .ok_or(INVALID)?;
+        let suffix = target
+            .path()
+            .strip_prefix(&route.prefix)
+            .and_then(|tail| tail.strip_prefix("/publishers/google/models/"))
+            .ok_or(INVALID)?;
+        if *method != Method::Post
+            || !match target.query() {
+                None => true,
+                Some("alt=sse") => suffix.ends_with(":streamGenerateContent"),
+                Some(_) => false,
+            }
+        {
+            return Err(INVALID);
+        }
+        generation_model(suffix).map(Some).ok_or(INVALID)
+    }
+
     pub(crate) fn selection_enabled(&self) -> bool {
         self.selection_enabled
     }
@@ -246,6 +333,85 @@ impl Routes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vertex_routes_derive_only_operator_selected_regional_and_global_authorities() {
+        let routes = Routes::parse(
+            "https://default.invalid",
+            &[
+                "/v1/projects/example-project/locations/us-central1=vertex,name=central".into(),
+                "/v1/projects/123456789012/locations/global=vertex,name=global".into(),
+            ],
+            &[],
+            true,
+        )
+        .unwrap();
+        let central = routes.upstream(
+            "/v1/projects/example-project/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent",
+        );
+        let global = routes.selected_upstream("global").unwrap();
+        assert_eq!(
+            central.display_host(),
+            "us-central1-aiplatform.googleapis.com"
+        );
+        assert_eq!(global.display_host(), "aiplatform.googleapis.com");
+        assert!(central.uses_tls() && global.uses_tls());
+        assert_eq!(routes.default_host(), "default.invalid");
+    }
+
+    #[test]
+    fn vertex_routes_check_the_method_project_location_and_operation_after_selection() {
+        let routes = Routes::parse(
+            "https://default.invalid",
+            &["/v1/projects/example-project/locations/us-central1=vertex,name=central".into()],
+            &[],
+            false,
+        )
+        .unwrap();
+        let named = routes.selected_upstream("central").unwrap();
+        let target = request_target(
+            "/v1/projects/example-project/locations/us-central1/publishers/google/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+        )
+        .unwrap();
+        assert!(std::ptr::eq(named, routes.upstream(target.path())));
+        assert_eq!(
+            routes.vertex_model(named, &Method::Post, &target),
+            Ok(Some("gemini-2.5-flash"))
+        );
+        let uri = named.request_uri(&target).unwrap();
+        assert_eq!(uri.path_and_query(), Some(&target));
+        assert_eq!(uri.host(), Some("us-central1-aiplatform.googleapis.com"));
+        assert!(routes.vertex_model(named, &Method::Get, &target).is_err());
+
+        for path in [
+            "/v1/projects/another-project/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent",
+            "/v1/projects/example-project/locations/us-east1/publishers/google/models/gemini-2.5-flash:generateContent",
+            "/v1/projects/example-project/locations/us-central1/publishers/anthropic/models/claude-sonnet:rawPredict",
+            "/v1/projects/example-project/locations/us-central1/endpoints/123456789:generateContent",
+            "/v1/projects/example-project/locations/us-central1/publishers/google/models/gemini-2.5-flash:countTokens",
+            "/v1/projects/example-project/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent?alt=json",
+        ] {
+            let target = request_target(path).unwrap();
+            assert!(routes.vertex_model(named, &Method::Post, &target).is_err());
+        }
+        let target = request_target("/openai/v1/responses").unwrap();
+        assert_eq!(
+            routes.vertex_model(routes.upstream(target.path()), &Method::Post, &target),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn unsupported_vertex_route_configurations_fail_at_startup() {
+        for route in [
+            "/v1/projects/example-project/locations/eu=vertex",
+            "/v1beta1/projects/example-project/locations/us-central1=vertex",
+            "/v1/projects/example-project/locations/us-central1/publishers/google/models=vertex",
+            "/v1/projects/example-project/locations/global=vertex,provider=gemini",
+        ] {
+            assert!(Routes::parse("https://default.invalid", &[route.into()], &[], false).is_err());
+        }
+    }
 
     #[test]
     fn allowlisted_origins_compare_scheme_host_and_effective_port_only() {
@@ -299,6 +465,24 @@ mod tests {
             provider_adapter(&Method::Get, "/backend-api/codex/responses"),
             None
         );
+    }
+
+    #[test]
+    fn azure_and_foundry_suffixes_keep_selecting_their_existing_adapters() {
+        for (path, format) in [
+            (
+                "/openai/deployments/example/chat/completions",
+                AdapterFormat::OpenAiChat,
+            ),
+            (
+                "/api/projects/example/openai/v1/responses",
+                AdapterFormat::OpenAiResponses,
+            ),
+            ("/anthropic/v1/messages", AdapterFormat::AnthropicMessages),
+        ] {
+            assert_eq!(provider_adapter(&Method::Post, path), Some(format));
+            assert_eq!(provider_adapter(&Method::Get, path), None);
+        }
     }
 
     #[test]

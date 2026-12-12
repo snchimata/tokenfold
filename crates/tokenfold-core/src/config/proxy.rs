@@ -44,7 +44,8 @@ pub struct ProxyArgs {
     /// Optional default provider label: ollama, vllm, llama.cpp, openai-compatible or gemini.
     #[arg(long)]
     pub upstream_provider: Option<String>,
-    /// Trusted path route, `PREFIX=URL[,name=N][,provider=LABEL]` (repeatable).
+    /// Trusted path route, `PREFIX=URL[,name=N][,provider=LABEL]` or
+    /// `/v1/projects/PROJECT/locations/LOCATION=vertex[,name=N]` (repeatable).
     #[arg(long = "route")]
     pub routes: Vec<String>,
     /// Trusted provider header: `[ROUTE:]NAME=ENV:VARIABLE` (repeatable).

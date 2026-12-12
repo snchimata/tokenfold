@@ -59,5 +59,26 @@ policy. A stateless proxy disables the analytics ledger and
 TCP run-file registration and defaults retrieval to memory; explicitly
 configured stores, logs and receipts are separate.
 
+### Optional local analytics export
+
+There is no automatic upload. `tokenfold telemetry show` tells you whether
+the trusted host's **local** analytics is enabled without reading the ledger.
+To create a file for manual review:
+
+```sh
+tokenfold telemetry export --anonymous --output review.json
+```
+
+This reads only the configured local ledger (if enabled), ignores worktree
+configuration, creates a new file without overwriting one, and never sends it.
+Use trusted local paths and an export filename distinct from the ledger or
+its coordination files. The export contains coarse bands for the number of
+counted ledger records and estimated net token savings, not billing totals or
+distinct people or requests. It omits per-record rows, paths, models, provider
+labels, timestamps, exact counts and projected savings. Fewer than 20 counted
+records, disabled analytics, or a missing ledger yields `activity: null`. A
+malformed or oversized ledger (over 16 MiB) is refused rather than sampled.
+Coarse aggregates are not a formal anonymity guarantee; review what you share.
+
 See also [platform support](platform-support.md) and
 [troubleshooting](troubleshooting.md).

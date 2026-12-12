@@ -1337,7 +1337,8 @@ For a trusted Gemini upstream, use `--upstream-provider gemini` for the
 default upstream or `provider=gemini` in the operator's `--route` entry.
 The request and upstream paths must both be native
 `POST /v1beta/models/<model>:generateContent` or `:streamGenerateContent`
-paths. A matching path alone never enables rewriting. Vertex is not covered.
+paths. A matching path alone never enables rewriting. For Vertex AI, use a
+[separate, project- and location-bound route](vertex.md).
 
 With `--cache-mode token`, only the latest completely matched tool exchange
 is eligible. The default stable mode also requires an explicit

@@ -14,6 +14,7 @@ mod rtk;
 mod select_cmd;
 mod simulate_cmd;
 mod stats_cmd;
+mod telemetry;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -288,6 +289,11 @@ enum Command {
     Features {
         #[command(subcommand)]
         action: FeaturesAction,
+    },
+    /// Show local analytics settings or write an explicitly requested coarse report.
+    Telemetry {
+        #[command(subcommand)]
+        action: telemetry::Action,
     },
     /// Aggregate ad-hoc `CompressionReport` JSON files and/or the local ledger.
     #[command(hide = true)]
@@ -607,6 +613,7 @@ fn main() {
             action: ConfigAction::Show(args),
         } => config::show::run(&global, args),
         Command::Features { action } => cmd_features(&global, action),
+        Command::Telemetry { action } => telemetry::run(&global, action),
         Command::Mcp {
             action: McpAction::Serve,
         } => mcp::serve(

@@ -31,6 +31,9 @@ Per-call options override client defaults, which override file defaults.
 Compressor allowlists and disables from config remain restrictions. Config
 does not enable storage or authorize a change in fidelity.
 
+For explicitly selected unsigned provider HTTP bodies in a Python application,
+see the [ASGI middleware and FastAPI example](asgi.md).
+
 ### Simulate without sending or storing a payload
 
 ```sh

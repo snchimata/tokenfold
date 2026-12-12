@@ -704,6 +704,13 @@ pub struct LedgerGcOutcome {
     pub removed: usize,
 }
 
+/// Allowlisted coarse totals for a manually reviewed analytics export.
+#[derive(Debug, Serialize)]
+pub struct AnonymousActivity {
+    pub record_count_band: &'static str,
+    pub net_token_savings_band: &'static str,
+}
+
 impl LedgerStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         LedgerStore { path: path.into() }
@@ -754,6 +761,100 @@ impl LedgerStore {
             .split(|byte| *byte == b'\n')
             .filter_map(|line| serde_json::from_slice(line).ok())
             .collect())
+    }
+
+    /// Reserve ledger leaf names regardless of path aliases or whether the files exist yet.
+    pub fn validate_export_destination(&self, output: &Path) -> Result<(), TokenFoldError> {
+        let leaf = output
+            .file_name()
+            .and_then(|leaf| leaf.to_str())
+            .filter(|leaf| !leaf.ends_with(['.', ' ']) && !leaf.contains(':'))
+            .ok_or_else(|| {
+                TokenFoldError::InvalidInput("telemetry export needs an ordinary file name".into())
+            })?;
+        let protected = [
+            self.path.clone(),
+            ledger_sidecar(&self.path, ".lock"),
+            ledger_sidecar(&self.path, ".gc.tmp"),
+        ];
+        let leaf = leaf.to_lowercase();
+        if protected.iter().any(|path| {
+            path.file_name().is_some_and(|name| {
+                name.to_string_lossy()
+                    .trim_end_matches(['.', ' '])
+                    .to_lowercase()
+                    == leaf
+            })
+        }) {
+            return Err(TokenFoldError::InvalidInput(
+                "telemetry export cannot use a reserved ledger file name".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reads a bounded ordinary ledger without adding a lock, record or timestamp to the export.
+    /// The caller must select a trusted local ledger, with trusted ancestors.
+    pub fn anonymous_activity(&self) -> Result<Option<AnonymousActivity>, TokenFoldError> {
+        const MAX_BYTES: u64 = 16 * 1024 * 1024;
+        let invalid = || {
+            TokenFoldError::InvalidInput(
+                "telemetry export requires an ordinary, valid local ledger no larger than 16 MiB"
+                    .into(),
+            )
+        };
+        let before = match fs::symlink_metadata(&self.path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if !ordinary_probe_file(&before) || before.len() > MAX_BYTES {
+            return Err(invalid());
+        }
+        let file = File::open(&self.path)?;
+        if !ordinary_probe_file(&file.metadata()?) {
+            return Err(invalid());
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err(invalid());
+        }
+        let (mut observed, mut original, mut final_tokens) = (0usize, 0u128, 0u128);
+        for line in bytes
+            .split(|&byte| byte == b'\n')
+            .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
+        {
+            let record: LedgerRecord = serde_json::from_slice(line).map_err(|_| invalid())?;
+            if record.original_tokens == 0 || record.status == "error" {
+                continue;
+            }
+            observed += 1;
+            original += record.original_tokens as u128;
+            final_tokens += record.compressed_tokens as u128;
+        }
+        let record_count_band = match observed {
+            0..=19 => return Ok(None),
+            20..=99 => "20-99",
+            100..=999 => "100-999",
+            1000..=9999 => "1000-9999",
+            _ => "10000+",
+        };
+        let net_token_savings_band = if final_tokens >= original {
+            "nonpositive"
+        } else {
+            match (original - final_tokens) * 100 / original {
+                0..=9 => "0-9%",
+                10..=24 => "10-24%",
+                25..=49 => "25-49%",
+                50..=74 => "50-74%",
+                _ => "75%+",
+            }
+        };
+        Ok(Some(AnonymousActivity {
+            record_count_band,
+            net_token_savings_band,
+        }))
     }
 
     /// Rewrites the ledger file keeping only records whose `timestamp` is within
