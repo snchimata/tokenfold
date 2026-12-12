@@ -100,6 +100,11 @@ export interface PrepareOptions {
   signal?: AbortSignal;
 }
 export interface RequestOptions extends Omit<PrepareOptions, 'format' | 'query'> { protocol: Protocol }
+export interface RawRequestOptions extends Pick<RequestOptions, 'mode' | 'model' | 'targetTokens' |
+  'requireTarget' | 'onReceipt' | 'counter' | 'signal'> {
+  protocol: 'gemini_generate';
+  policy?: Pick<Policy, 'deadlineMs' | 'frozenPrefixMessages' | 'minUnitTokens'>;
+}
 export interface WrapOptions {
   protocol?: WrapperProtocol;
   mode?: Mode;
@@ -469,6 +474,7 @@ function decision<T>(fields: Decision<T>): Decision<T> {
 }
 
 // Lower bounds on JSON encoding prevent shared host objects from expanding unboundedly.
+const RAW_REQUEST_BYTES = 8 * 1024 * 1024;
 const HANDOFF_VALUE_LIMIT = { maxUnits: 1024 * 1024, preserveNegativeZero: true } as const;
 const HANDOFF_OPTIONS_LIMIT = { maxUnits: 1024 } as const;
 
@@ -534,6 +540,26 @@ export class Tokenfold {
     const fields = await this.#prepare('prepareRequestJson', input, hook, opaque ? null : counter, signal);
     const output = !opaque && fields.changed ? reuse(body, JSON.parse(fields.output)) as B : body;
     return decision({ ...fields, output });
+  }
+
+  /** Prepare already serialized Gemini JSON without reserializing its contents. */
+  async prepareRequestJson(request: string, options: RawRequestOptions): Promise<Decision<string>> {
+    const { options: { protocol, ...rest }, hook, counter, signal } = splitOptions(options, this.#onReceipt, this.#counter);
+    if (protocol !== 'gemini_generate' ||
+        Object.keys(rest).some(key => !['mode', 'model', 'targetTokens', 'requireTarget', 'policy'].includes(key)) ||
+        (rest.policy !== undefined && Object.keys(optionObject(rest.policy)).some(key =>
+          !['deadlineMs', 'frozenPrefixMessages', 'minUnitTokens'].includes(key)))) {
+      throw new InputError('bad_option', 'unsupported raw request option');
+    }
+    if (signal) throwIfAborted.call(signal);
+    if (typeof request !== 'string') throw new InputError('not_json', 'expected raw JSON text');
+    if (request.length > RAW_REQUEST_BYTES || Buffer.byteLength(request) > RAW_REQUEST_BYTES) {
+      throw new RefusedError('too_large', 'raw request exceeds the UTF-8 byte limit');
+    }
+    if (!request.isWellFormed()) throw new InputError('not_json', 'invalid Unicode in raw JSON text');
+    const nativeSettings = { ...nativeOptions(rest), fidelity: 'lossless', representation: 'json', allow_unrecoverable: false };
+    const input = JSON.stringify({ request, protocol, options: nativeSettings });
+    return decision(await this.#prepare('prepareRequestJson', input, hook, counter, signal));
   }
 
   /** Prepare eligible OpenAI or Anthropic tool results before the original provider call. */
@@ -703,6 +729,9 @@ export async function prepare(value: JsonValue, options?: PrepareOptions): Promi
 }
 export async function prepareRequest<B extends object>(body: B, options: RequestOptions): Promise<Decision<B>> {
   return root().prepareRequest(body, options);
+}
+export async function prepareRequestJson(request: string, options: RawRequestOptions): Promise<Decision<string>> {
+  return root().prepareRequestJson(request, options);
 }
 export function wrap<T extends object>(client: T, options?: WrapOptions): T {
   return root().wrap(client, options);

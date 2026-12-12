@@ -25,6 +25,7 @@ Fidelity = Literal["lossless", "reversible", "lossy"]
 _FrameProtocol = Literal["openai_chat", "openai_responses", "anthropic_messages"]
 Protocol = _FrameProtocol | Literal["gemini_generate"]
 RETRIEVE_TOOL_NAME = "tokenfold_retrieve"
+_RAW_REQUEST_BYTES = 8 * 1024 * 1024
 T = TypeVar("T")
 ReceiptHook = Callable[[Mapping[str, object]], None]
 _logger = getLogger("tokenfold")
@@ -135,6 +136,21 @@ class RequestOptions(_ReceiptOptions, total=False):
     compressors: list[str]
     disable: list[str]
     policy: Policy
+
+
+class _RawRequestPolicy(TypedDict, total=False):
+    deadline_ms: int
+    frozen_prefix_messages: int
+    min_unit_tokens: int
+
+
+class RawRequestOptions(_ReceiptOptions, total=False):
+    counter: CounterHook | None
+    model: str | None
+    mode: Mode
+    target_tokens: int
+    require_target: bool
+    policy: _RawRequestPolicy
 
 
 FormatHint = Literal[
@@ -512,6 +528,28 @@ class Tokenfold:
         result["output"] = _reuse(body, json.loads(result["output"])) if opaque is None and result["changed"] else body
         return cast(Decision[T], Decision(**result))
 
+    def prepare_request_json(self, request: str, *, protocol: Literal["gemini_generate"],
+                             **options: Unpack[RawRequestOptions]) -> Decision[str]:
+        """Prepare already serialized Gemini JSON without reserializing its contents."""
+        hook = _receipt_hook(options.pop("on_receipt", self._on_receipt))
+        counter = _counter_hook(options.pop("counter", self._counter))
+        policy = options.get("policy", {})
+        if (type(protocol) is not str or protocol != "gemini_generate"
+                or options.keys() - {"mode", "model", "target_tokens", "require_target", "policy"}
+                or type(policy) is not dict
+                or policy.keys() - {"deadline_ms", "frozen_prefix_messages", "min_unit_tokens"}):
+            raise InputError("bad_option", "unsupported raw request option")
+        if type(request) is not str:
+            raise InputError("not_json", "expected raw JSON text")
+        try:
+            if len(request) > _RAW_REQUEST_BYTES or len(request.encode("utf-8")) > _RAW_REQUEST_BYTES:
+                raise RefusedError("too_large", "raw request exceeds the UTF-8 byte limit")
+        except UnicodeError:
+            raise InputError("not_json", "invalid Unicode in raw JSON text") from None
+        settings = {**options, "fidelity": "lossless", "representation": "json", "allow_unrecoverable": False}
+        wire = _wire({"request": request, "protocol": protocol, "options": settings}, "bad_option")
+        return cast(Decision[str], Decision(**self._completed_reply(self._prepare(wire, True, counter), hook)))
+
     def _prepare(self, wire: str, request: bool, counter: CounterHook | None) -> str:
         if counter is None:
             return (self._client.prepare_request_json if request else self._client.prepare_json)(wire)
@@ -679,6 +717,11 @@ def prepare(value: JsonValue, **options: Unpack[PrepareOptions]) -> Decision[str
 def prepare_request(body: T, *, protocol: Protocol,
                     **options: Unpack[RequestOptions]) -> Decision[T]:
     return _default_client().prepare_request(body, protocol=protocol, **options)
+
+
+def prepare_request_json(request: str, *, protocol: Literal["gemini_generate"],
+                         **options: Unpack[RawRequestOptions]) -> Decision[str]:
+    return _default_client().prepare_request_json(request, protocol=protocol, **options)
 
 
 def restore(text_or_ref: str, **options: Unpack[RestoreOptions]) -> str:

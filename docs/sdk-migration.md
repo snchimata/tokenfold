@@ -239,6 +239,28 @@ all bytes outside the selected object, including earlier turns, cached
 content references, and raw `thoughtSignature` fields. Typed inputs are
 already serialized compactly and usually have nothing to minify.
 
+If your application already owns the serialized GenerateContent request
+body, prepare that UTF-8 JSON text directly:
+
+```python
+decision = tokenfold.prepare_request_json(raw_json, protocol="gemini_generate")
+body_to_send = decision.output
+```
+
+```js
+const decision = await tokenfold.prepareRequestJson(rawJson, { protocol: 'gemini_generate' });
+const bodyToSend = decision.output;
+```
+
+Both methods (also available on a `Tokenfold` client) take a string of up to
+8 MiB in UTF-8 and return a decision whose output is still JSON text. Send
+that text directly through your application-owned transport; parsing it back
+into an object and calling the typed Gemini client would reserialize it and
+lose the byte savings. The raw methods enforce lossless JSON and accept
+observe/passthrough modes, a model or token target, deadline/frozen-prefix/
+minimum-unit policy, and the existing counter and receipt hooks. Node also
+accepts an abort signal. They never send requests or handle credentials.
+
 This path supports only lossless JSON representation. Folded and lossy
 preparation are refused; it does not emit retrieval markers, write originals,
 or edit role text. Duplicate JSON keys are refused before rewriting; ambiguous

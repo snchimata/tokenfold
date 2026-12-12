@@ -217,3 +217,55 @@ test('typed Gemini preparation keeps already-compact objects and matches the nat
   }
   assert.deepEqual(JSON.parse(serialized.output), body);
 });
+
+test('public raw Gemini preparation commits only the verified JSON bytes', async () => {
+  const [{ call, expected }] = JSON.parse(readFileSync(new URL('gemini.json', fixtureRoot), 'utf8'));
+  const options = { protocol: 'gemini_generate' };
+  const original = ' \n' + call.request + '\n ';
+  const exact = ' \n' + expected.output + '\n ';
+  const edited = await tf.prepareRequestJson(original, options);
+  assert.equal(edited.output, exact);
+  assert.equal(edited.changed, true);
+  assert.equal(edited.receipt.output_encoding, 'json');
+  assert.equal(edited.exact, false);
+  const client = new tf.Tokenfold({ fidelity: 'lossy', allowUnrecoverable: true, representation: 'folded' });
+  assert.equal((await client.prepareRequestJson(original, options)).output, exact);
+  const again = await client.prepareRequestJson(edited.output, options);
+  assert.equal(again.output, exact);
+  assert.equal(again.changed, false);
+  const observed = await client.prepareRequestJson(original, { ...options, mode: 'observe' });
+  assert.equal(observed.output, original);
+  assert.ok(observed.would_save > 0);
+  assert.equal((await client.prepareRequestJson(original, { ...options, mode: 'passthrough' })).output, original);
+  assert.equal((await client.prepareRequestJson(original, {
+    ...options, policy: { frozenPrefixMessages: 2 },
+  })).output, original);
+  const seen = [];
+  await tf.prepareRequestJson(original, { ...options, onReceipt: receipt => seen.push(receipt.request_id) });
+  assert.equal(seen.length, 1);
+  const controller = new AbortController();
+  const reason = Error('fixture aborted');
+  controller.abort(reason);
+  await assert.rejects(tf.prepareRequestJson(original, { ...options, signal: controller.signal }), error => error === reason);
+});
+
+test('public raw Gemini rejects malformed input and unsupported preparation options', async () => {
+  const options = { protocol: 'gemini_generate' };
+  const [{ call }] = JSON.parse(readFileSync(new URL('gemini.json', fixtureRoot), 'utf8'));
+  for (const body of ['{', '[]', '{ "contents":[],"contents":[] }', '\ud800', {}]) {
+    await assert.rejects(tf.prepareRequestJson(body, options), { code: 'not_json' });
+  }
+  const secret = 'fixture-credential-must-not-echo';
+  await assert.rejects(tf.prepareRequestJson(`{"contents":[],"secret":"${secret}"`, options), error => {
+    assert.equal(error.code, 'not_json');
+    assert.equal(error.receipt, undefined);
+    assert.ok(!String(error).includes(secret));
+    return true;
+  });
+  await assert.rejects(tf.prepareRequestJson(call.request, { protocol: 'openai_chat' }), { code: 'bad_option' });
+  await assert.rejects(tf.prepareRequestJson(call.request, { ...options, fidelity: 'lossy' }), { code: 'bad_option' });
+  await assert.rejects(tf.prepareRequestJson(call.request, {
+    ...options, policy: { compressSystem: true },
+  }), { code: 'bad_option' });
+  await assert.rejects(tf.prepareRequestJson('é'.repeat(4 * 1024 * 1024 + 1), options), { code: 'too_large' });
+});

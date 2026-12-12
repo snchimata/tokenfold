@@ -187,3 +187,52 @@ def test_typed_gemini_preparation_matches_compact_native_wire():
     for key in ("tokens_before", "tokens_after", "would_save", "changed", "exact", "mode"):
         assert getattr(decision, key) == serialized[key]
     assert json.loads(serialized["output"]) == body
+
+
+def test_public_raw_gemini_keeps_exact_wire_and_does_not_rewrite_twice():
+    fixture_path = Path(__file__).resolve().parents[1] / "tests/fixtures/sdk-prepare/gemini.json"
+    [fixture] = json.loads(fixture_path.read_text(encoding="utf-8"))
+    original = " \n" + fixture["call"]["request"] + "\n "
+    exact = " \n" + fixture["expected"]["output"] + "\n "
+    edited = tokenfold.prepare_request_json(original, protocol="gemini_generate")
+    assert edited.output == exact
+    assert edited.changed
+    assert not edited.exact
+    assert edited.receipt["output_encoding"] == "json"
+    client = tokenfold.Tokenfold(fidelity="lossy", allow_unrecoverable=True, representation="folded")
+    assert client.prepare_request_json(original, protocol="gemini_generate").output == exact
+    again = client.prepare_request_json(edited.output, protocol="gemini_generate")
+    assert again.output == exact
+    assert not again.changed
+    observed = client.prepare_request_json(original, protocol="gemini_generate", mode="observe")
+    assert observed.output == original
+    assert observed.would_save > 0
+    assert client.prepare_request_json(original, protocol="gemini_generate", mode="passthrough").output == original
+    frozen = client.prepare_request_json(original, protocol="gemini_generate", policy={"frozen_prefix_messages": 2})
+    assert frozen.output == original
+    seen = []
+    tokenfold.prepare_request_json(original, protocol="gemini_generate", on_receipt=seen.append)
+    assert len(seen) == 1
+
+
+def test_public_raw_gemini_rejects_malformed_and_unsupported_input():
+    import pytest
+
+    for body in ("{", "[]", '{ "contents":[],"contents":[] }', "\ud800", b"{}"):
+        with pytest.raises(tokenfold.InputError) as bad:
+            tokenfold.prepare_request_json(body, protocol="gemini_generate")
+        assert bad.value.code == "not_json"
+    secret = "fixture-credential-must-not-echo"
+    with pytest.raises(tokenfold.InputError) as malformed:
+        tokenfold.prepare_request_json('{"contents":[],"secret":"' + secret + '"', protocol="gemini_generate")
+    assert malformed.value.code == "not_json"
+    assert malformed.value.receipt is None
+    assert secret not in str(malformed.value)
+    for options in ({"protocol": "openai_chat"}, {"protocol": "gemini_generate", "fidelity": "lossy"},
+                    {"protocol": "gemini_generate", "policy": {"compress_system": True}}):
+        with pytest.raises(tokenfold.InputError) as bad:
+            tokenfold.prepare_request_json('{"contents":[]}', **options)
+        assert bad.value.code == "bad_option"
+    with pytest.raises(tokenfold.RefusedError) as large:
+        tokenfold.prepare_request_json("é" * (4 * 1024 * 1024 + 1), protocol="gemini_generate")
+    assert large.value.code == "too_large"

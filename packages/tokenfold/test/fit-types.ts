@@ -1,4 +1,4 @@
-import { doctor, prepare, prepareRequest, restore, wrap, Tokenfold, type CounterHook, type Decision, type DoctorReport, type FormatHint, type JsonObject, type JsonValue, type SavedContext } from 'tokenfold';
+import { doctor, prepare, prepareRequest, prepareRequestJson, restore, wrap, Tokenfold, type CounterHook, type Decision, type DoctorReport, type FormatHint, type JsonObject, type JsonValue, type SavedContext } from 'tokenfold';
 import { count, detect, parseReport, type CompressionReport, type TokenCount } from 'tokenfold/lowlevel';
 
 const text: Promise<Decision<string>> = prepare('text', { targetTokens: 20 });
@@ -7,6 +7,12 @@ const hinted: Promise<Decision<string>> = prepare('fn main() {}', { format: hint
 const data: Promise<Decision<string>> = prepare({ z: [1], a: true }, { representation: 'folded' });
 const request = { model: 'gpt-4o', messages: [] as object[] };
 const provider: Promise<Decision<typeof request>> = prepareRequest(request, { protocol: 'openai_chat' });
+const raw: Promise<Decision<string>> = prepareRequestJson('{"contents":[]}', { protocol: 'gemini_generate' });
+// @ts-expect-error raw preparation currently requires explicit Gemini
+prepareRequestJson('{"contents":[]}', { protocol: 'openai_chat' });
+// @ts-expect-error raw preparation never accepts lossy options
+prepareRequestJson('{"contents":[]}', { protocol: 'gemini_generate', fidelity: 'lossy' });
+void raw;
 declare const openAI: { responses: { create(body: { model: string }): Promise<string> & { asResponse(): Promise<Response> } } };
 const nativeResponse: Promise<Response> = wrap(openAI).responses.create({ model: 'gpt-4o' }).asResponse();
 declare const anthropic: { messages: {
