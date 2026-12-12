@@ -81,6 +81,7 @@ pub(crate) mod block_dedup;
 mod gemini_replay;
 mod provider;
 mod roles;
+mod simulation;
 mod wire;
 
 /// The canonical OpenAI Chat Completions route.
@@ -1275,6 +1276,28 @@ pub(crate) fn prepare_sdk_request(
     prepare_provider_request(protocol, payload, policy, mode, stepped, start, kind)
 }
 
+pub(crate) fn prepare_sdk_simulation(
+    protocol: &str,
+    payload: tokenfold_core::sdk::ProviderPayload<'_>,
+    policy: &CompressionPolicy,
+    mode: tokenfold_core::report::SupportMode,
+    stepped: bool,
+    start: Instant,
+) -> Result<tokenfold_core::sdk::ProviderPreparation, tokenfold_core::sdk::ProviderError> {
+    let tokenfold_core::sdk::ProviderPayload::Wire(payload) = payload else {
+        return Err(tokenfold_core::sdk::ProviderError::BadOption);
+    };
+    prepare_provider_request(
+        protocol,
+        payload,
+        policy,
+        mode,
+        stepped,
+        start,
+        ProviderPreparationKind::Simulation,
+    )
+}
+
 pub(crate) fn prepare_sdk_wrapper(
     protocol: &str,
     payload: &[u8],
@@ -1305,6 +1328,7 @@ enum ProviderPreparationKind<'a> {
         replay: &'a mut Vec<String>,
     },
     Request,
+    Simulation,
     Opaque(OpaqueToolPart),
     Wrapper,
     Forwarding(ForwardingScope<'a>),
@@ -1335,6 +1359,7 @@ fn prepare_provider_request(
     use tokenfold_core::sdk::{ProviderError, ProviderPreparation};
 
     let wrapper = matches!(kind, ProviderPreparationKind::Wrapper);
+    let simulation = matches!(kind, ProviderPreparationKind::Simulation);
     let local = matches!(kind, ProviderPreparationKind::Local { .. });
     let (forwarding, local_session, deferred_replay, opaque) = match kind {
         ProviderPreparationKind::Forwarding(scope) => (Some(scope), None, None, None),
@@ -1389,6 +1414,7 @@ fn prepare_provider_request(
         protected_rows_preserved: false,
         invalid_tool_json: false,
         quality: None,
+        simulation_blocks: None,
     };
     let gemini = format == AdapterFormat::GeminiGenerateContent;
     let reversible = policy.fidelity == Some(Fidelity::Reversible);
@@ -1566,6 +1592,7 @@ fn prepare_provider_request(
         protected_rows_preserved: false,
         invalid_tool_json: false,
         quality: None,
+        simulation_blocks: None,
     };
     if mode == SupportMode::Passthrough {
         return Ok(prepared);
@@ -1709,6 +1736,16 @@ fn prepare_provider_request(
     prepared.invalid_tool_json = prepared.reason != Some("deadline")
         && receipts.invalid_tool_json.is_some_and(|seen| seen.get());
     prepared.units = receipts.units;
+    if simulation && prepared.reason != Some("deadline") {
+        // Secondary metadata cannot change the planner's candidate or timeout disposition.
+        prepared.simulation_blocks = simulation::blocks(
+            format,
+            payload,
+            prepared.estimator.is_exact,
+            &expired,
+            |span| candidate_count(&estimator, policy, start, span),
+        );
+    }
     Ok(prepared)
 }
 

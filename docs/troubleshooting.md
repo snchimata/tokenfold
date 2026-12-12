@@ -16,3 +16,28 @@ sensitive content before sharing it.
 
 See the [security model](security-model.md) before exposing a proxy or sharing
 retained originals.
+
+## Keep a stored original available for a handoff
+
+A local store operator can retain an original for a named holder without
+reading its payload. Use the original's 64-character SHA-256 hash and the
+same filesystem store and namespace that produced it:
+
+```sh
+tokenfold retrieve lease HASH --holder job-42 --retain-secs 3600
+tokenfold retrieve release HASH --holder job-42
+```
+
+Use `--retrieval-store PATH` or `--retrieval-namespace NAME` after the hash
+to override the resolved store or namespace. The commands respect configured
+namespace authorization and refuse auto-discovered project retrieval settings;
+pass `--config` for a trusted operator configuration. Use a non-secret holder
+label. Repeating `lease` for the same holder can extend but cannot shorten its
+lease; `release` only gives up that holder's lease and is safe to repeat.
+
+While any lease is active, `retrieve gc` continues to protect the stored bytes
+even after their original TTL. A lease cannot recover already collected bytes.
+Releasing the last lease does not delete the original; its normal TTL and GC
+rules resume. Leases are local metadata, not extra namespace permissions. With
+`--json`, the status is `leased`, `released`, or `not_held`; `leased` also gives
+the Unix expiration time in seconds.

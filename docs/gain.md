@@ -1,0 +1,39 @@
+# Roll up savings across local ledgers
+
+On each participating installation, export its local ledger summary as UTF-8 JSON. Use the
+same scope label and duration on every installation. Copy the snapshots to a trusted local
+directory, then roll them up without contacting the installations or any provider:
+
+```sh
+# On installation A (and on B, using host-b.json):
+tokenfold gain --json --scope project --since 30d > host-a.json
+
+# On the rollup machine:
+tokenfold gain --merge host-a.json host-b.json --scope project --since 30d --json
+```
+
+Use `--csv` instead of `--json` for CSV, or omit both for a short text summary. If an
+installation uses a nondefault ledger, pass its configuration to the **export** command.
+The merge command reads only the files you name. It does not read or update the local ledger
+or resolve configuration. The rollup omits per-request rows, so it cannot be merged again;
+re-run with the original snapshots instead.
+
+- Supply 2–16 nonempty, unedited JSON snapshots from **distinct** ledgers, each with all its
+  request rows (`recent_requests`). The combined limit is 64 MiB and 100,000 rows. Raw ledger
+  JSONL and CSV are not snapshot inputs.
+- The source durations must agree (`30d` and `720h` are equivalent). The report uses the
+  rollup machine's clock and `--since` (default `30d`), which may be shorter but not longer
+  than the source duration. Synchronize clocks before exporting: any row dated after the
+  rollup time is rejected. Export at roughly the same time: snapshots don't record the
+  export time or prove collection coverage, and the report cannot recover rows omitted by
+  retention, earlier export times, or disabled analytics. `project` and `user` are labels,
+  not attribution filters. Choose which ledgers belong in the rollup yourself.
+- An overlapping request ID anywhere in the inputs fails the rollup, even outside the
+  requested window. Reused proxy correlation IDs or an ID collision can also cause this
+  refusal. Don't re-key requests to bypass it. Use only independent trusted snapshots; the
+  command cannot identify the same underlying request recorded under different IDs or verify
+  how a snapshot was produced.
+- Keep source snapshots private. They contain ledger metadata such as times, request IDs,
+  and project or model labels. They do not contain the original prompts or responses. Only
+  the combined counts are printed; savings follow the ledger's token accounting and may
+  include estimates, not verified billing savings.

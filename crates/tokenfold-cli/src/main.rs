@@ -9,6 +9,7 @@ mod mcp;
 mod output_savings_cmd;
 mod proxy_discovery;
 mod render;
+mod retrieval_maintenance;
 mod rtk;
 mod select_cmd;
 mod simulate_cmd;
@@ -258,10 +259,12 @@ enum Command {
         action: HookAction,
     },
     /// Restore an original payload stored by `--store-originals` or recoverable lossy pruning.
+    #[command(subcommand_negates_reqs = true, args_conflicts_with_subcommands = true)]
     Retrieve {
         /// A raw SHA-256 hash, legacy `[tokenfold:retrieve ...]` marker, serialized JSON
         /// `$tf_ref` marker, a `CompressionReport` path, or `gc` to collect the local store.
-        reference: String,
+        #[arg(required = true)]
+        reference: Option<String>,
         /// Namespace to look the hash up under; defaults to the resolved `[retrieval]`
         /// namespace, or the marker's embedded namespace when present.
         #[arg(long = "retrieval-namespace")]
@@ -273,6 +276,8 @@ enum Command {
         query: Option<String>,
         #[arg(short, long)]
         output: Option<PathBuf>,
+        #[command(subcommand)]
+        maintenance: Option<retrieval_maintenance::Operation>,
     },
     /// Inspect effective host settings without starting a service.
     Config {
@@ -301,7 +306,7 @@ enum Command {
         #[arg(long)]
         ledger: Option<PathBuf>,
     },
-    /// Realized token/cost savings summary from the local ledger.
+    /// Realized token savings from the local ledger or an offline snapshot rollup.
     #[command(hide = true)]
     Gain {
         #[arg(long)]
@@ -311,6 +316,9 @@ enum Command {
         since: Option<String>,
         #[arg(long)]
         csv: bool,
+        /// Roll up two or more JSON gain snapshots without reading the local ledger.
+        #[arg(long, value_name = "FILE", num_args = 2..)]
+        merge: Vec<PathBuf>,
     },
     /// Host-session command-wrapping coverage from the local ledger.
     #[command(hide = true)]
@@ -583,14 +591,18 @@ fn main() {
             retrieval_store,
             query,
             output,
-        } => cmd_retrieve(
-            &global,
-            reference,
-            retrieval_namespace,
-            retrieval_store,
-            query,
-            output,
-        ),
+            maintenance,
+        } => match maintenance {
+            Some(operation) => retrieval_maintenance::run(&global, operation),
+            None => cmd_retrieve(
+                &global,
+                reference.expect("retrieve requires an original or a maintenance command"),
+                retrieval_namespace,
+                retrieval_store,
+                query,
+                output,
+            ),
+        },
         Command::Config {
             action: ConfigAction::Show(args),
         } => config::show::run(&global, args),
@@ -612,7 +624,12 @@ fn main() {
             window,
             ledger,
         } => cmd_stats(&global, report_globs, csv, scope, window, ledger),
-        Command::Gain { scope, since, csv } => cmd_gain(&global, scope, since, csv),
+        Command::Gain {
+            scope,
+            since,
+            csv,
+            merge,
+        } => cmd_gain(&global, scope, since, csv, &merge),
         Command::Session { recent } => cmd_session(&global, recent),
         Command::Filters { action } => cmd_filters(&global, action),
         Command::OutputSavings {
@@ -2644,7 +2661,18 @@ fn cmd_gain(
     scope: Option<String>,
     since: Option<String>,
     csv: bool,
+    merge: &[PathBuf],
 ) -> Result<i32, TokenFoldError> {
+    if !merge.is_empty() {
+        let summary = tokenfold_core::stats::merge_gain_snapshots(
+            merge,
+            scope.as_deref().unwrap_or("project"),
+            since.as_deref().unwrap_or("30d"),
+            tokenfold_core::stats::now_unix(),
+        )?;
+        stats_cmd::print_summary(&summary, global.json, csv)?;
+        return Ok(0);
+    }
     let overrides = overrides_for(global, None, None, None, false, None);
     let resolved = config::resolve(&overrides, global.config.as_deref())?;
 

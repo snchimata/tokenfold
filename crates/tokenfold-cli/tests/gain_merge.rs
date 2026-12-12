@@ -1,0 +1,278 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use serde_json::{Value, json};
+use tokenfold_core::stats::{format_unix_timestamp, now_unix};
+
+struct Sandbox(PathBuf);
+
+impl Sandbox {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "tokenfold-gain-{}-{}-{}",
+            std::process::id(),
+            now_unix(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn write(&self, name: &str, contents: impl AsRef<[u8]>) -> PathBuf {
+        let file = self.0.join(name);
+        fs::write(&file, contents).unwrap();
+        file
+    }
+
+    fn snapshot(&self, name: &str, scope: &str, window: &str, records: &[Value]) -> PathBuf {
+        let ledger = format!("{name}.db");
+        let ledger = self.write(
+            &ledger,
+            records
+                .iter()
+                .map(|row| format!("{row}\n"))
+                .collect::<String>(),
+        );
+        let ledger = ledger.to_string_lossy().replace('\\', "/");
+        let config = self.write(
+            &format!("{name}.toml"),
+            format!("[analytics]\nenabled = true\nledger_db = {ledger:?}\n"),
+        );
+        let output = cli()
+            .arg("--config")
+            .arg(config)
+            .args(["--json", "gain", "--scope", scope, "--since", window])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        assert_eq!(read_json(&output)["requests"], records.len());
+        self.write(name, output.stdout)
+    }
+
+    fn merge(&self, left: &Path, right: &Path, extra: &[&str]) -> Output {
+        // A merge must not resolve config or implicitly append a third, local ledger.
+        cli()
+            .arg("--config")
+            .arg(self.0.join("missing.toml"))
+            .args(["gain", "--merge"])
+            .arg(left)
+            .arg(right)
+            .args(extra)
+            .output()
+            .unwrap()
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn cli() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_tokenfold"))
+}
+
+fn read_json(output: &Output) -> Value {
+    assert!(output.status.success(), "{:?}", output);
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn row(id: &str, age: u64, raw: usize, compressed: usize, bypass: bool) -> Value {
+    json!({
+        "request_id": id,
+        "timestamp": format_unix_timestamp(now_unix() - age),
+        "surface": "wrap",
+        "format": "plain_text",
+        "preset": "balanced",
+        "status": "compressed",
+        "original_tokens": raw,
+        "compressed_tokens": compressed,
+        "saved_tokens": raw - compressed,
+        "savings_pct": (raw - compressed) as f64 / raw as f64 * 100.0,
+        "bypass_reason": if bypass { Some("test-private-bypass") } else { None },
+        "project_hash": "test-private-project",
+        "projected_saved_tokens": 9999,
+    })
+}
+
+#[test]
+fn merge_separate_gain_exports_recomputes_windowed_totals_and_omits_rows() {
+    let dir = Sandbox::new();
+    let left = dir.snapshot(
+        "a.json",
+        "user",
+        "30d",
+        &[row("private-a", 30, 200, 100, false)],
+    );
+    let right = dir.snapshot(
+        "b.json",
+        "user",
+        "720h",
+        &[
+            row("private-b", 31, 200, 200, true),
+            row("private-old", 3 * 86_400, 300, 150, false),
+        ],
+    );
+    let output = dir.merge(
+        &left,
+        &right,
+        &["--json", "--scope", "user", "--since", "24h"],
+    );
+    let summary = read_json(&output);
+    assert_eq!(summary["scope"], "user");
+    assert_eq!(summary["window"], "24h");
+    assert_eq!(summary["requests"], 2);
+    assert_eq!(summary["raw_tokens"], 400);
+    assert_eq!(summary["compressed_tokens"], 300);
+    assert_eq!(summary["saved_tokens"], 100);
+    assert_eq!(summary["savings_pct"], 25.0);
+    assert_eq!(summary["coverage_pct"], 50.0);
+    assert_eq!(summary["estimated_lost_tokens"], 100);
+    assert_eq!(summary["recent_requests"], json!([]));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("private-"));
+
+    let csv = dir.merge(
+        &left,
+        &right,
+        &["--csv", "--scope", "user", "--since", "24h"],
+    );
+    assert!(csv.status.success(), "{csv:?}");
+    let csv = String::from_utf8(csv.stdout).unwrap();
+    assert!(csv.contains("1.0,user,24h,,2,"));
+    assert!(!csv.contains("private-"));
+
+    let merged = dir.write("merged.json", output.stdout);
+    let output = dir.merge(
+        &merged,
+        &left,
+        &["--json", "--scope", "user", "--since", "24h"],
+    );
+    assert!(!output.status.success(), "{output:?}");
+}
+
+#[test]
+fn merge_fails_closed_on_overlap_even_outside_requested_window() {
+    let dir = Sandbox::new();
+    let repeated = row("private-duplicate-id", 2 * 86_400, 200, 100, false);
+    let left = dir.snapshot(
+        "first.json",
+        "project",
+        "30d",
+        &[repeated.clone(), row("unique", 50, 40, 28, false)],
+    );
+    let right = dir.snapshot("overlap.json", "project", "30d", &[repeated]);
+    for files in [(&left, &left), (&left, &right)] {
+        let output = dir.merge(files.0, files.1, &["--json", "--since", "24h"]);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("duplicate request id"), "{stderr}");
+        assert!(!stderr.contains("private-duplicate-id"));
+    }
+}
+
+#[test]
+fn merge_rejects_incompatible_and_unreconciled_snapshots_without_leaking_rows() {
+    let dir = Sandbox::new();
+    let left = dir.snapshot(
+        "first.json",
+        "project",
+        "30d",
+        &[row("base", 50, 108, 91, false)],
+    );
+    let other_scope = dir.snapshot(
+        "scope.json",
+        "user",
+        "30d",
+        &[row("other", 50, 10, 5, false)],
+    );
+    let other_window = dir.snapshot(
+        "window.json",
+        "project",
+        "24h",
+        &[row("other", 50, 10, 5, false)],
+    );
+    for right in [&other_scope, &other_window] {
+        let failure = dir.merge(&left, right, &["--since", "12h"]);
+        assert!(!failure.status.success(), "{failure:?}");
+        assert!(failure.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&failure.stderr).contains("incompatible"));
+    }
+    let right = dir.snapshot(
+        "second.json",
+        "project",
+        "30d",
+        &[row("second", 60, 70, 51, false)],
+    );
+    let mut json: Value = serde_json::from_slice(&fs::read(&right).unwrap()).unwrap();
+    json["raw_tokens"] = 7000.into();
+    let wrong_total = dir.write("bad-total.json", json.to_string());
+    let output = dir.merge(&left, &wrong_total, &["--json"]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not reconcile"));
+    json["raw_tokens"] = 70.into();
+    json["recent_requests"][0]["timestamp"] = "test-private-invalid-timestamp".into();
+    let wrong_time = dir.write("bad-time.json", json.to_string());
+    let output = dir.merge(&left, &wrong_time, &["--json"]);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("invalid row metadata"), "{stderr}");
+    assert!(!stderr.contains("test-private"));
+}
+
+#[test]
+fn merge_rejects_rows_ahead_of_the_rollup_clock() {
+    let dir = Sandbox::new();
+    let left = dir.snapshot(
+        "local.json",
+        "project",
+        "30d",
+        &[row("local", 30, 10, 5, false)],
+    );
+    let timestamp = format_unix_timestamp(now_unix() + 86_400);
+    let mut future = row("private-future-row", 30, 10, 5, false);
+    future["timestamp"] = json!(timestamp);
+    // Legacy gain still includes this row; only offline merge refuses it.
+    let right = dir.snapshot("future.json", "project", "30d", &[future]);
+    let output = dir.merge(&left, &right, &["--json"]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("future row timestamp"), "{stderr}");
+    assert!(!stderr.contains(&timestamp));
+    assert!(!stderr.contains("private-future-row"));
+}
+
+#[test]
+fn merge_rejects_oversized_file_lists_and_overflowing_totals() {
+    let dir = Sandbox::new();
+    let left = dir.snapshot(
+        "large.json",
+        "project",
+        "30d",
+        &[row("large", 30, usize::MAX, usize::MAX, false)],
+    );
+    let right = dir.snapshot(
+        "other.json",
+        "project",
+        "30d",
+        &[row("other", 35, 10, 5, false)],
+    );
+    let output = dir.merge(&left, &right, &["--json"]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("token total overflow"));
+
+    let output = cli()
+        .args(["gain", "--merge"])
+        .args(std::iter::repeat_n(&left, 17))
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requires 2 to 16"));
+}

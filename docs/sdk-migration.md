@@ -58,6 +58,40 @@ When projection is unavailable (for example, when the deadline expires),
 billing. When `TOKENFOLD_SDK_OFF=1`, the report describes passthrough and has
 no savings projection.
 
+The simulation adds two metadata-only fields. `waste` reports positive,
+exactly attributable savings in supported categories, with the responsible
+transform ID and `tokens_saved`. For standalone inputs these are adopted
+pipeline stages, not independently tested savings. Provider requests use
+the whole-request delta only when every adopted edit has the same plain
+JSON whitespace proof. Redaction, rolled-back candidates, and estimated
+counts are not attributed. An empty map means no supported positive
+indicator was found; `null` means attribution was unavailable. This is not
+an inventory of all waste or a recommendation to enable a transform.
+
+| Waste indicator | Transform |
+| --- | --- |
+| `json_whitespace` | `json_minify` |
+| `repeated_json_fields` | `json_field_fold` |
+| `sparse_scalar_arrays` (repeated scalar values encoded in groups) | `scalar_array_fold` |
+| `repeated_search_paths` | `search_fold` |
+| `repeated_path_prefixes` | `path_fold` |
+| `repeated_lines` | `line_runs` |
+| `repeated_stanzas` | `stanza_runs` |
+| `repeated_log_fields` | `log_field_fold` |
+
+`blocks` counts original input, not the compressed candidate. Standalone
+input appears as `input`. Provider blocks group disjoint wire spans into
+`system`, `user`, `assistant`, `tool_results`, `tool_definitions`, `reasoning`,
+`media`, or `other`. Chat and Responses items are counted as serialized
+items; Anthropic and Gemini content arrays are broken into parts when
+present. Each row includes `tokens` and the local counter's `exact` flag.
+These are isolated encodings: omitted framing and cross-block token merges
+mean the rows **do not sum to the request count**. There is no payload, tool
+name, or message path in these summaries. Unproven shapes, exhausted
+deadlines, and inputs exceeding the diagnostic limits (128 KiB or 128
+counted provider spans) return `blocks: null` without changing the primary
+simulation result. These diagnostics are currently simulation-only.
+
 ### Prepare explicit Gemini requests
 
 Pass `protocol="gemini_generate"` to Python `prepare_request` or Node

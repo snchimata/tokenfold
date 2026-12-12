@@ -42,7 +42,7 @@ pub fn simulate_request(
     client: &SdkClient,
     wire: &str,
 ) -> Result<tokenfold_core::report::SimulationReport, tokenfold_core::TokenFoldError> {
-    client.simulate(wire, Some(crate::observation::prepare_sdk_request))
+    client.simulate(wire, Some(crate::observation::prepare_sdk_simulation))
 }
 
 pub fn prepare_request_json(wire: &str) -> serde_json::Result<String> {

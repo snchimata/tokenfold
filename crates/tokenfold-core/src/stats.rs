@@ -20,6 +20,7 @@
 //! codebase is already always `None`), and `untrusted_filter_count` (no count of skipped
 //! untrusted filter packs is threaded through to the ledger yet).
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -361,6 +362,137 @@ pub fn aggregate(records: &[LedgerRecord]) -> StatsSummary {
         latency: LatencyStats::default(),
         recent_requests,
     }
+}
+
+/// Rolls up trusted, complete `gain --json` exports (not the host's ledger or a prior rollup).
+/// The durations are comparable framing, not an attestation of collection dates or completeness.
+pub fn merge_gain_snapshots(
+    paths: &[PathBuf],
+    scope: &str,
+    window: &str,
+    now: u64,
+) -> Result<StatsSummary, TokenFoldError> {
+    const MAX_FILES: usize = 16;
+    const MAX_ROWS: usize = 100_000;
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+    if !(2..=MAX_FILES).contains(&paths.len()) {
+        return Err(TokenFoldError::InvalidInput(format!(
+            "gain --merge requires 2 to {MAX_FILES} snapshot files"
+        )));
+    }
+    if !matches!(scope, "project" | "user") {
+        return Err(TokenFoldError::InvalidInput(
+            "gain --merge scope must be project or user".into(),
+        ));
+    }
+    let window_secs = parse_duration_secs(window)?;
+    let mut source_window_secs = None;
+    let mut budget = MAX_BYTES;
+    let mut imported = Vec::new();
+    let mut ids = HashSet::new();
+    let mut totals = [0usize; 6];
+    for (index, path) in paths.iter().enumerate() {
+        // Report positions, never paths, input field values, or JSON parser excerpts.
+        let invalid = |reason| {
+            TokenFoldError::InvalidInput(format!("gain snapshot #{}: {reason}", index + 1))
+        };
+        let metadata = fs::metadata(path).map_err(|_| invalid("cannot open file"))?;
+        if !metadata.is_file() {
+            return Err(invalid("expected a regular file"));
+        }
+        if metadata.len() > budget {
+            return Err(invalid("combined snapshot size exceeds 64 MiB"));
+        }
+        let mut bytes = Vec::new();
+        File::open(path)
+            .and_then(|file| file.take(budget + 1).read_to_end(&mut bytes))
+            .map_err(|_| invalid("cannot read file"))?;
+        if bytes.len() as u64 > budget {
+            return Err(invalid("combined snapshot size exceeds 64 MiB"));
+        }
+        budget -= bytes.len() as u64;
+
+        let mut snapshot: StatsSummary =
+            serde_json::from_slice(&bytes).map_err(|_| invalid("invalid StatsSummary JSON"))?;
+        let source = parse_duration_secs(&snapshot.window)
+            .map_err(|_| invalid("incompatible snapshot window"))?;
+        if snapshot.schema_version != SCHEMA_VERSION
+            || snapshot.scope != scope
+            || snapshot.project.is_some()
+            || source < window_secs
+            || *source_window_secs.get_or_insert(source) != source
+        {
+            return Err(invalid("incompatible schema, scope or window"));
+        }
+        let rows = std::mem::take(&mut snapshot.recent_requests);
+        if rows.is_empty() || snapshot.requests != rows.len() {
+            return Err(invalid(
+                "expected a nonempty snapshot with all request rows",
+            ));
+        }
+        if rows.len() > MAX_ROWS - imported.len() {
+            return Err(invalid("combined snapshot rows exceed 100000"));
+        }
+        for row in &rows {
+            let timestamp = &row.timestamp;
+            if row.request_id.trim().is_empty()
+                || !matches!(row.surface.as_str(), "cli" | "wrap" | "proxy" | "mcp")
+                || row.saved_tokens != row.original_tokens.saturating_sub(row.compressed_tokens)
+                || timestamp.len() != 20
+                || timestamp.as_bytes()[4] != b'-'
+            {
+                return Err(invalid("invalid row metadata or token counts"));
+            }
+            let seconds = parse_timestamp_to_unix(timestamp)
+                .filter(|&seconds| format_unix_timestamp(seconds) == *timestamp)
+                .ok_or_else(|| invalid("invalid row metadata: timestamp"))?;
+            if seconds > now {
+                return Err(invalid(
+                    "future row timestamp; check the source and rollup clocks",
+                ));
+            }
+            if !ids.insert(row.request_id.clone()) {
+                return Err(invalid("duplicate request id"));
+            }
+            // Bound every sum used by the existing aggregator, including intermediate subsets.
+            let usage = row.provider_usage.unwrap_or_default();
+            for (total, next) in totals.iter_mut().zip([
+                row.original_tokens,
+                row.compressed_tokens,
+                row.saved_tokens,
+                usage.cache_read_tokens.unwrap_or_default(),
+                usage.cache_write_tokens.unwrap_or_default(),
+                usage.cache_write_1h_tokens.unwrap_or_default(),
+            ]) {
+                *total = total
+                    .checked_add(next)
+                    .ok_or_else(|| invalid("token total overflow"))?;
+            }
+        }
+
+        let mut expected = aggregate(&rows);
+        expected.recent_requests.clear();
+        expected.scope.clone_from(&snapshot.scope);
+        expected.window.clone_from(&snapshot.window);
+        // The normal JSON decoder need not round-trip every f64 division exactly.
+        if (snapshot.savings_pct - expected.savings_pct).abs() <= 1e-12 {
+            expected.savings_pct = snapshot.savings_pct;
+        }
+        if (snapshot.coverage_pct - expected.coverage_pct).abs() <= 1e-12 {
+            expected.coverage_pct = snapshot.coverage_pct;
+        }
+        if expected != snapshot {
+            return Err(invalid("summary does not reconcile with request rows"));
+        }
+        imported.extend(rows);
+    }
+
+    let mut summary = aggregate(&filter_since(&imported, now, window_secs));
+    summary.scope = scope.into();
+    summary.window = window.into();
+    summary.recent_requests.clear();
+    Ok(summary)
 }
 
 /// Parses a duration shorthand like `"30d"`, `"24h"`, `"90m"`, `"120s"`, or a bare integer

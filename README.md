@@ -548,6 +548,8 @@ The ledger reserves adjacent `.lock` and `.gc.tmp` paths for coordination and
 staging. Don't reuse them for other files. On Unix, new and compacted ledgers
 use owner-only mode bits; run the processes that share a ledger under the same account.
 
+For an offline total across separate ledgers, [merge JSON `gain` snapshots](docs/gain.md).
+
 To prepare a provider-shaped body in-process, name its protocol explicitly. This
 changes only eligible tool text and does not send the result:
 

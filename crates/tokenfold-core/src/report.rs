@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 use crate::{Fidelity, status::Status};
 
@@ -71,7 +72,26 @@ pub struct SimulationReport {
     pub tokens_after: Option<u64>,
     pub would_save: Option<u64>,
     pub exact: bool,
+    /// Exactly attributed savings in the supported categories, or null when unavailable.
+    pub waste: Option<SimulationWaste>,
+    /// Isolated source-block counts, not a partition of the whole-request token count.
+    pub blocks: Option<SimulationBlocks>,
     pub receipt: CompressionReport,
+}
+
+pub type SimulationWaste = BTreeMap<&'static str, WasteIndicator>;
+pub type SimulationBlocks = BTreeMap<&'static str, SimulationBlock>;
+
+#[derive(Debug, Serialize)]
+pub struct WasteIndicator {
+    pub transform: &'static str,
+    pub tokens_saved: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SimulationBlock {
+    pub tokens: u64,
+    pub exact: bool,
 }
 
 impl CompressionReport {

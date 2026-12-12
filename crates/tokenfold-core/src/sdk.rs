@@ -23,6 +23,7 @@ use crate::{
 mod client;
 mod handoff;
 mod restore;
+mod simulation;
 mod stepped;
 mod wrapper;
 pub use client::{SdkCancellation, SdkClient};
@@ -459,6 +460,8 @@ struct Draft {
     text: String,
     candidate: Option<String>,
     projected_after: Option<usize>,
+    waste: Option<crate::report::SimulationWaste>,
+    blocks: Option<crate::report::SimulationBlocks>,
     kind: String,
     format: InputFormat,
     mode: SupportMode,
@@ -568,6 +571,16 @@ fn prepare(
     stepped: bool,
     client: Option<&SdkClient>,
     start: Instant,
+) -> Result<Draft, ErrorData> {
+    prepare_with_diagnostics(call, stepped, client, start, false)
+}
+
+fn prepare_with_diagnostics(
+    call: PrepareCall,
+    stepped: bool,
+    client: Option<&SdkClient>,
+    start: Instant,
+    simulation: bool,
 ) -> Result<Draft, ErrorData> {
     let PrepareCall {
         input,
@@ -735,6 +748,8 @@ fn prepare(
             return Ok(Draft {
                 candidate: None,
                 projected_after: None,
+                waste: None,
+                blocks: None,
                 text,
                 kind,
                 format,
@@ -748,6 +763,7 @@ fn prepare(
     }
     let mut originals = Vec::new();
     let mut projected_after = None;
+    let mut waste = None;
     let (rendered, report) = if mode == SupportMode::Passthrough || skip.is_some() {
         let estimator = crate::token_estimator::for_model(policy.sdk_model);
         let bytes = text.as_bytes();
@@ -762,6 +778,9 @@ fn prepare(
         let reason = skip.unwrap_or(if off { "env_off" } else { "passthrough" });
         let tokens = estimator.count_bytes(bytes);
         projected_after = (mode == SupportMode::Observe && reason != "deadline").then_some(tokens);
+        if simulation && projected_after.is_some() && info.is_exact {
+            waste = Some(Default::default());
+        }
         (
             None,
             baseline_receipt(format, &policy, tokens, info, mode, Some(reason), None),
@@ -814,6 +833,9 @@ fn prepare(
                 .map_or("observed", |bypass| bypass.reason.as_str());
             let projected = (reason != "deadline").then_some(report.saved_tokens);
             projected_after = projected.map(|_| report.compressed_tokens);
+            if simulation && projected.is_some() && report.estimator.is_exact {
+                waste = Some(simulation::stage_waste(&report));
+            }
             let candidate = if stepped && projected.is_some() && output.bytes != text.as_bytes() {
                 Some(String::from_utf8(output.bytes).map_err(|_| ErrorData::new(Code::Internal))?)
             } else {
@@ -857,6 +879,8 @@ fn prepare(
     Ok(Draft {
         candidate: rendered.filter(|value| value != &text),
         projected_after,
+        waste,
+        blocks: None,
         text,
         kind,
         format,
@@ -1049,6 +1073,8 @@ fn finish_until(
             text,
             candidate: None,
             projected_after: None,
+            waste: None,
+            blocks: None,
             kind,
             format,
             mode,
@@ -1116,6 +1142,7 @@ pub struct ProviderPreparation {
     pub protected_rows_preserved: bool,
     pub invalid_tool_json: bool,
     pub quality: Option<crate::report::QualityReport>,
+    pub simulation_blocks: Option<crate::report::SimulationBlocks>,
 }
 
 #[doc(hidden)]
@@ -1262,6 +1289,16 @@ struct ProviderCall {
 }
 
 fn plan_provider_call(
+    call: ProviderCall,
+    stepped: bool,
+    adapter: ProviderAdapter,
+    client: Option<&SdkClient>,
+    start: Instant,
+) -> Result<Draft, ErrorData> {
+    plan_provider_call_with_diagnostics(call, stepped, adapter, client, start, false)
+}
+
+fn plan_provider_call_with_diagnostics(
     ProviderCall {
         protocol,
         request,
@@ -1276,6 +1313,7 @@ fn plan_provider_call(
     adapter: ProviderAdapter,
     client: Option<&SdkClient>,
     start: Instant,
+    simulation: bool,
 ) -> Result<Draft, ErrorData> {
     if opaque_tool_slots.is_some()
         && (opaque_chat_part.is_some()
@@ -1368,6 +1406,11 @@ fn plan_provider_call(
             .map(|(_, after)| *after)
             .or(preparation.original_tokens)
     });
+    let waste = if simulation && preparation.estimator.is_exact {
+        projected.and_then(|saved| simulation::provider_waste(saved, &preparation.units))
+    } else {
+        None
+    };
     let mut report = baseline_receipt(
         preparation.format,
         &policy,
@@ -1426,6 +1469,8 @@ fn plan_provider_call(
     Ok(Draft {
         candidate: rendered.filter(|value| value != &request),
         projected_after,
+        waste,
+        blocks: preparation.simulation_blocks,
         // The binding returns the original host object, not the classification shape.
         text: if shape_only { String::new() } else { request },
         kind: "json_messages".into(),

@@ -897,7 +897,7 @@ impl RetrievalStore {
                 "retrieval lease holder must not be empty".into(),
             ));
         }
-        let lease = Lease {
+        let lease = || Lease {
             holder: holder.to_string(),
             retain_until_unix: now_unix().saturating_add(retain_for_seconds),
         };
@@ -909,7 +909,7 @@ impl RetrievalStore {
                     .get_mut(&(namespace.to_string(), hash.to_string()))
                     .filter(|entry| entry.meta.expired_removed_at.is_none())
                     .ok_or_else(|| missing_lease_target(hash, namespace))?;
-                merge_lease(&mut entry.meta, lease);
+                merge_lease(&mut entry.meta, lease());
                 Ok(entry
                     .meta
                     .leases
@@ -920,21 +920,20 @@ impl RetrievalStore {
             }
             RetrievalStore::Filesystem { root } => {
                 let _lock = lock_store(root)?;
+                if !exact_namespace_entry(root, namespace)? {
+                    return Err(missing_lease_target(hash, namespace));
+                }
                 let meta_path = root.join(namespace).join(format!("{hash}.meta.json"));
-                let Ok(raw) = std::fs::read(&meta_path) else {
+                let Some(mut meta) = read_lease_metadata(&meta_path)? else {
                     return Err(missing_lease_target(hash, namespace));
                 };
-                let mut meta: EntryMeta = serde_json::from_slice(&raw).map_err(|e| {
-                    TokenFoldError::InternalError(format!(
-                        "failed to decode retrieval metadata for lease: {e}"
-                    ))
-                })?;
                 if meta.expired_removed_at.is_some()
-                    || !root.join(namespace).join(format!("{hash}.bin")).is_file()
+                    || !std::fs::symlink_metadata(root.join(namespace).join(format!("{hash}.bin")))
+                        .is_ok_and(|metadata| metadata.is_file())
                 {
                     return Err(missing_lease_target(hash, namespace));
                 }
-                let effective = merge_lease(&mut meta, lease);
+                let effective = merge_lease(&mut meta, lease());
                 write_metadata_atomically(&meta_path, &meta)?;
                 Ok(effective)
             }
@@ -969,11 +968,11 @@ impl RetrievalStore {
             }
             RetrievalStore::Filesystem { root } => {
                 let _lock = lock_store(root)?;
-                let meta_path = root.join(namespace).join(format!("{hash}.meta.json"));
-                let Ok(raw) = std::fs::read(&meta_path) else {
+                if !exact_namespace_entry(root, namespace)? {
                     return Ok(false);
-                };
-                let Ok(mut meta) = serde_json::from_slice::<EntryMeta>(&raw) else {
+                }
+                let meta_path = root.join(namespace).join(format!("{hash}.meta.json"));
+                let Some(mut meta) = read_lease_metadata(&meta_path)? else {
                     return Ok(false);
                 };
                 let before = meta.leases.len();
@@ -1499,11 +1498,17 @@ fn store_filesystem_entry(
 }
 
 fn has_exact_namespace_entry(root: &Path, namespace: &str) -> bool {
-    std::fs::read_dir(root).is_ok_and(|entries| {
-        entries.filter_map(Result::ok).any(|entry| {
-            entry.file_name() == namespace && entry.file_type().is_ok_and(|kind| kind.is_dir())
-        })
-    })
+    exact_namespace_entry(root, namespace).unwrap_or(false)
+}
+
+fn exact_namespace_entry(root: &Path, namespace: &str) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        if entry.file_name() == namespace {
+            return Ok(entry.file_type()?.is_dir());
+        }
+    }
+    Ok(false)
 }
 
 fn expiry_record_is_live(removed_at: u64, now: u64) -> bool {
@@ -1618,6 +1623,23 @@ fn missing_lease_target(hash: &str, namespace: &str) -> TokenFoldError {
     TokenFoldError::InvalidInput(format!(
         "cannot lease hash {hash} in namespace {namespace:?}: no such stored entry"
     ))
+}
+
+fn read_lease_metadata(path: &Path) -> Result<Option<EntryMeta>, TokenFoldError> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(TokenFoldError::ConfigError(
+                "retrieval lease metadata must be a regular file".into(),
+            ));
+        }
+        Ok(_) => {}
+    }
+    let raw = std::fs::read(path)?;
+    serde_json::from_slice(&raw).map(Some).map_err(|_| {
+        TokenFoldError::InternalError("could not decode retrieval lease metadata".into())
+    })
 }
 
 /// Rewrites a `*.meta.json` in place using the same stage-and-publish path as a store, so a lease

@@ -349,15 +349,25 @@ impl SdkClient {
             let mut call: super::ProviderCall =
                 self.decode(wire, CallKind::Provider).map_err(safe_error)?;
             call.options.mode = SupportMode::Observe;
-            super::plan_provider_call(call, false, adapter, Some(self), start)
+            super::plan_provider_call_with_diagnostics(
+                call,
+                false,
+                adapter,
+                Some(self),
+                start,
+                true,
+            )
         } else {
             let mut call: super::PrepareCall =
                 self.decode(wire, CallKind::Prepare).map_err(safe_error)?;
             call.options.mode = SupportMode::Observe;
-            prepare(call, false, Some(self), start)
+            super::prepare_with_diagnostics(call, false, Some(self), start, true)
         }
         .map_err(safe_error)?;
+        let mut draft = draft;
         let projected = draft.projected_after.map(|count| count as u64);
+        let waste = draft.waste.take();
+        let blocks = draft.blocks.take();
         let decision = super::finish(draft).map_err(safe_error)?;
         let tokens_after = if decision.mode == SupportMode::Passthrough {
             decision.tokens_before
@@ -373,6 +383,20 @@ impl SdkClient {
             tokens_after,
             would_save: decision.would_save,
             exact: decision.exact && tokens_after.is_some(),
+            waste,
+            blocks: if adapter.is_some() {
+                blocks
+            } else {
+                decision.tokens_before.map(|tokens| {
+                    std::collections::BTreeMap::from([(
+                        "input",
+                        crate::report::SimulationBlock {
+                            tokens,
+                            exact: decision.exact,
+                        },
+                    )])
+                })
+            },
             receipt: decision.receipt,
         })
     }
