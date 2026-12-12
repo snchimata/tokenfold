@@ -26,6 +26,43 @@ Existing file-specific settings (such as `TOKENFOLD_RETRIEVAL_STORE_PATH`,
 `TOKENFOLD_ANALYTICS_LEDGER_DB`, and filter path overrides) still take precedence
 over the default paths under these roots.
 
+## Claude Code Bash output hook
+
+To opt in on Claude Code 2.1.139 or later, merge this entry into your project's
+`.claude/settings.local.json`. Replace the example path with the absolute path
+to the native `tokenfold` executable (`tokenfold.exe` on Windows), not a shell
+wrapper. Setup is manual: `tokenfold init --agent claude-code` currently
+installs only the MCP entry. Remove this hook entry to turn it off.
+
+```json
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/tokenfold",
+            "args": ["hook", "claude-posttool"],
+            "timeout": 2
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The [PostToolUse hook](https://code.claude.com/docs/en/hooks#posttooluse-decision-control)
+folds only supported Bash text stdout when it can recover the original bytes
+exactly. It leaves stderr and the other result fields alone. Unsupported,
+secret-matching, or oversized events are unchanged; the hook does not log,
+store, or send their contents. It relies on Claude Code to deliver the fresh
+callback, not on replay detection. Input is capped at 256 KiB, with a 250 ms
+cooperative budget for optional work. That budget cannot interrupt blocked
+stdin or stdout; the host's `timeout` limits the hook invocation.
+
 ## MCP stdio clients
 
 Tokenfold serves newline-delimited MCP JSON-RPC on stdio:

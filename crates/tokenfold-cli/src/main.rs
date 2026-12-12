@@ -3,6 +3,7 @@ mod args;
 mod config;
 mod diff;
 mod format;
+mod hook;
 mod launch;
 mod mcp;
 mod proxy_discovery;
@@ -241,6 +242,11 @@ enum Command {
         #[command(subcommand)]
         action: McpAction,
     },
+    /// Process native agent hook events.
+    Hook {
+        #[command(subcommand)]
+        action: HookAction,
+    },
     /// Restore an original payload stored by `--store-originals` or recoverable lossy pruning.
     Retrieve {
         /// A raw SHA-256 hash, legacy `[tokenfold:retrieve ...]` marker, serialized JSON
@@ -366,6 +372,12 @@ enum FeaturesAction {
 enum McpAction {
     /// Start the MCP stdio server: newline-delimited JSON-RPC 2.0, blocking until stdin closes.
     Serve,
+}
+
+#[derive(Subcommand)]
+enum HookAction {
+    /// Fold eligible Bash output from one Claude Code PostToolUse event on stdin.
+    ClaudePosttool,
 }
 
 #[derive(Subcommand)]
@@ -566,6 +578,9 @@ fn main() {
             &overrides_for(&global, None, None, None, false, None),
             global.representation,
         ),
+        Command::Hook {
+            action: HookAction::ClaudePosttool,
+        } => Ok(hook::claude_posttool()),
         Command::Stats {
             report_globs,
             csv,
