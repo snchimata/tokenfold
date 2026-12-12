@@ -84,6 +84,10 @@ function hasJsonHook(prototype: object): boolean {
     ? typeof descriptor.value === 'function'
     : descriptor.get !== undefined);
 }
+// A plain prototype does not erase these internal brands.
+export function hasOpaqueToolBrand(value: object): boolean {
+  return nodeTypes.isDate(value) || nodeTypes.isUint8Array(value);
+}
 /** Reject JSON coercions before serialization; native code owns source limits and policy. */
 export function json(value: unknown, pathErrors = false): string {
   const active = new Set<object>();
@@ -105,7 +109,7 @@ export function json(value: unknown, pathErrors = false): string {
       return;
     }
     if (typeof v !== 'object' || v === null) return invalid(`unsupported ${typeof v}`);
-    if (nodeTypes.isProxy(v)) invalid('unsupported object');
+    if (nodeTypes.isProxy(v) || hasOpaqueToolBrand(v)) invalid('unsupported object');
     if (active.has(v)) invalid('cyclic object');
     const array = Array.isArray(v);
     const proto = Object.getPrototypeOf(v);

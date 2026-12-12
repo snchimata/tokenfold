@@ -442,7 +442,7 @@ test('Node dates and typed byte views stay opaque in verified tool results', asy
 
       const wireCount = wires.length;
       for (const invalid of [
-        ...[proxied, revoked.proxy, proxiedPrototype, new Unsupported(), new UnsupportedArray(),
+        ...[proxied, revoked.proxy, proxiedPrototype, Object.create(Date.prototype), new Unsupported(), new UnsupportedArray(),
           runInNewContext('({ plain: true })'), { nested: buffer }].map(value => body(protocol, value, [bytes], [])),
         { ...request, metadata: date },
       ]) {
@@ -461,6 +461,42 @@ test('Node dates and typed byte views stay opaque in verified tool results', asy
     tf.close();
     rmSync(dataDir, { recursive: true, force: true });
   }
+});
+
+test('Node branded values with plain prototypes are not serialized', async t => {
+  const date = Object.setPrototypeOf(new Date('2042-03-19T04:05:06.000Z'), null);
+  const bytes = Object.setPrototypeOf(new Uint8Array([83, 52, 47]), Object.prototype);
+  const tf = new root.Tokenfold();
+  try {
+    await t.test('standalone refuses the branded values', async () => {
+      for (const value of [date, bytes]) {
+        await assert.rejects(tf.prepare(value), { code: 'not_json' });
+      }
+    });
+    await t.test('linked tool slots retain the originals without counting them', async t => {
+      const protocol = 'openai_chat';
+      const request = opaqueCrossResultBody(protocol, date, [bytes], []);
+      const counted = [];
+      const proto = native()._SdkClient.prototype;
+      const original = proto.prepareRequestJson;
+      const wires = [];
+      t.mock.method(proto, 'prepareRequestJson', function (wire, ...args) {
+        wires.push(JSON.parse(wire));
+        return original.call(this, wire, ...args);
+      });
+      const decision = await tf.prepareRequest(request, {
+        protocol, counter: action => { counted.push(action); return [1, 'exact']; },
+      });
+      assert.equal(decision.reason, 'not_json');
+      assert.equal(decision.changed, false);
+      assert.equal(decision.output, request);
+      assert.equal(request.messages[1].content, date);
+      assert.equal(request.messages[2].content[1].text, bytes);
+      assert.deepEqual(counted, []);
+      assert.deepEqual(wires[0].opaque_tool_slots, [[1, null], [2, 1]]);
+      assert.deepEqual(JSON.parse(wires[0].request), opaqueCrossResultBody(protocol, null, [null], []));
+    });
+  } finally { tf.close(); }
 });
 
 test('opaque scalar tool text is kept without counting or writes', async () => {

@@ -3,7 +3,7 @@ import { addAbortListener } from 'node:events';
 import { types as nodeTypes } from 'node:util';
 import { native, type NativeCancellation, type NativeSdkClient } from './native.js';
 import { InvalidInputError } from './errors.js';
-import { freeze, json, tokenCount, type AccountingScope, type CountBasis, type JsonObject, type JsonValue, type TokenCount } from './types.js';
+import { freeze, hasOpaqueToolBrand, json, tokenCount, type AccountingScope, type CountBasis, type JsonObject, type JsonValue, type TokenCount } from './types.js';
 
 type Mode = 'optimize' | 'observe' | 'passthrough';
 type Fidelity = 'lossless' | 'reversible' | 'lossy';
@@ -253,8 +253,7 @@ function opaqueToolValue(value: unknown): boolean {
   if (typeof value === 'bigint' || (typeof value === 'number' &&
       (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))))) return true;
   // These brands do not use properties, prototypes, or coercion on the opaque leaf.
-  return value !== null && typeof value === 'object' && !nodeTypes.isProxy(value) &&
-    (nodeTypes.isDate(value) || nodeTypes.isUint8Array(value));
+  return value !== null && typeof value === 'object' && !nodeTypes.isProxy(value) && hasOpaqueToolBrand(value);
 }
 const MAX_OPAQUE_SLOTS = 16;
 function opaqueTextPart(parts: unknown, remaining: number, kind = 'text'): { content: object | null; indices: (number | null)[] } | undefined {
