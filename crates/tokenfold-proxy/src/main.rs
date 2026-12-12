@@ -9,6 +9,8 @@ mod receipt_store;
 mod routes;
 mod server;
 mod thinking;
+#[cfg(unix)]
+mod uds;
 mod upstream;
 
 use tokenfold_adapters::observation::ObservationPolicy;
@@ -105,6 +107,11 @@ fn main() {
         ..
     } = resolve_proxy_args(std::env::args_os().collect())
         .unwrap_or_else(|error| invalid_proxy_args(error));
+    #[cfg(not(unix))]
+    if cli.uds.is_some() {
+        eprintln!("error: --uds is not supported on {}", std::env::consts::OS);
+        std::process::exit(2);
+    }
     if cli.healthcheck {
         if probe_health(&cli.bind).is_none() {
             eprintln!("error: local Tokenfold proxy health check failed");
@@ -246,6 +253,13 @@ fn main() {
             "warning: non-loopback routes have no client authentication; require an authenticated gateway and network isolation (including retrieval routes)"
         );
     }
+    #[cfg(unix)]
+    let socket = cli.uds.as_deref().map(|path| {
+        uds::prepare(path).unwrap_or_else(|_| {
+            eprintln!("error: --uds needs an absolute socket path in a safe owner-only proxy run directory");
+            std::process::exit(5);
+        })
+    });
     let workers = cli.worker_count();
     let queue_capacity = cli.effective_queue_capacity();
     let default_forwarding_limits = cli.uses_default_forwarding_limits();
@@ -313,7 +327,7 @@ fn main() {
         env!("CARGO_PKG_VERSION"),
         preset,
         routes.default_fingerprint(),
-        !cli.stateless,
+        !cli.stateless && cli.uds.is_none(),
     );
     let ambient_egress = outbound_proxy.as_ref().is_some_and(|proxy| {
         upstream
@@ -427,10 +441,19 @@ fn main() {
         tokenfold_core::models::prepare_forwarding_estimators();
     }
 
-    let http_server = match tiny_http::Server::http(bind_addr) {
+    let tcp = || tiny_http::Server::http(bind_addr);
+    #[cfg(unix)]
+    let listener = socket.as_deref().map_or_else(tcp, uds::listen);
+    #[cfg(not(unix))]
+    let listener = tcp();
+    let http_server = match listener {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("error: failed to bind {}: {e}", cli.bind);
+            if cli.uds.is_some() {
+                eprintln!("error: failed to bind Unix socket: {e}");
+            } else {
+                eprintln!("error: failed to bind {}: {e}", cli.bind);
+            }
             std::process::exit(6);
         }
     };
@@ -439,14 +462,12 @@ fn main() {
     let grace = Duration::from_secs(cli.shutdown_timeout_secs);
     if let Err(error) = ctrlc::set_handler(move || request_shutdown(&signal, grace)) {
         eprintln!("error: cannot install shutdown handler: {error}");
+        drop(http_server);
         std::process::exit(6);
     }
     // Publish and report the address assigned by the kernel, not the requested port zero.
-    let address = http_server
-        .server_addr()
-        .to_ip()
-        .expect("HTTP server uses a TCP socket");
-    let registration = config.identity.registered.then(|| {
+    let tcp_address = http_server.server_addr().to_ip();
+    let registration = tcp_address.filter(|_| config.identity.registered).map(|address| {
         ProxyRegistration::publish(address, &config.identity).unwrap_or_else(|_| {
             eprintln!("error: could not publish proxy run file; check the data directory or use --stateless");
             std::process::exit(5);
@@ -454,7 +475,7 @@ fn main() {
     });
     if cli.launch_stdio {
         let ready = ProxyRun {
-            bind: address,
+            bind: tcp_address.expect("the launcher protocol requires a TCP socket"),
             identity: config.identity.clone(),
         };
         let mut parent = io::stdout().lock();
@@ -474,6 +495,7 @@ fn main() {
             request_shutdown(&owner, grace);
         });
     }
+    let address = tcp_address.map_or_else(|| "Unix socket".into(), |address| address.to_string());
     eprintln!(
         "tokenfold-proxy listening on {address} -> {}",
         config.routes.default_host()

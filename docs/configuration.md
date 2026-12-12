@@ -710,6 +710,28 @@ ambient HTTP proxies, and does not follow redirects or start a second proxy.
 parser errors still exit `2` and configuration resolution errors still exit `5`.
 An unusable effective probe address counts as a failed probe (`1`).
 
+### Unix-socket proxy
+
+On Unix, `tokenfold-proxy --uds <absolute-path> --upstream <url>` listens only
+on the named Unix socket (mode `0600`). The path must name a file directly in
+the proxy run directory, `<data-dir>/run`. The proxy can create missing private
+directories. It refuses a symlink, an unsafe or unverifiable parent chain, or
+an existing socket/file rather than replacing it or changing directory modes.
+The run directory must belong to the proxy user with mode `0700`; on macOS
+an extended ACL on the path is also grounds for refusal. Use a verified private
+`TOKENFOLD_DATA_DIR` if your existing directory is unsuitable. Use the real
+path, not a symlink alias, and keep it short enough for the OS socket limit.
+
+A client can use `curl --unix-socket <absolute-path> http://localhost/health`.
+Socket clients are local for token checks, but Host, Origin, framing and body
+limits still apply. This mode creates no TCP discovery or reuse record. It is
+not compatible with `--bind`, TCP `--healthcheck`, or launcher-owned proxy
+mode, and Windows reports it as unsupported (exit `2`).
+
+Graceful shutdown removes the socket; after an abrupt stop, confirm that no
+process still owns it before removing it yourself. While the proxy runs, do not
+replace the socket or its directories from another same-user or root process.
+
 ### Proxy metrics
 
 Scrape `GET /metrics` for Prometheus text metrics. Loopback callers need no

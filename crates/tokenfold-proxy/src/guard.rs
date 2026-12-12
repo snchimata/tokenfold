@@ -79,6 +79,7 @@ impl Admission {
         &self,
         headers: &[Header],
         peer: Option<SocketAddr>,
+        unix_listener: bool,
         path: &str,
     ) -> Result<(), (u16, &'static str)> {
         let host = single_header(headers, "Host")
@@ -96,9 +97,13 @@ impl Admission {
             })
             .ok_or((421, "request Host is not allowed"))?;
 
-        // A TCP request is local only if the actual socket peer is loopback, never by headers.
-        let peer = peer.ok_or((401, "TCP peer could not be authenticated"))?;
-        if !peer.ip().to_canonical().is_loopback() {
+        // Only the listener can establish Unix locality; a TCP request still needs its actual peer.
+        let local = match peer {
+            Some(peer) => peer.ip().to_canonical().is_loopback(),
+            None if unix_listener => true,
+            None => return Err((401, "TCP peer could not be authenticated")),
+        };
+        if !local {
             let authenticated = match &self.token {
                 Some(token) => single_header(headers, TOKEN_HEADER)
                     .is_ok_and(|value| value.is_some_and(|value| token.matches(value.as_bytes()))),
@@ -310,21 +315,53 @@ mod tests {
             Header::from_bytes("X-Forwarded-For", "127.0.0.1").unwrap(),
         ];
         assert_eq!(
-            guard.check(&headers, remote, "/v1/models").unwrap_err().0,
+            guard
+                .check(&headers, remote, false, "/v1/models")
+                .unwrap_err()
+                .0,
             401
         );
         headers.push(Header::from_bytes(TOKEN_HEADER, "short").unwrap());
         assert_eq!(
-            guard.check(&headers, remote, "/v1/models").unwrap_err().0,
+            guard
+                .check(&headers, remote, false, "/v1/models")
+                .unwrap_err()
+                .0,
             401
         );
         headers.pop();
         headers.push(Header::from_bytes(TOKEN_HEADER, "unit-test-token").unwrap());
-        assert!(guard.check(&headers, remote, "/v1/models").is_ok());
-        assert_eq!(guard.check(&headers, None, "/livez").unwrap_err().0, 401);
+        assert!(guard.check(&headers, remote, false, "/v1/models").is_ok());
         headers.push(Header::from_bytes(TOKEN_HEADER, "unit-test-token").unwrap());
         assert_eq!(
-            guard.check(&headers, remote, "/v1/models").unwrap_err().0,
+            guard
+                .check(&headers, remote, false, "/v1/models")
+                .unwrap_err()
+                .0,
+            401
+        );
+    }
+
+    #[test]
+    fn peerless_requests_are_local_only_on_the_unix_listener() {
+        let guard = Admission {
+            allowed_hosts: vec![],
+            token: None,
+            codex_key: None,
+            allow_unauthenticated: true,
+        };
+        let headers = [Header::from_bytes("Host", "localhost").unwrap()];
+        assert_eq!(
+            guard.check(&headers, None, false, "/livez").unwrap_err().0,
+            401
+        );
+        assert!(guard.check(&headers, None, true, "/livez").is_ok());
+        let remote = Some("192.0.2.1:3100".parse().unwrap());
+        assert_eq!(
+            guard
+                .check(&headers, remote, true, "/metrics")
+                .unwrap_err()
+                .0,
             401
         );
     }
@@ -344,23 +381,32 @@ mod tests {
             Header::from_bytes("X-Forwarded-For", "127.0.0.1").unwrap(),
             Header::from_bytes("Authorization", "Bearer unit-test-token").unwrap(),
         ];
-        assert!(guard.check(&headers, remote, "/v1/models").is_ok());
-        assert!(guard.check(&headers, local, "/metrics").is_ok());
+        assert!(guard.check(&headers, remote, false, "/v1/models").is_ok());
+        assert!(guard.check(&headers, local, false, "/metrics").is_ok());
         assert_eq!(
-            guard.check(&headers, remote, "/metrics").unwrap_err().0,
+            guard
+                .check(&headers, remote, false, "/metrics")
+                .unwrap_err()
+                .0,
             401
         );
 
         guard.token = Some(ProxyToken::new(b"unit-test-token").unwrap());
         assert_eq!(
-            guard.check(&headers, remote, "/metrics").unwrap_err().0,
+            guard
+                .check(&headers, remote, false, "/metrics")
+                .unwrap_err()
+                .0,
             401
         );
         headers.push(Header::from_bytes(TOKEN_HEADER, "unit-test-token").unwrap());
-        assert!(guard.check(&headers, remote, "/metrics").is_ok());
+        assert!(guard.check(&headers, remote, false, "/metrics").is_ok());
         headers.push(Header::from_bytes("Origin", "http://unlisted.invalid").unwrap());
         assert_eq!(
-            guard.check(&headers, remote, "/metrics").unwrap_err().0,
+            guard
+                .check(&headers, remote, false, "/metrics")
+                .unwrap_err()
+                .0,
             403
         );
     }
@@ -383,7 +429,7 @@ mod tests {
             let header = Header::from_bytes("Host", host).unwrap();
             assert_eq!(
                 guard
-                    .check(&[header], local, "/stats")
+                    .check(&[header], local, false, "/stats")
                     .err()
                     .map(|(code, _)| code),
                 status
@@ -393,7 +439,10 @@ mod tests {
             Header::from_bytes("Host", "localhost:8787").unwrap(),
             Header::from_bytes("Sec-Fetch-Site", "same-site").unwrap(),
         ];
-        assert_eq!(guard.check(&headers, local, "/stats").unwrap_err().0, 403);
+        assert_eq!(
+            guard.check(&headers, local, false, "/stats").unwrap_err().0,
+            403
+        );
     }
 
     #[test]

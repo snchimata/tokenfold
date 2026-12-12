@@ -64,6 +64,9 @@ pub struct ProxyArgs {
     /// Address to bind. Defaults to loopback; use --allow-non-loopback-bind to change that.
     #[arg(long, default_value = "127.0.0.1:8787")]
     pub bind: String,
+    /// Serve only on an owner-only Unix socket under the proxy run directory.
+    #[arg(long, conflicts_with_all = ["bind", "healthcheck", "launch_stdio", "allow_non_loopback_bind", "allow_unauthenticated_bind"])]
+    pub uds: Option<PathBuf>,
     /// Permit plaintext upstreams beyond direct numeric loopback.
     #[arg(long)]
     pub insecure_upstream: bool,
@@ -496,7 +499,7 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
         let Some(long) = arg.get_long() else { continue };
         if matches!(
             id,
-            "config" | "help" | "version" | "launch_stdio" | "healthcheck"
+            "config" | "help" | "version" | "launch_stdio" | "healthcheck" | "uds"
         ) {
             continue;
         }

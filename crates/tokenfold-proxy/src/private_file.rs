@@ -41,15 +41,20 @@ enum OpenMode {
 }
 
 #[cfg(unix)]
-fn open_impl(path: &Path, mode: OpenMode) -> io::Result<File> {
-    use std::fs::{self, Metadata, OpenOptions};
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
+pub(crate) fn effective_uid() -> u32 {
     unsafe extern "C" {
         fn geteuid() -> u32;
     }
     // SAFETY: geteuid takes no arguments and has no memory preconditions.
-    let owner = unsafe { geteuid() };
+    unsafe { geteuid() }
+}
+
+#[cfg(unix)]
+fn open_impl(path: &Path, mode: OpenMode) -> io::Result<File> {
+    use std::fs::{self, Metadata, OpenOptions};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let owner = effective_uid();
     let verify = |meta: &Metadata| {
         if meta.is_file() && meta.uid() == owner && meta.mode() & 0o077 == 0 && meta.nlink() == 1 {
             Ok(())
@@ -83,7 +88,7 @@ fn open_impl(path: &Path, mode: OpenMode) -> io::Result<File> {
 }
 
 #[cfg(target_os = "macos")]
-fn verify_no_extended_acl(file: &File) -> io::Result<()> {
+pub(crate) fn verify_no_extended_acl(file: &File) -> io::Result<()> {
     use std::{ffi::c_void, os::fd::AsRawFd};
     unsafe extern "C" {
         fn acl_get_fd(fd: i32) -> *mut c_void;

@@ -197,6 +197,7 @@ impl IdleExit {
 
 pub fn run(config: &ProxyConfig, server: &tiny_http::Server, stopping: &AtomicBool) {
     let workers = config.workers;
+    let unix_listener = server.server_addr().to_ip().is_none();
     let (tx, rx) = mpsc::sync_channel::<Request>(config.queue_capacity);
     let rx = Arc::new(Mutex::new(rx));
     let gc_cancelled = &AtomicBool::new(false);
@@ -253,11 +254,13 @@ pub fn run(config: &ProxyConfig, server: &tiny_http::Server, stopping: &AtomicBo
                     let status = if stopping.load(Ordering::SeqCst) {
                         reject_busy(request, "proxy is shutting down")
                     } else {
-                        recover_private(|| handle(config, request)).unwrap_or_else(|| {
-                            // I/O may already have begun. Do not replay the request.
-                            eprintln!("warning: proxy request stopped after an internal panic");
-                            500
-                        })
+                        recover_private(|| handle(config, request, unix_listener)).unwrap_or_else(
+                            || {
+                                // I/O may already have begun. Do not replay the request.
+                                eprintln!("warning: proxy request stopped after an internal panic");
+                                500
+                            },
+                        )
                     };
                     let elapsed = start.elapsed();
                     if control.is_none() {
@@ -310,7 +313,7 @@ pub fn run(config: &ProxyConfig, server: &tiny_http::Server, stopping: &AtomicBo
                 && header_value(request.headers(), "transfer-encoding").is_none()
                 && check_framing(request.headers()).is_ok()
             {
-                handle(config, request);
+                handle(config, request, unix_listener);
                 continue;
             }
             if let Some(idle) = idle {
@@ -348,7 +351,7 @@ fn reject_busy(request: Request, message: &str) -> u16 {
     status
 }
 
-fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
+fn handle(config: &ProxyConfig, mut request: Request, unix_listener: bool) -> u16 {
     let method = request.method().clone();
     let url = request.url().to_string();
     let headers = request.headers().to_vec();
@@ -382,11 +385,12 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
         }
     };
 
-    if let Err((status, message)) =
-        config
-            .admission
-            .check(&headers, request.remote_addr().copied(), target.path())
-    {
+    if let Err((status, message)) = config.admission.check(
+        &headers,
+        request.remote_addr().copied(),
+        unix_listener,
+        target.path(),
+    ) {
         // Don't solicit a body for a request rejected by admission policy.
         // The transport may still drain unread data after sending the response.
         let (_, response) = error_response(status, message);
