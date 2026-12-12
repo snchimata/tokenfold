@@ -1015,6 +1015,8 @@ valid PEM CA certificates, not private keys. That bundle adds trust for
 the other roots or disable hostname verification. An unreadable or invalid
 explicit bundle stops startup.
 The proxy reads trust roots at startup; restart after changing them.
+An explicit CA bundle, or either `SSL_CERT_FILE` or `SSL_CERT_DIR` being set,
+disables automatic launcher reuse on both sides, even if the value is empty.
 `tokenfold config show` reports only whether the bundle is configured and its
 source. `--insecure-upstream` permits explicitly configured HTTP destinations
 but does not weaken HTTPS checks.

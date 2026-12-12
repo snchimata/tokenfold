@@ -117,6 +117,7 @@ fn main() {
             eprintln!("error: {message}");
             std::process::exit(5);
         });
+    let default_tls_trust = cli.uses_default_tls_trust();
     let tls_roots = upstream::tls_roots(cli.ca_bundle.as_deref()).unwrap_or_else(|message| {
         eprintln!("error: {message}");
         std::process::exit(5);
@@ -288,6 +289,7 @@ fn main() {
         && cli.fidelity == "lossless"
         && default_forwarding_limits
         && default_upstream_transport
+        && default_tls_trust
         && deadline_ms.is_none()
         && (default_uses_tls || direct_loopback);
     identity.reuse_contract = identity.reusable.then_some(LAUNCH_REUSE_CONTRACT);

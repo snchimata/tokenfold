@@ -504,6 +504,7 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
             .env_remove("TOKENFOLD_PROXY_STATELESS")
             .env_remove("TOKENFOLD_PROXY_HTTP_PROXY")
             .env_remove("TOKENFOLD_PROXY_NO_ENV_PROXY")
+            .env_remove("TOKENFOLD_PROXY_CA_BUNDLE")
             .env_remove("TOKENFOLD_PROXY_ALLOW_CLIENT_UPSTREAM")
             .env_remove("TOKENFOLD_PROXY_ROUTE_HEADER")
             .env_remove("TOKENFOLD_PROXY_UPSTREAM_PROVIDER")
@@ -515,6 +516,8 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
             .env_remove("TOKENFOLD_PROXY_STREAM_TIMEOUT_SECS")
             .env_remove("TOKENFOLD_PROXY_RETRY_MAX_ATTEMPTS")
             .env_remove("TOKENFOLD_POLICY_DEADLINE_MS")
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("SSL_CERT_DIR")
             .env_remove("ALL_PROXY")
             .env_remove("all_proxy")
             .env_remove("HTTPS_PROXY")
@@ -576,7 +579,7 @@ fn launch_reuse_checks(
         "service": "tokenfold-proxy", "version": env!("CARGO_PKG_VERSION"),
         "preset": "balanced", "pid": std::process::id(), "instance_id": "independent-fixture",
         "upstream_sha256": tokenfold_core::retrieval_store::hex_sha256(b"https://api.anthropic.com"),
-        "registered": true, "reusable": true, "reuse_contract": 2, "uncompressed_client_usage": true,
+        "registered": true, "reusable": true, "reuse_contract": 3, "uncompressed_client_usage": true,
     });
     let health = Arc::new(Mutex::new(identity.clone()));
     let stopping = Arc::new(AtomicBool::new(false));
@@ -627,7 +630,7 @@ fn launch_reuse_checks(
         std::fs::remove_file(ended).unwrap();
     }
     // An old process can have the same package version and matching live health.
-    let legacy = [None, Some(1)].map(|contract| {
+    let legacy = [None, Some(1), Some(2)].map(|contract| {
         let mut legacy = identity.clone();
         if let Some(contract) = contract {
             legacy["reuse_contract"] = serde_json::json!(contract);
@@ -657,6 +660,7 @@ fn launch_reuse_checks(
         "[proxy]\nmax_body_bytes = 134217728",
         "[proxy]\nmax_compress_bytes = 0",
         "[proxy]\nmax_compress_bytes = 524288",
+        "[proxy]\nca_bundle = 'missing-reuse-ca.pem'",
         "[proxy]\ndisable = [\"json_minify\"]",
         "[proxy]\ncompressors = []",
         "[compression]\ndisabled = [\"json_minify\"]",
@@ -1839,6 +1843,94 @@ fn doctor_reports_estimator_and_config_status() {
     assert!(out.status.success());
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(value["estimator"]["tiktoken_available"].is_boolean());
+}
+
+#[test]
+fn doctor_discovers_only_verified_local_proxies() {
+    use std::sync::Arc;
+
+    let root = unique_temp_dir("doctor_registry");
+    std::fs::create_dir(&root).unwrap();
+    let data = root.join("data");
+    let doctor = || {
+        let out = Command::new(bin())
+            .current_dir(&root)
+            .env("TOKENFOLD_CONFIG_DIR", &root)
+            .env_remove("TOKENFOLD_CONFIG")
+            .env("TOKENFOLD_DATA_DIR", &data)
+            .env("HTTP_PROXY", "http://127.0.0.1:1")
+            .env("http_proxy", "http://127.0.0.1:1")
+            .env("NO_PROXY", "")
+            .env("no_proxy", "")
+            .args(["doctor", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let empty = doctor();
+    assert!(!data.exists());
+
+    let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+    let addr = server.server_addr().to_ip().unwrap();
+    let mut record = serde_json::json!({
+        "service": "tokenfold-proxy", "version": "0.0.0-private-doctor-version",
+        "preset": "balanced", "pid": std::process::id(),
+        "instance_id": "private-doctor-instance", "upstream_sha256": "private-doctor-digest",
+        "registered": true, "reusable": false,
+    });
+    let mut health = record.clone();
+    health["upstream"] = serde_json::json!("private-doctor-upstream");
+    let serve = Arc::clone(&server);
+    let responder = std::thread::spawn(move || {
+        let mut probes = 0;
+        for request in serve.incoming_requests() {
+            assert_eq!(request.method(), &tiny_http::Method::Get);
+            assert_eq!(request.url(), "/health");
+            assert!(request.headers().iter().all(|header| {
+                !header.field.equiv("Authorization")
+                    && !header.field.equiv("X-TokenFold-Proxy-Token")
+            }));
+            request
+                .respond(tiny_http::Response::from_string(health.to_string()))
+                .unwrap();
+            probes += 1;
+        }
+        probes
+    });
+
+    let registry = data.join("run");
+    std::fs::create_dir_all(&registry).unwrap();
+    let path = registry.join(format!("proxy-{}.json", addr.port()));
+    let lock_path = path.with_extension("lock");
+    let lock = std::fs::File::create_new(&lock_path).unwrap();
+    record["bind"] = serde_json::json!(addr);
+    std::fs::write(&path, record.to_string()).unwrap();
+    let stale = doctor();
+    lock.try_lock().unwrap();
+    let live = doctor();
+    record["instance_id"] = serde_json::json!("different-incarnation");
+    std::fs::write(&path, record.to_string()).unwrap();
+    let mismatched = doctor();
+
+    server.unblock();
+    let probes = responder.join().unwrap();
+    drop(lock);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(lock_path).unwrap();
+    std::fs::remove_dir(registry).unwrap();
+    std::fs::remove_dir(data).unwrap();
+    std::fs::remove_dir(root).unwrap();
+
+    assert_eq!(
+        live["proxies"],
+        serde_json::json!([{"bind": addr, "preset": "balanced", "version_matches": false}])
+    );
+    for result in [empty, stale, mismatched] {
+        assert_eq!(result["proxies"], serde_json::json!([]));
+    }
+    assert!(!live.to_string().contains("private-doctor-"));
+    assert_eq!(probes, 2, "stale records should not be probed");
 }
 
 fn unique_temp_dir(tag: &str) -> std::path::PathBuf {

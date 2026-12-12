@@ -221,6 +221,13 @@ impl ProxyArgs {
         self.uses_default_body_limit() && self.max_compress_bytes == DEFAULT_MAX_COMPRESS_BYTES
     }
 
+    /// A borrowed process must not inherit or bypass configured upstream trust.
+    pub fn uses_default_tls_trust(&self) -> bool {
+        self.ca_bundle.is_none()
+            && std::env::var_os("SSL_CERT_FILE").is_none()
+            && std::env::var_os("SSL_CERT_DIR").is_none()
+    }
+
     pub fn worker_count(&self) -> usize {
         self.workers.map(usize::from).unwrap_or_else(|| {
             std::thread::available_parallelism()

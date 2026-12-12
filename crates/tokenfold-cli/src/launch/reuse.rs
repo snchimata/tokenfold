@@ -4,10 +4,10 @@ use std::time::Duration;
 
 use tokenfold_core::config::CompressorControls;
 use tokenfold_core::config::proxy::{ProxySource, proxy_preset, resolve_proxy_args};
-use tokenfold_core::proxy_registry::{
-    LAUNCH_REUSE_CONTRACT, MAX_RECORD_BYTES, ProxyIdentity, read_held_run, registered_ports,
-};
+use tokenfold_core::proxy_registry::{LAUNCH_REUSE_CONTRACT, read_held_run, registered_ports};
 use tokenfold_core::retrieval_store::hex_sha256;
+
+use crate::proxy_discovery::{local_agent, still_serving};
 
 pub(super) fn find(port: u16, upstream: &str, options: &[OsString]) -> Option<SocketAddr> {
     let resolved = resolve_proxy_args(
@@ -31,6 +31,7 @@ pub(super) fn find(port: u16, upstream: &str, options: &[OsString]) -> Option<So
         || args.no_env_proxy
         || !args.uses_default_forwarding_limits()
         || !args.uses_default_upstream_transport()
+        || !args.uses_default_tls_trust()
         || resolved.policy.deadline_ms().ok()?.is_some()
         || ureq::Proxy::try_from_env().is_some_and(|proxy| ambient_proxy_applies(upstream, &proxy))
         || args.cache_mode != "stable"
@@ -55,13 +56,7 @@ pub(super) fn find(port: u16, upstream: &str, options: &[OsString]) -> Option<So
     } else {
         vec![port]
     };
-    let local: ureq::Agent = ureq::Agent::config_builder()
-        .proxy(None)
-        .timeout_global(Some(Duration::from_secs(1)))
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .build()
-        .into();
+    let local = local_agent(Duration::from_secs(1));
 
     ports
         .into_iter()
@@ -80,13 +75,7 @@ pub(super) fn find(port: u16, upstream: &str, options: &[OsString]) -> Option<So
                 && id.upstream_sha256 == upstream_sha256
         })
         .take(4)
-        .find_map(|run| {
-            if health(&local, run.bind)? != run.identity {
-                return None;
-            }
-            // Do not use a record replaced, or unlocked, during the health request.
-            (read_held_run(run.bind.port()).as_ref() == Some(&run)).then_some(run.bind)
-        })
+        .find_map(|run| still_serving(&local, &run).then_some(run.bind))
 }
 
 fn ambient_proxy_applies(upstream: &str, proxy: &ureq::Proxy) -> bool {
@@ -102,20 +91,6 @@ fn ambient_proxy_applies(upstream: &str, proxy: &ureq::Proxy) -> bool {
         })
         .is_some_and(|ip| ip.is_loopback());
     !is_numeric_loopback && !proxy.is_no_proxy(&origin)
-}
-
-fn health(local: &ureq::Agent, addr: SocketAddr) -> Option<ProxyIdentity> {
-    let mut response = local.get(format!("http://{addr}/health")).call().ok()?;
-    if response.status() != 200 {
-        return None;
-    }
-    let body = response
-        .body_mut()
-        .with_config()
-        .limit(MAX_RECORD_BYTES)
-        .read_to_vec()
-        .ok()?;
-    serde_json::from_slice(&body).ok()
 }
 
 #[cfg(test)]

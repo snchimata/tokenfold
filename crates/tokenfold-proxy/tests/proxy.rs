@@ -129,6 +129,8 @@ impl ProxyProcess {
             .env_remove("TOKENFOLD_PROXY_ROUTE_HEADER")
             .env_remove("TOKENFOLD_PROXY_UPSTREAM_PROVIDER")
             .env_remove("TOKENFOLD_PROXY_CA_BUNDLE")
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("SSL_CERT_DIR")
             .env_remove("TOKENFOLD_PROXY_CACHE_MODE")
             .env_remove("TOKENFOLD_PROXY_ENVELOPE_MINIFY")
             .env_remove("TOKENFOLD_PROXY_UPSTREAM_TIMEOUT_SECS")
@@ -2358,7 +2360,7 @@ fn registers_the_actual_bound_proxy_and_client_usage_under_the_explicit_data_roo
     assert_eq!(record["service"], "tokenfold-proxy");
     assert_eq!(record["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(record["reusable"], true);
-    assert_eq!(record["reuse_contract"], 2);
+    assert_eq!(record["reuse_contract"], 3);
     assert_eq!(record["uncompressed_client_usage"], true);
     assert_eq!(
         record["upstream_sha256"],
@@ -2738,6 +2740,35 @@ fn compression_deadline_proxies_do_not_offer_launcher_reuse() {
                 .unwrap();
         assert!(health.registered);
         assert!(!health.reusable, "deadline {deadline} cannot be offered");
+        assert!(health.reuse_contract.is_none());
+    }
+}
+
+#[test]
+fn custom_ca_bundle_and_ambient_trust_do_not_offer_launcher_reuse() {
+    let bundle = unique_temp_path("proxy_reuse_ca").with_extension("pem");
+    let mut params = rcgen::CertificateParams::default();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca =
+        rcgen::CertifiedIssuer::self_signed(params, rcgen::KeyPair::generate().unwrap()).unwrap();
+    std::fs::write(&bundle, ca.pem()).unwrap();
+    let path = bundle.to_str().unwrap();
+    let cases = [
+        ("--ca-bundle", &["--ca-bundle", path][..], &[][..]),
+        ("SSL_CERT_FILE", &[][..], &[("SSL_CERT_FILE", path)][..]),
+        ("SSL_CERT_DIR", &[][..], &[("SSL_CERT_DIR", "")][..]),
+    ];
+    let results = cases.map(|(setting, args, env)| {
+        let proxy = ProxyProcess::start_with_env("https://example.invalid", args, env);
+        let health: tokenfold_core::proxy_registry::ProxyIdentity =
+            serde_json::from_str(&body_text(ureq::get(proxy.url("/health")).call().unwrap()))
+                .unwrap();
+        (setting, health)
+    });
+    std::fs::remove_file(bundle).unwrap();
+    for (setting, health) in results {
+        assert!(health.registered);
+        assert!(!health.reusable, "{setting} cannot be offered for reuse");
         assert!(health.reuse_contract.is_none());
     }
 }

@@ -5,6 +5,7 @@ mod diff;
 mod format;
 mod launch;
 mod mcp;
+mod proxy_discovery;
 mod render;
 mod rtk;
 mod select_cmd;
@@ -2149,6 +2150,7 @@ fn unsupported_agent(
 
 fn cmd_doctor(global: &GlobalFlags, agent: Option<String>) -> Result<i32, TokenFoldError> {
     let tiktoken_available = TiktokenEstimator::o200k_base().is_ok();
+    let proxies = proxy_discovery::discover();
     let (config_path, config_error) =
         match config::resolve(&CliOverrides::default(), global.config.as_deref()) {
             Ok(r) => (r.config_path, None),
@@ -2182,6 +2184,7 @@ fn cmd_doctor(global: &GlobalFlags, agent: Option<String>) -> Result<i32, TokenF
                 "config_path": config_path.as_ref().map(|p| p.display().to_string()),
                 "config_error": config_error,
                 "agent": agent_status,
+                "proxies": proxies,
                 "rtk": {
                     "status": rtk.status,
                     "path": rtk.path,
@@ -2208,6 +2211,17 @@ fn cmd_doctor(global: &GlobalFlags, agent: Option<String>) -> Result<i32, TokenF
         }
         if let Some(e) = &config_error {
             println!("  config error: {e}");
+        }
+        if proxies.is_empty() {
+            println!("  proxy: no verified local proxies");
+        }
+        for proxy in proxies {
+            let version = if proxy.version_matches {
+                "same version as CLI"
+            } else {
+                "different version from CLI"
+            };
+            println!("  proxy: {} ({:?}; {version})", proxy.bind, proxy.preset);
         }
         if let Some(a) = &agent {
             let status = agent_status.as_ref();
