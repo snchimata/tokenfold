@@ -224,6 +224,51 @@ function nativeOptions(options: Record<string, unknown>) {
   });
 }
 
+function plainRecord(value: unknown): value is object {
+  if (!value || typeof value !== 'object' || nodeTypes.isProxy(value) || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+function plainArray(value: unknown): value is unknown[] {
+  if (nodeTypes.isProxy(value) || !Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype) return false;
+  // Bound the scan by actual own properties, not a sparse array's declared length.
+  const keys = Object.keys(value);
+  return keys.length === value.length && keys.every((key, index) => key === String(index));
+}
+function ownValue(value: object, key: string): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(value, key);
+  return descriptor?.enumerable && 'value' in descriptor ? descriptor.value : undefined;
+}
+function replaceSlot(value: object, key: string, replacement: unknown): object {
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  descriptors[key] = { ...descriptors[key], value: replacement };
+  return Object.defineProperties(Array.isArray(value) ? [] : Object.create(Object.getPrototypeOf(value)), descriptors);
+}
+function opaqueChatPart(body: object): { request: string; path: [number, number] } | undefined {
+  if (!plainRecord(body)) return;
+  const messages = ownValue(body, 'messages');
+  if (!plainArray(messages)) return;
+  for (let i = 0; i < messages.length; i++) {
+    const message = ownValue(messages, String(i));
+    if (!plainRecord(message) || ownValue(message, 'role') !== 'tool') continue;
+    const content = ownValue(message, 'content');
+    if (!plainArray(content)) continue;
+    for (let j = 0; j < content.length; j++) {
+      const part = ownValue(content, String(j));
+      if (!plainRecord(part) || ownValue(part, 'type') !== 'text') continue;
+      const text = ownValue(part, 'text');
+      if (typeof text !== 'bigint' && !(typeof text === 'number' &&
+          (!Number.isFinite(text) || (Number.isInteger(text) && !Number.isSafeInteger(text))))) continue;
+      // Preserve descriptors and validate the rest of the request, including any second opaque value.
+      const parts = replaceSlot(content, String(j), replaceSlot(part, 'text', null));
+      const turn = replaceSlot(message, 'content', parts);
+      const projected = replaceSlot(body, 'messages', replaceSlot(messages, String(i), turn));
+      try { return { request: wire(projected, 'not_json', true), path: [i, j] }; }
+      catch { return; }
+    }
+  }
+}
+
 function reuse(original: unknown, output: unknown): unknown {
   if (Object.is(original, output)) return original;
   if (!original || !output || typeof original !== 'object' || typeof output !== 'object' ||
@@ -298,10 +343,18 @@ export class Tokenfold {
   async prepareRequest<B extends object>(body: B, options: RequestOptions): Promise<Decision<B>> {
     const { options: { protocol, ...rest }, hook, counter, signal } = splitOptions(options, this.#onReceipt, this.#counter);
     if (signal) throwIfAborted.call(signal);
-    const request = wire(body);
-    const input = JSON.stringify({ request, protocol, options: nativeOptions(rest) });
-    const fields = await this.#prepare('prepareRequestJson', input, hook, counter, signal);
-    const output = fields.changed ? reuse(body, JSON.parse(fields.output)) as B : body;
+    let request: string;
+    let opaque: [number, number] | undefined;
+    try { request = wire(body); }
+    catch (error) {
+      if (protocol !== 'openai_chat') throw error;
+      const projected = opaqueChatPart(body);
+      if (!projected) throw error;
+      ({ request, path: opaque } = projected);
+    }
+    const input = JSON.stringify({ request, protocol, options: nativeOptions(rest), opaque_chat_part: opaque });
+    const fields = await this.#prepare('prepareRequestJson', input, hook, opaque ? null : counter, signal);
+    const output = !opaque && fields.changed ? reuse(body, JSON.parse(fields.output)) as B : body;
     return decision({ ...fields, output });
   }
 

@@ -55,6 +55,9 @@ pub fn client_prepare_request_json_until(
 
 pub fn client_prepare_wrapper_json(client: &SdkClient, wire: &str) -> serde_json::Result<String> {
     client.prepare_wrapper_json(wire, |protocol, payload, policy, mode, stepped, start| {
+        let tokenfold_core::sdk::ProviderPayload::Wire(payload) = payload else {
+            return Err(tokenfold_core::sdk::ProviderError::BadOption);
+        };
         if !matches!(
             protocol,
             "openai_chat" | "openai_responses" | "anthropic_messages"

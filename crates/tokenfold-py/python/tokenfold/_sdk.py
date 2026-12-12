@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from inspect import iscoroutine, iscoroutinefunction
 import json
 from logging import getLogger
+from math import isfinite
 from os import PathLike, fspath
 from threading import Lock
 from types import MappingProxyType
@@ -178,6 +179,45 @@ def _wire(value: object, code: str = "not_json", *, path_errors: bool = False) -
         raise InputError(code, str(error)) from None
 
 
+def _opaque_chat_shape(body):
+    # Only classify a single non-JSON numeric text part; native validates its call linkage.
+    def fields(value):
+        return type(value) is dict and all(type(key) is str for key in value)
+
+    if not fields(body) or type(messages := body.get("messages")) is not list:
+        return None
+    indices = None
+    for i, message in enumerate(messages):
+        if not fields(message) or type(role := message.get("role")) is not str or role != "tool":
+            continue
+        if type(parts := message.get("content")) is not list:
+            continue
+        for j, part in enumerate(parts):
+            if not fields(part) or type(kind := part.get("type")) is not str or kind != "text":
+                continue
+            value = part.get("text")
+            if type(value) is int:
+                unsafe = abs(value) > 2**53 - 1
+            elif type(value) is float:
+                unsafe = not isfinite(value) or (value.is_integer() and abs(value) > 2**53 - 1)
+            else:
+                continue
+            if unsafe:
+                if indices is not None:
+                    return None
+                indices = [i, j]
+    if indices is None:
+        return None
+    i, j = indices
+    shape_messages = messages.copy()
+    shape_message = messages[i].copy()
+    shape_parts = shape_message["content"].copy()
+    shape_parts[j] = {**shape_parts[j], "text": None}
+    shape_message["content"] = shape_parts
+    shape_messages[i] = shape_message
+    return {**body, "messages": shape_messages}, indices
+
+
 def _reply(wire: str):
     result = json.loads(wire)
     if "error" in result:
@@ -291,8 +331,24 @@ class Tokenfold:
                         **options: Unpack[RequestOptions]) -> Decision[T]:
         hook = _receipt_hook(options.pop("on_receipt", self._on_receipt))
         counter = _counter_hook(options.pop("counter", self._counter))
-        source = _wire(body)
-        wire = _wire({"request": source, "protocol": protocol, "options": options}, "bad_option")
+        opaque = None
+        try:
+            source = _wire(body)
+        except InputError as error:
+            if type(protocol) is not str or protocol != "openai_chat":
+                raise
+            if (shape := _opaque_chat_shape(body)) is None:
+                raise
+            try:
+                source = _wire(shape[0], path_errors=True)
+            except InputError:
+                raise error from None
+            opaque = shape[1]
+            counter = None  # A structural projection is never a countable request.
+        call: dict[str, object] = {"request": source, "protocol": protocol, "options": options}
+        if opaque is not None:
+            call["opaque_chat_part"] = opaque
+        wire = _wire(call, "bad_option")
         result = self._completed_reply(self._prepare(wire, True, counter), hook)
         result["output"] = _reuse(body, json.loads(result["output"])) if result["changed"] else body
         return cast(Decision[T], Decision(**result))

@@ -1055,21 +1055,21 @@ pub fn plan_reversible_forwarding_in_session(
 
 pub(crate) fn prepare_sdk_request(
     protocol: &str,
-    payload: &[u8],
+    payload: tokenfold_core::sdk::ProviderPayload<'_>,
     policy: &CompressionPolicy,
     mode: tokenfold_core::report::SupportMode,
     stepped: bool,
     start: Instant,
 ) -> Result<tokenfold_core::sdk::ProviderPreparation, tokenfold_core::sdk::ProviderError> {
-    prepare_provider_request(
-        protocol,
-        payload,
-        policy,
-        mode,
-        stepped,
-        start,
-        ProviderPreparationKind::Request,
-    )
+    use tokenfold_core::sdk::ProviderPayload;
+
+    let (payload, kind) = match payload {
+        ProviderPayload::Wire(payload) => (payload, ProviderPreparationKind::Request),
+        ProviderPayload::OpaqueChatPart { shape, part } => {
+            (shape, ProviderPreparationKind::OpaqueChatPart(part))
+        }
+    };
+    prepare_provider_request(protocol, payload, policy, mode, stepped, start, kind)
 }
 
 pub(crate) fn prepare_sdk_wrapper(
@@ -1102,6 +1102,7 @@ enum ProviderPreparationKind<'a> {
         replay: &'a mut Vec<String>,
     },
     Request,
+    OpaqueChatPart([usize; 2]),
     Wrapper,
     Forwarding(ForwardingScope<'a>),
 }
@@ -1132,6 +1133,10 @@ fn prepare_provider_request(
 
     let wrapper = matches!(kind, ProviderPreparationKind::Wrapper);
     let local = matches!(kind, ProviderPreparationKind::Local { .. });
+    let opaque_chat_part = match &kind {
+        ProviderPreparationKind::OpaqueChatPart(part) => Some(*part),
+        _ => None,
+    };
     let (forwarding, local_session, deferred_replay) = match kind {
         ProviderPreparationKind::Forwarding(scope) => (Some(scope), None, None),
         ProviderPreparationKind::Local { session, replay } => (
@@ -1189,6 +1194,14 @@ fn prepare_provider_request(
     // Zero disables optional work while retaining the validated baseline and its count.
     let timed = policy.deadline_ms.is_some_and(|ms| ms > 0);
     let expired = || deadline_elapsed(policy, start);
+    if let Some(part) = opaque_chat_part {
+        if format != AdapterFormat::OpenAiChat
+            || !linked_opaque_chat_part(payload, part, &|| timed && expired())
+        {
+            return Err(ProviderError::NotJson);
+        }
+        return Ok(unavailable("not_json", None));
+    }
     let parsed = if timed && strict {
         tokenfold_core::safety::parse_unambiguous_json_checked(payload, expired)
     } else if timed {
@@ -2772,6 +2785,53 @@ fn has_analysis_intent(text: &str) -> bool {
     .any(|word| verb.trim_end_matches([':', ',']).eq_ignore_ascii_case(word))
 }
 
+fn linked_opaque_chat_part(
+    payload: &[u8],
+    [message, part]: [usize; 2],
+    expired: &dyn Fn() -> bool,
+) -> bool {
+    let Ok(Some(wire)) = parse_unambiguous_json_checked(payload, expired) else {
+        return false;
+    };
+    let Some(messages) = wire["messages"].as_array() else {
+        return false;
+    };
+    let Some(result) = messages
+        .get(message)
+        .filter(|result| result["role"] == "tool")
+    else {
+        return false;
+    };
+    let Some(part) = result["content"]
+        .as_array()
+        .and_then(|parts| parts.get(part))
+    else {
+        return false;
+    };
+    if part["type"] != "text" || part.get("text") != Some(&Value::Null) {
+        return false;
+    }
+    let mut start = message;
+    while start > 0 && messages[start - 1]["role"] == "tool" {
+        if expired() {
+            return false;
+        }
+        start -= 1;
+    }
+    let (group, _) = result_group(messages, start);
+    let Some(calls) = preceding_tool_calls(messages, start) else {
+        return false;
+    };
+    let mut ids = HashSet::new();
+    calls.len() == group.len()
+        && calls.iter().zip(group).all(|(call, result)| {
+            !expired()
+                && call["id"].as_str().is_some_and(|id| {
+                    !id.is_empty() && ids.insert(id) && result["tool_call_id"].as_str() == Some(id)
+                })
+        })
+}
+
 fn preceding_tool_calls(messages: &[Value], result_start: usize) -> Option<&[Value]> {
     let previous = messages.get(result_start.checked_sub(1)?)?;
     if previous["role"] != "assistant" {
@@ -3894,7 +3954,7 @@ mod tests {
         // If the adapter restarted the clock, it would reject this body as malformed instead.
         let reply = prepare_sdk_request(
             "openai_chat",
-            b"{",
+            tokenfold_core::sdk::ProviderPayload::Wire(b"{"),
             &policy,
             SupportMode::Optimize,
             false,
@@ -3905,6 +3965,42 @@ mod tests {
         assert!(reply.original_tokens.is_none());
         assert!(reply.candidate.is_none() && reply.units.is_empty() && reply.originals.is_empty());
     }
+
+    #[test]
+    fn opaque_chat_part_requires_shape_proof_even_when_optional_work_is_disabled() {
+        use tokenfold_core::report::SupportMode;
+        use tokenfold_core::sdk::{ProviderError, ProviderPayload};
+
+        let shape = br#"{"messages":[
+            {"role":"assistant","tool_calls":[{"id":"one"}]},
+            {"role":"tool","tool_call_id":"one","content":[{"type":"text","text":null}]}
+        ]}"#;
+        let start = Instant::now() - Duration::from_millis(2);
+        let prepare = |deadline| {
+            prepare_sdk_request(
+                "openai_chat",
+                ProviderPayload::OpaqueChatPart {
+                    shape,
+                    part: [1, 0],
+                },
+                &CompressionPolicy::builder()
+                    .deadline_ms(deadline)
+                    .build()
+                    .unwrap(),
+                SupportMode::Optimize,
+                false,
+                start,
+            )
+        };
+        let result = prepare(0).unwrap_or_else(|_| panic!("zero must still admit the shape"));
+        assert_eq!(result.reason, Some("not_json"));
+        assert!(result.original_tokens.is_none());
+        assert!(
+            result.candidate.is_none() && result.units.is_empty() && result.originals.is_empty()
+        );
+        assert!(matches!(prepare(1), Err(ProviderError::NotJson)));
+    }
+
     use crate::session::SessionLedger;
     use serde_json::json;
     use std::time::Duration;

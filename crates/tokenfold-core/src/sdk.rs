@@ -1090,9 +1090,15 @@ pub enum ProviderError {
     Internal,
 }
 
+#[doc(hidden)]
+pub enum ProviderPayload<'a> {
+    Wire(&'a [u8]),
+    OpaqueChatPart { shape: &'a [u8], part: [usize; 2] },
+}
+
 pub type ProviderAdapter = fn(
     &str,
-    &[u8],
+    ProviderPayload<'_>,
     &CompressionPolicy,
     SupportMode,
     bool,
@@ -1125,6 +1131,8 @@ struct ProviderCall {
     protocol: String,
     request: String,
     #[serde(default)]
+    opaque_chat_part: Option<[usize; 2]>,
+    #[serde(default)]
     options: PrepareOptions,
     store: Option<restore::StoreOptions>,
 }
@@ -1133,6 +1141,7 @@ fn plan_provider_call(
     ProviderCall {
         protocol,
         request,
+        opaque_chat_part,
         options,
         store,
     }: ProviderCall,
@@ -1141,7 +1150,10 @@ fn plan_provider_call(
     client: Option<&SdkClient>,
     start: Instant,
 ) -> Result<Draft, ErrorData> {
-    if options.format.is_some() || options.query.is_some() {
+    if options.format.is_some()
+        || options.query.is_some()
+        || (stepped && opaque_chat_part.is_some())
+    {
         return Err(ErrorData::new(Code::BadOption));
     }
     let (mode, off) = effective_mode(options.mode);
@@ -1150,14 +1162,29 @@ fn plan_provider_call(
         None => resolve_store(store)?,
     };
     let mut policy = prepare_policy(&options, mode, store.as_ref())?;
-    let preparation = adapter(&protocol, request.as_bytes(), &policy, mode, stepped, start)
-        .map_err(|error| {
+    let payload = match opaque_chat_part {
+        Some(part) => ProviderPayload::OpaqueChatPart {
+            shape: request.as_bytes(),
+            part,
+        },
+        None => ProviderPayload::Wire(request.as_bytes()),
+    };
+    let preparation =
+        adapter(&protocol, payload, &policy, mode, stepped, start).map_err(|error| {
             ErrorData::new(match error {
                 ProviderError::BadOption => Code::BadOption,
                 ProviderError::NotJson => Code::NotJson,
                 ProviderError::Internal => Code::Internal,
             })
         })?;
+    if opaque_chat_part.is_some()
+        && (preparation.original_tokens.is_some()
+            || preparation.candidate.is_some()
+            || !preparation.originals.is_empty()
+            || !preparation.units.is_empty())
+    {
+        return Err(ErrorData::new(Code::Internal));
+    }
     if policy.reserve_output_tokens != 0 {
         // Never fall back to a larger explicit limit when the model cap is unknown.
         policy.target_tokens = preparation.reserve_target;
@@ -1234,7 +1261,12 @@ fn plan_provider_call(
     }
     Ok(Draft {
         candidate: rendered.filter(|value| value != &request),
-        text: request,
+        // The binding returns the original host object, not the classification shape.
+        text: if opaque_chat_part.is_some() {
+            String::new()
+        } else {
+            request
+        },
         kind: "json_messages".into(),
         format: preparation.format,
         mode,

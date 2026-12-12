@@ -53,6 +53,87 @@ test('public Chat tool text-part arrays patch only eligible text', async () => {
   } finally { tf.close(); }
 });
 
+test('non-JSON Chat tool text is kept without counting or writes', async () => {
+  const opaque = 2n ** 63n;
+  const body = { model: 'gpt-4o', messages: [
+    { role: 'assistant', tool_calls: [{ id: 'one', type: 'function', function: { name: 'lookup', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'one', content: [
+      { type: 'text', text: '{ "rows": [ 1, 2, 3 ] }' },
+      { type: 'text', text: opaque },
+    ] },
+  ] };
+  const dataDir = mkdtempSync(join(tmpdir(), 'tokenfold-sdk-opaque-unit-'));
+  const tf = new root.Tokenfold({ store: true, dataDir });
+  const receipts = [], counted = [];
+  const counter = action => {
+    counted.push(action);
+    throw new Error('no complete JSON request to count');
+  };
+  const options = { protocol: 'openai_chat', counter };
+  try {
+    const before = readdirSync(dataDir, { recursive: true });
+    const d = await tf.prepareRequest(body, { ...options, onReceipt: receipt => receipts.push(receipt) });
+    assert.equal(d.output, body);
+    assert.equal(d.changed, false);
+    assert.equal(d.exact, false);
+    assert.equal(d.reason, 'not_json');
+    assert.deepEqual([d.tokens_before, d.tokens_after, d.saved, d.would_save], [null, null, null, null]);
+    assert.equal(d.receipt.bypass.reason, 'not_json');
+    assert.deepEqual(d.receipt.sdk_accounting.output, { tokens: null, basis: 'unavailable' });
+    assert.equal(receipts.length, 1);
+    assert.equal(receipts[0].request_id, d.receipt.request_id);
+    assert.equal(tf.stats().calls, 1);
+    assert.equal(tf.stats().skips.not_json, 1);
+
+    await assert.rejects(tf.prepareRequest(body, { ...options, targetTokens: 100, requireTarget: true }),
+      err => err instanceof root.BudgetError && err.code === 'unknown' &&
+        err.receipt.sdk_accounting.output.basis === 'unavailable');
+    assert.deepEqual(counted, []);
+    assert.deepEqual(readdirSync(dataDir, { recursive: true }), before);
+
+    await assert.rejects(tf.prepare(opaque), { code: 'not_json' });
+    await assert.rejects(tf.prepareRequest({ model: opaque, messages: [] }, options), { code: 'not_json' });
+    const orphan = { ...body, messages: [{ ...body.messages[1], tool_call_id: 'unmatched' }] };
+    await assert.rejects(tf.prepareRequest(orphan, options), { code: 'not_json' });
+    const two = { ...body, messages: [body.messages[0], { ...body.messages[1], content: [
+      { type: 'text', text: NaN },
+      { type: 'text', text: opaque },
+    ] }] };
+    await assert.rejects(tf.prepareRequest(two, options), { code: 'not_json' });
+  } finally { tf.close(); rmSync(dataDir, { recursive: true, force: true }); }
+});
+
+test('opaque Chat fallback rejects sparse arrays before reading any holes', async () => {
+  const tool = { role: 'tool', tool_call_id: 'one', content: [{ type: 'text', text: 1n }] };
+  const sparseMessages = [];
+  sparseMessages[4] = tool;
+  const sparseParts = [];
+  sparseParts[4] = tool.content[0];
+  const cases = [
+    [sparseMessages, sparseMessages],
+    [[{ ...tool, content: sparseParts }], sparseParts],
+  ];
+  const tf = new root.Tokenfold();
+  const getDescriptor = Object.getOwnPropertyDescriptor;
+  try {
+    for (const [messages, sparse] of cases) {
+      let holes = 0;
+      let pending;
+      Object.getOwnPropertyDescriptor = (object, key) => {
+        const descriptor = getDescriptor(object, key);
+        if (object === sparse && !descriptor) holes++;
+        return descriptor;
+      };
+      try {
+        // The projection runs synchronously before the promise crosses into native code.
+        pending = tf.prepareRequest({ model: 'gpt-4o', messages }, { protocol: 'openai_chat' });
+      } finally { Object.getOwnPropertyDescriptor = getDescriptor; }
+      await assert.rejects(pending, { code: 'not_json' });
+      assert.equal(holes, 0);
+    }
+  } finally { tf.close(); }
+});
+
 test('explicit provider restore expands line blocks without using the retrieval store', async () => {
   const repeated = Array.from({length: 24}, (_, i) => `Dispatch ${i} reconciled the latest inventory manifest.\r\n`).join('');
   const protocol = 'openai_chat';

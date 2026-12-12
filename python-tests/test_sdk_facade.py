@@ -64,6 +64,57 @@ class TestSdkFacade(unittest.TestCase):
             self.assertNotIn(canary, str(result.receipt) + str(observed.receipt) + str(tf.stats()))
             self.assertFalse(list(Path(root).rglob("*.bin")))
 
+    def test_non_json_chat_tool_text_is_kept_without_counting_or_writes(self):
+        opaque = float("nan")
+        body = {"model": "gpt-4o", "messages": [
+            {"role": "assistant", "tool_calls": [{"id": "one", "type": "function",
+                "function": {"name": "lookup", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "one", "content": [
+                {"type": "text", "text": '{ "rows": [ 1, 2, 3 ] }'},
+                {"type": "text", "text": opaque},
+            ]},
+        ]}
+        receipts, counted = [], []
+
+        def counter(action):
+            counted.append(action)
+            raise AssertionError("no complete JSON request to count")
+
+        with TemporaryDirectory() as root, Tokenfold(store=True, data_dir=root) as tf:
+            before = set(Path(root).rglob("*"))
+            result = tf.prepare_request(body, protocol="openai_chat", counter=counter, on_receipt=receipts.append)
+            self.assertIs(result.output, body)
+            self.assertFalse(result.changed)
+            self.assertFalse(result.exact)
+            self.assertEqual(result.reason, "not_json")
+            self.assertEqual((result.tokens_before, result.tokens_after, result.saved, result.would_save),
+                             (None, None, None, None))
+            self.assertEqual(result.receipt["bypass"]["reason"], "not_json")
+            self.assertEqual(result.receipt["sdk_accounting"]["output"], {"tokens": None, "basis": "unavailable"})
+            self.assertEqual(len(receipts), 1)
+            self.assertEqual(receipts[0]["request_id"], result.receipt["request_id"])
+            self.assertEqual(tf.stats().calls, 1)
+            self.assertEqual(tf.stats().skips.get("not_json"), 1)
+
+            with self.assertRaises(BudgetError) as required:
+                tf.prepare_request(body, protocol="openai_chat", counter=counter,
+                                   target_tokens=100, require_target=True)
+            self.assertEqual(required.exception.code, "unknown")
+            self.assertEqual(required.exception.receipt["sdk_accounting"]["output"]["basis"], "unavailable")
+            self.assertFalse(counted)
+            self.assertEqual(set(Path(root).rglob("*")), before)
+
+            with self.assertRaises(InputError) as standalone:
+                tf.prepare(opaque)
+            self.assertEqual(standalone.exception.code, "not_json")
+            with self.assertRaises(InputError) as envelope:
+                tf.prepare_request({"model": opaque, "messages": []}, protocol="openai_chat")
+            self.assertEqual(envelope.exception.code, "not_json")
+            orphan = {**body, "messages": [{**body["messages"][1], "tool_call_id": "unmatched"}]}
+            with self.assertRaises(InputError) as unit:
+                tf.prepare_request(orphan, protocol="openai_chat")
+            self.assertEqual(unit.exception.code, "not_json")
+
     def test_format_hints_do_not_treat_business_objects_as_provider_requests(self):
         body = {"messages": [{"role": "tool", "content": '{ "result": [ 1, 2 ] }'}], "id": 1}
         source = json.dumps(body, indent=2)
