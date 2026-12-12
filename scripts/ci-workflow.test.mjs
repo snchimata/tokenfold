@@ -211,6 +211,7 @@ test("Core latency diagnostics run only the selected bench profiles on labeled s
     [...diagnostics.matchAll(/cargo bench (.*)/g)].map(([, args]) => args.replace(/\)"$/, "")),
     ["--locked -j 1 -p tokenfold-core --bench compression_bench -- --deadline-probe",
      "--locked -j 1 -p tokenfold-core --bench compression_bench -- --c13-preview",
+    "--locked -j 1 -p tokenfold-core --bench compression_bench -- --c13-durable 5",
      "--locked -j 1 -p tokenfold-core --bench compression_bench -- --c10 42"],
   );
   assert.match(diagnostics, /id: deadline_probe/);
@@ -219,6 +220,16 @@ test("Core latency diagnostics run only the selected bench profiles on labeled s
   assert.match(diagnostics, /\$GITHUB_STEP_SUMMARY/);
   assert.match(diagnostics, /- name: C10 exact 2 MB JSON diagnostic \(21 warm samples\)\n +if: \$\{\{ !cancelled\(\) && \(steps.deadline_probe.outcome == 'success' \|\| steps.deadline_probe.outcome == 'failure'\) \}\}\n +run: \|\n[\s\S]*peak live allocation including input \(not RSS\)[\s\S]*shared-runner candidate sample does not qualify RC or GA\.[\s\S]*\n +cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c10 42$/m);
   assert.equal((workflow.match(/--c13-preview\b/g) ?? []).length, 2);
+});
+
+test("C13 durable publication is a distinct advisory probe without a new latency gate", () => {
+  const diagnostics = workflow.match(/\n  core-latency-diagnostics:\n([\s\S]*?)\n  sdk-artifacts:/)?.[1];
+  assert.ok(diagnostics);
+  assert.match(diagnostics, /--c13-preview/);
+  assert.match(diagnostics, /--c13-durable 5/);
+  const probe = readFileSync(new URL("../crates/tokenfold-core/tests/fixtures/c13.rs", import.meta.url), "utf8");
+  assert.match(probe, /"profile": "c13-durable"/);
+  assert.match(probe, /"publication_and_restoration_verified": true/);
 });
 
 test("the C7 deadline diagnostic rejects incomplete probe data before summarizing timing", () => {

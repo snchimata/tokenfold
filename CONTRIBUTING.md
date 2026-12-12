@@ -285,9 +285,15 @@ reuses one optimized Core benchmark build on a shared Ubuntu runner:
   no-store-write preview. The reported sample p95 is the maximum of those nine
   observations; a value at or above 20 ms fails this optional job.
 
+- **C13 durable publication:** Five warm measurements on fresh filesystem stores.
+  Time ends when compression and publication return; the probe then retrieves
+  every emitted marker and verifies the original bytes outside the timed region.
+  Its latency is advisory, with no new threshold. For a local run use
+  `cargo bench --locked -p tokenfold-core --bench compression_bench -- --c13-durable 9`.
+
 These sparse shared-runner measurements do not qualify population p95, cold or
-SDK/transport latency, durable publication or restore, or GA. Keep those
-results separate from the preview diagnostics.
+SDK/transport latency, restore latency, or GA. A temporary-store publication
+sample does not establish performance on production storage.
 
 
 ## Evaluation and human review

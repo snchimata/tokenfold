@@ -637,9 +637,21 @@ fn main() {
                 run_c10(seed, thresholds.c10);
                 return;
             }
+            if flag == "--c13-durable" && (1..=21).contains(&seed) {
+                #[cfg(feature = "tiktoken")]
+                {
+                    c13::measure_request_modes(&[(Fidelity::Reversible, false)], seed as usize);
+                    return;
+                }
+                #[cfg(not(feature = "tiktoken"))]
+                {
+                    eprintln!("C13 durable probe requires the pinned tiktoken estimator");
+                    std::process::exit(2);
+                }
+            }
         }
         eprintln!(
-            "usage: compression_bench [--seed <n> | --c10 <n> | --c13-preview | --c24 | --deadline-probe]"
+            "usage: compression_bench [--seed <n> | --c10 <n> | --c13-preview | --c13-durable <1..=21> | --c24 | --deadline-probe]"
         );
         std::process::exit(2);
     }

@@ -24,7 +24,7 @@ pub(super) fn thousand_pruning_rows() -> Vec<Value> {
 #[cfg(feature = "tiktoken")]
 pub(super) fn assert_preview_gate() {
     use std::time::Duration;
-    let p95 = measure_request_modes(&[(core_under_test::Fidelity::Reversible, true)])
+    let p95 = measure_request_modes(&[(core_under_test::Fidelity::Reversible, true)], 3)
         .expect("the reversible preview must be measured");
     let passed = p95 < Duration::from_millis(20);
     println!(
@@ -42,6 +42,7 @@ pub(super) fn assert_preview_gate() {
 #[cfg(feature = "tiktoken")]
 pub(super) fn measure_request_modes(
     modes: &[(core_under_test::Fidelity, bool)],
+    durable_samples: usize,
 ) -> Option<std::time::Duration> {
     use std::{
         sync::Arc,
@@ -62,7 +63,9 @@ pub(super) fn measure_request_modes(
     let mut preview_p95 = None;
     for &(fidelity, preview) in modes {
         let persists = fidelity == Fidelity::Reversible && !preview;
-        let mut times = vec![Duration::ZERO; if persists { 3 } else { 9 }];
+        assert!(!persists || (1..=21).contains(&durable_samples));
+        let mut times = vec![Duration::ZERO; if persists { durable_samples } else { 9 }];
+        let mut restored_rows = None;
         let mut warmup = Duration::ZERO;
         for elapsed in std::iter::once(&mut warmup).chain(&mut times) {
             let nonce = std::time::SystemTime::now()
@@ -91,6 +94,7 @@ pub(super) fn measure_request_modes(
             let start = Instant::now();
             let result = compress_with_estimator(request, &policy, &estimator).unwrap();
             *elapsed = start.elapsed();
+            assert!(result.report.estimator.is_exact);
             let output: Value = serde_json::from_slice(&result.bytes).unwrap();
             let rows = output["items"].as_array().unwrap();
             let live: Vec<_> = rows
@@ -109,6 +113,7 @@ pub(super) fn measure_request_modes(
             assert_eq!(pruning.pruned_items + live.len(), items.len());
             if fidelity == Fidelity::Reversible {
                 assert_eq!(rows.len(), items.len());
+                let mut restored = 0;
                 for (row, original) in rows.iter().zip(&items) {
                     let Some(marker) = row.get("$tf_ref") else {
                         assert_eq!(row, original);
@@ -125,7 +130,13 @@ pub(super) fn measure_request_modes(
                             fetched,
                             RetrievalOutcome::Found(serde_json::to_vec(original).unwrap())
                         );
+                        restored += 1;
                     }
+                }
+                if persists {
+                    assert_eq!(restored, pruning.pruned_items);
+                    assert!(restored_rows.is_none_or(|previous| previous == restored));
+                    restored_rows = Some(restored);
                 }
             } else {
                 assert_eq!(rows.len(), live.len());
@@ -144,8 +155,22 @@ pub(super) fn measure_request_modes(
             times[times.len() / 2],
             times[times.len() - 1]
         );
+        let p95 = times[(times.len() * 95).div_ceil(100) - 1];
         if preview {
-            preview_p95 = Some(times[(times.len() * 95).div_ceil(100) - 1]);
+            preview_p95 = Some(p95);
+        }
+        if persists {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "profile": "c13-durable",
+                    "input_bytes": input.len(),
+                    "samples_ms": times.iter().map(|time| time.as_secs_f64() * 1_000.0).collect::<Vec<_>>(),
+                    "p95_ms": p95.as_secs_f64() * 1_000.0,
+                    "restored_rows_per_call": restored_rows.expect("at least one durable sample"),
+                    "publication_and_restoration_verified": true,
+                }),
+            );
         }
     }
     preview_p95

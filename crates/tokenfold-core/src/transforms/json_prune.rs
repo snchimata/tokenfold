@@ -1982,11 +1982,14 @@ mod tests {
     fn thousand_row_pruning_end_to_end_with_exact_tokens() {
         use crate::Fidelity;
 
-        let _ = c13::measure_request_modes(&[
-            (Fidelity::Lossy, false),
-            (Fidelity::Reversible, true),
-            (Fidelity::Reversible, false),
-        ]);
+        let _ = c13::measure_request_modes(
+            &[
+                (Fidelity::Lossy, false),
+                (Fidelity::Reversible, true),
+                (Fidelity::Reversible, false),
+            ],
+            3,
+        );
     }
 
     #[cfg(feature = "tiktoken")]
