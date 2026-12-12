@@ -1104,6 +1104,7 @@ pub enum ProviderPayload<'a> {
 pub enum OpaqueToolPart {
     Chat([usize; 2]),
     Anthropic([usize; 3]),
+    Responses([usize; 2]),
 }
 
 pub type ProviderAdapter = fn(
@@ -1145,6 +1146,8 @@ struct ProviderCall {
     #[serde(default)]
     opaque_anthropic_part: Option<[usize; 3]>,
     #[serde(default)]
+    opaque_responses_part: Option<[usize; 2]>,
+    #[serde(default)]
     options: PrepareOptions,
     store: Option<restore::StoreOptions>,
 }
@@ -1155,6 +1158,7 @@ fn plan_provider_call(
         request,
         opaque_chat_part,
         opaque_anthropic_part,
+        opaque_responses_part,
         options,
         store,
     }: ProviderCall,
@@ -1163,11 +1167,16 @@ fn plan_provider_call(
     client: Option<&SdkClient>,
     start: Instant,
 ) -> Result<Draft, ErrorData> {
-    let opaque = match (opaque_chat_part, opaque_anthropic_part) {
-        (None, None) => None,
-        (Some(part), None) => Some(OpaqueToolPart::Chat(part)),
-        (None, Some(part)) => Some(OpaqueToolPart::Anthropic(part)),
-        (Some(_), Some(_)) => return Err(ErrorData::new(Code::BadOption)),
+    let opaque = match (
+        opaque_chat_part,
+        opaque_anthropic_part,
+        opaque_responses_part,
+    ) {
+        (None, None, None) => None,
+        (Some(part), None, None) => Some(OpaqueToolPart::Chat(part)),
+        (None, Some(part), None) => Some(OpaqueToolPart::Anthropic(part)),
+        (None, None, Some(part)) => Some(OpaqueToolPart::Responses(part)),
+        _ => return Err(ErrorData::new(Code::BadOption)),
     };
     let shape_only = opaque.is_some();
     if options.format.is_some() || options.query.is_some() || (stepped && shape_only) {

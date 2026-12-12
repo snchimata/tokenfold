@@ -3353,6 +3353,93 @@ fn opaque_anthropic_tool_text_requires_a_linked_result_prefix() {
 }
 
 #[test]
+fn opaque_responses_tool_text_requires_a_complete_local_call_batch() {
+    let shape = json!({"model":"gpt-4o", "input":[
+        {"type":"reasoning","encrypted_content":"opaque fixture"},
+        {"type":"function_call","call_id":"one","name":"lookup","arguments":"{}"},
+        {"type":"custom_tool_call","call_id":"two","name":"lookup","input":"opaque grammar"},
+        {"type":"function_call_output","call_id":"one","status":"completed",
+         "output":[{"type":"input_text","text":"ordinary fixture"}]},
+        {"type":"custom_tool_call_output","call_id":"two","status":"completed",
+         "output":[{"type":"input_text","text":"ordinary fixture"}]}
+    ]});
+    let call = |body: &Value, index: usize, options: Value| {
+        native_wire(&json!({
+            "protocol":"openai_responses", "request":body.to_string(),
+            "opaque_responses_part":[index,0], "options":options,
+        }))
+    };
+    for index in [3, 4] {
+        let mut body = shape.clone();
+        body["input"][index]["output"][0]["text"] = Value::Null;
+        let admitted = call(&body, index, json!({"policy":{"deadline_ms":0}}));
+        assert_eq!(admitted["reason"], "not_json", "{index}: {admitted}");
+        assert_eq!(admitted["changed"], false);
+        assert_eq!(admitted["output"], "", "opaque shape must not be returned");
+        assert_eq!(admitted["tokens_before"], Value::Null);
+        assert_eq!(admitted["tokens_after"], Value::Null);
+        assert_eq!(
+            admitted["receipt"]["sdk_accounting"]["output"]["basis"],
+            "unavailable"
+        );
+        assert!(admitted["receipt"]["retrieval"].is_null());
+
+        let hard = call(
+            &body,
+            index,
+            json!({"target_tokens":100,"require_target":true}),
+        );
+        assert_eq!(hard["error"]["code"], "unknown", "{hard}");
+        assert!(hard.get("output").is_none());
+    }
+
+    let mut shape = shape;
+    shape["input"][3]["output"][0]["text"] = Value::Null;
+    let refuse = |body: &Value, index| {
+        let refused = call(body, index, json!({}));
+        assert_eq!(refused["error"]["code"], "not_json", "{body}: {refused}");
+        assert!(refused.get("output").is_none());
+    };
+    for (path, invalid) in [
+        ("/input/2/call_id", json!("one")),
+        ("/input/4/call_id", json!("one")),
+        ("/input/2/input", json!(false)),
+        ("/input/3/type", json!("custom_tool_call_output")),
+        ("/input/3/status", json!("in_progress")),
+        ("/input/4/status", json!("in_progress")),
+        ("/input/3/output/0/type", json!("input_file")),
+        ("/input/3/output/0/text", json!("not opaque")),
+    ] {
+        let mut body = shape.clone();
+        *body.pointer_mut(path).unwrap() = invalid;
+        refuse(&body, 3);
+    }
+    let mut split = shape.clone();
+    split["input"].as_array_mut().unwrap().insert(
+        4,
+        json!({"type":"message","role":"user","content":"split the result batch"}),
+    );
+    refuse(&split, 3);
+    let continuation = json!({"previous_response_id":"remote-only",
+                              "input":[shape["input"][3].clone()]});
+    refuse(&continuation, 0);
+
+    let mut separate_calls = shape.clone();
+    separate_calls["input"].as_array_mut().unwrap().insert(
+        2,
+        json!({"type":"reasoning","encrypted_content":"opaque separator"}),
+    );
+    assert_eq!(call(&separate_calls, 4, json!({}))["reason"], "not_json");
+
+    let mut repeated = shape;
+    repeated["input"].as_array_mut().unwrap().extend([
+        json!({"type":"message","role":"user","content":"new group"}),
+        json!({"type":"function_call_output","call_id":"one","output":"duplicate result"}),
+    ]);
+    refuse(&repeated, 3);
+}
+
+#[test]
 fn timed_native_provider_retains_the_baseline_when_its_count_is_unavailable() {
     let body = FIXTURES[0]
         .render(

@@ -166,6 +166,66 @@ class TestSdkFacade(unittest.TestCase):
             self.assertFalse(counted)
             self.assertEqual(set(Path(root).rglob("*")), before)
 
+    def test_non_json_responses_tool_text_requires_a_complete_local_mixed_batch(self):
+        calls = [
+            {"type": "function_call", "call_id": "func", "name": "lookup", "arguments": "{}"},
+            {"type": "custom_tool_call", "call_id": "custom", "name": "query", "input": "ordinary grammar"},
+        ]
+        note = {"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "Keep the unrelated message"},
+        ]}
+        opaque = float("nan")
+        counted, receipts = [], []
+
+        def request(items):
+            return {"model": "gpt-4o", "previous_response_id": "resp_history", "input": items}
+
+        def counter(action):
+            counted.append(action)
+            raise AssertionError("opaque request must not be counted")
+
+        with TemporaryDirectory() as root, Tokenfold(store=True, data_dir=root) as tf:
+            before = set(Path(root).rglob("*"))
+            for target in range(len(calls)):
+                outputs = [
+                    {"type": call["type"] + "_output", "call_id": call["call_id"], "status": "completed",
+                     "output": [{"type": "input_text", "text": '{ "rows": [ 1, 2, 3 ] }'},
+                                {"type": "input_text", "text": opaque if index == target else "Other text"}]}
+                    for index, call in enumerate(calls)
+                ]
+                body = request([*calls, *outputs, note])
+                with self.subTest(kind=outputs[target]["type"]):
+                    skips = tf.stats().skips.get("not_json", 0)
+                    decision = tf.prepare_request(body, protocol="openai_responses", counter=counter,
+                                                  on_receipt=receipts.append)
+                    self.assertIs(decision.output, body)
+                    self.assertFalse(decision.changed)
+                    self.assertFalse(decision.exact)
+                    self.assertEqual(decision.reason, "not_json")
+                    self.assertEqual((decision.tokens_before, decision.tokens_after), (None, None))
+                    self.assertEqual(decision.receipt["sdk_accounting"]["output"],
+                                     {"tokens": None, "basis": "unavailable"})
+                    self.assertEqual(receipts[-1]["request_id"], decision.receipt["request_id"])
+                    self.assertEqual(tf.stats().skips.get("not_json"), skips + 1)
+                    with self.assertRaises(BudgetError) as required:
+                        tf.prepare_request(body, protocol="openai_responses", counter=counter,
+                                           target_tokens=100, require_target=True)
+                    self.assertEqual(required.exception.code, "unknown")
+                    mismatched = outputs.copy()
+                    mismatched[target] = {**outputs[target], "type": outputs[1 - target]["type"]}
+                    for invalid in [
+                        request([*calls, *mismatched]),
+                        request([*calls, outputs[target]]),
+                        request([*calls, outputs[0], note, outputs[1]]),
+                        request([outputs[target]]),  # Continuation alone cannot prove local linkage.
+                    ]:
+                        with self.assertRaises(InputError) as error:
+                            tf.prepare_request(invalid, protocol="openai_responses", counter=counter)
+                        self.assertEqual(error.exception.code, "not_json")
+            self.assertEqual(len(receipts), 2)
+            self.assertFalse(counted)
+            self.assertEqual(set(Path(root).rglob("*")), before)
+
     def test_format_hints_do_not_treat_business_objects_as_provider_requests(self):
         body = {"messages": [{"role": "tool", "content": '{ "result": [ 1, 2 ] }'}], "id": 1}
         source = json.dumps(body, indent=2)

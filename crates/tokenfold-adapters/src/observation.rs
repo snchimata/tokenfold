@@ -1202,6 +1202,9 @@ fn prepare_provider_request(
             (AdapterFormat::AnthropicMessages, OpaqueToolPart::Anthropic(part)) => {
                 linked_opaque_anthropic_part(payload, part, &admission_expired)
             }
+            (AdapterFormat::OpenAiResponses, OpaqueToolPart::Responses(part)) => {
+                provider::linked_opaque_responses_part(payload, part, &admission_expired)
+            }
             _ => false,
         };
         if !linked {

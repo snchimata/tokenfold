@@ -63,6 +63,67 @@ impl<'a> RawResponseItem<'a> {
     }
 }
 
+#[derive(Default)]
+struct ResponsesLinks<'a> {
+    calls: HashMap<&'a str, (usize, &'a Value)>,
+    batch_sizes: Vec<usize>,
+    in_call_batch: bool,
+    answered: HashSet<&'a str>,
+}
+
+impl<'a> ResponsesLinks<'a> {
+    fn record_non_output(&mut self, item: &'a Value) -> Option<()> {
+        if responses_output_type_for_call(item).is_none() {
+            self.in_call_batch = false;
+            return Some(());
+        }
+        if !self.in_call_batch {
+            self.batch_sizes.push(0);
+            self.in_call_batch = true;
+        }
+        let batch = self.batch_sizes.len() - 1;
+        let id = item["call_id"].as_str().filter(|id| !id.is_empty())?;
+        if self.answered.contains(id) || self.calls.insert(id, (batch, item)).is_some() {
+            return None;
+        }
+        self.batch_sizes[batch] += 1;
+        Some(())
+    }
+
+    // None is an invalid result; Some(None) is a result without a visible local call.
+    fn link_output(&mut self, item: &'a Value) -> Option<Option<(usize, &'a Value)>> {
+        self.in_call_batch = false;
+        let id = item["call_id"].as_str().filter(|id| !id.is_empty())?;
+        if !self.answered.insert(id) {
+            return None;
+        }
+        let call = self.calls.get(id).copied();
+        if call
+            .is_some_and(|(_, call)| responses_output_type_for_call(call) != item["type"].as_str())
+        {
+            return None;
+        }
+        Some(call)
+    }
+
+    fn complete(&self, counts: &HashMap<usize, usize>, expired: impl Fn() -> bool) -> bool {
+        counts
+            .iter()
+            .all(|(&batch, &count)| !expired() && self.batch_sizes[batch] == count)
+    }
+}
+
+fn responses_server_context(baseline: &Value) -> bool {
+    [
+        baseline["previous_response_id"].as_str(),
+        baseline["conversation"].as_str(),
+        baseline["conversation"]["id"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|id| !id.is_empty())
+}
+
 pub(super) fn responses_units<'a>(
     baseline: &'a Value,
     payload: &'a str,
@@ -87,68 +148,34 @@ pub(super) fn responses_units<'a>(
     else {
         return Vec::new();
     };
-    let server_context = [
-        baseline["previous_response_id"].as_str(),
-        baseline["conversation"].as_str(),
-        baseline["conversation"]["id"].as_str(),
-    ]
-    .into_iter()
-    .flatten()
-    .any(|id| !id.is_empty());
+    let server_context = responses_server_context(baseline);
     let protect_unresolved = server_context && crate::tools::catalog_declares_retrieve(baseline);
-    let mut calls = HashMap::new();
-    let mut batch_sizes = Vec::<usize>::new();
-    let mut in_call_batch = false;
-    let mut answered = HashSet::new();
+    let mut links = ResponsesLinks::default();
     let mut selected = Vec::new();
     let mut group = Vec::new();
     let mut group_counts = HashMap::<usize, usize>::new();
     let mut eligible_group = true;
-    let complete = |counts: &HashMap<usize, usize>, sizes: &[usize]| {
-        counts.iter().all(|(&batch, &count)| sizes[batch] == count)
-    };
     for (index, (item, raw)) in items.iter().zip(input).enumerate() {
         if expired() {
             return Vec::new();
         }
         if !is_responses_tool_output(item) {
-            if eligible_group && complete(&group_counts, &batch_sizes) {
+            if eligible_group && links.complete(&group_counts, || false) {
                 selected.append(&mut group);
             }
             group.clear();
             group_counts.clear();
             eligible_group = true;
-            if responses_output_type_for_call(item).is_some() {
-                if !in_call_batch {
-                    batch_sizes.push(0);
-                    in_call_batch = true;
-                }
-                let batch = batch_sizes.len() - 1;
-                if !item["call_id"].as_str().is_some_and(|id| {
-                    !id.is_empty()
-                        && !answered.contains(id)
-                        && calls.insert(id, (batch, item)).is_none()
-                }) {
-                    return Vec::new();
-                }
-                batch_sizes[batch] += 1;
-            } else {
-                in_call_batch = false;
+            if links.record_non_output(item).is_none() {
+                return Vec::new();
             }
             continue;
         }
-        in_call_batch = false;
         eligible_group &= index >= frozen;
-        let Some(id) = item["call_id"].as_str().filter(|id| !id.is_empty()) else {
+        let Some(link) = links.link_output(item) else {
             return Vec::new();
         };
-        if !answered.insert(id) {
-            return Vec::new();
-        }
-        let (tool, mcp, arguments) = if let Some(&(batch, call)) = calls.get(id) {
-            if responses_output_type_for_call(call) != item["type"].as_str() {
-                return Vec::new();
-            }
+        let (tool, mcp, arguments) = if let Some((batch, call)) = link {
             *group_counts.entry(batch).or_default() += 1;
             if call["type"] == "custom_tool_call" {
                 eligible_group &= call["input"].is_string();
@@ -180,10 +207,73 @@ pub(super) fn responses_units<'a>(
             }
         }
     }
-    if eligible_group && complete(&group_counts, &batch_sizes) {
+    if eligible_group && links.complete(&group_counts, || false) {
         selected.append(&mut group);
     }
     selected
+}
+
+pub(super) fn linked_opaque_responses_part(
+    payload: &[u8],
+    [target, part]: [usize; 2],
+    expired: &dyn Fn() -> bool,
+) -> bool {
+    let Ok(Some(wire)) = parse_unambiguous_json_checked(payload, expired) else {
+        return false;
+    };
+    let Some(items) = wire["input"].as_array() else {
+        return false;
+    };
+    let Some(part) = items
+        .get(target)
+        .filter(|item| is_responses_tool_output(item))
+        .and_then(|item| item["output"].as_array()?.get(part))
+    else {
+        return false;
+    };
+    if part["type"] != "input_text" || part.get("text") != Some(&Value::Null) {
+        return false;
+    }
+
+    let server_context = responses_server_context(&wire);
+    let mut links = ResponsesLinks::default();
+    let mut counts = HashMap::new();
+    let mut group_valid = true;
+    let mut contains_target = false;
+    let mut proved = false;
+    for (index, item) in items.iter().enumerate() {
+        if expired() {
+            return false;
+        }
+        if !is_responses_tool_output(item) {
+            if contains_target {
+                if !group_valid || !links.complete(&counts, expired) {
+                    return false;
+                }
+                proved = true;
+            }
+            contains_target = false;
+            group_valid = true;
+            counts.clear();
+            if links.record_non_output(item).is_none() {
+                return false;
+            }
+            continue;
+        }
+        contains_target |= index == target;
+        match links.link_output(item) {
+            Some(Some((batch, call))) => {
+                *counts.entry(batch).or_default() += 1;
+                group_valid &= (item["status"].is_null() || item["status"] == "completed")
+                    && (item["output"].is_string() || item["output"].is_array())
+                    && (call["type"] != "custom_tool_call" || call["input"].is_string());
+            }
+            Some(None) if server_context => group_valid = false,
+            _ => return false,
+        }
+    }
+    let proved = proved || (contains_target && group_valid && links.complete(&counts, expired));
+    proved && !expired()
 }
 
 fn response_item_units<'a>(

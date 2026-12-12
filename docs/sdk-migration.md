@@ -37,10 +37,12 @@ those checks after the optional deadline; if admission cannot be verified,
 the SDK returns no output. An unavailable token count never satisfies a hard
 target. An explicit zero deadline still skips optional preparation.
 
-For a linked OpenAI Chat or Anthropic Messages tool result containing one non-JSON numeric text part,
-`prepare_request` / `prepareRequest` can return the original request with a
+For a linked OpenAI Chat, OpenAI Responses, or Anthropic Messages tool result
+containing one non-JSON numeric text part, `prepare_request` / `prepareRequest`
+can return the original request with a
 `not_json` skip and unavailable counts. It does not count or store a substitute.
-Other non-JSON shapes may still be rejected, as are invalid provider envelopes.
+Other non-JSON shapes may still be rejected, as is unverified tool linkage. This
+check does not validate the provider's complete request schema.
 
 By default, SDK provider calls use the bundled model registry. Naming a model
 in the request does not load local overrides. The explicit SDK `model` option
