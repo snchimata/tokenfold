@@ -58,17 +58,19 @@ class _Projection:
                 raise _InlineCap
 
     def scalar(self, value):
-        if type(value) is str:
+        kind = type(value)
+        if kind is str:
             self.spend(len(value))
             return value
-        return value if type(value) in (bool, int) else None
+        return value if kind is bool or kind is int else None
 
     def fields(self, obj, *keys):
         self.spend(len(keys) + 2)
         return {key: self.scalar(obj[key]) for key in keys if key in obj} if type(obj) is dict else {}
 
     def sequence(self, obj, project):
-        if type(obj) not in (list, tuple):
+        kind = type(obj)
+        if kind is not list and kind is not tuple:
             return None
         self.spend(len(obj) + 2)
         return [project(item) if type(item) is dict else None for item in obj]
@@ -198,22 +200,23 @@ def _apply(original, baseline, patches):
         node[None] = patch["text"]
 
     def copy(value, source, tree):
+        kind = type(value)
         if None in tree:
-            if len(tree) != 1 or type(value) is not str or value != source:
+            if len(tree) != 1 or kind is not str or type(source) is not str or value != source:
                 raise ValueError("wrapper request changed before patch")
             return tree[None]
-        if type(value) is dict and type(source) is dict:
+        if kind is dict and type(source) is dict:
             result = value.copy()
             for part, child in tree.items():
                 result[part] = copy(value[part], source[part], child)
-        elif type(value) in (list, tuple) and type(source) is list:
+        elif (kind is list or kind is tuple) and type(source) is list:
             result = list(value)
             for part, child in tree.items():
                 index = int(part)
                 if index < 0 or str(index) != part:
                     raise ValueError("invalid wrapper patch index")
                 result[index] = copy(value[index], source[index], child)
-            if type(value) is tuple:
+            if kind is tuple:
                 return tuple(result)
         else:
             raise ValueError("invalid wrapper patch path")

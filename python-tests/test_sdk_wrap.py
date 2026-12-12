@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 
 from tokenfold import _native
-from tokenfold._provider_wrap import _InlineCap, _Projection
+from tokenfold._provider_wrap import _InlineCap, _Projection, _apply
 from tokenfold._sdk import InputError, Tokenfold, UnavailableError
 
 
@@ -47,6 +47,45 @@ class SyncResponses(SyncChat):
     def __init__(self, sent=None):
         super().__init__(sent)
         self.responses = SimpleNamespace(create=self.send)
+
+
+class TestWrapperShapes(unittest.TestCase):
+    def test_projection_and_patch_use_exact_types_without_host_comparison(self):
+        seen = []
+
+        class SpoofingType(type):
+            def __eq__(self, other):
+                seen.append("type comparison")
+                return True
+
+        class Opaque(metaclass=SpoofingType):
+            def __len__(self):
+                seen.append("length")
+                return 1
+
+            def __iter__(self):
+                seen.append("iteration")
+                return iter([ORIGINAL])
+
+            def __getitem__(self, index):
+                seen.append("indexing")
+                return ORIGINAL
+
+        projection = _Projection(1024)
+        value = Opaque()
+        with self.subTest("scalar"):
+            self.assertIsNone(projection.scalar(value))
+            self.assertEqual(seen, [])
+        seen.clear()
+        with self.subTest("sequence"):
+            self.assertIsNone(projection.sequence(value, lambda item: item))
+            self.assertEqual(seen, [])
+        seen.clear()
+        with self.subTest("patch container"):
+            with self.assertRaisesRegex(ValueError, "invalid wrapper patch path"):
+                _apply({"messages": value}, {"messages": [ORIGINAL]},
+                       [{"path": "/messages/0", "text": PATCHED}])
+            self.assertEqual(seen, [])
 
 
 class TestResponsesProjection(unittest.TestCase):
