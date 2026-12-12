@@ -617,19 +617,21 @@ fn proxy_retrieval_tool_is_part_of_the_admitted_reversible_wire_candidate() {
         assert_eq!(parsed["tools"].as_array().unwrap().last(), Some(&tool));
         let marked = parsed.pointer(fixture.unit_path).unwrap().as_str().unwrap();
         assert!(marked.contains("$tf_ref"));
-        let expected = fixture.render("queue-1", "queue-1", &fixture.wire(marked));
-        let expected = if index == 1 {
-            catalog_prefix(
-                &expected,
-                &format!("{},{tool}]", prefix_catalog.strip_suffix(']').unwrap()),
-            )
-        } else {
-            format!(
-                "{},\"tools\":[{tool}]}}",
-                expected.strip_suffix('}').unwrap()
-            )
+        let declare = |request: &str| {
+            if index == 1 {
+                catalog_prefix(
+                    request,
+                    &format!("{},{tool}]", prefix_catalog.strip_suffix(']').unwrap()),
+                )
+            } else {
+                format!(
+                    "{},\"tools\":[{tool}]}}",
+                    request.strip_suffix('}').unwrap()
+                )
+            }
         };
-        assert_eq!(text, expected, "{:?}", fixture.format);
+        let expected = fixture.render("queue-1", "queue-1", &fixture.wire(marked));
+        assert_eq!(text, declare(&expected), "{:?}", fixture.format);
         assert!(!root.exists(), "planning published an original");
 
         let alias = tool.to_string().replace(
@@ -637,13 +639,18 @@ fn proxy_retrieval_tool_is_part_of_the_admitted_reversible_wire_candidate() {
             "\"mcp__tokenfold__tokenfold_retrieve\"",
         );
         let original_wire = fixture.render("queue-1", "queue-1", &fixture.wire(&original));
-        let declared = catalog_prefix(&original_wire, &format!("[ {tool} ]"));
-        let declared = plan(&declared);
-        let (declared_wire, _) = declared.candidate.unwrap();
-        assert!(!declared.originals.is_empty());
+        // Identical forwarded bytes and planned originals do not prove the proxy owns the tool.
+        let declared = plan(&declare(&original_wire));
         assert_eq!(
-            serde_json::from_slice::<Value>(&declared_wire).unwrap()["tools"],
-            json!([tool]),
+            declared.candidate,
+            Some((bytes, tokens)),
+            "{:?}",
+            fixture.format
+        );
+        assert_eq!(
+            declared.originals, prepared.originals,
+            "{:?}",
+            fixture.format
         );
         let aliased = catalog_prefix(&original_wire, &format!("[{alias}]"));
         let forced = catalog_prefix(&original_wire, r#"[],"tool_choice":"none""#);
@@ -681,6 +688,10 @@ fn proxy_retrieval_tool_is_part_of_the_admitted_reversible_wire_candidate() {
             .unwrap_or_else(|_| panic!("failed to check retrieval tool overhead"));
     assert_eq!(staged.reason, Some("retrieve_tool_overhead"));
     assert!(staged.candidate.is_none() && staged.originals.is_empty());
+    assert!(
+        !root.exists(),
+        "an admitted or rejected plan published an original"
+    );
     let mut timed = policy;
     timed.deadline_ms = Some(1);
     let spent = plan_reversible_forwarding(
