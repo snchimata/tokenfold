@@ -137,6 +137,36 @@ invalid or oversized ledger (over 16 MiB) as unavailable, not partial totals.
 If a read races an append and sees an incomplete record, try again after the
 write finishes. There is no upload or automatic SDK ledger cleanup.
 
+### Prepare a Bedrock Converse request before signing
+
+Pass ordinary Python request kwargs to `prepare_converse` before handing them
+to your existing AWS SDK. Use the same helper with `converse_stream`:
+
+```python
+from tokenfold.integrations.bedrock import prepare_converse
+
+# bedrock is your already configured Bedrock Runtime client.
+prepared = prepare_converse({"modelId": model_id, "messages": messages})
+response = bedrock.converse(**prepared)
+```
+
+Only embedded JSON **text** in the newest complete, successful client-tool
+exchange is eligible. The helper can remove JSON whitespace but not change
+literal content. It does not change structured `json` results, older
+messages, media, tools, or credentials. If the request carries reasoning,
+cache checkpoints, or a guardrail, or the tool calls and results do not match
+unambiguously, it returns the original request. Unsupported, over-limit, and
+unchanged requests also pass through. Keep the exact `prepared["messages"]`
+you send as conversation history for subsequent calls; do not modify request
+objects concurrently with preparation. [AWS documents Converse tool use and
+reasoning signature requirements](https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html).
+
+Tokenfold does not construct an AWS client, sign requests, or send anything.
+The caller's SDK owns authentication, signing, retries, and streaming. Local
+contract tests use Botocore's request serializer without a client or
+credentials; they do not test AWS service responses, billing, or a re-signing
+gateway. Never put this helper after signing a request.
+
 ### Wrap an OpenAI client in Node.js
 
 ```js
