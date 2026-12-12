@@ -1205,14 +1205,13 @@ const STATUS_CODE_KEYS: &[&str] = &["status", "status_code", "http_status", "cod
 const STATUS_LABEL_KEYS: &[&str] = &["status", "severity", "level"];
 const FAILURE_LABELS: &[&str] = &["error", "failed", "failure", "fatal", "critical"];
 
-/// Value-aware structural failure-signal detection — typed field checks, never substring
-/// matching on serialized text (which would false-positive on e.g. `"error_count": 0` or
-/// `"failed": false`, since those strings literally contain the flagged word).
-pub(super) fn has_structural_failure_signal(item: &Value) -> bool {
+#[cfg(test)]
+fn has_structural_failure_signal(item: &Value) -> bool {
     structural_failure_signal_checked(item, || false).unwrap_or(false)
 }
 
-fn structural_failure_signal_checked(
+/// Match typed failure fields, not substrings in serialized text. None means expiry.
+pub(super) fn structural_failure_signal_checked(
     item: &Value,
     mut expired: impl FnMut() -> bool,
 ) -> Option<bool> {

@@ -5,7 +5,7 @@ use std::fmt::Write;
 use serde_json::Value;
 
 use super::json_prune::{
-    DroppedItem, EvidenceProducer, has_structural_failure_signal, marker_json,
+    DroppedItem, EvidenceProducer, marker_json, structural_failure_signal_checked,
 };
 use crate::retrieval_store::{TEXT_FRAME_KEY, contains_inline_marker_checked, hex_sha256};
 use crate::router::{ContentKind, detect};
@@ -72,7 +72,11 @@ impl Planner<'_> {
             Value::Array(items) => {
                 for (index, child) in items.iter_mut().enumerate() {
                     // Keep the diagnostic in a failure row inline, not behind a reference.
-                    if !has_structural_failure_signal(child) {
+                    let Some(failure) = structural_failure_signal_checked(child, self.expired)
+                    else {
+                        return;
+                    };
+                    if !failure {
                         write!(pointer, "/{index}").expect("writing into a String");
                         self.walk(child, pointer);
                         pointer.truncate(start);
@@ -142,6 +146,43 @@ impl Planner<'_> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn offload_failure_audit_honors_expiry_before_staging_the_next_leaf() {
+        let opaque = "v8.4~Q_n-38:".repeat(420);
+        let stage = |status: &str, expired: &dyn Fn() -> bool| {
+            let mut value = serde_json::json!({"rows":[{"status":status}],"artifact":opaque});
+            let mut planner = Planner {
+                query: None,
+                ratio: 0.1,
+                namespace: "test",
+                expired,
+                originals: Vec::new(),
+            };
+            planner.walk(&mut value, &mut String::new());
+            planner.originals.len()
+        };
+        let polls = Cell::new(0);
+        assert_eq!(
+            stage("fatal", &|| {
+                polls.set(polls.get() + 1);
+                false
+            }),
+            1
+        );
+        let short_budget = polls.get();
+        let long_status = format!("fatal{}", " \t\u{3000}".repeat(8192));
+        assert_eq!(stage(&long_status, &|| false), 1);
+        polls.set(0);
+        assert_eq!(
+            stage(&long_status, &|| {
+                polls.set(polls.get() + 1);
+                polls.get() > short_budget
+            }),
+            0,
+            "expiry in the typed failure audit must stop the walker before the next leaf"
+        );
+    }
 
     #[test]
     fn final_offload_serialization_polls_before_releasing_the_proposal() {
