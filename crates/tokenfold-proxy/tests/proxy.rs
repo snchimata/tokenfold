@@ -8519,6 +8519,212 @@ fn retrieve_post_route_rejects_a_body_with_no_reference() {
 
 // ---- /stats, /v1/retrieve/stats ----
 
+#[test]
+fn metrics_scrapes_report_cumulative_histograms_without_forwarding_or_counting_scrapes() {
+    let (upstream, received) = spawn_echo_upstream();
+    let mut flags = LEGACY_ENVELOPE.to_vec();
+    flags.extend(["--workers", "1", "--no-env-proxy"]);
+    let proxy = ProxyProcess::start(&format!("http://{upstream}"), &flags);
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(10)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let scrape = || {
+        let response = client
+            .get(proxy.url("/metrics?scrape=private-fixture"))
+            .call()
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.headers()["content-type"],
+            "text/plain; version=0.0.4"
+        );
+        let body = body_text(response);
+        assert!(body.ends_with('\n'));
+        assert!(!body.contains("private-fixture"));
+        body
+    };
+    let sample = |body: &str, name: &str| {
+        let prefix = format!("{name} ");
+        body.lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("missing metric {name}"))
+            .parse::<f64>()
+            .unwrap()
+    };
+    let assert_histogram = |body: &str, name: &str, expected: u64| {
+        assert!(
+            body.lines()
+                .any(|line| line == format!("# TYPE {name} histogram"))
+        );
+        let prefix = format!("{name}_bucket{{le=\"");
+        let buckets: Vec<_> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix(&prefix))
+            .map(|bucket| {
+                let (limit, count) = bucket.split_once("\"} ").unwrap();
+                (limit, count.parse::<u64>().unwrap())
+            })
+            .collect();
+        assert!(buckets.len() >= 3, "{name}: {buckets:?}");
+        assert_eq!(buckets.last(), Some(&("+Inf", expected)));
+        assert!(buckets.windows(2).all(|pair| pair[0].1 <= pair[1].1));
+        let limits: Vec<_> = buckets[..buckets.len() - 1]
+            .iter()
+            .map(|(limit, _)| limit.parse::<f64>().unwrap())
+            .collect();
+        assert!(
+            limits
+                .iter()
+                .all(|limit| limit.is_finite() && *limit >= 0.0)
+        );
+        assert!(limits.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(sample(body, &format!("{name}_count")), expected as f64);
+        sample(body, &format!("{name}_sum"))
+    };
+    let families = [
+        "tokenfold_proxy_request_duration_seconds",
+        "tokenfold_proxy_local_transform_duration_seconds",
+        "tokenfold_proxy_local_token_savings_ratio",
+    ];
+    let before = scrape();
+    assert!(received.lock().unwrap().is_empty());
+    assert_eq!(
+        sample(&before, "tokenfold_proxy_requests_processed_total"),
+        0.0
+    );
+    assert_eq!(sample(&before, "tokenfold_proxy_queue_rejected_total"), 0.0);
+    for family in families {
+        assert_eq!(assert_histogram(&before, family, 0), 0.0);
+    }
+
+    let raw = serde_json::to_vec_pretty(&serde_json::json!({
+        "model":"gpt-4.1",
+        "messages":[{"role":"user","content":"private-fixture ".repeat(100)}]
+    }))
+    .unwrap();
+    let response = client
+        .post(proxy.url("/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .send(&raw)
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(body_text(response), r#"{"echo":true}"#);
+    assert!(received.lock().unwrap().len() < raw.len());
+    let events = wait_for_events(&proxy, 1);
+    let event = events.first().expect("provider attempt was measured");
+    assert!(event.estimator.as_ref().unwrap().is_exact);
+    let tokens_before = event.local_before_tokens.unwrap();
+    let tokens_after = event.local_after_tokens.unwrap();
+    assert!(tokens_before > tokens_after);
+    let expected_savings = (tokens_before - tokens_after) as f64 / tokens_before as f64;
+
+    // One worker makes the scrape follow completed request accounting without any sleeps.
+    let after = scrape();
+    assert_eq!(
+        sample(&after, "tokenfold_proxy_requests_processed_total"),
+        1.0
+    );
+    assert_eq!(sample(&after, "tokenfold_proxy_queue_rejected_total"), 0.0);
+    for family in families {
+        assert!(assert_histogram(&after, family, 1) > 0.0);
+    }
+    assert_eq!(
+        sample(&after, "tokenfold_proxy_local_token_savings_ratio_sum"),
+        expected_savings
+    );
+    assert_eq!(scrape(), after);
+    for (header, value, status) in [
+        ("Origin", "http://unlisted.invalid", 403),
+        ("Host", "unlisted.invalid", 421),
+    ] {
+        let response = client
+            .get(proxy.url("/metrics"))
+            .header(header, value)
+            .call()
+            .unwrap();
+        assert_eq!(response.status(), status);
+    }
+    assert_eq!(
+        client
+            .get(proxy.url("/metrics/not-a-route"))
+            .call()
+            .unwrap()
+            .status(),
+        404
+    );
+}
+
+#[test]
+fn metrics_savings_exclude_exact_observations_and_applied_estimates() {
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
+        .into();
+    let mut body = chat_with_one_tool_result();
+    body["model"] = "gpt-4.1".into();
+    let compact_tool = body["messages"][2]["content"].as_str().unwrap();
+    let tool: serde_json::Value = serde_json::from_str(compact_tool).unwrap();
+    body["messages"][2]["content"] = serde_json::to_string_pretty(&tool).unwrap().into();
+    let raw = serde_json::to_vec_pretty(&body).unwrap();
+
+    let mut savings_counts = Vec::new();
+    for observe in [false, true] {
+        let (upstream, received) = spawn_echo_upstream();
+        let mut flags = vec!["--workers", "1", "--no-env-proxy"];
+        if observe {
+            flags.extend(LEGACY_ENVELOPE);
+            flags.push("--observe");
+        } else {
+            flags.extend(["--observations", "--observation-min-content-bytes", "0"]);
+        }
+        let proxy = ProxyProcess::start(&format!("http://{upstream}"), &flags);
+        let forwarded = client
+            .post(proxy.url("/v1/chat/completions"))
+            .header("Content-Type", "application/json")
+            .send(&raw)
+            .unwrap();
+        assert_eq!(body_text(forwarded), r#"{"echo":true}"#);
+        let events = wait_for_events(&proxy, 1);
+        let event = &events[0];
+        assert_eq!(event.estimator.as_ref().unwrap().is_exact, observe);
+        assert!(event.local_transform_micros.is_some());
+        let before = event.local_before_tokens.unwrap();
+        let after = event.local_after_tokens.unwrap();
+        assert!(before > 0);
+        if observe {
+            assert_eq!(event.status.as_deref(), Some("observed"));
+            assert!(event.projected_saved_tokens.unwrap() > 0);
+            assert_eq!(after, before);
+            assert_eq!(*received.lock().unwrap(), raw);
+        } else {
+            assert!(after < before);
+            assert!(received.lock().unwrap().len() < raw.len());
+        }
+
+        let scrape = body_text(client.get(proxy.url("/metrics")).call().unwrap());
+        assert!(
+            scrape
+                .lines()
+                .any(|line| line == "tokenfold_proxy_local_transform_duration_seconds_count 1")
+        );
+        savings_counts.push(
+            scrape
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("tokenfold_proxy_local_token_savings_ratio_count ")
+                })
+                .unwrap()
+                .parse::<u64>()
+                .unwrap(),
+        );
+    }
+    assert_eq!(savings_counts, [0, 0], "applied heuristic, exact observe");
+}
+
 fn sample_ledger_record() -> tokenfold_core::stats::LedgerRecord {
     tokenfold_core::stats::LedgerRecord {
         request_id: "tc-proxytest1".to_string(),

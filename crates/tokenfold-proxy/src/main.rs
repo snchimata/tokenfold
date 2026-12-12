@@ -2,6 +2,7 @@ mod attempt_log;
 mod cache_layout;
 mod client_usage;
 mod context_limit;
+mod control;
 mod guard;
 mod private_file;
 mod receipt_store;
@@ -367,6 +368,7 @@ fn main() {
         attempt_log,
         receipts,
         context_limits: context_limit::Limits::default(),
+        metrics: control::Metrics::default(),
         idle_exit: cli.idle_exit_secs.map(Duration::from_secs),
         workers,
         queue_capacity,

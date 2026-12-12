@@ -102,7 +102,7 @@ impl Admission {
             let authenticated = match &self.token {
                 Some(token) => single_header(headers, TOKEN_HEADER)
                     .is_ok_and(|value| value.is_some_and(|value| token.matches(value.as_bytes()))),
-                None => self.allow_unauthenticated,
+                None => self.allow_unauthenticated && path != "/metrics",
             };
             if !authenticated {
                 return Err((401, "proxy token required"));
@@ -326,6 +326,42 @@ mod tests {
         assert_eq!(
             guard.check(&headers, remote, "/v1/models").unwrap_err().0,
             401
+        );
+    }
+
+    #[test]
+    fn metrics_requires_a_proxy_token_from_non_loopback_even_when_forwarding_is_open() {
+        let mut guard = Admission {
+            allowed_hosts: vec![authority("proxy.invalid").unwrap()],
+            token: None,
+            codex_key: None,
+            allow_unauthenticated: true,
+        };
+        let remote = Some("192.0.2.1:3100".parse().unwrap());
+        let local = Some("[::ffff:127.0.0.1]:3100".parse().unwrap());
+        let mut headers = vec![
+            Header::from_bytes("Host", "proxy.invalid:8787").unwrap(),
+            Header::from_bytes("X-Forwarded-For", "127.0.0.1").unwrap(),
+            Header::from_bytes("Authorization", "Bearer unit-test-token").unwrap(),
+        ];
+        assert!(guard.check(&headers, remote, "/v1/models").is_ok());
+        assert!(guard.check(&headers, local, "/metrics").is_ok());
+        assert_eq!(
+            guard.check(&headers, remote, "/metrics").unwrap_err().0,
+            401
+        );
+
+        guard.token = Some(ProxyToken::new(b"unit-test-token").unwrap());
+        assert_eq!(
+            guard.check(&headers, remote, "/metrics").unwrap_err().0,
+            401
+        );
+        headers.push(Header::from_bytes(TOKEN_HEADER, "unit-test-token").unwrap());
+        assert!(guard.check(&headers, remote, "/metrics").is_ok());
+        headers.push(Header::from_bytes("Origin", "http://unlisted.invalid").unwrap());
+        assert_eq!(
+            guard.check(&headers, remote, "/metrics").unwrap_err().0,
+            403
         );
     }
 

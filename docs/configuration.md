@@ -710,6 +710,26 @@ ambient HTTP proxies, and does not follow redirects or start a second proxy.
 parser errors still exit `2` and configuration resolution errors still exit `5`.
 An unusable effective probe address counts as a failed probe (`1`).
 
+### Proxy metrics
+
+Scrape `GET /metrics` for Prometheus text metrics. Loopback callers need no
+token; remote callers must send the configured `X-TokenFold-Proxy-Token`, even
+when `--allow-unauthenticated-bind` is set. The usual Host and Origin checks
+still apply. Scrapes are served locally, never forwarded upstream. Unlike the
+liveness endpoints, this endpoint shares the worker queue and can return 503
+when the queue is full.
+
+The metrics reset when the proxy restarts. The worker request counter and
+duration histogram exclude control routes and queue wait. The queue rejection
+counter includes any request rejected because the queue was full, including
+scrapes. The preparation duration histogram measures local provider request
+work, including observe-mode preparation. The savings histogram records the
+nonnegative fraction of local input tokens saved only when exact before and
+after counts and a nonzero input count are available. It excludes estimates
+and observe mode, and measures preparation rather than delivery or billing.
+Upstream retries do not count as new preparations. The only label is the fixed
+histogram bucket bound; scraping does not read the analytics ledger.
+
 ### Proxy workers and upstream connection pool
 
 The proxy defaults to twice the available CPU count, with 4–16 workers, to

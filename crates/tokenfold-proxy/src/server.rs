@@ -4,14 +4,10 @@
 //! through unbuffered, reject conflicting-framing (CL.TE/TE.CL) requests before any upstream
 //! call, and never log a credential header value. Alongside those provider-facing duties the
 //! proxy serves the tokenfold-native control routes `/v1/retrieve`, `/v1/retrieve/{hash}`,
-//! `/v1/retrieve/stats`, and `/stats`, backed by the same
-//! `tokenfold_core::retrieval_store`/`tokenfold_core::stats` modules the CLI uses.
+//! `/v1/retrieve/stats`, `/stats`, and `/metrics`.
 //!
-//! Deliberately still deferred (see `handle`'s route dispatch): `/stats-history`, `/metrics`
-//! (Prometheus), `/dashboard`, `/stats/reset`, `/cache/clear`, and the `/admin/*`/`/debug/*` dev
-//! surfaces. These are observability/ops extras beyond what makes the proxy contract complete
-//! and accurate — a Prometheus exporter, a static dashboard, and an admin-auth surface are
-//! each materially more scope than compressing, forwarding, and reporting honestly requires.
+//! Deliberately still deferred (see `handle`'s route dispatch): `/stats-history`, `/dashboard`,
+//! `/stats/reset`, `/cache/clear`, and the `/admin/*`/`/debug/*` dev surfaces.
 
 use std::cell::Cell;
 use std::io::{self, Cursor, Read, Write};
@@ -58,7 +54,9 @@ use ureq::http::{Uri, uri::PathAndQuery};
 
 use crate::{
     attempt_log::AttemptLog,
-    cache_layout, guard,
+    cache_layout,
+    control::Metrics,
+    guard,
     receipt_store::{Receipt, ReceiptStore},
     routes::{Routes, count_generation_path, provider_adapter},
     thinking,
@@ -117,6 +115,7 @@ pub struct ProxyConfig {
     pub attempt_log: Option<Arc<AttemptLog>>,
     pub receipts: Option<ReceiptStore>,
     pub context_limits: crate::context_limit::Limits,
+    pub metrics: Metrics,
     pub idle_exit: Option<Duration>,
     pub workers: usize,
     pub queue_capacity: usize,
@@ -249,7 +248,8 @@ pub fn run(config: &ProxyConfig, server: &tiny_http::Server, stopping: &AtomicBo
                     }
                     .to_owned();
                     let path = request.url().split('?').next().unwrap_or("");
-                    let route = guard::control_route(path).unwrap_or_else(|| provider_route(path));
+                    let control = guard::control_route(path);
+                    let route = control.unwrap_or_else(|| provider_route(path));
                     let status = if stopping.load(Ordering::SeqCst) {
                         reject_busy(request, "proxy is shutting down")
                     } else {
@@ -259,7 +259,11 @@ pub fn run(config: &ProxyConfig, server: &tiny_http::Server, stopping: &AtomicBo
                             500
                         })
                     };
-                    log_access(&method, route, status, start.elapsed());
+                    let elapsed = start.elapsed();
+                    if control.is_none() {
+                        config.metrics.record_request(elapsed);
+                    }
+                    log_access(&method, route, status, elapsed);
                     if let Some(idle) = idle {
                         idle.finished();
                     }
@@ -321,6 +325,7 @@ pub fn run(config: &ProxyConfig, server: &tiny_http::Server, stopping: &AtomicBo
             match queued {
                 Ok(()) => {}
                 Err(mpsc::TrySendError::Full(request)) => {
+                    config.metrics.record_queue_rejection();
                     reject_busy(request, "proxy queue is full");
                 }
                 Err(mpsc::TrySendError::Disconnected(request)) => {
@@ -469,6 +474,14 @@ fn handle(config: &ProxyConfig, mut request: Request) -> u16 {
             handle_retrieve_get(config, &headers, p, &url)
         }
         (Method::Get, "/stats") => handle_stats(config, &url),
+        (Method::Get, "/metrics") => {
+            let (status, mut response) = text_response(200, &config.metrics.render());
+            response.add_header(
+                Header::from_bytes("Content-Type", "text/plain; version=0.0.4").unwrap(),
+            );
+            response.add_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+            (status, response)
+        }
         _ if is_control => error_response(404, "unknown control route"),
         _ => handle_passthrough(
             config,
@@ -2048,6 +2061,15 @@ fn handle_passthrough(
         }
         spec.local_after_tokens = spec.local_before_tokens;
     }
+    // Sample preparation once: upstream retries reuse these bytes without re-compressing.
+    config.metrics.record_preparation(
+        spec.local_transform_micros,
+        spec.local_before_tokens
+            .zip(spec.local_after_tokens)
+            .filter(|_| {
+                !config.observe && spec.estimator.as_ref().is_some_and(|basis| basis.is_exact)
+            }),
+    );
     accounting.ledger = ledger.map(|store| {
         // Client-supplied values never become raw IDs in persistent telemetry.
         let id = client_request_id
@@ -3397,6 +3419,7 @@ mod response_tests {
                 attempt_log: None,
                 receipts: None,
                 context_limits: crate::context_limit::Limits::default(),
+                metrics: Metrics::default(),
                 identity: ProxyIdentity::new(
                     env!("CARGO_PKG_VERSION"),
                     Preset::Balanced,
