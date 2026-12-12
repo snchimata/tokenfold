@@ -81,6 +81,8 @@ def validate_approval(m, a):
                    "free-provider usage rates must be zero and bound to the frozen catalog")
     else:
         cd.require(a["credential_env"] is None and a["image"] is not None, "container credentials/image invalid")
+        cd.require(m["analysis"]["mode"] == "diagnostic",
+                   "local execution is diagnostic only until per-task safety evidence is supported")
     needs_docker = a["adapter"] == "container" or any(v["transformation"] == "tokenfold" for v in m["arms"].values())
     if needs_docker:
         cd.require(isinstance(a["docker_path"], str) and Path(a["docker_path"]).is_absolute(), "Docker must be an approved absolute executable")
@@ -342,6 +344,17 @@ def run(manifest_path, approval_path, out):
             read_artifact(task[k]).decode("utf-8")
         cd.require(task["snapshot_hash"] == task["source_hash"], "only immutable text snapshots are supported")
         cd.require(len(read_artifact(task["source_hash"])) + len(read_artifact(task["prompt_hash"])) + 128 <= m["limits"]["max_output_bytes"], "execution IPC input limit exceeded")
+    # Rebind only evidence referenced by the frozen scope, not arbitrary input paths.
+    evidence = [r["evidence_hash"] for r in m["cost_policy"]["rates"]]
+    if m["analysis"]["review_hash"] is not None:
+        review = cd.parse_json(read_artifact(m["analysis"]["review_hash"]))
+        cd.fields(review, "schema_version kind analysis_hash method independent approved reviewer evidence_hash", "method review")
+        cd.header(review, "method_review")
+        cd.hash_value(review["evidence_hash"], "review evidence")
+        evidence.append(review["evidence_hash"])
+    for h in evidence:
+        if h in m["bindings"]["artifacts"]:
+            read_artifact(h)
     catalog = None
     if approval["adapter"] == "openrouter_free":
         from contextdoctor_openrouter import validate_catalog

@@ -65,6 +65,30 @@ def approval(m):
             "external_data": "synthetic_only", "credential_env": None}
 
 
+def diagnostic_review_manifest(root):
+    m = executable_manifest(root)
+    a = m["analysis"]
+    a["method"] = "task_hoeffding_bonferroni"
+    evidence = b"Synthetic review evidence, not approval."
+    review = encode({"schema_version": "1.0", "kind": "contextdoctor.method_review",
+                     "analysis_hash": cd.canonical_digest({k: v for k, v in a.items() if k != "review_hash"}),
+                     "method": a["method"], "independent": False, "approved": False,
+                     "reviewer": "synthetic fixture", "evidence_hash": digest(evidence)})
+    price = b"Synthetic price evidence, no modeled or billed spend."
+    a["review_hash"] = digest(review)
+    m["cost_policy"]["rates"] = [{"model": m["pins"]["model"], "metric": "input",
+                                  "rate": "0", "per": 1, "currency": "USD", "evidence_hash": digest(price)}]
+    artifacts = {"review.json": review, "review-evidence.txt": evidence, "price-evidence.txt": price}
+    for name, raw in artifacts.items():
+        (root / name).write_bytes(raw)
+        m["bindings"]["artifacts"][digest(raw)] = name
+    m["bindings"]["artifacts"][digest("unrelated binding")] = "unrelated.txt"
+    m["content_hash"] = cd.canonical_digest(m)
+    (root / "experiment.json").write_bytes(encode(m))
+    (root / "approval.json").write_bytes(encode(approval(m)))
+    return m, artifacts
+
+
 class Execution(unittest.TestCase):
     def setUp(self):
         self.assertIsNotNone(runner, "bounded execution is not implemented")
@@ -135,6 +159,48 @@ class Execution(unittest.TestCase):
         self.assertEqual(r["counts"]["verified_successes"], {"baseline": 2, "candidate": 2})
         self.assertEqual(r["exposure"]["candidate"]["no_op"], 2)
         self.assertIsNone(r["economics"]["provider_billed"]["baseline"]["cost_per_verified_success"])
+
+    def test_run_preserves_frozen_review_and_bound_evidence_without_granting_a_claim(self):
+        m, artifacts = diagnostic_review_manifest(self.root)
+        out = self.root / "out"
+        with patch.object(runner.Container, "preflight"), patch.object(runner.Container, "invoke", return_value=b"YES"):
+            self.assertEqual(runner.run(self.root / "experiment.json", self.root / "approval.json", out), 0)
+        experiment = cd.load_experiment(out / "experiment.json", out / "episodes.jsonl")
+        self.assertEqual(experiment["manifest"]["content_hash"], m["content_hash"])
+        for raw in artifacts.values():
+            self.assertEqual(experiment["artifact_reader"](digest(raw)), raw)
+        self.assertNotIn(digest("unrelated binding"), experiment["manifest"]["bindings"]["artifacts"])
+        report = cd.build_report(experiment)
+        self.assertFalse(report["quality_gate"])
+        self.assertIn("invalid_method_review", report["claim_blockers"])
+
+    def test_tampered_frozen_evidence_fails_before_dispatch_or_output_creation(self):
+        for name in ("review.json", "review-evidence.txt", "price-evidence.txt"):
+            with self.subTest(name=name):
+                root = self.root / name
+                root.mkdir()
+                diagnostic_review_manifest(root)
+                (root / name).write_bytes(b"tampered")
+                with patch.object(runner.Container, "preflight") as preflight:
+                    with self.assertRaisesRegex(cd.ContractError, "execution input tampered"):
+                        runner.run(root / "experiment.json", root / "approval.json", root / "out")
+                preflight.assert_not_called()
+                self.assertFalse((root / "out").exists())
+
+    def test_local_claim_execution_is_refused_before_dispatch_or_output_creation(self):
+        m = executable_manifest(self.root)
+        m["analysis"]["mode"] = "claim"
+        m["content_hash"] = cd.canonical_digest(m)
+        (self.root / "experiment.json").write_bytes(encode(m))
+        (self.root / "approval.json").write_bytes(encode(approval(m)))
+        out = self.root / "out"
+        with patch.object(runner.Container, "preflight") as preflight, \
+             patch.object(runner.Container, "invoke", return_value=b"YES") as invoke:
+            with self.assertRaisesRegex(cd.ContractError, "local execution is diagnostic only"):
+                runner.run(self.root / "experiment.json", self.root / "approval.json", out)
+        preflight.assert_not_called()
+        invoke.assert_not_called()
+        self.assertFalse(out.exists())
 
     def test_container_command_is_networkless_readonly_nonroot_and_cleans_up(self):
         m = executable_manifest(self.root)

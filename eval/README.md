@@ -201,6 +201,16 @@ before supplying the approval. `implementation_hash()` binds all three modules;
 model. A changed implementation, schedule, manifest, image, executable or cap needs
 a new approval. There is no automatic approval, retry, resume or provider switch.
 
+The current local executor is diagnostic only: it compares final answer text
+but does not produce independent per-task safety evidence. It rejects
+`analysis.mode: claim` before dispatch. Offline validation and analysis of
+independently recorded bundles are unchanged.
+
+The runner hash-checks and copies a referenced method-review receipt and any
+bound supporting review or price evidence into the private output bundle.
+Missing optional evidence is not inferred, and staging evidence does not
+approve a method or qualify a result.
+
 The current local executor is deliberately narrow:
 
 - Immutable **text** snapshots; each task's snapshot equals its source hash.
