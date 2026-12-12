@@ -551,6 +551,51 @@ fn outbound_proxy_explicit_connect_is_only_for_provider_traffic() {
     tunnel.join().unwrap();
 }
 
+// Read CONNECT before replying: accepting only once the outer request finishes
+// observes a socket whose upstream deadline has already expired.
+fn refuse_one_gateway_connect(gateway: TcpListener, authority: String) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let socket = loop {
+            match gateway.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                result => panic!("CONNECT not received: {result:?}"),
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        socket
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, format!("CONNECT {authority} HTTP/1.1\r\n"));
+        loop {
+            line.clear();
+            assert_ne!(
+                reader.read_line(&mut line).unwrap(),
+                0,
+                "incomplete CONNECT"
+            );
+            if line == "\r\n" {
+                break;
+            }
+        }
+        reader.get_mut().write_all(
+            b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ).unwrap();
+    })
+}
+
 #[test]
 fn outbound_proxy_no_env_proxy_bypasses_the_ambient_gateway() {
     let gateway = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -580,7 +625,7 @@ fn outbound_proxy_no_env_proxy_bypasses_the_ambient_gateway() {
     // Without the opt-out, this routed request really does select the same ambient listener.
     let inherited = ProxyProcess::start_with_env(
         &origin,
-        &["--route", &route, "--upstream-timeout-secs", "1"],
+        &["--route", &route, "--upstream-timeout-secs", "3"],
         &[("ALL_PROXY", &ambient), ("NO_PROXY", ""), ("no_proxy", "")],
     );
     let client: ureq::Agent = ureq::Agent::config_builder()
@@ -588,22 +633,10 @@ fn outbound_proxy_no_env_proxy_bypasses_the_ambient_gateway() {
         .http_status_as_error(false)
         .build()
         .into();
+    let observer = refuse_one_gateway_connect(gateway, origin.trim_start_matches("http://").into());
     let response = client.get(inherited.url("/v1/models")).call().unwrap();
     assert!(!response.status().is_success());
-    let (socket, _) = gateway.accept().expect("ambient provider CONNECT");
-    socket.set_nonblocking(false).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    let mut request_line = String::new();
-    BufReader::new(socket).read_line(&mut request_line).unwrap();
-    assert_eq!(
-        request_line,
-        format!(
-            "CONNECT {} HTTP/1.1\r\n",
-            origin.trim_start_matches("http://")
-        )
-    );
+    observer.join().unwrap();
 }
 
 #[test]
@@ -997,7 +1030,7 @@ fn trusted_allowlist_keeps_default_loopback_direct_under_an_ambient_proxy() {
             "--allow-client-upstream",
             &origin,
             "--upstream-timeout-secs",
-            "1",
+            "3",
         ],
         &[("ALL_PROXY", &ambient), ("NO_PROXY", ""), ("no_proxy", "")],
     );
@@ -1015,28 +1048,14 @@ fn trusted_allowlist_keeps_default_loopback_direct_under_an_ambient_proxy() {
     );
 
     // A selected alternate still opts into ambient egress. It never reaches the origin directly.
+    let observer = refuse_one_gateway_connect(gateway, alternate.local_addr().unwrap().to_string());
     let forwarded = client
         .get(proxy.url("/v1/models"))
         .header("X-TokenFold-Upstream", origin)
         .call()
         .unwrap();
-    assert!(
-        !forwarded.status().is_success(),
-        "test gateway intentionally does not respond"
-    );
-    let (socket, _) = gateway
-        .accept()
-        .expect("expected a CONNECT request at the ambient gateway");
-    socket.set_nonblocking(false).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    let mut request_line = String::new();
-    BufReader::new(socket).read_line(&mut request_line).unwrap();
-    assert_eq!(
-        request_line,
-        format!("CONNECT {} HTTP/1.1\r\n", alternate.local_addr().unwrap())
-    );
+    assert!(!forwarded.status().is_success());
+    observer.join().unwrap();
     assert_eq!(
         alternate.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
