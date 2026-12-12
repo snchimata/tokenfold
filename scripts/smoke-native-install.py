@@ -1,12 +1,13 @@
 """Install and execute a verified same-run native pair without a registry or release."""
+import argparse
 import hashlib
 import importlib.util
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import tomllib
 
@@ -23,7 +24,40 @@ def sha256(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
-def rehearsal(artifact, target):
+def stage_previous(install, extension, version, previous):
+    tag, source, expected = previous
+    match = re.fullmatch(r"v([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})", tag)
+    candidate = tuple(map(int, version.split("-", 1)[0].split(".")))
+    if not match or tuple(map(int, match.groups())) >= candidate:
+        raise ValueError("previous must be an older stable release tag")
+    if (not re.fullmatch(r"[0-9a-fA-F]{64}", expected) or source.is_symlink()
+            or not source.is_file() or sha256(source) != expected.lower()):
+        raise ValueError("previous CLI must match its independently verified SHA-256")
+    folder = install / tag
+    folder.mkdir(parents=True)
+    binary = folder / ("tokenfold" + extension)
+    shutil.copy2(source, binary)
+    if sha256(binary) != expected.lower():
+        raise ValueError("previous CLI changed during staging")
+    if not extension:
+        binary.chmod(0o755)
+    return binary
+
+
+def file_state(path):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"expected a regular file: {path.name}")
+    return sha256(path), path.stat().st_mtime_ns
+
+
+def check_version(path, version, cwd, env):
+    actual = subprocess.check_output([str(path), "--version"], cwd=cwd, env=env,
+                                     timeout=10, text=True).strip()
+    if actual != f"{path.stem} {version}":
+        raise ValueError(f"incorrect installed {path.name} version")
+
+
+def rehearsal(artifact, target, previous=None):
     os_name, machine = platform.system(), platform.machine().lower()
     native = {
         ("Linux", "x86_64"): "x86_64-unknown-linux-musl",
@@ -44,7 +78,8 @@ def rehearsal(artifact, target):
         remote.mkdir()
         # Keep the fixture separate from the verified same-run artifact.
         shutil.copyfile(archive, remote / archive.name)
-        (remote / "SHA256SUMS").write_text(f"{digest}  {archive.name}\n", encoding="ascii")
+        checksums = remote / "SHA256SUMS"
+        checksums.write_text(f"{digest}  {archive.name}\n", encoding="ascii")
         extension = "ps1" if os_name == "Windows" else "sh"
         runner = root / f"probe.{extension}"
         if extension == "ps1":
@@ -65,9 +100,28 @@ def rehearsal(artifact, target):
             "FIXTURE_BASE": f"https://github.com/snchimata/tokenfold/releases/download/{tag}/",
             "FIXTURE_INSTALLER": (ROOT / f"install.{extension}").as_posix(),
             "TOKENFOLD_ANALYTICS_ENABLED": "false", "TOKENFOLD_DATA_DIR": str(root / "appdata"),
+            "TOKENFOLD_CONFIG_DIR": str(root / "config"),
         })
-        subprocess.run(command, cwd=root, env=env, timeout=60, check=True)
         installed = install / tag
+        prior = {}
+        if previous:
+            old_cli = stage_previous(install, ".exe" if os_name == "Windows" else "", version, previous)
+            check_version(old_cli, previous[0][1:], root, env)
+            state = Path(env["TOKENFOLD_DATA_DIR"]) / "upgrade-canary"
+            state.parent.mkdir(exist_ok=True)
+            state.write_bytes(b"private installation rehearsal state\n")
+            prior = {path: file_state(path) for path in (old_cli, state)}
+            checksums.write_text(f"{'0' * 64}  {archive.name}\n", encoding="ascii")
+            refusal = subprocess.run(command, cwd=root, env=env, timeout=60,
+                                     capture_output=True, text=True)
+            if (refusal.returncode == 0 or "sha-256 verification failed" not in refusal.stderr.lower()
+                    or {p.name for p in install.iterdir()} != {previous[0]}
+                    or any(file_state(path) != original for path, original in prior.items())):
+                raise ValueError("bad archive checksum did not safely refuse the upgrade")
+            checksums.write_text(f"{digest}  {archive.name}\n", encoding="ascii")
+        subprocess.run(command, cwd=root, env=env, timeout=60, check=True)
+        if any(file_state(path) != original for path, original in prior.items()):
+            raise ValueError("upgrade changed the prior release or private state")
         if {item.name for item in installed.iterdir()} != binaries.keys():
             raise ValueError("unexpected installed payload")
         before = {}
@@ -76,10 +130,7 @@ def rehearsal(artifact, target):
             if path.is_symlink() or not path.is_file() or sha256(path) != expected:
                 raise ValueError(f"installed {name} does not match the verified artifact")
             before[path] = path.stat().st_mtime_ns
-            actual = subprocess.check_output([str(path), "--version"], cwd=root, env=env,
-                                             timeout=10, text=True).strip()
-            if actual != f"{path.stem} {version}":
-                raise ValueError(f"incorrect installed {name} version")
+            check_version(path, version, root, env)
         cli = next(path for path in before if path.stem == "tokenfold")
         result = subprocess.run([str(cli), "compress", "--format", "json"], cwd=root, env=env,
                                 input=b'{ "ready" : true }\n', capture_output=True, timeout=10, check=True)
@@ -89,11 +140,25 @@ def rehearsal(artifact, target):
         if any(path.stat().st_mtime_ns != modified or sha256(path) != binaries[path.name]
                for path, modified in before.items()):
             raise ValueError("reinstall changed a verified binary")
+        if previous:
+            if ({p.name for p in install.iterdir()} != {previous[0], tag}
+                    or any(file_state(path) != original for path, original in prior.items())):
+                raise ValueError("upgrade changed the prior release or private state")
+            check_version(old_cli, previous[0][1:], root, env)
+            print(f"{target}: {previous[0]} CLI and private state preserved on bad checksum, upgrade and reinstall")
     print(f"{target}: installed and executed both {tag} binaries; byte-identical reinstall ({digest})")
     print("Download/attestation commands were stubbed; this is not a registry or provenance qualification.")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        sys.exit("usage: smoke-native-install.py ARTIFACT TARGET")
-    rehearsal(Path(sys.argv[1]).absolute(), sys.argv[2])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("artifact", type=Path)
+    parser.add_argument("target")
+    parser.add_argument("--previous", nargs=3, metavar=("STABLE_TAG", "CLI", "SHA256"),
+                        help="seed a verified older native release CLI and test upgrade preservation")
+    args = parser.parse_args()
+    previous = None
+    if args.previous:
+        tag, binary, digest = args.previous
+        previous = tag, Path(binary).absolute(), digest
+    rehearsal(args.artifact.absolute(), args.target, previous)

@@ -161,6 +161,26 @@ class NativeInstallers(unittest.TestCase):
                 self.assertEqual((destination / "user-file").read_text(), "keep me")
                 self.assertEqual({p.name: p.read_bytes() for p in destination.iterdir() if p.name in binaries}, binaries)
 
+    def test_prior_release_staging_requires_older_verified_bytes(self):
+        import runpy
+
+        stage_previous = runpy.run_path(
+            str(ROOT / "scripts" / "smoke-native-install.py")
+        )["stage_previous"]
+        old = self.root / "public-cli"
+        old.write_bytes(b"previous native CLI")
+        pin = hashlib.sha256(old.read_bytes()).hexdigest()
+        install = self.root / "install"
+        for version, digest in [("v0.6.2", pin), ("v0.6.3", pin),
+                                ("v0.6.1-rc.1", pin), ("v0.6.1", "0" * 64)]:
+            with self.subTest(version=version, digest=digest):
+                with self.assertRaises(ValueError):
+                    stage_previous(install, ".exe", "0.6.2", (version, old, digest))
+                self.assertFalse(install.exists())
+        previous = stage_previous(install, ".exe", "0.6.2", ("v0.6.1", old, pin))
+        self.assertEqual(previous, install / "v0.6.1" / "tokenfold.exe")
+        self.assertEqual(previous.read_bytes(), old.read_bytes())
+
     def test_version_upgrade_preserves_the_previous_pair(self):
         previous = "v0.6.2"
         for runner in self.runners:

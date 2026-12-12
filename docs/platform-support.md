@@ -39,10 +39,19 @@ version preserves its bytes and timestamps. Using a new version directory
 rather than overwriting an older installation leaves the previous version
 available; the offline upgrade contract verifies this with fixture archives.
 
-Rehearsal uses local download and attestation doubles. It does not publish or
-qualify a registry package, release attestation, or upgrade from a published
-version. Those checks require the actual tagged artifacts and previous
-installations.
+On a supported native host, the offline rehearsal can also seed a published
+older CLI whose SHA-256 you have verified independently:
+
+```sh
+python scripts/smoke-native-install.py artifact TARGET --previous STABLE_TAG PRIOR_CLI SHA256
+```
+
+Run it with the current same-run artifacts and an older stable tag. It checks
+that a bad archive checksum, upgrade, and reinstall all preserve the old CLI
+and private test state. The prior executable runs only in the rehearsal.
+
+Downloads and attestation are still stubbed. This does not qualify registry
+installation, real release provenance, or upgrades of a tagged candidate.
 
 ## Compact Linux container rehearsal
 
