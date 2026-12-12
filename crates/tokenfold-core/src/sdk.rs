@@ -1440,7 +1440,7 @@ fn plan_provider_call(
 
 #[doc(hidden)]
 pub fn stamp_provider_digest(report: &mut CompressionReport, protocol: &str) {
-    let revision = if protocol == "openai_chat" {
+    let revision = if matches!(protocol, "openai_chat" | "gemini_generate") {
         "sdk-provider-feature-policy:2"
     } else {
         "sdk-provider-feature-policy:1"

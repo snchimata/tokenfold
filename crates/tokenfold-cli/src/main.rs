@@ -6,6 +6,7 @@ mod format;
 mod hook;
 mod launch;
 mod mcp;
+mod output_savings_cmd;
 mod proxy_discovery;
 mod render;
 mod rtk;
@@ -323,14 +324,16 @@ enum Command {
         #[command(subcommand)]
         action: FiltersAction,
     },
-    /// Phase 6: output-token-shaping report -- measured (give SHAPED) or estimated (give
-    /// --ratio, projected from a known input compression ratio).
-    #[command(hide = true)]
+    /// Compare output text or report measured conversation holdout savings from a log.
     OutputSavings {
-        baseline: Input,
+        #[arg(required_unless_present = "from_log")]
+        baseline: Option<Input>,
         shaped: Option<Input>,
         #[arg(long)]
         ratio: Option<f64>,
+        /// Read externally recorded output-holdout JSONL (use '-' for stdin).
+        #[arg(long, conflicts_with_all = ["baseline", "shaped", "ratio"])]
+        from_log: Option<Input>,
     },
     /// Phase 6: mine the local ledger for policy-change proposals. Never silently changes
     /// tokenfold.toml -- prints proposals only, unless --apply is passed.
@@ -616,7 +619,14 @@ fn main() {
             baseline,
             shaped,
             ratio,
-        } => cmd_output_savings(&global, baseline, shaped, ratio),
+            from_log,
+        } => match (from_log, baseline) {
+            (Some(input), _) => output_savings_cmd::from_log(input),
+            (None, Some(input)) => cmd_output_savings(&global, input, shaped, ratio),
+            (None, None) => Err(TokenFoldError::InvalidInput(
+                "output-savings needs a baseline file or --from-log".into(),
+            )),
+        },
         Command::Learn { apply } => cmd_learn(&global, apply),
         Command::Launch(args) => launch::run(args, global.config.as_deref()),
         Command::External(argv) => Ok(run_extension(&argv)),

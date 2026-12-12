@@ -20,7 +20,7 @@ def test_public_root_uses_the_staged_sdk():
 
 def test_native_prepare_uses_the_shared_wire_fixtures():
     path = Path(__file__).resolve().parents[1] / "tests/fixtures/sdk-prepare"
-    fixtures = [fixture for name in ("lossless.json", "modes.json", "requests.json")
+    fixtures = [fixture for name in ("lossless.json", "modes.json", "requests.json", "gemini.json")
                 for fixture in json.loads((path / name).read_text(encoding="utf-8"))]
     for fixture in fixtures:
         wire = json.dumps(fixture["call"])
@@ -168,3 +168,22 @@ def test_private_reversible_prepare_publishes_restorable_markers(tmp_path):
     by_hash = json.loads(_native._sdk_prepare_request_json(json.dumps(provider_call)))
     assert by_hash["output"] == provider_call["request"]
     assert by_hash["receipt"]["units"][-1]["skip_reason"] == "stored_original"
+
+
+def test_typed_gemini_preparation_matches_compact_native_wire():
+    fixture_path = Path(__file__).resolve().parents[1] / "tests/fixtures/sdk-prepare/gemini.json"
+    [fixture] = json.loads(fixture_path.read_text(encoding="utf-8"))
+    body = json.loads(fixture["call"]["request"])
+    decision = tokenfold.prepare_request(body, protocol="gemini_generate", mode="observe")
+    assert decision.output is body
+    assert not decision.changed
+    assert not decision.exact
+    assert decision.would_save == 0
+    assert decision.receipt["output_encoding"] == "json"
+
+    wire = json.dumps({"protocol": "gemini_generate", "request": json.dumps(body, separators=(",", ":")),
+                       "options": {"mode": "observe"}})
+    serialized = json.loads(_native._sdk_prepare_request_json(wire))
+    for key in ("tokens_before", "tokens_after", "would_save", "changed", "exact", "mode"):
+        assert getattr(decision, key) == serialized[key]
+    assert json.loads(serialized["output"]) == body

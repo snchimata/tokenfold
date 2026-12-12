@@ -10,7 +10,8 @@ import { freeze, hasOpaqueToolBrand, json, JsonBudgetExceeded, tokenCount, type 
 
 type Mode = 'optimize' | 'observe' | 'passthrough';
 type Fidelity = 'lossless' | 'reversible' | 'lossy';
-export type Protocol = 'openai_chat' | 'openai_responses' | 'anthropic_messages';
+type FrameProtocol = 'openai_chat' | 'openai_responses' | 'anthropic_messages';
+export type Protocol = FrameProtocol | 'gemini_generate';
 export const RETRIEVE_TOOL_NAME = 'tokenfold_retrieve';
 export type ReceiptHook = (receipt: JsonObject & { readonly request_id: string }) => void;
 export interface CountInput {
@@ -111,7 +112,7 @@ export interface SavedContext {
 export interface RestoreOptions {
   query?: string | null;
   /** Expand line-block references in a complete serialized provider request. */
-  protocol?: Protocol;
+  protocol?: FrameProtocol;
 }
 export interface ClientOptions extends Omit<PrepareOptions, 'signal'> {
   store?: boolean;
@@ -353,7 +354,7 @@ function opaqueTextPart(parts: unknown, remaining: number, kind = 'text'): { con
   if (edits.length) return { content: replaceSlots(parts, edits), indices: edits.map(([index]) => index) };
 }
 type OpaquePartPath = [number, number | null] | [number, number, number | null];
-function opaqueToolPart(body: object, protocol: Protocol): { request: string; paths: OpaquePartPath[] } | undefined {
+function opaqueToolPart(body: object, protocol: FrameProtocol): { request: string; paths: OpaquePartPath[] } | undefined {
   if (!plainRecord(body)) return;
   const responses = protocol === 'openai_responses';
   const itemKey = responses ? 'input' : 'messages';
@@ -624,7 +625,7 @@ export class Tokenfold {
     return reply<{ deleted: boolean }>(await this.#client.handoffJson(wire({ op: 'delete', key }, 'bad_option', false, HANDOFF_OPTIONS_LIMIT))).deleted;
   }
 
-  retrieveTool(protocol: Protocol): JsonObject { return retrieveTool(protocol); }
+  retrieveTool(protocol: FrameProtocol): JsonObject { return retrieveTool(protocol); }
 
   stats(): Stats {
     return freeze({ ...reply<Stats>(this.#client.statsJson()), hook_errors: this.#hookErrors, unwrapped_calls: 0 });
@@ -653,7 +654,7 @@ export async function prepareRequest<B extends object>(body: B, options: Request
 export async function restore(textOrRef: string, options?: RestoreOptions): Promise<string> {
   return root().restore(textOrRef, options);
 }
-export function retrieveTool(protocol: Protocol): JsonObject {
+export function retrieveTool(protocol: FrameProtocol): JsonObject {
   const tool = typeof protocol === 'string' ? native()._sdkRetrieveToolJson(protocol) : null;
   if (tool == null) throw new InputError('bad_option', 'unsupported retrieval tool protocol');
   return JSON.parse(tool) as JsonObject;

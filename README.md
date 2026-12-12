@@ -477,6 +477,10 @@ report without emitting a payload, writing state, or contacting a provider.
 See the [SDK simulation guide](docs/sdk-migration.md#simulate-without-sending-or-storing-a-payload)
 for provider formats and report fields.
 
+`tokenfold output-savings --from-log holdout.jsonl` compares externally
+recorded conversation-level output-token totals. See the
+[offline holdout format and evidence requirements](docs/output-savings.md).
+
 In 0.7, `tokenfold detect payload.json` prints the detected content kind without
 rewriting or storing the input. Omit the filename to read from stdin.
 Python and Node expose the same read-only `detect()` function (for example,

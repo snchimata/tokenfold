@@ -3218,10 +3218,12 @@ fn native_prepare_request_changes_only_the_explicit_tool_span_and_replays() {
 fn shared_provider_goldens_match_the_direct_adapter_and_native_receipt_units() {
     use tokenfold_core::report::UnitReport;
 
-    let fixtures: Vec<Value> = serde_json::from_str(include_str!(
-        "../../../tests/fixtures/sdk-prepare/requests.json"
-    ))
-    .unwrap();
+    let fixtures = [
+        include_str!("../../../tests/fixtures/sdk-prepare/requests.json"),
+        include_str!("../../../tests/fixtures/sdk-prepare/gemini.json"),
+    ]
+    .into_iter()
+    .flat_map(|source| serde_json::from_str::<Vec<Value>>(source).unwrap());
     for item in fixtures {
         let call = &item["call"];
         let label = item["name"].as_str().unwrap();
@@ -3230,6 +3232,7 @@ fn shared_provider_goldens_match_the_direct_adapter_and_native_receipt_units() {
             "openai_chat" => AdapterFormat::OpenAiChat,
             "anthropic_messages" => AdapterFormat::AnthropicMessages,
             "openai_responses" => AdapterFormat::OpenAiResponses,
+            "gemini_generate" => AdapterFormat::GeminiGenerateContent,
             protocol => panic!("missing direct adapter for {protocol}"),
         };
         let direct =
@@ -4091,7 +4094,7 @@ fn timed_native_provider_retains_the_baseline_when_its_count_is_unavailable() {
 }
 
 #[test]
-fn native_prepare_request_keeps_secret_bearing_units_and_unactivated_gemini_inline() {
+fn native_prepare_request_keeps_secret_bearing_units_inline() {
     let secret = "sk-TESTONLY0123456789abcdefghijkl";
     let content = format!(r#"{{ "secret": "{secret}", "rows": [1, 2, 3] }}"#);
     let fixture = &FIXTURES[0];
@@ -4101,12 +4104,6 @@ fn native_prepare_request_keeps_secret_bearing_units_and_unactivated_gemini_inli
     assert_eq!(reply["changed"], false);
     assert!(!reply["receipt"].to_string().contains(secret));
 
-    let fixture = &FIXTURES[3];
-    let body = fixture.render("queue-1", "queue-1", r#"{ "rows" : [ 1, 2, 3 ] }"#);
-    let reply = native_request("gemini_generate", &body, json!({}));
-    assert_eq!(reply["output"], body);
-    assert_eq!(reply["reason"], "unsupported_protocol");
-    assert_eq!(reply["exact"], false);
     let expired = native_request(
         "openai_chat",
         r#"{"messages":[]}"#,
@@ -4115,6 +4112,178 @@ fn native_prepare_request_keeps_secret_bearing_units_and_unactivated_gemini_inli
     assert_eq!(expired["output"], r#"{"messages":[]}"#);
     assert_eq!(expired["reason"], "deadline");
     assert!(expired["would_save"].is_null());
+}
+
+#[test]
+fn native_gemini_projects_and_minifies_only_the_newest_unsigned_response() {
+    let older = r#"{ "old" : [ 1, 2, 3 ] }"#;
+    let newest = r#"{ "rows" : [ 1, 2, 3, 4, 5, 6, 7 ], "lexeme": "\u0061\/" }"#;
+    let older_pair = r#"{"role":"model","parts":[{"functionCall":{"name":"queue","id":"prior"},"thoughtSignature":"older\/\u0061"}]},
+        {"role":"user","parts":[{"functionResponse":{"name":"queue","id":"prior","response":OLDER}}]},"#
+        .replace("OLDER", older);
+    let fixture = &FIXTURES[3];
+    let body = fixture.render("next", "next", newest).replacen(
+        r#"{"role":"model","parts":"#,
+        &format!(r#"{older_pair}{{"role":"model","parts":"#),
+        1,
+    );
+    let expected = body.replace(newest, r#"{"rows":[1,2,3,4,5,6,7],"lexeme":"\u0061\/"}"#);
+    let options = json!({"policy":{"compress_system":true,"compress_user_messages":true}});
+    let optimized = native_request("gemini_generate", &body, options.clone());
+    assert_eq!(optimized["output"], expected);
+    assert_eq!(optimized["changed"], true);
+    assert_eq!(optimized["fidelity"], "lossless");
+    assert_eq!(optimized["exact"], false);
+    assert_eq!(optimized["receipt"]["output_encoding"], "json");
+    assert_eq!(
+        optimized["receipt"]["units"][0]["path"],
+        "/contents/4/parts/0/functionResponse/response"
+    );
+    assert_eq!(
+        optimized["receipt"]["units"][0]["lossless_proof"],
+        "json_whitespace_only"
+    );
+    assert_eq!(optimized["receipt"]["units"].as_array().unwrap().len(), 1);
+    assert_eq!(optimized["receipt"]["retrieval"], Value::Null);
+
+    let mut observe = options.clone();
+    observe["mode"] = "observe".into();
+    let observed = native_request("gemini_generate", &body, observe);
+    assert_eq!(observed["output"], body);
+    assert_eq!(observed["changed"], false);
+    assert_eq!(observed["mode"], "observe");
+    assert_eq!(observed["receipt"]["mode"], "observe");
+    assert_eq!(observed["receipt"]["output_encoding"], "json");
+    assert_eq!(observed["would_save"], optimized["saved"]);
+    assert!(observed["would_save"].as_u64().unwrap() > 0);
+    let pass = native_request("gemini_generate", &body, json!({"mode":"passthrough"}));
+    assert_eq!(pass["output"], body);
+    assert_eq!(pass["receipt"]["mode"], "passthrough");
+    assert!(pass["would_save"].is_null());
+
+    let canonical = serde_json::to_string(&serde_json::from_str::<Value>(&body).unwrap()).unwrap();
+    let decoded = native_request("gemini_generate", &canonical, options);
+    assert_eq!(decoded["output"], canonical);
+    assert_eq!(decoded["changed"], false);
+    assert_eq!(
+        serde_json::from_str::<Value>(&expected).unwrap(),
+        serde_json::from_str::<Value>(&canonical).unwrap()
+    );
+}
+
+#[test]
+fn native_gemini_refuses_unsafe_options_and_keeps_ambiguous_or_protected_results_inline() {
+    let unit = r#"{ "rows" : [ 1, 2, 3, 4, 5 ], "status": "ready" }"#;
+    let body = FIXTURES[3].render("next", "next", unit);
+    let mismatch = FIXTURES[3].render("next", "other", unit);
+    let protected = body.replace(
+        r#"{"functionResponse":{"#,
+        r#"{"thoughtSignature":"keep\/\u0061","functionResponse":{"#,
+    );
+    let mixed_fields = body.replace(
+        r#"{"functionResponse":{"#,
+        r#"{"text":"also text","functionResponse":{"#,
+    );
+    let mixed_alias = body.replace(
+        r#"{"text":"Keep  this"}"#,
+        r#"{"function_response":{"id":"other","name":"queue","response":{"x":1}}}"#,
+    );
+    let secret = body.replace(r#""ready""#, r#""sk-TESTONLY0123456789abcdefghijkl""#);
+    for wire in [mismatch, protected, mixed_fields, mixed_alias, secret] {
+        let reply = native_request("gemini_generate", &wire, json!({}));
+        assert_eq!(reply["output"], wire);
+        assert_eq!(reply["changed"], false);
+    }
+    let duplicate = body.replace(
+        r#""status": "ready""#,
+        r#""status": "ready", "status": "other""#,
+    );
+    let refused = native_request("gemini_generate", &duplicate, json!({}));
+    assert_eq!(refused["error"]["code"], "not_json");
+    assert!(refused.get("output").is_none());
+    for options in [
+        json!({"representation":"folded"}),
+        json!({"fidelity":"lossy","allow_unrecoverable":true}),
+    ] {
+        let refused = native_request("gemini_generate", &body, options);
+        assert_eq!(refused["error"]["code"], "bad_option");
+        assert!(refused.get("output").is_none());
+    }
+    let hard = native_request(
+        "gemini_generate",
+        &body,
+        json!({"target_tokens":1024,"require_target":true}),
+    );
+    assert_eq!(hard["error"]["code"], "unknown");
+    assert!(hard.get("output").is_none());
+}
+
+#[test]
+fn native_gemini_rejects_non_boolean_thought_fields_in_the_latest_exchange() {
+    let unit = r#"{ "rows" : [ 1, 2, 3, 4, 5, 6, 7 ] }"#;
+    let body = FIXTURES[3].render("next", "next", unit);
+    for prefix in [
+        r#"{"functionResponse":"#,
+        r#"{"functionCall":"#,
+        r#"{"text":"Keep  this""#,
+    ] {
+        let with_flag = |flag| {
+            body.replacen(
+                prefix,
+                &format!(r#"{{"thought":{flag},{}"#, &prefix[1..]),
+                1,
+            )
+        };
+        let ordinary = with_flag("false");
+        assert_ne!(ordinary, body);
+        assert_eq!(
+            native_request("gemini_generate", &ordinary, json!({}))["changed"],
+            true
+        );
+        for non_boolean in ["null", r#""opaque""#, "0"] {
+            let malformed = with_flag(non_boolean);
+            let reply = native_request("gemini_generate", &malformed, json!({}));
+            assert_eq!(reply["output"], malformed, "{prefix}, {non_boolean}");
+            assert_eq!(reply["changed"], false);
+        }
+    }
+
+    // Do not widen the existing proxy-format policy while tightening the SDK.
+    let proxy_baseline = body.replacen(
+        r#"{"functionResponse":"#,
+        r#"{"thought":null,"functionResponse":"#,
+        1,
+    );
+    let direct = compress_observations_with_receipts(
+        AdapterFormat::GeminiGenerateContent,
+        proxy_baseline.as_bytes(),
+        &enabled(),
+        &lossless(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(direct.outcome.disposition, Disposition::Compressed);
+    assert_eq!(
+        direct.outcome.bytes,
+        proxy_baseline
+            .replace(unit, r#"{"rows":[1,2,3,4,5,6,7]}"#)
+            .as_bytes()
+    );
+}
+
+#[test]
+fn native_gemini_does_not_partially_minify_an_unproved_parallel_exchange() {
+    let body = r#"{"contents":[
+      {"role":"model","parts":[
+        {"functionCall":{"name":"queue","id":"one"},"thoughtSignature":"opaque\/signed"},
+        {"functionCall":{"name":"queue","id":"two"}}]},
+      {"role":"user","parts":[
+        {"functionResponse":{"name":"queue","id":"one","response":{ "rows": [ 1, 2, 3, 4, 5, 6, 7 ] }}},
+        {"functionResponse":{"name":"queue","id":"two","response":{ "unsafe": 18446744073709551616 }}}]}]}"#;
+    let reply = native_request("gemini_generate", body, json!({}));
+    assert_eq!(reply["output"], body);
+    assert_eq!(reply["changed"], false);
+    assert_eq!(reply["reason"], "unsafe_number");
 }
 
 #[test]

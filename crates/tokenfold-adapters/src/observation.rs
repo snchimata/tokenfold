@@ -1390,9 +1390,17 @@ fn prepare_provider_request(
         invalid_tool_json: false,
         quality: None,
     };
+    let gemini = format == AdapterFormat::GeminiGenerateContent;
     let reversible = policy.fidelity == Some(Fidelity::Reversible);
     let irreversible = forwarding.is_none() && policy.fidelity == Some(Fidelity::Lossy);
-    let strict = (reversible || irreversible) && mode != SupportMode::Passthrough;
+    if gemini
+        && mode != SupportMode::Passthrough
+        && (reversible || irreversible || policy.representation == Some(Representation::Folded))
+    {
+        // The provider expects the original structured value, never a reference or folded frame.
+        return Err(ProviderError::BadOption);
+    }
+    let strict = (gemini || reversible || irreversible) && mode != SupportMode::Passthrough;
     // Zero disables optional work while retaining the validated baseline and its count.
     let timed = policy.deadline_ms.is_some_and(|ms| ms > 0);
     let expired = || deadline_elapsed(policy, start);
@@ -1566,13 +1574,13 @@ fn prepare_provider_request(
         prepared.reason = Some("output_reserve_exhausted");
         return Ok(prepared);
     }
-    if format == AdapterFormat::GeminiGenerateContent {
-        prepared.reason = Some("unsupported_protocol");
-        return Ok(prepared);
-    }
-
     // An envelope-level target must not suppress or fit individual tool spans.
     let mut unit_policy = tokenfold_core::sdk::untargeted(policy);
+    if gemini {
+        // SDK Gemini edits only the newest function-response objects, never role or thought text.
+        unit_policy.role_policy.compress_system = false;
+        unit_policy.role_policy.compress_user_messages = false;
+    }
     if sdk_reserve {
         unit_policy.reserve_output_tokens = 0;
     }
@@ -2119,7 +2127,7 @@ fn observe_since(
             provider::responses_units(&baseline, raw_wire, selection, guard_numbers)
         }
         AdapterFormat::GeminiGenerateContent => {
-            provider::gemini_units(&baseline, raw_wire, selection)
+            provider::gemini_units(&baseline, raw_wire, selection, guard_numbers)
         }
         _ => {
             let messages = baseline["messages"]
@@ -3621,7 +3629,14 @@ fn build_candidate(
             }
             .into());
         }
-        let edited = matches!(result?, UnitEdit::Lossless(_) | UnitEdit::Pruned(_));
+        let edit = result?;
+        if format == AdapterFormat::GeminiGenerateContent
+            && sdk.is_some()
+            && matches!(edit, UnitEdit::Inline(_))
+        {
+            return Err("a Gemini parallel response was not eligible".into());
+        }
+        let edited = matches!(edit, UnitEdit::Lossless(_) | UnitEdit::Pruned(_));
         if let Some(index) = item.chat_part_of {
             *part_results.entry(index).or_insert(false) |= edited;
             if edited {

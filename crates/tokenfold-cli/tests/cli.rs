@@ -5816,37 +5816,155 @@ fn simulate_rejects_ambiguous_typed_json_without_echoing_data() {
     assert!(!String::from_utf8_lossy(&out.stderr).contains("canary"));
 }
 
+const HOLDOUT_HEADER: &str = r#"{"kind":"tokenfold.output_holdout","schema_version":"1.0","experiment_id":"frozen-1","provider":"fixture","model":"fixture-1","assignment":"randomized_by_conversation","token_basis":"provider_reported_completion"}"#;
+
 #[test]
-fn simulate_keeps_gemini_baseline_only_without_claiming_a_projection() {
+fn output_savings_from_log_uses_complete_conversations_and_reports_an_interval() {
     use serde_json::{Value, json};
-    let text = r#"{"contents":[{"role":"user","parts":[{"text":"offline canary here"}]}]}"#;
+    use std::fmt::Write as _;
+
+    let mut log = format!("{HOLDOUT_HEADER}\n");
+    for (arm, mean) in [("control", 400), ("treatment", 300)] {
+        for index in 0..200 {
+            writeln!(
+                log,
+                "{}",
+                json!({"conversation_key":format!("{arm}-{index}"), "arm":arm, "complete":true,
+                    "retries":0, "completion_tokens":mean + if index % 2 == 0 { -1 } else { 1 }})
+            )
+            .unwrap();
+        }
+    }
+    let output = run_stdin(&["output-savings", "--from-log", "-"], log.as_bytes());
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["status"], "measured");
+    assert_eq!(report["control_conversations"], 200);
+    assert_eq!(report["treatment_conversations"], 200);
+    assert_eq!(
+        report["input_sha256"],
+        tokenfold_core::retrieval_store::hex_sha256(log.as_bytes())
+    );
+    assert_eq!(report["savings_pct"], 25.0);
+    let low = report["confidence_interval_pct"][0].as_f64().unwrap();
+    let high = report["confidence_interval_pct"][1].as_f64().unwrap();
+    assert!(24.0 < low && low < 25.0 && 25.0 < high && high < 26.0);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("treatment-0"));
+}
+
+#[test]
+fn output_savings_from_log_refuses_unqualified_or_ambiguous_rows() {
+    use serde_json::Value;
+    let row = r#"{"conversation_key":"canary","arm":"treatment","complete":true,"retries":0,"completion_tokens":300}"#;
+    let incomplete = format!("{HOLDOUT_HEADER}\r\n{row}\r\n");
+    let no_control = run_stdin(
+        &["output-savings", "--from-log", "-"],
+        incomplete.as_bytes(),
+    );
+    assert!(no_control.status.success(), "{no_control:?}");
+    let report: Value = serde_json::from_slice(&no_control.stdout).unwrap();
+    assert_eq!(report["status"], "insufficient_data");
+    assert_eq!(
+        report["input_sha256"],
+        tokenfold_core::retrieval_store::hex_sha256(incomplete.as_bytes())
+    );
+    assert!(report["savings_pct"].is_null());
+    assert!(report["confidence_interval_pct"].is_null());
+
+    for invalid in [
+        format!("{HOLDOUT_HEADER}\n{row}\n{row}\n"),
+        format!(
+            "{HOLDOUT_HEADER}\n{row}\n{}\n",
+            row.replace("treatment", "control")
+        ),
+        format!(
+            "{HOLDOUT_HEADER}\n{}\n",
+            row.replace("\"retries\":0", "\"retries\":1")
+        ),
+        format!(
+            "{HOLDOUT_HEADER}\n{}\n",
+            row.replace("\"complete\":true", "\"complete\":false")
+        ),
+        format!(
+            "{HOLDOUT_HEADER}\n{}\n",
+            row.replace("\"arm\":", "\"arm\":\"control\",\"arm\":")
+        ),
+        format!(
+            "{HOLDOUT_HEADER}\n{}\n",
+            row.replace("300}", "300,\"model\":\"mixed\"}")
+        ),
+        "tokenfold.measurement {\"schema_version\":\"1.1\"}\n".into(),
+    ] {
+        let output = run_stdin(&["output-savings", "--from-log", "-"], invalid.as_bytes());
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("canary"));
+    }
+}
+
+#[test]
+fn output_savings_keeps_legacy_text_and_ratio_modes() {
+    let output = run_stdin(
+        &["output-savings", "-", "--ratio", "0.25", "--json"],
+        b"baseline output",
+    );
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["profile"], "estimated");
+    assert!(report["measured_output_tokens_saved"].is_null());
+
+    let file = unique_temp_dir("output-savings-shaped");
+    std::fs::write(&file, b"short output").unwrap();
+    let output = run_stdin(
+        &["output-savings", "-", file.to_str().unwrap(), "--json"],
+        b"baseline output: a more verbose text example",
+    );
+    std::fs::remove_file(file).unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["profile"], "measured");
+    assert!(report["estimated_output_tokens_saved"].is_null());
+
+    let conflict = run_stdin(&["output-savings", "-", "--from-log", "-"], b"");
+    assert_eq!(conflict.status.code(), Some(2));
+}
+
+#[test]
+fn simulate_projects_gemini_lossless_edits_with_estimated_accounting() {
+    use serde_json::Value;
+
+    let [fixture]: [Value; 1] = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/sdk-prepare/gemini.json"
+    ))
+    .unwrap();
+    let call = &fixture["call"];
+    let text = call["request"].as_str().unwrap();
     let out = run_stdin(
         &["simulate", "--protocol", "gemini_generate"],
         text.as_bytes(),
     );
     assert!(out.status.success(), "{out:?}");
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let sdk_wire = json!({
-        "protocol": "gemini_generate", "request": text, "options": {"mode": "observe"}
-    })
-    .to_string();
-    let observed: Value =
-        serde_json::from_str(&tokenfold_adapters::sdk::prepare_request_json(&sdk_wire).unwrap())
-            .unwrap();
-
-    assert_eq!(report["reason"], "unsupported_protocol");
-    assert_eq!(report["reason"], observed["reason"]);
-    assert!(
-        report["tokens_before"]
-            .as_u64()
-            .is_some_and(|count| count > 0)
+    let optimize: Value = serde_json::from_str(
+        &tokenfold_adapters::sdk::prepare_request_json(&call.to_string()).unwrap(),
+    )
+    .unwrap();
+    let mut observe_call = call.clone();
+    observe_call["options"] = serde_json::json!({"mode":"observe"});
+    let observe: Value = serde_json::from_str(
+        &tokenfold_adapters::sdk::prepare_request_json(&observe_call.to_string()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["reason"], observe["reason"]);
+    assert_eq!(report["tokens_before"], observe["tokens_before"]);
+    assert_eq!(report["would_save"], observe["would_save"]);
+    assert!(report["would_save"].as_u64().is_some_and(|saved| saved > 0));
+    assert_eq!(
+        report["tokens_after"],
+        optimize["receipt"]["compressed_tokens"]
     );
-    assert_eq!(report["tokens_before"], observed["tokens_before"]);
-    assert_eq!(report["would_save"], observed["would_save"]);
-    assert!(report["would_save"].is_null());
-    assert!(report["tokens_after"].is_null());
     assert_eq!(report["exact"], false);
-    assert!(!String::from_utf8_lossy(&out.stdout).contains("offline canary"));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("cachedContents"));
 }
 
 #[test]

@@ -9,7 +9,7 @@ enum Protocol {
     OpenaiChat,
     OpenaiResponses,
     AnthropicMessages,
-    /// Baseline accounting only; the SDK does not project a Gemini candidate.
+    /// Lossless newest-turn Gemini function responses; local counts are estimates.
     GeminiGenerate,
 }
 

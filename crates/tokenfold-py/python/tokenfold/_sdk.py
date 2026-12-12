@@ -22,7 +22,8 @@ from .types import AccountingScope, CountBasis, JsonValue, _JsonBudgetExceeded, 
 
 Mode = Literal["optimize", "observe", "passthrough"]
 Fidelity = Literal["lossless", "reversible", "lossy"]
-Protocol = Literal["openai_chat", "openai_responses", "anthropic_messages"]
+_FrameProtocol = Literal["openai_chat", "openai_responses", "anthropic_messages"]
+Protocol = _FrameProtocol | Literal["gemini_generate"]
 RETRIEVE_TOOL_NAME = "tokenfold_retrieve"
 T = TypeVar("T")
 ReceiptHook = Callable[[Mapping[str, object]], None]
@@ -156,7 +157,7 @@ class SavedContext(TypedDict):
 
 class RestoreOptions(TypedDict, total=False):
     query: str | None
-    protocol: Protocol
+    protocol: _FrameProtocol
 
 
 class WrapOptions(_ReceiptOptions, total=False):
@@ -548,10 +549,10 @@ class Tokenfold:
         return cast(bool, _reply(self._client.handoff_json(call))["deleted"])
 
     @staticmethod
-    def retrieve_tool(protocol: Protocol) -> dict[str, JsonValue]:
+    def retrieve_tool(protocol: _FrameProtocol) -> dict[str, JsonValue]:
         return retrieve_tool(protocol)
 
-    def wrap(self, client: T, *, protocol: Protocol | None = None, **options: Unpack[WrapOptions]) -> T:
+    def wrap(self, client: T, *, protocol: _FrameProtocol | None = None, **options: Unpack[WrapOptions]) -> T:
         from ._provider_wrap import wrap_client
 
         hook = _receipt_hook(options.pop("on_receipt", self._on_receipt))
@@ -663,7 +664,7 @@ def doctor() -> DoctorReport:
     return _default_client().doctor()
 
 
-def retrieve_tool(protocol: Protocol) -> dict[str, JsonValue]:
+def retrieve_tool(protocol: _FrameProtocol) -> dict[str, JsonValue]:
     tool = _native._sdk_retrieve_tool_json(protocol) if isinstance(protocol, str) else None
     if tool is None:
         raise InputError("bad_option", "unsupported retrieval tool protocol")
@@ -674,5 +675,5 @@ def stats() -> Stats:
     return _default_client().stats()
 
 
-def wrap(client: T, *, protocol: Protocol | None = None, **options: Unpack[WrapOptions]) -> T:
+def wrap(client: T, *, protocol: _FrameProtocol | None = None, **options: Unpack[WrapOptions]) -> T:
     return _default_client().wrap(client, protocol=protocol, **options)

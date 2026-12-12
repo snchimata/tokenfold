@@ -31,7 +31,7 @@ function withoutUnitTiming(reply) {
 }
 
 test('private prepare matches the shared wire fixtures and optional installed Python', async () => {
-  const fixtures = ['lossless.json', 'modes.json', 'requests.json'].flatMap(name =>
+  const fixtures = ['lossless.json', 'modes.json', 'requests.json', 'gemini.json'].flatMap(name =>
     JSON.parse(readFileSync(new URL(name, fixtureRoot), 'utf8')));
   const callInputs = fixtures.map(({ call }) => [Object.hasOwn(call, 'protocol'), JSON.stringify(call)]);
   const python = process.env.TOKENFOLD_TEST_PARITY_PYTHON;
@@ -198,4 +198,22 @@ test('private reversible prepare publishes restorable markers', async () => {
   } finally {
     rmSync(dataDir, {recursive: true});
   }
+});
+
+test('typed Gemini preparation keeps already-compact objects and matches the native wire', async () => {
+  const [{ call }] = JSON.parse(readFileSync(new URL('gemini.json', fixtureRoot), 'utf8'));
+  const body = JSON.parse(call.request);
+  const decision = await tf.prepareRequest(body, { protocol: 'gemini_generate', mode: 'observe' });
+  assert.equal(decision.output, body);
+  assert.equal(decision.changed, false);
+  assert.equal(decision.exact, false);
+  assert.equal(decision.would_save, 0);
+  assert.equal(decision.receipt.output_encoding, 'json');
+  const serialized = JSON.parse(await native()._sdkPrepareRequestJson(JSON.stringify({
+    protocol: 'gemini_generate', request: JSON.stringify(body), options: { mode: 'observe' },
+  })));
+  for (const key of ['tokens_before', 'tokens_after', 'would_save', 'changed', 'exact', 'mode']) {
+    assert.equal(decision[key], serialized[key], key);
+  }
+  assert.deepEqual(JSON.parse(serialized.output), body);
 });

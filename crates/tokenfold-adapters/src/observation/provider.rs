@@ -747,6 +747,7 @@ pub(super) fn gemini_units<'a>(
     baseline: &'a Value,
     payload: &'a str,
     selection: &Selection<'_>,
+    strict_sdk: bool,
 ) -> Vec<Eligible<'a>> {
     let frozen = selection.compression.role_policy.frozen_prefix_messages;
     if baseline["contents"]
@@ -761,9 +762,19 @@ pub(super) fn gemini_units<'a>(
         selection.observation,
         selection.skip,
         selection.expired,
+        strict_sdk,
     )
     .filter(|units| !units.iter().any(|unit| selection.excludes_tool(unit.tool)))
     .unwrap_or_default()
+}
+
+fn ambiguous_sdk_gemini_part(part: &Value, unexpected_function: &str) -> bool {
+    part.get(unexpected_function).is_some()
+        || part.get("function_call").is_some()
+        || part.get("function_response").is_some()
+        || part
+            .get("thought")
+            .is_some_and(|thought| !thought.is_boolean())
 }
 
 fn gemini_latest_exchange<'a>(
@@ -772,6 +783,7 @@ fn gemini_latest_exchange<'a>(
     policy: &ObservationPolicy,
     skip: &dyn Fn(&str) -> bool,
     expired: &dyn Fn() -> bool,
+    strict_sdk: bool,
 ) -> Option<Vec<Eligible<'a>>> {
     // Only the newest matched exchange may change. Earlier turns may be cached.
     let contents = baseline["contents"].as_array()?;
@@ -785,6 +797,9 @@ fn gemini_latest_exchange<'a>(
     let mut calls = HashSet::new();
     let mut ids = HashSet::new();
     for part in model["parts"].as_array()? {
+        if strict_sdk && ambiguous_sdk_gemini_part(part, "functionResponse") {
+            return None;
+        }
         if let Some(function) = part.get("functionCall") {
             if !exclusive_function_part(part, "functionCall") {
                 return None;
@@ -802,6 +817,9 @@ fn gemini_latest_exchange<'a>(
         .zip(&raw.contents.last()?.parts)
         .enumerate()
     {
+        if strict_sdk && ambiguous_sdk_gemini_part(part, "functionCall") {
+            return None;
+        }
         if let Some(function) = part.get("functionResponse") {
             if expired()
                 || !exclusive_function_part(part, "functionResponse")
@@ -855,6 +873,7 @@ pub(super) fn gemini_result_contents(body: &[u8], expired: &dyn Fn() -> bool) ->
         &ObservationPolicy::default(),
         &|_| false,
         expired,
+        false,
     )
     .unwrap_or_default()
     .into_iter()

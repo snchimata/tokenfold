@@ -44,10 +44,7 @@ report to stdout. It neither emits the payload nor writes local state or
 contacts a provider. By default it treats the input as source text, like
 `prepare(text, mode="observe")`. Use `--json-value` to match a typed value
 instead of source text, or `--protocol` to match SDK request preparation
-(`openai_chat`, `openai_responses`, or `anthropic_messages`).
-`gemini_generate` is also accepted for baseline accounting only: the SDK
-reports `unsupported_protocol`, and `would_save` and `tokens_after` are
-`null`, not zero savings or an estimate of a Gemini candidate.
+(`openai_chat`, `openai_responses`, `anthropic_messages`, or `gemini_generate`).
 Compare provider results using the same serialized request bytes: the SDK
 may compact an object before native preparation, whereas the CLI reads the
 request as supplied. The command uses the storeless lossless SDK policy and its built-in counter;
@@ -60,6 +57,32 @@ When projection is unavailable (for example, when the deadline expires),
 `tokens_after` is `null` and `exact` is false. Counts are local, not provider
 billing. When `TOKENFOLD_SDK_OFF=1`, the report describes passthrough and has
 no savings projection.
+
+### Prepare explicit Gemini requests
+
+Pass `protocol="gemini_generate"` to Python `prepare_request` or Node
+`prepareRequest` for a native GenerateContent JSON object with explicit
+`contents`. The SDK does not call Gemini. It can only remove whitespace
+inside an unsigned `functionResponse.response` object matched to a unique
+`functionCall` in the latest model/user exchange. The native wire path keeps
+all bytes outside the selected object, including earlier turns, cached
+content references, and raw `thoughtSignature` fields. Typed inputs are
+already serialized compactly and usually have nothing to minify.
+
+This path supports only lossless JSON representation. Folded and lossy
+preparation are refused; it does not emit retrieval markers, write originals,
+or edit role text. Duplicate JSON keys are refused before rewriting; ambiguous
+links, malformed thought flags, protected parts, and unsupported tool shapes
+stay inline. Built-in Gemini counts are estimates and cannot satisfy a
+required token budget. An explicit exact host counter can verify a hard
+target if it counts the whole request and the result fits. Observe returns
+the original input and projects savings only from a verified candidate;
+Passthrough leaves it unchanged without a projection. Keep the output you
+actually sent if you append another turn: the stateless SDK does not
+reconstruct a previously compressed prefix from old originals.
+
+This support does not enable Gemini provider-client wrappers, automatic
+function calling, chat helpers, or provider-side cache or billing qualification.
 
 ### Pass context between local processes
 
