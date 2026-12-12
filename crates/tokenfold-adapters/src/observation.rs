@@ -2858,6 +2858,13 @@ fn latest_user_text(
 fn has_analysis_intent(text: &str) -> bool {
     let mut words = text.split_whitespace();
     let mut verb = words.next().unwrap_or_default();
+    if verb
+        .strip_suffix(',')
+        .unwrap_or(verb)
+        .eq_ignore_ascii_case("please")
+    {
+        verb = words.next().unwrap_or_default();
+    }
     if ["can", "could", "would"]
         .iter()
         .any(|word| verb.eq_ignore_ascii_case(word))
@@ -2866,9 +2873,9 @@ fn has_analysis_intent(text: &str) -> bool {
             .is_some_and(|word| word.eq_ignore_ascii_case("you"))
     {
         verb = words.next().unwrap_or_default();
-    }
-    if verb.eq_ignore_ascii_case("please") {
-        verb = words.next().unwrap_or_default();
+        if verb.eq_ignore_ascii_case("please") {
+            verb = words.next().unwrap_or_default();
+        }
     }
     [
         "analyze",

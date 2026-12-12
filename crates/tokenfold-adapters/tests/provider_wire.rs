@@ -1429,26 +1429,33 @@ fn latest_user_analysis_intent_blocks_omission_not_lossless_compression() {
         .into_iter()
         .zip(&FIXTURES)
     {
-        let prompt = "Please analyze the original queue results in detail.";
-        let body = fixture
-            .render("first", "first", &fixture.wire(&pretty))
-            .replace("Keep  this", prompt);
-        let reply = native_request(protocol, &body, options.clone());
-        assert_eq!(
-            reply["changed"], true,
-            "{protocol}: lossless fallback must run"
-        );
-        let output: Value = serde_json::from_str(reply["output"].as_str().unwrap()).unwrap();
-        let text = output.pointer(fixture.unit_path).unwrap().as_str().unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(text).unwrap(),
-            rows,
-            "{protocol}"
-        );
-        assert_eq!(
-            reply["receipt"]["units"][0]["lossless_proof"], "json_whitespace_only",
-            "{protocol}"
-        );
+        for (prompt, protected) in [
+            ("Please analyze the original queue results in detail.", true),
+            ("Please, could you audit the original queue results?", true),
+            ("Please, could the operator audit the queue results?", false),
+        ] {
+            let body = fixture
+                .render("first", "first", &fixture.wire(&pretty))
+                .replace("Keep  this", prompt);
+            let reply = native_request(protocol, &body, options.clone());
+            assert_eq!(reply["changed"], true, "{protocol}: {prompt}");
+            let output: Value = serde_json::from_str(reply["output"].as_str().unwrap()).unwrap();
+            let text = output.pointer(fixture.unit_path).unwrap().as_str().unwrap();
+            let actual: Value = serde_json::from_str(text).unwrap();
+            if protected {
+                assert_eq!(actual, rows, "{protocol}: {prompt}");
+                assert_eq!(
+                    reply["receipt"]["units"][0]["lossless_proof"], "json_whitespace_only",
+                    "{protocol}: {prompt}"
+                );
+            } else {
+                assert!(
+                    actual["rows"].as_array().unwrap().len()
+                        < rows["rows"].as_array().unwrap().len(),
+                    "{protocol}: {prompt}"
+                );
+            }
+        }
     }
     options["policy"]["protect_recent_turns"] = json!(null);
     let body = FIXTURES[0].render("first", "first", &FIXTURES[0].wire(&pretty));
@@ -1471,6 +1478,7 @@ fn analysis_and_recent_turn_protection_do_not_publish_reversible_evidence() {
     );
     for (prompt, recent) in [
         ("Please audit the original data.", 0),
+        ("Please, could you audit the original data?", 0),
         ("Run the regular queue check.", 1),
     ] {
         let body = template.replace("Keep  this", prompt);
