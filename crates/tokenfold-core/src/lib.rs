@@ -16,9 +16,15 @@ pub mod models;
 pub mod modes;
 pub mod paths;
 pub mod pipeline;
+#[cfg(feature = "proxy-config")]
+#[doc(hidden)]
+pub mod private_file;
 pub mod profiles;
 #[doc(hidden)]
 pub mod provider_media;
+#[cfg(feature = "proxy-config")]
+#[doc(hidden)]
+pub mod proxy_receipt;
 pub mod proxy_registry;
 pub mod relevance;
 pub mod report;

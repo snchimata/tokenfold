@@ -2671,6 +2671,70 @@ fn unique_temp_dir(tag: &str) -> std::path::PathBuf {
 }
 
 #[test]
+fn inspect_request_id_reads_only_a_matching_private_canonical_receipt() {
+    use std::io::Write;
+    use tokenfold_core::{Fidelity, private_file, proxy_receipt::Receipt};
+    let root = unique_temp_dir("receipt-path-canary");
+    std::fs::create_dir(&root).unwrap();
+    let id = "abcd0123456789ef";
+    let path = root.join(format!("{id}.receipt.json"));
+    let receipt =
+        Receipt::observation(id.into(), 12, 8, false, Fidelity::Lossless, "ab".repeat(32));
+    let bytes = serde_json::to_vec(&receipt).unwrap();
+    private_file::create_new(&path)
+        .unwrap()
+        .write_all(&bytes)
+        .unwrap();
+    let inspect = |key: &str, extra: &[&str]| {
+        Command::new(bin())
+            .env_remove("TOKENFOLD_CONFIG")
+            .env("TOKENFOLD_PROXY_RECEIPTS_DIR", &root)
+            .env("TOKENFOLD_DATA_DIR", root.join("offline"))
+            .args(["inspect", "--request-id", key])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    for extra in [&[][..], &["--receipts-dir", root.to_str().unwrap()]] {
+        let result = inspect(id, extra);
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap(),
+            serde_json::to_value(&receipt).unwrap()
+        );
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert!(!root.join("offline").exists());
+    let refuse = |key: &str, extra: &[&str]| {
+        let result = inspect(key, extra);
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{result:?}"
+        );
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("canary"));
+    };
+    refuse("../private-canary", &[]);
+    refuse(id, &["--format", "json"]);
+    refuse(
+        id,
+        &["--receipt-file", root.join("write").to_str().unwrap()],
+    );
+    assert!(!root.join("write").exists());
+    let other = "0000000000000000";
+    let alias = root.join(format!("{other}.receipt.json"));
+    std::fs::hard_link(&path, &alias).unwrap();
+    refuse(id, &[]);
+    std::fs::remove_file(&path).unwrap();
+    refuse(other, &[]);
+    private_file::create_new(&path)
+        .unwrap()
+        .write_all(br#"{"secret":"canary"}"#)
+        .unwrap();
+    refuse(id, &[]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn retrieve_missing_hash_is_a_clear_nonzero_exit() {
     let store_dir = unique_temp_dir("retrieve_missing_store");
     let config_path = unique_temp_dir("retrieve_missing_config").with_extension("toml");

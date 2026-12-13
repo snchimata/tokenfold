@@ -1039,6 +1039,28 @@ log is enabled, a forwarded request uses that same ID there. Caller-supplied
 request IDs are not used as filenames. Forwarding in observe mode and provider
 token-count requests do not create receipts; explicit local calls still do.
 
+To read one receipt without opening a ledger or contacting the proxy:
+
+```sh
+tokenfold inspect --request-id 0123456789abcdef --receipts-dir /private/receipts
+```
+
+Use the 16 lowercase hexadecimal characters from the receipt header, not the
+caller request ID. Omit `--receipts-dir` to use the configured proxy directory.
+The command reads a single private regular file, checks its canonical schema
+and matching ID, and prints JSON. This is not a cryptographic signature:
+use a trusted directory. Missing, expired or invalid files fail without
+printing their contents. Do not mix this lookup with preview flags.
+
+For changed, non-redacted compression with persisted retrieval markers,
+`diff` describes one replacement span: unchanged prefix and suffix lengths,
+removed and inserted byte counts, and total original bytes stored. The span
+covers all edits between the first and last change. For local compression
+it compares the content string or compact messages arrays; for forwarding
+it compares the request bodies. These are byte offsets, not text snippets.
+No stored content is read, and a historical receipt does not guarantee
+the original still exists.
+
 Files contain compression status, available token counts, budget and retrieval
 metadata, and the policy digest sent in `X-TokenFold-Feature-Digest`. Older files
 without the digest remain readable. Files do not contain request or response

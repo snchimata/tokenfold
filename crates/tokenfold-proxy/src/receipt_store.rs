@@ -2,136 +2,20 @@
 
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use serde::{Deserialize, Serialize};
-use tokenfold_core::Fidelity;
 use tokenfold_core::features::is_digest;
-use tokenfold_core::report::{BudgetStatus, CompressionReport};
-use tokenfold_core::status::Status;
+pub(crate) use tokenfold_core::proxy_receipt::Receipt;
+use tokenfold_core::proxy_receipt::{MAX_RECEIPT_BYTES, SUFFIX, read_verified, valid_id};
 use tokenfold_core::transforms::redaction::contains_secret;
 
 use crate::private_file;
 
 pub(crate) const LIMIT: usize = 256;
-const MAX_RECEIPT_BYTES: u64 = 4096;
 const LOCK: &str = ".tokenfold-receipts.lock";
 const STAGING: &str = ".tokenfold-receipt.pending";
-const SUFFIX: &str = ".receipt.json";
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Surface {
-    Local,
-    Provider,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Kind {
-    TokenfoldProxyReceipt,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReceiptBudget {
-    status: BudgetStatus,
-    target_tokens: Option<usize>,
-    protected_floor: usize,
-    achieved_tokens: usize,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Receipt {
-    kind: Kind,
-    schema_version: u8,
-    pub(crate) request_id: String,
-    surface: Surface,
-    status: Status,
-    fidelity: Option<Fidelity>,
-    original_tokens: usize,
-    compressed_tokens: usize,
-    saved_tokens: usize,
-    estimator_is_exact: bool,
-    budget: Option<ReceiptBudget>,
-    modified_units: Option<usize>,
-    retrieval_markers: usize,
-    redacted: bool,
-    // Old version-1 receipts must still serialize to their original bytes for retention.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    feature_digest: Option<String>,
-}
-
-impl Receipt {
-    pub(crate) fn from_report(id: String, local: bool, report: &CompressionReport) -> Option<Self> {
-        let feature_digest = report.feature_digest.clone()?;
-        Some(Self {
-            kind: Kind::TokenfoldProxyReceipt,
-            schema_version: 1,
-            request_id: id,
-            surface: if local {
-                Surface::Local
-            } else {
-                Surface::Provider
-            },
-            status: report.status.clone(),
-            fidelity: report.fidelity,
-            original_tokens: report.original_tokens,
-            compressed_tokens: report.compressed_tokens,
-            saved_tokens: report.saved_tokens,
-            estimator_is_exact: report.estimator.is_exact,
-            budget: report.budget.as_ref().map(|budget| ReceiptBudget {
-                status: budget.status,
-                target_tokens: budget.target_tokens,
-                protected_floor: budget.protected_floor,
-                achieved_tokens: budget.achieved_tokens,
-            }),
-            modified_units: (!report.units.is_empty()).then(|| {
-                report
-                    .units
-                    .iter()
-                    .filter(|unit| unit.sha256_before != unit.sha256_after)
-                    .count()
-            }),
-            retrieval_markers: report
-                .retrieval
-                .as_ref()
-                .map_or(0, |retrieval| retrieval.marker_count),
-            redacted: report.redaction_applied(),
-            feature_digest: Some(feature_digest),
-        })
-    }
-
-    pub(crate) fn observation(
-        id: String,
-        original: usize,
-        compressed: usize,
-        redacted: bool,
-        fidelity: Fidelity,
-        feature_digest: String,
-    ) -> Self {
-        Self {
-            kind: Kind::TokenfoldProxyReceipt,
-            schema_version: 1,
-            request_id: id,
-            surface: Surface::Provider,
-            status: Status::Compressed,
-            fidelity: Some(fidelity),
-            original_tokens: original,
-            compressed_tokens: compressed,
-            saved_tokens: original.saturating_sub(compressed),
-            estimator_is_exact: false,
-            budget: None,
-            modified_units: None,
-            retrieval_markers: 0,
-            redacted,
-            feature_digest: Some(feature_digest),
-        }
-    }
-}
 
 pub(crate) struct ReceiptStore {
     root: PathBuf,
@@ -149,31 +33,6 @@ impl Drop for ReceiptStore {
 fn managed_id(path: &Path) -> Option<&str> {
     let id = path.file_name()?.to_str()?.strip_suffix(SUFFIX)?;
     valid_id(id).then_some(id)
-}
-
-fn valid_id(id: &str) -> bool {
-    id.len() == 16
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-}
-
-fn read_verified(file: File) -> io::Result<Receipt> {
-    let mut bytes = Vec::new();
-    file.take(MAX_RECEIPT_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 <= MAX_RECEIPT_BYTES
-        && let Ok(receipt) = serde_json::from_slice::<Receipt>(&bytes)
-        && receipt.schema_version == 1
-        && valid_id(&receipt.request_id)
-        && receipt.feature_digest.as_deref().is_none_or(is_digest)
-        && serde_json::to_vec(&receipt)? == bytes
-    {
-        return Ok(receipt);
-    }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        "unrecognized receipt",
-    ))
 }
 
 fn verify(path: &Path) -> io::Result<std::time::SystemTime> {
@@ -282,6 +141,7 @@ fn remove_oldest(files: &mut VecDeque<PathBuf>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokenfold_core::Fidelity;
 
     #[test]
     fn receipt_retention_reopens_and_only_removes_managed_files() {
@@ -365,10 +225,11 @@ mod tests {
         assert!(matches!(collision, Err(ref err) if err.kind() == io::ErrorKind::AlreadyExists));
         assert!(verify(&path_for(3)).is_ok());
         assert_eq!(
-            read_verified(private_file::open_existing(&path_for(4)).unwrap())
-                .unwrap()
-                .original_tokens,
-            20
+            serde_json::to_vec(
+                &read_verified(private_file::open_existing(&path_for(4)).unwrap()).unwrap()
+            )
+            .unwrap(),
+            serde_json::to_vec(&observation(4)).unwrap()
         );
         drop(reopened);
         for path in [path_for(3), path_for(4), unrelated, root.join(LOCK)] {

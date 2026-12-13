@@ -5,7 +5,6 @@ mod context_limit;
 mod control;
 mod guard;
 mod ingress;
-mod private_file;
 mod quota;
 mod rate_limit;
 mod receipt_store;
@@ -20,6 +19,7 @@ mod usage;
 
 use tokenfold_adapters::observation::ObservationPolicy;
 use tokenfold_adapters::session::SessionLedger;
+use tokenfold_core::private_file;
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};

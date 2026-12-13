@@ -4981,8 +4981,8 @@ fn golden_reversible_forwarding_stores_exact_rows_and_binds_receipt_to_attempt()
             .unwrap()
             .to_owned();
         assert_eq!(digest.len(), 64, "{route}");
-        receipts.push((id, digest));
         let sent = body_text(response);
+        receipts.push((id, digest, input.len(), sent.len()));
         for wire in [&sent, &with_client_retrieve_alias(route, &sent)] {
             assert!(
                 !send(wire).headers().contains_key("x-tokenfold-status"),
@@ -4998,13 +4998,19 @@ fn golden_reversible_forwarding_stores_exact_rows_and_binds_receipt_to_attempt()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     assert_eq!(events.len(), attempts);
-    for (id, digest) in receipts {
+    for (id, digest, before, after) in receipts {
         let event = events.iter().find(|event| event.request_id == id).unwrap();
         assert_eq!(event.feature_digest.as_deref(), Some(digest.as_str()));
         let raw = wait_for_receipt(&receipts_dir.join(format!("{id}.receipt.json")));
         let receipt: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(receipt["request_id"], id);
         assert_eq!(receipt["surface"], "provider");
+        let diff = &receipt["diff"];
+        let count = |field: &str| diff[field].as_u64().unwrap() as usize;
+        let kept = count("prefix_bytes") + count("suffix_bytes");
+        assert_eq!(kept + count("removed_bytes"), before);
+        assert_eq!(kept + count("inserted_bytes"), after);
+        assert!(count("persisted_original_bytes") > 0);
         assert_eq!(receipt["feature_digest"], digest);
     }
     drop(proxy);
@@ -7733,10 +7739,14 @@ fn explicit_local_reversible_provider_stores_only_authorized_tool_rows() {
 #[test]
 fn reversible_proxy_fidelity_only_publishes_retrievable_markers_with_consent() {
     let root = unique_temp_path("proxy_reversible_fidelity");
+    let receipts = root.join("receipts");
+    std::fs::create_dir_all(&receipts).unwrap();
     let store = root.join("retrieve");
     let proxy = ProxyProcess::start_with_env(
         "http://127.0.0.1:1",
         &[
+            "--receipts-dir",
+            receipts.to_str().unwrap(),
             "--retrieval-store-path",
             store.to_str().unwrap(),
             "--retrieval-ttl-secs",
@@ -7825,9 +7835,24 @@ fn reversible_proxy_fidelity_only_publishes_retrievable_markers_with_consent() {
         .header("X-TokenFold-Store-Originals", "true")
         .send(body.to_string().as_bytes())
         .unwrap();
+    let receipt_id = response.headers()["x-tokenfold-receipt-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
     let report: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
     assert_eq!(report["report"]["fidelity"], "reversible");
     assert_eq!(report["report"]["retrieval"]["ttl_seconds"], 86_400);
+    let raw = wait_for_receipt(&receipts.join(format!("{receipt_id}.receipt.json")));
+    let receipt: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let diff = &receipt["diff"];
+    let count = |key: &str| diff[key].as_u64().unwrap() as usize;
+    let common = count("prefix_bytes") + count("suffix_bytes");
+    assert_eq!(common + count("removed_bytes"), original.to_string().len());
+    assert_eq!(
+        common + count("inserted_bytes"),
+        report["content"].as_str().unwrap().len()
+    );
+    assert!(!raw.contains("preserve this item"));
     let output: serde_json::Value =
         serde_json::from_str(report["content"].as_str().unwrap()).unwrap();
     let (index, hash) = output["rows"]

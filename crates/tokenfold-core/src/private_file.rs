@@ -1,3 +1,5 @@
+//! Owner-only files shared by the proxy and its local receipt inspector.
+
 use std::fs::File;
 use std::io;
 use std::path::Path;
@@ -10,38 +12,44 @@ fn unsafe_file() -> io::Error {
 }
 
 /// Open only an owner-only, unlinked regular file. The parent directory is operator-controlled.
-pub(crate) fn open(path: &Path) -> io::Result<File> {
+pub fn open(path: &Path) -> io::Result<File> {
     open_impl(path, OpenMode::OrCreate)
 }
 
-pub(crate) fn open_existing(path: &Path) -> io::Result<File> {
+/// Verify ownership and identity without creating the file or granting write access.
+pub fn open_readonly(path: &Path) -> io::Result<File> {
+    open_impl(path, OpenMode::ReadOnly)
+}
+
+pub fn open_existing(path: &Path) -> io::Result<File> {
     open_impl(path, OpenMode::Existing)
 }
 
-pub(crate) fn create_new(path: &Path) -> io::Result<File> {
+pub fn create_new(path: &Path) -> io::Result<File> {
     open_impl(path, OpenMode::New)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn publish_new(staging: &Path, target: &Path) -> io::Result<()> {
+pub fn publish_new(staging: &Path, target: &Path) -> io::Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     renameat_with(CWD, staging, CWD, target, RenameFlags::NOREPLACE).map_err(io::Error::from)
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-pub(crate) fn publish_new(staging: &Path, target: &Path) -> io::Result<()> {
+pub fn publish_new(staging: &Path, target: &Path) -> io::Result<()> {
     std::fs::hard_link(staging, target)?;
     std::fs::remove_file(staging)
 }
 
 enum OpenMode {
+    ReadOnly,
     Existing,
     OrCreate,
     New,
 }
 
 #[cfg(unix)]
-pub(crate) fn effective_uid() -> u32 {
+pub fn effective_uid() -> u32 {
     unsafe extern "C" {
         fn geteuid() -> u32;
     }
@@ -67,9 +75,15 @@ fn open_impl(path: &Path, mode: OpenMode) -> io::Result<File> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => (),
         Err(error) => return Err(error),
     }
-    let file = OpenOptions::new()
+    let mut options = OpenOptions::new();
+    if matches!(mode, OpenMode::ReadOnly) {
+        use rustix::fs::OFlags;
+        // A swapped FIFO or symlink must not block the reader or redirect the open.
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    let file = options
         .read(true)
-        .write(true)
+        .write(!matches!(mode, OpenMode::ReadOnly))
         .create(matches!(mode, OpenMode::OrCreate))
         .create_new(matches!(mode, OpenMode::New))
         .truncate(false)
@@ -88,7 +102,7 @@ fn open_impl(path: &Path, mode: OpenMode) -> io::Result<File> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn verify_no_extended_acl(file: &File) -> io::Result<()> {
+pub fn verify_no_extended_acl(file: &File) -> io::Result<()> {
     use std::{ffi::c_void, os::fd::AsRawFd};
     unsafe extern "C" {
         fn acl_get_fd(fd: i32) -> *mut c_void;
@@ -113,7 +127,7 @@ pub(crate) fn verify_no_extended_acl(file: &File) -> io::Result<()> {
 use windows::open_impl;
 
 #[cfg(windows)]
-pub(crate) use windows::publish_new;
+pub use windows::publish_new;
 
 #[cfg(windows)]
 mod windows {
@@ -155,7 +169,7 @@ mod windows {
         Ok(name)
     }
 
-    pub(crate) fn publish_new(staging: &Path, target: &Path) -> io::Result<()> {
+    pub fn publish_new(staging: &Path, target: &Path) -> io::Result<()> {
         let (staging, target) = (name(staging)?, name(target)?);
         // SAFETY: both paths are terminated and live. Zero flags prohibit replacing a target.
         if unsafe { MoveFileExW(staging.as_ptr(), target.as_ptr(), 0) } == 0 {
@@ -257,11 +271,15 @@ mod windows {
         let raw = unsafe {
             CreateFileW(
                 name.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
+                if matches!(mode, OpenMode::ReadOnly) {
+                    GENERIC_READ
+                } else {
+                    GENERIC_READ | GENERIC_WRITE
+                },
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 &attrs,
                 match mode {
-                    OpenMode::Existing => OPEN_EXISTING,
+                    OpenMode::ReadOnly | OpenMode::Existing => OPEN_EXISTING,
                     OpenMode::OrCreate => OPEN_ALWAYS,
                     OpenMode::New => CREATE_NEW,
                 },
@@ -336,5 +354,35 @@ mod windows {
             return Err(unsafe_file());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn readonly_verifies_owner_only_file_without_creating_or_modifying_it() {
+        let path = std::env::temp_dir().join(format!(
+            "tokenfold-private-{}",
+            crate::stats::generate_request_id()
+        ));
+        assert_eq!(
+            open_readonly(&path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        create_new(&path).unwrap().write_all(b"original").unwrap();
+        let mut reader = open_readonly(&path).unwrap();
+        assert!(reader.write_all(b"changed").is_err());
+        let mut content = String::new();
+        reader.read_to_string(&mut content).unwrap();
+        assert_eq!(content, "original");
+        drop(reader);
+        let alias = path.with_extension("link");
+        std::fs::hard_link(&path, &alias).unwrap();
+        assert!(open_readonly(&path).is_err());
+        std::fs::remove_file(alias).unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 }

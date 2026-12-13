@@ -2222,6 +2222,7 @@ dependencies = [
  "clap",
  "proptest",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2230,6 +2231,7 @@ dependencies = [
  "tokenizers",
  "toml",
  "toon-format",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

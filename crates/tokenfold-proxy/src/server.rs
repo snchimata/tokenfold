@@ -799,7 +799,25 @@ fn handle_compress(
                 .as_deref()
                 .filter(|_| config.receipts.is_some())
             {
-                accounting.receipt = Receipt::from_report(opaque_id(id), true, &report);
+                accounting.receipt =
+                    Receipt::from_report(opaque_id(id), true, &report).map(|receipt| {
+                        match (
+                            value["content"].as_str(),
+                            response_value["content"].as_str(),
+                        ) {
+                            (Some(before), Some(after)) => {
+                                receipt.with_diff(before.as_bytes(), after.as_bytes())
+                            }
+                            _ if report.retrieval.is_some() && value["messages"].is_array() => {
+                                let before =
+                                    serde_json::to_vec(&value["messages"]).expect("JSON value");
+                                let after = serde_json::to_vec(&response_value["messages"])
+                                    .expect("JSON value");
+                                receipt.with_diff(&before, &after)
+                            }
+                            _ => receipt,
+                        }
+                    });
             }
             if loopback && config.analytics.enabled {
                 let mut record = stats::record_from_report(
@@ -2727,6 +2745,37 @@ fn handle_passthrough(
         spec.stable_prefix_sha256 = Some(prefix.stable_prefix_sha256);
         spec.prefix_alignment = Some(prefix.prefix_alignment);
     }
+    // Capture only a numeric edit span before dropping the original; publish on response only.
+    let applied_report = report.as_ref().filter(|_| !config.observe);
+    let pending_receipt = if let Some(id) = accounting.trace_key.as_deref()
+        && config.receipts.is_some()
+        && !count_only
+        && !config.observe
+        && !forward_body.is_empty()
+        && matches!(method, Method::Post | Method::Put | Method::Patch)
+    {
+        if let Some(report) = applied_report.filter(|report| report.status == Status::Compressed) {
+            Receipt::from_report(opaque_id(id), false, report)
+                .map(|receipt| receipt.with_diff(&body, &forward_body))
+        } else {
+            observation.as_ref().map(|observed| {
+                Receipt::observation(
+                    opaque_id(id),
+                    observed.original_tokens,
+                    observed.compressed_tokens,
+                    observation_redacted,
+                    if observed.compacted_tools || steered {
+                        Fidelity::Lossy
+                    } else {
+                        Fidelity::Lossless
+                    },
+                    feature_digest.clone(),
+                )
+            })
+        }
+    } else {
+        None
+    };
     let forward_body = match forward_body {
         Cow::Borrowed(_) => body,
         Cow::Owned(bytes) => {
@@ -2809,35 +2858,7 @@ fn handle_passthrough(
                         quota_scope(headers, &uri, &forward_body, route_header_scope)
                     });
             }
-            let applied_report = report.as_ref().filter(|_| !config.observe);
-            if let Some(id) = accounting.trace_key.as_deref()
-                && config.receipts.is_some()
-                && !count_only
-                && !config.observe
-                && !forward_body.is_empty()
-                && matches!(method, Method::Post | Method::Put | Method::Patch)
-            {
-                accounting.receipt = if let Some(report) =
-                    applied_report.filter(|report| report.status == Status::Compressed)
-                {
-                    Receipt::from_report(opaque_id(id), false, report)
-                } else {
-                    observation.as_ref().map(|observed| {
-                        Receipt::observation(
-                            opaque_id(id),
-                            observed.original_tokens,
-                            observed.compressed_tokens,
-                            observation_redacted,
-                            if observed.compacted_tools || steered {
-                                Fidelity::Lossy
-                            } else {
-                                Fidelity::Lossless
-                            },
-                            feature_digest.clone(),
-                        )
-                    })
-                };
-            }
+            accounting.receipt = pending_receipt;
             let probe = if response.status().as_u16() == 400
                 && let Some((key, model)) = context_key.as_ref().zip(context_model)
                 && model_is_unambiguous(model)

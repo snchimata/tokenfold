@@ -7,6 +7,7 @@ mod doctor_route;
 mod doctor_store;
 mod format;
 mod hook;
+mod inspect_receipt;
 mod launch;
 mod mcp;
 mod output_savings_cmd;
@@ -113,8 +114,20 @@ enum Command {
     },
     /// Estimate lossless savings without emitting a payload or writing state.
     Simulate(simulate_cmd::SimulateArgs),
-    /// Dry-run preview of achievable savings (previews per-transform even with no target).
+    /// Preview achievable savings, or read a stored proxy receipt by ID.
     Inspect {
+        /// Opaque X-TokenFold-Receipt-Id from a proxy response.
+        #[arg(long, value_name = "ID", conflicts_with_all = [
+            "input", "format", "target_tokens", "preset", "require_target", "encoding",
+            "prune", "keep_ratio", "preserve", "retrieval_store", "retrieval_namespace",
+            "receipt_file", "receipt_format", "list_transforms", "fidelity", "allow_unrecoverable",
+            "preserve_patterns", "experimental", "task_scope", "enable", "compressors",
+            "disable", "representation", "retrieval_ttl_secs", "no_truncate",
+        ])]
+        request_id: Option<String>,
+        /// Private receipt directory (defaults to the proxy's configured receipts_dir).
+        #[arg(long, requires = "request_id", value_name = "PATH")]
+        receipts_dir: Option<PathBuf>,
         #[command(flatten)]
         fidelity: FidelityArgs,
         #[arg(default_value = "-")]
@@ -557,6 +570,11 @@ fn main() {
             0
         }),
         Command::Inspect {
+            request_id: Some(id),
+            receipts_dir,
+            ..
+        } => inspect_receipt::run(&id, receipts_dir, global.config.as_deref()),
+        Command::Inspect {
             fidelity,
             input,
             format,
@@ -572,6 +590,7 @@ fn main() {
             receipt_file,
             receipt_format,
             list_transforms,
+            ..
         } => cmd_inspect(
             &global,
             fidelity,

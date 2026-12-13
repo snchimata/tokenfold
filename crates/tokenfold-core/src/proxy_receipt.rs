@@ -1,0 +1,308 @@
+//! Canonical metadata-only proxy receipts shared by retention and offline inspection.
+
+use std::io::{self, Read};
+
+use serde::{Deserialize, Serialize};
+
+use crate::Fidelity;
+use crate::features::is_digest;
+use crate::report::{BudgetStatus, CompressionReport};
+use crate::status::Status;
+
+pub const MAX_RECEIPT_BYTES: u64 = 4096;
+pub const SUFFIX: &str = ".receipt.json";
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Surface {
+    Local,
+    Provider,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    TokenfoldProxyReceipt,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiptBudget {
+    status: BudgetStatus,
+    target_tokens: Option<usize>,
+    protected_floor: usize,
+    achieved_tokens: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Receipt {
+    kind: Kind,
+    schema_version: u8,
+    pub request_id: String,
+    surface: Surface,
+    status: Status,
+    fidelity: Option<Fidelity>,
+    original_tokens: usize,
+    compressed_tokens: usize,
+    saved_tokens: usize,
+    estimator_is_exact: bool,
+    budget: Option<ReceiptBudget>,
+    modified_units: Option<usize>,
+    retrieval_markers: usize,
+    redacted: bool,
+    // Old version-1 receipts must still serialize to their original bytes for retention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    diff: Option<ByteDiff>,
+    // Only the live report can authorize computing a diff; never infer storage from a marker.
+    #[serde(skip)]
+    stored_bytes: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ByteDiff {
+    prefix_bytes: usize,
+    removed_bytes: usize,
+    inserted_bytes: usize,
+    suffix_bytes: usize,
+    persisted_original_bytes: usize,
+}
+
+impl Receipt {
+    pub fn from_report(id: String, local: bool, report: &CompressionReport) -> Option<Self> {
+        let feature_digest = report.feature_digest.clone()?;
+        Some(Self {
+            kind: Kind::TokenfoldProxyReceipt,
+            schema_version: 1,
+            request_id: id,
+            surface: if local {
+                Surface::Local
+            } else {
+                Surface::Provider
+            },
+            status: report.status.clone(),
+            fidelity: report.fidelity,
+            original_tokens: report.original_tokens,
+            compressed_tokens: report.compressed_tokens,
+            saved_tokens: report.saved_tokens,
+            estimator_is_exact: report.estimator.is_exact,
+            budget: report.budget.as_ref().map(|budget| ReceiptBudget {
+                status: budget.status,
+                target_tokens: budget.target_tokens,
+                protected_floor: budget.protected_floor,
+                achieved_tokens: budget.achieved_tokens,
+            }),
+            modified_units: (!report.units.is_empty()).then(|| {
+                report
+                    .units
+                    .iter()
+                    .filter(|unit| unit.sha256_before != unit.sha256_after)
+                    .count()
+            }),
+            retrieval_markers: report
+                .retrieval
+                .as_ref()
+                .map_or(0, |retrieval| retrieval.marker_count),
+            redacted: report.redaction_applied(),
+            diff: None,
+            stored_bytes: report
+                .retrieval
+                .as_ref()
+                .map_or(0, |r| r.persisted_original_bytes),
+            feature_digest: Some(feature_digest),
+        })
+    }
+
+    /// Summarize one replacement span in bytes, without retaining any content or hashes.
+    #[must_use]
+    pub fn with_diff(mut self, before: &[u8], after: &[u8]) -> Self {
+        if self.redacted
+            || self.retrieval_markers == 0
+            || self.stored_bytes == 0
+            || self.status != Status::Compressed
+        {
+            return self;
+        }
+        let prefix_bytes = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+        if prefix_bytes == before.len() && prefix_bytes == after.len() {
+            return self;
+        }
+        let suffix_bytes = before[prefix_bytes..]
+            .iter()
+            .rev()
+            .zip(after[prefix_bytes..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        self.diff = Some(ByteDiff {
+            prefix_bytes,
+            removed_bytes: before.len() - prefix_bytes - suffix_bytes,
+            inserted_bytes: after.len() - prefix_bytes - suffix_bytes,
+            suffix_bytes,
+            persisted_original_bytes: self.stored_bytes,
+        });
+        self
+    }
+
+    fn valid_diff(&self) -> bool {
+        self.diff.as_ref().is_none_or(|d| {
+            !self.redacted
+                && self.status == Status::Compressed
+                && self.feature_digest.is_some()
+                && self.retrieval_markers > 0
+                && d.persisted_original_bytes > 0
+                && (d.removed_bytes > 0 || d.inserted_bytes > 0)
+                && d.prefix_bytes
+                    .checked_add(d.suffix_bytes)
+                    .and_then(|common| common.checked_add(d.removed_bytes.max(d.inserted_bytes)))
+                    .is_some()
+        })
+    }
+
+    pub fn observation(
+        id: String,
+        original: usize,
+        compressed: usize,
+        redacted: bool,
+        fidelity: Fidelity,
+        feature_digest: String,
+    ) -> Self {
+        Self {
+            kind: Kind::TokenfoldProxyReceipt,
+            schema_version: 1,
+            request_id: id,
+            surface: Surface::Provider,
+            status: Status::Compressed,
+            fidelity: Some(fidelity),
+            original_tokens: original,
+            compressed_tokens: compressed,
+            saved_tokens: original.saturating_sub(compressed),
+            estimator_is_exact: false,
+            budget: None,
+            modified_units: None,
+            retrieval_markers: 0,
+            redacted,
+            diff: None,
+            stored_bytes: 0,
+            feature_digest: Some(feature_digest),
+        }
+    }
+}
+
+pub fn valid_id(id: &str) -> bool {
+    id.len() == 16
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+pub fn read_verified(file: impl Read) -> io::Result<Receipt> {
+    let mut bytes = Vec::new();
+    file.take(MAX_RECEIPT_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 <= MAX_RECEIPT_BYTES
+        && let Ok(receipt) = serde_json::from_slice::<Receipt>(&bytes)
+        && receipt.schema_version == 1
+        && valid_id(&receipt.request_id)
+        && receipt.valid_diff()
+        && receipt.feature_digest.as_deref().is_none_or(is_digest)
+        && serde_json::to_vec(&receipt)? == bytes
+    {
+        return Ok(receipt);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "unrecognized receipt",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::report::RetrievalReport;
+    use crate::token_estimator::{ByteHeuristicEstimator, TokenEstimator};
+
+    fn fixture(markers: usize, stored: usize) -> Receipt {
+        let mut report = CompressionReport::new(
+            20,
+            10,
+            ByteHeuristicEstimator.info(),
+            Status::Compressed,
+            "balanced".into(),
+            "json".into(),
+            "proxy".into(),
+            vec![],
+            vec![],
+        );
+        report.feature_digest = Some("ab".repeat(32));
+        report.retrieval = Some(RetrievalReport {
+            store_namespace: "private".into(),
+            hash_algorithm: "sha256".into(),
+            marker_count: markers,
+            ttl_seconds: None,
+            persisted_original_bytes: stored,
+            skipped_original_bytes: 0,
+        });
+        Receipt::from_report("0123456789abcdef".into(), false, &report).unwrap()
+    }
+
+    #[test]
+    fn stored_receipt_diff_counts_one_byte_span_without_retaining_contents() {
+        let before = b"abc-secret-end";
+        let after = b"abc-x-end";
+        let mut redacted = fixture(1, 6);
+        redacted.redacted = true;
+        for receipt in [fixture(0, 6), fixture(1, 0), redacted] {
+            let original = serde_json::to_vec(&receipt).unwrap();
+            assert_eq!(
+                serde_json::to_vec(&receipt.with_diff(before, after)).unwrap(),
+                original
+            );
+        }
+        assert!(fixture(1, 6).with_diff(before, before).diff.is_none());
+        let bytes = serde_json::to_vec(&fixture(1, 6).with_diff(before, after)).unwrap();
+        let receipt = read_verified(bytes.as_slice()).unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(!text.contains("secret") && !text.contains("private"));
+        let diff = receipt.diff.unwrap();
+        assert_eq!(
+            (
+                diff.prefix_bytes,
+                diff.removed_bytes,
+                diff.inserted_bytes,
+                diff.suffix_bytes
+            ),
+            (4, 6, 1, 4)
+        );
+        let deletion = fixture(1, 3).with_diff(b"aaaa", b"aaa").diff.unwrap();
+        assert_eq!(
+            (
+                deletion.prefix_bytes,
+                deletion.removed_bytes,
+                deletion.suffix_bytes
+            ),
+            (3, 1, 0)
+        );
+    }
+
+    #[test]
+    fn verified_receipt_rejects_impossible_diffs_and_noncanonical_bytes() {
+        let raw = serde_json::to_string(&fixture(1, 6).with_diff(b"abc", b"adc")).unwrap();
+        for changed in [
+            raw.replace(r#""redacted":false"#, r#""redacted":true"#),
+            raw.replace(r#""retrieval_markers":1"#, r#""retrieval_markers":0"#),
+            raw.replace(
+                r#""persisted_original_bytes":6"#,
+                r#""persisted_original_bytes":0"#,
+            ),
+            raw.replace(
+                r#""prefix_bytes":1"#,
+                &format!(r#""prefix_bytes":{}"#, usize::MAX),
+            ),
+            format!("{raw}\n"),
+        ] {
+            assert!(read_verified(changed.as_bytes()).is_err());
+        }
+    }
+}
