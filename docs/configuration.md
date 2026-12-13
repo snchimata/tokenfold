@@ -1935,6 +1935,30 @@ not been stored yet, the proxy counts the unpruned input and reports
 check expires). That count does not predict a later request that successfully
 publishes new originals. A count is not a reservation of storage or policy.
 
+### Proactive session expansion
+
+`--expand-budget-tokens 4096 --fidelity reversible` opts a dedicated proxy
+into BM25 lookup on later user turns. Use a private filesystem retrieval store.
+Both the original and later request need `X-TokenFold-Store-Originals: true`,
+the same nonempty `X-TokenFold-Session-Id`, provider credential, namespace,
+model and upstream route. Use a fresh, unpredictable session ID per conversation.
+The proxy does not infer permission from a reference in the prompt.
+
+On a matching OpenAI Chat, Responses or Anthropic Messages text turn, the
+proxy appends whole matching originals to the final user text as a JSON array
+labeled untrusted data. This sends previously stored text to the provider
+again and can increase input cost. The label is not a prompt-injection defense;
+enable only for trusted workloads. No extra provider request is made.
+`X-TokenFold-Expansion: bm25` signals expansion on a successful response.
+Counts use the byte heuristic. The flag accepts 1–8192; each added wire byte
+(including escapes and framing) consumes one unit as a conservative bound.
+
+Only hashes from successful forwarded requests are remembered in memory,
+for at most 128 sessions and 64 originals each. Restart clears the grants.
+Expiry, namespace policy, restore limits and a 256 KiB lookup cap apply.
+No expansion on count requests, explicit token targets, signed or protected
+content, or ambiguous inputs. The option is off by default and CLI-only.
+
 ### Proxy-side retrieval
 
 Start a dedicated proxy with `--retrieve-tool --fidelity reversible` and a private

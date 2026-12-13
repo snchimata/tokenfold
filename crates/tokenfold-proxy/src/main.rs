@@ -3,6 +3,7 @@ mod cache_layout;
 mod client_usage;
 mod context_limit;
 mod control;
+mod expansion;
 mod guard;
 mod ingress;
 mod model_routes;
@@ -505,6 +506,7 @@ fn main() {
             })
         }),
         retrieve_tool: cli.retrieve_tool,
+        expansions: cli.expand_budget_tokens.map(server::Expansions::new),
         allow_trim: cli.allow_trim,
         auto_cache_control: cli.auto_cache_control,
         cache_advisor: cli.cache_advisor,

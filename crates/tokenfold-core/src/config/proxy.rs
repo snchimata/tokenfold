@@ -175,6 +175,9 @@ pub struct ProxyArgs {
     /// Resolve injected retrieval calls and resend upstream; may incur extra charges (command line only; requires --fidelity reversible).
     #[arg(long)]
     pub retrieve_tool: bool,
+    /// Append relevant session originals to a new user turn (1–8192 tokens, command line only; requires --fidelity reversible).
+    #[arg(long)]
+    pub expand_budget_tokens: Option<usize>,
     /// Report Anthropic cache opportunities without enabling cache writes (command line only).
     #[arg(long)]
     pub cache_advisor: bool,
@@ -326,6 +329,7 @@ impl ProxyArgs {
             && self.output_steering.is_none()
             && !self.allow_trim
             && !self.retrieve_tool
+            && self.expand_budget_tokens.is_none()
             && !self.response_cache
             && !self.cache_advisor
             && !self.auto_cache_control
@@ -648,6 +652,7 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
                 | "mcp_http"
                 | "allow_trim"
                 | "retrieve_tool"
+                | "expand_budget_tokens"
                 | "cache_advisor"
                 | "auto_cache_control"
                 | "tool_schema"
@@ -740,6 +745,31 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
             ProxySource::Flag,
             "--retrieve-tool requires --fidelity reversible and cannot be combined with --observe, --no-compress, --envelope-minify or a frozen prefix",
         ));
+    }
+    if let Some(tokens) = args.expand_budget_tokens {
+        if !(1..=8192).contains(&tokens) {
+            return Err(invalid_value(
+                ProxySource::Flag,
+                "--expand-budget-tokens must be between 1 and 8192",
+            ));
+        }
+        if args.fidelity != "reversible" || args.observe || fixed_body {
+            return Err(invalid_value(
+                ProxySource::Flag,
+                "--expand-budget-tokens requires --fidelity reversible and cannot be combined with --observe, --no-compress, --envelope-minify or a frozen prefix",
+            ));
+        }
+        if args.allow_trim
+            || args.client_usage != "provider"
+            || args.budget_usd.is_some()
+            || args.tpm.is_some()
+            || args.response_cache
+        {
+            return Err(invalid_value(
+                ProxySource::Flag,
+                "--expand-budget-tokens cannot be combined with --allow-trim, --client-usage uncompressed, --budget-usd, --tpm or --response-cache",
+            ));
+        }
     }
     if args.allow_trim
         && (args.fidelity != "reversible"
@@ -1275,6 +1305,49 @@ mod tests {
     }
 
     #[test]
+    fn expansion_requires_explicit_budget_and_reversible_forwarding() {
+        let resolve = |flags: &[&str]| {
+            let mut argv = vec!["tokenfold-proxy".into()];
+            argv.extend(flags.iter().map(OsString::from));
+            resolve_proxy_args(argv)
+        };
+        let default = resolve(&[]).unwrap();
+        assert_eq!(default.args.expand_budget_tokens, None);
+        assert!(!default.sources.contains_key("expand_budget_tokens"));
+        let fidelity = "--fidelity=reversible";
+        let expand = "--expand-budget-tokens=8192";
+        assert!(resolve(&[expand]).is_err());
+        for n in [0, 1, 8192, 8193] {
+            let result = resolve(&[fidelity, &format!("--expand-budget-tokens={n}")]);
+            if n == 1 || n == 8192 {
+                let args = result.unwrap().args;
+                assert_eq!(args.expand_budget_tokens, Some(n));
+                assert!(!args.uses_default_forwarding_limits());
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        for conflict in [
+            "--observe",
+            "--no-compress",
+            "--envelope-minify",
+            "--allow-trim",
+            "--client-usage=uncompressed",
+            "--output-steering=1",
+            "--auto-cache-control",
+            "--budget-usd=1",
+            "--tpm=100",
+            "--response-cache",
+        ] {
+            assert!(
+                resolve(&[fidelity, expand, "--cache-mode=token", conflict]).is_err(),
+                "{conflict}"
+            );
+        }
+        assert!(resolve(&[fidelity, expand, "--retrieve-tool"]).is_ok());
+    }
+
+    #[test]
     fn retrieve_tool_requires_explicit_consent_and_reversible_forwarding() {
         let resolve = |flags: &[&str]| {
             let mut argv = vec!["tokenfold-proxy".into()];
@@ -1310,8 +1383,15 @@ mod tests {
         assert!(resolve(&[flags[0], "--config", config]).is_ok());
         std::fs::write(&path, "[proxy]\nfidelity='reversible'\nretrieve_tool=true").unwrap();
         assert!(resolve(&["--config", config]).is_err());
+        std::fs::write(
+            &path,
+            "[proxy]\nfidelity='reversible'\nexpand_budget_tokens=300",
+        )
+        .unwrap();
+        assert!(resolve(&["--config", config]).is_err());
         std::fs::write(&path, "[policy]\nfrozen_prefix_messages=1").unwrap();
         assert!(resolve(&[flags[0], flags[1], "--config", config]).is_err());
+        assert!(resolve(&["--expand-budget-tokens=300", flags[1], "--config", config]).is_err());
         std::fs::remove_file(path).unwrap();
     }
 

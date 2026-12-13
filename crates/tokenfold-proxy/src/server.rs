@@ -118,7 +118,9 @@ fn recover_compression<T>(_config: &ProxyConfig, work: impl FnOnce() -> T) -> Op
 }
 
 mod mcp_http;
+mod session_originals;
 mod trim;
+pub(crate) use session_originals::Expansions;
 
 pub struct ProxyConfig {
     pub mcp_http: bool,
@@ -168,6 +170,7 @@ pub struct ProxyConfig {
     pub retrieval_retention: RetrievalRetention,
     pub steering: Option<crate::steering::Pins>,
     pub retrieve_tool: bool,
+    pub(crate) expansions: Option<Expansions>,
     pub allow_trim: bool,
     pub auto_cache_control: bool,
     pub cache_advisor: bool,
@@ -1441,6 +1444,7 @@ struct ReversibleForward {
     bytes: Vec<u8>,
     report: CompressionReport,
     grants: Vec<String>,
+    injected: bool,
 }
 
 fn prepare_reversible_forwarding(
@@ -1512,6 +1516,7 @@ fn prepare_reversible_forwarding(
                 bytes,
                 report,
                 grants: Vec::new(),
+                injected: false,
             })),
             _ if expired() => Err("deadline"),
             _ => Err("count_originals_unavailable"),
@@ -1549,7 +1554,10 @@ fn prepare_reversible_forwarding(
         Ok(Some(_)) => Ok(Some(ReversibleForward {
             bytes,
             report,
-            grants: if injected && config.retrieve_tool && config.spend_budget.is_none() {
+            injected,
+            grants: if config.expansions.is_some()
+                || (injected && config.retrieve_tool && config.spend_budget.is_none())
+            {
                 prepared
                     .originals
                     .into_iter()
@@ -2200,6 +2208,9 @@ fn handle_passthrough<'a>(
         config.observe && can_compress_json && !invalid_json && !inspection_timed_out;
     let mut report: Option<CompressionReport> = None;
     let mut grants = Vec::new();
+    let mut published_originals = Vec::new();
+    let mut expansion_scope = None;
+    let mut expanded = false;
     let mut transform_micros: Option<u64> = None;
     let mut observation: Option<ObservationRun> = None;
     let mut unit_passthrough = None;
@@ -2306,6 +2317,21 @@ fn handle_passthrough<'a>(
                 && namespace_allowed
                 && original_storage_requested(headers)
             {
+                if config.expansions.is_some()
+                    && !count_only
+                    && target_tokens.is_none()
+                    && block_format == Some(format)
+                    && method == Method::Post
+                    && single_json
+                    && let Some(model) = original_metadata
+                        .as_ref()
+                        .ok()
+                        .and_then(Option::as_ref)
+                        .and_then(|m| m.model.as_deref())
+                {
+                    expansion_scope =
+                        session_originals::scope(headers, &uri, route, route_header_scope, model);
+                }
                 let reversible = apply_retrieval_overrides(builder, config, headers)
                     .fidelity(Fidelity::Reversible)
                     .preview(true)
@@ -2328,8 +2354,14 @@ fn handle_passthrough<'a>(
                             bytes,
                             report: receipt,
                             grants: published,
+                            injected,
                         }))) => {
-                            grants = published;
+                            if expansion_scope.is_some() {
+                                published_originals = published.clone();
+                            }
+                            if injected && config.retrieve_tool && config.spend_budget.is_none() {
+                                grants = published;
+                            }
                             forward_body = Cow::Owned(bytes);
                             report = Some(receipt);
                         }
@@ -2587,6 +2619,34 @@ fn handle_passthrough<'a>(
         }
         forward_body = Cow::Borrowed(body.as_slice());
     }
+    if let (Some(index), Some(scope), Some(format)) =
+        (&config.expansions, expansion_scope.as_deref(), block_format)
+        && skip_reason.is_none()
+        && !compression_panicked
+        && !inspection_expired()
+        && let Some(Some(candidate)) = recover_compression(config, || {
+            index.expand(
+                config,
+                scope,
+                &retrieval_namespace_header(headers),
+                format,
+                &forward_body,
+                inspection_expired,
+            )
+        })
+    {
+        let after = ByteHeuristicEstimator.count_bytes(&candidate);
+        if let Some(receipt) = &mut report {
+            receipt.original_tokens = estimated_before;
+            receipt.compressed_tokens = after;
+            receipt.saved_tokens = estimated_before.saturating_sub(after);
+            receipt.savings_ratio = receipt.saved_tokens as f64 / estimated_before.max(1) as f64;
+            receipt.savings_pct = receipt.savings_ratio * 100.;
+            receipt.estimator = ByteHeuristicEstimator.info();
+        }
+        expanded = true;
+        forward_body = Cow::Owned(candidate);
+    }
     // An explicit conversation key is mandatory. Never reroll from a changing prompt.
     let mut steering = None;
     let mut steered = false;
@@ -2714,6 +2774,9 @@ fn handle_passthrough<'a>(
     if let Some(label) = &steering {
         feature_digest = hex_sha256(format!("{feature_digest}:output_steering:{label}").as_bytes());
     }
+    if expanded {
+        feature_digest = hex_sha256(format!("{feature_digest}:session_expansion@1").as_bytes());
+    }
     if let Some(keep) = keep_turns {
         feature_digest = hex_sha256(format!("{feature_digest}:trim_turns@1.0.0:{keep}").as_bytes());
     }
@@ -2743,7 +2806,7 @@ fn handle_passthrough<'a>(
             requested: model.into(),
         });
     }
-    if steering.is_some() || auto_cache {
+    if steering.is_some() || auto_cache || expanded {
         let revision = spec.policy_revision.get_or_insert_with(String::new);
         if !revision.is_empty() {
             revision.push(',');
@@ -2752,7 +2815,11 @@ fn handle_passthrough<'a>(
             revision.push_str("output_steering:");
             revision.push_str(label);
         } else {
-            revision.push_str("anthropic_auto_cache@1");
+            revision.push_str(if expanded {
+                "session_expansion@1"
+            } else {
+                "anthropic_auto_cache@1"
+            });
         }
         spec.estimator = Some(ByteHeuristicEstimator.info());
         spec.local_before_tokens = Some(estimated_before);
@@ -2839,7 +2906,7 @@ fn handle_passthrough<'a>(
                     Preset::Aggressive => "aggressive",
                 }
                 .into(),
-                status: if observation.is_some() {
+                status: if observation.is_some() || expanded {
                     "compressed"
                 } else {
                     "passthrough"
@@ -2984,6 +3051,15 @@ fn handle_passthrough<'a>(
         if let Some(report) = applied_report.filter(|report| report.status == Status::Compressed) {
             Receipt::from_report(opaque_id(id), false, report)
                 .map(|receipt| receipt.with_diff(&body, &forward_body))
+        } else if expanded {
+            Some(Receipt::observation(
+                opaque_id(id),
+                estimated_before,
+                ByteHeuristicEstimator.count_bytes(&forward_body),
+                false,
+                Fidelity::Reversible,
+                feature_digest.clone(),
+            ))
         } else {
             observation.as_ref().map(|observed| {
                 Receipt::observation(
@@ -3283,6 +3359,28 @@ fn handle_passthrough<'a>(
     }
     // Only report applied unit work, never projections, counts or rejected upstream calls.
     if (200..300).contains(&status) && !config.observe && !count_only {
+        if let (Some(index), Some(scope)) = (&config.expansions, expansion_scope)
+            && let Some(ttl) = applied_report
+                .and_then(|r| r.retrieval.as_ref())
+                .and_then(|r| r.ttl_seconds)
+            && let Some(expires) = started.checked_add(Duration::from_secs(ttl))
+        {
+            index.remember(scope, published_originals, expires);
+        }
+        if expanded {
+            if report.is_none() {
+                for header in savings_headers(
+                    estimated_before,
+                    ByteHeuristicEstimator.count_bytes(&forward_body),
+                    0.0,
+                    ByteHeuristicEstimator.info().backend,
+                    &request_id,
+                ) {
+                    response.add_header(header);
+                }
+            }
+            response.add_header(Header::from_bytes("X-TokenFold-Expansion", "bm25").unwrap());
+        }
         if let Some(dropped) = trimmed_turns {
             response.add_header(
                 Header::from_bytes("X-TokenFold-Trimmed-Turns", dropped.to_string()).unwrap(),
@@ -4778,6 +4876,7 @@ mod response_tests {
                 retrieval_retention: RetrievalRetention::default(),
                 steering: None,
                 retrieve_tool: false,
+                expansions: None,
                 allow_trim: false,
                 auto_cache_control: false,
                 cache_advisor: false,
