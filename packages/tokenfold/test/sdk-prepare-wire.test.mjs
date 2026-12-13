@@ -59,6 +59,18 @@ print(json.dumps([json.loads((_native._sdk_prepare_request_json if is_request el
     withoutUnitTiming(reply);
     assert.deepEqual(withoutUnitTiming(JSON.parse(await prepare(wire))), reply);
     if (fromPython) assert.deepEqual(withoutUnitTiming(fromPython[index]), reply, fixture.name);
+    if (isRequest) {
+      const { protocol, request } = fixture.call;
+      const simulation = JSON.parse(execFileSync(process.env.TOKENFOLD_TEST_BINARY,
+        ['simulate', '--protocol', protocol], { input: request, encoding: 'utf8' }));
+      const observed = JSON.parse(await prepare(JSON.stringify({ protocol, request, options: { mode: 'observe' } })));
+      assert.deepEqual(withoutUnitTiming(simulation).receipt, withoutUnitTiming(observed).receipt, fixture.name);
+      assert.equal(simulation.tokens_before, reply.receipt.original_tokens, fixture.name);
+      assert.equal(simulation.tokens_after, reply.receipt.compressed_tokens, fixture.name);
+      assert.equal(simulation.would_save, reply.receipt.original_tokens - reply.receipt.compressed_tokens, fixture.name);
+      assert.equal(simulation.exact, reply.exact, fixture.name);
+      assert.equal('output' in simulation, false);
+    }
   }
 });
 
