@@ -9,6 +9,7 @@
 //! Deliberately still deferred (see `handle`'s route dispatch):
 //! `/cache/clear`, and the `/admin/*`/`/debug/*` dev surfaces.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::io::{self, Cursor, Read};
 use std::net::SocketAddr;
@@ -1957,27 +1958,24 @@ fn handle_passthrough(
         return error_response(409, GEMINI_REPLAY_CONFLICT);
     }
 
-    let blocks = adapter
-        .filter(|_| {
+    // Observe and block accounting both need the exact input, not a reserialized candidate.
+    let block_format = native_gemini
+        .map(|_| AdapterFormat::GeminiGenerateContent)
+        .or(adapter)
+        .filter(|format| {
             can_compress_json
-                && has_provider_body
                 && skip_reason.is_none()
                 && config.deadline_ms != Some(0)
-        })
-        .and_then(|format| {
-            recover_private(|| {
-                tokenfold_adapters::observation::estimate_source_blocks(
-                    format,
-                    &body,
-                    &inspection_expired,
-                )
-            })
-            .flatten()
+                && original_metadata
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|meta| meta.has_body_for(Some(*format)))
         });
     let ledger = config.analytics.store();
-    let mut forward_body = body;
-    let original = (config.observe && can_compress_json && !invalid_json && !inspection_timed_out)
-        .then(|| forward_body.clone());
+    let mut forward_body = Cow::Borrowed(body.as_slice());
+    let observe_original =
+        config.observe && can_compress_json && !invalid_json && !inspection_timed_out;
     let mut report: Option<CompressionReport> = None;
     let mut transform_micros: Option<u64> = None;
     let mut observation: Option<ObservationRun> = None;
@@ -2003,7 +2001,7 @@ fn handle_passthrough(
                 Err((status, message)) => return error_response(status, message),
             };
             if redaction.redacted_count != 0 {
-                forward_body = redaction.bytes;
+                forward_body = Cow::Owned(redaction.bytes);
             }
         }
         if inspection_timed_out {
@@ -2022,7 +2020,7 @@ fn handle_passthrough(
                 match provider_baseline(adapter, &forward_body) {
                     Ok(redaction) => {
                         observation_redacted = redaction.redacted_count != 0;
-                        forward_body = redaction.bytes;
+                        forward_body = Cow::Owned(redaction.bytes);
                     }
                     Err(_) if config.observe => skip_reason = Some("observation_unavailable"),
                     Err((status, message)) => return error_response(status, message),
@@ -2066,7 +2064,7 @@ fn handle_passthrough(
                     transform_micros = Some(started.elapsed().as_micros() as u64);
                     match result {
                         Some(Ok(Some((bytes, receipt)))) => {
-                            forward_body = bytes;
+                            forward_body = Cow::Owned(bytes);
                             report = Some(receipt);
                         }
                         Some(Ok(None)) => {}
@@ -2141,7 +2139,7 @@ fn handle_passthrough(
                             original_tokens: estimated_before,
                             compressed_tokens: ByteHeuristicEstimator.count_bytes(&outcome.bytes),
                         });
-                        forward_body = outcome.bytes;
+                        forward_body = Cow::Owned(outcome.bytes);
                     }
                     // Every other disposition is a normal, forwarded request. The observation module
                     // already returned the baseline bytes; the reason is logged so a kept baseline is
@@ -2212,7 +2210,7 @@ fn handle_passthrough(
             if let Ok(policy) = builder.build() {
                 let input = CompressionInput {
                     format,
-                    bytes: forward_body.clone(),
+                    bytes: forward_body.to_vec(),
                 };
                 match recover_compression(config, || {
                     tokenfold_core::pipeline::compress_since(input, &policy, started)
@@ -2229,12 +2227,12 @@ fn handle_passthrough(
                         transform_micros = Some(started.elapsed().as_micros() as u64);
                         if protect_thinking && !thinking::unchanged(&forward_body, &output.bytes) {
                             match provider_baseline(adapter, &forward_body) {
-                                Ok(baseline) => forward_body = baseline.bytes,
+                                Ok(baseline) => forward_body = Cow::Owned(baseline.bytes),
                                 Err((status, message)) => return error_response(status, message),
                             }
                             skip_reason = Some("protected_thinking");
                         } else {
-                            forward_body = output.bytes;
+                            forward_body = Cow::Owned(output.bytes);
                             report = Some(output.report);
                         }
                     }
@@ -2266,23 +2264,22 @@ fn handle_passthrough(
                 Ok(redaction) => redaction,
                 Err((status, message)) => return error_response(status, message),
             };
-            forward_body = redaction.bytes;
+            forward_body = Cow::Owned(redaction.bytes);
         }
         skip_reason = Some("compression_panic");
         eprintln!("warning: provider compression panicked; forwarding the redacted baseline");
     }
     let mut projected_saved_tokens = None;
-    if let Some(original) = original {
+    if observe_original {
         if skip_reason.is_none() {
             projected_saved_tokens = report.as_ref().map(|r| r.saved_tokens).or_else(|| {
                 observation.as_ref().map(|_| {
-                    ByteHeuristicEstimator
-                        .count_bytes(&original)
+                    estimated_before
                         .saturating_sub(ByteHeuristicEstimator.count_bytes(&forward_body))
                 })
             });
         }
-        forward_body = original;
+        forward_body = Cow::Borrowed(body.as_slice());
     }
     let cache_document = original_metadata
         .as_mut()
@@ -2340,7 +2337,6 @@ fn handle_passthrough(
         });
     }
     spec.feature_digest = Some(feature_digest.clone());
-    spec.blocks = blocks.map(|counts| counts.into_iter().map(|(k, v)| (k.to_owned(), v)).collect());
     spec.provider_label = upstream.provider_label.clone();
     spec.agent_label.clone_from(&config.attribution_agent);
     spec.project_hash = accounting
@@ -2498,6 +2494,24 @@ fn handle_passthrough(
     {
         eprintln!("warning: {label}: {reason}");
     }
+    if let Some(format) = block_format
+        && let Some(Some(counts)) = recover_private(|| {
+            tokenfold_adapters::observation::estimate_source_blocks(
+                format,
+                &body,
+                &inspection_expired,
+            )
+        })
+    {
+        spec.blocks = Some(counts.into_iter().map(|(k, v)| (k.to_owned(), v)).collect());
+    }
+    let forward_body = match forward_body {
+        Cow::Borrowed(_) => body,
+        Cow::Owned(bytes) => {
+            drop(body);
+            bytes
+        }
+    };
     let direct = upstream.direct_http
         || (config.direct_default_request && config.routes.is_default(upstream));
     accounting.dispatched = true;

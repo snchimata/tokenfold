@@ -10058,6 +10058,80 @@ fn provider_events_count_isolated_source_blocks_without_logging_their_contents()
 }
 
 #[test]
+fn observe_counts_provider_source_blocks_in_stable_and_token_modes() {
+    let system = r#"{"role":"system","content":"guide"}"#;
+    let user = r#"{"role":"user", "content":"private-block-query"}"#;
+    let instructions = r#""follow the guide""#;
+    let input = r#""private-block-query""#;
+    let text = r#"{"type":"text","text":"question"}"#;
+    let result =
+        r#"{"type":"tool_result","tool_use_id":"call_1","content":"private-block-result"}"#;
+    let thought = r#"{"thought":true,"text":"private-block-reasoning"}"#;
+    let answer = r#"{"text":"answer"}"#;
+    let cases = [
+        (
+            "/v1/chat/completions",
+            format!(r#"{{"model":"gpt-4o","messages":[{system}, {user}]}}"#),
+            [("system", system), ("user", user)],
+        ),
+        (
+            "/v1/responses",
+            format!(r#"{{"model":"gpt-4o","instructions":{instructions},"input":{input}}}"#),
+            [("system", instructions), ("user", input)],
+        ),
+        (
+            "/v1/messages",
+            format!(
+                r#"{{"model":"claude-test","messages":[{{"role":"user","content":[{text}, {result}]}}]}}"#
+            ),
+            [("user", text), ("tool_results", result)],
+        ),
+        (
+            "/v1beta/models/gemini-2.5-flash:generateContent",
+            format!(r#"{{"contents":[{{"role":"model","parts":[{thought}, {answer}]}}]}}"#),
+            [("reasoning", thought), ("assistant", answer)],
+        ),
+    ];
+    for token in [false, true] {
+        let (addr, received) = spawn_echo_upstream_for(cases.len());
+        let mut args = vec![
+            "--workers",
+            "1",
+            "--observe",
+            "--upstream-provider",
+            "gemini",
+        ];
+        if token {
+            args.extend(["--cache-mode", "token"]);
+        }
+        let proxy = ProxyProcess::start(&format!("http://{addr}"), &args);
+        for (path, body, _) in &cases {
+            let response = ureq::post(proxy.url(path))
+                .header("Content-Type", "application/json")
+                .send(body.as_bytes())
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(received.lock().unwrap().as_slice(), body.as_bytes());
+        }
+        let events = wait_for_events(&proxy, cases.len());
+        assert_eq!(events.len(), cases.len());
+        for (event, (path, _, expected)) in events.iter().zip(&cases) {
+            assert_eq!(event.status.as_deref(), Some("observed"));
+            let blocks = event
+                .blocks
+                .as_ref()
+                .unwrap_or_else(|| panic!("missing blocks: {path}, token={token}"));
+            assert_eq!(blocks.len(), expected.len());
+            for &(kind, span) in expected {
+                assert_eq!(blocks[kind].tokens, span.len().div_ceil(4) as u64);
+                assert!(!blocks[kind].exact);
+            }
+        }
+        assert!(!proxy.stderr_snapshot().contains("private-block-"));
+    }
+}
+
+#[test]
 fn provider_attempt_events_record_credential_kind_without_values() {
     type Case = (&'static str, &'static [(&'static str, &'static str)]);
     const CASES: &[Case] = &[
