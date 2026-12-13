@@ -391,6 +391,12 @@ test("existing CI jobs exercise the full Rust workspace on all three operating s
   assert.ok(macAndLinux.includes(`if: runner.os == 'macOS'\n        run: ${workspace}\n`));
 });
 
+test("opt-in content preparation runs on all native platforms", () => {
+  assert.ok(job("test").includes("run: &content-tests cargo test --locked -p tokenfold-image -p tokenfold-cli -p tokenfold-core -p tokenfold-adapters --features tokenfold-cli/image-resize,tokenfold-cli/docs,tokenfold-cli/html --lib --bin tokenfold --test prepare_images --test documents --test sdk_prepare --test provider_wire"));
+  assert.match(job("windows-smoke"), /^        run: \*content-tests$/m);
+  assert.ok(job("golden-cross-platform").includes("if: runner.os == 'macOS'\n        run: *content-tests"));
+});
+
 test("only macOS golden jobs emit line-table-only test debug info", () => {
   const golden = job("golden-cross-platform");
   assert.ok(golden.includes("\n    env:\n      CARGO_PROFILE_TEST_DEBUG: ${{ startsWith(matrix.os, 'macos-') && 'line-tables-only' || 'full' }}\n"));

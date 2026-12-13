@@ -97,8 +97,8 @@ jobs:
       - name: Check Grafana selectors against the local proxy
         run: python3 scripts/test_observability_recipes.py target/debug/tokenfold-proxy
 
-      - name: Exercise opt-in image, document and worksheet preparation
-        run: cargo test --locked -p tokenfold-image -p tokenfold-cli --features tokenfold-cli/image-resize,tokenfold-cli/docs --lib --bin tokenfold --test prepare_images --test documents
+      - name: Exercise opt-in HTML, image, document and worksheet preparation
+        run: &content-tests cargo test --locked -p tokenfold-image -p tokenfold-cli -p tokenfold-core -p tokenfold-adapters --features tokenfold-cli/image-resize,tokenfold-cli/docs,tokenfold-cli/html --lib --bin tokenfold --test prepare_images --test documents --test sdk_prepare --test provider_wire
 
   windows-smoke:
     name: windows-smoke
@@ -114,6 +114,8 @@ jobs:
       - run: cargo test --workspace --locked
       - name: Pinned tokenizer reference
         run: cargo test -p tokenfold-core --locked --features hf-tokenizer --test model_tokenizers -j 1
+      - name: Exercise opt-in HTML, image, document and worksheet preparation
+        run: *content-tests
 
   windows-service-qualification:
     if: >-
@@ -619,6 +621,9 @@ jobs:
         run: cargo test --workspace --locked
       - name: Pinned tokenizer reference
         run: cargo test -p tokenfold-core --locked --features hf-tokenizer --test model_tokenizers -j 1
+      - name: Exercise opt-in HTML, image, document and worksheet preparation
+        if: runner.os == 'macOS'
+        run: *content-tests
 
   # Exercises the release SBOM step on every PR without publishing anything.
   sbom-smoke:
