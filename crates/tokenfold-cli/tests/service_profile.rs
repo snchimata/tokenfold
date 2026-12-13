@@ -84,7 +84,12 @@ fn missing_profile_never_spawns_the_agent_or_an_owned_proxy() {
         fs::set_permissions(fixture, fs::Permissions::from_mode(0o700)).unwrap();
     }
     let launcher = root.join("tokenfold");
-    fs::copy(env!("CARGO_BIN_EXE_tokenfold"), &launcher).unwrap();
+    // Keep the proxy fixture beside the launcher without opening a fresh executable
+    // for writing while the other preview test is spawning processes.
+    let binary = env!("CARGO_BIN_EXE_tokenfold");
+    if fs::hard_link(binary, &launcher).is_err() {
+        fs::copy(binary, &launcher).unwrap();
+    }
     let output = Command::new(&launcher)
         .args(["launch", "claude", "--service-profile", "claude"])
         .env_clear()
