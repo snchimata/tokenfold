@@ -394,6 +394,7 @@ test("Linux SDK wheels use pinned manylinux tooling without the release-archive 
   assert.match(build, /ghcr\.io\/pyo3\/maturin:v[\d.]+@sha256:[a-f0-9]{64}/);
   assert.match(build, /build --release --locked --target "\$WHEEL_TARGET" --compatibility manylinux2014/);
   assert.match(build, /--network none[\s\S]*glibc 2\.17[\s\S]*311 313[\s\S]*tokenfold\.prepare/);
+  assert.equal(sdk.split('python -m pytest python-tests -q --junitxml="$RUNNER_TEMP/sdk.xml"\n          python -I scripts/check-sdk-close.py "$RUNNER_TEMP/sdk.xml"').length - 1, 3);
   assert.match(sdk, /if: runner\.os != 'Linux'\s+uses: PyO3\/maturin-action@v1/);
   assert.match(sdk, /python -m pip install --no-deps dist\/\*\.whl\s+python -m pytest python-tests -q/);
 });
