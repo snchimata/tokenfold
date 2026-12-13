@@ -1496,6 +1496,7 @@ fn prepare_provider_request(
         _ => return Err(ProviderError::BadOption),
     };
     let unavailable = |reason, reserve_target| ProviderPreparation {
+        input_rate_nanos: None,
         format: model_format,
         reserve_target,
         original_tokens: None,
@@ -1679,6 +1680,8 @@ fn prepare_provider_request(
     // Without an identified provider model, a local count cannot certify its tokenizer basis.
     info.is_exact &= model.is_some_and(|m| m.is_exact) && passthrough.is_empty();
     let mut prepared = ProviderPreparation {
+        input_rate_nanos: model
+            .and_then(|spec| models::input_rate_nanos(wire.get("model")?.as_str()?, spec.provider)),
         format: model_format,
         reserve_target,
         original_tokens: Some(original_tokens),

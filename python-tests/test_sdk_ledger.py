@@ -8,6 +8,36 @@ import tokenfold as tf
 
 
 class TestSdkLedger(unittest.TestCase):
+    def test_saved_cost_prices_applied_input_savings_only(self):
+        source = json.dumps({"items": list(range(100))}, indent=4)
+        with TemporaryDirectory() as tmp:
+            with tf.Tokenfold(ledger=True, data_dir=tmp) as client:
+                observed = client.prepare(source, format="json", model="gpt-4o", mode="observe")
+                self.assertGreater(observed.would_save, 0)
+                snapshot = client.stats()
+                for totals in (snapshot, snapshot.ledger):
+                    self.assertIsNone(totals.saved_cost)
+                    self.assertIsNone(totals.saved_cost_basis)
+
+                applied = client.prepare(source, format="json", model="gpt-4o")
+                self.assertGreater(applied.saved, 0)
+                expected = applied.saved * 0.0000025
+                snapshot = client.stats(since="24h")
+                for totals in (snapshot, snapshot.ledger):
+                    self.assertEqual(totals.saved_cost_basis, "estimated")
+                    self.assertAlmostEqual(totals.saved_cost, expected, places=12)
+
+            with tf.Tokenfold(ledger=True, data_dir=tmp) as reopened:
+                snapshot = reopened.stats()
+                self.assertIsNone(snapshot.saved_cost)
+                self.assertAlmostEqual(snapshot.ledger.saved_cost, expected, places=12)
+                unpriced = reopened.prepare(source, format="json", model="gemini-3.8-flash")
+                self.assertGreater(unpriced.saved, 0)
+                snapshot = reopened.stats()
+                for totals in (snapshot, snapshot.ledger):
+                    self.assertIsNone(totals.saved_cost)
+                    self.assertIsNone(totals.saved_cost_basis)
+
     def test_window_is_opt_in_and_independent_of_in_memory_totals(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp) / "state"

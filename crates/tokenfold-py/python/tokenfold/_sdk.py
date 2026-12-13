@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from asyncio import CancelledError
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from inspect import iscoroutine, iscoroutinefunction
 import json
 from logging import DEBUG, getLogger
@@ -250,6 +250,8 @@ class LedgerStats:
     saved: int
     would_save: int
     exact_calls: int
+    saved_cost: float | None = field(default=None, kw_only=True)
+    saved_cost_basis: Literal["estimated"] | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -267,6 +269,8 @@ class Stats:
     retrieval: dict[str, int]
     hook_errors: int
     unwrapped_calls: int
+    saved_cost: float | None = field(default=None, kw_only=True)
+    saved_cost_basis: Literal["estimated"] | None = field(default=None, kw_only=True)
 
     @property
     def ledger(self) -> LedgerStats | None:

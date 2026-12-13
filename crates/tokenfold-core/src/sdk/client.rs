@@ -670,6 +670,8 @@ struct PreparationStats {
     saved: u64,
     would_save: u64,
     exact_calls: u64,
+    #[serde(flatten)]
+    cost: super::ledger::SavedCost,
     by_kind: BTreeMap<String, u64>,
     by_tool: BTreeMap<String, u64>,
     skips: BTreeMap<String, u64>,
@@ -695,6 +697,11 @@ impl PreparationActivity {
                 stats.tokens_after = stats
                     .tokens_after
                     .saturating_add(decision.tokens_after.unwrap_or(0));
+                if decision.mode != crate::report::SupportMode::Observe
+                    && let Some(saved) = decision.saved
+                {
+                    stats.cost.record(saved, decision.input_rate_nanos);
+                }
                 stats.saved = stats.saved.saturating_add(decision.saved.unwrap_or(0));
                 stats.would_save = stats
                     .would_save

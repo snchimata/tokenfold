@@ -57,6 +57,35 @@ test('SDK ledger is explicit and exposes a separate historical window', async ()
   }
 });
 
+test('estimated USD counts only applied savings and never reports a partial price', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tokenfold-node-cost-'));
+  const client = new Tokenfold({ ledger: true, dataDir });
+  const input = '{ "rows" : [ 1, 2, 3 ], "status" : "ready" }';
+  const options = { format: 'json', model: 'gpt-4o' };
+  const check = expected => {
+    const snapshot = client.stats({ since: '24h' });
+    for (const totals of [snapshot, snapshot.ledger]) {
+      assert.equal(totals.saved_cost, expected);
+      assert.equal(totals.saved_cost_basis, expected === null ? null : 'estimated');
+    }
+  };
+  try {
+    check(null);
+    const observed = await client.prepare(input, { ...options, mode: 'observe' });
+    assert.ok(observed.would_save > 0);
+    check(null);
+    const priced = await client.prepare(input, options);
+    assert.ok(priced.saved > 0);
+    check(priced.saved * 2500 / 1e9);
+    const unpriced = await client.prepare(input, { format: 'json' });
+    assert.ok(unpriced.saved > 0);
+    check(null);
+  } finally {
+    client.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test('aborts, unavailable host counters and the SDK off switch never append SDK rows', async () => {
   const root = mkdtempSync(join(tmpdir(), 'tokenfold-node-no-ledger-'));
   const dataDir = join(root, 'local');

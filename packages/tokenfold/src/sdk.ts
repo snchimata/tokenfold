@@ -160,6 +160,9 @@ export interface LedgerStats {
   readonly saved: number;
   readonly would_save: number;
   readonly exact_calls: number;
+  /** Estimated USD for applied input-token savings, or null when not fully priced. */
+  readonly saved_cost: number | null;
+  readonly saved_cost_basis: 'estimated' | null;
 }
 export interface Stats {
   readonly calls: number;
@@ -169,6 +172,9 @@ export interface Stats {
   readonly saved: number;
   readonly would_save: number;
   readonly exact_calls: number;
+  /** Estimated USD for applied input-token savings, or null when not fully priced. */
+  readonly saved_cost: number | null;
+  readonly saved_cost_basis: 'estimated' | null;
   readonly by_kind: Readonly<Record<string, number>>;
   readonly by_tool: Readonly<Record<string, number>>;
   readonly skips: Readonly<Record<string, number>>;

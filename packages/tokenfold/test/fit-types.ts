@@ -40,6 +40,8 @@ wrap(openAI, { protocol: 'gemini_generate' });
 const counter: CounterHook = async input => [input.payload.length, 'exact'];
 const client = new Tokenfold({ counter, fidelity: 'lossy', allowUnrecoverable: true });
 const historicCalls: number | undefined = new Tokenfold({ ledger: true }).stats({ since: '24h' }).ledger?.recorded_calls;
+const savedCost: number | null = client.stats().saved_cost;
+const ledgerCostBasis: 'estimated' | null | undefined = client.stats().ledger?.saved_cost_basis;
 // @ts-expect-error SDK ledger durations use the CLI-style string shorthand
 client.stats({ since: 24 });
 const local: Promise<DoctorReport> = doctor();

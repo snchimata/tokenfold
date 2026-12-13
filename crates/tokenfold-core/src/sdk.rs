@@ -271,6 +271,8 @@ struct Decision {
     receipt: CompressionReport,
     #[serde(skip)]
     unit_skips: BTreeSet<String>,
+    #[serde(skip)]
+    input_rate_nanos: Option<u64>,
 }
 
 /// One-shot preparation and dry runs with the built-in counter.
@@ -463,11 +465,11 @@ fn prepare_policy(
         if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
             return Err(ErrorData::new(Code::BadOption));
         }
-        policy.sdk_model = Some(
-            crate::models::named_profile(name)
-                .map_err(bad_option)?
-                .ok_or_else(|| ErrorData::new(Code::BadOption))?,
-        );
+        let model = crate::models::named_profile(name)
+            .map_err(bad_option)?
+            .ok_or_else(|| ErrorData::new(Code::BadOption))?;
+        policy.sdk_model = Some(model);
+        policy.sdk_input_rate_nanos = crate::models::input_rate_nanos(name, model.provider);
     }
     policy.pruning_query = query;
     Ok(policy)
@@ -1131,6 +1133,7 @@ fn finish_until(
             })
         });
     Ok(Decision {
+        input_rate_nanos: policy.sdk_input_rate_nanos,
         output: rendered.unwrap_or(text),
         kind,
         mode,
@@ -1153,6 +1156,7 @@ fn finish_until(
 /// Verified output from a provider adapter. Core owns the wire decision and hard admission.
 #[doc(hidden)]
 pub struct ProviderPreparation {
+    pub input_rate_nanos: Option<u64>,
     pub format: InputFormat,
     /// Effective whole-request target when the adapter can resolve an output reserve.
     pub reserve_target: Option<usize>,
@@ -1403,6 +1407,8 @@ fn plan_provider_call_with_diagnostics(
     {
         return Err(ErrorData::new(Code::Internal));
     }
+    // A counting override does not identify the provider model being billed.
+    policy.sdk_input_rate_nanos = preparation.input_rate_nanos;
     if policy.reserve_output_tokens != 0 {
         // Never fall back to a larger explicit limit when the model cap is unknown.
         policy.target_tokens = preparation.reserve_target;

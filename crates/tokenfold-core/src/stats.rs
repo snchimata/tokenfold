@@ -1011,7 +1011,7 @@ impl LedgerStore {
     }
 
     /// The explicitly enabled SDK ledger never waits for another writer's lock.
-    pub(crate) fn try_append_sdk(&self, record: &LedgerRecord) -> Result<(), TokenFoldError> {
+    pub(crate) fn try_append_sdk(&self, record: &impl Serialize) -> Result<(), TokenFoldError> {
         let ordinary_or_missing = |path: &Path| match fs::symlink_metadata(path) {
             Ok(metadata) if ordinary_probe_file(&metadata) => Ok(()),
             Ok(_) => Err(io::ErrorKind::InvalidInput.into()),
@@ -1030,7 +1030,7 @@ impl LedgerStore {
         Self::append_locked(&path, Self::record_line(record)?)
     }
 
-    fn record_line(record: &LedgerRecord) -> Result<String, TokenFoldError> {
+    fn record_line(record: &impl Serialize) -> Result<String, TokenFoldError> {
         let mut line = serde_json::to_string(record).map_err(|e| {
             TokenFoldError::InternalError(format!("failed to encode ledger record: {e}"))
         })?;

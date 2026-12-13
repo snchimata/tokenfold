@@ -125,6 +125,13 @@ pub fn estimated_cost_nanos(model: &str, usage: &crate::measurement::ProviderUsa
     Some(cost)
 }
 
+/// Standard uncached input rate for locally avoided text tokens, never a billed saving.
+#[doc(hidden)]
+pub fn input_rate_nanos(name: &str, provider: ModelProvider) -> Option<u64> {
+    let registry = bundled_registry().ok()?;
+    (registry.get(name)?.provider == provider).then_some(registry.text_prices.get(name)?.input)
+}
+
 impl ModelRegistry {
     /// Load the bundled limits and replace/add exact model IDs from `models.toml` in a trusted directory.
     pub fn load(config_dir: Option<&Path>) -> Result<Self, TokenFoldError> {

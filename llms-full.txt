@@ -2259,6 +2259,16 @@ observed call counts, local token totals, exact-counter call counts, and
 `would_save` projections separate from realized local savings. It does not
 contain provider usage, billed savings, or per-request metadata.
 
+Both the session and ledger report `saved_cost` in USD and
+`saved_cost_basis="estimated"` for applied input savings. The rate comes
+from the bundled standard text price table for the explicit preparation
+model or the provider request model, not a tokenizer override. Cache
+discounts, output charges and actual billing are outside this estimate.
+Observe projections never contribute. Both fields are null if no counted
+call has a known rate or if any positive savings lack a rate, including
+older ledger rows. The opt-in ledger stores the input rate in nanodollars
+per token, not a request model ID.
+
 The SDK uses the ordinary `ledger.db` under the shared Tokenfold data root or
 an explicit `data_dir` / `dataDir`. Use a trusted, caller-owned absolute
 directory. SDK totals include every `surface=sdk` row there, not just one

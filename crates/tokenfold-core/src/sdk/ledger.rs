@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::PathBuf;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{Code, Decision, ErrorData};
 use crate::fit::CountBasis;
@@ -14,6 +14,47 @@ use crate::stats::{self, LedgerRecord, LedgerStore};
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 pub(super) struct SdkLedger(LedgerStore);
+
+// Keep the rate at preparation time, without recording model IDs or request content.
+#[derive(Serialize, Deserialize)]
+struct SdkRow {
+    #[serde(flatten)]
+    row: LedgerRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_rate_nanos: Option<u64>,
+}
+
+#[derive(Default)]
+pub(super) struct SavedCost {
+    nanos: Option<u128>,
+    unpriced: bool,
+}
+
+impl SavedCost {
+    pub(super) fn record(&mut self, saved: u64, rate: Option<u64>) {
+        if let Some(rate) = rate {
+            let cost = u128::from(saved) * u128::from(rate);
+            self.nanos = self.nanos.unwrap_or(0).checked_add(cost);
+            self.unpriced |= self.nanos.is_none();
+        } else {
+            self.unpriced |= saved != 0;
+        }
+    }
+}
+
+impl Serialize for SavedCost {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let usd = self
+            .nanos
+            .filter(|_| !self.unpriced)
+            .map(|n| n as f64 / 1e9);
+        let mut fields = serializer.serialize_struct("SavedCost", 2)?;
+        fields.serialize_field("saved_cost", &usd)?;
+        fields.serialize_field("saved_cost_basis", &usd.map(|_| "estimated"))?;
+        fields.end()
+    }
+}
 
 #[derive(Default, Serialize)]
 pub(super) struct Totals<'a> {
@@ -26,6 +67,8 @@ pub(super) struct Totals<'a> {
     saved: u64,
     would_save: u64,
     exact_calls: u64,
+    #[serde(flatten)]
+    cost: SavedCost,
 }
 
 impl SdkLedger {
@@ -86,7 +129,10 @@ impl SdkLedger {
             },
         ));
         row.bypass_reason = None;
-        let _ = self.0.try_append_sdk(&row);
+        let _ = self.0.try_append_sdk(&SdkRow {
+            row,
+            input_rate_nanos: decision.input_rate_nanos,
+        });
     }
 
     pub(super) fn totals<'a>(&self, since: Option<&'a str>) -> Result<Totals<'a>, ErrorData> {
@@ -127,7 +173,10 @@ impl SdkLedger {
             .split(|&byte| byte == b'\n')
             .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
         {
-            let row: LedgerRecord = serde_json::from_slice(line).map_err(|_| invalid())?;
+            let SdkRow {
+                row,
+                input_rate_nanos,
+            } = serde_json::from_slice(line).map_err(|_| invalid())?;
             if row.surface != "sdk" {
                 continue;
             }
@@ -149,6 +198,11 @@ impl SdkLedger {
                 .ok_or_else(invalid)?;
             if window_secs.is_some_and(|limit| now - timestamp > limit) {
                 continue;
+            }
+            if !observed {
+                totals
+                    .cost
+                    .record(row.saved_tokens as u64, input_rate_nanos);
             }
             totals.recorded_calls += 1;
             totals.changed += u64::from(row.status == "compressed");

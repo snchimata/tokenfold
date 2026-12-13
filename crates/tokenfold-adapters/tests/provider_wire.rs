@@ -344,6 +344,31 @@ fn wrapper_wire(
 }
 
 #[test]
+fn saved_cost_uses_wire_model_not_the_counting_override() {
+    use tokenfold_adapters::sdk::{SdkClient, client_prepare_request_json};
+    let client = SdkClient::open("{}").unwrap();
+    let source = format!(r#"{{ "items" : [ {} ] }}"#, vec!["  123   "; 60].join(", "));
+    let request = FIXTURES[0].render("call", "call", &FIXTURES[0].wire(&source));
+    for model in ["gpt-4o", "unpriced"] {
+        let wire = json!({"protocol":"openai_chat", "request":request.replace("fixture",model),
+                          "options":{"model":"gpt-4.1"}});
+        let reply: Value =
+            serde_json::from_str(&client_prepare_request_json(&client, &wire.to_string()).unwrap())
+                .unwrap();
+        let saved = reply["saved"].as_u64().unwrap();
+        assert!(saved > 0, "{reply}");
+        let stats: Value = serde_json::from_str(&client.stats_json().unwrap()).unwrap();
+        if model == "gpt-4o" {
+            assert_eq!(stats["saved_cost"], (saved * 2500) as f64 / 1e9);
+            assert_eq!(stats["saved_cost_basis"], "estimated");
+        } else {
+            assert!(stats["saved_cost"].is_null());
+            assert!(stats["saved_cost_basis"].is_null());
+        }
+    }
+}
+
+#[test]
 fn wrapper_projects_only_committed_tool_text_paths() {
     let _ = configured_estimator().count_bytes(b"prewarm");
     let client = tokenfold_adapters::sdk::SdkClient::open(
