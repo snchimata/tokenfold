@@ -638,6 +638,44 @@ fn typed_sdk_does_not_prune_model_less_responses_tool_history() {
     }
 }
 
+#[cfg(feature = "tiktoken")]
+#[test]
+fn reversible_json_pruning_adapts_inline_count_to_budget_and_row_cost() {
+    use serde_json::{Value, json};
+
+    let root = std::env::temp_dir().join(format!("tokenfold-sdk-adaptive-{}", std::process::id()));
+    let store = json!({"namespace":"sdk","data_dir":root});
+    let retained = |target: u64, copies: usize| {
+        let mut original = reversible_fixture();
+        for row in original["rows"].as_array_mut().unwrap() {
+            row["detail"] = json!(row["detail"].as_str().unwrap().repeat(copies));
+        }
+        original["rows"][10]["success"] = json!(false);
+        let decision = prepare_wire(&json!({
+            "input":{"kind":"text","text":original.to_string()}, "store":store,
+            "options":{"fidelity":"reversible","format":"json","compressors":["json_prune"],
+                       "target_tokens":target,"require_target":true}
+        }));
+        assert_eq!(decision["budget_status"], "met");
+        assert!(decision["tokens_after"].as_u64().unwrap() <= target);
+        let output: Value = serde_json::from_str(decision["output"].as_str().unwrap()).unwrap();
+        let rows = output["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), original["rows"].as_array().unwrap().len());
+        assert_eq!(rows[10], original["rows"][10]);
+        let inline = rows.iter().filter(|r| r.get("$tf_ref").is_none()).count();
+        assert!(inline < rows.len());
+        assert_eq!(
+            restore_wire(json!({"text": decision["output"],"store":store}))["output"],
+            original.to_string()
+        );
+        inline
+    };
+    let baseline = retained(2400, 1);
+    assert!(retained(1800, 1) < baseline);
+    assert!(retained(2400, 2) < baseline);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn reversible_sdk_publishes_only_markers_that_restore() {
     use serde_json::json;

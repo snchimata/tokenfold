@@ -65,9 +65,10 @@ pub(super) fn measure_request_modes(
         let persists = fidelity == Fidelity::Reversible && !preview;
         assert!(!persists || (1..=21).contains(&durable_samples));
         let mut times = vec![Duration::ZERO; if persists { durable_samples } else { 9 }];
+        let mut repeated = Vec::with_capacity(durable_samples);
         let mut restored_rows = None;
         let mut warmup = Duration::ZERO;
-        for elapsed in std::iter::once(&mut warmup).chain(&mut times) {
+        for (sample, elapsed) in std::iter::once(&mut warmup).chain(&mut times).enumerate() {
             let nonce = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -76,72 +77,87 @@ pub(super) fn measure_request_modes(
                 "tokenfold-c13-probe-{}-{nonce}",
                 std::process::id()
             ));
-            let store = Arc::new(RetrievalStore::filesystem(&root));
-            let policy = CompressionPolicy::builder()
-                .representation(Representation::Json)
-                // Measure the pruning route, not competing lossless dictionary transforms.
-                .disable("json_field_fold")
-                .disable("json_value_dict")
-                .fidelity(fidelity)
-                .allow_unrecoverable(fidelity == Fidelity::Lossy)
-                .lossy(LossyPath::Heuristic)
-                .lossy_ratio(0.0)
-                .preview(preview)
-                .retrieval_store_handle(Arc::clone(&store))
-                .build()
-                .unwrap();
-            let request = CompressionInput::json(input.clone());
-            let start = Instant::now();
-            let result = compress_with_estimator(request, &policy, &estimator).unwrap();
-            *elapsed = start.elapsed();
-            assert!(result.report.estimator.is_exact);
-            let output: Value = serde_json::from_slice(&result.bytes).unwrap();
-            let rows = output["items"].as_array().unwrap();
-            let live: Vec<_> = rows
-                .iter()
-                .filter(|row| row.get("$tf_ref").is_none())
-                .collect();
-            assert!(
-                live.len() <= 20,
-                "pruning did not apply: {fidelity:?}, preview={preview}"
-            );
-            for id in PRUNING_ERROR_IDS {
-                assert!(live.contains(&&items[id]), "removed failure {id}");
-            }
-            let pruning = result.report.pruning.unwrap();
-            assert!(pruning.applied);
-            assert_eq!(pruning.pruned_items + live.len(), items.len());
-            if fidelity == Fidelity::Reversible {
-                assert_eq!(rows.len(), items.len());
-                let mut restored = 0;
-                for (row, original) in rows.iter().zip(&items) {
-                    let Some(marker) = row.get("$tf_ref") else {
-                        assert_eq!(row, original);
-                        continue;
-                    };
-                    let fetched = store.retrieve(
-                        marker["hash"].as_str().unwrap(),
-                        marker["namespace"].as_str().unwrap(),
-                    );
-                    if preview {
-                        assert!(!matches!(fetched, RetrievalOutcome::Found(_)));
-                    } else {
-                        assert_eq!(
-                            fetched,
-                            RetrievalOutcome::Found(serde_json::to_vec(original).unwrap())
-                        );
-                        restored += 1;
+            let mut first = None;
+            for repeat in 0..=usize::from(persists) {
+                let policy = CompressionPolicy::builder()
+                    .representation(Representation::Json)
+                    // Measure the pruning route, not competing lossless dictionary transforms.
+                    .disable("json_field_fold")
+                    .disable("json_value_dict")
+                    .fidelity(fidelity)
+                    .allow_unrecoverable(fidelity == Fidelity::Lossy)
+                    .lossy(LossyPath::Heuristic)
+                    .lossy_ratio(0.0)
+                    .preview(preview)
+                    .retrieval_store_handle(Arc::new(RetrievalStore::filesystem(&root)))
+                    .build()
+                    .unwrap();
+                let request = CompressionInput::json(input.clone());
+                let start = Instant::now();
+                let result = compress_with_estimator(request, &policy, &estimator).unwrap();
+                let duration = start.elapsed();
+                drop(policy);
+                if repeat == 0 {
+                    *elapsed = duration;
+                    if persists {
+                        first = Some(result.bytes.clone());
+                    }
+                } else {
+                    assert_eq!(first.as_ref(), Some(&result.bytes));
+                    if sample != 0 {
+                        repeated.push(duration);
                     }
                 }
-                if persists {
-                    assert_eq!(restored, pruning.pruned_items);
-                    assert!(restored_rows.is_none_or(|previous| previous == restored));
-                    restored_rows = Some(restored);
+                assert!(result.report.estimator.is_exact);
+                let output: Value = serde_json::from_slice(&result.bytes).unwrap();
+                let rows = output["items"].as_array().unwrap();
+                let live: Vec<_> = rows
+                    .iter()
+                    .filter(|row| row.get("$tf_ref").is_none())
+                    .collect();
+                assert!(
+                    live.len() <= 20,
+                    "pruning did not apply: {fidelity:?}, preview={preview}"
+                );
+                for id in PRUNING_ERROR_IDS {
+                    assert!(live.contains(&&items[id]), "removed failure {id}");
                 }
-            } else {
-                assert_eq!(rows.len(), live.len());
+                let pruning = result.report.pruning.unwrap();
+                assert!(pruning.applied);
+                assert_eq!(pruning.pruned_items + live.len(), items.len());
+                if fidelity == Fidelity::Reversible {
+                    assert_eq!(rows.len(), items.len());
+                    let store = RetrievalStore::filesystem(&root);
+                    let mut restored = 0;
+                    for (row, original) in rows.iter().zip(&items) {
+                        let Some(marker) = row.get("$tf_ref") else {
+                            assert_eq!(row, original);
+                            continue;
+                        };
+                        let fetched = store.retrieve(
+                            marker["hash"].as_str().unwrap(),
+                            marker["namespace"].as_str().unwrap(),
+                        );
+                        if preview {
+                            assert!(!matches!(fetched, RetrievalOutcome::Found(_)));
+                        } else {
+                            assert_eq!(
+                                fetched,
+                                RetrievalOutcome::Found(serde_json::to_vec(original).unwrap())
+                            );
+                            restored += 1;
+                        }
+                    }
+                    if persists {
+                        assert_eq!(restored, pruning.pruned_items);
+                        assert!(restored_rows.is_none_or(|previous| previous == restored));
+                        restored_rows = Some(restored);
+                    }
+                } else {
+                    assert_eq!(rows.len(), live.len());
+                }
+                assert_eq!(root.exists(), persists);
             }
-            assert_eq!(root.exists(), persists);
             if persists {
                 assert_eq!(root.canonicalize().unwrap(), root);
                 std::fs::remove_dir_all(root).unwrap();
@@ -160,6 +176,9 @@ pub(super) fn measure_request_modes(
             preview_p95 = Some(p95);
         }
         if persists {
+            assert_eq!(repeated.len(), times.len());
+            repeated.sort_unstable();
+            let repeat_p95 = repeated[(repeated.len() * 95).div_ceil(100) - 1];
             println!(
                 "{}",
                 serde_json::json!({
@@ -167,6 +186,9 @@ pub(super) fn measure_request_modes(
                     "input_bytes": input.len(),
                     "samples_ms": times.iter().map(|time| time.as_secs_f64() * 1_000.0).collect::<Vec<_>>(),
                     "p95_ms": p95.as_secs_f64() * 1_000.0,
+                    "republish_samples_ms": repeated.iter().map(|time| time.as_secs_f64() * 1_000.0).collect::<Vec<_>>(),
+                    "republish_p95_ms": repeat_p95.as_secs_f64() * 1_000.0,
+                    "reopened_store_verified": true,
                     "restored_rows_per_call": restored_rows.expect("at least one durable sample"),
                     "publication_and_restoration_verified": true,
                 }),
