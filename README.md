@@ -535,6 +535,12 @@ and the inline truncation notice in [RTK's file tee](https://github.com/rtk-ai/r
 The RTK stage remains external; use plain `wrap` if you need Tokenfold to
 verify changes against captured command output.
 
+Run `tokenfold stats --statusline` for one line of savings across retained
+local proxy rows, not a live session or billing total. A `~` marks estimated
+or unknown counts. Observe projections are not savings. Missing proxy data
+and disabled analytics have distinct messages. Use `--ledger PATH` to select
+a ledger; this does not enable analytics or require a running proxy.
+
 CLI analytics use a local JSONL ledger. `compress` and `wrap` check its
 `[analytics].retention_days` at startup and compact at most once a day.
 MCP and proxy stats accept the same `[analytics]` settings through `--config`,

@@ -2625,6 +2625,67 @@ fn compress_records_the_raw_project_path_when_hashing_is_disabled() {
 }
 
 #[test]
+fn stats_statusline_only_counts_retained_proxy_savings() {
+    let path = unique_temp_dir("statusline").with_extension("db");
+    let config = analytics_config("[analytics]\nenabled = true\n");
+    let run = |extra: &[&str]| {
+        Command::new(bin())
+            .args(["stats", "--statusline", "--config"])
+            .arg(&config)
+            .arg("--ledger")
+            .arg(&path)
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let check = |expected: &str| {
+        let out = run(&[]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, expected.as_bytes());
+        assert!(out.stderr.is_empty());
+    };
+    let json_first = Command::new(bin())
+        .args(["--json", "stats", "--statusline", "--config"])
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(!json_first.status.success());
+    check("Tokenfold: no proxy data\n");
+    assert!(!path.exists());
+    let mut row = serde_json::json!({
+        "request_id":"private", "timestamp":"0", "surface":"wrap", "format":"json",
+        "preset":"default", "status":"compressed", "original_tokens":100,
+        "compressed_tokens":60, "saved_tokens":40, "savings_pct":40.0,
+        "estimator_is_exact":true
+    });
+    let wrap = row.to_string();
+    row["surface"] = "proxy".into();
+    let rows = format!("{wrap}\n{row}\n");
+    std::fs::write(&path, &rows).unwrap();
+    check("Tokenfold proxy: 40 tokens saved\n");
+    row["compressed_tokens"] = 100.into();
+    row["saved_tokens"] = 0.into();
+    row["projected_saved_tokens"] = 90.into();
+    row["estimator_is_exact"] = serde_json::Value::Null;
+    let rows = format!("{rows}{row}\n");
+    std::fs::write(&path, &rows).unwrap();
+    check("Tokenfold proxy: ~40 tokens saved\n");
+    for args in [
+        &["--json"][..],
+        &["--csv"],
+        &["--window", "1d"],
+        &["report"],
+    ] {
+        assert!(!run(args).status.success());
+    }
+    std::fs::write(&config, "[analytics]\nenabled = false\n").unwrap();
+    check("Tokenfold: analytics off\n");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), rows);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(config).unwrap();
+}
+
+#[test]
 fn stats_aggregates_ad_hoc_report_glob_files() {
     let dir = unique_temp_dir("stats_glob");
     std::fs::create_dir_all(&dir).unwrap();

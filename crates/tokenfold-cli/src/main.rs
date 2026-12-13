@@ -314,6 +314,9 @@ enum Command {
         /// existing file path also works. Aggregation always additionally includes the local
         /// ledger when `[analytics].enabled` is true.
         report_globs: Vec<String>,
+        /// Print one local proxy savings line from the retained ledger.
+        #[arg(long, conflicts_with_all = ["csv", "report_globs", "scope", "window"])]
+        statusline: bool,
         #[arg(long)]
         csv: bool,
         #[arg(long)]
@@ -651,11 +654,20 @@ fn main() {
         } => Ok(hook::claude_posttool()),
         Command::Stats {
             report_globs,
+            statusline,
             csv,
             scope,
             window,
             ledger,
-        } => cmd_stats(&global, report_globs, csv, scope, window, ledger),
+        } => cmd_stats(
+            &global,
+            report_globs,
+            csv,
+            scope,
+            window,
+            ledger,
+            statusline,
+        ),
         Command::Gain {
             scope,
             since,
@@ -2660,7 +2672,13 @@ fn cmd_stats(
     scope: Option<String>,
     window: Option<String>,
     ledger_override: Option<PathBuf>,
+    statusline: bool,
 ) -> Result<i32, TokenFoldError> {
+    if statusline && global.json {
+        return Err(TokenFoldError::InvalidInput(
+            "--statusline cannot be combined with --json".into(),
+        ));
+    }
     let overrides = overrides_for(global, None, None, None, false, None);
     let resolved = config::resolve(&overrides, global.config.as_deref())?;
 
@@ -2680,6 +2698,21 @@ fn cmd_stats(
             .unwrap_or(resolved.effective.analytics_ledger_path.clone());
         let store = tokenfold_core::stats::LedgerStore::new(ledger_path);
         records.extend(store.read_all()?);
+    }
+
+    if statusline {
+        records.retain(|row| row.surface == "proxy");
+        if !resolved.effective.analytics_enabled {
+            println!("Tokenfold: analytics off");
+        } else if records.is_empty() {
+            println!("Tokenfold: no proxy data");
+        } else {
+            let exact = records.iter().all(|r| r.estimator_is_exact == Some(true));
+            let prefix = if exact { "" } else { "~" };
+            let saved = tokenfold_core::stats::aggregate(&records).saved_tokens;
+            println!("Tokenfold proxy: {prefix}{saved} tokens saved");
+        }
+        return Ok(0);
     }
 
     let mut summary = tokenfold_core::stats::aggregate(&records);
