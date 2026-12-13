@@ -36,9 +36,11 @@ quotes, backslashes, `%`, `$`, or control characters. If systemd doesn't load
 the exact installed path or reports a stale definition, Tokenfold refuses to operate it.
 
 This command currently requires Linux and `/usr/bin/systemctl`. macOS,
-Windows, and container service managers are not supported. The local tests
-exercise file ownership and lifecycle with a fake manager; they do not qualify
-real service startup, logout behavior, or restart timing on a host.
+Windows, and container service managers are not supported. The automated unit tests
+use a fake manager. In a separate offline Ubuntu guest with systemd 255,
+Claude Code 2.1.178 and Copilot CLI 1.0.110 each started their matching
+service and reused its healthy process on a second startup. This does not
+qualify logout behavior or restart timing on other hosts.
 
 ## Opt in to a persistent Claude Code profile
 
@@ -136,5 +138,6 @@ Copilot CLI 1.0.110 loads local marketplace files directly. Keep this
 checkout trusted and review changes before starting another session.
 The hook runs `service ensure --quiet --installed-only` with the paths above.
 It refuses to replace a Claude-profile unit or install a missing one.
-Marketplace enablement and the command were tested separately, not dispatch
-from an authenticated Copilot session.
+Copilot CLI 1.0.110 dispatched the hook in two offline sessions against a
+loopback test endpoint. This checks startup, not authenticated provider
+routing or token savings.
