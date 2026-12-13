@@ -175,7 +175,8 @@ def main():
     with server(("127.0.0.1", 0), Upstream) as upstream, tempfile.TemporaryDirectory() as cwd:
         Thread(target=upstream.serve_forever, daemon=True).start()
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("TOKENFOLD_")}
-        env["TOKENFOLD_ANALYTICS_ENABLED"] = "false"
+        # The unprivileged CI namespace has no HOME. Keep run records off the host profile.
+        env.update(TOKENFOLD_ANALYTICS_ENABLED="false", TOKENFOLD_DATA_DIR=str(Path(cwd) / "data"))
         config = Path(cwd) / "bench.toml"
         config.write_text("", encoding="utf-8")
         command = [str(args.proxy.resolve()), "--bind", "127.0.0.1:0", "--workers", "1",
