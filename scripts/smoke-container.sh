@@ -32,13 +32,14 @@ trap cleanup EXIT
 docker build --platform "linux/$arch" -f Dockerfile -t "$image" "$context"
 test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$arch"
 test "$(docker image inspect --format '{{.Config.User}}' "$image")" = '65532:65532'
-size=$(docker image inspect --format '{{.Size}}' "$image")
-echo "Uncompressed image size: $size bytes"
-test "$size" -lt 25000000
 for binary in tokenfold tokenfold-proxy; do
     actual=$(docker run --rm --entrypoint "/usr/local/bin/$binary" "$image" --version)
     case "$actual" in *" $version") ;; *) echo "Unexpected $binary version: $actual" >&2; exit 1;; esac
 done
+# Containerd can report only compressed blobs until the first run unpacks the image.
+size=$(docker image inspect --format '{{.Size}}' "$image")
+echo "Docker image size after first run: $size bytes"
+test "$size" -lt 25000000
 
 token='image-smoke-token-not-a-secret'
 docker volume create "$volume" >/dev/null
