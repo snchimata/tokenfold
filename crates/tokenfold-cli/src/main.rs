@@ -114,8 +114,11 @@ struct FidelityArgs {
 
 #[derive(clap::Args)]
 struct InstallOptions {
-    /// Request sonnet[1m] in project-local Claude settings (vscode-claude only).
-    #[arg(long = "1m", conflicts_with = "detect")]
+    #[arg(
+        long = "1m",
+        conflicts_with = "detect",
+        help = "Request sonnet[1m] in project-local Claude settings (vscode-claude only)"
+    )]
     one_million: bool,
     /// Set Claude tool search: true, auto, auto:N, or false (vscode-claude only).
     #[arg(long, conflicts_with = "detect")]
