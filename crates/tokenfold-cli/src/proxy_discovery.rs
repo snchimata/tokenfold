@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use tokenfold_core::Preset;
 use tokenfold_core::proxy_registry::{
-    MAX_RECORD_BYTES, ProxyIdentity, ProxyRun, read_held_run, read_held_run_in, registered_ports,
+    MAX_RECORD_BYTES, ProxyIdentity, ProxyRun, Registration, read_held_run, read_held_run_in,
+    read_registration, registered_ports,
 };
 
 #[derive(serde::Serialize)]
@@ -26,26 +27,46 @@ struct Health {
 }
 
 pub(super) fn discover() -> Vec<DiscoveredProxy> {
-    registered_ports()
-        .into_iter()
-        .filter_map(read_held_run)
-        .filter(|run| {
-            run.bind.ip().to_canonical().is_loopback()
-                && run.identity.service == "tokenfold-proxy"
-                && run.identity.pid != 0
-                && !run.identity.instance_id.is_empty()
-        })
-        .take(4)
-        .filter_map(|run| {
-            let live = verified_health(&run, Duration::from_millis(250))?;
-            Some(DiscoveredProxy {
+    discover_with_status().0
+}
+
+pub(super) fn discover_with_status() -> (Vec<DiscoveredProxy>, serde_json::Value) {
+    let ports = registered_ports();
+    let mut proxies = Vec::new();
+    let mut stale = 0;
+    let mut probes = 0;
+    for &port in &ports {
+        let run = match read_registration(port) {
+            Some(Registration::Stale) => {
+                stale += 1;
+                continue;
+            }
+            Some(Registration::Held(run))
+                if probes < 4 && run.bind.ip().to_canonical().is_loopback() =>
+            {
+                run
+            }
+            _ => continue,
+        };
+        probes += 1;
+        if let Some(live) = verified_health(&run, Duration::from_millis(250)) {
+            proxies.push(DiscoveredProxy {
                 bind: run.bind,
                 preset: run.identity.preset,
                 version_matches: run.identity.version == env!("CARGO_PKG_VERSION"),
                 dashboard: live.dashboard,
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    let verified = proxies.len();
+    (
+        proxies,
+        serde_json::json!({
+            "verified": verified,
+            "stale": stale,
+            "unverified": ports.len() - verified - stale,
+        }),
+    )
 }
 
 pub(super) fn still_serving(run: &ProxyRun, timeout: Duration) -> bool {

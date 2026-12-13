@@ -47,22 +47,27 @@ pub(super) fn upstream(raw: &str) -> Result<String, TokenFoldError> {
     Ok(format!("{scheme}://{authority}"))
 }
 
-pub(super) fn claude_command() -> Result<Command, TokenFoldError> {
-    for backend in [
+pub(crate) fn claude_cloud_backend() -> bool {
+    [
         "CLAUDE_CODE_USE_ANTHROPIC_AWS",
         "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
         "CLAUDE_CODE_USE_BEDROCK",
         "CLAUDE_CODE_USE_VERTEX",
         "CLAUDE_CODE_USE_FOUNDRY",
         "CLAUDE_CODE_USE_MANTLE",
-    ] {
-        if env::var_os(backend)
+    ]
+    .into_iter()
+    .any(|backend| {
+        env::var_os(backend)
             .is_some_and(|value| !value.is_empty() && value != "0" && value != "false")
-        {
-            return Err(super::invalid(
-                "this Claude cloud backend does not use ANTHROPIC_BASE_URL; direct Claude API mode is required",
-            ));
-        }
+    })
+}
+
+pub(super) fn claude_command() -> Result<Command, TokenFoldError> {
+    if claude_cloud_backend() {
+        return Err(super::invalid(
+            "this Claude cloud backend does not use ANTHROPIC_BASE_URL; direct Claude API mode is required",
+        ));
     }
     let exe = format!("claude{}", env::consts::EXE_SUFFIX);
     let path = crate::find_on_path(&exe).ok_or_else(|| {

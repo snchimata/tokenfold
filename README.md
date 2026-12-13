@@ -179,6 +179,22 @@ that directory private, since the backup may contain credentials. `uninit --all`
 to supported, owned integrations in the current project. `tokenfold doctor --agent claude-code`
 checks the entry. `tokenfold doctor` probes up to four local proxy candidates from the data
 directory without reporting their upstream destinations; an empty list is inconclusive.
+
+Use `tokenfold doctor --all --json` for both launch targets, or
+`tokenfold doctor --agent codex` for just Codex. This checks the current
+project's Claude MCP and output-hook ownership, and looks for Codex
+`tokenfold` provider leftovers separately from a manual MCP registration.
+It never repairs agent files. `sessions.stale` counts valid run records
+whose owner lock was available, not confirmed dead processes. Unverified
+registrations are not proof that a proxy stopped.
+
+The base URL is a routing hint from the current environment, supported
+Codex settings or the direct API default, not a running agent's private
+arguments. Custom hosts, credentials, nonstandard paths and conflicting
+overrides are withheld. `verified_proxy` requires an exact HTTP loopback
+address match in the verified registry; doctor never contacts a configured
+upstream to test routing.
+
 `tokenfold_inspect`
 is side-effect-free (never returns a modified payload). `tokenfold_detect` takes a
 `content` string and returns only its `kind` (for example, `code:rust`), without

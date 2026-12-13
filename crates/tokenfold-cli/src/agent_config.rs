@@ -163,13 +163,70 @@ impl State {
     }
 }
 
-pub(super) fn is_configured(path: &Path) -> Result<bool, TokenFoldError> {
-    let bytes = read(path)?;
-    Ok(bytes
-        .as_deref()
-        .map(Config::parse)
-        .transpose()?
-        .is_some_and(|doc| doc.entry.is_some()))
+pub(super) fn doctor_status() -> serde_json::Value {
+    let project = std::env::current_dir().ok();
+    let inspect = |integration: Integration| {
+        let mut configured = false;
+        let status = project
+            .as_ref()
+            .and_then(|root| {
+                let path = integration.path(root);
+                let state = State::for_path(&path, integration).ok()?;
+                installation_status(&path, integration, &state, &mut configured).ok()
+            })
+            .unwrap_or("unavailable");
+        let mut result = serde_json::json!({
+            "status": status,
+            "owned": matches!(status, "managed" | "drift"),
+            "drift": status == "drift",
+        });
+        if !integration.hook() {
+            result["configured"] = configured.into();
+        }
+        result
+    };
+    let mut result = inspect(Integration::Mcp);
+    result["output_hook"] = inspect(Integration::ClaudeOutputHook);
+    result
+}
+
+fn installation_status(
+    path: &Path,
+    integration: Integration,
+    state: &State,
+    configured: &mut bool,
+) -> Result<&'static str, TokenFoldError> {
+    // MCP ownership is entry-scoped; unrelated project edits survive uninstall.
+    let exact = if integration.hook() {
+        false
+    } else {
+        let bytes = read(path)?;
+        let doc = Config::parse(bytes.as_deref().unwrap_or(b"{}"))?;
+        *configured = doc.entry.is_some();
+        doc.exact_entry()
+    };
+    state.check_directory(true)?;
+    let Some(manifest) = state.read_manifest()? else {
+        return Ok(if *configured { "unmanaged" } else { "absent" });
+    };
+    if !tokenfold_core::features::is_digest(&manifest.installed)
+        || matches!(&manifest.original, Original::Present(hash) if !tokenfold_core::features::is_digest(hash))
+    {
+        return Err(config_error("invalid installation hash"));
+    }
+    let intact = if integration.hook() {
+        check_hook_paths(path, &state.stage)?;
+        read(path)?.is_some_and(|bytes| hex_sha256(&bytes) == manifest.installed)
+    } else {
+        exact
+    };
+    Ok(
+        if intact && manifest.original.matches(read(&state.backup)?.as_deref()) {
+            "managed"
+        } else {
+            "drift"
+        },
+    )
 }
 
 pub(super) fn owns_hook(path: &Path) -> Result<bool, TokenFoldError> {
@@ -597,4 +654,65 @@ fn publish(
         let _ = fs::remove_file(stage);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doctor_distinguishes_foreign_owned_and_drifted_integrations_without_repair() {
+        let project = std::env::temp_dir().join(format!("tokenfold-doctor-{}", std::process::id()));
+        fs::create_dir(&project).unwrap();
+        let state = State {
+            dir: project.clone(),
+            manifest: project.join("install.json"),
+            backup: project.join("original"),
+            stage: project.join("stage"),
+        };
+        let path = Integration::Mcp.path(&project);
+        let inspect = || {
+            let mut configured = false;
+            let status =
+                installation_status(&path, Integration::Mcp, &state, &mut configured).unwrap();
+            (status, configured)
+        };
+        assert_eq!(inspect(), ("absent", false));
+        assert_eq!(fs::read_dir(&project).unwrap().count(), 0);
+        let installed = candidate(None).unwrap().unwrap();
+        fs::write(&path, &installed).unwrap();
+        assert_eq!(inspect(), ("unmanaged", true));
+        let record = |bytes: &[u8]| {
+            fs::write(
+                &state.manifest,
+                serde_json::to_vec(&Manifest {
+                    version: 1,
+                    original: Original::Absent,
+                    installed: hex_sha256(bytes),
+                })
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        record(&installed);
+        fs::write(&path, [installed.as_slice(), b" "].concat()).unwrap();
+        assert_eq!(inspect(), ("managed", true));
+        let changed = br#"{"mcpServers":{"tokenfold":{"command":"private-canary"}}}"#;
+        fs::write(&path, changed).unwrap();
+        assert_eq!(inspect(), ("drift", true));
+        assert_eq!(fs::read(&path).unwrap(), changed);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(inspect(), ("drift", false));
+
+        let hook = Integration::ClaudeOutputHook;
+        let settings = hook.path(&project);
+        fs::create_dir(settings.parent().unwrap()).unwrap();
+        record(b"{}");
+        fs::write(&settings, b"{}").unwrap();
+        let inspect_hook = || installation_status(&settings, hook, &state, &mut false).unwrap();
+        assert_eq!(inspect_hook(), "managed");
+        fs::write(&settings, b"{} ").unwrap();
+        assert_eq!(inspect_hook(), "drift");
+        fs::remove_dir_all(project).unwrap();
+    }
 }

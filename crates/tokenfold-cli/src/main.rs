@@ -1,7 +1,9 @@
 mod agent_config;
 mod args;
+mod codex_doctor;
 mod config;
 mod diff;
+mod doctor_route;
 mod format;
 mod hook;
 mod launch;
@@ -248,10 +250,13 @@ enum Command {
     /// List dashboard URLs for verified local proxies without opening a browser.
     Dashboard,
     /// Verify estimator availability, config validity, and host integration status.
-    #[command(hide = true)]
     Doctor {
+        /// Inspect Claude Code or Codex routing without changing the agent configuration.
         #[arg(long)]
         agent: Option<String>,
+        /// Check both supported launch targets.
+        #[arg(long, conflicts_with = "agent")]
+        all: bool,
     },
     /// Model Context Protocol server surface.
     Mcp {
@@ -658,7 +663,7 @@ fn main() {
             output_hook,
         ),
         Command::Dashboard => cmd_dashboard(&global),
-        Command::Doctor { agent } => cmd_doctor(&global, agent),
+        Command::Doctor { agent, all } => cmd_doctor(&global, agent, all),
         Command::Tools {
             action: tools::Action::Doctor,
         } => {
@@ -2404,31 +2409,41 @@ fn cmd_dashboard(global: &GlobalFlags) -> Result<i32, TokenFoldError> {
     Ok(0)
 }
 
-fn cmd_doctor(global: &GlobalFlags, agent: Option<String>) -> Result<i32, TokenFoldError> {
+fn cmd_doctor(
+    global: &GlobalFlags,
+    agent: Option<String>,
+    all: bool,
+) -> Result<i32, TokenFoldError> {
     let tiktoken_available = TiktokenEstimator::o200k_base().is_ok();
-    let proxies = proxy_discovery::discover();
+    let (proxies, sessions) = proxy_discovery::discover_with_status();
     let resolved = config::resolve(&CliOverrides::default(), global.config.as_deref());
     let config_path = resolved.as_ref().ok().and_then(|r| r.config_path.as_ref());
     let config_error = resolved.as_ref().err().map(ToString::to_string);
 
     // Additive RTK health. RTK is optional, so `missing` is a warning, never a failure.
     let rtk = rtk::doctor_probe();
-    let agent_status = agent.as_ref().map(|name| {
-        let supported = matches!(name.as_str(), "claude" | "claude-code");
-        let path = std::env::current_dir()
-            .ok()
-            .map(|dir| dir.join(".mcp.json"));
-        let configured = supported
-            && path
-                .as_ref()
-                .is_some_and(|path| agent_config::is_configured(path).unwrap_or(false));
-        serde_json::json!({
-            "name": name,
-            "supported": supported,
-            "configured": configured,
-            "path": path.map(|p| p.display().to_string()),
-        })
-    });
+    let agents: Vec<_> = if all {
+        ["claude-code", "codex"]
+            .into_iter()
+            .map(|name| doctor_route::inspect(name, &proxies))
+            .collect()
+    } else {
+        agent
+            .iter()
+            .map(|name| {
+                let mut result = doctor_route::inspect(name, &proxies);
+                // Preserve the original single-agent JSON contract.
+                if name != "codex" {
+                    result["path"] = serde_json::json!(
+                        std::env::current_dir()
+                            .ok()
+                            .map(|dir| dir.join(".mcp.json").display().to_string())
+                    );
+                }
+                result
+            })
+            .collect()
+    };
 
     if global.json {
         // Project config is useful to display but cannot authorize probing files.
@@ -2452,25 +2467,27 @@ fn cmd_doctor(global: &GlobalFlags, agent: Option<String>) -> Result<i32, TokenF
             ledger,
             tiktoken_available,
         );
-        println!(
-            "{}",
-            serde_json::json!({
-                "estimator": { "tiktoken_available": tiktoken_available },
-                "config_path": config_path.map(|p| p.display().to_string()),
-                "config_error": config_error,
-                "agent": agent_status,
-                "proxies": proxies,
-                "local": local,
-                "rtk": {
-                    "status": rtk.status,
-                    "path": rtk.path,
-                    "version": rtk.version,
-                    "compatible": rtk.compatible,
-                    "raw_capture": rtk.raw_capture,
-                    "notes": rtk.notes,
-                },
-            })
-        );
+        let mut result = serde_json::json!({
+            "estimator": { "tiktoken_available": tiktoken_available },
+            "config_path": config_path.map(|p| p.display().to_string()),
+            "config_error": config_error,
+            "agent": if all {None} else {agents.first()},
+            "sessions": sessions,
+            "proxies": proxies,
+            "local": local,
+            "rtk": {
+                "status": rtk.status,
+                "path": rtk.path,
+                "version": rtk.version,
+                "compatible": rtk.compatible,
+                "raw_capture": rtk.raw_capture,
+                "notes": rtk.notes,
+            },
+        });
+        if all {
+            result["agents"] = agents.into();
+        }
+        println!("{result}");
     } else {
         println!("tokenfold doctor");
         println!(
@@ -2499,19 +2516,13 @@ fn cmd_doctor(global: &GlobalFlags, agent: Option<String>) -> Result<i32, TokenF
             };
             println!("  proxy: {} ({:?}; {version})", proxy.bind, proxy.preset);
         }
-        if let Some(a) = &agent {
-            let status = agent_status.as_ref();
-            if status.is_some_and(|status| status["supported"] == true) {
-                println!(
-                    "  agent '{a}': {}",
-                    if status.is_some_and(|status| status["configured"] == true) {
-                        "configured"
-                    } else {
-                        "not configured"
-                    }
-                );
-            } else {
-                println!("  agent '{a}': unsupported (supported: claude-code)");
+        if !agents.is_empty() {
+            println!(
+                "  sessions: {} verified, {} stale, {} unverified",
+                sessions["verified"], sessions["stale"], sessions["unverified"]
+            );
+            for status in agents {
+                doctor_route::print(&status);
             }
         }
         match rtk.version {

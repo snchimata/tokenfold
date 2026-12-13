@@ -2263,6 +2263,67 @@ fn init_claude_code_rejects_an_invalid_existing_config() {
 }
 
 #[test]
+fn doctor_all_checks_owned_drift_and_codex_leftovers_without_repair_or_disclosure() {
+    let dir = unique_temp_dir("routing_doctor");
+    std::fs::create_dir(&dir).unwrap();
+    assert!(run_agent_config(&dir, "init", &[]).status.success());
+    let codex = dir.join("config.toml");
+    let saved = b"model_provider = 'tokenfold'\n[model_providers.tokenfold]\nbase_url = 'https://private-doctor.invalid'\n";
+    std::fs::write(&codex, saved).unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(bin())
+            .current_dir(&dir)
+            .env("TOKENFOLD_CONFIG_DIR", dir.join("config"))
+            .env_remove("TOKENFOLD_CONFIG")
+            .env("TOKENFOLD_DATA_DIR", dir.join("test-data"))
+            .env("CODEX_HOME", &dir)
+            .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9898")
+            .env_remove("OPENAI_BASE_URL")
+            .env_remove("CLAUDE_CODE_USE_ANTHROPIC_AWS")
+            .env_remove("CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD")
+            .env_remove("CLAUDE_CODE_USE_BEDROCK")
+            .env_remove("CLAUDE_CODE_USE_VERTEX")
+            .env_remove("CLAUDE_CODE_USE_FOUNDRY")
+            .env_remove("CLAUDE_CODE_USE_MANTLE")
+            .arg("doctor")
+            .args(args)
+            .output()
+            .unwrap();
+        for bytes in [&output.stdout, &output.stderr] {
+            assert!(!String::from_utf8_lossy(bytes).contains("private-doctor"));
+        }
+        output
+    };
+    let all = run(&["--all", "--json"]);
+    assert!(all.status.success(), "{all:?}");
+    let report: serde_json::Value = serde_json::from_slice(&all.stdout).unwrap();
+    let agents = report["agents"].as_array().unwrap();
+    assert_eq!(agents.len(), 2);
+    assert_eq!(agents[0]["status"], "managed");
+    assert_eq!(agents[0]["base_url"], "http://127.0.0.1:9898");
+    assert_eq!(agents[0]["verified_proxy"], false);
+    assert_eq!(agents[1]["provider_leftover"], true);
+    assert_eq!(agents[1]["drift"], true);
+    assert!(agents[1]["base_url"].is_null());
+    let mcp = dir.join(".mcp.json");
+    std::fs::write(&mcp, b"{}").unwrap();
+    let single = run(&["--agent", "claude", "--json"]);
+    let status: serde_json::Value = serde_json::from_slice(&single.stdout).unwrap();
+    assert_eq!(status["agent"]["drift"], true);
+    assert_eq!(status["agent"]["configured"], false);
+    let text = run(&["--agent", "codex"]);
+    assert!(
+        String::from_utf8(text.stdout)
+            .unwrap()
+            .contains("provider leftover: true")
+    );
+    assert_eq!(run(&["--agent", "codex", "--all"]).status.code(), Some(2));
+    assert_eq!(std::fs::read(codex).unwrap(), saved);
+    assert_eq!(std::fs::read(mcp).unwrap(), b"{}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn doctor_reports_estimator_and_config_status() {
     let out = Command::new(bin())
         .args(["doctor", "--json"])
@@ -2465,6 +2526,21 @@ fn doctor_discovers_only_verified_local_proxies() {
     assert_eq!(dashboard(), serde_json::json!([])); // A live older proxy need not serve a dashboard.
     enabled.store(true, Ordering::SeqCst);
     let live = doctor();
+    let routed = Command::new(bin())
+        .current_dir(&root)
+        .env("TOKENFOLD_CONFIG_DIR", &root)
+        .env_remove("TOKENFOLD_CONFIG")
+        .env("TOKENFOLD_DATA_DIR", &data)
+        .env("CODEX_HOME", root.join("empty-codex"))
+        .env("OPENAI_BASE_URL", format!("http://{addr}/v1"))
+        .args(["doctor", "--agent", "codex", "--json"])
+        .output()
+        .unwrap();
+    assert!(routed.status.success());
+    let route: serde_json::Value = serde_json::from_slice(&routed.stdout).unwrap();
+    assert_eq!(route["agent"]["verified_proxy"], true);
+    assert_eq!(route["agent"]["route_source"], "environment");
+    assert!(!route.to_string().contains("private-doctor-"));
     let url = format!("http://{addr}/dashboard");
     assert_eq!(dashboard(), serde_json::json!([url]));
     assert_eq!(run(&["dashboard"]), format!("{url}\n").as_bytes());
@@ -2486,11 +2562,14 @@ fn doctor_discovers_only_verified_local_proxies() {
         live["proxies"],
         serde_json::json!([{"bind": addr, "preset": "balanced", "version_matches": false}])
     );
+    assert_eq!(live["sessions"]["verified"], 1);
+    assert_eq!(stale["sessions"]["stale"], 1);
+    assert_eq!(mismatched["sessions"]["unverified"], 1);
     for result in [empty, stale, mismatched] {
         assert_eq!(result["proxies"], serde_json::json!([]));
     }
     assert!(!live.to_string().contains("private-doctor-"));
-    assert_eq!(probes, 6, "stale records should not be probed");
+    assert_eq!(probes, 7, "stale records should not be probed");
 }
 
 fn unique_temp_dir(tag: &str) -> std::path::PathBuf {

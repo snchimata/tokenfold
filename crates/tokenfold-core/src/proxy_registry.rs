@@ -105,6 +105,26 @@ pub fn read_held_run(port: u16) -> Option<ProxyRun> {
 /// Read a held record from an explicitly selected absolute registry directory.
 #[doc(hidden)]
 pub fn read_held_run_in(root: &Path, port: u16) -> Option<ProxyRun> {
+    match read_registration_in(root, port, false)? {
+        Registration::Held(run) => Some(run),
+        Registration::Stale => None,
+    }
+}
+
+/// A stale registration is not a claim about PID liveness or permission to delete files.
+#[doc(hidden)]
+pub enum Registration {
+    Held(ProxyRun),
+    Stale,
+}
+
+/// Inspect a bounded registry entry for doctor. Invalid or unreadable entries return None.
+#[doc(hidden)]
+pub fn read_registration(port: u16) -> Option<Registration> {
+    read_registration_in(&paths::proxy_run_dir()?, port, true)
+}
+
+fn read_registration_in(root: &Path, port: u16, diagnostic: bool) -> Option<Registration> {
     if !root.is_absolute() || port == 0 {
         return None;
     }
@@ -120,9 +140,11 @@ pub fn read_held_run_in(root: &Path, port: u16) -> Option<ProxyRun> {
         .write(true)
         .open(lock_path)
         .ok()?;
-    if !matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)) {
-        return None;
-    }
+    let held = match lock.try_lock() {
+        Err(fs::TryLockError::WouldBlock) => true,
+        Ok(()) if diagnostic => false,
+        _ => return None,
+    };
     let mut record = Vec::new();
     File::open(path)
         .ok()?
@@ -133,7 +155,21 @@ pub fn read_held_run_in(root: &Path, port: u16) -> Option<ProxyRun> {
         return None;
     }
     let run: ProxyRun = serde_json::from_slice(&record).ok()?;
-    (run.bind.port() == port && port != 0 && run.identity.registered).then_some(run)
+    if run.bind.port() != port || !run.identity.registered {
+        return None;
+    }
+    if diagnostic
+        && (run.identity.service != "tokenfold-proxy"
+            || run.identity.pid == 0
+            || run.identity.instance_id.is_empty())
+    {
+        return None;
+    }
+    Some(if held {
+        Registration::Held(run)
+    } else {
+        Registration::Stale
+    })
 }
 
 /// Holds the port-specific lock until the owner stops serving.
@@ -216,6 +252,10 @@ mod tests {
         let before = fs::read(&path).unwrap();
         let record: ProxyRun = serde_json::from_slice(&before).unwrap();
         assert_eq!(record.identity, first);
+        assert!(matches!(
+            read_registration_in(&root, addr.port(), true),
+            Some(Registration::Held(ref run)) if *run == record
+        ));
         assert_eq!(read_held_run_in(&root, addr.port()), Some(record));
         assert!(read_held_run_in(&root.join("different-profile"), addr.port()).is_none());
         assert!(read_held_run_in(Path::new("relative"), addr.port()).is_none());
@@ -225,6 +265,15 @@ mod tests {
         drop(owner);
         assert!(!path.exists());
         assert!(read_held_run_in(&root, addr.port()).is_none());
+        fs::write(&path, &before).unwrap();
+        assert!(matches!(
+            read_registration_in(&root, addr.port(), true),
+            Some(Registration::Stale)
+        ));
+        assert!(read_held_run_in(&root, addr.port()).is_none());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fs::write(&path, b"not a registration").unwrap();
+        assert!(read_registration_in(&root, addr.port(), true).is_none());
         let owner = ProxyRegistration::publish_in(&root, addr, &second).unwrap();
         let record: ProxyRun = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(record.identity, second);
