@@ -34,9 +34,35 @@ and namespace.
 
 See the [0.7 migration guide](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration.md).
 
+## Optional agent tools
+
+Install the extra that matches your framework. Import the adapter explicitly;
+the base package does not load a framework or configure tracing.
+
+| Extra | Import from | Entry point |
+| --- | --- | --- |
+| `tokenfold[agno]` | `tokenfold.integrations.agno` | `prepare_messages(messages)` or `wrap_model(model)` |
+| `tokenfold[strands]` | `tokenfold.integrations.strands` | `TokenfoldHookProvider()` in agent hooks **or** `TokenfoldModel(model)` |
+| `tokenfold[crewai]` | `tokenfold.integrations.crewai` | `prepare_tools(tools)` for stock `@tool` functions |
+| `tokenfold[autogen]` | `tokenfold.integrations.autogen` | `prepare_tools(tools)` for AutoGen Core `FunctionTool` |
+
+```python
+from tokenfold.integrations.crewai import prepare_tools
+
+prepared = prepare_tools(tools)  # give the returned list to your agent
+```
+
+Adapters only adopt positive token savings from JSON whitespace removal in
+string tool results. They do not rewrite native objects or tool schemas.
+If Tokenfold reports applied secret redaction, preparation raises a value
+error rather than forwarding the original. Pass `on_receipt=callback` to
+receive adopted decisions with the output text removed. CrewAI direct-answer
+and usage-limited tools are left untouched. Use one adapter per boundary;
+these are in-process wrappers, not a format for serializing tools.
+
 ## Optional LangChain integration
 
-Install `tokenfold[langchain]` for LangChain Core 1.x (>=1.9.4).
+Install `tokenfold[langchain]` for LangChain Core (>=1.9.4).
 
 ```python
 from tokenfold.integrations.langchain import TokenfoldChatModel, TokenfoldCallbackHandler

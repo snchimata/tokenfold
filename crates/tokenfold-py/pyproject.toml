@@ -26,7 +26,11 @@ classifiers = [
 dynamic = ["version"]
 
 [project.optional-dependencies]
-langchain = ["langchain-core>=1.9.4,<2"]
+agno = ["agno>=3.3.3"]
+autogen = ["autogen-core>=0.7.5"]
+crewai = ["crewai>=1.15.52"]
+langchain = ["langchain-core>=1.9.4"]
+strands = ["strands-agents>=1.69.0"]
 select = ["tokenfold-select-runtime>=0.6.0,<0.7.0"]
 
 [tool.maturin]

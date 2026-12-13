@@ -76,14 +76,30 @@ jobs:
           python examples/sdk_fit.py
           python scripts/check-release-versions.py
           python scripts/test_release_versions.py
-      - name: Optional agent handoff and LangChain wheel integrations
-        if: matrix.platform.target == 'x86_64-unknown-linux-gnu' && matrix.runtime.python == '3.11'
+      - name: Optional agent integrations (minimum and latest compatible extras)
+        if: matrix.platform.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
         env:
           LANGSMITH_TRACING: 'false'
           LANGCHAIN_TRACING_V2: 'false'
+          OTEL_SDK_DISABLED: 'true'
+          CREWAI_DISABLE_TELEMETRY: 'true'
+          AGNO_TELEMETRY: 'false'
+          OPENAI_AGENTS_DISABLE_TRACING: '1'
         run: |
-          python -m pip install -r python-tests/requirements-handoff.txt
-          python -m pytest python-tests/test_langchain_*.py python-tests/test_handoff_examples.py -q
+          python -m venv "$RUNNER_TEMP/frameworks"
+          source "$RUNNER_TEMP/frameworks/bin/activate"
+          wheel=(dist/*.whl)
+          if [[ "${{ matrix.runtime.python }}" == 3.11 ]]; then
+            deps=(-r python-tests/requirements-frameworks.txt)
+          else
+            deps=(langgraph openai-agents)
+          fi
+          python -m pip install "${wheel[0]}[agno,autogen,crewai,langchain,strands]" pytest "${deps[@]}"
+          python -m pip check
+          python -c 'import agents, agno, autogen_core, crewai, langchain_core, langgraph, strands'
+          python -m pytest python-tests/test_langchain_*.py python-tests/test_handoff_examples.py \
+            python-tests/test_{agno,autogen,crewai,strands}.py -q
       - name: Lightweight runtime package without ML
         if: matrix.runtime.python != '3.11'
         shell: bash

@@ -7,7 +7,8 @@ from langchain_core.prompt_values import ChatPromptValue
 from langchain_core.runnables import Runnable
 from langchain_core.tools import StructuredTool, Tool
 
-from ._messages import _PROTECTED, prepare_tool_messages, prepare_tool_result
+from .._tools import _PROTECTED, prepare_tool_result
+from ._messages import prepare_tool_messages
 
 
 class TokenfoldChatModel(Runnable):

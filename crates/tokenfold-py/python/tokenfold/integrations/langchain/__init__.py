@@ -2,7 +2,8 @@
 
 from ._documents import DocumentReceipt, TokenfoldDocumentCompressor
 from ._history import TokenfoldCallbackHandler, TokenfoldChatMessageHistory
-from ._messages import prepare_tool_messages, prepare_tool_result
+from .._tools import prepare_tool_result
+from ._messages import prepare_tool_messages
 from ._model import TokenfoldChatModel, prepare_tools, tokenfold_node
 
 __all__ = [

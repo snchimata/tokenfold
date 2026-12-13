@@ -1,0 +1,4 @@
+-r requirements-handoff.txt
+agno==3.3.3
+autogen-core==0.7.5
+strands-agents==1.69.0
