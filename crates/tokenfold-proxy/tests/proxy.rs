@@ -3157,12 +3157,33 @@ fn launcher_stdio_publishes_the_owned_address_and_closing_stdin_shuts_down() {
 
 #[test]
 fn launcher_eof_stops_admission_and_drains_or_forces_active_requests() {
+    check_shutdown(true, |child| drop(child.stdin.take().unwrap()));
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_signals_stop_admission_and_drain_or_force_active_requests() {
+    use rustix::process::{Pid, Signal, kill_process};
+    for signal in [Signal::INT, Signal::TERM] {
+        check_shutdown(false, |child| {
+            kill_process(Pid::from_child(child), signal).unwrap()
+        });
+    }
+}
+
+fn check_shutdown(launcher: bool, stop: impl Fn(&mut Child)) {
     for forced in [false, true] {
         let origin = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let mut command = Command::new(bin());
+        if launcher {
+            command.arg("--launch-stdio").stdin(Stdio::piped());
+        }
         command
             .args([
-                "--launch-stdio",
+                "--workers",
+                "1",
+                "--queue-capacity",
+                "1",
                 "--stateless",
                 "--bind",
                 "127.0.0.1:0",
@@ -3174,8 +3195,7 @@ fn launcher_eof_stops_admission_and_drains_or_forces_active_requests() {
                 if forced { "1" } else { "5" },
             ])
             .env_remove("TOKENFOLD_PROXY_TOKEN")
-            .env_remove("TOKENFOLD_CONFIG")
-            .stdin(Stdio::piped());
+            .env_remove("TOKENFOLD_CONFIG");
         let mut proxy = ProxyProcess::spawn_configured(command);
         let mut client = TcpStream::connect(&proxy.addr).unwrap();
         client
@@ -3188,8 +3208,22 @@ fn launcher_eof_stops_admission_and_drains_or_forces_active_requests() {
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
             .unwrap();
+        // The interim response proves that the second request owns the queue slot.
+        let mut queued = TcpStream::connect(&proxy.addr).unwrap();
+        queued
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        queued.write_all(b"POST /fixture HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n").unwrap();
+        let mut interim = [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
+        queued.read_exact(&mut interim).unwrap();
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
         let start = Instant::now();
-        drop(proxy.child.stdin.take().unwrap());
+        stop(&mut proxy.child);
+        let (status, headers, body) =
+            small_framed_response(&mut BufReader::new(queued), "shutdown");
+        assert!(status.starts_with("HTTP/1.1 503 "));
+        assert!(headers.to_ascii_lowercase().contains("retry-after: 1\r\n"));
+        assert_eq!(body, br#"{"error":"proxy is shutting down"}"#);
         if !forced {
             // Release the active response only after the listener has closed.
             while TcpStream::connect(&proxy.addr).is_ok() {

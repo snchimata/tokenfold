@@ -190,12 +190,17 @@ test("native qualification requires exact transport and SDK passes even when a s
     "retrieval_refusal_delivers_the_full_body_after_client_half_close",
     "a_refused_request_with_a_body_returns_the_refusal_instead_of_resetting",
     "a_full_worker_queue_refuses_a_normal_expect_request_before_continue",
+    "launcher_eof_stops_admission_and_drains_or_forces_active_requests",
+    "independent_upstream_phase_timeouts_preserve_response_and_measurement_boundaries",
+    "upstream_retry_stops_sse_trickle_after_the_shared_deadline",
     "dashboard_and_config_are_private_read_only_and_self_contained",
     "close_signal_wins_over_subsequent_session_cancellation_for_queued_work",
   ]) assert.ok(source.includes('"' + name + '"'), name);
   const probe = `
-import runpy, sys
-check = runpy.run_path(sys.argv[1])["check"]
+import os, runpy, sys
+runner = runpy.run_path(sys.argv[1])
+check = runner["check"]
+assert ("unix_signals_stop_admission_and_drain_or_force_active_requests" in runner["PROXY"]) == (os.name == "posix")
 def result(text):
     return check([sys.executable, "-c", "print(" + repr(text) + ")"], ["expected"])
 summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"

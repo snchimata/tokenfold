@@ -295,19 +295,19 @@ reopen. Applying or removing the label by itself does not start a workflow.
 The optional matrix does not run on unlabeled PRs, forks, or main pushes, and
 is not a required status check.
 
-Each Windows, Apple Silicon macOS, and Intel macOS runner runs the two raw
-loopback probes separately: complete 404/413 bodies on ordinary connection
-close and a complete 403 denial after client send-half-close. The second
-probe still runs when the first fails; either failure makes that runner's job
-fail, without canceling the other runners. Check both outcomes on the tested
-commit. This does not qualify draining a rejected request with an unread body,
-and normal CI's framed-client tests do not substitute for the raw probes.
+Each Windows, Apple Silicon macOS, and Intel macOS runner requires exact
+passes for the transport and SDK cases in `scripts/qualify-transport.py`.
+These include ordinary and half-close refusals, saturated queues, upstream
+timeouts, and launcher pipe closure during active and queued work. On Unix,
+the harness also checks SIGINT and SIGTERM directly. Both graceful drain and
+forced exit at the configured deadline must pass. A failed runner does not
+cancel the others. Normal framed-client tests do not replace the raw probes.
 
 The same label also starts an independent Windows release job. It builds the
 integration harness first, then the default CLI/proxy distribution pair, and
 runs the harness directly so Cargo cannot replace the optimized proxy with a
-test-feature build. Check the checkout tree, binary hashes and all four
-first-attempt results (both raw probes, queue refusal and configured limit).
+test-feature build. Check the checkout tree, binary hashes and every
+first-attempt transport result.
 A missing test fails the job. This is not an installed-package check.
 
 The label also enables the main-branch route measurements in the Linux

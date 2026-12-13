@@ -13,11 +13,17 @@ PROXY = (
     "retrieval_refusal_delivers_the_full_body_after_client_half_close",
     "a_refused_request_with_a_body_returns_the_refusal_instead_of_resetting",
     "a_full_worker_queue_refuses_a_normal_expect_request_before_continue",
+    "launcher_eof_stops_admission_and_drains_or_forces_active_requests",
+    "independent_upstream_phase_timeouts_preserve_response_and_measurement_boundaries",
+    "upstream_retry_stops_sse_trickle_after_the_shared_deadline",
     "oversized_request_bodies_are_rejected_with_a_reason_before_forwarding",
     "proxy_config_table_env_and_flags_apply_in_precedence_order",
     "stats_separate_admission_and_worker_refusals_from_terminal_rate_limits",
     "dashboard_and_config_are_private_read_only_and_self_contained",
 )
+if os.name == "posix":
+    PROXY += ("unix_signals_stop_admission_and_drain_or_force_active_requests",)
+
 SDK = (
     "close_signal_wins_over_subsequent_session_cancellation_for_queued_work",
     "close_wakes_active_waiters_and_preserves_caller_scratch",
