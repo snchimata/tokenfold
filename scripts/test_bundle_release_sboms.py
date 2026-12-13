@@ -41,6 +41,19 @@ class BundleSboms(unittest.TestCase):
         return subprocess.run([sys.executable, SCRIPT, self.bundle, *TARGETS], cwd=self.root,
                               capture_output=True, text=True, check=False)
 
+    def test_notice_review_requires_matching_sources_and_checks_nested_files(self):
+        from release_sboms import check_notices
+
+        row = {"name": "dep", "version": "1.0.0", "purl": "pkg:cargo/dep@1.0.0"}
+        package = dict(row, manifest_path=str(self.root / "Cargo.toml"),
+                       source="registry+https://github.com/rust-lang/crates.io-index")
+        with self.assertRaisesRegex(ValueError, "locked source"):
+            check_notices([row], [dict(package, version="1.1.0")])
+        check_notices([row], [package])
+        (self.root / "crates" / "Notice.txt").write_text("attribution")
+        with self.assertRaisesRegex(ValueError, "review third-party notice"):
+            check_notices([row], [package])
+
     def test_contains_only_named_binary_sboms_and_index(self):
         extra = self.root / "crates/tokenfold-cli/extra.cdx.json"
         extra.write_text("not a release inventory")

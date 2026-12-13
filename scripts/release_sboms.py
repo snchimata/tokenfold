@@ -84,3 +84,41 @@ def third_party_licenses(documents):
          "inventories": sorted(inventories)}
         for (name, version, purl, declarations), inventories in sorted(grouped.items())
     ]
+
+
+def check_notices(rows, packages):
+    """Pause packaging for review when a shipped crate includes a NOTICE file."""
+    import os
+    from pathlib import Path
+
+    def fail(error):
+        raise error
+
+    sources = {}
+    for package in packages:
+        if package["source"] == "registry+https://github.com/rust-lang/crates.io-index":
+            sources[package["name"], package["version"]] = Path(package["manifest_path"]).parent
+    if not rows:
+        raise ValueError("empty third-party license report")
+    for row in rows:
+        key = row["name"], row["version"]
+        root = sources.get(key)
+        if not root or not root.is_dir() or row["purl"] != f"pkg:cargo/{key[0]}@{key[1]}":
+            raise ValueError(f"cannot verify locked source for {key}")
+        for folder, _, files in os.walk(root, onerror=fail):
+            for name in files:
+                if name.casefold().startswith("notice"):
+                    path = (Path(folder) / name).relative_to(root)
+                    raise ValueError(f"review third-party notice before release: {key} {path}")
+    print(f"Checked {len(rows)} third-party license rows for packaged NOTICE files")
+
+
+if __name__ == "__main__":
+    import subprocess
+    import sys
+    import tarfile
+
+    metadata = subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1"])
+    with tarfile.open(sys.argv[1], "r:gz") as bundle:
+        index = decode_json(bundle.extractfile("index.json").read(), "index.json")
+    check_notices(index["third_party_licenses"], json.loads(metadata)["packages"])

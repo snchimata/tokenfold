@@ -71,7 +71,10 @@ lists the external Cargo packages, their declared license choices or SPDX
 expressions, and the inventory files where they appear. An empty `declared`
 list means the inventory did not declare a license; it does not mean the
 package is unrestricted. The release stager checks the report against the
-bundled inventories before staging downloads.
+bundled inventories before staging downloads. The SBOM job matches these
+rows to locked crates.io sources and stops for review if a packaged filename
+starts with `NOTICE` (case insensitive), including nested files. This does not
+detect attribution requirements embedded in other files or upstream-only notices.
 
 This reports declarations for standalone CLI and proxy Cargo dependencies,
 not legal clearance, package-specific notices, or a Python/Node dependency

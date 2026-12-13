@@ -18,3 +18,4 @@ for target in "${TARGETS[@]}"; do
 done
 
 python3 scripts/bundle-release-sboms.py target/release-sboms/tokenfold-sboms.tar.gz "${TARGETS[@]}"
+python3 scripts/release_sboms.py target/release-sboms/tokenfold-sboms.tar.gz
