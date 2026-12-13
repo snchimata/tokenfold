@@ -129,6 +129,29 @@ Claude Code project configuration (`.mcp.json`), also installed by
 
 This project-scoped shape follows the [Claude Code MCP configuration](https://code.claude.com/docs/en/mcp).
 
+### Serena companion
+
+In a trusted project, install Serena separately and verify that `serena`
+on the host's PATH is the executable you intend to run. Preview one of:
+
+```sh
+tokenfold init --companion-mcp serena --dry-run
+tokenfold init --agent codex --companion-mcp serena --dry-run
+```
+
+Omitting `--agent` with this option selects Claude Code. Remove `--dry-run`
+to register **both** servers. Tokenfold does not download or start Serena.
+The host can launch `serena start-mcp-server --context claude-code --project-from-cwd`
+(or `--context codex`) and grant it access to the working project. Check host
+permissions before enabling it.
+
+The installation manifest records the companion. A conflicting entry is
+not replaced. To change the companion selection, first run
+`tokenfold uninit --agent claude-code` or `tokenfold uninit --agent codex`
+in the same scope. This removes both owned registrations together, not a
+separately configured Serena server. If either entry was edited, resolve
+the conflict before retrying. Keep the Tokenfold data directory private.
+
 ### Durable Codex configuration
 
 Run in a trusted project with the native CLI installed in its permanent

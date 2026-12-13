@@ -2443,6 +2443,116 @@ fn run_agent_config(dir: &std::path::Path, verb: &str, extra: &[&str]) -> std::p
 }
 
 #[test]
+fn serena_companion_is_explicit_owned_and_reversible() {
+    use std::fs;
+
+    let dir = unique_temp_dir("serena_mcp");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join(".mcp.json");
+    let data = dir.join("test-data");
+    let init = |extra: &[&str]| {
+        Command::new(bin())
+            .current_dir(&dir)
+            .env("TOKENFOLD_DATA_DIR", &data)
+            .env("PATH", dir.join("no-executables"))
+            .args(["init", "--companion-mcp", "serena", "--json"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let undo = || run_agent_config(&dir, "uninit", &[]);
+    assert!(
+        !Command::new(bin())
+            .current_dir(&dir)
+            .arg("init")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!init(&["--output-hook"]).status.success());
+    assert!(
+        !run_agent_config(&dir, "init", &["--companion-mcp", "custom"])
+            .status
+            .success()
+    );
+    let preview = init(&["--dry-run"]);
+    assert!(preview.status.success(), "{preview:?}");
+    let plan: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(
+        plan["changes"],
+        serde_json::json!(["+ mcpServers.tokenfold", "+ mcpServers.serena"])
+    );
+    assert!(!path.exists() && !data.exists());
+
+    let foreign = br#"{"mcpServers":{"serena":{"command":"custom"}}}"#;
+    fs::write(&path, foreign).unwrap();
+    assert!(!init(&[]).status.success());
+    assert_eq!(fs::read(&path).unwrap(), foreign);
+
+    let original = "{\r\n  \"mcpServers\":{\"other\":{\"command\":\"keep\"}}\r\n}\r\n";
+    fs::write(&path, original).unwrap();
+    let installed = init(&[]);
+    assert!(installed.status.success(), "{installed:?}");
+    let bytes = fs::read_to_string(&path).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&bytes).unwrap();
+    let servers = &doc["mcpServers"];
+    assert_eq!(servers["tokenfold"]["command"], "tokenfold");
+    assert_eq!(servers["serena"]["command"], "serena");
+    assert_eq!(
+        servers["serena"]["args"],
+        serde_json::json!([
+            "start-mcp-server",
+            "--context",
+            "claude-code",
+            "--project-from-cwd"
+        ])
+    );
+    let state = fs::read_dir(data.join("agent-config"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let manifest = state.join("install.json");
+    let journal: serde_json::Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(journal["companion_mcp"], "serena");
+    assert!(!run_agent_config(&dir, "init", &[]).status.success());
+    let repeat = init(&[]);
+    assert!(repeat.status.success(), "{repeat:?}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&repeat.stdout).unwrap()["changes"],
+        serde_json::json!([])
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+
+    for value in ["start-mcp-server", "serve"] {
+        let edited = bytes.replace(&format!("\"{value}\""), "\"edited\"");
+        assert_ne!(edited, bytes);
+        fs::write(&path, &edited).unwrap();
+        assert!(!undo().status.success());
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+        assert!(manifest.exists());
+    }
+    fs::write(&path, &bytes).unwrap();
+    assert!(undo().status.success());
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    assert!(!manifest.exists());
+
+    let jsonc = "{ /* note */ \"mcpServers\":{\"other\":{},}, \"keep\": true, }";
+    fs::write(&path, jsonc).unwrap();
+    assert!(init(&[]).status.success());
+    let edited = fs::read_to_string(&path).unwrap().replace("true", "false");
+    fs::write(&path, edited).unwrap();
+    assert!(undo().status.success());
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        jsonc.replace("true", "false")
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn claude_config_undo_removes_only_an_unchanged_generated_file() {
     let dir = unique_temp_dir("claude_absent_mcp");
     std::fs::create_dir(&dir).unwrap();

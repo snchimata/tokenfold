@@ -7,12 +7,15 @@ use tokenfold_core::safety::parse_unambiguous_json;
 
 use super::{MANAGED, config_error};
 
+const SERENA: &[u8] = br#""serena":{"command":"serena","args":["start-mcp-server","--context","claude-code","--project-from-cwd"],"env":{}}"#;
+
 pub(super) struct Config<'a> {
     source: &'a [u8],
     insertion: usize,
     wrap_servers: bool,
     nonempty: bool,
     pub(super) entry: Option<Entry>,
+    pub(super) serena: Option<Entry>,
 }
 
 pub(super) struct Entry {
@@ -40,16 +43,20 @@ impl<'a> Config<'a> {
                 "invalid MCP config: mcpServers must be a JSON object",
             ));
         }
+        let server = |name| {
+            if wrap_servers {
+                Ok(None)
+            } else {
+                member(&normalized, &trailing, object, name)
+            }
+        };
         Ok(Self {
             source,
             insertion: object + 1,
             wrap_servers,
             nonempty: normalized[space(&normalized, object + 1)] != b'}',
-            entry: if wrap_servers {
-                None
-            } else {
-                member(&normalized, &trailing, object, "tokenfold")?
-            },
+            entry: server("tokenfold")?,
+            serena: server("serena")?,
         })
     }
 
@@ -60,13 +67,23 @@ impl<'a> Config<'a> {
         })
     }
 
-    pub(super) fn installed(&self) -> Vec<u8> {
+    pub(super) fn exact_serena(&self) -> bool {
+        self.serena
+            .as_ref()
+            .is_some_and(|entry| &self.source[entry.member.clone()] == SERENA)
+    }
+
+    pub(super) fn installed(&self, serena: bool) -> Vec<u8> {
         let mut edit = Vec::new();
         if self.wrap_servers {
             edit.extend_from_slice(b"\"mcpServers\":{");
         }
         edit.extend_from_slice(b"\"tokenfold\":");
         edit.extend_from_slice(MANAGED);
+        if serena {
+            edit.push(b',');
+            edit.extend_from_slice(SERENA);
+        }
         if self.wrap_servers {
             edit.push(b'}');
         }
@@ -79,7 +96,24 @@ impl<'a> Config<'a> {
     }
 
     pub(super) fn removed(&self) -> Option<Vec<u8>> {
-        let entry = self.entry.as_ref()?;
+        Some(self.without(self.entry.as_ref()?))
+    }
+
+    pub(super) fn removed_with_serena(&self) -> Result<Vec<u8>, TokenFoldError> {
+        if !self.exact_entry() || !self.exact_serena() {
+            return Err(config_error("owned MCP entries changed; not removing them"));
+        }
+        // Adjacent entries can share a comma, so recompute offsets after the first edit.
+        let bytes = self.removed().expect("checked Tokenfold entry");
+        let doc = Config::parse(&bytes)?;
+        Ok(doc.without(
+            doc.serena
+                .as_ref()
+                .ok_or_else(|| config_error("missing Serena entry"))?,
+        ))
+    }
+
+    fn without(&self, entry: &Entry) -> Vec<u8> {
         let mut output = self.source.to_vec();
         if let Some(comma) = entry.comma.filter(|&comma| comma >= entry.member.end) {
             output.remove(comma);
@@ -88,7 +122,7 @@ impl<'a> Config<'a> {
         if let Some(comma) = entry.comma.filter(|&comma| comma < entry.member.start) {
             output.remove(comma);
         }
-        Some(output)
+        output
     }
 }
 
@@ -342,6 +376,45 @@ mod tests {
     use super::*;
 
     const BASE: &str = "http://127.0.0.1:9876";
+
+    #[test]
+    fn companion_removal_keeps_unrelated_jsonc_edits() {
+        let original = r#"{"mcpServers":{/*keep*/"other":{},},"setting":1,}"#;
+        let bytes = Config::parse(original.as_bytes()).unwrap().installed(true);
+        let changed = String::from_utf8(bytes)
+            .unwrap()
+            .replace("other", "renamed");
+        let doc = Config::parse(changed.as_bytes()).unwrap();
+        assert_eq!(
+            doc.removed_with_serena().unwrap(),
+            original.replace("other", "renamed").as_bytes()
+        );
+
+        let changed = changed.replace("--context", "--different");
+        assert!(
+            Config::parse(changed.as_bytes())
+                .unwrap()
+                .removed_with_serena()
+                .is_err()
+        );
+
+        let bytes = Config::parse(b"{}").unwrap().installed(true);
+        assert_eq!(
+            Config::parse(&bytes)
+                .unwrap()
+                .removed_with_serena()
+                .unwrap(),
+            br#"{"mcpServers":{}}"#
+        );
+    }
+
+    #[test]
+    fn companion_detects_escaped_names_and_refuses_duplicates() {
+        let doc = Config::parse(br#"{"mcpServers":{"s\u0065rena":{}}}"#).unwrap();
+        assert!(doc.serena.is_some() && !doc.exact_serena());
+        assert!(Config::parse(br#"{"mcpServers":{"serena":{},"s\u0065rena":{}}}"#).is_err());
+        assert!(Config::parse(br#"{"serena":{}}"#).unwrap().serena.is_none());
+    }
 
     #[test]
     fn route_only_inserts_the_missing_member_in_jsonc() {

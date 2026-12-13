@@ -186,7 +186,12 @@ to supported, owned integrations in the current project. `tokenfold doctor --age
 checks the entry. `tokenfold doctor` probes up to four local proxy candidates from the data
 directory without reporting their upstream destinations; an empty list is inconclusive.
 
-Use `tokenfold doctor --all --json` for both launch targets, or
+To register a locally installed [Serena](https://github.com/oraios/serena)
+server alongside Tokenfold, preview `tokenfold init --companion-mcp serena --dry-run`
+(Claude Code) or add `--agent codex`. See [companion installation](docs/configuration.md#serena-companion)
+before applying it in a trusted project.
+
+Use `tokenfold doctor --all --json` for both diagnostic targets, or
 `tokenfold doctor --agent codex` for just Codex. This checks the current
 project’s Claude MCP and output-hook ownership, reports project and user Codex
 installation ownership in JSON, and looks for Codex

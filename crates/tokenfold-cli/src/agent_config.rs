@@ -16,19 +16,30 @@ use self::jsonc::Config;
 const MANAGED: &[u8] = br#"{"command":"tokenfold","args":["mcp","serve"],"env":{}}"#;
 const MAX_FILE: u64 = 4 * 1024 * 1024;
 
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Companion {
+    Serena,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Integration {
-    Mcp,
+    Mcp(Option<Companion>),
     ClaudeOutputHook,
     OpenCodeRoute,
-    Codex { mcp: bool, route: bool, hook: bool },
+    Codex {
+        mcp: bool,
+        route: bool,
+        hook: bool,
+        companion: Option<Companion>,
+    },
 }
 
 impl Integration {
     pub(super) fn path(self, project: &Path) -> PathBuf {
         match self {
             Self::Codex { .. } => project.join(".codex").join("config.toml"),
-            Self::Mcp => project.join(".mcp.json"),
+            Self::Mcp(_) => project.join(".mcp.json"),
             Self::OpenCodeRoute => project.join(".opencode").join("tokenfold.json"),
             Self::ClaudeOutputHook => project.join(".claude").join("settings.local.json"),
         }
@@ -38,7 +49,18 @@ impl Integration {
         mcp: false,
         route: false,
         hook: false,
+        companion: None,
     };
+
+    fn companion(self) -> Option<Companion> {
+        match self {
+            Self::Mcp(value)
+            | Self::Codex {
+                companion: value, ..
+            } => value,
+            _ => None,
+        }
+    }
 
     fn installed(self, path: &Path, bytes: &[u8], expected: &str) -> bool {
         hex_sha256(bytes) == expected
@@ -46,13 +68,26 @@ impl Integration {
     }
 
     fn whole_file(self) -> bool {
-        self != Self::Mcp
+        !matches!(self, Self::Mcp(_))
     }
 
     fn settings(self, current: Option<&[u8]>) -> Result<Vec<u8>, TokenFoldError> {
         let executable = std::env::current_exe()?;
-        let bytes = if let Self::Codex { mcp, route, hook } = self {
-            codex::insert(current.unwrap_or_default(), &executable, mcp, route, hook)?
+        let bytes = if let Self::Codex {
+            mcp,
+            route,
+            hook,
+            companion,
+        } = self
+        {
+            codex::insert(
+                current.unwrap_or_default(),
+                &executable,
+                mcp,
+                route,
+                hook,
+                companion.is_some(),
+            )?
         } else if self == Self::ClaudeOutputHook {
             let command = executable
                 .to_str()
@@ -100,6 +135,8 @@ struct Manifest {
     version: u8,
     original: Original,
     installed: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    companion_mcp: Option<Companion>,
 }
 
 struct State {
@@ -228,7 +265,7 @@ pub(super) fn doctor_status() -> serde_json::Value {
         }
         result
     };
-    let mut result = inspect(Integration::Mcp);
+    let mut result = inspect(Integration::Mcp(None));
     result["output_hook"] = inspect(Integration::ClaudeOutputHook);
     result
 }
@@ -240,13 +277,13 @@ fn installation_status(
     configured: &mut bool,
 ) -> Result<&'static str, TokenFoldError> {
     // MCP ownership is entry-scoped; unrelated project edits survive uninstall.
-    let exact = if integration.whole_file() {
-        false
+    let (exact, serena) = if integration.whole_file() {
+        (false, false)
     } else {
         let bytes = read(path)?;
         let doc = Config::parse(bytes.as_deref().unwrap_or(b"{}"))?;
         *configured = doc.entry.is_some();
-        doc.exact_entry()
+        (doc.exact_entry(), doc.exact_serena())
     };
     state.check_directory(true)?;
     let Some(manifest) = state.read_manifest()? else {
@@ -261,7 +298,7 @@ fn installation_status(
         check_settings_paths(path, &state.stage)?;
         read(path)?.is_some_and(|bytes| integration.installed(path, &bytes, &manifest.installed))
     } else {
-        exact
+        exact && (manifest.companion_mcp.is_none() || serena)
     };
     Ok(
         if intact && manifest.original.matches(read(&state.backup)?.as_deref()) {
@@ -317,6 +354,13 @@ pub(super) fn install(
     project::check_hook(integration, &state)?;
     let current = read(path)?;
     let journal = state.read_manifest()?;
+    if let Some(manifest) = &journal
+        && manifest.companion_mcp != integration.companion()
+    {
+        return Err(config_error(
+            "MCP companion selection changed; uninit before reinstalling",
+        ));
+    }
     let candidate = if integration.whole_file() {
         if let Some(manifest) = journal.as_ref() {
             if current
@@ -349,7 +393,11 @@ pub(super) fn install(
         }
         Some(integration.settings(current.as_deref())?)
     } else {
-        candidate(current.as_deref())?
+        candidate(
+            current.as_deref(),
+            integration.companion(),
+            journal.is_some(),
+        )?
     };
     let Some(installed) = candidate else {
         if let Some(manifest) = journal
@@ -412,6 +460,7 @@ fn install_locked(
                     Original::Present(hex_sha256(bytes))
                 }),
                 installed: installed_hash,
+                companion_mcp: integration.companion(),
             })
         }
     };
@@ -550,7 +599,7 @@ fn uninstall_locked(
         }
     } else {
         let doc = Config::parse(bytes)?;
-        if doc.entry.is_none() {
+        if manifest.companion_mcp.is_none() && doc.entry.is_none() {
             state.finish()?;
             return Ok(false);
         }
@@ -562,7 +611,11 @@ fn uninstall_locked(
                 "original MCP backup is missing; not changing the file",
             ));
         }
-        let updated = doc.removed().expect("an unchanged owned entry exists");
+        let updated = if manifest.companion_mcp.is_some() {
+            doc.removed_with_serena()?
+        } else {
+            doc.removed().expect("an unchanged owned entry exists")
+        };
         Config::parse(&updated)?;
         publish(path, &state.stage, Some(bytes), &updated, None)?;
     }
@@ -570,8 +623,20 @@ fn uninstall_locked(
     Ok(true)
 }
 
-fn candidate(current: Option<&[u8]>) -> Result<Option<Vec<u8>>, TokenFoldError> {
+fn candidate(
+    current: Option<&[u8]>,
+    companion: Option<Companion>,
+    owned: bool,
+) -> Result<Option<Vec<u8>>, TokenFoldError> {
     let config = Config::parse(current.unwrap_or(b"{}"))?;
+    if companion.is_some() && (config.entry.is_some() || config.serena.is_some()) {
+        if owned && config.exact_entry() && config.exact_serena() {
+            return Ok(None);
+        }
+        return Err(config_error(
+            "existing tokenfold or serena MCP entry; not replacing it",
+        ));
+    }
     if config.entry.is_some() {
         if config.exact_entry() {
             return Ok(None);
@@ -580,7 +645,7 @@ fn candidate(current: Option<&[u8]>) -> Result<Option<Vec<u8>>, TokenFoldError> 
             "an existing MCP tokenfold entry is not the installed value; not replacing it",
         ));
     }
-    let installed = config.installed();
+    let installed = config.installed(companion.is_some());
     if installed.len() as u64 > MAX_FILE {
         return Err(config_error(
             "installed MCP config would exceed the size limit",
@@ -756,16 +821,17 @@ mod tests {
             backup: project.join("original"),
             stage: project.join("stage"),
         };
-        let path = Integration::Mcp.path(&project);
+        let path = Integration::Mcp(None).path(&project);
         let inspect = || {
             let mut configured = false;
             let status =
-                installation_status(&path, Integration::Mcp, &state, &mut configured).unwrap();
+                installation_status(&path, Integration::Mcp(None), &state, &mut configured)
+                    .unwrap();
             (status, configured)
         };
         assert_eq!(inspect(), ("absent", false));
         assert_eq!(fs::read_dir(&project).unwrap().count(), 0);
-        let installed = candidate(None).unwrap().unwrap();
+        let installed = candidate(None, None, false).unwrap().unwrap();
         fs::write(&path, &installed).unwrap();
         assert_eq!(inspect(), ("unmanaged", true));
         let record = |bytes: &[u8]| {
@@ -775,6 +841,7 @@ mod tests {
                     version: 1,
                     original: Original::Absent,
                     installed: hex_sha256(bytes),
+                    companion_mcp: None,
                 })
                 .unwrap(),
             )

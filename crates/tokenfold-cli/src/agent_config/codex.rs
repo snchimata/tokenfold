@@ -14,7 +14,9 @@ pub(super) fn insert(
     mcp: bool,
     route: bool,
     hook: bool,
+    serena: bool,
 ) -> Result<Vec<u8>, TokenFoldError> {
+    let mcp = mcp || serena;
     let conflict = || config_error("invalid or conflicting Codex settings; no settings changed");
     let original = std::str::from_utf8(current).map_err(|_| conflict())?;
     if !(mcp || route || hook) || original.contains(BEGIN) || original.contains(END) {
@@ -77,6 +79,17 @@ pub(super) fn insert(
                 "mcp_servers",
                 "tokenfold",
                 json!({"command":command, "args":["mcp", "serve"]}),
+            )?;
+        }
+        if serena {
+            set(
+                "mcp_servers",
+                "serena",
+                json!({
+                    "command":"serena",
+                    "args":["start-mcp-server", "--context", "codex", "--project-from-cwd"],
+                    "startup_timeout_sec":15
+                }),
             )?;
         }
         if hook {
@@ -153,7 +166,7 @@ mod tests {
             .unwrap()
             .with_file_name("tokenfold 'quoted'");
         let old = b"# user\r\n[mcp_servers.other]\r\ncommand='untouched'";
-        let result = insert(old, &path, true, true, false).unwrap();
+        let result = insert(old, &path, true, true, false, false).unwrap();
         assert!(result.ends_with(old));
         let text = std::str::from_utf8(&result).unwrap();
         assert!(text.starts_with(BEGIN));
@@ -167,7 +180,40 @@ mod tests {
             doc["openai_base_url"].as_str(),
             Some("http://127.0.0.1:8787/v1")
         );
-        assert!(insert(&result, &path, true, false, false).is_err());
+        assert!(insert(&result, &path, true, false, false, false).is_err());
+    }
+
+    #[test]
+    fn companion_is_opt_in_and_never_replaces_a_foreign_serena() {
+        let path = std::env::current_exe().unwrap();
+        let old = b"# custom\n[mcp_servers.other]\ncommand='unchanged'";
+        let installed = insert(old, &path, false, false, false, true).unwrap();
+        assert!(installed.ends_with(old));
+        let doc = std::str::from_utf8(&installed)
+            .unwrap()
+            .parse::<Table>()
+            .unwrap();
+        assert_eq!(
+            doc["mcp_servers"]["tokenfold"]["command"].as_str(),
+            path.to_str()
+        );
+        let serena = &doc["mcp_servers"]["serena"];
+        assert_eq!(serena["command"].as_str(), Some("serena"));
+        assert_eq!(
+            serena["args"],
+            Value::try_from([
+                "start-mcp-server",
+                "--context",
+                "codex",
+                "--project-from-cwd"
+            ])
+            .unwrap()
+        );
+
+        let foreign = b"[mcp_servers.'serena']\ncommand='private'";
+        assert!(insert(foreign, &path, true, false, false, true).is_err());
+        let plain = insert(foreign, &path, true, false, false, false).unwrap();
+        assert!(plain.ends_with(foreign));
     }
 
     #[test]
@@ -184,17 +230,17 @@ mod tests {
             "[model_providers.openai]",
             "[broken",
         ] {
-            let err = insert(old.as_bytes(), &path, true, true, false).unwrap_err();
+            let err = insert(old.as_bytes(), &path, true, true, false, false).unwrap_err();
             assert!(!err.to_string().contains("private"));
         }
-        assert!(insert(b"", Path::new("relative"), true, false, false).is_err());
+        assert!(insert(b"", Path::new("relative"), true, false, false, false).is_err());
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn hook_uses_only_the_installed_service_and_quotes_both_paths() {
         let path = Path::new("/a'b/cli");
-        let bytes = insert(b"", path, false, false, true).unwrap();
+        let bytes = insert(b"", path, false, false, true, false).unwrap();
         let doc = std::str::from_utf8(&bytes)
             .unwrap()
             .parse::<Table>()
@@ -206,6 +252,6 @@ mod tests {
             command,
             r#"'/a'\''b/cli' service ensure --quiet --installed-only --proxy '/a'\''b/tokenfold-proxy' --config "$HOME/.config/tokenfold/tokenfold.toml" </dev/null"#
         );
-        assert!(insert(b"hooks.SessionStart=[]", path, false, false, true).is_err());
+        assert!(insert(b"hooks.SessionStart=[]", path, false, false, true, false).is_err());
     }
 }

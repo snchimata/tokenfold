@@ -112,6 +112,9 @@ struct InstallOptions {
     /// Register Tokenfold's local stdio MCP server.
     #[arg(long, conflicts_with = "output_hook")]
     mcp: bool,
+    /// Also register an installed local companion server alongside Tokenfold MCP.
+    #[arg(long, value_enum, conflicts_with = "output_hook")]
+    companion_mcp: Option<agent_config::Companion>,
     /// Route Codex's built-in OpenAI provider through the local proxy on port 8787.
     #[arg(long)]
     route: bool,
@@ -262,8 +265,8 @@ enum Command {
     Init {
         #[command(flatten)]
         options: InstallOptions,
-        #[arg(long)]
-        agent: String,
+        #[arg(long, required_unless_present = "companion_mcp")]
+        agent: Option<String>,
         #[arg(long)]
         dry_run: bool,
         /// Install the project-local Claude Code Bash output hook instead of MCP.
@@ -697,7 +700,13 @@ fn main() {
             agent,
             dry_run,
             output_hook,
-        } => cmd_init(&global, agent, dry_run, output_hook, options),
+        } => cmd_init(
+            &global,
+            agent.unwrap_or_else(|| "claude-code".into()),
+            dry_run,
+            output_hook,
+            options,
+        ),
         Command::Uninit {
             global_config,
             agent,
@@ -2346,6 +2355,7 @@ fn cmd_init(
     let InstallOptions {
         global_config,
         mcp,
+        companion_mcp,
         route,
         hook,
     } = options;
@@ -2357,7 +2367,7 @@ fn cmd_init(
                     "Codex ignores project provider overrides; use launch codex or explicitly select --global --route".into()
                 ));
             }
-            let mcp = mcp || !(route || hook);
+            let mcp = mcp || companion_mcp.is_some() || !(route || hook);
             if mcp {
                 change.push("+ mcp_servers.tokenfold");
             }
@@ -2367,7 +2377,15 @@ fn cmd_init(
             if hook {
                 change.push("+ hooks.SessionStart");
             }
-            Integration::Codex { mcp, route, hook }
+            if companion_mcp.is_some() {
+                change.push("+ mcp_servers.serena");
+            }
+            Integration::Codex {
+                mcp,
+                route,
+                hook,
+                companion: companion_mcp,
+            }
         }
         "claude" | "claude-code" if !(global_config || route || hook) => {
             if output_hook {
@@ -2375,7 +2393,10 @@ fn cmd_init(
                 Integration::ClaudeOutputHook
             } else {
                 change.push("+ mcpServers.tokenfold");
-                Integration::Mcp
+                if companion_mcp.is_some() {
+                    change.push("+ mcpServers.serena");
+                }
+                Integration::Mcp(companion_mcp)
             }
         }
         "codex" | "claude" | "claude-code" => {
@@ -2437,7 +2458,7 @@ fn cmd_uninit(
     } else if output_hook {
         hook
     } else {
-        Integration::Mcp
+        Integration::Mcp(None)
     };
     let path = if global_config {
         agent_config::codex_global()?

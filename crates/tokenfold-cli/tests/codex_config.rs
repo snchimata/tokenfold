@@ -95,6 +95,50 @@ fn codex_preview_default_install_and_option_change() {
 }
 
 #[test]
+fn codex_serena_companion_preserves_existing_servers_and_refuses_drift() {
+    let project = Project::new("serena");
+    let path = project.local();
+    let options = ["--companion-mcp", "serena"];
+    project.run("init", &["--companion-mcp", "serena", "--dry-run"], true);
+    assert!(!path.exists() && !project.0.join("data").exists());
+
+    fs::create_dir(path.parent().unwrap()).unwrap();
+    let foreign = "[mcp_servers.serena]\ncommand='private-fixture'";
+    fs::write(&path, foreign).unwrap();
+    project.run("init", &options, false);
+    assert_eq!(fs::read_to_string(&path).unwrap(), foreign);
+
+    let original = "# user\r\n[mcp_servers.other]\r\ncommand='keep'";
+    fs::write(&path, original).unwrap();
+    project.run("init", &options, true);
+    let installed = fs::read_to_string(&path).unwrap();
+    let doc: toml::Value = toml::from_str(&installed).unwrap();
+    let servers = &doc["mcp_servers"];
+    assert_eq!(servers["other"]["command"].as_str(), Some("keep"));
+    assert!(servers["tokenfold"].is_table());
+    assert_eq!(servers["serena"]["command"].as_str(), Some("serena"));
+    assert_eq!(
+        servers["serena"]["args"],
+        toml::Value::try_from([
+            "start-mcp-server",
+            "--context",
+            "codex",
+            "--project-from-cwd"
+        ])
+        .unwrap()
+    );
+    project.run("init", &options, true);
+    assert_eq!(fs::read_to_string(&path).unwrap(), installed);
+    let edited = installed.replace("start-mcp-server", "edited");
+    fs::write(&path, &edited).unwrap();
+    project.run("uninit", &[], false);
+    assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+    fs::write(&path, installed).unwrap();
+    project.run("uninit", &[], true);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
 fn codex_global_install_is_scoped_and_restores_original_after_drift_recovery() {
     let project = Project::new("global");
     let global = project.0.join("codex home/config.toml");
