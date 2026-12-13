@@ -112,6 +112,14 @@ jobs:
           export TOKENFOLD_TEST_PARITY_PYTHON="$TOKENFOLD_TEST_PYTHON"
           export TOKENFOLD_TEST_BINARY="${{ github.workspace }}/target/release/tokenfold${{ runner.os == 'Windows' && '.exe' || '' }}"
           cd packages/tokenfold
+          if [[ "${{ matrix.platform.target }}" == x86_64-unknown-linux-gnu && "${{ matrix.runtime.python }}" == 3.11 ]]; then
+            # Fetch only pinned fixtures. The packed test verifies integrity and runs offline.
+            export TOKENFOLD_TEST_OPENAI_TARBALL="$RUNNER_TEMP/openai-7.74.0.tgz"
+            curl --fail --silent --show-error --retry 3 --max-time 60 \
+              https://registry.npmjs.org/openai/-/openai-7.74.0.tgz -o "$TOKENFOLD_TEST_OPENAI_TARBALL"
+            (cd test/fixtures/official-anthropic && npm ci --ignore-scripts --no-audit --no-fund --omit=optional)
+            export TOKENFOLD_TEST_ANTHROPIC=1
+          fi
           npm test
       - name: Pack exact platform addon with license and checksum
         if: matrix.runtime.node == 24
