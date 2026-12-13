@@ -67,6 +67,23 @@ class StagePython(unittest.TestCase):
                 self.fixture("0.7.0" + py)
                 self.stage("0.7.0" + tag, valid=True)
 
+    def test_rejects_bytecode_before_staging(self):
+        self.fixture()
+        wheel = next((self.source / "python-x86_64-pc-windows-msvc").iterdir())
+        with zipfile.ZipFile(wheel, "a") as archive:
+            archive.writestr("tokenfold/__pycache__/types.cpython-312.pyc", b"cache")
+        self.stage()
+
+        self.fixture()
+        source = next((self.source / "python-sdist").iterdir())
+        with tarfile.open(source, "w:gz") as archive:
+            raw = b"Name: tokenfold\nVersion: 0.7.0b1\n"
+            info = tarfile.TarInfo("tokenfold-0.7.0b1/PKG-INFO")
+            info.size = len(raw)
+            archive.addfile(info, io.BytesIO(raw))
+            archive.addfile(tarfile.TarInfo("tokenfold-0.7.0b1/types.pyo"))
+        self.stage()
+
     def test_bad_versions_and_cross_target_names(self):
         self.fixture()
         for version in ("0.7.0", "0.7.0-beta.01", "0.7.0b1", "../0.7.0-beta.1"):

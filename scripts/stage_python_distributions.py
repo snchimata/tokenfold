@@ -26,11 +26,19 @@ def wheel_tags():
         yield f"{arch}-unknown-linux-gnu", rf"(?:{modern}(?:\.{legacy})?|{legacy}(?:\.{modern})?)"
 
 
+def reject_bytecode(name):
+    # Compiled code can carry local paths and stale source across Python versions.
+    if "__pycache__" in name.replace("\\", "/").split("/") or name.lower().endswith((".pyc", ".pyo")):
+        raise ValueError("Python bytecode in distribution")
+
+
 def verify_identity(path, project, version):
-    # Inspect only the root package metadata; never extract or execute package contents.
+    # Inspect member names and root metadata without extracting or executing the package.
     stem = f"{project.replace('-', '_')}-{version}"
     if path.suffix == ".whl":
         with zipfile.ZipFile(path) as archive:
+            for name in archive.namelist():
+                reject_bytecode(name)
             expected = f"{stem}.dist-info/METADATA"
             entries = [item for item in archive.infolist() if item.filename.endswith(".dist-info/METADATA")]
             if len(entries) != 1 or entries[0].filename != expected or entries[0].file_size > 1_048_576:
@@ -40,6 +48,7 @@ def verify_identity(path, project, version):
         with tarfile.open(path, "r|gz") as archive:
             raw = None
             for item in archive:
+                reject_bytecode(item.name)
                 if item.name == f"{stem}/PKG-INFO":
                     if raw is not None or not item.isfile() or item.size > 1_048_576:
                         raise ValueError(f"invalid source metadata in {path.name}")

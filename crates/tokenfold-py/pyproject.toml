@@ -40,6 +40,7 @@ select = ["tokenfold-select-runtime>=0.6.0,<0.7.0"]
 # the private "tokenfold._native" Python import name regardless.
 module-name = "tokenfold._native"
 python-source = "python"
+exclude = ["**/__pycache__/**", "**/*.pyc", "**/*.pyo"]
 # abi3-py311 is enabled on the pyo3 dependency itself (see ../Cargo.toml); this feature just
 # turns on pyo3's "extension-module" (never active for plain `cargo build`/`cargo test
 # --workspace` -- see that Cargo.toml's comment).
