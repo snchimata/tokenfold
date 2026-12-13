@@ -9,6 +9,7 @@
 - [Security and data handling](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/security-model.md)
 - [Configuration and MCP clients](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/configuration.md)
 - [Migrating from the 0.6 SDK to 0.7](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/sdk-migration.md)
+- [Choose an integration](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/integrations.md)
 - [Prompt layout for agents that wake repeatedly](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/cache-layout.md)
 - [Lossless request preparation in ASGI](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/asgi.md)
 - [Run Tokenfold in front of LiteLLM](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/integrations/litellm.md)

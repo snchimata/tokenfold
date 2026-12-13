@@ -26,6 +26,12 @@ Keep credentials in your service manager's private secret mechanism, not
 versioned configuration, flags, or health URLs. Keep loopback unless you have
 a separately secured network boundary: a proxy token does not encrypt HTTP.
 
+Ordinary forwarding trusts loopback peers even when a token is configured.
+On a multi-user host, isolate the service and clients or use a
+[private Unix socket](configuration.md#unix-socket-proxy). If a gateway
+connects over loopback, authenticate callers there and expose only the
+forwarding routes they need, not the local control endpoints.
+
 ```sh
 tokenfold-proxy --config /etc/tokenfold/tokenfold.toml
 # Check from the same host with the service's bind/config settings.
@@ -46,11 +52,26 @@ volume. Treat container operator access as privileged; do not share resolved
 environment output. The manual container rehearsal does not publish an image
 or prove that a 0.7 registry image or attestation exists.
 
+Follow the [container guide](container.md) for launch and health checks.
+Clients reaching the proxy from a non-loopback peer must send the proxy
+secret as `X-TokenFold-Proxy-Token`; reserve `Authorization` for the provider.
+Publishing a port on host loopback does not guarantee the container sees
+a loopback peer.
+
 ## Daily operation
 
 Check readiness before routing clients. Keep [metrics](observability.md) local.
-For offline team reporting, [merge gain snapshots](gain.md) with equal windows
-from independent ledgers; these counts are not provider billing. Before an
-upgrade, back up state required by your recovery policy. `tokenfold retrieve gc`
+For offline reporting, [export gain snapshots](gain.md#roll-up-savings-across-local-ledgers)
+from independent ledgers with the same scope and duration. Protect the
+snapshots as request metadata. For two project exports covering 30 days, run
+this in a private directory on the rollup host:
+
+```sh
+tokenfold gain --merge host-a.json host-b.json --scope project --since 30d --json
+```
+
+The report omits individual rows and cannot be merged again. These are
+local counts, not provider billing. Before an upgrade, back up state
+required by your recovery policy. `tokenfold retrieve gc`
 respects leases; a confirmed ledger reset clears savings history, not recovery
 data.

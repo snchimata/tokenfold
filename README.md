@@ -119,6 +119,7 @@ diagnostics, not representative quality or Select qualification.
 
 Python is the primary SDK onboarding path. TypeScript is supported alongside it;
 CLI, MCP, proxy, and Rust are alternative entry points, not Python prerequisites.
+[Choose an integration and preserve prompt prefixes](docs/integrations.md).
 
 <a id="installation"></a>
 

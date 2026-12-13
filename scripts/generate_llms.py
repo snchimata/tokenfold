@@ -13,6 +13,7 @@ GUIDES = (
     "security-model.md",
     "configuration.md",
     "sdk-migration.md",
+    "integrations.md",
     "cache-layout.md",
     "asgi.md",
     "integrations/litellm.md",

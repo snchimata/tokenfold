@@ -9,12 +9,22 @@
   guarantee lower billed cost or faster responses. Prompt cache reads and
   writes, output tokens, retries, and extra tool turns can change the result.
   Keep estimated token counts separate from provider-reported usage.
-- **Large input can still cost time and memory.** Reading, parsing, recounting,
-  and exact verification scale with input. Size thresholds and compression
-  deadlines can skip optional work; a compression deadline is not a deadline
-  for reading the request or forwarding it upstream. Measure the sizes and
-  latency percentiles your workload needs instead of treating a small fixture
-  as a bound for a multi-megabyte payload.
+- **Large JSON can add latency even when the result is smaller.** Parsing,
+  serializing, recounting tokens and verifying recovery can require multiple
+  passes over a multi-megabyte document. A compression deadline can skip
+  optional work, but does not bound reading, mandatory checks or upstream
+  time. Compare median and p95 latency with and without compression on the
+  same payload sizes; keep cold runs separate from repeated requests.
+- **A local spend budget is not a billing ceiling.** It resets on restart
+  and does not coordinate replicas. Output usage arrives after admission,
+  so even a single response can exceed the balance. Use provider-side limits
+  for a hard cap. See [pricing and incomplete usage](configuration.md#process-local-spend-budget).
+- **An exact response cache hit is not a fresh sample.** The optional
+  [local cache](configuration.md#exact-response-cache) replays the original
+  answer and usage without contacting the provider. It cannot detect upstream
+  credential revocation on a hit. Leave it off where each request needs
+  fresh authorization. The 60-second reuse limit is not a deletion deadline:
+  expired entries are removed on subsequent lookups.
 - **Select is not required for ordinary compression.** Its approved runtime
   and model artifacts are separate deployment inputs. Missing or unapproved
   Select setup does not become permission to download or to skip protected

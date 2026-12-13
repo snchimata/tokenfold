@@ -97,12 +97,22 @@ Source: https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/limitati
   guarantee lower billed cost or faster responses. Prompt cache reads and
   writes, output tokens, retries, and extra tool turns can change the result.
   Keep estimated token counts separate from provider-reported usage.
-- **Large input can still cost time and memory.** Reading, parsing, recounting,
-  and exact verification scale with input. Size thresholds and compression
-  deadlines can skip optional work; a compression deadline is not a deadline
-  for reading the request or forwarding it upstream. Measure the sizes and
-  latency percentiles your workload needs instead of treating a small fixture
-  as a bound for a multi-megabyte payload.
+- **Large JSON can add latency even when the result is smaller.** Parsing,
+  serializing, recounting tokens and verifying recovery can require multiple
+  passes over a multi-megabyte document. A compression deadline can skip
+  optional work, but does not bound reading, mandatory checks or upstream
+  time. Compare median and p95 latency with and without compression on the
+  same payload sizes; keep cold runs separate from repeated requests.
+- **A local spend budget is not a billing ceiling.** It resets on restart
+  and does not coordinate replicas. Output usage arrives after admission,
+  so even a single response can exceed the balance. Use provider-side limits
+  for a hard cap. See [pricing and incomplete usage](configuration.md#process-local-spend-budget).
+- **An exact response cache hit is not a fresh sample.** The optional
+  [local cache](configuration.md#exact-response-cache) replays the original
+  answer and usage without contacting the provider. It cannot detect upstream
+  credential revocation on a hit. Leave it off where each request needs
+  fresh authorization. The 60-second reuse limit is not a deletion deadline:
+  expired entries are removed on subsequent lookups.
 - **Select is not required for ordinary compression.** Its approved runtime
   and model artifacts are separate deployment inputs. Missing or unapproved
   Select setup does not become permission to download or to skip protected
@@ -2873,6 +2883,48 @@ in Node. It offers detection, local token counting, and a versioned report reade
 The npm CLI remains independent of the native addon. A missing or incompatible
 addon fails imports rather than falling back to the CLI.
 
+Source: https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/integrations.md
+
+# Choose an integration
+
+Choose one place to rewrite each piece of input. For example, if an agent
+already compresses a tool result before adding it to history, do not run a
+second rewrite over that history and add the two savings estimates together.
+
+| What you control | Start here | What crosses the boundary |
+| --- | --- | --- |
+| Application code that builds a request | [Python or Node SDK](sdk-migration.md) | Prepare locally, inspect the decision and send the selected output with your own client. |
+| Files, stdin or build logs | [CLI](../README.md#interfaces) | Give the next command only the output you chose. No proxy is needed. |
+| Agent tools but not the model client | [MCP over stdio](../README.md#coding-agents-and-mcp-integration) | The agent must call the tool. Registration alone does not intercept provider traffic. |
+| A Python service receiving requests | [ASGI middleware](asgi.md) | Prepare eligible request bodies inside the app. The middleware does not forward to a provider. |
+| A client with a configurable provider base URL | [Forwarding proxy](configuration.md#provider-observation-routes) | The proxy forwards to a trusted upstream. Use [observe mode](configuration.md#observe-mode) first only if that upstream may receive the original **unredacted** body. |
+| A client that can call a local HTTP service before sending | [Local compression sessions](configuration.md#local-compression-sessions) | Call `/v1/compress` locally and send the result yourself. This endpoint does not complete the model request. |
+
+For a shared host, review [deployment and access controls](deployment.md)
+before changing the bind address. For a framework-specific callback, check the
+[LiteLLM guide](integrations/litellm.md) rather than combining it with another
+rewrite by default.
+
+## Preserve a reusable prompt prefix
+
+1. Keep instructions, tool definitions and prior turns in the same order and
+   representation. Append changing data at the end. Replay what you **sent**,
+   not a freshly compressed copy of the original history.
+2. On supported forwarding routes, prefer the default `--cache-mode stable`.
+   It can pin policy for a recognized session. Token mode applies the current
+   policy instead. Never share a session ID between unrelated conversations.
+3. If you know the boundary, [freeze the leading entries](configuration.md#freeze-the-provider-prefix).
+   For example, with two replayed messages and a new third message, use
+   `frozen_prefix_messages = 2` under `[policy]`. This excludes those entries
+   from optional rewrites, not mandatory masking. A parallel result batch
+   crossing the boundary stays inline as a unit.
+
+A provider prompt-cache hit still generates a new answer. The optional
+[local response cache](configuration.md#exact-response-cache) instead returns
+a previous answer. Leave it off when comparing provider behavior. Check
+reported cache reads and writes separately from local token estimates;
+[stable layout](cache-layout.md) guarantees neither a hit nor a lower bill.
+
 Source: https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/cache-layout.md
 
 # Prompt layout for agents that wake repeatedly
@@ -3480,6 +3532,12 @@ Keep credentials in your service manager's private secret mechanism, not
 versioned configuration, flags, or health URLs. Keep loopback unless you have
 a separately secured network boundary: a proxy token does not encrypt HTTP.
 
+Ordinary forwarding trusts loopback peers even when a token is configured.
+On a multi-user host, isolate the service and clients or use a
+[private Unix socket](configuration.md#unix-socket-proxy). If a gateway
+connects over loopback, authenticate callers there and expose only the
+forwarding routes they need, not the local control endpoints.
+
 ```sh
 tokenfold-proxy --config /etc/tokenfold/tokenfold.toml
 # Check from the same host with the service's bind/config settings.
@@ -3500,12 +3558,27 @@ volume. Treat container operator access as privileged; do not share resolved
 environment output. The manual container rehearsal does not publish an image
 or prove that a 0.7 registry image or attestation exists.
 
+Follow the [container guide](container.md) for launch and health checks.
+Clients reaching the proxy from a non-loopback peer must send the proxy
+secret as `X-TokenFold-Proxy-Token`; reserve `Authorization` for the provider.
+Publishing a port on host loopback does not guarantee the container sees
+a loopback peer.
+
 ## Daily operation
 
 Check readiness before routing clients. Keep [metrics](observability.md) local.
-For offline team reporting, [merge gain snapshots](gain.md) with equal windows
-from independent ledgers; these counts are not provider billing. Before an
-upgrade, back up state required by your recovery policy. `tokenfold retrieve gc`
+For offline reporting, [export gain snapshots](gain.md#roll-up-savings-across-local-ledgers)
+from independent ledgers with the same scope and duration. Protect the
+snapshots as request metadata. For two project exports covering 30 days, run
+this in a private directory on the rollup host:
+
+```sh
+tokenfold gain --merge host-a.json host-b.json --scope project --since 30d --json
+```
+
+The report omits individual rows and cannot be merged again. These are
+local counts, not provider billing. Before an upgrade, back up state
+required by your recovery policy. `tokenfold retrieve gc`
 respects leases; a confirmed ledger reset clears savings history, not recovery
 data.
 
@@ -3922,6 +3995,9 @@ sensitive content before sharing it.
 | CLI cannot find a verified local proxy | Run `tokenfold --json doctor` to check the discovered run records and config. Probe an already running TCP proxy with `tokenfold-proxy --healthcheck --bind 127.0.0.1:8787`, replacing the port with its real bound port. The probe does not start a proxy or contact a provider. Stateless and Unix-socket proxies are not returned by TCP discovery. |
 | The proxy returns 401, 403, or 421 | Check the proxy token header, control-route Origin or Fetch Metadata, and the Host allowlist. Do not fix token errors by moving a proxy token to provider `Authorization` or disabling authentication. |
 | A request receives 413 or compression is skipped on a large body | The body ceiling and the compression admission threshold are separate. Check the actual body size, report reason and trusted [size settings](configuration.md#compression-size-thresholds); do not enlarge both limits blindly. |
+| HTTP 429 with `local proxy rate limit exceeded` | The request or token window is full. Honor `Retry-After` and check [local rate limits](configuration.md#local-proxy-rate-limits) before changing provider quotas. |
+| HTTP 429 with `local spend budget unavailable or exceeded` | Check `spend_budget.status` on loopback `/stats`. For `unavailable`, check for an active stream. For `unpriced` or `exhausted`, review terminal usage and wait for the next window. Even with `available`, verify the route, model pricing and estimated input cost against the [budget rules](configuration.md#process-local-spend-budget). |
+| Two answers have the same ID and usage | Check for `X-TokenFold-Response-Cache: hit`. That response reused a previous answer; do not count its usage twice. Disable the [exact response cache](configuration.md#exact-response-cache) if you need independent samples. |
 | A separate client reports a provider TLS or routing error | Verify the trusted upstream URI, CA bundle, and ambient HTTP proxy settings. A passing local health check does not test provider connectivity or TLS trust. |
 | A retrieval or handoff key cannot be found | Check the configured namespace, store, age and retention. A marker or key is not permission to retrieve an original from another namespace. Return to the original source if the entry is expired or gone. |
 | Node cannot load its native addon or pip cannot find a wheel | Check runtime floor, architecture, OS, GNU versus musl on Linux, and matching package versions in the [platform matrix](platform-support.md). The native Node API does not silently fall back to the CLI. |
