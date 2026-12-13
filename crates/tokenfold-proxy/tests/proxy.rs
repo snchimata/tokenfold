@@ -10047,8 +10047,8 @@ fn a_refused_request_with_a_body_returns_the_refusal_instead_of_resetting() {
         // The parser can reject before the application sees headers.
         if !body.is_empty() {
             assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-                serde_json::json!({"error":"conflicting Content-Length and Transfer-Encoding headers"})
+                body,
+                serde_json::to_vec(&serde_json::json!({"error":"conflicting Content-Length and Transfer-Encoding headers"})).unwrap()
             );
         }
     }
@@ -10620,8 +10620,9 @@ fn retrieval_refusal_delivers_the_full_body_after_client_half_close() {
     client.shutdown(std::net::Shutdown::Write).unwrap();
     let body = complete_refusal(client, 403, "half-close denial");
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-        serde_json::json!({"status":"unauthorized","source":"proxy_store"})
+        body,
+        serde_json::to_vec(&serde_json::json!({"status":"unauthorized","source":"proxy_store"}))
+            .unwrap()
     );
 }
 
@@ -10696,10 +10697,7 @@ fn retrieval_errors_deliver_full_bodies_on_raw_connection_close() {
         )
         .unwrap();
         let body = complete_refusal(client, code, &format!("retrieval {code}"));
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-            expected
-        );
+        assert_eq!(body, serde_json::to_vec(&expected).unwrap());
     }
     std::fs::remove_dir_all(&store_dir).ok();
 }

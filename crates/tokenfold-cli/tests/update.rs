@@ -24,6 +24,10 @@ impl Scratch {
             .env("TOKENFOLD_DATA_DIR", self.0.join("data"))
             .env("TOKENFOLD_CONFIG_DIR", self.0.join("config"))
             .arg("update");
+        // Avoid default.profraw in the checkout while retaining child coverage.
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            command.env("LLVM_PROFILE_FILE", profile);
+        }
         command
     }
 }
