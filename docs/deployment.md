@@ -26,6 +26,13 @@ Keep credentials in your service manager's private secret mechanism, not
 versioned configuration, flags, or health URLs. Keep loopback unless you have
 a separately secured network boundary: a proxy token does not encrypt HTTP.
 
+For non-loopback access, require an authenticated TLS gateway and isolate
+the proxy so clients cannot bypass the gateway. A shared proxy token checks
+access, not individual identities or tenant permissions. If you set
+`--allow-unauthenticated-bind` without a proxy token, forwarding and retrieval
+have **no built-in client authentication**. Keep `/v1/retrieve`,
+`/v1/retrieve/{hash}` and `/v1/retrieve/stats` private: a hash is not a credential.
+
 Ordinary forwarding trusts loopback peers even when a token is configured.
 On a multi-user host, isolate the service and clients or use a
 [private Unix socket](configuration.md#unix-socket-proxy). If a gateway

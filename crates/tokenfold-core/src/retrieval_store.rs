@@ -2870,14 +2870,16 @@ mod tests {
         assert_eq!(cancelled.expired_removed, 0);
         let original = root.join("mine").join(format!("{}.bin", entry.hash));
         assert!(original.is_file());
-        assert_eq!(
-            store
-                .try_gc(None, || false)
-                .unwrap()
-                .unwrap()
-                .expired_removed,
-            1
-        );
+        // A concurrent fork can also retain the cancelled sweep's lock until exec.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let sweep = loop {
+            if let Some(outcome) = store.try_gc(None, || false).unwrap() {
+                break outcome;
+            }
+            assert!(std::time::Instant::now() < deadline, "store remained busy");
+            std::thread::yield_now();
+        };
+        assert_eq!(sweep.expired_removed, 1);
         assert!(!original.exists());
         std::fs::remove_dir_all(root).unwrap();
     }

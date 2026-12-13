@@ -3156,6 +3156,75 @@ fn launcher_stdio_publishes_the_owned_address_and_closing_stdin_shuts_down() {
 }
 
 #[test]
+fn launcher_eof_stops_admission_and_drains_or_forces_active_requests() {
+    for forced in [false, true] {
+        let origin = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let mut command = Command::new(bin());
+        command
+            .args([
+                "--launch-stdio",
+                "--stateless",
+                "--bind",
+                "127.0.0.1:0",
+                "--upstream",
+                &format!("http://{}", origin.server_addr()),
+                "--insecure-upstream",
+                "--no-env-proxy",
+                "--shutdown-timeout-secs",
+                if forced { "1" } else { "5" },
+            ])
+            .env_remove("TOKENFOLD_PROXY_TOKEN")
+            .env_remove("TOKENFOLD_CONFIG")
+            .stdin(Stdio::piped());
+        let mut proxy = ProxyProcess::spawn_configured(command);
+        let mut client = TcpStream::connect(&proxy.addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+            .write_all(b"GET /v1/fixture HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let active = origin
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let start = Instant::now();
+        drop(proxy.child.stdin.take().unwrap());
+        if !forced {
+            // Release the active response only after the listener has closed.
+            while TcpStream::connect(&proxy.addr).is_ok() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(3),
+                    "listener still open"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(proxy.child.try_wait().unwrap().is_none());
+            active.respond(Response::from_string("drained")).unwrap();
+            let (status, _, body) = small_framed_response(&mut BufReader::new(client), "drain");
+            assert!(status.starts_with("HTTP/1.1 200 "));
+            assert_eq!(body, b"drained");
+        }
+        let status = loop {
+            if let Some(status) = proxy.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "shutdown stalled");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(
+            status.code(),
+            Some(if forced { 6 } else { 0 }),
+            "{}",
+            proxy.stderr_snapshot()
+        );
+        if forced {
+            assert!(start.elapsed() >= Duration::from_secs(1));
+        }
+    }
+}
+
+#[test]
 fn launcher_stdio_refuses_an_alternate_provider_route_before_binding() {
     let output = Command::new(bin())
         .args([
@@ -10272,15 +10341,16 @@ fn a_full_worker_queue_refuses_a_normal_expect_request_before_continue() {
     let first = thread::spawn(move || body_text(ureq::get(url).call().unwrap()));
     proxy_active.recv_timeout(Duration::from_secs(3)).unwrap();
 
-    let pending_upload = || {
-        let mut client = TcpStream::connect(&proxy.addr).unwrap();
+    let connect = || {
+        let client = TcpStream::connect(&proxy.addr).unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
-        client.write_all(b"POST /fixture HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n").unwrap();
         BufReader::new(client)
     };
-    let mut queued = pending_upload();
+    let upload = b"POST /fixture HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n";
+    let mut queued = connect();
+    queued.get_mut().write_all(upload).unwrap();
     let mut intake = String::new();
     queued.read_line(&mut intake).unwrap();
     assert!(intake.starts_with("HTTP/1.1 100 "), "{intake}");
@@ -10289,13 +10359,45 @@ fn a_full_worker_queue_refuses_a_normal_expect_request_before_continue() {
     assert_eq!(intake, "\r\n");
     queued.get_mut().write_all(b"hello").unwrap();
 
-    let (status, headers, body) =
-        small_framed_response(&mut pending_upload(), "refused Expect request");
-    assert!(status.starts_with("HTTP/1.1 503 "), "{status}");
-    let headers = headers.to_ascii_lowercase();
-    assert!(headers.contains("retry-after: 1\r\n"), "{headers}");
-    assert!(headers.contains("connection: close\r\n"), "{headers}");
-    assert_eq!(body, br#"{"error":"proxy queue is full"}"#);
+    // Keep all probes connected so we measure the saturated proxy, not the listen backlog.
+    #[cfg(target_os = "linux")]
+    let thread_count = || {
+        std::fs::read_dir(format!("/proc/{}/task", proxy.child.id()))
+            .unwrap()
+            .count()
+    };
+    #[cfg(target_os = "linux")]
+    let baseline = thread_count();
+    let mut probes: Vec<_> = (0..9).map(|_| connect()).collect();
+    for (i, client) in probes.iter_mut().enumerate() {
+        let path = ["/health", "/livez", "/readyz"][i % 3];
+        write!(
+            client.get_mut(),
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        )
+        .unwrap();
+    }
+    for client in &mut probes {
+        let (status, _, _) = framed_response(client, "saturated health probe", 4096);
+        assert!(status.starts_with("HTTP/1.1 200 "), "{status}");
+    }
+    #[cfg(target_os = "linux")]
+    assert!(
+        thread_count() <= baseline + 1,
+        "thread growth under saturation"
+    );
+
+    for client in &mut probes {
+        client.get_mut().write_all(upload).unwrap();
+    }
+    for client in &mut probes {
+        let (status, headers, body) = small_framed_response(client, "refused Expect request");
+        assert!(status.starts_with("HTTP/1.1 503 "), "{status}");
+        let headers = headers.to_ascii_lowercase();
+        assert!(headers.contains("retry-after: 1\r\n"), "{headers}");
+        assert!(headers.contains("connection: close\r\n"), "{headers}");
+        assert_eq!(body, br#"{"error":"proxy queue is full"}"#);
+    }
 
     release.send(()).unwrap();
     assert_eq!(first.join().unwrap(), "first");
@@ -10313,7 +10415,7 @@ fn a_full_worker_queue_refuses_a_normal_expect_request_before_continue() {
     assert!(
         metrics
             .lines()
-            .any(|line| line == "tokenfold_proxy_queue_rejected_total 1")
+            .any(|line| line == "tokenfold_proxy_queue_rejected_total 9")
     );
 }
 

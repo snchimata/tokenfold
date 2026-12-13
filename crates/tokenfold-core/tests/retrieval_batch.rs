@@ -21,6 +21,66 @@ fn temp_root(case: &str) -> PathBuf {
 }
 
 #[test]
+fn gc_recovers_an_interrupted_writer_only_after_process_exit() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    const ROOT: &str = "TOKENFOLD_TEST_INTERRUPTED_WRITER";
+    let hash = hex_sha256(b"pending");
+    if let Some(root) = std::env::var_os(ROOT) {
+        // Model a publisher interrupted after staging, before either rename.
+        let root = PathBuf::from(root);
+        let lock = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(root.join(".tokenfold.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        let pid = std::process::id();
+        let stage = root.join("work").join(format!(".{hash}.bin.{pid}.0.tmp"));
+        fs::write(stage, b"partial").unwrap();
+        eprintln!("staged");
+        // Child::wait closes stdin. Exit without unwinding the lock guard.
+        std::io::stdin().read_line(&mut String::new()).unwrap();
+        std::process::exit(77);
+    }
+
+    let root = temp_root("interrupted");
+    let store = RetrievalStore::filesystem(&root);
+    let live = store.store(b"live", "work", None).unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "gc_recovers_an_interrupted_writer_only_after_process_exit",
+            "--nocapture",
+        ])
+        .env(ROOT, &root)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    stderr.read_line(&mut ready).unwrap();
+    assert_eq!(ready.trim(), "staged");
+    assert!(store.try_gc(None, || false).unwrap().is_none());
+    assert_eq!(child.wait().unwrap().code(), Some(77));
+
+    let dir = root.join("work");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+    assert!(store.try_gc(None, || false).unwrap().is_some());
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    assert_eq!(store.retrieve(&hash, "work"), RetrievalOutcome::Missing);
+    assert_eq!(
+        store.retrieve(&live.hash, "work"),
+        RetrievalOutcome::Found(b"live".to_vec())
+    );
+    assert_eq!(store.store(b"pending", "work", None).unwrap().hash, hash);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn large_filesystem_batch_rolls_back_a_late_conflict_then_retries_in_order() {
     let root = temp_root("rollback");
     let store = RetrievalStore::filesystem(&root);

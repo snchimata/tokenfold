@@ -498,13 +498,14 @@ argument, for example `./tokenfold-<version>-anylinux-<arch>.AppImage tokenfold-
 The proxy listens on `127.0.0.1:8787` by default. Non-loopback binds require
 `--allow-non-loopback-bind` and a distinct
 proxy token loaded from `--token-file` or `TOKENFOLD_PROXY_TOKEN`. Remote clients
-send it in `X-TokenFold-Proxy-Token`; it is never forwarded. Use authenticated TLS
-ingress or a protected network for remote access; the proxy listens over HTTP.
+send it in `X-TokenFold-Proxy-Token`; it is never forwarded. For remote access,
+use an authenticated TLS gateway and [network isolation](docs/deployment.md#native-service);
+the proxy listens over HTTP.
 `--allow-unauthenticated-bind` is an explicit escape hatch for trusted gateways.
 An ingress that connects over loopback must authenticate clients itself: the
 proxy trusts the actual socket peer, not the original client claimed by ingress
-headers. Set request size limits and read timeouts at the ingress; the current
-HTTP transport can drain unread request data after a refusal.
+headers. Set request size limits and read timeouts at the ingress. A refusal
+with an unread upload closes the connection without waiting for the full body.
 Only loopback Host values are admitted by default. Add each intended hostname
 or address with repeatable `--allowed-host`. Browser calls to control routes
 must be same-origin over direct HTTP; use non-browser clients for control routes
@@ -548,6 +549,16 @@ The request-body limit defaults to 100 MiB and is configurable with
 is per request, not a process memory budget: each busy worker can buffer a body
 and compression can allocate more. Set a lower `--max-body-bytes` and
 `--workers` for memory-constrained deployments.
+
+**Capacity and shutdown.** By default, the proxy runs twice as many workers
+as available CPUs (4–16 workers). `--queue-capacity` defaults to twice the
+worker count. A full queue or a 30-second wait for a worker returns HTTP 503
+with `Retry-After: 1`. Bodyless GETs to `/livez`, `/readyz` and `/health`
+bypass the worker queue; a healthy response does not mean capacity is free.
+On Unix, SIGINT or SIGTERM stops new admissions and rejects queued work.
+Active requests have up to `--shutdown-timeout-secs` (default 10 seconds)
+to finish before the proxy forces exit with code 6.
+
 The local `POST /v1/compress` endpoint shares format detection with the CLI and
 MCP. Pass `{"format":"json","content":"{\"items\":[1,2]}"}` to select generic JSON
 explicitly. Chat `messages` cannot use the generic format because generic folds
@@ -574,12 +585,17 @@ uses the digest from its own compression receipt in the same response header.
 
 Requests must use a slash-prefixed path and an optional query; ambiguous paths
 return HTTP 400.
-SSE responses stream through unbuffered with a whole-exchange
-`--upstream-timeout-secs` deadline. The proxy returns the upstream status, body,
+`--upstream-timeout-secs` covers the whole exchange, including unbuffered
+SSE. The default is 300 seconds standalone or 660 seconds for a proxy
+started by `tokenfold launch claude`. A connect, response-header or body
+timeout before delivery returns HTTP 504. Once streaming starts, a timeout
+ends the stream without changing the status. See [phase limits](docs/configuration.md#upstream-timeouts).
+
+The proxy returns the upstream status, body,
 and `Retry-After` header without following redirects or retrying by default.
 See [opt-in upstream retries](docs/configuration.md#upstream-retries). It buffers ordinary responses
-with a known length up to 1 MiB and streams larger responses. A transport failure
-before sending response headers returns an `error` JSON message with status 502 or 504.
+with a known length up to 1 MiB and streams larger responses. Other upstream
+transport failures before response delivery return HTTP 502.
 HEAD, 204 and 304 responses end at the headers. The proxy records them as completed
 with no provider usage and preserves a known representation length on HEAD and 304.
 The proxy omits `Accept-Encoding` from upstream requests. If an upstream still
