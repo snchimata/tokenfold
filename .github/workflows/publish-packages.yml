@@ -143,12 +143,21 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
-      - uses: PyO3/maturin-action@v1
+      - name: Build Linux wheel with bundled Maturin
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          WHEEL_TARGET: ${{ matrix.target }}
+        run: bash scripts/build-manylinux-wheel.sh
+      - if: runner.os != 'Linux'
+        uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
           args: --release --locked --out dist -m crates/tokenfold-py/Cargo.toml
           manylinux: auto
       - name: Install and test wheel on Python 3.11
+        env:
+          TOKENFOLD_WHEEL_TARGET: ${{ matrix.target }}
         shell: bash
         run: |
           python -m pip install -r python-tests/requirements-sdk.txt dist/*.whl
@@ -157,6 +166,8 @@ jobs:
         with:
           python-version: "3.13"
       - name: Verify abi3 wheel on Python 3.13
+        env:
+          TOKENFOLD_WHEEL_TARGET: ${{ matrix.target }}
         shell: bash
         run: |
           python -m pip install -r python-tests/requirements-sdk.txt dist/*.whl

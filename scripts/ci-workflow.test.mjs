@@ -339,8 +339,15 @@ test("only macOS golden jobs emit line-table-only test debug info", () => {
 
 test("Linux SDK wheels use pinned manylinux tooling without the release-archive installer", () => {
   const sdk = readFileSync(new URL("../.github/workflows/sdk-artifacts.yml", import.meta.url), "utf8");
-  assert.match(sdk, /if: runner\.os == 'Linux'\s+shell: bash\s+env:[\s\S]*?ghcr\.io\/pyo3\/maturin:v[\d.]+@sha256:[a-f0-9]{64}/);
-  assert.match(sdk, /build --release --locked --target "\$WHEEL_TARGET" --compatibility manylinux2014/);
+  const build = readFileSync(new URL("build-manylinux-wheel.sh", import.meta.url), "utf8");
+  const publish = readFileSync(new URL("../.github/workflows/publish-packages.yml", import.meta.url), "utf8");
+  for (const workflow of [sdk, publish]) {
+    assert.match(workflow, /if: runner\.os == 'Linux'\s+shell: bash\s+env:\s+WHEEL_TARGET: .*\s+run: bash scripts\/build-manylinux-wheel\.sh/);
+    assert.equal((workflow.match(/TOKENFOLD_WHEEL_TARGET:/g) ?? []).length, 2);
+  }
+  assert.match(build, /ghcr\.io\/pyo3\/maturin:v[\d.]+@sha256:[a-f0-9]{64}/);
+  assert.match(build, /build --release --locked --target "\$WHEEL_TARGET" --compatibility manylinux2014/);
+  assert.match(build, /--network none[\s\S]*glibc 2\.17[\s\S]*311 313[\s\S]*tokenfold\.prepare/);
   assert.match(sdk, /if: runner\.os != 'Linux'\s+uses: PyO3\/maturin-action@v1/);
   assert.match(sdk, /python -m pip install --no-deps dist\/\*\.whl\s+python -m pytest python-tests -q/);
 });

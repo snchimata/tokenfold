@@ -1,4 +1,5 @@
 """Checks that must work without the checkout, model packages or network."""
+import hashlib
 import importlib.metadata
 import json
 import os
@@ -115,6 +116,23 @@ def test_installed_metadata_typing_and_abi():
     tags = {tag for line in wheel.splitlines() if line.startswith("Tag: ")
             for tag in parse_tag(line.removeprefix("Tag: "))}
     assert {(tag.interpreter, tag.abi) for tag in tags} == {("cp311", "abi3")}
+
+    # Only the wheel jobs have a selected archive; sdists are built by pip.
+    if target := os.environ.get("TOKENFOLD_WHEEL_TARGET"):
+        import tokenfold
+        from tokenfold import _native
+
+        dist = Path(__file__).resolve().parents[1] / "dist"
+        (archive,) = dist.glob("*.whl")
+        source = json.loads(distribution.read_text("direct_url.json"))
+        assert source["archive_info"]["hashes"]["sha256"] == hashlib.sha256(archive.read_bytes()).hexdigest()
+        for module in (tokenfold, _native):
+            path = Path(module.__file__).resolve()
+            name = f"tokenfold/{path.name}"
+            assert name in names and path == distribution.locate_file(name).resolve()
+        if target.endswith("-unknown-linux-gnu"):
+            arch = target.removesuffix("-unknown-linux-gnu")
+            assert {tag.platform for tag in tags} <= {f"manylinux2014_{arch}", f"manylinux_2_17_{arch}"}
 
 
 def test_missing_native_wheel_component_fails_at_import(tmp_path):
