@@ -7068,6 +7068,50 @@ fn anthropic_cache_advisor_is_read_only_and_auto_cache_is_receipted() {
 }
 
 #[test]
+fn ledger_distinguishes_policy_edits_from_unmodified_control_turns() {
+    for (flags, changed) in [
+        (&["--auto-cache-control"][..], true),
+        (&["--output-steering", "2"], true),
+        (&["--output-steering", "2", "--output-holdout", "1"], false),
+    ] {
+        let root = unique_temp_path("policy_ledger");
+        std::fs::create_dir_all(&root).unwrap();
+        let ledger = root.join("ledger.db");
+        let (addr, received) = spawn_echo_upstream();
+        let proxy = ProxyProcess::start_with_env(
+            &format!("http://{addr}"),
+            flags,
+            &[
+                ("TOKENFOLD_DATA_DIR", root.to_str().unwrap()),
+                ("TOKENFOLD_ANALYTICS_ENABLED", "true"),
+                ("TOKENFOLD_ANALYTICS_LEDGER_DB", ledger.to_str().unwrap()),
+            ],
+        );
+        let response = ureq::post(proxy.url("/v1/messages"))
+            .header("Content-Type", "application/json")
+            .header("X-TokenFold-Session-Id", "policy-only")
+            .send(CACHE_CANDIDATE.as_bytes())
+            .unwrap();
+        assert_eq!(body_text(response), r#"{"echo":true}"#);
+        assert_eq!(
+            *received.lock().unwrap() != CACHE_CANDIDATE.as_bytes(),
+            changed
+        );
+        assert_eq!(wait_for_events(&proxy, 1).len(), 1);
+        let row: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+        assert_eq!(
+            row["status"],
+            if changed { "compressed" } else { "passthrough" },
+            "{flags:?}"
+        );
+        assert_eq!(row["saved_tokens"], 0);
+        drop(proxy);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn anthropic_auto_cache_preserves_protected_ambiguous_and_unsupported_requests() {
     let cases = [
         ("bypass", CACHE_CANDIDATE.to_owned()),

@@ -3188,7 +3188,7 @@ fn handle_passthrough<'a>(
                     Preset::Aggressive => "aggressive",
                 }
                 .into(),
-                status: if observation.is_some() || expanded {
+                status: if observation.is_some() || expanded || steered || auto_cache {
                     "compressed"
                 } else {
                     "passthrough"

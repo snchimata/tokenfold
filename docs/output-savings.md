@@ -24,7 +24,9 @@ from 0 through 1, default 0. Control gets no style instruction. Treatment
 changes the prompt, may increase input costs and can change answer quality.
 No automatic model evaluation or savings claim is made.
 When receipt storage is enabled, a steering-only edit records lossy fidelity
-and estimated input counts, not output savings.
+and estimated input counts, not output savings. In the local analytics ledger,
+`compressed` also covers edits that add steering instructions or automatic
+cache controls. It does not imply positive savings.
 
 Look for `X-TokenFold-Output-Steering: v1:2:treatment` or `v1:2:control`
 and the corresponding attempt policy revision. Missing or ambiguous session
