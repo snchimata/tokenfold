@@ -56,6 +56,12 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --workspace --locked
+      - name: Check compact tokenizer ranks against stock encoders
+        if: github.event_name == 'workflow_dispatch' && inputs.compact_musl
+        shell: bash
+        run: |
+          cargo test --locked -p tokenfold-core --features compact-tokenizers --lib compact_bpe -- --format pretty | tee "$RUNNER_TEMP/compact-tests.log"
+          grep -F '::compact_bpes_match_every_pinned_rank_and_special_id ... ok' "$RUNNER_TEMP/compact-tests.log"
 
   security:
     name: security

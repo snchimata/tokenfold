@@ -520,6 +520,11 @@ test("manual release rehearsal executes the verified native installer pair on fi
 test("compact musl packaging is opt-in for manual rehearsal only", () => {
   const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
   assert.match(release, /workflow_dispatch:\n\s+inputs:\n\s+compact_musl:\n\s+description:[^\n]+\n\s+type: boolean\n\s+default: false/);
+  const parity = /cargo test --locked -p tokenfold-core --features compact-tokenizers --lib compact_bpe[^\n]*\n +grep -F '::compact_bpes_match_every_pinned_rank_and_special_id \.\.\. ok'/;
+  assert.match(job("test"), parity);
+  const checks = release.slice(release.indexOf("\n  test:"), release.indexOf("\n  security:"));
+  assert.match(checks, /if: github\.event_name == 'workflow_dispatch' && inputs\.compact_musl/);
+  assert.match(checks, parity);
   const build = release.slice(release.indexOf("\n  cross-compile:"), release.indexOf("\n  sbom:"));
   assert.match(build, /if: [^\n]*matrix\.cross && github\.event_name == 'workflow_dispatch' && inputs\.compact_musl/);
   assert.match(build, /cross build --profile compact-container-rehearsal --locked[^\n]*-p tokenfold-core -p tokenfold-cli -p tokenfold-proxy --features tokenfold-core\/compact-tokenizers/);

@@ -85,6 +85,11 @@ jobs:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: python3 -B tests/spikes/test_launchd_fixture.py -v
       - run: cargo test --workspace --locked
+      - name: Check compact tokenizer ranks against stock encoders
+        shell: bash
+        run: |
+          cargo test --locked -p tokenfold-core --features compact-tokenizers --lib compact_bpe -- --format pretty | tee "$RUNNER_TEMP/compact-tests.log"
+          grep -F '::compact_bpes_match_every_pinned_rank_and_special_id ... ok' "$RUNNER_TEMP/compact-tests.log"
       - name: Verify opaque WebSocket frames and sanitized connection events
         run: python3 -I -Werror scripts/qualify-websocket.py --proxy target/debug/tokenfold-proxy
       - name: Compare stdio and authenticated loopback MCP
