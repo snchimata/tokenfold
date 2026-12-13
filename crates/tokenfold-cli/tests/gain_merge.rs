@@ -100,6 +100,45 @@ fn row(id: &str, age: u64, raw: usize, compressed: usize, bypass: bool) -> Value
 }
 
 #[test]
+fn perf_filters_each_timing_without_exposing_rows_or_counting_missing_values() {
+    let dir = Sandbox::new();
+    let mut recent = row("private-recent", 30, 200, 100, false);
+    recent["surface"] = json!("proxy");
+    recent["transform_ms"] = json!(0.125);
+    recent["total_ms"] = json!(5.5);
+    let mut older = row("private-older", 86_400, 200, 100, false);
+    older["surface"] = json!("proxy");
+    older["upstream_ttfb_ms"] = json!(30.0);
+    older["total_ms"] = json!(35.0);
+    let legacy = row("private-legacy", 15, 100, 100, true);
+    dir.snapshot("perf", "project", "30d", &[older, recent, legacy]);
+    let run = |args: &[&str]| {
+        cli()
+            .arg("--config")
+            .arg(dir.0.join("perf.toml"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let report = read_json(&run(&["--json", "perf", "--since", "1h"]));
+    assert_eq!(report["transform_ms"]["p50_ms"], 0.125);
+    assert_eq!(report["upstream_ttfb_ms"]["samples"], 0);
+    assert_eq!(report["total_ms"]["samples"], 1);
+    assert_eq!(report["total_ms"]["p95_ms"], 5.5);
+    assert!(!report.to_string().contains("private"));
+    let default = read_json(&run(&["perf", "--json"]));
+    assert_eq!(default["total_ms"]["samples"], 2);
+    assert_eq!(default["upstream_ttfb_ms"]["samples"], 1);
+    let text = run(&["perf", "--since", "1h"]);
+    assert!(text.status.success());
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("p50 0.125 ms"));
+    assert!(text.contains("Upstream TTFB: unavailable"));
+    assert!(!text.contains("private"));
+    assert!(!run(&["perf", "--since", "bad"]).status.success());
+}
+
+#[test]
 fn merge_separate_gain_exports_recomputes_windowed_totals_and_omits_rows() {
     let dir = Sandbox::new();
     let left = dir.snapshot(

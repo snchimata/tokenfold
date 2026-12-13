@@ -15,9 +15,7 @@
 //! Fields with no honest data source yet are zero-filled rather than invented, each with a
 //! comment at its computation site: `cache` (no cache subsystem exists anywhere in this
 //! codebase), retrieval outcomes in historical ledger aggregation (live surfaces record
-//! these separately), `latency` (no per-request timing is threaded through
-//! `CompressionReport`/`LedgerRecord` yet — every `TransformReport.elapsed_micros` in this
-//! codebase is already always `None`), and `untrusted_filter_count` (no count of skipped
+//! these separately), and `untrusted_filter_count` (no count of skipped
 //! untrusted filter packs is threaded through to the ledger yet).
 
 use std::collections::HashSet;
@@ -108,6 +106,46 @@ pub struct LatencyStats {
     pub p95_ms: f64,
 }
 
+#[derive(Debug, Default, Serialize)]
+pub struct TimingStats {
+    pub samples: usize,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PerformanceStats {
+    pub transform_ms: TimingStats,
+    pub upstream_ttfb_ms: TimingStats,
+    pub total_ms: TimingStats,
+}
+
+// Nearest rank on observed samples only. A missing clock is not a zero-duration event.
+fn timing(values: impl Iterator<Item = Option<f64>>) -> TimingStats {
+    let mut values: Vec<_> = values
+        .flatten()
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)
+        .collect();
+    let samples = values.len();
+    if samples == 0 {
+        return TimingStats::default();
+    }
+    values.sort_unstable_by(f64::total_cmp);
+    TimingStats {
+        samples,
+        p50_ms: values[samples.div_ceil(2) - 1],
+        p95_ms: values[(samples * 95).div_ceil(100) - 1],
+    }
+}
+
+pub fn performance(records: &[LedgerRecord]) -> PerformanceStats {
+    PerformanceStats {
+        transform_ms: timing(records.iter().map(|r| r.transform_ms)),
+        upstream_ttfb_ms: timing(records.iter().map(|r| r.upstream_ttfb_ms)),
+        total_ms: timing(records.iter().map(|r| r.total_ms)),
+    }
+}
+
 /// The stable `StatsSummary` JSON shape shared by `tokenfold stats`, `gain`, and `session`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StatsSummary {
@@ -162,6 +200,12 @@ pub struct LedgerRecord {
     pub estimator_is_exact: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_usage: Option<ProviderUsage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transform_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_ttfb_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_ms: Option<f64>,
 }
 
 /// Whether a savings/tokens figure came from an exact estimator (`"measured"`), the byte
@@ -356,10 +400,13 @@ pub fn aggregate(records: &[LedgerRecord]) -> StatsSummary {
         // access to each `CompressionReport.retrieval.marker_count`.
         retrieval: RetrievalStats::default(),
         cache,
-        // ponytail: no per-request latency is threaded through `CompressionReport`/
-        // `LedgerRecord` yet (every `TransformReport.elapsed_micros` in this codebase is
-        // already always `None`); zero is honest, not measured.
-        latency: LatencyStats::default(),
+        latency: {
+            let total = timing(records.iter().map(|r| r.total_ms));
+            LatencyStats {
+                p50_ms: total.p50_ms,
+                p95_ms: total.p95_ms,
+            }
+        },
         recent_requests,
     }
 }
@@ -442,6 +489,10 @@ pub fn merge_gain_snapshots(
                     "cli" | "wrap" | "proxy" | "mcp" | "sdk"
                 )
                 || row.saved_tokens != row.original_tokens.saturating_sub(row.compressed_tokens)
+                || [row.transform_ms, row.upstream_ttfb_ms, row.total_ms]
+                    .into_iter()
+                    .flatten()
+                    .any(|ms| ms < 0.0)
                 || timestamp.len() != 20
                 || timestamp.as_bytes()[4] != b'-'
             {
@@ -1810,6 +1861,28 @@ mod tests {
     }
 
     // --- LedgerStore -------------------------------------------------------------------------
+
+    #[test]
+    fn latency_uses_independent_measured_samples_and_nearest_rank() {
+        let mut rows: Vec<_> = (1..=20)
+            .rev()
+            .map(|n| LedgerRecord {
+                total_ms: Some(f64::from(n)),
+                ..LedgerRecord::default()
+            })
+            .collect();
+        rows.push(LedgerRecord {
+            transform_ms: Some(0.0),
+            ..LedgerRecord::default()
+        });
+        let perf = performance(&rows);
+        assert_eq!(perf.total_ms.samples, 20);
+        assert_eq!(perf.total_ms.p50_ms, 10.0);
+        assert_eq!(perf.total_ms.p95_ms, 19.0);
+        assert_eq!(perf.transform_ms.samples, 1);
+        assert_eq!(perf.upstream_ttfb_ms.samples, 0);
+        assert_eq!(aggregate(&rows).latency.p95_ms, 19.0);
+    }
 
     pub(super) fn sample_record(id: &str, timestamp: &str) -> LedgerRecord {
         LedgerRecord {

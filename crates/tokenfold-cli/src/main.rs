@@ -327,6 +327,13 @@ enum Command {
         #[arg(long)]
         ledger: Option<PathBuf>,
     },
+    /// Show p50 and p95 latency from measured local ledger samples.
+    #[command(hide = true)]
+    Perf {
+        /// Recency window, e.g. "30d", "24h" or "90m".
+        #[arg(long, default_value = "30d")]
+        since: String,
+    },
     /// Realized token savings from the local ledger or an offline snapshot rollup.
     #[command(hide = true)]
     Gain {
@@ -676,6 +683,7 @@ fn main() {
             ledger,
             statusline,
         ),
+        Command::Perf { since } => cmd_perf(&global, &since),
         Command::Gain {
             scope,
             since,
@@ -2737,6 +2745,45 @@ fn cmd_stats(
     Ok(0)
 }
 
+fn recent_ledger(
+    global: &GlobalFlags,
+    since: &str,
+) -> Result<Vec<tokenfold_core::stats::LedgerRecord>, TokenFoldError> {
+    use tokenfold_core::stats::{LedgerStore, filter_since, now_unix, parse_duration_secs};
+
+    let overrides = overrides_for(global, None, None, None, false, None);
+    let resolved = config::resolve(&overrides, global.config.as_deref())?;
+    let window_secs = parse_duration_secs(since)?;
+    if !resolved.effective.analytics_enabled {
+        return Ok(Vec::new());
+    }
+    let store = LedgerStore::new(resolved.effective.analytics_ledger_path);
+    Ok(filter_since(&store.read_all()?, now_unix(), window_secs))
+}
+
+fn cmd_perf(global: &GlobalFlags, since: &str) -> Result<i32, TokenFoldError> {
+    let perf = tokenfold_core::stats::performance(&recent_ledger(global, since)?);
+    if global.json {
+        println!("{}", json_pretty(&perf)?);
+    } else {
+        for (label, timing) in [
+            ("Transform", perf.transform_ms),
+            ("Upstream TTFB", perf.upstream_ttfb_ms),
+            ("Total", perf.total_ms),
+        ] {
+            if timing.samples == 0 {
+                println!("{label}: unavailable");
+            } else {
+                println!(
+                    "{label}: p50 {:.3} ms, p95 {:.3} ms (n={})",
+                    timing.p50_ms, timing.p95_ms, timing.samples
+                );
+            }
+        }
+    }
+    Ok(0)
+}
+
 /// `tokenfold gain [--scope project|user] [--since 30d] [--json|--csv]`. Summarizes
 /// realized token savings from the local ledger over a recency window.
 fn cmd_gain(
@@ -2770,21 +2817,8 @@ fn cmd_gain(
         print(&summary)?;
         return Ok(0);
     }
-    let overrides = overrides_for(global, None, None, None, false, None);
-    let resolved = config::resolve(&overrides, global.config.as_deref())?;
-
     let since_arg = since.unwrap_or_else(|| "30d".to_string());
-    let window_secs = tokenfold_core::stats::parse_duration_secs(&since_arg)?;
-
-    let records = if resolved.effective.analytics_enabled {
-        let store =
-            tokenfold_core::stats::LedgerStore::new(resolved.effective.analytics_ledger_path);
-        let all = store.read_all()?;
-        tokenfold_core::stats::filter_since(&all, tokenfold_core::stats::now_unix(), window_secs)
-    } else {
-        Vec::new()
-    };
-
+    let records = recent_ledger(global, &since_arg)?;
     let mut summary = tokenfold_core::stats::aggregate(&records);
     // `scope` is a framing label only: there is no multi-project/user attribution registry to
     // filter by yet, only per-record project hashes (see module doc).

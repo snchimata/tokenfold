@@ -453,6 +453,7 @@ pub(crate) fn health_response(
 }
 
 fn handle(config: &ProxyConfig, admitted: Admitted, body: Vec<u8>, reply: Reply) -> u16 {
+    let handler_started = Instant::now();
     let health = health_response(config, &admitted);
     let Admitted {
         method,
@@ -523,7 +524,8 @@ fn handle(config: &ProxyConfig, admitted: Admitted, body: Vec<u8>, reply: Reply)
         );
     }
     reply.respond(resp, has_body);
-    if let Some(ledger) = accounting.ledger {
+    if let Some(mut ledger) = accounting.ledger {
+        ledger.record.total_ms = Some(handler_started.elapsed().as_secs_f64() * 1000.0);
         ledger.publish(accounting.attempts.as_deref());
     }
     if let Some((log, pending)) = config.attempt_log.as_ref().zip(accounting.attempts) {
@@ -2302,6 +2304,7 @@ fn handle_passthrough(
             record.route = Some(provider_route(route).into());
             record.model = metadata.model.as_deref().and_then(ledger_model);
         }
+        record.transform_ms = spec.local_transform_micros.map(|us| us as f64 / 1000.0);
         ProxyLedgerAttempt {
             store,
             record,
@@ -2348,6 +2351,7 @@ fn handle_passthrough(
     }
     let direct = upstream.direct_http
         || (config.direct_default_request && config.routes.is_default(upstream));
+    let dispatched = Instant::now();
     let upstream_result = forward_with_retries(
         config,
         uri.clone(),
@@ -2357,6 +2361,12 @@ fn handle_passthrough(
         (&mut spec, accounting.attempts.as_deref()),
         direct,
     );
+    // ureq exposes complete headers, not a socket-level first-byte timestamp.
+    if upstream_result.is_ok()
+        && let Some(ledger) = &mut accounting.ledger
+    {
+        ledger.record.upstream_ttfb_ms = Some(dispatched.elapsed().as_secs_f64() * 1000.0);
+    }
     let check_context = adapter == Some(AdapterFormat::AnthropicMessages)
         && !count_only
         && single_json
@@ -2633,7 +2643,7 @@ struct ResponseAccounting {
 }
 
 impl ProxyLedgerAttempt {
-    // Persist after tiny_http has sent the response, so compaction cannot delay this client.
+    // Persist after response handling, so compaction cannot delay this client.
     fn publish(mut self, attempts: Option<&Mutex<Vec<MeasurementEvent>>>) {
         let event = self.event.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(event) = event {

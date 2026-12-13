@@ -10760,6 +10760,19 @@ fn proxy_writes_one_private_ledger_row_per_forward_and_sums_cache_usage() {
     assert_eq!(stats["cache"]["cache_write_tokens"], 8);
     assert_eq!(stats["cache"]["cache_write_1h_tokens"], 4);
     let rows = stats["recent_requests"].as_array().unwrap();
+    for row in rows {
+        let total = row["total_ms"].as_f64().unwrap();
+        assert!(total >= row["upstream_ttfb_ms"].as_f64().unwrap());
+    }
+    assert!(rows.iter().any(|row| row["transform_ms"].is_number()));
+    assert!(rows.iter().any(|row| row.get("transform_ms").is_none()));
+    let mut totals: Vec<_> = rows
+        .iter()
+        .map(|row| row["total_ms"].as_f64().unwrap())
+        .collect();
+    totals.sort_unstable_by(f64::total_cmp);
+    assert_eq!(stats["latency"]["p50_ms"], totals[1]);
+    assert_eq!(stats["latency"]["p95_ms"], totals[3]);
     assert!(
         rows.iter()
             .all(|row| row["surface"] == "proxy" && row["original_tokens"].as_u64().unwrap() > 0)
