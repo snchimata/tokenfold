@@ -379,16 +379,16 @@ test("required test, platform, binding, safety and fidelity lanes remain", () =>
   assert.match(job("eval-harness"), /python eval\/audit_quality_sample.py --check/);
 });
 
-test("existing CI jobs exercise the Alpha 1 Rust packages on all three operating systems", () => {
-  const alpha = "cargo test -p tokenfold-core -p tokenfold-adapters -p tokenfold-cli -p tokenfold-proxy --locked";
+test("existing CI jobs exercise the full Rust workspace on all three operating systems", () => {
+  const workspace = "cargo test --workspace --locked";
   assert.match(job("test"), /runs-on: ubuntu-latest[\s\S]*?run: cargo test --workspace --locked/);
-  assert.ok(job("windows-smoke").includes(`run: ${alpha}`));
+  assert.match(job("windows-smoke"), /^      - run: cargo test --workspace --locked$/m);
   const macAndLinux = job("golden-cross-platform");
   assert.match(macAndLinux, /strategy:\s+fail-fast: false/);
   assert.match(macAndLinux, /os: \[macos-15, macos-15-intel, ubuntu-latest\]/);
-  assert.match(macAndLinux, /run: cargo test --workspace --locked -- golden/);
+  assert.ok(macAndLinux.includes(`- run: ${workspace} -- golden\n        if: runner.os == 'Linux'\n`));
   assert.match(macAndLinux, /run: cargo test -p tokenfold-core --locked --features hf-tokenizer --test model_tokenizers -j 1/);
-  assert.ok(macAndLinux.includes(`if: runner.os == 'macOS'\n        run: ${alpha}`));
+  assert.ok(macAndLinux.includes(`if: runner.os == 'macOS'\n        run: ${workspace}\n`));
 });
 
 test("only macOS golden jobs emit line-table-only test debug info", () => {
