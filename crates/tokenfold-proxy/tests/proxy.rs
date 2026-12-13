@@ -1961,7 +1961,10 @@ fn dashboard_and_config_are_private_read_only_and_self_contained() {
             let policy = response.headers()["content-security-policy"]
                 .to_str()
                 .unwrap();
-            assert!(policy.contains("default-src 'none'"));
+            assert!(
+                policy.contains("default-src 'none'"),
+                "unexpected CSP: {policy:?}"
+            );
             assert!(policy.contains("style-src 'self'"));
             assert!(policy.split(';').any(|rule| rule.trim() == "img-src data:"));
         }

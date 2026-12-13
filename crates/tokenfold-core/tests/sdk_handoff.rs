@@ -1,6 +1,7 @@
 use std::{
     fs,
     path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -10,11 +11,17 @@ use tokenfold_core::sdk::SdkClient;
 struct StoreDir(PathBuf);
 impl StoreDir {
     fn new() -> Self {
+        // Parallel tests can share one system clock tick on Windows.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        Self(std::env::temp_dir().join(format!("tokenfold-handoff-{}-{stamp}", std::process::id())))
+        Self(std::env::temp_dir().join(format!(
+            "tokenfold-handoff-{}-{stamp}-{id}",
+            std::process::id()
+        )))
     }
 
     fn client(&self, namespace: &str) -> SdkClient {

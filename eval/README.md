@@ -446,3 +446,24 @@ escape test also passed; three Windows symlink cases remained skipped for lack
 of symlink privileges. This does not qualify arbitrary hostile host processes or
 all Windows filesystem races. Hosted CI separately tests offline contracts on
 Windows/Linux with Python 3.9 and 3.12; it does not run providers or Docker.
+
+## Reproducible latency measurements
+
+After building the release proxy, run
+`python eval/research/measure_proxy_compression_cap.py target/release/tokenfold-proxy --route-matrix --samples 21`.
+The main Linux job runs this inside a loopback-only network namespace. Each
+JSON line reports one of four provider POST routes at 1 KB, 100 KB, 1 MB or
+10 MB (decimal). A direct and a proxied warmup precede alternating paired
+requests. Both clients start fresh connections; the proxy can pool upstream.
+The direct baseline includes a threaded local HTTP server. Overhead is the
+median and nearest-rank p95 of paired differences, which can be negative.
+Linux RSS is the process high-water mark **so far**, not per-request allocation.
+Interpret timings alongside decisions and forwarded sizes: large requests
+normally bypass compression, and unmarked requests do not prove compression.
+This does not measure provider latency or qualify live sessions.
+
+`python benchmarks/check_seeded.py` verifies the exact-tokenizer smoke report
+against a replay and a different seed. `python benchmarks/run --seed 42`
+prints the counters, savings, timings and allocation data. The smoke profile
+is not a replacement for the separate thresholds in
+`crates/tokenfold-core/benches/THRESHOLDS.toml`.

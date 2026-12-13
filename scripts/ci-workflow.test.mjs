@@ -224,6 +224,12 @@ test("Rust caches follow toolchain setup and only trusted main pushes save them"
   }
 });
 
+test("main collects exact seeded counters and network-isolated route timings", () => {
+  assert.match(job("bench-smoke"), /python3 benchmarks\/check_seeded\.py\s+python3 benchmarks\/run --seed 42/);
+  const routes = job("linux-binaries").split("- name: Paired loopback")[1];
+  assert.match(routes, /if: github\.event_name == 'push'[\s\S]*unshare --net[\s\S]*measure_proxy_compression_cap\.py[\s\S]*--route-matrix --samples 21/);
+});
+
 test("the fixed 2 MB JSON benchmark stays in main and explicitly labeled diagnostics", () => {
   const bench = job("bench-smoke");
   assert.match(workflow, /^  push:\n    branches: \[main\]$/m);

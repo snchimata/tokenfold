@@ -1643,7 +1643,7 @@ Configure it with the flag, `TOKENFOLD_PROXY_MAX_COMPRESS_BYTES`, or
 worker and synthetic tool schemas over loopback. At 256 KiB, its observed p95
 was 145–170 ms in two short runs, versus 229–243 ms at 512 KiB. This informed
 the default, not a hosted latency or allocation guarantee. Reproduce the
-uncapped pilot with `python eval/research/measure_proxy_compression_cap.py
+uncapped schema pilot (token cache mode and envelope minification, not the default stable policy) with `python eval/research/measure_proxy_compression_cap.py
 <proxy-binary> --cap 104857600`.
 
 Run `tokenfold config show` (optionally with `--config PATH`) for a JSON

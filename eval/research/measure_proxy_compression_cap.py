@@ -3,7 +3,7 @@
 import argparse
 from contextlib import suppress
 import http.client
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -17,6 +17,8 @@ from time import perf_counter
 
 class Upstream(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # Separate header/body writes on pooled connections otherwise incur delayed ACK waits.
+    disable_nagle_algorithm = True
 
     def handle(self):
         # The proxy is stopped while its last upstream keep-alive may still be open.
@@ -24,7 +26,8 @@ class Upstream(BaseHTTPRequestHandler):
             super().handle()
 
     def do_POST(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        self.server.last = self.path, body
         self.send_response(200)
         self.send_header("Content-Length", "2")
         self.send_header("Content-Type", "application/json")
@@ -70,14 +73,17 @@ def find_port(stderr, ports):
             ports.put(int(line[len(prefix):].split()[0]))
 
 
-def request(conn, body):
+def request(conn, body, route="/v1/chat/completions", *, matrix=False):
     start = perf_counter()
-    conn.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json"})
+    conn.request("POST", route, body, {"Content-Type": "application/json"})
     response = conn.getresponse()
     payload = response.read()
     elapsed = (perf_counter() - start) * 1000
     if response.status != 200 or payload != b"{}":
         raise RuntimeError(f"unexpected proxy response: HTTP {response.status}")
+    if matrix:
+        return elapsed, (response.getheader("X-TokenFold-Skip-Reason")
+                         or response.getheader("X-TokenFold-Status") or "unmarked")
     if response.getheader("X-TokenFold-Skip-Reason") == "oversized":
         return elapsed, "oversized"
     if not response.getheader("X-TokenFold-Original-Tokens"):
@@ -85,19 +91,83 @@ def request(conn, body):
     return elapsed, "processed"
 
 
+def percentiles(values):
+    ordered = sorted(values)
+    return {"p50_ms": statistics.median(ordered),
+            "p95_ms": ordered[(len(ordered) * 95 + 99) // 100 - 1]}
+
+
+def route_matrix(upstream, proxy_port, pid, samples):
+    from proxy_latency_fixtures import ROUTES, fixture
+
+    def measure(port):
+        # One new client connection on either leg. The proxy may pool its upstream.
+        upstream.last = None
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        try:
+            elapsed, decision = request(conn, body, route, matrix=True)
+        finally:
+            conn.close()
+        if not upstream.last or upstream.last[0] != route:
+            raise RuntimeError("request did not reach the expected loopback route")
+        forwarded = upstream.last[1]
+        if decision == "compressed":
+            if len(forwarded) >= size:
+                raise RuntimeError("compressed request did not shrink")
+        elif forwarded != body:
+            raise RuntimeError("unexpected mutation on direct or passthrough leg")
+        return elapsed, decision, len(forwarded)
+
+    for route in ROUTES:
+        for size in (1_000, 100_000, 1_000_000, 10_000_000):
+            body = fixture(route, size)
+            if len(body) != size:
+                raise RuntimeError("incorrect fixture size")
+            measure(upstream.server_port)
+            measure(proxy_port)
+            direct, proxied, decisions, forwarded = [], [], [], []
+            for index in range(samples):
+                # Counterbalance order; compute paired deltas, not differences of percentiles.
+                ports = (upstream.server_port, proxy_port)
+                pair = {port: measure(port) for port in (ports if index % 2 else reversed(ports))}
+                direct.append(pair[upstream.server_port][0])
+                elapsed, decision, sent = pair[proxy_port]
+                proxied.append(elapsed)
+                decisions.append(decision)
+                forwarded.append(sent)
+            status = Path(f"/proc/{pid}/status")
+            peak = None
+            if status.exists():
+                peak = next(int(line.split()[1]) * 1024 for line in status.read_text().splitlines()
+                            if line.startswith("VmHWM:"))
+            print(json.dumps({
+                "route": route, "input_bytes": size, "samples": samples,
+                "direct": percentiles(direct), "proxy": percentiles(proxied),
+                "paired_overhead": percentiles([p - d for p, d in zip(proxied, direct)]),
+                "decisions": sorted(set(decisions)), "forwarded_bytes": sorted(set(forwarded)),
+                "process_peak_rss_bytes_so_far": peak,
+            }), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("proxy", type=Path)
     parser.add_argument("--samples", type=int, default=5)
-    parser.add_argument("--sizes-kib", type=int, nargs="+", default=[128, 256, 512, 1024, 2048])
+    parser.add_argument("--sizes-kib", type=int, nargs="+", default=None)
     parser.add_argument("--cap", type=int, help="optional --max-compress-bytes for the tested build")
+    parser.add_argument("--route-matrix", action="store_true",
+                        help="paired direct/proxy measurements at 1 KB to 10 MB, JSONL")
     args = parser.parse_args()
+    if args.route_matrix and (args.cap is not None or args.sizes_kib is not None):
+        parser.error("--route-matrix uses the default cap and fixed decimal byte sizes")
+    args.sizes_kib = args.sizes_kib or [128, 256, 512, 1024, 2048]
     if args.samples < 1 or any(size < 4 for size in args.sizes_kib):
         parser.error("use positive sample counts and sizes of at least 4 KiB")
     if args.cap is not None and args.cap < 0:
         parser.error("--cap must not be negative")
 
-    with HTTPServer(("127.0.0.1", 0), Upstream) as upstream, tempfile.TemporaryDirectory() as cwd:
+    server = ThreadingHTTPServer if args.route_matrix else HTTPServer
+    with server(("127.0.0.1", 0), Upstream) as upstream, tempfile.TemporaryDirectory() as cwd:
         Thread(target=upstream.serve_forever, daemon=True).start()
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("TOKENFOLD_")}
         env["TOKENFOLD_ANALYTICS_ENABLED"] = "false"
@@ -105,14 +175,20 @@ def main():
         config.write_text("", encoding="utf-8")
         command = [str(args.proxy.resolve()), "--bind", "127.0.0.1:0", "--workers", "1",
                    "--config", str(config), "--insecure-upstream", "--retrieval-backend", "memory",
-                   "--upstream", f"http://127.0.0.1:{upstream.server_port}"]
+                   "--no-env-proxy", "--upstream", f"http://127.0.0.1:{upstream.server_port}"]
+        if not args.route_matrix:
+            # The original schema-cap pilot predates stable tool-result-only compression.
+            command += ["--cache-mode", "token", "--envelope-minify"]
         if args.cap is not None:
             command += ["--max-compress-bytes", str(args.cap)]
         with subprocess.Popen(command, cwd=cwd, env=env, stderr=subprocess.PIPE, text=True) as proxy:
             try:
                 ports = Queue()
                 Thread(target=find_port, args=(proxy.stderr, ports), daemon=True).start()
-                conn = http.client.HTTPConnection("127.0.0.1", ports.get(timeout=10), timeout=30)
+                port = ports.get(timeout=10)
+                if args.route_matrix:
+                    return route_matrix(upstream, port, proxy.pid, args.samples)
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
                 try:
                     request(conn, fixture(4 * 1024))  # warm tokenizer and sockets
                     for size in args.sizes_kib:

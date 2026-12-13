@@ -254,6 +254,15 @@ jobs:
               env -i PATH=/usr/bin:/bin timeout 60 python3 -I scripts/test_offline_routes.py \
               target/release/tokenfold target/release/tokenfold-proxy
           ' _ "$(id -u)" "$(id -g)"
+      - name: Paired loopback route latency and process RSS
+        if: github.event_name == 'push'
+        run: |
+          sudo -n unshare --net -- bash -euc '
+            ip link set dev lo up
+            exec setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs \
+              env -i PATH=/usr/bin:/bin timeout 120 python3 -B eval/research/measure_proxy_compression_cap.py \
+              target/release/tokenfold-proxy --route-matrix --samples 21
+          ' _ "$(id -u)" "$(id -g)"
       - uses: actions/upload-artifact@v7
         with:
           name: linux-binaries
@@ -493,6 +502,11 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo bench --workspace --locked
+      - name: Verify seeded exact counters, savings and allocation evidence
+        if: ${{ !cancelled() }}
+        run: |
+          python3 benchmarks/check_seeded.py
+          python3 benchmarks/run --seed 42
       - name: C10 exact 2 MB JSON qualification
         if: ${{ !cancelled() }}
         run: cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c10 42
