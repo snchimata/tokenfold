@@ -2762,6 +2762,9 @@ struct ChatEligibility<'a> {
 }
 
 fn is_excluded_tool(tool: Option<&str>, additional: &BTreeSet<String>) -> bool {
+    if !additional.is_empty() && tool.is_none_or(|name| name.trim().is_empty()) {
+        return true;
+    }
     tool.is_some_and(|name| {
         matches!(
             name,

@@ -399,6 +399,15 @@ test("Linux SDK wheels use pinned manylinux tooling without the release-archive 
   assert.match(sdk, /python -m pip install --no-deps dist\/\*\.whl\s+python -m pytest python-tests -q/);
 });
 
+test("both installed Node lanes require a worker interpreter before running close tests", () => {
+  const sdk = readFileSync(new URL("../.github/workflows/sdk-artifacts.yml", import.meta.url), "utf8");
+  const setup = `          TOKENFOLD_TEST_PYTHON="$(python -c 'import sys; print(sys.executable)')"
+          test -n "$TOKENFOLD_TEST_PYTHON"
+          export TOKENFOLD_TEST_PYTHON
+          export TOKENFOLD_TEST_PARITY_PYTHON="$TOKENFOLD_TEST_PYTHON"`;
+  assert.equal(sdk.split(setup).length - 1, 2);
+});
+
 test("optional SDK lanes exercise FastAPI and Bedrock without skips", () => {
   const sdk = readFileSync(new URL("../.github/workflows/sdk-artifacts.yml", import.meta.url), "utf8");
   const lane = sdk.slice(sdk.indexOf("Optional agent integrations"), sdk.indexOf("LiteLLM pre-call hook"));

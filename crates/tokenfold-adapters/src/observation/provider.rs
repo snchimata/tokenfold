@@ -151,7 +151,9 @@ pub(super) fn responses_units<'a>(
         return Vec::new();
     };
     let server_context = responses_server_context(baseline);
-    let protect_unresolved = server_context && crate::tools::catalog_declares_retrieve(baseline);
+    let protect_unresolved = server_context
+        && (!compression.excluded_tools.is_empty()
+            || crate::tools::catalog_declares_retrieve(baseline));
     let mut links = ResponsesLinks::default();
     let mut selected = Vec::new();
     let mut group = Vec::new();

@@ -798,7 +798,10 @@ An auto-discovered worktree config cannot replace the trusted exclusion list.
 If a parallel batch includes an excluded tool, the adapter keeps the whole
 batch byte-for-byte after mandatory secret redaction. Provider SDK calls can
 also add names with `policy.exclude_tools` (Python) or `policy.excludeTools`
-(TypeScript); these lists cannot clear trusted exclusions.
+(TypeScript); these lists cannot clear trusted exclusions. With a nonempty
+exclusion list, a missing or blank tool name also preserves the batch.
+A Responses continuation without its initiating call stays inline even if
+the output supplies a name.
 
 To share exclusions by result kind, save a local UTF-8 TOML file:
 

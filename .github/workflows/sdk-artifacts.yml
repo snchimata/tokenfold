@@ -143,7 +143,9 @@ jobs:
       - name: Shared fixtures, cancellation, concurrency and packed installed execution
         shell: bash
         run: |
-          export TOKENFOLD_TEST_PYTHON="$(python -c 'import sys; print(sys.executable)')"
+          TOKENFOLD_TEST_PYTHON="$(python -c 'import sys; print(sys.executable)')"
+          test -n "$TOKENFOLD_TEST_PYTHON"
+          export TOKENFOLD_TEST_PYTHON
           export TOKENFOLD_TEST_PARITY_PYTHON="$TOKENFOLD_TEST_PYTHON"
           export TOKENFOLD_TEST_BINARY="${{ github.workspace }}/target/release/tokenfold${{ runner.os == 'Windows' && '.exe' || '' }}"
           cd packages/tokenfold
@@ -190,7 +192,9 @@ jobs:
           python examples/sdk_fit.py
           python scripts/check-release-versions.py
           python scripts/test_release_versions.py
-          export TOKENFOLD_TEST_PYTHON="$(python -c 'import sys; print(sys.executable)')"
+          TOKENFOLD_TEST_PYTHON="$(python -c 'import sys; print(sys.executable)')"
+          test -n "$TOKENFOLD_TEST_PYTHON"
+          export TOKENFOLD_TEST_PYTHON
           export TOKENFOLD_TEST_PARITY_PYTHON="$TOKENFOLD_TEST_PYTHON"
           export TOKENFOLD_TEST_BINARY="$GITHUB_WORKSPACE/target/release/tokenfold"
           (cd packages/tokenfold && npm ci && npm test)

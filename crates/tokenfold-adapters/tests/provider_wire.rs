@@ -1468,6 +1468,18 @@ fn protection_pack_is_pinned_at_sdk_open_and_cannot_be_weakened_by_requests() {
 }
 
 #[test]
+fn responses_continuation_cannot_clear_exclusions_with_an_output_name() {
+    let output = serde_json::to_string_pretty(&reversible_rows()).unwrap();
+    let wire = json!({"model":"fixture","previous_response_id":"resp_fixture","input":[
+        {"type":"function_call_output","call_id":"a","name":"public","output":output}
+    ]})
+    .to_string();
+    let prepare = |options| native_request("openai_responses", &wire, options)["output"].clone();
+    assert_ne!(prepare(json!({})), wire);
+    assert_eq!(prepare(json!({"policy":{"exclude_tools":["queue"]}})), wire);
+}
+
+#[test]
 fn native_tool_exclusions_keep_lossy_outputs_exact_and_change_the_policy_digest() {
     for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
         .into_iter()
@@ -1484,6 +1496,15 @@ fn native_tool_exclusions_keep_lossy_outputs_exact_and_change_the_policy_digest(
             "{protocol}"
         );
         options["policy"]["exclude_tools"] = json!(["queue", "queue"]);
+        for name in [json!(null), json!(""), json!(" ")] {
+            let unknown = body.replacen(r#""name":"queue""#, &format!(r#""name":{name}"#), 1);
+            assert_ne!(unknown, body);
+            assert_eq!(
+                native_request(protocol, &unknown, options.clone())["output"],
+                unknown,
+                "{protocol}"
+            );
+        }
         let excluded = native_request(protocol, &body, options);
         assert_eq!(
             excluded["output"].as_str(),

@@ -132,6 +132,11 @@ test('score waits do not occupy libuv; waiting abort does not kill active child;
   assert.equal((await client.fit(context(),{targetTokens:8,allowSelection:true})).selectionApplied,true);
   await client.close();
 });
+function assertOnlyHeldScore(root) {
+  assert.equal(readFileSync(join(root,'pids'),'utf8').trim().split('\n').length,1);
+  const trace=readFileSync(join(root,'trace'),'utf8').split(/\r?\n/);
+  assert.deepEqual(trace.filter(line=>line.includes(':score:')).map(line=>line.split(':score:')[1]),['hold']);
+}
 test('queue timeout and close wake waiters and reap the owned child', async t => {
   const fixture=runtimeFixture(t);if(!fixture)return;
   const {root,select}=fixture;
@@ -151,6 +156,7 @@ test('queue timeout and close wake waiters and reap the owned child', async t =>
   const {error,result}=await completion;
   assert.ok(error instanceof tf.CancelledError||error instanceof tf.ClosedError,
     `active score must reject on close; received ${error?.name??result?.reason??'a completed fit'}`);
+  assertOnlyHeldScore(root);
 });
 test('shared provider fixtures retain order, unknown fields and original scorer projections', async t => {
   const f=runtimeFixture(t);if(!f)return;
@@ -193,4 +199,5 @@ test('close rejects an admitted waiting score and concurrent cold warmups own on
   // Closing the dispatcher precedes cancelling the sessions admitted to its queue.
   const waitingRejected=assert.rejects(waiting,tf.ClosedError);
   await client.close();await waitingRejected;await activeRejected;
+  assertOnlyHeldScore(f.root);
 });

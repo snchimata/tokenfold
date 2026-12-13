@@ -325,6 +325,9 @@ def test_queue_timeout_and_close_wake_waiters(runtime, mode):
         await asyncio.to_thread(client.close)
         with pytest.raises((tf.CancelledError, tf.ClosedError)): await active
         client.close()
+        assert len((root / "pids").read_text().splitlines()) == 1
+        trace = (root / "trace").read_text().splitlines()
+        assert [line.split(":", 2)[2] for line in trace if ":score:" in line] == ["hold"]
     asyncio.run(check())
 
 
