@@ -212,6 +212,36 @@ test('private reversible prepare publishes restorable markers', async () => {
   }
 });
 
+test('Responses search folding preserves prefixes and restores each result across raw and prepared histories', async () => {
+  const fixture = new URL('../../../eval/research/replay_holdouts/codex-search.json', import.meta.url);
+  const { envelope, appended } = JSON.parse(readFileSync(fixture, 'utf8'));
+  assert.equal(appended.length, 3);
+  const protocol = 'openai_responses';
+  const options = { protocol, compressors: ['mixed_sections', 'log_field_fold'] };
+  let original = { ...envelope, input: [] };
+  let carried = [];
+  let prefix = JSON.stringify(original).slice(0, -2);
+  for (const turn of appended) {
+    original = { ...envelope, input: [...original.input, ...turn] };
+    const before = JSON.stringify(original);
+    assert.equal(JSON.stringify((await tf.prepareRequest(original, { protocol })).output), before);
+    const { output } = await tf.prepareRequest(original, options);
+    const replay = await tf.prepareRequest({ ...envelope, input: [...carried, ...turn] }, options);
+    const wire = JSON.stringify(output);
+    assert.equal(JSON.stringify(replay.output), wire);
+    assert.ok(wire.startsWith(prefix));
+    prefix = wire.slice(0, -2);
+    carried = output.input;
+    const restored = structuredClone(output);
+    for (const [index, item] of restored.input.entries()) {
+      if (item.type !== 'function_call_output') continue;
+      assert.ok(item.output.length < original.input[index].output.length);
+      item.output = await tf.restore(item.output);
+    }
+    assert.equal(JSON.stringify(restored), before);
+  }
+});
+
 test('typed Gemini preparation keeps already-compact objects and matches the native wire', async () => {
   const [{ call }] = JSON.parse(readFileSync(new URL('gemini.json', fixtureRoot), 'utf8'));
   const body = JSON.parse(call.request);

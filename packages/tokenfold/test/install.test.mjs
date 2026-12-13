@@ -170,6 +170,7 @@ test('fresh packed install outside checkout: public SDK, CLI launcher, missing a
       const source=readFileSync(join(facade,'test',name),'utf8')
         .replaceAll("'../dist/", "'./node_modules/tokenfold/dist/")
         .replaceAll("'./runtime-fixture.mjs'",JSON.stringify(runtimeURL))
+        .replaceAll('../../../eval/research/replay_holdouts/',pathToFileURL(join(root,'eval/research/replay_holdouts')+'/').href)
         .replaceAll('../../../tests/fixtures/sdk-fit/',pathToFileURL(join(root,'tests/fixtures/sdk-fit')+'/').href)
         .replaceAll('../../../tests/fixtures/sdk-prepare/',pathToFileURL(join(root,'tests/fixtures/sdk-prepare')+'/').href);
       writeFileSync(join(install,name),source);

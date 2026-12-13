@@ -7,6 +7,49 @@ import tokenfold
 from tokenfold import _native
 
 
+def test_responses_search_fold_preserves_prefix_and_restores_each_output():
+    from hashlib import sha256
+
+    fixture = Path(__file__).resolve().parents[1] / "eval/research/replay_holdouts/codex-search.json"
+    case = json.loads(fixture.read_bytes())
+
+    def wire(value):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+
+    assert len(case["appended"]) == 3
+    for carry_prepared in (False, True):
+        raw, history = [], []
+        prefix = wire({**case["envelope"], "input": []})[:-2]
+        for turn, additions in enumerate(case["appended"]):
+            raw.extend(additions)
+            original = wire({**case["envelope"], "input": raw})
+            request = {**case["envelope"], "input": history + additions if carry_prepared else list(raw)}
+            before = wire(request)
+            if not carry_prepared:
+                assert wire(tokenfold.prepare_request(request, protocol="openai_responses").output) == original
+            result = tokenfold.prepare_request(request, protocol="openai_responses",
+                                               compressors=["mixed_sections", "log_field_fold"])
+            assert wire(request) == before
+            output = wire(result.output)
+            assert output.startswith(prefix) and output.endswith(b"]}")
+            prefix = output[:-2]
+            history = result.output["input"]
+            restored = json.loads(output)
+            changed = {}
+            for i, item in enumerate(restored["input"]):
+                if item["type"] == "function_call_output":
+                    folded = item["output"]
+                    assert len(folded.encode()) < len(raw[i]["output"].encode())
+                    if folded != request["input"][i]["output"]:
+                        changed[f"/input/{i}/output"] = sha256(wire(folded)).hexdigest()
+                    item["output"] = tokenfold.restore(folded)
+            assert wire(restored) == original
+            assert len(changed) == (int(turn > 0) if carry_prepared else turn)
+            units = [u for u in result.receipt.get("units", []) if u["sha256_before"] != u["sha256_after"]]
+            assert all(u["lossless_proof"] == "text_roundtrip" for u in units)
+            assert {u["path"]: u["sha256_after"] for u in units} == changed
+
+
 def test_public_root_uses_the_staged_sdk():
     for name in ("prepare", "prepare_request", "restore", "retrieve_tool", "stats", "wrap", "Tokenfold"):
         assert callable(getattr(tokenfold, name)), name
