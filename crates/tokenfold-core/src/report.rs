@@ -88,7 +88,7 @@ pub struct WasteIndicator {
     pub tokens_saved: u64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SimulationBlock {
     pub tokens: u64,
     pub exact: bool,

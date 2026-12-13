@@ -2749,6 +2749,7 @@ fn private_attempt_log_keeps_retries_and_never_echoes_request_material() {
     assert_eq!(wait_for_events(&proxy, 2).len(), 2);
     let lines = wait_for_attempt_log(&logfile, 2);
     assert!(!lines.contains("canary") && !lines.contains(&base));
+    assert!(!lines.contains("\"blocks\""));
     let events: Vec<MeasurementEvent> = lines
         .lines()
         .map(|line| tokenfold_core::measurement::parse_event(line).unwrap())
@@ -10009,6 +10010,51 @@ fn body_text(mut response: ureq::http::Response<ureq::Body>) -> String {
         .read_to_string(&mut text)
         .unwrap();
     text
+}
+
+#[test]
+fn provider_events_count_isolated_source_blocks_without_logging_their_contents() {
+    let system = r#"{"role":"system","content":"private-block-system"}"#;
+    let user = r#"{"role":"user", "content":"private-block-\u0061"}"#;
+    let assistant = r#"{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"private-block-tool","arguments":"{}"}}]}"#;
+    let result = r#"{"role":"tool","tool_call_id":"call_1","content":"private-block-result"}"#;
+    let tools = r#"[{ "type":"function", "function":{"name":"private-block-tool"}}]"#;
+    let body = format!(
+        r#"{{"model":"gpt-4.1","messages":[{system}, {user}, {assistant}, {result}, {user}],"tools":{tools}}}"#
+    );
+    let ambiguous =
+        r#"{"messages":[{"role":"user","role":"assistant","content":"private-block-duplicate"}]}"#;
+    let large = body.replace("private-block-system", &"x".repeat(128 * 1024));
+    let cases = [body.as_str(), ambiguous, large.as_str()];
+    let (addr, received) = spawn_echo_upstream_for(cases.len());
+    let proxy = ProxyProcess::start(&format!("http://{addr}"), &["--workers", "1"]);
+    for input in cases {
+        let response = ureq::post(proxy.url("/v1/chat/completions"))
+            .header("Content-Type", "application/json")
+            .send(input.as_bytes())
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(received.lock().unwrap().as_slice(), input.as_bytes());
+    }
+    let events = wait_for_events(&proxy, cases.len());
+    assert_eq!(events.len(), cases.len());
+    let blocks = events[0].blocks.as_ref().unwrap();
+    assert_eq!(blocks.len(), 5);
+    for (kind, span, copies) in [
+        ("system", system, 1),
+        ("user", user, 2),
+        ("assistant", assistant, 1),
+        ("tool_results", result, 1),
+        ("tool_definitions", tools, 1),
+    ] {
+        assert_eq!(
+            blocks[kind].tokens,
+            (span.len().div_ceil(4) * copies) as u64
+        );
+        assert!(!blocks[kind].exact);
+    }
+    assert!(events[1..].iter().all(|event| event.blocks.is_none()));
+    assert!(!proxy.stderr_snapshot().contains("private-block-"));
 }
 
 #[test]

@@ -934,6 +934,19 @@ or via `TOKENFOLD_PROXY_UPSTREAM_POOL_MAX_IDLE` and
 effective values and their sources. Proxies with a nondefault pool are not
 eligible for launcher reuse.
 
+### Conversation block counts
+
+For eligible Chat, Responses, Messages and Gemini requests, terminal proxy
+events on stderr include an optional `blocks` map. Like `tokenfold simulate`,
+this groups source spans by role or content type before rewriting. For example,
+`"user":{"tokens":24,"exact":false}` estimates the user spans at 24 tokens.
+Each span is rounded up separately at four bytes per token. Counts exclude
+surrounding framing and do not add up to the whole request or billed usage.
+
+No text or tool names appear in the map. The proxy omits it from the private
+attempt log and skips it on bypass, ambiguous input, expired inspection,
+requests over 128 KiB or more than 128 spans.
+
 ### Private provider attempt log
 
 `--log-file PATH` writes one JSON line per completed provider attempt, including

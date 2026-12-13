@@ -13,6 +13,23 @@
     "schema_version": { "const": "1.1" },
     "request_id": { "type": "string" },
     "session_id": { "type": ["string", "null"] },
+    "agent_label": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+    "project_hash": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+    "status": { "const": "observed" },
+    "projected_saved_tokens": { "$ref": "#/$defs/count" },
+    "blocks": {
+      "type": "object",
+      "propertyNames": { "enum": ["system", "user", "assistant", "tool_definitions", "tool_results", "reasoning", "media", "other"] },
+      "additionalProperties": {
+        "type": "object",
+        "required": ["tokens", "exact"],
+        "additionalProperties": false,
+        "properties": {
+          "tokens": { "$ref": "#/$defs/count" },
+          "exact": { "type": "boolean" }
+        }
+      }
+    },
     "attempt": { "type": "integer", "minimum": 1 },
     "model": { "$ref": "#/$defs/nullableModelResolution" },
     "policy_revision": { "type": ["string", "null"] },
@@ -27,7 +44,7 @@
     "completion": { "enum": ["completed", "timed_out", "cancelled", "failed"] },
     "upstream_status": { "type": "integer", "minimum": 100, "maximum": 999 },
     "auth_kind": { "enum": ["none", "bearer", "basic", "api_key", "multiple", "other"] },
-    "provider_label": { "enum": ["ollama", "vllm", "llama.cpp", "openai-compatible"] }
+    "provider_label": { "enum": ["ollama", "vllm", "llama.cpp", "openai-compatible", "gemini", "vertex"] }
   },
   "$defs": {
     "count": { "type": "integer", "minimum": 0 },

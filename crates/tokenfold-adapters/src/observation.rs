@@ -82,6 +82,18 @@ mod gemini_replay;
 mod provider;
 mod roles;
 mod simulation;
+
+/// Estimated counts of isolated source spans, before any provider rewrite.
+/// Missing or ambiguous input never yields a partial breakdown.
+pub fn estimate_source_blocks(
+    format: AdapterFormat,
+    body: &[u8],
+    expired: &dyn Fn() -> bool,
+) -> Option<tokenfold_core::report::SimulationBlocks> {
+    simulation::blocks(format, body, false, expired, |span| {
+        Some(ByteHeuristicEstimator.count_bytes(span))
+    })
+}
 mod wire;
 
 /// The canonical OpenAI Chat Completions route.

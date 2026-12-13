@@ -1957,6 +1957,23 @@ fn handle_passthrough(
         return error_response(409, GEMINI_REPLAY_CONFLICT);
     }
 
+    let blocks = adapter
+        .filter(|_| {
+            can_compress_json
+                && has_provider_body
+                && skip_reason.is_none()
+                && config.deadline_ms != Some(0)
+        })
+        .and_then(|format| {
+            recover_private(|| {
+                tokenfold_adapters::observation::estimate_source_blocks(
+                    format,
+                    &body,
+                    &inspection_expired,
+                )
+            })
+            .flatten()
+        });
     let ledger = config.analytics.store();
     let mut forward_body = body;
     let original = (config.observe && can_compress_json && !invalid_json && !inspection_timed_out)
@@ -2323,6 +2340,7 @@ fn handle_passthrough(
         });
     }
     spec.feature_digest = Some(feature_digest.clone());
+    spec.blocks = blocks.map(|counts| counts.into_iter().map(|(k, v)| (k.to_owned(), v)).collect());
     spec.provider_label = upstream.provider_label.clone();
     spec.agent_label.clone_from(&config.attribution_agent);
     spec.project_hash = accounting

@@ -28,13 +28,14 @@
 //! ([`MeasurementEvent::provider_delta_tokens`]): provider prompt count minus local after count,
 //! which is why a local count that over-counts the provider yields a negative number.
 
+use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::errors::TokenFoldError;
-use crate::report::EstimatorInfo;
+use crate::report::{EstimatorInfo, SimulationBlock};
 
 /// Version written for the [`MeasurementEvent`] contract. Minor versions may add fields;
 /// readers reject unsupported major versions.
@@ -210,6 +211,9 @@ pub struct MeasurementSpec {
     pub agent_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_hash: Option<String>,
+    /// Isolated source spans by role, not a partition of the whole request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<BTreeMap<String, SimulationBlock>>,
     /// 1-based attempt number within `request_id` (retries and agent steps increment it).
     pub attempt: u32,
     pub model: Option<ModelResolution>,
@@ -239,6 +243,7 @@ impl MeasurementSpec {
             session_id: None,
             agent_label: None,
             project_hash: None,
+            blocks: None,
             attempt: 1,
             model: None,
             policy_revision: None,
@@ -273,6 +278,7 @@ impl MeasurementSpec {
             session_id: self.session_id.clone(),
             agent_label: self.agent_label.clone(),
             project_hash: self.project_hash.clone(),
+            blocks: self.blocks.clone(),
             attempt: self.attempt,
             model: self.model.clone(),
             policy_revision: self.policy_revision.clone(),
@@ -309,6 +315,9 @@ pub struct MeasurementEvent {
     pub agent_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_hash: Option<String>,
+    /// Isolated source spans by role, not a partition of the whole request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<BTreeMap<String, SimulationBlock>>,
     pub attempt: u32,
     pub model: Option<ModelResolution>,
     pub policy_revision: Option<String>,
@@ -988,6 +997,26 @@ mod tests {
             assert!(error.contains("feature digest"));
             assert!(!error.contains(&invalid));
         }
+    }
+
+    #[test]
+    fn measurement_blocks_are_optional_and_round_trip() {
+        let mut spec = spec();
+        assert!(serde_json::to_value(&spec).unwrap().get("blocks").is_none());
+        spec.blocks = Some(BTreeMap::from([(
+            "user".into(),
+            SimulationBlock {
+                tokens: 12,
+                exact: false,
+            },
+        )]));
+        let (_, events) = forward(b"{}", spec);
+        let wire = serde_json::to_value(&events[0]).unwrap();
+        assert_eq!(
+            wire["blocks"],
+            serde_json::json!({"user":{"tokens":12,"exact":false}})
+        );
+        assert_eq!(parse_event(&wire.to_string()).unwrap(), events[0]);
     }
 
     #[test]
