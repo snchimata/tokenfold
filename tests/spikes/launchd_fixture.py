@@ -292,9 +292,15 @@ def exercise(report, uid, manager):
             require(code == 0, "kickstart")
             deadline = time.monotonic() + 4
             while True:
-                inspect("started")
-                if report["started"]["state"] == "running":
-                    break
+                try:
+                    inspect("started")
+                except ProbeError as error:
+                    # kickstart can return before launchd reports a stable state.
+                    if str(error) != "state":
+                        raise
+                else:
+                    if report["started"]["state"] == "running":
+                        break
                 require(time.monotonic() < deadline, "running")
                 time.sleep(0.1)
         finally:

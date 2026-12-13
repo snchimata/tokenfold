@@ -40,13 +40,14 @@ class LaunchdFixture(unittest.TestCase):
             manager.assert_not_called()
 
     def test_only_matching_jobs_can_be_started_or_unloaded(self):
-        for change in (None, "running", "generation", "override", "replacement"):
+        for change in (None, "starting", "stuck", "running", "generation", "override", "replacement"):
             calls = []
+            polls = 0
             loaded = None
             running = False
 
             def manager(action, *args):
-                nonlocal loaded, running
+                nonlocal loaded, running, polls
                 calls.append(action)
                 if action == "print-disabled":
                     if loaded and change == "override":
@@ -68,6 +69,10 @@ class LaunchdFixture(unittest.TestCase):
                     path, job = loaded
                     marker = job["EnvironmentVariables"]["TOKENFOLD_FIXTURE_ID"]
                     record = RECORD.replace(PATH, str(path)).replace(LABEL, job["Label"])
+                    if report["stage"] == "started":
+                        polls += 1
+                        if change == "stuck" or (change == "starting" and polls == 1):
+                            record = record.replace("state = running", "state = " + SECRET)
                     if not running:
                         record = record.replace("state = running", "state = not running").replace("\tpid = 8888\n", "")
                     if report["stage"] == "after_conflict" and change == "replacement":
@@ -88,14 +93,23 @@ class LaunchdFixture(unittest.TestCase):
                 return 0, SECRET
 
             report = {}
-            if change:
+            if change == "stuck":
+                with patch.object(probe.time, "monotonic", side_effect=[0, 4, 5]), \
+                        self.assertRaisesRegex(probe.ProbeError, "^running$"):
+                    probe.exercise(report, 501, manager)
+                self.assertNotIn("started", report)
+                self.assertEqual(calls.count("bootout"), 1)
+            elif change and change != "starting":
                 reason = {"override": "override", "replacement": "plist identity"}.get(change, "generation")
                 with self.assertRaisesRegex(probe.ProbeError, reason):
                     probe.exercise(report, 501, manager)
                 self.assertEqual(calls.count("kickstart"), int(change == "running"), change)
+                self.assertEqual(polls, int(change == "running"))
                 self.assertNotIn("bootout", calls)
             else:
                 probe.exercise(report, 501, manager)
+                self.assertEqual(polls, 2 if change == "starting" else 1)
+                self.assertEqual(report["started"]["state"], "running")
                 self.assertEqual(calls.count("bootout"), 1)
                 self.assertEqual(report["stage"], "complete")
             self.assertNotIn(SECRET, str(report))
