@@ -3,6 +3,10 @@
 
 # RFC 6455's public example nonce in a loopback WebSocket test.
 61e25a595a1801e4a8a9687f4dc2d7874cd26492:crates/tokenfold-proxy/tests/proxy.rs:generic-api-key:1688
+c999a247d8af1b65cafc7e3ad80f889e9aa099d0:crates/tokenfold-proxy/tests/proxy.rs:generic-api-key:1751
+
+# Synthetic master key in the isolated LiteLLM loopback documentation example.
+6019800db7f65e07edfd2def09dfee9f74f9c771:docs/integrations/litellm.md:generic-api-key:25
 
 # Short synthetic PEM test fixtures, not cryptographic keys.
 fc82c82271dad549611887ee8329bd673e0c3a13:crates/tokenfold-core/src/transforms/redaction.rs:private-key:220
