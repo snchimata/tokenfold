@@ -1381,11 +1381,20 @@ fn running_json_candidate_proof_stays_within_deadline_tolerance() {
 #[test]
 #[ignore = "wall-clock qualification; run serially on a quiet host"]
 fn running_shell_transform_deadlines_keep_the_last_verified_bytes_within_tolerance() {
-    let input = b"x\n".repeat(2_000_000);
     assert_stage_deadline(
-        &input,
+        &b"x\n".repeat(8_000_000),
         InputFormat::CommandOutput,
-        &[TransformId::LogCompaction, TransformId::DiffCompaction],
+        &[TransformId::LogCompaction],
+    );
+    // Plain lines are rejected before diff compaction can exercise its deadline.
+    let diff = format!(
+        "--- a/file\n+++ b/file\n@@ -1,2000001 +1,2000001 @@\n{}-old\n+new\n",
+        " \n".repeat(2_000_000)
+    );
+    assert_stage_deadline(
+        diff.as_bytes(),
+        InputFormat::CommandOutput,
+        &[TransformId::DiffCompaction],
     );
 }
 

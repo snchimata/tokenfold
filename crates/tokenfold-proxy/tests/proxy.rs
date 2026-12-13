@@ -7924,14 +7924,29 @@ fn forwarding_compression_deadline_probe(
                 let event_count = sample + 1;
                 let events = wait_for_events(&proxy, event_count);
                 let event = &events[event_count - 1];
-                if anthropic {
+                // A kept observation baseline has no report. A rewrite publishes only
+                // byte estimates; the legacy envelope path reports the model tokenizer.
+                if flags.is_empty() {
+                    if sent == baseline {
+                        assert!(event.estimator.is_none());
+                        assert_eq!(event.local_before_tokens, None);
+                        assert_eq!(event.local_after_tokens, None);
+                    } else {
+                        let basis = event.estimator.as_ref().unwrap();
+                        assert_eq!(basis.backend, "heuristic");
+                        assert!(!basis.is_exact);
+                        assert_eq!(event.local_before_tokens, Some(raw.len().div_ceil(4)));
+                        assert_eq!(event.local_after_tokens, Some(sent.len().div_ceil(4)));
+                    }
+                } else if anthropic || model_dir.is_some() {
                     let basis = event.estimator.as_ref().unwrap();
-                    assert_eq!(basis.model.as_deref(), Some("o200k_base"));
-                    assert!(!basis.is_exact);
-                } else if model_dir.is_some() && flags.is_empty() {
-                    let basis = event.estimator.as_ref().unwrap();
-                    assert_eq!(basis.model.as_deref(), Some("cl100k_base"));
-                    assert!(basis.is_exact);
+                    let model = if anthropic {
+                        "o200k_base"
+                    } else {
+                        "cl100k_base"
+                    };
+                    assert_eq!(basis.model.as_deref(), Some(model));
+                    assert_eq!(basis.is_exact, !anthropic);
                 }
                 let micros = event.local_transform_micros.unwrap();
                 if first_request_only || sample != 0 {
