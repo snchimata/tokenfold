@@ -236,7 +236,7 @@ and verify the listener is yours before entering credentials in the host.
 These are configuration guides, not tested client versions. Remote clients
 cannot reach your loopback listener; do not expose it to work around that.
 
-Launch Claude Code, Gemini CLI, OpenCode or a supported Codex session through a local proxy:
+List the supported launch targets or preview a session through a local proxy:
 
 ```bash
 tokenfold launch --list
@@ -282,6 +282,24 @@ headless use, not cloud or server commands. Native configuration, other
 providers and tools can still bypass this route. These targets are not a
 network sandbox. Check proxy traffic before relying on routing. The launcher
 accepts only the OpenAI origin or a numeric loopback HTTP test origin for them.
+
+Three additional experimental launch routes use fixed model settings. Check
+`tokenfold launch <agent> --dry-run` first. Native qualification is pending;
+use trusted profiles and verify routing before sending sensitive input.
+
+- `kimi` (Kimi CLI 1.52.0) uses `KIMI_API_KEY`, `kimi-k2.5` and the Moonshot
+  API at `https://api.moonshot.ai`, not subscription login. The launcher
+  supplies a clean inline config; global MCP settings can still apply.
+- `vibe` (Mistral Vibe 3.2.3) uses `MISTRAL_API_KEY`, `mistral-large-4-0`
+  and `https://api.mistral.ai`. It supplies the provider and model in the
+  child environment and disables shared app-server reuse.
+- `omp` (Oh My Pi 19.6.0) uses `OPENAI_API_KEY` and `gpt-4o-mini` with the
+  OpenAI API. It points `PI_CODING_AGENT_DIR` at a dedicated `omp` directory
+  inside Tokenfold's data directory. Each launch temporarily installs
+  `models.yml` there with a key reference, never the key. The launcher
+  restores the prior bytes or removes its file on exit and refuses to
+  overwrite concurrent changes. The next launch recovers interrupted edits.
+  Agent state may persist there even with a stateless **proxy**.
 
 For Gemini CLI **0.73.0**, use a trusted project and an authentication
 mode that matches the CLI settings. Preview with `tokenfold launch gemini

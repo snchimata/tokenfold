@@ -38,6 +38,9 @@ enum Agent {
     Aider,
     Goose,
     Openhands,
+    Kimi,
+    Vibe,
+    Omp,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -56,7 +59,7 @@ struct Target<'a> {
     recorded_version: &'static str,
 }
 
-const TARGETS: [Target<'static>; 7] = [
+const TARGETS: [Target<'static>; 10] = [
     Target {
         agent: Agent::Claude,
         routing: Routing::Env,
@@ -98,6 +101,24 @@ const TARGETS: [Target<'static>; 7] = [
         routing: Routing::Env,
         upstream: "https://api.openai.com",
         recorded_version: "1.16.0",
+    },
+    Target {
+        agent: Agent::Kimi,
+        routing: Routing::Env,
+        upstream: "https://api.moonshot.ai",
+        recorded_version: "1.52.0",
+    },
+    Target {
+        agent: Agent::Vibe,
+        routing: Routing::Env,
+        upstream: "https://api.mistral.ai",
+        recorded_version: "3.2.3",
+    },
+    Target {
+        agent: Agent::Omp,
+        routing: Routing::File,
+        upstream: "https://api.openai.com",
+        recorded_version: "19.6.0",
     },
 ];
 
@@ -334,7 +355,7 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
                 argv.extend(["--model".into(), claude_model(&model, args.one_million)?]);
             }
         }
-        Agent::Aider | Agent::Goose | Agent::Openhands => {
+        Agent::Aider | Agent::Goose | Agent::Openhands | Agent::Kimi | Agent::Vibe | Agent::Omp => {
             if args.mcp
                 || args.one_million
                 || args.tool_search.is_some()
@@ -347,10 +368,13 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
             }
             if upstream != target.upstream && !upstream.starts_with("http://") {
                 return Err(invalid(
-                    "this target requires the OpenAI API or a numeric loopback HTTP upstream",
+                    "this target requires its registered API origin or numeric loopback HTTP",
                 ));
             }
             let (name, key) = match agent {
+                Agent::Kimi => ("kimi", "KIMI_API_KEY"),
+                Agent::Vibe => ("vibe", "MISTRAL_API_KEY"),
+                Agent::Omp => ("omp", "OPENAI_API_KEY"),
                 Agent::Aider => ("aider", "OPENAI_API_KEY"),
                 Agent::Goose => ("goose", "OPENAI_API_KEY"),
                 Agent::Openhands => ("openhands", "LLM_API_KEY"),
@@ -360,6 +384,23 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
                 let Some(arg) = arg.to_str() else { return true };
                 let flag = arg.split('=').next().unwrap_or_default();
                 match agent {
+                    Agent::Kimi | Agent::Vibe | Agent::Omp => {
+                        flag.starts_with("-m")
+                            || matches!(
+                                flag,
+                                "--model"
+                                    | "--provider"
+                                    | "--config"
+                                    | "--config-file"
+                                    | "--profile"
+                                    | "--agent-dir"
+                                    | "--api-key"
+                                    | "--base-url"
+                                    | "--agent"
+                                    | "--models"
+                                    | "--settings"
+                            )
+                    }
                     Agent::Aider => {
                         flag.starts_with("-c")
                             || (flag.len() > 2
@@ -383,7 +424,11 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
                     "conflicting native routing or configuration option",
                 ));
             }
-            if agent == Agent::Goose {
+            if agent == Agent::Kimi {
+                argv.extend(["--config".into(), r#"{"telemetry":false}"#.into()]);
+            } else if agent == Agent::Omp {
+                argv.extend(["--model".into(), "tokenfold/gpt-4o-mini".into()]);
+            } else if agent == Agent::Goose {
                 if args.forwarded.first().is_some_and(|a| a != "run")
                     || (!args.dry_run && args.forwarded.is_empty())
                 {
@@ -410,6 +455,31 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
             let route_env = |origin: &str| {
                 let base = format!("{origin}/v1");
                 match agent {
+                    Agent::Kimi => vec![
+                        ("KIMI_BASE_URL", base),
+                        ("KIMI_MODEL_NAME", "kimi-k2.5".into()),
+                        ("KIMI_CLI_NO_AUTO_UPDATE", "1".into()),
+                        ("KIMI_DISABLE_TELEMETRY", "1".into()),
+                    ],
+                    Agent::Vibe => {
+                        let providers = serde_json::json!([{
+                            "name":"tokenfold", "api_base":base,
+                            "api_key_env_var":"MISTRAL_API_KEY", "api_style":"openai",
+                            "backend":"mistral", "preserve_api_base":true
+                        }]);
+                        let models = serde_json::json!({"tokenfold":{
+                            "name":"mistral-large-4-0", "provider":"tokenfold",
+                            "alias":"tokenfold", "max_context_length":32768
+                        }});
+                        vec![
+                            ("VIBE_PROVIDERS", providers.to_string()),
+                            ("VIBE_MODELS", models.to_string()),
+                            ("VIBE_ACTIVE_MODEL", "tokenfold".into()),
+                            ("VIBE_ENABLE_TELEMETRY", "false".into()),
+                            ("VIBE_EXPERIMENTAL_SHARED_APP_SERVER", "0".into()),
+                        ]
+                    }
+                    Agent::Omp => vec![],
                     Agent::Aider => vec![
                         ("OPENAI_API_BASE", base.clone()),
                         ("OPENAI_BASE_URL", base.clone()),
@@ -440,11 +510,28 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
                 let mut child = runtime::local_command(name)?;
                 child.envs(env).args(&argv).args(&args.forwarded);
                 return runtime::run(agent, config, &upstream, port, mode, None, |address| {
-                    child.envs(route_env(&format!("http://{address}")));
-                    Ok((child, None))
+                    let origin = format!("http://{address}");
+                    child.envs(route_env(&origin));
+                    let route = if agent == Agent::Omp {
+                        let root = tokenfold_core::paths::data_dir();
+                        let config=serde_json::json!({"providers":{"tokenfold":{
+                            "baseUrl":format!("{origin}/v1"),"api":"openai-completions",
+                            "apiKey":"OPENAI_API_KEY","models":[{"id":"gpt-4o-mini","name":"gpt-4o-mini"}]
+                        }}}).to_string();
+                        child
+                            .env("PI_CODING_AGENT_DIR", root.join("omp"))
+                            .env_remove("PI_PROFILE");
+                        Some(crate::agent_config::ProjectRoute::omp(&root, &config)?)
+                    } else {
+                        None
+                    };
+                    Ok((child, route))
                 });
             }
             env.extend(route_env(&local));
+            if agent == Agent::Omp {
+                env.insert("PI_CODING_AGENT_DIR", "$TOKENFOLD_DATA_DIR/omp".into());
+            }
         }
         Agent::Gemini => {
             if args.mcp
@@ -646,7 +733,9 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
             },
             env,
             argv,
-            files: if args.standalone {
+            files: if agent == Agent::Omp {
+                &["$TOKENFOLD_DATA_DIR/omp/models.yml"]
+            } else if args.standalone {
                 &[".opencode/tokenfold.json"]
             } else if args.project_settings {
                 &[".claude/settings.local.json"]
@@ -680,7 +769,14 @@ fn mcp_args(agent: Agent, local: &str) -> [String; 2] {
             }}});
             ["--mcp-config".into(), config.to_string()]
         }
-        Agent::Opencode | Agent::Gemini | Agent::Aider | Agent::Goose | Agent::Openhands => {
+        Agent::Opencode
+        | Agent::Gemini
+        | Agent::Aider
+        | Agent::Goose
+        | Agent::Openhands
+        | Agent::Kimi
+        | Agent::Vibe
+        | Agent::Omp => {
             unreachable!("target rejects --mcp")
         }
         Agent::Codex => [

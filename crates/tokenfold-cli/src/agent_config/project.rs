@@ -31,6 +31,21 @@ impl ProjectRoute {
         Self::start(project, Integration::OpenCodeRoute, config)
     }
 
+    pub(crate) fn omp(root: &Path, config: &str) -> Result<Self, TokenFoldError> {
+        if !root.is_absolute() {
+            return Err(config_error("OMP requires an absolute Tokenfold data root"));
+        }
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(root)?;
+        Self::start(root, Integration::OmpRoute, config)
+    }
+
     fn start(
         project: &Path,
         integration: Integration,
@@ -57,7 +72,7 @@ impl ProjectRoute {
         let current = read(&path)?;
         let installed = match integration {
             HOOK => jsonc::insert_route(current.as_deref().unwrap_or(b"{}"), value)?,
-            Integration::OpenCodeRoute => value.as_bytes().to_vec(),
+            Integration::OpenCodeRoute | Integration::OmpRoute => value.as_bytes().to_vec(),
             _ => return Err(config_error("unsupported project route")),
         };
         if installed.len() as u64 > MAX_FILE {

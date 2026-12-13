@@ -30,6 +30,7 @@ pub(super) enum Integration {
     Host(&'static hosts::Host),
     ClaudeOutputHook,
     OpenCodeRoute,
+    OmpRoute,
     Codex {
         mcp: bool,
         route: bool,
@@ -44,6 +45,7 @@ impl Integration {
             Self::Codex { .. } => project.join(".codex").join("config.toml"),
             Self::Mcp(_) => project.join(".mcp.json"),
             Self::Host(host) => project.join(host.path),
+            Self::OmpRoute => project.join("omp").join("models.yml"),
             Self::OpenCodeRoute => project.join(".opencode").join("tokenfold.json"),
             Self::ClaudeOutputHook => project.join(".claude").join("settings.local.json"),
         }

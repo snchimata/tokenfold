@@ -50,7 +50,7 @@ fn launch_lists_routes_without_discovering_agents_or_config() {
         .unwrap();
     assert!(output.status.success(), "{:?}", output);
     let list: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(list.as_array().unwrap().len(), 7);
+    assert_eq!(list.as_array().unwrap().len(), 10);
     assert_eq!(list[0]["agent"], "claude");
     assert_eq!(list[0]["routing"], "env");
     assert_eq!(list[0]["upstream"], "https://api.anthropic.com");
@@ -66,13 +66,13 @@ fn launch_lists_routes_without_discovering_agents_or_config() {
         list[3]["upstream"],
         "https://generativelanguage.googleapis.com"
     );
-    for (target, name) in list.as_array().unwrap()[4..]
-        .iter()
-        .zip(["aider", "goose", "openhands"])
-    {
+    for (target, (name, _)) in list.as_array().unwrap()[4..].iter().zip(ROUTED_AGENTS) {
         assert_eq!(target["agent"], name);
-        assert_eq!(target["routing"], "env");
-        assert_eq!(target["upstream"], "https://api.openai.com");
+        assert_eq!(
+            target["routing"],
+            if name == "omp" { "file" } else { "env" }
+        );
+        assert_eq!(target["upstream"], agent_origin(name));
     }
     assert!(!root.exists());
 }
@@ -186,6 +186,9 @@ fn launch_quiet_env_previews_exact_child_values_for_all_routes() {
         "aider",
         "goose",
         "openhands",
+        "kimi",
+        "vibe",
+        "omp",
     ] {
         let mut command = Command::new(bin());
         clear_gemini_env(&mut command);
@@ -212,7 +215,7 @@ fn launch_quiet_env_previews_exact_child_values_for_all_routes() {
         let quiet: serde_json::Value = serde_json::from_slice(&quiet.stdout).unwrap();
         assert_eq!(quiet["env"], expected, "{agent}");
         assert_eq!(quiet["argv"], default["argv"], "{agent}");
-        assert_eq!(quiet["files"], serde_json::json!([]));
+        assert_eq!(quiet["files"], default["files"], "{agent}");
     }
     let list = Command::new(bin())
         .args(["launch", "--list", "--quiet-env"])
@@ -394,7 +397,7 @@ fn clear_gemini_env(command: &mut Command) {
     }
 }
 
-const OPENAI_ENV_ROUTES: [(&str, &[&str]); 3] = [
+const ROUTED_AGENTS: [(&str, &[&str]); 6] = [
     (
         "aider",
         &[
@@ -406,10 +409,28 @@ const OPENAI_ENV_ROUTES: [(&str, &[&str]); 3] = [
     ),
     ("goose", &["run", "-t", "literal prompt"]),
     ("openhands", &["-t", "literal prompt"]),
+    ("kimi", &["-p", "literal prompt"]),
+    ("vibe", &["-p", "literal prompt"]),
+    ("omp", &["-p", "literal prompt"]),
 ];
 
-fn openai_env_fixture(cmd: &mut Command) {
-    cmd.env_remove("OPENAI_API_KEY")
+fn agent_origin(name: &str) -> &'static str {
+    match name {
+        "kimi" => "https://api.moonshot.ai",
+        "vibe" => "https://api.mistral.ai",
+        _ => "https://api.openai.com",
+    }
+}
+
+fn agent_env_fixture(cmd: &mut Command) {
+    cmd.env_remove("KIMI_API_KEY")
+        .env_remove("MISTRAL_API_KEY")
+        .env_remove("PI_CODING_AGENT_DIR")
+        .env_remove("VIBE_PROVIDERS")
+        .env_remove("VIBE_ACTIVE_MODEL")
+        .env_remove("KIMI_MODEL_NAME")
+        .env_remove("KIMI_BASE_URL")
+        .env_remove("OPENAI_API_KEY")
         .env_remove("LLM_API_KEY")
         .env("LLM_MODEL", "openai/gpt-4o-mini")
         .env("OPENAI_BASE_URL", "https://stale.invalid/v1")
@@ -421,11 +442,11 @@ fn openai_env_fixture(cmd: &mut Command) {
 }
 
 #[test]
-fn launch_openai_env_agents_preview_without_credentials_or_discovery() {
+fn launch_routed_agents_preview_without_credentials_or_discovery() {
     let root = unique_temp_dir("openai_env_preview");
     let preview = |agent: &str, args: &[&str]| {
         let mut cmd = Command::new(bin());
-        openai_env_fixture(&mut cmd);
+        agent_env_fixture(&mut cmd);
         cmd.args(["launch", agent, "--dry-run", "--"])
             .args(args)
             .env("TOKENFOLD_PORT", "8791")
@@ -435,12 +456,20 @@ fn launch_openai_env_agents_preview_without_credentials_or_discovery() {
             .unwrap()
     };
     let api = "http://127.0.0.1:8791/v1";
-    for (agent, args) in OPENAI_ENV_ROUTES {
+    for (agent, args) in ROUTED_AGENTS {
         let out = preview(agent, args);
         assert!(out.status.success(), "{agent}: {out:?}");
         let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(plan["routing"], "env");
-        assert_eq!(plan["files"], serde_json::json!([]));
+        if agent == "omp" {
+            assert_eq!(plan["routing"], "file");
+            assert_eq!(
+                plan["files"],
+                serde_json::json!(["$TOKENFOLD_DATA_DIR/omp/models.yml"])
+            );
+        } else {
+            assert_eq!(plan["routing"], "env");
+            assert_eq!(plan["files"], serde_json::json!([]));
+        }
         assert!(!plan.to_string().contains("literal prompt"));
         assert!(!plan.to_string().contains("stale.invalid"));
         let env = &plan["env"];
@@ -464,6 +493,28 @@ fn launch_openai_env_agents_preview_without_credentials_or_discovery() {
                 assert_eq!(env["OPENAI_BASE_URL"], api);
                 assert_eq!(env["OPENAI_BASE_PATH"], "v1/chat/completions");
             }
+            "kimi" => {
+                assert_eq!(
+                    plan["argv"],
+                    serde_json::json!(["--config", r#"{"telemetry":false}"#])
+                );
+                assert_eq!(env["KIMI_BASE_URL"], api);
+                assert_eq!(env["KIMI_MODEL_NAME"], "kimi-k2.5");
+                assert_eq!(env["KIMI_CLI_NO_AUTO_UPDATE"], "1");
+            }
+            "vibe" => {
+                let providers: serde_json::Value =
+                    serde_json::from_str(env["VIBE_PROVIDERS"].as_str().unwrap()).unwrap();
+                assert_eq!(providers[0]["api_base"], api);
+                assert_eq!(env["VIBE_ACTIVE_MODEL"], "tokenfold");
+            }
+            "omp" => {
+                assert_eq!(
+                    plan["argv"],
+                    serde_json::json!(["--model", "tokenfold/gpt-4o-mini"])
+                );
+                assert_eq!(env["PI_CODING_AGENT_DIR"], "$TOKENFOLD_DATA_DIR/omp");
+            }
             _ => {
                 assert_eq!(plan["argv"], serde_json::json!(["--override-with-envs"]));
                 assert_eq!(env["LLM_BASE_URL"], api);
@@ -475,6 +526,8 @@ fn launch_openai_env_agents_preview_without_credentials_or_discovery() {
         ("goose", &["run", "--provider", "other"]),
         ("goose", &["session"]),
         ("openhands", &["--llm-config=other"]),
+        ("kimi", &["--config", "{}"]),
+        ("omp", &["--model", "other/model"]),
     ] {
         let out = preview(agent, args);
         assert!(
@@ -1103,7 +1156,7 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
             .env_remove("TOKENFOLD_TEST_PROJECT")
             .env_remove("TOKENFOLD_TEST_FILE")
             .env_remove("TOKENFOLD_TEST_GEMINI")
-            .env_remove("TOKENFOLD_TEST_OPENAI_AGENT")
+            .env_remove("TOKENFOLD_TEST_ROUTED_AGENT")
             .current_dir(&scratch);
         command
     };
@@ -1238,7 +1291,7 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
         std::fs::remove_file(&ended).unwrap();
     }
     std::fs::remove_file(gemini).unwrap();
-    for (name, args) in OPENAI_ENV_ROUTES {
+    for (name, args) in ROUTED_AGENTS {
         let path = root.join(format!("{name}{suffix}"));
         std::fs::copy(&agent, &path).unwrap();
         let mut cmd = prepare(
@@ -1250,13 +1303,14 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
             false,
             &[name],
         );
-        openai_env_fixture(&mut cmd);
+        agent_env_fixture(&mut cmd);
         cmd.arg("--")
             .args(args)
-            .env("TOKENFOLD_TEST_OPENAI_AGENT", name)
+            .env("TOKENFOLD_TEST_ROUTED_AGENT", name)
+            .env("TOKENFOLD_DATA_DIR", project.join("data"))
             .env(
                 "TOKENFOLD_TEST_PROXY_FINGERPRINT",
-                tokenfold_core::retrieval_store::hex_sha256(b"https://api.openai.com"),
+                tokenfold_core::retrieval_store::hex_sha256(agent_origin(name).as_bytes()),
             );
         let denied = cmd.output().unwrap();
         assert!(
@@ -1267,11 +1321,18 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
             !ended.exists(),
             "missing credentials must fail before starting the proxy"
         );
-        let key = if name == "openhands" {
-            "LLM_API_KEY"
-        } else {
-            "OPENAI_API_KEY"
+        let key = match name {
+            "openhands" => "LLM_API_KEY",
+            "kimi" => "KIMI_API_KEY",
+            "vibe" => "MISTRAL_API_KEY",
+            _ => "OPENAI_API_KEY",
         };
+        let models = project.join("data/omp/models.yml");
+        let original = b"# existing profile\r\nproviders: {}\r\n";
+        if name == "omp" {
+            std::fs::create_dir_all(models.parent().unwrap()).unwrap();
+            std::fs::write(&models, original).unwrap();
+        }
         cmd.env(key, "synthetic-agent-key");
         if name == "openhands" {
             let wrong = cmd.env("LLM_MODEL", "other/model").output().unwrap();
@@ -1284,6 +1345,25 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
         }
         let out = cmd.output().unwrap();
         assert_eq!(out.status.code(), Some(47), "{name}: {out:?}");
+        if matches!(name, "vibe" | "omp") {
+            let document: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            let url = if name == "omp" {
+                assert_eq!(std::fs::read(&models).unwrap(), original);
+                &document["providers"]["tokenfold"]["baseUrl"]
+            } else {
+                &document[0]["api_base"]
+            };
+            let socket: std::net::SocketAddr = url
+                .as_str()
+                .unwrap()
+                .strip_prefix("http://")
+                .unwrap()
+                .strip_suffix("/v1")
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(socket.ip().is_loopback() && socket.port() != 0);
+        }
         assert!(!String::from_utf8_lossy(&out.stdout).contains("synthetic-agent-key"));
         assert!(!String::from_utf8_lossy(&out.stderr).contains("synthetic-agent-key"));
         assert_eq!(std::fs::read(&ended).unwrap(), b"closed");

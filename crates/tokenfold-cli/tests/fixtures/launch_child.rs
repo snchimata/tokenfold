@@ -76,11 +76,12 @@ fn main() {
         }
         std::process::exit(47);
     } else {
-        let base = if let Ok(name) = env::var("TOKENFOLD_TEST_OPENAI_AGENT") {
-            let credential = if name == "openhands" {
-                "LLM_API_KEY"
-            } else {
-                "OPENAI_API_KEY"
+        let base = if let Ok(name) = env::var("TOKENFOLD_TEST_ROUTED_AGENT") {
+            let credential = match name.as_str() {
+                "openhands" => "LLM_API_KEY",
+                "kimi" => "KIMI_API_KEY",
+                "vibe" => "MISTRAL_API_KEY",
+                _ => "OPENAI_API_KEY",
             };
             assert_eq!(env::var(credential).as_deref(), Ok("synthetic-agent-key"));
             match name.as_str() {
@@ -121,6 +122,43 @@ fn main() {
                         .strip_suffix("/v1")
                         .unwrap()
                         .to_owned()
+                }
+                "kimi" => {
+                    assert_eq!(
+                        args,
+                        ["--config", r#"{"telemetry":false}"#, "-p", "literal prompt"]
+                    );
+                    assert_eq!(env::var("KIMI_MODEL_NAME").as_deref(), Ok("kimi-k2.5"));
+                    assert_eq!(env::var("KIMI_CLI_NO_AUTO_UPDATE").as_deref(), Ok("1"));
+                    env::var("KIMI_BASE_URL")
+                        .unwrap()
+                        .strip_suffix("/v1")
+                        .unwrap()
+                        .to_owned()
+                }
+                "vibe" | "omp" => {
+                    assert!(env::var("NO_PROXY").unwrap().contains("127.0.0.1"));
+                    let config = if name == "vibe" {
+                        assert_eq!(args, ["-p", "literal prompt"]);
+                        assert_eq!(env::var("VIBE_ACTIVE_MODEL").as_deref(), Ok("tokenfold"));
+                        env::var("VIBE_PROVIDERS").unwrap()
+                    } else {
+                        assert_eq!(
+                            args,
+                            ["--model", "tokenfold/gpt-4o-mini", "-p", "literal prompt"]
+                        );
+                        let dir =
+                            std::path::PathBuf::from(env::var_os("PI_CODING_AGENT_DIR").unwrap());
+                        assert!(dir.is_absolute());
+                        assert_eq!(
+                            dir,
+                            std::path::PathBuf::from(env::var_os("TOKENFOLD_DATA_DIR").unwrap())
+                                .join("omp")
+                        );
+                        std::fs::read_to_string(dir.join("models.yml")).unwrap()
+                    };
+                    println!("{config}");
+                    std::process::exit(47);
                 }
                 _ => panic!("unknown agent"),
             }
