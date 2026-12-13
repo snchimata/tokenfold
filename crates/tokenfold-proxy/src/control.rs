@@ -112,7 +112,7 @@ impl Metrics {
         }
     }
 
-    pub(crate) fn render(&self) -> String {
+    pub(crate) fn render(&self, queue_depth: usize) -> String {
         let state = *self.lock();
         let mut out = String::new();
         for (name, help, value) in [
@@ -133,6 +133,13 @@ impl Metrics {
             )
             .unwrap();
         }
+        writeln!(
+            out,
+            "# HELP tokenfold_proxy_queue_depth Requests waiting for a worker.\n\
+             # TYPE tokenfold_proxy_queue_depth gauge\n\
+             tokenfold_proxy_queue_depth {queue_depth}"
+        )
+        .unwrap();
         state.request.render(
             &mut out,
             "tokenfold_proxy_request_duration_seconds",
@@ -169,10 +176,12 @@ mod tests {
         metrics.record_preparation(Some(500_000), Some((100, 105)));
         metrics.record_request(Duration::from_millis(25));
         metrics.record_queue_rejection();
-        let text = metrics.render();
+        let text = metrics.render(3);
         for expected in [
             "tokenfold_proxy_requests_processed_total 1",
             "tokenfold_proxy_queue_rejected_total 1",
+            "# TYPE tokenfold_proxy_queue_depth gauge",
+            "tokenfold_proxy_queue_depth 3",
             "tokenfold_proxy_request_duration_seconds_bucket{le=\"0.01\"} 0",
             "tokenfold_proxy_request_duration_seconds_bucket{le=\"0.025\"} 1",
             "tokenfold_proxy_local_transform_duration_seconds_bucket{le=\"0.001\"} 1",

@@ -4,6 +4,7 @@ mod codex_doctor;
 mod config;
 mod diff;
 mod doctor_route;
+mod doctor_store;
 mod format;
 mod hook;
 mod launch;
@@ -2416,6 +2417,7 @@ fn cmd_doctor(
 ) -> Result<i32, TokenFoldError> {
     let tiktoken_available = TiktokenEstimator::o200k_base().is_ok();
     let (proxies, sessions) = proxy_discovery::discover_with_status();
+    let (store_status, store_reason) = doctor_store::check(global.config.as_deref());
     let resolved = config::resolve(&CliOverrides::default(), global.config.as_deref());
     let config_path = resolved.as_ref().ok().and_then(|r| r.config_path.as_ref());
     let config_error = resolved.as_ref().err().map(ToString::to_string);
@@ -2473,6 +2475,7 @@ fn cmd_doctor(
             "config_error": config_error,
             "agent": if all {None} else {agents.first()},
             "sessions": sessions,
+            "mcp_store": {"status":store_status,"reason":store_reason},
             "proxies": proxies,
             "local": local,
             "rtk": {
@@ -2504,6 +2507,11 @@ fn cmd_doctor(
         }
         if let Some(e) = &config_error {
             println!("  config error: {e}");
+        }
+        if store_status == "mismatch" {
+            println!(
+                "  warning: separate stdio MCP and proxy retrieval stores differ ({store_reason}); use the same filesystem root or the proxy's HTTP MCP endpoint"
+            );
         }
         if proxies.is_empty() {
             println!("  proxy: no verified local proxies");

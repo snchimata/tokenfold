@@ -2199,6 +2199,7 @@ version = "0.6.2"
 dependencies = [
  "clap",
  "ctrlc",
+ "getrandom 0.3.4",
  "http 1.4.2",
  "httparse",
  "rustix",

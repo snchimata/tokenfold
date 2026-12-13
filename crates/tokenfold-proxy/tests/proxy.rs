@@ -1989,6 +1989,14 @@ fn raw_request(addr: &str, raw: &str) -> String {
 }
 
 fn small_framed_response(reader: &mut impl BufRead, phase: &str) -> (String, String, Vec<u8>) {
+    framed_response(reader, phase, 1024)
+}
+
+fn framed_response(
+    reader: &mut impl BufRead,
+    phase: &str,
+    limit: usize,
+) -> (String, String, Vec<u8>) {
     // Validate the HTTP frame without depending on raw TCP EOF delivery on Windows.
     let mut status = String::new();
     let count = reader
@@ -2020,7 +2028,7 @@ fn small_framed_response(reader: &mut impl BufRead, phase: &str) -> (String, Str
         })
         .unwrap_or_else(|| panic!("{phase}: missing exact response body length"));
     assert!(
-        length <= 1024,
+        length <= limit,
         "{phase}: unexpected response length: {length}"
     );
     let mut body = vec![0; length];
@@ -8779,6 +8787,18 @@ fn a_full_worker_queue_refuses_a_normal_expect_request_before_continue() {
     assert!(status.starts_with("HTTP/1.1 200 "), "{status}");
     assert_eq!(body, b"second");
     provider.join().unwrap();
+
+    let metrics = body_text(ureq::get(proxy.url("/metrics")).call().unwrap());
+    assert!(
+        metrics
+            .lines()
+            .any(|line| line == "tokenfold_proxy_queue_depth 0")
+    );
+    assert!(
+        metrics
+            .lines()
+            .any(|line| line == "tokenfold_proxy_queue_rejected_total 1")
+    );
 }
 
 #[test]
@@ -9552,6 +9572,40 @@ fn quota_uses_terminal_retry_headers_and_observes_them_before_sse_eof() {
 }
 
 #[test]
+fn metrics_queue_depth_counts_only_waiting_requests_and_returns_to_zero() {
+    let proxy = ProxyProcess::start(
+        "http://127.0.0.1:1",
+        &["--stateless", "--workers", "1", "--queue-capacity", "2"],
+    );
+    // The 100 proves admission. Hold each upload until both are queued so the
+    // only worker must render the first scrape before taking the second.
+    let reserve = || {
+        let mut socket = TcpStream::connect(&proxy.addr).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        socket.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n").unwrap();
+        let mut interim = [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
+        socket.read_exact(&mut interim).unwrap();
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+        BufReader::new(socket)
+    };
+    for (mut client, depth) in [reserve(), reserve()].into_iter().zip([1, 0]) {
+        client.get_mut().write_all(b"x").unwrap();
+        let (status, _, body) = framed_response(&mut client, "queue metrics", 16 * 1024);
+        assert!(status.starts_with("HTTP/1.1 200 "), "{status}");
+        let metrics = String::from_utf8(body).unwrap();
+        let sample = format!("tokenfold_proxy_queue_depth {depth}");
+        assert!(
+            metrics
+                .lines()
+                .any(|line| line == "# TYPE tokenfold_proxy_queue_depth gauge")
+        );
+        assert!(metrics.lines().any(|line| line == sample), "{metrics}");
+    }
+}
+
+#[test]
 fn metrics_scrapes_report_cumulative_histograms_without_forwarding_or_counting_scrapes() {
     let (upstream, received) = spawn_echo_upstream();
     let mut flags = LEGACY_ENVELOPE.to_vec();
@@ -9813,6 +9867,7 @@ fn stats_separate_admission_and_worker_refusals_from_terminal_rate_limits() {
     let local = stats();
     assert_eq!(local["process"]["refused_locally"], 2);
     assert_eq!(local["process"]["upstream_429"], 0);
+    assert_eq!(local["process"]["queue_depth"], 0);
     let provider = thread::spawn(move || {
         let req = upstream
             .recv_timeout(Duration::from_secs(5))

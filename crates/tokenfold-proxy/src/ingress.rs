@@ -309,6 +309,14 @@ impl<T> Queue<T> {
         })
     }
 
+    pub(crate) fn depth(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .jobs
+            .len()
+    }
+
     pub(crate) fn receive(&self) -> Option<T> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -1148,12 +1156,19 @@ mod tests {
         let older = queue.reserve(1).unwrap();
         let canceled = queue.reserve(2).unwrap();
         assert!(matches!(queue.reserve(3), Err(QueueRefusal::Full)));
+        assert_eq!(queue.depth(), 2);
         drop(canceled);
+        assert_eq!(queue.depth(), 1);
         let newest = queue.reserve(3).unwrap();
         assert_eq!(queue.receive(), Some(1));
+        assert_eq!(queue.depth(), 1);
         assert_eq!(queue.receive(), Some(3));
         drop((older, newest));
-        assert!(queue.close().is_empty());
+        assert_eq!(queue.depth(), 0);
+        let pending = queue.reserve(4).unwrap();
+        assert_eq!(queue.close().len(), 1);
+        assert_eq!(queue.depth(), 0);
+        drop(pending);
         assert!(matches!(queue.reserve(4), Err(QueueRefusal::Closed)));
         assert_eq!(queue.receive(), None);
     }

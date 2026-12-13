@@ -3,7 +3,7 @@
 Pass absolute paths to a test-built tokenfold (with its sibling proxy) and native Claude.
 The synthetic provider holds a single SSE response open for 602 seconds. The proxy
 uses its default deadline and the Claude API deadline is set explicitly. Use
---seconds 1 for a smoke only.
+--seconds 1 for a smoke only. Add --mcp to require the launcher-provided retrieval tool.
 """
 
 import argparse
@@ -51,7 +51,8 @@ def run_launcher(command, root, env, timeout):
         return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
-def qualify(cli, claude, hold):
+def qualify(cli, claude, hold, mcp=False):
+    retrieve_listed = False
     requests = []
     elapsed = []
     entered = time.monotonic()
@@ -63,6 +64,7 @@ def qualify(cli, claude, hold):
             pass
 
         def do_POST(self):
+            nonlocal retrieve_listed
             size = int(self.headers["Content-Length"])
             if not 0 < size < 2**20:
                 self.send_error(413, "Invalid loopback fixture request size")
@@ -75,6 +77,12 @@ def qualify(cli, claude, hold):
                 # An assertion here closes the socket and can make Claude retry the fixture error.
                 self.send_error(400, "Unexpected loopback request")
                 return
+            if mcp:
+                retrieve_listed = any(
+                    tool.get("name") == "mcp__tokenfold__tokenfold_retrieve"
+                    and isinstance(tool.get("input_schema"), dict)
+                    for tool in request.get("tools", [])
+                )
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
@@ -142,8 +150,10 @@ def qualify(cli, claude, hold):
         thread.start()
         try:
             try:
+                launch = (["launch", "claude", "--mcp", "--tool-search", "false"] if mcp
+                          else ["launch", "claude", "--stateless"])
                 proc = run_launcher([
-                    str(root / cli.name), "launch", "claude", "--stateless", "--upstream",
+                    str(root / cli.name), *launch, "--upstream",
                     f"http://127.0.0.1:{server.server_port}", "--", "-p", "--output-format", "json",
                     "--model", "claude-sonnet-4-6", "--setting-sources", "", "--strict-mcp-config",
                     "--no-session-persistence", "--tools", "", "--", "Return this simulated stream.",
@@ -152,10 +162,14 @@ def qualify(cli, claude, hold):
                 raise RuntimeError(f"isolated Claude launch timed out: requests={requests!r} provider_finished={elapsed!r}") from error
             proof = f"requests={requests!r} provider_finished={elapsed!r}"
             if proc.returncode:
-                raise RuntimeError(f"isolated Claude launch exited {proc.returncode}: {proof}; {proc.stderr[-800:]}")
+                detail = "" if mcp else f"; {proc.stderr[-800:]}"
+                raise RuntimeError(f"isolated Claude launch exited {proc.returncode}: {proof}{detail}")
             result = json.loads(proc.stdout)
             assert not result.get("is_error") and FINAL_TEXT in result["result"], proof
             assert len(requests) == 1 and len(elapsed) == 1 and elapsed[0] >= hold, proof
+            if mcp:
+                assert retrieve_listed, "missing launcher-provided Claude MCP retrieval tool"
+                print("PASS: named Claude advertised Tokenfold MCP retrieval")
             print(
                 f"PASS: one named-Claude loopback stream finished after {elapsed[0]:.3f}s "
                 f"(default proxy timeout; explicit Claude API_TIMEOUT_MS={env['API_TIMEOUT_MS']})"
@@ -170,7 +184,8 @@ if __name__ == "__main__":
     parser.add_argument("--tokenfold", required=True, type=Path)
     parser.add_argument("--claude", required=True, type=Path)
     parser.add_argument("--seconds", type=int, default=602)
+    parser.add_argument("--mcp", action="store_true", help="Verify launch-time Tokenfold MCP registration")
     options = parser.parse_args()
     if not 1 <= options.seconds <= 602:
         parser.error("--seconds must be in 1..602")
-    qualify(options.tokenfold.resolve(strict=True), options.claude.resolve(strict=True), options.seconds)
+    qualify(options.tokenfold.resolve(strict=True), options.claude.resolve(strict=True), options.seconds, options.mcp)

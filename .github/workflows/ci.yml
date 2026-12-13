@@ -313,14 +313,20 @@ jobs:
               --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs \
               env -i PATH=/usr/bin:/bin HOME=/tmp/home TMPDIR=/tmp bash -eus
           ' _ "$stage" <<'PROBES'
-          test "$(id -u)" != 0
-          test "$(./codex/bin/codex --version)" = 'codex-cli 0.147.0'
-          python3 -B tests/spikes/claude_compaction_loopback.py \
-            --claude "$PWD/claude" --tokenfold "$PWD/tokenfold/tokenfold"
-          python3 -B tests/spikes/codex_http_fallback.py \
-            --codex "$PWD/codex/bin/codex" --tokenfold "$PWD/tokenfold/tokenfold" --launcher
-          python3 -B tests/spikes/claude_stream_loopback.py \
-            --claude "$PWD/claude" --tokenfold "$PWD/tokenfold/tokenfold" --seconds 602
+          {
+            test "$(id -u)" != 0
+            test "$(./codex/bin/codex --version)" = 'codex-cli 0.147.0'
+            python3 -B tests/spikes/claude_compaction_loopback.py \
+              --claude "$PWD/claude" --tokenfold "$PWD/tokenfold/tokenfold"
+            python3 -B tests/spikes/codex_http_fallback.py \
+              --codex "$PWD/codex/bin/codex" --tokenfold "$PWD/tokenfold/tokenfold" --launcher
+            python3 -B tests/spikes/codex_http_fallback.py \
+              --codex "$PWD/codex/bin/codex" --tokenfold "$PWD/tokenfold/tokenfold" --launcher --mcp
+            python3 -B tests/spikes/claude_stream_loopback.py \
+              --claude "$PWD/claude" --tokenfold "$PWD/tokenfold/tokenfold" --seconds 1 --mcp
+            python3 -B tests/spikes/claude_stream_loopback.py \
+              --claude "$PWD/claude" --tokenfold "$PWD/tokenfold/tokenfold" --seconds 602
+          } </dev/null
           PROBES
 
   node-api:

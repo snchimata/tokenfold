@@ -98,6 +98,9 @@ pub(crate) struct LaunchArgs {
     /// Explicit upstream origin. Plain HTTP is allowed only for numeric loopback.
     #[arg(long)]
     upstream: Option<String>,
+    /// Register the owned proxy as a temporary, authenticated MCP server for this agent.
+    #[arg(long, conflicts_with_all=["list","print_setup","service_profile"])]
+    mcp: bool,
     /// Keep the launcher-owned proxy's state in memory instead of writing a run record.
     #[arg(long)]
     stateless: bool,
@@ -227,6 +230,20 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
             argv = codex_route(codex_exec_prefix(&args.forwarded), &local);
         }
     }
+    if args.mcp
+        && agent == Agent::Claude
+        && args.forwarded.iter().any(|a| {
+            a == "--mcp-config" || a.to_str().is_some_and(|s| s.starts_with("--mcp-config="))
+        })
+    {
+        return Err(invalid("use either launch --mcp or Claude --mcp-config"));
+    }
+    let mode = match args.service_profile {
+        Some(profile) => runtime::ProxyMode::Service(profile),
+        None if args.mcp => runtime::ProxyMode::Mcp { stateless },
+        None if stateless => runtime::ProxyMode::Stateless,
+        None => runtime::ProxyMode::Automatic,
+    };
     if !args.dry_run {
         if agent == Agent::Codex {
             let exec = codex_exec_prefix(&args.forwarded);
@@ -249,36 +266,39 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
                 .is_none()
                 .then(terminal::TerminalState::capture)
                 .transpose()?;
-            return runtime::run(
-                agent,
-                config,
-                &upstream,
-                port,
-                runtime::ProxyMode::Stateless,
-                terminal,
-                |address| {
-                    let local = format!("http://{address}");
-                    child.args(codex_route(exec, &local));
-                    if exec.is_some() {
-                        child.args(["-c", "cli_auth_credentials_store=\"ephemeral\""]);
-                    }
-                    child.args(forwarded);
-                    runtime::codex_http_proxy(&mut child, &local, "127.0.0.1");
-                    child
-                },
-            );
+            return runtime::run(agent, config, &upstream, port, mode, terminal, |address| {
+                let local = format!("http://{address}");
+                child.args(codex_route(exec, &local));
+                if args.mcp {
+                    child.args(mcp_args(agent, &local));
+                }
+                if exec.is_some() {
+                    child.args(["-c", "cli_auth_credentials_store=\"ephemeral\""]);
+                }
+                child.args(forwarded);
+                runtime::codex_http_proxy(&mut child, &local, "127.0.0.1");
+                child
+            });
         }
         let mut child = runtime::claude_command()?;
-        child.args(&argv).args(&args.forwarded).envs(env);
-        let mode = match args.service_profile {
-            Some(profile) => runtime::ProxyMode::Service(profile),
-            None if stateless => runtime::ProxyMode::Stateless,
-            None => runtime::ProxyMode::Automatic,
-        };
+        child.envs(env);
         return runtime::run(agent, config, &upstream, port, mode, None, |address| {
-            child.env("ANTHROPIC_BASE_URL", format!("http://{address}"));
+            let local = format!("http://{address}");
+            if args.mcp {
+                child.args(mcp_args(agent, &local));
+            }
+            child.args(&argv).args(&args.forwarded);
+            child.env("ANTHROPIC_BASE_URL", local);
             child
         });
+    }
+    if args.mcp {
+        let registration = mcp_args(agent, &format!("http://127.0.0.1:{port}"));
+        if matches!(agent, Agent::Claude) {
+            argv.splice(..0, registration);
+        } else {
+            argv.extend(registration);
+        }
     }
     println!(
         "{}",
@@ -301,6 +321,28 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
         })?
     );
     Ok(0)
+}
+
+const MCP_TOKEN_ENV: &str = "TOKENFOLD_LAUNCH_MCP_TOKEN";
+
+fn mcp_args(agent: Agent, local: &str) -> [String; 2] {
+    let url = format!("{local}/mcp");
+    match agent {
+        Agent::Claude => {
+            let config = serde_json::json!({"mcpServers": {"tokenfold": {
+                "type": "http",
+                "url": url,
+                "headers": {"X-TokenFold-Proxy-Token": format!("${{{MCP_TOKEN_ENV}}}")}
+            }}});
+            ["--mcp-config".into(), config.to_string()]
+        }
+        Agent::Codex => [
+            "-c".into(),
+            format!(
+                r#"mcp_servers.tokenfold={{url="{url}",env_http_headers={{X-TokenFold-Proxy-Token="{MCP_TOKEN_ENV}"}}}}"#
+            ),
+        ],
+    }
 }
 
 fn invalid(message: &str) -> TokenFoldError {

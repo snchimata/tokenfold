@@ -100,6 +100,9 @@ test("stock Linux launcher qualification runs the 602-second probe inside the ex
   assert.match(qualification, /^    timeout-minutes: 20$/m);
   assert.match(qualification, /install -m 0644 tests\/spikes\/\{[^}]*claude_stream_loopback[^}]*\}\.py/);
   const probes = qualification.split("<<'PROBES'\n")[1]?.split(/\n +PROBES\n/)[0];
+  assert.match(probes, /--launcher --mcp$/m);
+  assert.match(probes, /--seconds 1 --mcp$/m);
+  assert.match(probes, /} <\/dev\/null$/m);
   assert.match(probes, /python3 -B tests\/spikes\/claude_stream_loopback\.py \\\n\s+--claude "\$PWD\/claude" --tokenfold "\$PWD\/tokenfold\/tokenfold" --seconds 602$/m);
   assert.doesNotMatch(qualification, /continue-on-error:|TOKENFOLD_PROXY_UPSTREAM_TIMEOUT_SECS/);
 });

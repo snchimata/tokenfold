@@ -250,6 +250,10 @@ fn main() {
         eprintln!("error: {message}");
         std::process::exit(5);
     });
+    if cli.mcp_http && cli.launch_stdio && cli.token_file.is_some() {
+        eprintln!("error: launcher MCP needs a session token, not a configured token file");
+        std::process::exit(5);
+    }
     if cli.mcp_http && !admission.permits_mcp_listener(bind_addr) {
         eprintln!(
             "error: --mcp-http requires a loopback TCP bind and --token-file or TOKENFOLD_PROXY_TOKEN"

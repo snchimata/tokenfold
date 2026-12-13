@@ -164,6 +164,66 @@ fn launch_quiet_env_previews_exact_child_values_for_both_routes() {
 }
 
 #[test]
+fn launch_mcp_previews_only_session_registration_without_tokens_or_files() {
+    let root = unique_temp_dir("launch_mcp");
+    for agent in ["claude", "codex"] {
+        let mut command = Command::new(bin());
+        command
+            .args(["launch", agent, "--dry-run", "--mcp"])
+            .env("TOKENFOLD_PORT", "12345")
+            .env("TOKENFOLD_DATA_DIR", root.join("data"))
+            .env("CODEX_HOME", root.join("home"))
+            .env("TOKENFOLD_PROXY_TOKEN", "private-proxy-canary")
+            .env("TOKENFOLD_LAUNCH_MCP_TOKEN", "private-launch-canary");
+        if agent == "codex" {
+            command.args(["--", "exec", "--json"]);
+        }
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        for bytes in [&out.stdout, &out.stderr] {
+            assert!(!String::from_utf8_lossy(bytes).contains("private-"));
+        }
+        let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(plan["files"], serde_json::json!([]));
+        let argv = &plan["argv"];
+        if agent == "claude" {
+            assert_eq!(argv[0], "--mcp-config");
+            let config: serde_json::Value =
+                serde_json::from_str(argv[1].as_str().unwrap()).unwrap();
+            let server = &config["mcpServers"]["tokenfold"];
+            assert_eq!(server["url"], "http://127.0.0.1:12345/mcp");
+            assert_eq!(
+                server["headers"]["X-TokenFold-Proxy-Token"],
+                "${TOKENFOLD_LAUNCH_MCP_TOKEN}"
+            );
+        } else {
+            assert_eq!(argv[0], "exec");
+            assert_eq!(argv[5], "-c");
+            assert_eq!(
+                argv[6],
+                r#"mcp_servers.tokenfold={url="http://127.0.0.1:12345/mcp",env_http_headers={X-TokenFold-Proxy-Token="TOKENFOLD_LAUNCH_MCP_TOKEN"}}"#
+            );
+        }
+    }
+    for args in [
+        &["--service-profile", "claude"][..],
+        &["--", "--mcp-config", "{}"],
+        &["--", "--mcp-config={}"],
+    ] {
+        let out = Command::new(bin())
+            .args(["launch", "claude", "--dry-run", "--mcp"])
+            .args(args)
+            .env_remove("TOKENFOLD_PORT")
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--mcp"));
+    }
+    assert!(!root.exists());
+}
+
+#[test]
 fn launch_claude_previews_managed_args_without_echoing_child_args_or_secrets() {
     let root = unique_temp_dir("launch_claude");
     let mut command = Command::new(bin());
@@ -2321,6 +2381,33 @@ fn doctor_all_checks_owned_drift_and_codex_leftovers_without_repair_or_disclosur
     assert_eq!(std::fs::read(codex).unwrap(), saved);
     assert_eq!(std::fs::read(mcp).unwrap(), b"{}");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn doctor_store_warns_about_separate_paths_without_disclosing_them() {
+    let root = unique_temp_dir("doctor_store");
+    let proxy = root.join("store-canary-proxy");
+    let stdio = root.join("store-canary-stdio");
+    let out = Command::new(bin())
+        .args(["doctor", "--json"])
+        .env("TOKENFOLD_DATA_DIR", root.join("data"))
+        .env("TOKENFOLD_CONFIG_DIR", root.join("config"))
+        .env_remove("TOKENFOLD_CONFIG")
+        .env_remove("TOKENFOLD_PROXY_CONFIG")
+        .env("TOKENFOLD_PROXY_RETRIEVAL_STORE_PATH", &proxy)
+        .env("TOKENFOLD_RETRIEVAL_STORE_PATH", &stdio)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        value["mcp_store"],
+        serde_json::json!({"status":"mismatch","reason":"different_paths"})
+    );
+    for bytes in [&out.stdout, &out.stderr] {
+        assert!(!String::from_utf8_lossy(bytes).contains("store-canary"));
+    }
+    assert!(!proxy.exists() && !stdio.exists());
 }
 
 #[test]

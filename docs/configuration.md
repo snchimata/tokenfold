@@ -60,7 +60,17 @@ stdin or stdout; the host's `timeout` limits the hook invocation.
 ## MCP over loopback HTTP
 
 The proxy can serve the same MCP tools as stdio, except for workspace file
-reads. The endpoint is off by default. Supply `--mcp-http` explicitly on the
+reads. The endpoint is off by default. For Claude Code or Codex, use
+`tokenfold launch claude --mcp` or `tokenfold launch codex --mcp`. The launcher
+registers tools for this session only, without editing agent settings or
+granting tool permissions. The endpoint shares the launched proxy's active
+store, including in-memory sessions. This does not enable original storage.
+Only launch trusted agents and subprocesses: they can inherit the temporary
+token. Do not combine this mode with a service profile or proxy token file.
+For a separate stdio server, `tokenfold doctor` compares configured stores
+without printing paths or testing a live connection.
+
+For a standalone proxy, supply `--mcp-http` explicitly on the
 command line and use a dedicated private token file (one line, 1–1024 visible
 ASCII characters without spaces), or set `TOKENFOLD_PROXY_TOKEN`.
 
@@ -871,10 +881,15 @@ liveness endpoints, this endpoint shares the worker queue and can return 503
 when the queue is full.
 
 The metrics reset when the proxy restarts. The worker request counter and
-duration histogram exclude control routes and queue wait. The queue rejection
-counter includes any request rejected because the queue was full, including
-scrapes. The preparation duration histogram measures local provider request
-work, including observe-mode preparation. The savings histogram records the
+duration histogram exclude control routes and queue wait.
+`tokenfold_proxy_queue_depth` is the number of requests waiting for a
+worker at scrape time. It excludes active requests and the scrape itself.
+`tokenfold_proxy_queue_rejected_total` counts requests rejected because the
+queue was full, including scrapes. Loopback `GET /stats` also reports these
+as `process.queue_depth` and `process.queue_rejected`.
+
+The preparation duration histogram measures local provider request work,
+including observe-mode preparation. The savings histogram records the
 nonnegative fraction of local input tokens saved only when exact before and
 after counts and a nonzero input count are available. It excludes estimates
 and observe mode, and measures preparation rather than delivery or billing.
@@ -938,6 +953,21 @@ allow for requests that spend most of their time waiting for upstream I/O.
 Set `--workers` to override it, including `--workers 1` for constrained hosts.
 The pending queue defaults to twice the effective worker count; set
 `--queue-capacity` to override it.
+
+Size one host for concurrent work, not just CPU count. As a starting estimate,
+multiply the peak sustained requests per second by the mean time a worker
+is occupied, including uploads and upstream streaming. For example, 4 requests
+per second at 2 seconds each keep 8 workers busy on average. Leave spare
+workers for bursts and control requests, then load-test with representative
+payload sizes and stream durations while watching memory and CPU. Each worker
+can retain a request body up to `--max-body-bytes` in addition to transform
+and response buffers.
+
+Use the queue for short bursts, not sustained overload. More queue slots
+increase waiting time, not throughput. A low depth after recovery can hide
+a full queue: check the increase in `tokenfold_proxy_queue_rejected_total`
+and any failed scrapes as well. These limits and metrics are per process;
+there is no shared queue across replicas.
 
 The inbound listener completes one request and response at a time on each
 HTTP/1.x connection. Its open-connection cap is the number of workers plus the

@@ -26,9 +26,13 @@ FIXTURE_KEY = "tokenfold-fixture-only"
 PROMPTS = ["Reply to fixture first-note-37; use no tools.", "Reply to fixture resume-note-42; use no tools."]
 
 
-def response_events(model, turn, answer=ANSWER):
+def response_events(model, turn, answer=ANSWER, search=None):
     text = {"type": "output_text", "text": answer, "annotations": []}
     item = {"id": f"msg_fixture_{turn}", "type": "message", "role": "assistant", "status": "completed", "content": [text]}
+    if search:
+        item = {"type": "tool_search_call", "id": f"ts_fixture_{turn}", "call_id": search,
+                "status": "completed", "execution": "client",
+                "arguments": {"query": "tokenfold_retrieve", "limit": 5}}
     response = {
         "id": f"resp_fixture_{turn}", "object": "response", "created_at": 1, "model": model,
         "status": "completed", "output": [item], "usage": {
@@ -38,8 +42,8 @@ def response_events(model, turn, answer=ANSWER):
     }
     for event in (
         {"type": "response.created", "response": {**response, "output": [], "status": "in_progress"}},
-        {"type": "response.output_item.added", "output_index": 0, "item": {**item, "content": []}},
-        {"type": "response.output_text.delta", "item_id": item["id"], "output_index": 0, "content_index": 0, "delta": answer},
+        *([] if search else [{"type": "response.output_item.added", "output_index": 0, "item": {**item, "content": []}},
+        {"type": "response.output_text.delta", "item_id": item["id"], "output_index": 0, "content_index": 0, "delta": answer}]),
         {"type": "response.output_item.done", "output_index": 0, "item": item},
         {"type": "response.completed", "response": response},
     ):
@@ -106,10 +110,25 @@ def assert_exec_http_fallback(stderr, endpoint):
     )
 
 
-def probe(codex, tokenfold, launcher=False, interactive=False):
+def offers_retrieve(tools):
+    for tool in tools:
+        if tool.get("type") == "function" and tool.get("name") in {
+            "mcp__tokenfold__tokenfold_retrieve", "tokenfold_retrieve",
+        }:
+            return True
+        if (tool.get("type") == "namespace" and tool.get("name") in {"mcp__tokenfold", "tokenfold"}
+                and any(item.get("name") == "tokenfold_retrieve" for item in tool.get("tools", []))):
+            return True
+    return False
+
+
+def probe(codex, tokenfold, launcher=False, interactive=False, mcp=False):
+    launch_args = [str(tokenfold), "launch", "codex", *(["--mcp"] if mcp else [])]
     prompts = ["review", PROMPTS[1]] if launcher else PROMPTS
     events = []
     received_prompts = []
+    retrieve_offers = []
+    searches = set()
     thread_ids = []
 
     class Fixture(BaseHTTPRequestHandler):
@@ -154,7 +173,22 @@ def probe(codex, tokenfold, launcher=False, interactive=False):
             events.append("responses")
             newest = max(received_prompts[-1], default=-1)
             answer = f"{ANSWER}-{newest}" if interactive else ANSWER
-            self.reply(200, b"".join(response_events(body["model"], len(received_prompts), answer)), "text/event-stream")
+            # Codex may defer MCP tools. Request a fresh lookup on each turn so a
+            # resumed session cannot pass by replaying the first turn's catalog.
+            search_id = f"call_fixture_search_{newest}"
+            tools = body.get("tools", [])
+            offered = offers_retrieve(tools) or any(
+                item.get("type") == "tool_search_output" and item.get("call_id") == search_id
+                and offers_retrieve(item.get("tools", [])) for item in body["input"]
+            )
+            retrieve_offers.append(offered)
+            search = None
+            if (mcp and not offered and newest not in searches
+                    and any(tool.get("type") == "tool_search" for tool in tools)):
+                searches.add(newest)
+                search = search_id
+            stream = response_events(body["model"], len(received_prompts), answer, search)
+            self.reply(200, b"".join(stream), "text/event-stream")
 
     with (tempfile.TemporaryDirectory(prefix="tokenfold-codex-") as temp,
           ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server):
@@ -198,7 +232,7 @@ def probe(codex, tokenfold, launcher=False, interactive=False):
                     config.write('\n[tui.model_availability_nux]\n"gpt-5.6-sol" = 10\n')
             if interactive and launcher:
                 refused = run_interactive(
-                    [str(tokenfold), "launch", "codex", "--upstream", base, "--", "--no-alt-screen"],
+                    [*launch_args, "--upstream", base, "--", "--no-alt-screen"],
                     temp, env, None,
                 )
                 assert refused.returncode == 2 and "native saved API-key login" in refused.stdout, refused.stdout
@@ -221,7 +255,7 @@ def probe(codex, tokenfold, launcher=False, interactive=False):
                     ingress = provider_only(tokenfold, temp, env, base, stderr=proxy_log) if tokenfold and not launcher else nullcontext(base)
                     with ingress as endpoint:
                         if launcher:
-                            command = [str(tokenfold), "launch", "codex", "--upstream", base, "--", *forwarded]
+                            command = [*launch_args, "--upstream", base, "--", *forwarded]
                         elif tokenfold:
                             preview = subprocess.check_output([
                                 str(tokenfold), "launch", "codex", "--dry-run", "--stateless", "--upstream", base,
@@ -265,6 +299,10 @@ def probe(codex, tokenfold, launcher=False, interactive=False):
                 assert result.returncode == 0, f"exit {result.returncode}: {result.stdout[-2500:]}\n{result.stderr[-2500:]}\n{events}"
                 assert ANSWER in result.stdout, result.stdout[-2500:]
                 assert tuple(range(i + 1)) in received_prompts[before_prompts:], received_prompts
+                if launcher:
+                    assert any(retrieve_offers[before_prompts:]) == mcp, (
+                        f"unexpected Tokenfold retrieval tool availability on turn {i + 1} (mcp={mcp})"
+                    )
                 transport = [event for event in events[before_events:] if event in {"websocket", "responses"}]
                 assert transport and transport[0] == ("responses" if tokenfold else "websocket"), transport
                 assert transport[-1] == "responses", transport
@@ -288,7 +326,7 @@ def probe(codex, tokenfold, launcher=False, interactive=False):
             assert config_path.read_bytes() == config_before, "Codex modified the scratch configuration"
             if interactive and launcher:
                 command = [
-                    str(tokenfold), "launch", "codex", "--upstream", base, "--",
+                    *launch_args, "--upstream", base, "--",
                     "--no-alt-screen", "--model", "gpt-5.6-terra", "--sandbox", "read-only", "--", prompts[0],
                 ]
                 interrupted = run_interactive(command, temp, env, f"{ANSWER}-0", interrupt=True)
@@ -314,6 +352,7 @@ def probe(codex, tokenfold, launcher=False, interactive=False):
     else:
         assert transport[0] == "websocket", transport
     print(json.dumps({"provider": "openai", "proxy": bool(tokenfold), "launcher": launcher, "interactive": interactive, "upstream": transport,
+                      **({"mcp_retrieve_offered": True} if mcp else {}),
                       "blocked_other_connects": events.count("denied_connect"), "resumed": True, "completed": True}))
 
 
@@ -345,8 +384,11 @@ if __name__ == "__main__":
     parser.add_argument("--codex", type=Path, default=shutil.which("codex"))
     parser.add_argument("--tokenfold", type=Path, help="Use the tokenfold-proxy binary beside this CLI")
     parser.add_argument("--launcher", action="store_true", help="Run the real Tokenfold launcher rather than its preview")
+    parser.add_argument("--mcp", action="store_true", help="Require the launcher's Tokenfold retrieval tool on both turns")
     parser.add_argument("--interactive", action="store_true", help="Use the stock TUI with the preview (Windows; requires pywinpty)")
     args = parser.parse_args()
+    if args.mcp and not args.launcher:
+        parser.error("--mcp requires --launcher")
     if not args.codex:
         parser.error("Codex executable not found")
     if args.launcher and not args.tokenfold:
@@ -355,4 +397,4 @@ if __name__ == "__main__":
         parser.error("--interactive requires Windows and --tokenfold")
     codex = args.codex.resolve()
     print(subprocess.check_output([str(codex), "--version"], text=True).strip(), flush=True)
-    probe(codex, args.tokenfold.resolve() if args.tokenfold else None, args.launcher, args.interactive)
+    probe(codex, args.tokenfold.resolve() if args.tokenfold else None, args.launcher, args.interactive, args.mcp)

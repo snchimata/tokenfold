@@ -34,7 +34,7 @@ pub struct ProxyArgs {
     #[arg(long, conflicts_with = "launch_stdio")]
     pub healthcheck: bool,
     /// Serve authenticated Streamable HTTP MCP on loopback TCP at /mcp (explicit flag only).
-    #[arg(long, conflicts_with_all = ["uds", "healthcheck", "launch_stdio"])]
+    #[arg(long, conflicts_with_all = ["uds", "healthcheck"])]
     pub mcp_http: bool,
     /// Explicit data representation for the compression route and opted-in observations.
     #[arg(long, default_value = "json")]

@@ -227,6 +227,7 @@ Launch native Claude Code or a supported Codex exec session through a local prox
 tokenfold launch --list
 tokenfold launch claude --dry-run --1m --tool-search auto:5
 tokenfold launch claude -- --continue
+tokenfold launch claude --mcp -- --continue  # session-only retrieval tools
 tokenfold launch codex --dry-run -- exec --json
 tokenfold launch codex -- exec --json "Summarize the working tree"
 tokenfold launch codex -- -- "Summarize the working tree"

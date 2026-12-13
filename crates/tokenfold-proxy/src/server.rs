@@ -284,14 +284,16 @@ pub fn run(
                         503
                     } else if let Ok(body) = body.blocking_recv() {
                         match body {
-                            Ok(body) => recover_private(|| handle(config, admitted, body, reply))
-                                .unwrap_or_else(|| {
-                                    // I/O may already have begun. Do not replay the request.
-                                    eprintln!(
-                                        "warning: proxy request stopped after an internal panic"
-                                    );
-                                    500
-                                }),
+                            Ok(body) => {
+                                recover_private(|| handle(config, queue, admitted, body, reply))
+                                    .unwrap_or_else(|| {
+                                        // I/O may already have begun. Do not replay the request.
+                                        eprintln!(
+                                            "warning: proxy request stopped after an internal panic"
+                                        );
+                                        500
+                                    })
+                            }
                             Err(status) => status,
                         }
                     } else {
@@ -483,7 +485,13 @@ pub(crate) fn health_response(
     }.1)
 }
 
-fn handle(config: &ProxyConfig, admitted: Admitted, body: Vec<u8>, reply: Reply) -> u16 {
+fn handle(
+    config: &ProxyConfig,
+    queue: &Queue<Job>,
+    admitted: Admitted,
+    body: Vec<u8>,
+    reply: Reply,
+) -> u16 {
     let handler_started = Instant::now();
     let health = health_response(config, &admitted);
     let Admitted {
@@ -534,7 +542,7 @@ fn handle(config: &ProxyConfig, admitted: Admitted, body: Vec<u8>, reply: Reply)
                 dashboard_response(config, path)
             }
             (Method::Post, "/stats/reset") => handle_stats_reset(config, &body),
-            (Method::Get, "/stats") => handle_stats(config, &url, guard::tcp_loopback(peer)),
+            (Method::Get, "/stats") => handle_stats(config, queue, &url, guard::tcp_loopback(peer)),
             (Method::Get, "/stats-history") => {
                 let (status, mut response) = handle_stats_history(config, &url);
                 response.add_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
@@ -547,7 +555,8 @@ fn handle(config: &ProxyConfig, admitted: Admitted, body: Vec<u8>, reply: Reply)
                 (status, response)
             }
             (Method::Get, "/metrics") => {
-                let (status, mut response) = text_response(200, &config.metrics.render());
+                let (status, mut response) =
+                    text_response(200, &config.metrics.render(queue.depth()));
                 response.add_header(
                     Header::from_bytes("Content-Type", "text/plain; version=0.0.4").unwrap(),
                 );
@@ -3614,7 +3623,12 @@ fn handle_stats_history(config: &ProxyConfig, url: &str) -> (u16, Response<BodyR
     json_response(200, &json!(stats::bucket(&recent)))
 }
 
-fn handle_stats(config: &ProxyConfig, url: &str, loopback: bool) -> (u16, Response<BodyReader>) {
+fn handle_stats(
+    config: &ProxyConfig,
+    queue: &Queue<Job>,
+    url: &str,
+    loopback: bool,
+) -> (u16, Response<BodyReader>) {
     let query = url.split_once('?').map(|(_, q)| q).unwrap_or("");
     let scope = query_param(query, "scope");
     let window = query_param(query, "window");
@@ -3653,6 +3667,7 @@ fn handle_stats(config: &ProxyConfig, url: &str, loopback: bool) -> (u16, Respon
     if loopback {
         value["quota"] = config.quota.summary(Instant::now());
         value["process"] = config.metrics.process();
+        value["process"]["queue_depth"] = queue.depth().into();
         value["ledger_status"] = ledger_status.into();
         value["lifetime"] = json!(stats::savings_totals(&all));
         value["by_model"] = json!(stats::breakdown(records, stats::Breakdown::Model));

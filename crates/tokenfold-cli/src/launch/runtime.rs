@@ -193,6 +193,7 @@ pub(super) enum ProxyMode {
     Automatic,
     Stateless,
     Service(crate::service::Profile),
+    Mcp { stateless: bool },
 }
 
 pub(super) fn run(
@@ -236,12 +237,24 @@ pub(super) fn run(
     if upstream.starts_with("http://") {
         options.push("--insecure-upstream".into());
     }
-    let stateless = matches!(mode, ProxyMode::Stateless);
+    let stateless = matches!(
+        mode,
+        ProxyMode::Stateless | ProxyMode::Mcp { stateless: true }
+    );
+    // The proxy and agent inherit the same per-launch key. It never goes into argv or the registry.
+    let mcp_token = if matches!(mode, ProxyMode::Mcp { .. }) {
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).map_err(|_| internal("could not create launcher MCP token"))?;
+        options.push("--mcp-http".into());
+        Some(hex_sha256(&bytes))
+    } else {
+        None
+    };
     if stateless {
         options.push("--stateless".into());
     }
     let borrowed = match mode {
-        ProxyMode::Stateless => None,
+        ProxyMode::Stateless | ProxyMode::Mcp { .. } => None,
         ProxyMode::Automatic => super::reuse::find(port, upstream, &options),
         ProxyMode::Service(profile) => {
             Some(super::reuse::find_service(profile).ok_or_else(|| {
@@ -259,7 +272,7 @@ pub(super) fn run(
         eprintln!("Reusing Tokenfold proxy at {address}");
         address
     } else {
-        let mut proxy = OwnedProxy(start_proxy(&options, codex)?);
+        let mut proxy = OwnedProxy(start_proxy(&options, codex, mcp_token.as_deref())?);
         let Some(address) = proxy.ready(upstream, port, stateless, codex, &interrupted)? else {
             return Ok(130);
         };
@@ -269,7 +282,11 @@ pub(super) fn run(
     if interrupted.load(Ordering::SeqCst) {
         return Ok(130);
     }
-    let mut agent = prepare_agent(address).spawn()?;
+    let mut command = prepare_agent(address);
+    if let Some(token) = mcp_token {
+        command.env(super::MCP_TOKEN_ENV, token);
+    }
+    let mut agent = command.spawn()?;
     let result = supervise(
         &mut agent,
         owned.as_mut().map(|proxy| &mut proxy.0),
@@ -287,7 +304,11 @@ pub(super) fn run(
     result
 }
 
-fn start_proxy(options: &[OsString], codex: bool) -> Result<Child, TokenFoldError> {
+fn start_proxy(
+    options: &[OsString],
+    codex: bool,
+    mcp_token: Option<&str>,
+) -> Result<Child, TokenFoldError> {
     let exe = format!("tokenfold-proxy{}", env::consts::EXE_SUFFIX);
     let path = env::current_exe()
         .ok()
@@ -300,6 +321,9 @@ fn start_proxy(options: &[OsString], codex: bool) -> Result<Child, TokenFoldErro
             )
         })?;
     let mut command = Command::new(path);
+    if let Some(token) = mcp_token {
+        command.env("TOKENFOLD_PROXY_TOKEN", token);
+    }
     if codex {
         command.env(LAUNCH_CODEX_API_ENV, "1");
     } else {
