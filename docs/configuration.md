@@ -953,6 +953,19 @@ retrieval and observation state. It cannot be combined with a persistent
 store, an observation ledger path, an observation cache directory, or reversible forwarding. Use it when
 there is no writable absolute data root or the proxy must not publish state.
 
+### Unmodified provider bodies
+
+`--no-compress` skips the compression pipeline, **including its body
+redaction**. Only use it with an upstream trusted to receive the original
+input. Neither a loopback listener nor `--stateless` prevents the upstream
+from receiving that input.
+
+In an isolated GitHub Copilot CLI 1.0.110 test, the OpenAI-compatible
+provider URL ended in `/v1`. Two streaming requests reached the local test
+origin at `/v1/chat/completions` with byte-identical bodies through
+`--no-compress`. This tested an explicitly configured proxy, not a managed
+Copilot launch target, subscription authentication, or hosted traffic.
+
 ### Observe mode
 
 Run `tokenfold-proxy --upstream https://api.openai.com --observe` to see what
