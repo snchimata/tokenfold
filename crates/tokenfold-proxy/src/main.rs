@@ -7,6 +7,7 @@ mod guard;
 mod ingress;
 mod private_file;
 mod quota;
+mod rate_limit;
 mod receipt_store;
 mod routes;
 mod server;
@@ -419,6 +420,7 @@ fn main() {
         context_limits: context_limit::Limits::default(),
         metrics: control::Metrics::default(),
         quota: quota::Quota::default(),
+        rate_limit: rate_limit::RateLimit::new(cli.rpm, cli.tpm),
         idle_exit: cli.idle_exit_secs.map(Duration::from_secs),
         workers,
         queue_capacity,

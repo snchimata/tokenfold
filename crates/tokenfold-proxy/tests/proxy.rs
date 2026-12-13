@@ -122,6 +122,8 @@ impl ProxyProcess {
         cmd.args(extra_args)
             .env_remove("TOKENFOLD_PROXY_TOKEN")
             .env_remove("TOKENFOLD_PROXY_ATTRIBUTION")
+            .env_remove("TOKENFOLD_PROXY_RPM")
+            .env_remove("TOKENFOLD_PROXY_TPM")
             .env_remove("TOKENFOLD_LOG")
             .env_remove("TOKENFOLD_PROXY_LOG_FILE")
             .env_remove("TOKENFOLD_PROXY_RECEIPTS_DIR")
@@ -8963,6 +8965,102 @@ fn retrieve_post_route_rejects_a_body_with_no_reference() {
 }
 
 // ---- /stats, /v1/retrieve/stats ----
+
+#[test]
+fn proxy_rate_limits_partition_credentials_and_charge_input_before_compression() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", upstream.server_addr());
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    let limited = |response: ureq::http::Response<ureq::Body>| {
+        assert_eq!(response.status(), 429);
+        let retry = response.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert!((1..=60).contains(&retry));
+        assert!(!body_text(response).contains("rate-private"));
+    };
+
+    let rpm = ProxyProcess::start(&origin, &["--no-env-proxy", "--rpm", "1"]);
+    let credentials = [
+        Some(("Authorization", "Bearer rate-private-a")),
+        Some(("Authorization", "Bearer rate-private-b")),
+        Some(("X-Api-Key", "rate-private-c")),
+        None,
+    ];
+    let provider = thread::spawn(move || {
+        for _ in credentials {
+            let req = upstream
+                .recv_timeout(Duration::from_secs(6))
+                .unwrap()
+                .unwrap();
+            assert_eq!(req.url(), "/v1/models");
+            req.respond(Response::from_string("{}")).unwrap();
+        }
+        upstream
+    });
+    for credential in credentials {
+        let get = |path| {
+            let mut request = client.get(rpm.url(path));
+            if let Some((name, value)) = credential {
+                request = request.header(name, value);
+            }
+            request.call().unwrap()
+        };
+        assert_eq!(get("/v1/models").status(), 200);
+        limited(get("/v1/models/other"));
+        assert_eq!(get("/health").status(), 200);
+    }
+    let upstream = provider.join().unwrap();
+    assert!(upstream.try_recv().unwrap().is_none());
+    let stats = body_text(client.get(rpm.url("/stats")).call().unwrap());
+    assert!(!stats.contains("rate-private"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stats).unwrap()["process"]["upstream_429"],
+        0
+    );
+    assert!(!rpm.stderr_snapshot().contains("rate-private"));
+
+    // Exactly one uncompressed request fits, even though the upstream sees fewer bytes.
+    let raw = serde_json::to_vec_pretty(&serde_json::json!({
+        "model":"gpt-4.5-preview", "messages":[{"role":"user","content":"repeat this sentence. ".repeat(100)}]
+    })).unwrap();
+    let budget = raw.len().div_ceil(4).to_string();
+    let tpm = ProxyProcess::start(
+        &origin,
+        &[LEGACY_ENVELOPE, &["--no-env-proxy", "--tpm", &budget]].concat(),
+    );
+    let provider = thread::spawn(move || {
+        let mut req = upstream
+            .recv_timeout(Duration::from_secs(6))
+            .unwrap()
+            .unwrap();
+        let mut forwarded = Vec::new();
+        req.as_reader().read_to_end(&mut forwarded).unwrap();
+        req.respond(Response::from_string("{}")).unwrap();
+        (upstream, forwarded)
+    });
+    let post = |body: &[u8]| {
+        client
+            .post(tpm.url("/v1/chat/completions"))
+            .header("Content-Type", "application/json")
+            .header("Authorization", "Bearer rate-private-a")
+            .send(body)
+            .unwrap()
+    };
+    assert_eq!(post(&raw).status(), 200);
+    let (upstream, forwarded) = provider.join().unwrap();
+    assert!(forwarded.len() + 4 < raw.len());
+    limited(post(b"{}"));
+    assert!(upstream.try_recv().unwrap().is_none());
+    assert!(!tpm.stderr_snapshot().contains("rate-private"));
+}
 
 #[test]
 fn quota_tracks_verified_fields_per_credential_without_exposing_upstream_metadata() {

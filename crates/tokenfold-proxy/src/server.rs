@@ -129,6 +129,7 @@ pub struct ProxyConfig {
     pub context_limits: crate::context_limit::Limits,
     pub metrics: Metrics,
     pub(crate) quota: Quota,
+    pub(crate) rate_limit: crate::rate_limit::RateLimit,
     pub idle_exit: Option<Duration>,
     pub workers: usize,
     pub queue_capacity: usize,
@@ -1596,6 +1597,52 @@ fn quota_scope(
     Some(scoped_provider_hash(scope, route_header_scope))
 }
 
+// Outer None means ambiguous credentials or an undecodable query.
+fn query_credential(uri: &Uri) -> Option<Option<String>> {
+    let query = uri.query().unwrap_or_default();
+    if query.contains(';') {
+        return None;
+    }
+    let mut query_auth = None;
+    for pair in query.split('&') {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let name = decode_query_component(name)?;
+        if name.eq_ignore_ascii_case("key") || name.eq_ignore_ascii_case("access_token") {
+            let value = decode_query_component(value)?;
+            if query_auth.is_some() || value.trim().is_empty() {
+                return None;
+            }
+            query_auth = Some(value);
+        }
+    }
+    Some(query_auth)
+}
+
+fn rate_key(headers: &[Header], uri: &Uri) -> Option<String> {
+    let query = query_credential(uri)?;
+    let mut credential = query.as_deref().map(str::trim);
+    for name in &LINEAGE_SCOPE_HEADERS[..4] {
+        if let Some(value) = single_policy_header(headers, name).ok()? {
+            if credential.is_some() {
+                return None;
+            }
+            let value = value.trim();
+            let secret = if *name == "Authorization" {
+                value
+                    .split_once([' ', '\t'])
+                    .map_or(value, |(_, token)| token.trim())
+            } else {
+                value
+            };
+            if secret.is_empty() {
+                return None;
+            }
+            credential = Some(secret);
+        }
+    }
+    Some(credential.map_or_else(String::new, |value| hex_sha256(value.as_bytes())))
+}
+
 fn gemini_replay_scope(
     upstream: &crate::upstream::Upstream,
     uri: &Uri,
@@ -1607,21 +1654,7 @@ fn gemini_replay_scope(
     if id.is_empty() || id.len() > 4096 || id.chars().any(char::is_control) {
         return None;
     }
-    let query = uri.query().unwrap_or_default();
-    if query.contains(';') {
-        return None;
-    }
-    let mut query_auth = false;
-    for pair in query.split('&') {
-        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-        let name = decode_query_component(name)?;
-        if name.eq_ignore_ascii_case("key") || name.eq_ignore_ascii_case("access_token") {
-            if query_auth || decode_query_component(value)?.trim().is_empty() {
-                return None;
-            }
-            query_auth = true;
-        }
-    }
+    let query_auth = query_credential(uri)?.is_some();
     let credentials = if query_auth {
         if provider_auth_kind(headers) != AuthKind::None {
             return None;
@@ -1738,6 +1771,17 @@ fn handle_passthrough(
     };
     let effective_headers = upstream.effective_headers(headers);
     let headers = effective_headers.as_ref();
+    let estimated_before = ByteHeuristicEstimator.count_bytes(&body);
+    if config.rate_limit.enabled() {
+        let Some(key) = rate_key(headers, &uri) else {
+            return error_response(400, "invalid or ambiguous rate limit credential");
+        };
+        if let Err(seconds) = config.rate_limit.admit(key, estimated_before as u64) {
+            let (status, mut response) = error_response(429, "local proxy rate limit exceeded");
+            response.add_header(Header::from_bytes("Retry-After", seconds.to_string()).unwrap());
+            return (status, response);
+        }
+    }
     let route_header_scope = upstream.route_header_scope();
     // Count uses the generation policy, not its upstream URI or its publication rights.
     let generation = count_generation_path(&method, path);
@@ -1914,7 +1958,6 @@ fn handle_passthrough(
     }
 
     let ledger = config.analytics.store();
-    let estimated_before = ByteHeuristicEstimator.count_bytes(&body);
     let mut forward_body = body;
     let original = (config.observe && can_compress_json && !invalid_json && !inspection_timed_out)
         .then(|| forward_body.clone());
@@ -3648,6 +3691,25 @@ mod response_tests {
     use super::*;
 
     #[test]
+    fn rate_limit_scope_normalizes_credentials_and_rejects_ambiguity() {
+        let auth = Header::from_bytes("Authorization", "bearer   private").unwrap();
+        let key = Header::from_bytes("X-Goog-Api-Key", "private").unwrap();
+        let plain: Uri = "/v1/models".parse().unwrap();
+        let query: Uri = "/v1/models?%6Bey=pr%69vate".parse().unwrap();
+        let expected = Some(hex_sha256(b"private"));
+        assert_eq!(rate_key(std::slice::from_ref(&auth), &plain), expected);
+        assert_eq!(rate_key(std::slice::from_ref(&key), &plain), expected);
+        assert_eq!(rate_key(&[], &query), expected);
+        assert_eq!(rate_key(std::slice::from_ref(&key), &query), None);
+        assert_eq!(rate_key(&[auth, key], &plain), None);
+        assert_eq!(
+            rate_key(&[], &"/?key=a&access_token=b".parse().unwrap()),
+            None
+        );
+        assert_eq!(rate_key(&[], &"/?key=".parse().unwrap()), None);
+    }
+
+    #[test]
     fn cache_diagnostics_do_not_change_the_admission_parse() {
         let body = format!(
             r#"{{"messages":[{{"role":"user","content":"{}","cache_control":null,"cache_control":{{"type":"invalid"}}}}]}}"#,
@@ -3859,6 +3921,7 @@ mod response_tests {
                 context_limits: crate::context_limit::Limits::default(),
                 metrics: Metrics::default(),
                 quota: Quota::default(),
+                rate_limit: Default::default(),
                 identity: ProxyIdentity::new(
                     env!("CARGO_PKG_VERSION"),
                     Preset::Balanced,

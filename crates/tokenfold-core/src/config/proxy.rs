@@ -91,6 +91,12 @@ pub struct ProxyArgs {
     /// Forward larger admitted bodies unchanged without attempting compression.
     #[arg(long, default_value_t = DEFAULT_MAX_COMPRESS_BYTES)]
     pub max_compress_bytes: usize,
+    /// Maximum requests per minute per credential (default: unlimited).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub rpm: Option<u64>,
+    /// Maximum estimated input tokens per minute per credential (default: unlimited).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub tpm: Option<u64>,
     /// Worker count (default: twice the available CPU count, clamped to 4-16).
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=256))]
     pub workers: Option<u16>,
@@ -234,9 +240,12 @@ impl ProxyArgs {
         self.max_body_bytes == DEFAULT_MAX_BODY_BYTES
     }
 
-    /// Reuse must also preserve the cap that decides whether a body is inspected and redacted.
+    /// Reuse must preserve admission, inspection and per-credential limits.
     pub fn uses_default_forwarding_limits(&self) -> bool {
-        self.uses_default_body_limit() && self.max_compress_bytes == DEFAULT_MAX_COMPRESS_BYTES
+        self.uses_default_body_limit()
+            && self.max_compress_bytes == DEFAULT_MAX_COMPRESS_BYTES
+            && self.rpm.is_none()
+            && self.tpm.is_none()
     }
 
     /// A borrowed process must not inherit or bypass configured upstream trust.
@@ -313,6 +322,8 @@ impl ResolvedProxyArgs {
             ),
             ("max_body_bytes", json!(a.max_body_bytes)),
             ("max_compress_bytes", json!(a.max_compress_bytes)),
+            ("rpm", json!(a.rpm)),
+            ("tpm", json!(a.tpm)),
             ("workers", json!(a.worker_count())),
             ("queue_capacity", json!(a.effective_queue_capacity())),
             ("upstream_pool_max_idle", json!(a.upstream_pool_max_idle)),
@@ -758,6 +769,8 @@ fn numeric_setting(id: &str) -> bool {
         id,
         "max_body_bytes"
             | "max_compress_bytes"
+            | "rpm"
+            | "tpm"
             | "workers"
             | "queue_capacity"
             | "upstream_pool_max_idle"
@@ -877,6 +890,30 @@ mod tests {
             "--upstream-pool-max-idle-per-host",
         ] {
             assert!(ProxyArgs::try_parse_from(["tokenfold-proxy", limit, "257"]).is_err());
+        }
+    }
+
+    #[test]
+    fn rate_limits_are_positive_opt_in_and_prevent_reuse() {
+        let defaults = ProxyArgs::try_parse_from(["tokenfold-proxy"]).unwrap();
+        assert_eq!((defaults.rpm, defaults.tpm), (None, None));
+        assert!(defaults.uses_default_forwarding_limits());
+        for id in ["rpm", "tpm"] {
+            assert!(numeric_setting(id));
+            for invalid in ["0", "-1", "1.5", "18446744073709551616"] {
+                assert!(
+                    ProxyArgs::try_parse_from(["tokenfold-proxy", &format!("--{id}={invalid}")])
+                        .is_err()
+                );
+            }
+            let resolved =
+                resolve_proxy_args(vec!["tokenfold-proxy".into(), format!("--{id}=42").into()])
+                    .unwrap();
+            assert!(!resolved.args.uses_default_forwarding_limits());
+            assert_eq!(
+                resolved.public_view().unwrap()[id],
+                json!({"value":42, "source":ProxySource::Flag})
+            );
         }
     }
 

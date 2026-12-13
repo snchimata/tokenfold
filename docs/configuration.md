@@ -851,6 +851,29 @@ and observe mode, and measures preparation rather than delivery or billing.
 Upstream retries do not count as new preparations. The only label is the fixed
 histogram bucket bound; scraping does not read the analytics ledger.
 
+### Local proxy rate limits
+
+Set `--rpm 120` for requests per minute, `--tpm 50000` for estimated input
+tokens per minute, or both. The same positive integers work in `[proxy]` as
+`rpm` and `tpm`, or via `TOKENFOLD_PROXY_RPM` and `TOKENFOLD_PROXY_TPM`.
+Both are off by default. Setting either prevents automatic proxy reuse.
+
+Each proxy process keeps independent 60-second windows starting with the first
+admitted request per credential. The key is a SHA-256 digest of the effective
+upstream credential after route overrides: Authorization token, X-Api-Key,
+Api-Key, X-Goog-Api-Key, or the decoded `key` or `access_token` query value.
+Multiple or ambiguous credentials are rejected with 400 when limits are on.
+Requests without a recognized credential share one bucket. This is not client
+authentication: use a trusted gateway to restrict which credentials can be sent.
+
+Admission charges once before compression, even if later processing fails.
+TPM uses the request body as received (one token per four bytes, rounded up,
+including encoded bodies), not decoded content, output tokens or billed usage.
+Internal retries and local control routes do not consume additional capacity.
+A refusal returns HTTP 429 with `Retry-After` in seconds. A body larger than the
+entire TPM allowance must be reduced. At 4,096 active keys new credentials are
+refused rather than evicting live limits. Restarting clears all windows.
+
 ### Passive provider quota
 
 `GET /quota` shows recent upstream rate-limit headers observed on OpenAI Chat
