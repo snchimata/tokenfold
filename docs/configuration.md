@@ -1113,6 +1113,8 @@ selector does not inherit a label even if it matches the same origin.
 The proxy tests the shared wire contract against loopback fixtures; supported
 model features still depend on the backend and model you run.
 
+For a translating gateway, see [Run Tokenfold in front of LiteLLM](integrations/litellm.md).
+
 ### Operator-supplied route headers
 
 Set `--route-header Authorization=ENV:PROVIDER_AUTH` for the default upstream.
