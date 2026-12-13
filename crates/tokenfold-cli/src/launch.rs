@@ -59,13 +59,26 @@ const TARGETS: [Target<'static>; 2] = [
     },
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+enum ManualHost {
+    Cursor,
+    Zcode,
+    Cline,
+    Continue,
+    Antigravity,
+}
+
 #[derive(Args)]
 pub(crate) struct LaunchArgs {
-    #[arg(value_enum, required_unless_present = "list")]
+    #[arg(value_enum, required_unless_present_any = ["list", "print_setup"])]
     agent: Option<Agent>,
     /// List known routing targets without inspecting installed agents or configuration.
     #[arg(long, conflicts_with_all = ["agent", "dry_run", "one_million", "model", "tool_search", "upstream", "stateless", "service_profile", "quiet_env", "forwarded"])]
     list: bool,
+    /// Print manual routing instructions as JSON without starting or configuring the host.
+    #[arg(long, value_enum, conflicts_with_all = ["list", "agent", "dry_run", "one_million", "model", "tool_search", "upstream", "stateless", "service_profile", "quiet_env", "forwarded"])]
+    print_setup: Option<ManualHost>,
     /// Show managed routing without starting a process or changing files.
     #[arg(long)]
     dry_run: bool,
@@ -109,6 +122,45 @@ struct Preview<'a> {
 }
 
 pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, TokenFoldError> {
+    if let Some(host) = args.print_setup {
+        let setup = match host {
+            ManualHost::Cursor => {
+                "Settings > Models > OpenAI > Base URL override. Use only if the client reaches loopback directly; do not expose the listener for remote requests."
+            }
+            ManualHost::Zcode => {
+                "Model settings > Add provider > Create custom provider. Choose Chat Completions and set Base URL."
+            }
+            ManualHost::Cline => {
+                "Select OpenAI Compatible, set Base URL and enter the upstream model ID."
+            }
+            ManualHost::Continue => {
+                "In the selected model entry set provider: openai and apiBase to the base URL."
+            }
+            ManualHost::Antigravity => {
+                "Antigravity CLI with Gemini API key authentication: set GOOGLE_GEMINI_BASE_URL in the CLI environment, not the Google Account sign-in flow."
+            }
+        };
+        let (upstream, base_url) = if host == ManualHost::Antigravity {
+            (
+                "https://generativelanguage.googleapis.com",
+                "http://127.0.0.1:8787",
+            )
+        } else {
+            ("https://api.openai.com", "http://127.0.0.1:8787/v1")
+        };
+        println!(
+            "{}",
+            super::json_pretty(&serde_json::json!({
+                "agent": host,
+                "routing": "print-only",
+                "proxy": ["tokenfold-proxy", "--bind", "127.0.0.1:8787", "--upstream", upstream],
+                "base_url": base_url,
+                "setup": setup,
+                "credentials": "Use the host's own credential settings for this upstream. Never put secrets in the URL.",
+            }))?
+        );
+        return Ok(0);
+    }
     let Some(agent) = args.agent else {
         println!("{}", super::json_pretty(&TARGETS)?);
         return Ok(0);

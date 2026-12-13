@@ -60,6 +60,60 @@ fn launch_lists_routes_without_discovering_agents_or_config() {
     assert!(!root.exists());
 }
 
+#[test]
+fn manual_setup_is_print_only_and_separate_from_runnable_agents() {
+    let root = unique_temp_dir("manual_setup");
+    let run = |args: &[&str]| {
+        Command::new(bin())
+            .arg("launch")
+            .args(args)
+            .env("PATH", root.join("missing"))
+            .env("TOKENFOLD_DATA_DIR", &root)
+            .env("TOKENFOLD_PORT", "invalid")
+            .env("TOKENFOLD_CONFIG", root.join("missing.toml"))
+            .output()
+            .unwrap()
+    };
+    for (host, field) in [
+        ("cursor", "Base URL override"),
+        ("zcode", "Chat Completions"),
+        ("cline", "OpenAI Compatible"),
+        ("continue", "apiBase"),
+        ("antigravity", "GOOGLE_GEMINI_BASE_URL"),
+    ] {
+        let out = run(&["--print-setup", host]);
+        assert!(out.status.success(), "{out:?}");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["agent"], host);
+        assert_eq!(v["routing"], "print-only");
+        assert!(v["setup"].as_str().unwrap().contains(field));
+        let (url, upstream) = if host == "antigravity" {
+            (
+                "http://127.0.0.1:8787",
+                "https://generativelanguage.googleapis.com",
+            )
+        } else {
+            ("http://127.0.0.1:8787/v1", "https://api.openai.com")
+        };
+        assert_eq!(v["base_url"], url);
+        assert_eq!(
+            v["proxy"],
+            serde_json::json!([
+                "tokenfold-proxy",
+                "--bind",
+                "127.0.0.1:8787",
+                "--upstream",
+                upstream
+            ])
+        );
+        assert!(!run(&[host]).status.success());
+    }
+    for conflict in ["--list", "claude", "--dry-run", "--stateless"] {
+        assert!(!run(&["--print-setup", "cursor", conflict]).status.success());
+    }
+    assert!(!root.exists());
+}
+
 const QUIET_ENV_EXPECTED: [(&str, &str); 6] = [
     ("NO_COLOR", "1"),
     ("PAGER", "cat"),

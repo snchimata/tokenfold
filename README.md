@@ -194,6 +194,15 @@ are available through `tokenfold filters list`.
 Use `--json` for a map of availability booleans. Missing tools are not an error.
 This diagnostic does not run the tools, resolve their versions, or install anything.
 
+For manual setup, run `tokenfold launch --print-setup cline`. Replace
+`cline` with `continue`, `cursor`, `zcode`, or `antigravity` (CLI, Gemini API
+key mode). The JSON contains a proxy command as an argument list, the
+client base URL and the relevant host setting. It does not inspect, start
+or configure the host. Review the upstream, start the proxy yourself,
+and verify the listener is yours before entering credentials in the host.
+These are configuration guides, not tested client versions. Remote clients
+cannot reach your loopback listener; do not expose it to work around that.
+
 Launch native Claude Code or a supported Codex exec session through a local proxy:
 
 ```bash
