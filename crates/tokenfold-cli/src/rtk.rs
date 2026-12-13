@@ -205,7 +205,13 @@ fn make_capture_dir_at(stamp: u128) -> Result<PathBuf, TokenFoldError> {
 
 /// RAII guard that removes the transient capture directory no matter how the run exits — the
 /// per-run tee directory tokenfold hands RTK must never outlive the run.
-struct CaptureDir(PathBuf);
+pub(crate) struct CaptureDir(pub(crate) PathBuf);
+
+impl CaptureDir {
+    pub(crate) fn private() -> Result<Self, TokenFoldError> {
+        make_capture_dir().map(Self)
+    }
+}
 
 impl Drop for CaptureDir {
     fn drop(&mut self) {

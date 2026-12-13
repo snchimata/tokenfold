@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use std::{env, thread};
 
 use tokenfold_core::TokenFoldError;
-use tokenfold_core::proxy_registry::{LAUNCH_CODEX_API_ENV, MAX_RECORD_BYTES, ProxyRun};
+use tokenfold_core::proxy_registry::{
+    LAUNCH_CODEX_API_ENV, LAUNCH_COPILOT_ENV, MAX_RECORD_BYTES, ProxyRun,
+};
 use tokenfold_core::retrieval_store::hex_sha256;
 use tokenfold_core::transforms::redaction::contains_secret;
 
@@ -152,6 +154,42 @@ pub(super) fn codex_command(interactive: bool) -> Result<Command, TokenFoldError
     Ok(Command::new(path))
 }
 
+fn clear_copilot_env(command: &mut Command) {
+    for (key, _) in env::vars_os() {
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        if (name.starts_with("COPILOT_") && name != "COPILOT_PROVIDER_API_KEY")
+            || name.starts_with("GITHUB_COPILOT_")
+            || matches!(
+                name.as_str(),
+                "GITHUB_TOKEN" | "GH_TOKEN" | "GH_ENTERPRISE_TOKEN" | "GITHUB_ENTERPRISE_TOKEN"
+            )
+        {
+            command.env_remove(key);
+        }
+    }
+}
+
+pub(super) fn copilot_command(home: &Path, version: &str) -> Result<Command, TokenFoldError> {
+    let mut command = local_command("copilot")?;
+    clear_copilot_env(&mut command);
+    command.env("COPILOT_HOME", home);
+    let mut probe = Command::new(command.get_program());
+    clear_copilot_env(&mut probe);
+    probe
+        .env_remove("COPILOT_PROVIDER_API_KEY")
+        .env("COPILOT_HOME", home)
+        .env("COPILOT_AUTO_UPDATE", "false")
+        .env("COPILOT_OFFLINE", "true")
+        .arg("--version");
+    let expected = format!("GitHub Copilot CLI {version}.");
+    if !probe_output(probe, false).is_some_and(|output| output.lines().next() == Some(&expected)) {
+        return Err(super::invalid(&format!(
+            "Copilot BYOK requires GitHub Copilot CLI {version}"
+        )));
+    }
+    Ok(command)
+}
+
 fn codex_probe(path: &Path, args: &[&str], read_stderr: bool) -> Option<String> {
     let mut command = Command::new(path);
     codex_http_proxy(&mut command, "http://127.0.0.1:0", "");
@@ -159,7 +197,12 @@ fn codex_probe(path: &Path, args: &[&str], read_stderr: bool) -> Option<String> 
         .args(args)
         .env_remove("CODEX_API_KEY")
         .env_remove("CODEX_ACCESS_TOKEN")
-        .env_remove("OPENAI_API_KEY")
+        .env_remove("OPENAI_API_KEY");
+    probe_output(command, read_stderr)
+}
+
+fn probe_output(mut command: Command, read_stderr: bool) -> Option<String> {
+    command
         .stdin(Stdio::null())
         .stdout(if read_stderr {
             Stdio::null()
@@ -243,8 +286,7 @@ pub(super) fn run(
         TokenFoldError,
     >,
 ) -> Result<i32, TokenFoldError> {
-    let codex = agent == super::Agent::Codex;
-    let client_usage = if codex {
+    let client_usage = if matches!(agent, super::Agent::Codex | super::Agent::Copilot) {
         "provider"
     } else {
         super::UNCOMPRESSED_CLIENT_USAGE
@@ -271,6 +313,9 @@ pub(super) fn run(
     .collect();
     if let Some(config) = config {
         options.extend([OsString::from("--config"), config.as_os_str().to_owned()]);
+    }
+    if agent == super::Agent::Copilot {
+        options.extend(["--no-compress".into(), "--no-env-proxy".into()]);
     }
     if agent == super::Agent::Gemini {
         options.extend(["--upstream-provider".into(), "gemini".into()]);
@@ -326,8 +371,8 @@ pub(super) fn run(
         eprintln!("Reusing Tokenfold proxy at {address}");
         address
     } else {
-        let mut proxy = OwnedProxy(start_proxy(&options, codex, mcp_token.as_deref())?);
-        let Some(address) = proxy.ready(upstream, port, stateless, codex, &interrupted)? else {
+        let mut proxy = OwnedProxy(start_proxy(&options, agent, mcp_token.as_deref())?);
+        let Some(address) = proxy.ready(upstream, port, stateless, agent, &interrupted)? else {
             return Ok(130);
         };
         owned = Some(proxy);
@@ -366,7 +411,7 @@ pub(super) fn run(
 
 fn start_proxy(
     options: &[OsString],
-    codex: bool,
+    agent: super::Agent,
     mcp_token: Option<&str>,
 ) -> Result<Child, TokenFoldError> {
     let exe = format!("tokenfold-proxy{}", env::consts::EXE_SUFFIX);
@@ -384,7 +429,13 @@ fn start_proxy(
     if let Some(token) = mcp_token {
         command.env("TOKENFOLD_PROXY_TOKEN", token);
     }
-    if codex {
+    if agent == super::Agent::Copilot {
+        clear_copilot_env(&mut command);
+        command.env(LAUNCH_COPILOT_ENV, "1");
+    } else {
+        command.env_remove(LAUNCH_COPILOT_ENV);
+    }
+    if agent == super::Agent::Codex {
         command.env(LAUNCH_CODEX_API_ENV, "1");
     } else {
         command.env_remove(LAUNCH_CODEX_API_ENV);
@@ -440,7 +491,7 @@ impl OwnedProxy {
         upstream: &str,
         port: u16,
         stateless: bool,
-        codex: bool,
+        agent: super::Agent,
         interrupted: &AtomicBool,
     ) -> Result<Option<std::net::SocketAddr>, TokenFoldError> {
         let stdout = self.0.stdout.take().expect("launcher owns a stdout pipe");
@@ -476,8 +527,10 @@ impl OwnedProxy {
             || run.identity.instance_id.is_empty()
             || run.identity.upstream_sha256 != hex_sha256(upstream.as_bytes())
             || run.identity.reusable
-            || run.identity.uncompressed_client_usage == codex
-            || run.identity.codex_api_key_only != codex
+            || run.identity.uncompressed_client_usage
+                == matches!(agent, super::Agent::Codex | super::Agent::Copilot)
+            || run.identity.codex_api_key_only != (agent == super::Agent::Codex)
+            || run.identity.copilot_passthrough != (agent == super::Agent::Copilot)
             || (stateless && run.identity.registered)
             || self.0.try_wait()?.is_some()
         {

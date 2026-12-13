@@ -386,6 +386,22 @@ pub(crate) fn admit(
         .check(&headers, peer, unix_listener, path)
         .map_err(|(status, message)| error_response(status, message).1)?;
 
+    if config.identity.copilot_passthrough {
+        // Match the original target: project prefixes and query parameters are not BYOK routes.
+        match (&method, url.as_str()) {
+            (Method::Get, "/livez" | "/readyz" | "/health") => {}
+            (Method::Post, "/v1/chat/completions") => {
+                if !copilot_headers(&headers) {
+                    return Err(error_response(
+                        400,
+                        "Copilot requires plain JSON without request overrides",
+                    )
+                    .1);
+                }
+            }
+            _ => return Err(error_response(404, "unsupported Copilot route").1),
+        }
+    }
     if path == "/mcp" {
         if !config.mcp_http {
             return Err(error_response(404, "unknown control route").1);
@@ -453,10 +469,14 @@ pub(crate) fn admit(
             return Err(error_response(501, "protocol upgrades are not supported").1);
         }
     }
-    if !is_control && !config.admission.matches_codex_key(&headers) {
+    if !is_control && !config.admission.matches_launch_key(&headers) {
         return Err(error_response(
             401,
-            "the owned Codex proxy requires the launch API key without alternate credentials",
+            if config.identity.copilot_passthrough {
+                "the owned Copilot proxy requires the launch API key without alternate credentials"
+            } else {
+                "the owned Codex proxy requires the launch API key without alternate credentials"
+            },
         )
         .1);
     }
@@ -502,7 +522,9 @@ pub(crate) fn health_response(
                 "upstream_sha256": config.identity.upstream_sha256, "registered": config.identity.registered,
                 "reusable": config.identity.reusable
             });
-            if guard::tcp_loopback(head.peer) {
+            if config.identity.copilot_passthrough {
+                health["copilot_passthrough"] = json!(true);
+            } else if guard::tcp_loopback(head.peer) {
                 health["dashboard"] = json!(true);
             }
             if let Some(profile) = config.service_profile {
@@ -787,6 +809,40 @@ fn single_policy_header<'a>(headers: &'a [Header], name: &str) -> Result<Option<
         return Err(format!("duplicate {name} header"));
     }
     Ok(value)
+}
+
+fn copilot_headers(headers: &[Header]) -> bool {
+    let Ok(Some(content_type)) = single_policy_header(headers, "Content-Type") else {
+        return false;
+    };
+    content_type
+        .split(';')
+        .next()
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+        && !headers.iter().any(|header| {
+            header.field.equiv("Content-Encoding")
+                || header
+                    .field
+                    .as_str()
+                    .as_str()
+                    .to_ascii_lowercase()
+                    .starts_with("x-tokenfold-")
+        })
+}
+
+// Passthrough may refuse but must not silently redact or transform the submitted bytes.
+fn copilot_chat(body: &[u8]) -> bool {
+    let Ok(document) = tokenfold_core::safety::parse_unambiguous_json(body) else {
+        return false;
+    };
+    document["model"]
+        .as_str()
+        .is_some_and(|model| !model.trim().is_empty())
+        && document["messages"]
+            .as_array()
+            .is_some_and(|messages| !messages.is_empty())
+        && !contains_secret(body)
+        && !(body.contains(&b'\\') && thinking::decoded_secret(&document))
 }
 
 fn client_bypass(headers: &[Header]) -> Result<bool, String> {
@@ -1954,6 +2010,11 @@ fn handle_passthrough<'a>(
     let Some(uri) = upstream.request_uri(target) else {
         return error_response(400, "invalid HTTP request target");
     };
+    if config.identity.copilot_passthrough
+        && (uri.path() != path || body.len() > config.max_compress_bytes || !copilot_chat(&body))
+    {
+        return error_response(400, "Copilot chat could not be safely passed through");
+    }
     let inbound_headers = headers;
     let effective_headers = upstream.effective_headers(headers);
     let headers = effective_headers.as_ref();
@@ -4664,6 +4725,28 @@ fn status_label(status: &Status) -> &'static str {
 #[cfg(test)]
 mod response_tests {
     use super::*;
+
+    #[test]
+    fn copilot_requires_unique_chat_json_without_raw_or_escaped_secrets() {
+        let media = Header::from_bytes("Content-Type", "application/json; charset=utf-8").unwrap();
+        assert!(copilot_headers(std::slice::from_ref(&media)));
+        assert!(!copilot_headers(&[media.clone(), media.clone()]));
+        assert!(!copilot_headers(&[
+            media,
+            Header::from_bytes("Content-Encoding", "gzip").unwrap()
+        ]));
+        assert!(copilot_chat(
+            br#"{"model":"test","messages":[{"content":"hi\u0021"}]}"#
+        ));
+        for body in [
+            r#"{"model":"test","messages":[]}"#,
+            r#"{"model":"test","messages":[{"content":"a","content":"b"}]}"#,
+            r#"{"model":"test","messages":[{"content":"Bearer private"}]}"#,
+            r#"{"model":"test","messages":[{"content":"Bear\u0065r private"}]}"#,
+        ] {
+            assert!(!copilot_chat(body.as_bytes()));
+        }
+    }
 
     #[test]
     fn rate_limit_scope_normalizes_credentials_and_rejects_ambiguity() {

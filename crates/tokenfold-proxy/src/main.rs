@@ -43,8 +43,8 @@ use tokenfold_core::config::proxy::{
 };
 use tokenfold_core::config::{AnalyticsSettings, CompressorControls, RetrievalRetention};
 use tokenfold_core::proxy_registry::{
-    LAUNCH_CODEX_API_ENV, LAUNCH_REUSE_CONTRACT, MAX_RECORD_BYTES, ProxyIdentity,
-    ProxyRegistration, ProxyRun,
+    LAUNCH_CODEX_API_ENV, LAUNCH_COPILOT_ENV, LAUNCH_REUSE_CONTRACT, MAX_RECORD_BYTES,
+    ProxyIdentity, ProxyRegistration, ProxyRun,
 };
 use tokenfold_core::retrieval_store::RetrievalStore;
 
@@ -188,6 +188,30 @@ fn main() {
     };
     let codex_api_key_only = cli.launch_stdio
         && std::env::var_os(LAUNCH_CODEX_API_ENV).is_some_and(|value| value == "1");
+    let copilot_passthrough =
+        cli.launch_stdio && std::env::var_os(LAUNCH_COPILOT_ENV).is_some_and(|value| value == "1");
+    if copilot_passthrough
+        && (codex_api_key_only
+            || !cli.stateless
+            || !cli.no_compress
+            || cli.client_usage != "provider"
+            || cli.uds.is_some()
+            || cli.mcp_http
+            || !cli.route_headers.is_empty()
+            || cli.upstream_provider.is_some()
+            || cli.http_proxy.is_some()
+            || cli.model_routes.is_some()
+            || cli.allow_trim
+            || cli.auto_cache_control
+            || cli.envelope_minify
+            || cli.tool_schema.is_some()
+            || cli.retry_max_attempts > 0)
+    {
+        eprintln!(
+            "error: Copilot BYOK requires stateless direct passthrough with provider usage and no routing overrides, retries or rewrites"
+        );
+        std::process::exit(5);
+    }
     if codex_api_key_only && !cli.route_headers.is_empty() {
         eprintln!("error: Codex launcher-owned proxy does not accept operator route headers");
         std::process::exit(5);
@@ -234,6 +258,10 @@ fn main() {
         eprintln!("error: {message}");
         std::process::exit(5);
     });
+    if copilot_passthrough && outbound_proxy.is_some() {
+        eprintln!("error: Copilot BYOK requires a direct upstream");
+        std::process::exit(5);
+    }
     let websocket = cli.websocket_relay.then(|| {
         if remote_bind || cli.launch_stdio || claude_service || !single_upstream
             || (!default_uses_tls && !direct_loopback) || outbound_proxy.is_some()
@@ -295,16 +323,21 @@ fn main() {
         );
         std::process::exit(5);
     }
-    if codex_api_key_only {
-        if !cli.stateless {
-            eprintln!("error: Codex launcher-owned proxy must be stateless");
-            std::process::exit(5);
-        }
-        std::env::var("CODEX_API_KEY")
-            .map_err(|_| "missing or invalid CODEX_API_KEY")
-            .and_then(|key| admission.require_codex_key(&key))
-            .unwrap_or_else(|message| {
-                eprintln!("error: {message}");
+    if codex_api_key_only && !cli.stateless {
+        eprintln!("error: Codex launcher-owned proxy must be stateless");
+        std::process::exit(5);
+    }
+    if codex_api_key_only || copilot_passthrough {
+        let name = if copilot_passthrough {
+            "COPILOT_PROVIDER_API_KEY"
+        } else {
+            "CODEX_API_KEY"
+        };
+        std::env::var(name)
+            .ok()
+            .and_then(|key| admission.require_launch_key(&key).ok())
+            .unwrap_or_else(|| {
+                eprintln!("error: missing or invalid {name}");
                 std::process::exit(5);
             });
     }
@@ -414,6 +447,7 @@ fn main() {
     });
     identity.uncompressed_client_usage = cli.client_usage == "uncompressed";
     identity.codex_api_key_only = codex_api_key_only;
+    identity.copilot_passthrough = copilot_passthrough;
     identity.reusable = identity.registered
         && !cli.mcp_http
         && !cli.launch_stdio

@@ -2374,6 +2374,115 @@ fn owned_codex_proxy_requires_the_launch_bearer_for_upstream_requests() {
 }
 
 #[test]
+fn owned_copilot_proxy_only_forwards_byte_exact_byok_chat() {
+    use tokenfold_core::proxy_registry::{LAUNCH_COPILOT_ENV, ProxyIdentity};
+
+    const CHAT: &str = "/v1/chat/completions";
+    const AUTH: &str = "Bearer fixture-copilot-key";
+    const BODY: &str =
+        r#"{ "model":"fixture", "messages":[{"role":"user","content":"hello\u0021"}] }"#;
+    const SECRET: &str = r#"{"model":"fixture","messages":[{"role":"user","content":"sk-proj-synthetic_never_forward_test_value"}]}"#;
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let mut command = Command::new(bin());
+    command
+        .args([
+            "--launch-stdio",
+            "--stateless",
+            "--no-compress",
+            "--client-usage",
+            "provider",
+            "--bind",
+            "127.0.0.1:0",
+            "--upstream",
+            &format!("http://{}", upstream.server_addr()),
+            "--insecure-upstream",
+            "--no-env-proxy",
+        ])
+        .env(LAUNCH_COPILOT_ENV, "1")
+        .env("COPILOT_PROVIDER_API_KEY", "fixture-copilot-key")
+        .env_remove("TOKENFOLD_PROXY_TOKEN")
+        .env_remove("TOKENFOLD_CONFIG")
+        .stdin(Stdio::piped());
+    let proxy = ProxyProcess::spawn_configured(command);
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    let health = body_text(client.get(proxy.url("/health")).call().unwrap());
+    let identity: ProxyIdentity = serde_json::from_str(&health).unwrap();
+    assert!(identity.copilot_passthrough);
+    assert!(!identity.codex_api_key_only && !identity.uncompressed_client_usage);
+    assert!(!identity.registered && !identity.reusable);
+    assert!(!health.contains("fixture-copilot-key"));
+
+    let post = |path: &str, auth: &str| {
+        client
+            .post(proxy.url(path))
+            .header("Authorization", auth)
+            .header("Content-Type", "application/json")
+    };
+    for (path, auth, body, status) in [
+        (CHAT, "Bearer wrong-key", BODY, 401),
+        ("/v1/responses", AUTH, BODY, 404),
+        ("/v1/chat/completions?other=1", AUTH, BODY, 404),
+        (CHAT, AUTH, SECRET, 400),
+        (CHAT, AUTH, "{", 400),
+        (
+            CHAT,
+            AUTH,
+            r#"{"model":"a","model":"b","messages":[{"role":"user","content":"hello"}]}"#,
+            400,
+        ),
+    ] {
+        assert_eq!(
+            post(path, auth).send(body).unwrap().status(),
+            status,
+            "{path}"
+        );
+    }
+    let mixed = post(CHAT, AUTH)
+        .header("Cookie", "account=unrelated-fixture")
+        .send(BODY)
+        .unwrap();
+    assert_eq!(mixed.status(), 401);
+    let bypass = post(CHAT, AUTH)
+        .header("X-TokenFold-Bypass", "true")
+        .send(BODY)
+        .unwrap();
+    assert_eq!(bypass.status(), 400);
+    assert!(upstream.try_recv().unwrap().is_none());
+
+    let provider = thread::spawn(move || {
+        let mut request = upstream
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.url(), CHAT);
+        assert_eq!(request.method(), &tiny_http::Method::Post);
+        assert!(
+            request
+                .headers()
+                .iter()
+                .any(|h| h.field.equiv("Authorization") && h.value.as_str() == AUTH)
+        );
+        let mut bytes = Vec::new();
+        request.as_reader().read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, BODY.as_bytes());
+        request
+            .respond(Response::from_string("fixture-ok"))
+            .unwrap();
+    });
+    let reply = post(CHAT, AUTH).send(BODY).unwrap();
+    assert_eq!(reply.status(), 200);
+    assert_eq!(body_text(reply), "fixture-ok");
+    provider.join().unwrap();
+    let logs = proxy.stderr_snapshot();
+    assert!(!logs.contains("fixture-copilot-key") && !logs.contains("synthetic_never_forward"));
+}
+
+#[test]
 fn owned_codex_proxy_refuses_operator_header_overrides() {
     let result = Command::new(bin())
         .args([

@@ -28,20 +28,19 @@ pub(crate) fn local_redaction_conflict(body: &[u8]) -> bool {
     })
 }
 
-pub(crate) fn raw_contains_secret(raw: &str) -> bool {
+pub(crate) fn decoded_secret(value: &serde_json::Value) -> bool {
     use serde_json::Value;
-
-    fn decoded_secret(value: &Value) -> bool {
-        match value {
-            Value::String(text) => contains_secret(text.as_bytes()),
-            Value::Array(values) => values.iter().any(decoded_secret),
-            Value::Object(fields) => fields
-                .iter()
-                .any(|(key, value)| contains_secret(key.as_bytes()) || decoded_secret(value)),
-            _ => false,
-        }
+    match value {
+        Value::String(text) => contains_secret(text.as_bytes()),
+        Value::Array(values) => values.iter().any(decoded_secret),
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(key, value)| contains_secret(key.as_bytes()) || decoded_secret(value)),
+        _ => false,
     }
+}
 
+pub(crate) fn raw_contains_secret(raw: &str) -> bool {
     contains_secret(raw.as_bytes())
         || (raw.contains('\\')
             && serde_json::from_str(raw).map_or(true, |value| decoded_secret(&value)))

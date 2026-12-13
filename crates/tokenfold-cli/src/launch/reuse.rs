@@ -69,6 +69,7 @@ pub(super) fn find(port: u16, upstream: &str, options: &[OsString]) -> Option<So
             let id = &run.identity;
             run.bind.ip() == Ipv4Addr::LOCALHOST
                 && id.reusable
+                && !id.copilot_passthrough
                 && id.reuse_contract == Some(LAUNCH_REUSE_CONTRACT)
                 && id.service == "tokenfold-proxy"
                 && id.version == env!("CARGO_PKG_VERSION")
@@ -109,6 +110,7 @@ fn join_profile(
         || id.instance_id.is_empty()
         || !id.uncompressed_client_usage
         || id.codex_api_key_only
+        || id.copilot_passthrough
         || id.upstream_sha256 != hex_sha256(super::CLAUDE_UPSTREAM.as_bytes())
         || !verify(&service.registry, &run)
         || profile().as_ref() != Some(&service)

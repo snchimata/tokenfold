@@ -283,6 +283,12 @@ providers and tools can still bypass this route. These targets are not a
 network sandbox. Check proxy traffic before relying on routing. The launcher
 accepts only the OpenAI origin or a numeric loopback HTTP test origin for them.
 
+For **GitHub Copilot CLI 1.0.110**, use a trusted project and an OpenAI
+provider key in `COPILOT_PROVIDER_API_KEY`, not a GitHub subscription token.
+Preview with `tokenfold launch copilot --dry-run`. This is a
+[passthrough-only BYOK route](docs/configuration.md#copilot-cli-byok):
+accepted bodies reach the provider unchanged, with no compression savings.
+
 Three additional experimental launch routes use fixed model settings. Check
 `tokenfold launch <agent> --dry-run` first. Native qualification is pending;
 use trusted profiles and verify routing before sending sensitive input.

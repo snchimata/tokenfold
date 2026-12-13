@@ -13,7 +13,7 @@ const MAX_TOKEN_BYTES: usize = 1024;
 pub struct Admission {
     allowed_hosts: Vec<Authority>,
     token: Option<ProxyToken>,
-    codex_key: Option<ProxyToken>,
+    launch_key: Option<ProxyToken>,
     allow_unauthenticated: bool,
 }
 
@@ -34,7 +34,7 @@ impl Admission {
         Ok(Self {
             allowed_hosts,
             token: load_token(token_file)?,
-            codex_key: None,
+            launch_key: None,
             allow_unauthenticated,
         })
     }
@@ -76,14 +76,13 @@ impl Admission {
         self.token.is_some()
     }
 
-    pub fn require_codex_key(&mut self, key: &str) -> Result<(), &'static str> {
-        self.codex_key =
-            Some(ProxyToken::new(key.trim().as_bytes()).map_err(|_| "invalid CODEX_API_KEY")?);
+    pub fn require_launch_key(&mut self, key: &str) -> Result<(), &'static str> {
+        self.launch_key = Some(ProxyToken::new(key.trim().as_bytes())?);
         Ok(())
     }
 
-    pub fn matches_codex_key(&self, headers: &[Header]) -> bool {
-        self.codex_key.as_ref().is_none_or(|key| {
+    pub fn matches_launch_key(&self, headers: &[Header]) -> bool {
+        self.launch_key.as_ref().is_none_or(|key| {
             !headers.iter().any(|header| {
                 [
                     "X-Api-Key",
@@ -384,7 +383,7 @@ mod tests {
         let guard = Admission {
             allowed_hosts: vec![authority("proxy.invalid").unwrap()],
             token: Some(ProxyToken::new(b"unit-test-token").unwrap()),
-            codex_key: None,
+            launch_key: None,
             allow_unauthenticated: true,
         };
         let remote = Some("192.0.2.1:3100".parse().unwrap());
@@ -426,7 +425,7 @@ mod tests {
         let guard = Admission {
             allowed_hosts: vec![],
             token: None,
-            codex_key: None,
+            launch_key: None,
             allow_unauthenticated: true,
         };
         let headers = [Header::from_bytes("Host", "localhost").unwrap()];
@@ -450,7 +449,7 @@ mod tests {
         let guard = Admission {
             allowed_hosts: Vec::new(),
             token: Some(ProxyToken::new(b"quota-test-proxy-token").unwrap()),
-            codex_key: None,
+            launch_key: None,
             allow_unauthenticated: true,
         };
         let headers = [
@@ -484,7 +483,7 @@ mod tests {
         let mut guard = Admission {
             allowed_hosts: vec![],
             token: None,
-            codex_key: None,
+            launch_key: None,
             allow_unauthenticated: true,
         };
         let local = "127.0.0.1:0".parse().unwrap();
@@ -509,7 +508,7 @@ mod tests {
         let mut guard = Admission {
             allowed_hosts: Vec::new(),
             token: None,
-            codex_key: None,
+            launch_key: None,
             allow_unauthenticated: true,
         };
         let local = Some("127.0.0.1:3100".parse().unwrap());
@@ -540,7 +539,7 @@ mod tests {
         let mut guard = Admission {
             allowed_hosts: vec![authority("proxy.invalid").unwrap()],
             token: None,
-            codex_key: None,
+            launch_key: None,
             allow_unauthenticated: true,
         };
         let remote = Some("192.0.2.1:3100".parse().unwrap());
@@ -585,7 +584,7 @@ mod tests {
         let guard = Admission {
             allowed_hosts: vec![authority("proxy.invalid:8787").unwrap()],
             token: None,
-            codex_key: None,
+            launch_key: None,
             allow_unauthenticated: false,
         };
         let local = Some("[::ffff:127.0.0.1]:3100".parse().unwrap());

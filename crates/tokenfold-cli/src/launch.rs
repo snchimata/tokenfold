@@ -41,6 +41,7 @@ enum Agent {
     Kimi,
     Vibe,
     Omp,
+    Copilot,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -59,7 +60,7 @@ struct Target<'a> {
     recorded_version: &'static str,
 }
 
-const TARGETS: [Target<'static>; 10] = [
+const TARGETS: [Target<'static>; 11] = [
     Target {
         agent: Agent::Claude,
         routing: Routing::Env,
@@ -120,6 +121,12 @@ const TARGETS: [Target<'static>; 10] = [
         upstream: "https://api.openai.com",
         recorded_version: "19.6.0",
     },
+    Target {
+        agent: Agent::Copilot,
+        routing: Routing::Env,
+        upstream: "https://api.openai.com",
+        recorded_version: "1.0.110",
+    },
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
@@ -163,7 +170,7 @@ pub(crate) struct LaunchArgs {
     /// Add a model ID to OpenCode's local provider (repeatable).
     #[arg(long, conflicts_with_all = ["list", "print_setup"])]
     extra_model: Vec<String>,
-    /// Model name for Claude Code or OpenCode.
+    /// Model name for Claude Code, OpenCode or Copilot BYOK.
     #[arg(long)]
     model: Option<String>,
     /// Claude Code tool search: true, auto, auto:N (0–100), or false.
@@ -313,7 +320,7 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
         }
         port = crate::service::PROFILE_PORT;
     }
-    let stateless = args.stateless || agent == Agent::Codex;
+    let stateless = args.stateless || matches!(agent, Agent::Codex | Agent::Copilot);
     let wire_debug = args.wire_debug.as_deref();
     if stateless && wire_debug.is_some() {
         return Err(invalid("--wire-debug requires a stateful Claude launch"));
@@ -329,6 +336,50 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
     };
     let local = format!("http://127.0.0.1:{port}");
     match agent {
+        Agent::Copilot => {
+            if args.mcp
+                || args.one_million
+                || args.tool_search.is_some()
+                || (upstream != target.upstream && !upstream.starts_with("http://"))
+            {
+                return Err(invalid(
+                    "Copilot BYOK requires the OpenAI origin or numeric loopback HTTP and does not support MCP or Claude options",
+                ));
+            }
+            if !(args.dry_run && args.forwarded.is_empty()
+                || matches!(args.forwarded.as_slice(), [flag, prompt]
+                    if (flag == "-p" || flag == "--prompt") && !prompt.is_empty() && !prompt.to_string_lossy().starts_with('-')))
+            {
+                return Err(invalid(
+                    "Copilot BYOK requires -- -p PROMPT without other native options",
+                ));
+            }
+            let model = args.model.as_deref().unwrap_or("gpt-4o-mini");
+            if !plain_model(model) || model.eq_ignore_ascii_case("auto") {
+                return Err(invalid(
+                    "Copilot BYOK requires an explicit plain model identifier",
+                ));
+            }
+            env.extend([
+                ("COPILOT_OFFLINE", "true".into()),
+                ("COPILOT_AUTO_UPDATE", "false".into()),
+                ("COPILOT_PROVIDER_TYPE", "openai".into()),
+                ("COPILOT_PROVIDER_BASE_URL", format!("{local}/v1")),
+                ("COPILOT_MODEL", model.to_owned()),
+            ]);
+            if !args.dry_run {
+                if env::var_os("COPILOT_PROVIDER_API_KEY").is_none_or(|key| key.is_empty()) {
+                    return Err(invalid("Copilot BYOK requires COPILOT_PROVIDER_API_KEY"));
+                }
+                let home = crate::rtk::CaptureDir::private()?;
+                let mut child = runtime::copilot_command(&home.0, target.recorded_version)?;
+                child.envs(env).args(args.forwarded);
+                return runtime::run(agent, config, &upstream, port, mode, None, |address| {
+                    child.env("COPILOT_PROVIDER_BASE_URL", format!("http://{address}/v1"));
+                    Ok((child, None))
+                });
+            }
+        }
         Agent::Claude => {
             if !args.project_settings {
                 env.insert("ANTHROPIC_BASE_URL", local);
@@ -746,7 +797,7 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
             service_profile: args.service_profile,
             wire_debug: wire_debug.map(|_| true),
             stateless,
-            client_usage: if agent != Agent::Codex {
+            client_usage: if !matches!(agent, Agent::Codex | Agent::Copilot) {
                 UNCOMPRESSED_CLIENT_USAGE
             } else {
                 "provider"
@@ -776,7 +827,8 @@ fn mcp_args(agent: Agent, local: &str) -> [String; 2] {
         | Agent::Openhands
         | Agent::Kimi
         | Agent::Vibe
-        | Agent::Omp => {
+        | Agent::Omp
+        | Agent::Copilot => {
             unreachable!("target rejects --mcp")
         }
         Agent::Codex => [
@@ -815,6 +867,15 @@ fn gemini_vertex_origin() -> Result<Option<String>, TokenFoldError> {
     }
 }
 
+fn plain_model(id: &str) -> bool {
+    id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        && !contains_secret(id.as_bytes())
+}
+
 fn opencode_models(
     model: &str,
     extra: &[String],
@@ -822,13 +883,7 @@ fn opencode_models(
     use serde_json::json;
     let mut models = serde_json::Map::new();
     for id in std::iter::once(model).chain(extra.iter().map(String::as_str)) {
-        if !id.starts_with(|c: char| c.is_ascii_alphanumeric())
-            || id.len() > 128
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
-            || contains_secret(id.as_bytes())
-        {
+        if !plain_model(id) {
             return Err(invalid("OpenCode expects a plain model identifier"));
         }
         models.insert(id.to_owned(), json!({"name": id}));

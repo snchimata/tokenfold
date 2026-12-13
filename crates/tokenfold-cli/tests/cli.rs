@@ -50,7 +50,11 @@ fn launch_lists_routes_without_discovering_agents_or_config() {
         .unwrap();
     assert!(output.status.success(), "{:?}", output);
     let list: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(list.as_array().unwrap().len(), 10);
+    assert_eq!(list.as_array().unwrap().len(), 11);
+    assert_eq!(list[10]["agent"], "copilot");
+    assert_eq!(list[10]["routing"], "env");
+    assert_eq!(list[10]["upstream"], "https://api.openai.com");
+    assert_eq!(list[10]["recorded_version"], "1.0.110");
     assert_eq!(list[0]["agent"], "claude");
     assert_eq!(list[0]["routing"], "env");
     assert_eq!(list[0]["upstream"], "https://api.anthropic.com");
@@ -189,6 +193,7 @@ fn launch_quiet_env_previews_exact_child_values_for_all_routes() {
         "kimi",
         "vibe",
         "omp",
+        "copilot",
     ] {
         let mut command = Command::new(bin());
         clear_gemini_env(&mut command);
@@ -535,6 +540,91 @@ fn launch_routed_agents_preview_without_credentials_or_discovery() {
             "{agent}: {out:?}"
         );
     }
+    assert!(!root.exists());
+}
+
+#[test]
+fn launch_copilot_is_stateless_offline_byok_and_never_previews_credentials() {
+    let root = unique_temp_dir("copilot_preview");
+    let command = || {
+        let mut cmd = Command::new(bin());
+        cmd.args(["launch", "copilot"])
+            .env("TOKENFOLD_PORT", "8791")
+            .env("TOKENFOLD_DATA_DIR", root.join("data"))
+            .env("PATH", root.join("no-binaries"))
+            .env("COPILOT_GITHUB_TOKEN", "private subscription")
+            .env("COPILOT_PROVIDER_API_KEY", "private provider key")
+            .env("COPILOT_PROVIDER_BASE_URL", "https://stale.invalid")
+            .env("COPILOT_OFFLINE", "false");
+        cmd
+    };
+    let preview = |args: &[&str]| {
+        let out = command().arg("--dry-run").args(args).output().unwrap();
+        for bytes in [&out.stdout, &out.stderr] {
+            assert!(!String::from_utf8_lossy(bytes).contains("private "));
+        }
+        out
+    };
+    let default = preview(&[]);
+    assert!(default.status.success(), "{default:?}");
+    let plan: serde_json::Value = serde_json::from_slice(&default.stdout).unwrap();
+    assert_eq!(plan["env"]["COPILOT_MODEL"], "gpt-4o-mini");
+    assert_eq!(plan["upstream"], "https://api.openai.com");
+    for flag in ["-p", "--prompt"] {
+        let out = preview(&[
+            "--upstream",
+            "http://127.0.0.1:9999",
+            "--model",
+            "fixture",
+            "--",
+            flag,
+            "private prompt",
+        ]);
+        assert!(out.status.success(), "{out:?}");
+        let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(plan["stateless"], true);
+        assert_eq!(plan["client_usage"], "provider");
+        assert_eq!(plan["upstream"], "http://127.0.0.1:9999");
+        assert_eq!(plan["forwarded_arg_count"], 2);
+        assert_eq!(plan["files"], serde_json::json!([]));
+        assert_eq!(
+            plan["env"],
+            serde_json::json!({
+                "COPILOT_MODEL": "fixture",
+                "COPILOT_OFFLINE": "true",
+                "COPILOT_AUTO_UPDATE": "false",
+                "COPILOT_PROVIDER_TYPE": "openai",
+                "COPILOT_PROVIDER_BASE_URL": "http://127.0.0.1:8791/v1"
+            })
+        );
+    }
+    for args in [
+        &["--upstream", "https://other.invalid"][..],
+        &["--upstream", "http://localhost:9999"],
+        &["--mcp"],
+        &["--wire-debug", "debug"],
+        &["--1m"],
+        &["--model", "auto"],
+        &["--model", "other/model"],
+        &["--", "-p"],
+        &["--", "-p", "--help"],
+        &["--", "--prompt", ""],
+        &["--", "-p", "private prompt", "--model", "other"],
+    ] {
+        let denied = preview(args);
+        assert!(
+            !denied.status.success() && denied.stdout.is_empty(),
+            "{args:?}"
+        );
+    }
+    let missing = command()
+        .env_remove("COPILOT_PROVIDER_API_KEY")
+        .args(["--", "-p", "private prompt"])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success() && missing.stdout.is_empty());
+    let error = String::from_utf8_lossy(&missing.stderr);
+    assert!(error.contains("COPILOT_PROVIDER_API_KEY") && !error.contains("private "));
     assert!(!root.exists());
 }
 

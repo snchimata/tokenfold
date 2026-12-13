@@ -1746,11 +1746,34 @@ redaction**. Only use it with an upstream trusted to receive the original
 input. Neither a loopback listener nor `--stateless` prevents the upstream
 from receiving that input.
 
-In an isolated GitHub Copilot CLI 1.0.110 test, the OpenAI-compatible
-provider URL ended in `/v1`. Two streaming requests reached the local test
-origin at `/v1/chat/completions` with byte-identical bodies through
-`--no-compress`. This tested an explicitly configured proxy, not a managed
-Copilot launch target, subscription authentication, or hosted traffic.
+### Copilot CLI BYOK
+
+For native GitHub Copilot CLI **1.0.110** only, set
+`COPILOT_PROVIDER_API_KEY` in the parent environment using your secret
+manager. Use an OpenAI key, not a GitHub subscription token. Preview first:
+
+```sh
+tokenfold launch copilot --dry-run --model gpt-4o-mini
+tokenfold launch copilot --model gpt-4o-mini -- -p "Explain this project"
+```
+
+The launcher checks the executable version and runs one prompt with a fresh
+temporary Copilot home. It sets `COPILOT_OFFLINE=true` and routes the
+[OpenAI-compatible provider](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-llm-models)
+to a private loopback proxy. Offline means no Copilot subscription is needed,
+**not** that the provider request stays local. The upstream is
+`https://api.openai.com` or an explicit numeric loopback HTTP test origin.
+The model defaults to `gpt-4o-mini`. Use only trusted projects, executables
+and tools: this is not a sandbox.
+
+This managed preset is stateless and never joins another proxy. It accepts
+only Chat Completions at `POST /v1/chat/completions` with the matching
+bearer key. It refuses malformed or encoded JSON, duplicate keys, detected
+secrets, request overrides and bodies above the inspection limit. Detection
+is not exhaustive: accepted bodies are forwarded **without redaction or
+compression**, and usage is the provider's. Do not send confidential content.
+The launcher does not accept extra native flags, interactive sign-in,
+subscription routing, MCP registration or wire dumps.
 
 ### Observe mode
 

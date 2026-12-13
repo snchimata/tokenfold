@@ -19,6 +19,9 @@ pub const LAUNCH_REUSE_CONTRACT: u8 = 4;
 /// Internal marker for an owned proxy restricted to the launcher's Codex bearer.
 pub const LAUNCH_CODEX_API_ENV: &str = "TOKENFOLD_LAUNCH_CODEX_API";
 
+/// Internal marker for an owned, stateless Copilot BYOK passthrough proxy.
+pub const LAUNCH_COPILOT_ENV: &str = "TOKENFOLD_LAUNCH_COPILOT";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyIdentity {
     pub service: String,
@@ -40,6 +43,9 @@ pub struct ProxyIdentity {
     /// A Codex launcher requires explicit confirmation that bearer pinning is active.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub codex_api_key_only: bool,
+    /// The owned Copilot proxy has pinned the provider bearer and disabled rewrites.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub copilot_passthrough: bool,
 }
 
 impl ProxyIdentity {
@@ -62,6 +68,7 @@ impl ProxyIdentity {
             reuse_contract: None,
             uncompressed_client_usage: false,
             codex_api_key_only: false,
+            copilot_passthrough: false,
         }
     }
 }
