@@ -38,8 +38,8 @@ class LaunchdFixture(unittest.TestCase):
                 probe.probe({})
             manager.assert_not_called()
 
-    def test_only_matching_loaded_generation_can_be_unloaded(self):
-        for stale in (False, True):
+    def test_only_matching_jobs_can_be_started_or_unloaded(self):
+        for change in (None, "running", "generation", "override", "replacement"):
             calls = []
             loaded = None
             running = False
@@ -48,6 +48,8 @@ class LaunchdFixture(unittest.TestCase):
                 nonlocal loaded, running
                 calls.append(action)
                 if action == "print-disabled":
+                    if loaded and change == "override":
+                        return 0, "disabled services = {" + loaded[1]["Label"] + "}"
                     return 0, "disabled services = {}"
                 if action == "bootstrap":
                     path = Path(args[1])
@@ -67,7 +69,14 @@ class LaunchdFixture(unittest.TestCase):
                     record = RECORD.replace(PATH, str(path)).replace(LABEL, job["Label"])
                     if not running:
                         record = record.replace("state = running", "state = not running").replace("\tpid = 8888\n", "")
-                    return 0, record.replace("=> abc", "=> foreign" if running and stale else "=> " + marker)
+                    if report["stage"] == "after_conflict" and change == "replacement":
+                        copy = path.with_suffix(".copy")
+                        copy.write_bytes(path.read_bytes())
+                        copy.replace(path)
+                    if (change == "running" and running) or (
+                            change == "generation" and report["stage"] in ("before_start", "before_bootout")):
+                        marker = "foreign"
+                    return 0, record.replace("=> abc", "=> " + marker)
                 elif action == "kickstart":
                     running = True
                 elif action == "bootout":
@@ -78,9 +87,11 @@ class LaunchdFixture(unittest.TestCase):
                 return 0, SECRET
 
             report = {}
-            if stale:
-                with self.assertRaisesRegex(probe.ProbeError, "generation"):
+            if change:
+                reason = {"override": "override", "replacement": "plist identity"}.get(change, "generation")
+                with self.assertRaisesRegex(probe.ProbeError, reason):
                     probe.exercise(report, 501, manager)
+                self.assertEqual(calls.count("kickstart"), int(change == "running"), change)
                 self.assertNotIn("bootout", calls)
             else:
                 probe.exercise(report, 501, manager)

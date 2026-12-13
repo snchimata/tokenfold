@@ -36,6 +36,14 @@ $action = $definition.Actions.Create(0)
 $action.Path = $exe
 $action.WorkingDirectory = $dir
 $action.Arguments = '--bind 127.0.0.1:{0} --config "{1}" --retrieval-backend memory --no-env-proxy --upstream http://127.0.0.1:1' -f $port, $config
+function Assert-ProcessOwner([int]$ProcessId) {
+    $instance = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $ProcessId"
+    $owner = Invoke-CimMethod -InputObject $instance -MethodName GetOwnerSid
+    if ($owner.ReturnValue -ne 0 -or $owner.Sid -ne $user) {
+        throw 'Process owner does not match the task principal'
+    }
+}
+
 function Assert-TaskAbsent {
     try { $null = $folder.GetTask($name) }
     catch [IO.FileNotFoundException] { return }
@@ -46,6 +54,7 @@ function Assert-TaskAbsent {
 $null = $folder.RegisterTaskDefinition($name, $definition, 1, $user, $null, 3)
 Assert-TaskAbsent
 if ($ValidateOnly) {
+    Assert-ProcessOwner $PID
     Write-Output 'Task Scheduler validated the action and settings without registration'
     return
 }
@@ -64,6 +73,7 @@ function Wait-Proxy([Diagnostics.Stopwatch]$Clock, [int]$Limit) {
             $health = [IO.StreamReader]::new($response.GetResponseStream()).ReadToEnd() | ConvertFrom-Json
         } finally { $response.Dispose() }
         $process = Get-Process -Id $health.pid
+        Assert-ProcessOwner $process.Id
         $socket = Get-NetTCPConnection -State Listen -LocalPort $port -LocalAddress 127.0.0.1
         if ($health.status -ne 'ok' -or $health.service -ne 'tokenfold-proxy' -or
                 $process.Path -ne $exe -or $process.Id -ne $socket.OwningProcess -or

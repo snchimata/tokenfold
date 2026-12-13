@@ -141,6 +141,11 @@ def exercise(report, uid, manager):
             report[stage] = sanitize(raw, label, str(path), generation, uid)
             return raw
 
+        def verify_identity(stage):
+            check_domain()
+            require(path.lstat().st_ino == inode.st_ino and path.read_bytes() == body, "plist identity")
+            inspect(stage)
+
         code, raw = call("before", "print", target)
         require(absent(code, raw, label, uid), "unrecognized absence")
         report["absence_prefix"] = raw.startswith("Bad request.\n")
@@ -167,6 +172,8 @@ def exercise(report, uid, manager):
                     report[field + "_mismatch_refused"] = True
                 else:
                     raise ProbeError("unrecognized identity mismatch")
+            verify_identity("before_start")
+            require(report["before_start"]["state"] == "not running", "unexpected start")
             code, _ = call("start", "kickstart", target)
             require(code == 0, "kickstart")
             deadline = time.monotonic() + 4
@@ -178,9 +185,7 @@ def exercise(report, uid, manager):
                 time.sleep(0.1)
         finally:
             # Never use just the label to unload a job, even during failure cleanup.
-            check_domain()
-            require(path.lstat().st_ino == inode.st_ino and path.read_bytes() == body, "plist identity")
-            inspect("before_bootout")
+            verify_identity("before_bootout")
             code, _ = call("bootout", "bootout", domain, str(path))
             require(code == 0, "bootout")
             deadline = time.monotonic() + 4
