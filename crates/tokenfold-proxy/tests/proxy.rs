@@ -5684,7 +5684,7 @@ fn enabling_observations_shrinks_only_the_tool_result() {
     let expected = host_feature_digest(&proxy);
     assert_eq!(
         expected,
-        "28726a00ebc3090c282755fa553210e8884223d2d99af037b5a1b8d60783dbdf"
+        "bee10d63dfb1bf1de5de88ff19ec93f4452e50843dffd8a238976354293cded7"
     );
     assert_eq!(
         response.headers()["x-tokenfold-feature-digest"]

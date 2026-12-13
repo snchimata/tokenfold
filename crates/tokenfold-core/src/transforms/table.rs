@@ -1,4 +1,6 @@
-//! Rank a bounded projection with json_prune; publish only original text spans.
+//! Fold repeated cells or rank rows with json_prune; publish only original text spans.
+
+use std::{collections::HashMap, ops::Range};
 
 use serde_json::{Map, Value};
 
@@ -135,13 +137,14 @@ impl Layout {
     }
 }
 
-fn select_rows(
-    text: &str,
-    query: &str,
-    budget: usize,
-    max_items: Option<usize>,
-    mut expired: &impl Fn() -> bool,
-) -> Option<Vec<SelectionSpan>> {
+fn visit_rows<'a>(
+    text: &'a str,
+    expired: &impl Fn() -> bool,
+    mut visit: impl FnMut(&[&str], Vec<&'a str>, Range<usize>),
+) -> Option<usize> {
+    if expired() || text.len() > crate::sdk::MAX_RESTORE_BYTES || text.contains('\0') {
+        return None;
+    }
     let mut lines = text.lines();
     let header = lines.next()?;
     let layout = Layout::detect(header, lines.next()?)?;
@@ -156,19 +159,54 @@ fn select_rows(
     if !matches!(layout, Layout::Delimited(_)) {
         offset += lines.next()?.len();
     }
-    let mut spans = vec![SelectionSpan {
-        range: 0..offset,
-        keep: true,
-    }];
-    let mut rows = Vec::new();
-    for line in lines {
-        if expired() || rows.len() >= 8192 || rows.len() >= 65536 / keys.len() {
+    let header_end = offset;
+    for (index, line) in lines.enumerate() {
+        if expired() || index >= 8192 || index >= 65536 / keys.len() {
             return None;
         }
         let fields = layout.cells(line.lines().next()?)?;
         if fields.len() != keys.len() {
             return None;
         }
+        visit(&keys, fields, offset..offset + line.len());
+        offset += line.len();
+    }
+    (!expired()).then_some(header_end)
+}
+
+pub(super) fn repeated_cells(
+    input: &str,
+    expired: &impl Fn() -> bool,
+) -> Option<Vec<Range<usize>>> {
+    let mut seen = HashMap::new();
+    let mut ranges = Vec::new();
+    visit_rows(input, expired, |_, fields, _| {
+        for cell in fields.into_iter().filter(|cell| cell.len() >= 16) {
+            seen.entry(cell)
+                .and_modify(|repeated| *repeated = true)
+                .or_insert(false);
+            // Layout returns slices of input, excluding padding and enclosing quotes.
+            let start = cell.as_ptr().addr() - input.as_ptr().addr();
+            ranges.push(start..start + cell.len());
+        }
+    })?;
+    ranges.retain(|range| !expired() && seen[&input[range.clone()]]);
+    (!expired()).then_some(ranges)
+}
+
+fn select_rows(
+    text: &str,
+    query: &str,
+    budget: usize,
+    max_items: Option<usize>,
+    mut expired: &impl Fn() -> bool,
+) -> Option<Vec<SelectionSpan>> {
+    let mut spans = vec![SelectionSpan {
+        range: 0..0,
+        keep: true,
+    }];
+    let mut rows = Vec::new();
+    let header_end = visit_rows(text, expired, |keys, fields, range| {
         let mut row = Map::new();
         for (&key, field) in keys.iter().zip(fields) {
             let value = match field {
@@ -183,15 +221,9 @@ fn select_rows(
         // The empty header is reserved for source identity, even for duplicate rows.
         row.insert(String::new(), Value::from(spans.len()));
         rows.push(Value::Object(row));
-        spans.push(SelectionSpan {
-            range: offset..offset + line.len(),
-            keep: false,
-        });
-        offset += line.len();
-    }
-    if expired() {
-        return None;
-    }
+        spans.push(SelectionSpan { range, keep: false });
+    })?;
+    spans[0].range.end = header_end;
     let query = PruningQuery::new(query);
     let mut ranking = query.as_ref().map(QueryRanking::new);
     // Only the row selector uses the estimate. The pipeline counts the complete frame.
@@ -278,6 +310,37 @@ mod tests {
     }
 
     #[test]
+    fn repeated_cell_offsets_preserve_source_order_and_exclude_headers() {
+        for (header, row) in [
+            ("id,description\r\n", "1,\"unchanged, café 1234\"\r\n"),
+            ("id\tdescription\n", "1\tunchanged, café 1234\n"),
+            (
+                "| id | description |\n| --- | --- |\n",
+                "| 1 | unchanged, café 1234 |\n",
+            ),
+            (
+                "id  description\n--  ----------------------\n",
+                "1   unchanged text 1234  \n",
+            ),
+        ] {
+            let text = format!("{header}{row}{row}");
+            let ranges = repeated_cells(&text, &|| false).unwrap();
+            assert_eq!(ranges.len(), 2);
+            assert!(ranges[0].start >= header.len() && ranges[0].end <= ranges[1].start);
+            let expected = if row.is_ascii() {
+                "unchanged text 1234"
+            } else {
+                "unchanged, café 1234"
+            };
+            for range in ranges {
+                assert_eq!(&text[range], expected);
+            }
+        }
+        let text = "abcdefghijklmnop,id\nabcdefghijklmnop,1\nshort,1\n";
+        assert!(repeated_cells(text, &|| false).unwrap().is_empty());
+    }
+
+    #[test]
     fn ambiguous_records_or_expiry_decline_selection() {
         for input in [
             "name,name\none,1\ntwo,2\n",
@@ -287,9 +350,11 @@ mod tests {
             "name|age\n---|---\none|1\nx\\|y|2\n",
             "name  age\n----  ---\none   1\ntoolong 2\n",
         ] {
+            assert!(repeated_cells(input, &|| false).is_none());
             assert!(select_rows(input, "", input.len(), Some(1), &|| false).is_none());
         }
         let text = "name,age\none,1\ntwo,2\n";
+        assert!(repeated_cells(text, &|| true).is_none());
         assert!(select_rows(text, "", text.len(), Some(1), &|| true).is_none());
     }
 }

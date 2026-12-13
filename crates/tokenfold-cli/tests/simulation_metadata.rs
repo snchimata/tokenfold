@@ -224,6 +224,10 @@ fn isolated_lossless_fixtures_populate_only_their_waste_category() {
         .map(|id| format!("{prefix}report.md:{id}:hit"))
         .collect::<Vec<_>>()
         .join("\r\n");
+    let mut table = String::from("id,description\n");
+    for id in 0..32 {
+        table.push_str(&format!("{id},consolidated maintenance records await warehouse worker confirmation after inventory reconciliation\n"));
+    }
     let repeated_line = "repeated dispatch diagnostic preserves trailing space \r\n";
     let repeated_stanza = "inventory stage finished; counters remain stable\r\nnext handoff waits for the dispatcher\r\n \r\n\r\n";
     let repeated_scalar = json!(vec!["consolidated maintenance records await warehouse worker confirmation after inventory reconciliation"; 22]).to_string();
@@ -258,6 +262,7 @@ fn isolated_lossless_fixtures_populate_only_their_waste_category() {
             hits,
         ),
         ("text", "json", "path_fold", "repeated_path_prefixes", paths),
+        ("text", "json", "table_fold", "repeated_table_cells", table),
         (
             "text",
             "json",

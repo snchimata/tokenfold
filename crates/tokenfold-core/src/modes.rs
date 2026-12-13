@@ -48,6 +48,7 @@ pub enum TransformId {
     SchemaCompaction,
     SearchFold,
     PathFold,
+    TableFold,
     StanzaRuns,
     LineRuns,
     TerminalCleanup,
@@ -67,6 +68,7 @@ impl TransformId {
             TransformId::SchemaCompaction => "schema_compaction",
             TransformId::SearchFold => crate::transforms::search::TRANSFORM_ID,
             TransformId::PathFold => "path_fold",
+            TransformId::TableFold => "table_fold",
             TransformId::StanzaRuns => "stanza_runs",
             TransformId::LineRuns => "line_runs",
             TransformId::TerminalCleanup => crate::transforms::terminal::ID,
@@ -80,7 +82,7 @@ impl TransformId {
     fn is_native_fold(self) -> bool {
         matches!(
             self,
-            Self::SearchFold | Self::PathFold | Self::StanzaRuns | Self::LineRuns
+            Self::SearchFold | Self::PathFold | Self::TableFold | Self::StanzaRuns | Self::LineRuns
         )
     }
 }
@@ -205,10 +207,6 @@ const NATIVE_TEXT_FOLD: ModeEntry = ModeEntry {
 
 // Canonical ordered table — order here IS the pipeline execution order (lossless before lossy,
 // higher-savings before lower-savings, within each preset).
-//
-// ponytail: `table_compaction` is intentionally omitted. Tabular payloads aren't among this
-// project's dominant input types, so a table transform stays out of scope until a real consumer
-// asks for it.
 pub static ALL_ENTRIES: &[ModeEntry] = &[
     ModeEntry {
         transform_id: TransformId::JsonMinify,
@@ -296,6 +294,10 @@ pub static ALL_ENTRIES: &[ModeEntry] = &[
     },
     NATIVE_TEXT_FOLD,
     ModeEntry {
+        transform_id: TransformId::TableFold,
+        ..NATIVE_TEXT_FOLD
+    },
+    ModeEntry {
         transform_id: TransformId::StanzaRuns,
         ..NATIVE_TEXT_FOLD
     },
@@ -339,7 +341,7 @@ pub static ALL_ENTRIES: &[ModeEntry] = &[
         // full-lossy-promotion gate profile clears every draft fidelity threshold cleanly
         // (quality_retention=1.0, contrastive_failure_rate=0.0, critical_token_survival_rate=1.0).
         // conservative_enabled stays false — Conservative never runs lossy-with-evidence
-        // transforms at all, same convention table_compaction documents.
+        // transforms at all.
         conservative_enabled: false,
         balanced_enabled: false,
         aggressive_enabled: false,
@@ -377,7 +379,7 @@ pub static ALL_ENTRIES: &[ModeEntry] = &[
             InputFormat::GitDiff,
         ],
     },
-    // v0.2+ entries (table_compaction, prose_extraction, code_digest, conversation) added
+    // v0.2+ entries (prose_extraction, code_digest, conversation) added
     // here after their fidelity approval / scope decisions land.
 ];
 

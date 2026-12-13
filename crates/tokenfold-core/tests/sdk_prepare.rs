@@ -891,6 +891,69 @@ fn reversible_search_keeps_ranked_hits_and_errors_within_the_path_cap() {
 }
 
 #[test]
+fn table_fold_is_opt_in_and_restores_exact_cells_without_a_store() {
+    use serde_json::json;
+
+    let cell = "inventory reconciliation requires independent confirmation from the dispatch and receiving teams before release";
+    for (header, row) in [
+        (
+            "id,description,count",
+            "{},\"note, \"\"verified\"\" <cell>\",9",
+        ),
+        ("id\tdescription\tcount", "{}\t<cell>\t9"),
+        (
+            "| ID | Description | Count |\r\n| --- | --- | --- |",
+            "| {} | <cell> | 9 |",
+        ),
+        ("ID   Description\r\n---  -----------", "{}  <cell>"),
+    ] {
+        let mut original = header.to_owned();
+        for id in 0..32 {
+            original.push_str("\r\n");
+            original.push_str(
+                &row.replace("{}", &format!("{id:03}"))
+                    .replace("<cell>", cell),
+            );
+        }
+        let mut call = json!({"input":{"kind":"text","text":original},
+            "options":{"fidelity":"lossless"}});
+        // Existing presets can still apply log_field_fold to templated rows.
+        let default = prepare_wire(&call);
+        let mut disabled = call.clone();
+        disabled["options"]["disable"] = json!(["table_fold"]);
+        assert_eq!(default["output"], prepare_wire(&disabled)["output"]);
+        assert_eq!(
+            restore_wire(json!({"text": default["output"]}))["output"],
+            original
+        );
+        call["options"]["compressors"] = json!(["table_fold"]);
+        call["options"]["mode"] = json!("observe");
+        let preview = prepare_wire(&call);
+        assert_eq!(preview["output"], original);
+        assert!(
+            preview["would_save"].as_u64().unwrap_or_default() > 0,
+            "{header}: {preview}"
+        );
+
+        call["options"]["mode"] = json!("optimize");
+        let actual = prepare_wire(&call);
+        assert_eq!(actual["changed"], true, "{header}: {actual}");
+        assert_eq!(actual["saved"], preview["would_save"]);
+        assert_eq!(
+            restore_wire(json!({"text":actual["output"]}))["output"],
+            original
+        );
+        call["options"]["disable"] = json!(["native_folds"]);
+        assert_eq!(prepare_wire(&call)["output"], original);
+
+        let malformed = format!("{original}\r\nx");
+        call["options"]["disable"] = json!([]);
+        call["input"]["text"] = json!(malformed);
+        assert_eq!(prepare_wire(&call)["output"], malformed);
+    }
+}
+
+#[test]
 fn reversible_tables_and_configs_publish_only_admitted_restorable_frames() {
     use serde_json::{Value, json};
 

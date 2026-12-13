@@ -3437,8 +3437,14 @@ fn tool_result_format(
     let allow_mixed = compression.mixed_sections_enabled();
     let allow_block_dedup = compression.cross_turn_dedup_enabled();
     let allow_structured = compression.structured_text_enabled();
+    let allow_table_fold = compression.enable.iter().any(|id| id == "table_fold")
+        && !compression
+            .disabled
+            .iter()
+            .any(|id| matches!(id.as_str(), "table_fold" | "native_folds"));
     if !(allow_tool_prose
         || allow_structured
+        || allow_table_fold
         || allow_tool_logs
         || allow_tool_diffs
         || allow_mixed
@@ -3462,6 +3468,7 @@ fn tool_result_format(
         return Some(InputFormat::PlainText);
     }
     let format = match kind {
+        ContentKind::Table if allow_table_fold => Some(InputFormat::PlainText),
         ContentKind::Table | ContentKind::Config if allow_structured => {
             Some(InputFormat::PlainText)
         }

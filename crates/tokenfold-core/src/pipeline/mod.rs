@@ -2084,6 +2084,7 @@ fn apply_single_transform(
                 .ok_or_else(|| "compression deadline reached".into())
         }
         id @ (TransformId::PathFold
+        | TransformId::TableFold
         | TransformId::StanzaRuns
         | TransformId::LineRuns
         | TransformId::TerminalCleanup) => {
@@ -2762,6 +2763,7 @@ fn validate_safety(
         }
         TransformId::SearchFold
         | TransformId::PathFold
+        | TransformId::TableFold
         | TransformId::StanzaRuns
         | TransformId::LineRuns
         | TransformId::TerminalCleanup

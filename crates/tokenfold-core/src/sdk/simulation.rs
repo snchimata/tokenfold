@@ -3,12 +3,13 @@ use crate::report::{
     CompressionReport, SimulationWaste, TransformStatus, UnitReport, WasteIndicator,
 };
 
-const CATEGORIES: [(&str, &str); 8] = [
+const CATEGORIES: [(&str, &str); 9] = [
     ("json_minify", "json_whitespace"),
     ("json_field_fold", "repeated_json_fields"),
     ("scalar_array_fold", "sparse_scalar_arrays"),
     ("search_fold", "repeated_search_paths"),
     ("path_fold", "repeated_path_prefixes"),
+    ("table_fold", "repeated_table_cells"),
     ("line_runs", "repeated_lines"),
     ("stanza_runs", "repeated_stanzas"),
     ("log_field_fold", "repeated_log_fields"),

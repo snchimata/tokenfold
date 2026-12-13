@@ -40,6 +40,7 @@ pub(crate) fn fold_checked(
     }
     match kind {
         TransformId::TerminalCleanup => fold_controls(input, &expired),
+        TransformId::TableFold => fold_table(input, &expired),
         TransformId::PathFold => fold_paths(input, &expired),
         TransformId::LineRuns => fold_runs(input, input.split_inclusive('\n'), &expired),
         TransformId::StanzaRuns => {
@@ -106,6 +107,28 @@ fn fold_controls(input: &str, expired: &impl Fn() -> bool) -> Option<String> {
     }
     if let Some(start) = first.filter(|&start| start != 0) {
         parts.insert(0, Part::Literal(&input[..start]));
+    }
+    encode(input, dictionary, parts, expired)
+}
+
+fn fold_table(input: &str, expired: &impl Fn() -> bool) -> Option<String> {
+    let Some(cells) = super::table::repeated_cells(input, expired) else {
+        return (!expired()).then(|| input.into());
+    };
+    let Some(first) = cells.first() else {
+        return Some(input.into());
+    };
+    let mut parts = vec![Part::Literal(&input[..first.start])];
+    let mut dictionary = Vec::new();
+    let mut indices = HashMap::new();
+    for (i, range) in cells.iter().enumerate() {
+        if expired() {
+            return None;
+        }
+        let index = intern(&input[range.clone()], &mut dictionary, &mut indices);
+        // Keep quoting, spacing and row terminators verbatim between dictionary entries.
+        let end = cells.get(i + 1).map_or(input.len(), |next| next.start);
+        parts.push(Part::Prefix(index, &input[range.end..end]));
     }
     encode(input, dictionary, parts, expired)
 }

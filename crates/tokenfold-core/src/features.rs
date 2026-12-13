@@ -354,9 +354,18 @@ mod tests {
             .fidelity(Fidelity::Lossless)
             .build()
             .unwrap();
+        // The ordered capability digest includes table_fold even when it is off.
+        let snapshot = snapshot(&policy);
+        let table = snapshot
+            .features
+            .iter()
+            .find(|f| f.id == "table_fold")
+            .unwrap();
+        assert_eq!(table.reason, FeatureReason::DefaultOff);
+        assert!(!table.enabled);
         assert_eq!(
-            snapshot(&policy).feature_digest,
-            "36042166f16d5283c7571435931d6e849cb90fd29ddb088345626814298e4e07"
+            snapshot.feature_digest,
+            "964032fcf15193f3a90cbe4d9a56414e202616e2b4128b22531a1fe4b2324e5f"
         );
     }
 

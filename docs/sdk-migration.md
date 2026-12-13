@@ -83,6 +83,7 @@ an inventory of all waste or a recommendation to enable a transform.
 | `sparse_scalar_arrays` (repeated scalar values encoded in groups) | `scalar_array_fold` |
 | `repeated_search_paths` | `search_fold` |
 | `repeated_path_prefixes` | `path_fold` |
+| `repeated_table_cells` | `table_fold` |
 | `repeated_lines` | `line_runs` |
 | `repeated_stanzas` | `stanza_runs` |
 | `repeated_log_fields` | `log_field_fold` |
@@ -459,7 +460,13 @@ for adjacent identical blocks including their blank-line separators. These lossl
 only replace the input when they save tokens; `restore` reproduces the original
 bytes, including line endings. In the CLI, opt in with `--enable <id>` and
 recover with `tokenfold decode`. SDK `disable=["native_folds"]` or CLI
-`--disable native_folds` disables all four, including `search_fold`.
+`--disable native_folds` disables all five, including `search_fold` and `table_fold`.
+
+For lossless tables use `compressors=["table_fold"]` or `--enable table_fold`.
+Repeated long cells are stored once in the output dictionary. All rows,
+quoting, alignment, and delimiters are restored exactly without a store.
+This uses the same supported table layouts as `table_select` but never
+omits rows. The result is a Tokenfold text frame, not directly parseable CSV.
 
 For shell output, use `format="build_log"` and
 `compressors=["terminal_cleanup"]` (CLI: `--format command --enable terminal_cleanup`).

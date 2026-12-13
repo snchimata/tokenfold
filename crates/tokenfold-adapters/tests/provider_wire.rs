@@ -1845,6 +1845,41 @@ fn reversible_provider_search_keeps_exact_hits_and_preserves_the_envelope() {
 }
 
 #[test]
+fn table_fold_preserves_provider_envelopes_without_retrieval() {
+    let mut table = String::from("warehouse,region,quantity\r\n");
+    for row in 0..64 {
+        table.push_str(&format!(
+            "primary distribution centre at the northern railway station,west,{row}\r\n"
+        ));
+    }
+    for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
+        .into_iter()
+        .zip(&FIXTURES)
+    {
+        let body = |text: &str| fixture.render("queue-1", "queue-1", &fixture.wire(text));
+        let original = body(&table);
+        assert_eq!(
+            native_request(protocol, &original, json!({}))["output"],
+            original
+        );
+        let reply = native_request(protocol, &original, json!({"compressors":["table_fold"]}));
+        assert_eq!(reply["changed"], true, "{protocol}: {reply}");
+        let response = reply["output"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(response).unwrap();
+        let folded = parsed.pointer(fixture.unit_path).unwrap().as_str().unwrap();
+        assert_eq!(response, body(folded));
+        assert_eq!(
+            tokenfold_core::decode(folded.as_bytes(), tokenfold_core::DecodeFormat::Text).unwrap(),
+            table.as_bytes()
+        );
+        assert_eq!(
+            reply["receipt"]["units"][0]["lossless_proof"],
+            "text_roundtrip"
+        );
+    }
+}
+
+#[test]
 fn structured_tool_results_require_retrieval_and_restore_exact_source_rows() {
     let root =
         std::env::temp_dir().join(format!("tokenfold-structured-tools-{}", std::process::id()));
