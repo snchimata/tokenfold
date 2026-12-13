@@ -49,6 +49,9 @@ pub(super) enum Action {
         /// Install an isolated service for explicit warm joins by Claude Code.
         #[arg(long, value_enum)]
         profile: Option<Profile>,
+        /// Require a matching, already enabled unit; never install or enable it.
+        #[arg(long)]
+        installed_only: bool,
     },
     Start,
     Stop,
@@ -70,13 +73,14 @@ pub(super) fn run(
     action: Action,
     config: Option<&Path>,
     json: bool,
+    quiet: bool,
 ) -> Result<i32, TokenFoldError> {
     let proxy = action.installation_proxy();
     #[cfg(target_os = "linux")]
-    return linux::run(&action, proxy, config, json);
+    return linux::run(&action, proxy, config, json, quiet);
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (proxy, config, json);
+        let _ = (proxy, config, json, quiet);
         Err(TokenFoldError::ConfigError(
             "native service management currently requires Linux with a systemd user manager".into(),
         ))
@@ -120,12 +124,13 @@ mod linux {
         proxy: Option<&Path>,
         config: Option<&Path>,
         json: bool,
+        quiet: bool,
     ) -> Result<i32, TokenFoldError> {
         let mut service = manager()?;
         let state = service.handle(action, proxy, config)?;
         if json {
             println!("{}", crate::json_pretty(&state)?);
-        } else {
+        } else if !quiet || !matches!(action, Action::Ensure { .. }) {
             println!(
                 "Tokenfold user service: {} (enabled: {})",
                 state.state, state.enabled
@@ -550,6 +555,18 @@ mod linux {
             if enabled && owned.is_none() {
                 return Err(problem(FOREIGN));
             }
+            if matches!(
+                action,
+                Action::Ensure {
+                    installed_only: true,
+                    ..
+                }
+            ) && (owned.is_none() || !enabled)
+            {
+                return Err(problem(
+                    "service ensure requires an installed, enabled unit",
+                ));
+            }
             let state = self.inspect(owned.is_some(), enabled)?;
             let args = match action {
                 Action::Install { .. } | Action::Ensure { .. } => {
@@ -775,6 +792,17 @@ mod tests {
             "not_installed"
         );
         assert!(!unit.exists());
+        let ensure = Action::Ensure {
+            proxy: proxy.clone(),
+            profile: None,
+            installed_only: true,
+        };
+        assert!(
+            service
+                .handle(&ensure, Some(&proxy), Some(&config))
+                .is_err()
+        );
+        assert!(!unit.exists() && !enable.exists() && !active.get());
         let install = Action::Install {
             proxy: proxy.clone(),
         };
@@ -788,10 +816,14 @@ mod tests {
         assert!(bytes.contains("Restart=on-failure"));
         assert!(bytes.contains("\" --config \""));
         assert_eq!(fs::read_link(&enable).unwrap(), unit);
-        let ensure = Action::Ensure {
-            proxy: proxy.clone(),
-            profile: None,
-        };
+        fs::remove_file(&enable).unwrap();
+        assert!(
+            service
+                .handle(&ensure, Some(&proxy), Some(&config))
+                .is_err()
+        );
+        assert!(!enable.exists() && !active.get());
+        symlink(&unit, &enable).unwrap();
         service
             .handle(&ensure, Some(&proxy), Some(&config))
             .unwrap();
@@ -955,6 +987,7 @@ mod tests {
         };
         let mut service = Service { paths, run };
         let ensure = Action::Ensure {
+            installed_only: false,
             proxy: proxy.clone(),
             profile: Some(Profile::Claude),
         };
@@ -1080,6 +1113,7 @@ mod tests {
                 },
             };
             let ensure = Action::Ensure {
+                installed_only: false,
                 proxy: proxy.clone(),
                 profile: Some(Profile::Claude),
             };

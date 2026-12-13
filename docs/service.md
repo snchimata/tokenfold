@@ -90,3 +90,28 @@ This profile supports Claude Code only, not Codex, custom `--upstream`,
 `--dry-run` previews routing without accessing the manager. The isolated
 profile subdirectory is not a supported substitute for selecting the service
 with `--service-profile`.
+
+## Optional Claude Code startup plugin (Linux only)
+
+Install this separate plugin only if you want **each new Claude Code session
+to start the service even after a manual stop**. It does not route Claude,
+wait for proxy readiness, or run on resume, clear, or compaction. Disable the
+plugin before stopping the service if you want it to stay stopped.
+
+The hook uses trusted binaries at `/usr/local/bin/tokenfold` and
+`/usr/local/bin/tokenfold-proxy`, not project PATH entries. First provision
+the matching unit yourself. From a trusted Tokenfold checkout, run:
+
+```sh
+/usr/local/bin/tokenfold service ensure --profile claude \
+  --proxy /usr/local/bin/tokenfold-proxy \
+  --config "$HOME/.config/tokenfold/tokenfold.toml"
+claude plugin marketplace add ./
+claude plugin install tokenfold-agent-hooks@tokenfold-local
+```
+
+Skip the marketplace step if already registered. The hook calls
+`service ensure --quiet --installed-only` with the same profile and paths.
+Missing, disabled or mismatched units are refused, not installed or enabled.
+Quiet mode suppresses successful human output only; explicit JSON and
+errors remain visible. The manual savings plugin does not include this hook.

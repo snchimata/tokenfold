@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "^startup$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/local/bin/tokenfold service ensure --quiet --installed-only --profile claude --proxy /usr/local/bin/tokenfold-proxy --config \"$HOME/.config/tokenfold/tokenfold.toml\" </dev/null",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

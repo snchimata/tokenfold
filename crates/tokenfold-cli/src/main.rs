@@ -641,7 +641,9 @@ fn main() {
         } => config::show::run(&global, args),
         Command::Features { action } => cmd_features(&global, action),
         Command::Telemetry { action } => telemetry::run(&global, action),
-        Command::Service { action } => service::run(action, global.config.as_deref(), global.json),
+        Command::Service { action } => {
+            service::run(action, global.config.as_deref(), global.json, global.quiet)
+        }
         Command::Mcp {
             action: McpAction::Serve,
         } => mcp::serve(
