@@ -261,7 +261,8 @@ test("Rust caches follow toolchain setup and only trusted main pushes save them"
 test("main collects exact seeded counters and network-isolated route timings", () => {
   assert.match(job("bench-smoke"), /python3 benchmarks\/check_seeded\.py\s+python3 benchmarks\/run --seed 42/);
   const routes = job("linux-binaries").split("- name: Paired loopback")[1];
-  assert.match(routes, /if: github\.event_name == 'push'[\s\S]*unshare --net[\s\S]*measure_proxy_compression_cap\.py[\s\S]*--route-matrix --samples 21/);
+  assert.match(routes, /if: >-\s+github\.event_name == 'push' \|\|\s+\(github\.event_name == 'pull_request' &&\s+github\.event\.pull_request\.head\.repo\.full_name == github\.repository &&\s+contains\(github\.event\.pull_request\.labels\.\*\.name, 'raw-transport-qualification'\)\)\s+run:/);
+  assert.match(routes, /git rev-parse HEAD 'HEAD\^\{tree\}'\s+sha256sum target\/release\/tokenfold-proxy[^\n]*route-proxy\.sha256[\s\S]*unshare --net[\s\S]*measure_proxy_compression_cap\.py[\s\S]*--route-matrix --samples 21[\s\S]*sha256sum -c "\$RUNNER_TEMP\/route-proxy\.sha256"/);
 });
 
 test("the fixed 2 MB JSON benchmark stays in main and explicitly labeled diagnostics", () => {

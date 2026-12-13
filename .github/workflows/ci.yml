@@ -351,14 +351,21 @@ jobs:
               target/release/tokenfold target/release/tokenfold-proxy "$3"
           ' _ "$(id -u)" "$(id -g)" "$stage/usr/bin/promtool"
       - name: Paired loopback route latency and process RSS
-        if: github.event_name == 'push'
+        if: >-
+          github.event_name == 'push' ||
+          (github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          contains(github.event.pull_request.labels.*.name, 'raw-transport-qualification'))
         run: |
+          git rev-parse HEAD 'HEAD^{tree}'
+          sha256sum target/release/tokenfold-proxy | tee "$RUNNER_TEMP/route-proxy.sha256"
           sudo -n unshare --net -- bash -euc '
             ip link set dev lo up
             exec setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs \
               env -i PATH=/usr/bin:/bin timeout 120 python3 -B eval/research/measure_proxy_compression_cap.py \
               target/release/tokenfold-proxy --route-matrix --samples 21
           ' _ "$(id -u)" "$(id -g)"
+          sha256sum -c "$RUNNER_TEMP/route-proxy.sha256"
       - uses: actions/upload-artifact@v7
         with:
           name: linux-binaries

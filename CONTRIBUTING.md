@@ -310,6 +310,13 @@ test-feature build. Check the checkout tree, binary hashes and all four
 first-attempt results (both raw probes, queue refusal and configured limit).
 A missing test fails the job. This is not an installed-package check.
 
+The label also enables the main-branch route measurements in the Linux
+binary job. Check the logged commit, tree and proxy digest, then all 16
+route/size rows. Each row reports 21 paired direct and proxy requests.
+The 1 KB and 100 KB bodies must compress; 1 MB and 10 MB bodies must pass
+through unchanged. Timing is diagnostic, not a provider latency guarantee.
+Peak RSS is cumulative for the proxy process, not isolated per request.
+
 ### Opt-in Core latency diagnostics
 
 On a pull request from a branch in this repository, add the
