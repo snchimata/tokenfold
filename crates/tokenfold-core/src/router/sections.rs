@@ -129,7 +129,7 @@ fn fence(line: &str) -> Option<(u8, usize, &str)> {
     Some((marker, width, info))
 }
 
-fn diff_run(text: &str, expired: &impl Fn() -> bool) -> Option<usize> {
+pub(crate) fn diff_run(text: &str, mut expired: impl FnMut() -> bool) -> Option<usize> {
     let mut lines = text.split_inclusive('\n').peekable();
     let mut end = 0;
     if lines.peek()?.starts_with("diff --git ") {

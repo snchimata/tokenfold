@@ -80,7 +80,7 @@ sha256 = "beadc10c186b885094992efbb910c8075b5a0c9cb28ebf6a5405943205fb6ee8"
 
 [[golden]]
 transform_id = "diff_compaction"
-version = "1.0.0"
+version = "1.1.0"
 input = "tests/golden/diff_compaction/small_diff.in.txt"
 expected = "tests/golden/diff_compaction/small_diff.out.txt"
 description = "Small unified diff for one file: headers and changed +/- bodies kept, two runs of context lines each collapse to an evidence marker"

@@ -204,7 +204,7 @@ applicable_formats = ["plain_text", "command_output"]
 
 [[transforms]]
 id = "diff_compaction"
-version = "1.0.0"
+version = "1.1.0"
 # Stays --experimental 2026-07-12: per_variant gate breakdown shows BOTH the default
 # (body-preserving) and header-only (change_summary) forms miss the draft fidelity
 # thresholds on their own — see eval/tasks/FIXTURES.md "Scorer status".

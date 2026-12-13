@@ -79,6 +79,20 @@ fn golden_diff_compaction_small_diff() {
 }
 
 #[test]
+fn diff_compaction_replays_historical_loss_inputs_without_claiming_promotion() {
+    // 009–010 have inconsistent line counts; 011–012 omit the file pair.
+    // 013–016 are JSON and prose. These are refusal tests, not quality wins.
+    for id in 9..=16 {
+        let file = format!("eval/tasks/full_lossy/flp_{id:03}.json");
+        let case: serde_json::Value = serde_json::from_slice(&fixture(&file)).unwrap();
+        assert_eq!(case["transform_id"], "diff_compaction");
+        let original = case["original"].as_str().unwrap();
+        let keep = case["task_scope"] != "change_summary";
+        assert_eq!(diff::compact_diff(original, keep), original, "{file}");
+    }
+}
+
+#[test]
 fn golden_preset_defaults_have_verified_lossless_fixtures() {
     use tokenfold_core::Preset::{Aggressive, Balanced, Conservative};
     use tokenfold_core::transforms::{json_dict, json_fold, log_fold};

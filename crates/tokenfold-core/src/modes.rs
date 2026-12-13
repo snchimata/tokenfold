@@ -354,17 +354,8 @@ pub static ALL_ENTRIES: &[ModeEntry] = &[
     },
     ModeEntry {
         transform_id: TransformId::DiffCompaction,
-        version: "1.0.0",
-        // Stays --experimental (Phase 5 fidelity gate, 2026-07-12 re-investigation): the
-        // full-lossy-promotion gate's per_variant breakdown checked the default (body-preserving,
-        // task_scope != ChangeSummary) and header-only (TaskScope::ChangeSummary) forms
-        // separately, as diff_compaction's two documented forms require, and BOTH miss the draft
-        // fidelity thresholds on their own — the bar is quality_retention >= 0.95,
-        // contrastive_failure_rate <= 0.005, critical_token_survival >= 0.99, and the default form
-        // measured quality_retention=0.36, contrastive_failure_rate=0.5, critical_token_survival=
-        // 0.5. Root cause: compact_diff has no fallback for non-diff-shaped input — it drops
-        // everything, critical tokens included, when no line matches a unified-diff prefix. See
-        // eval/tasks/FIXTURES.md's "Scorer status" section for the full measured breakdown.
+        version: crate::transforms::diff::TRANSFORM_VERSION,
+        // Shape verification prevents non-diff loss; it does not qualify lossy patch edits.
         conservative_enabled: false,
         balanced_enabled: false,
         aggressive_enabled: false,

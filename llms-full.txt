@@ -1070,6 +1070,11 @@ Known IDs: `json_minify`, `json_field_fold`, `json_value_dict`,
 Explicit output codecs and wrap's separately configured filters are not compressor
 IDs.
 
+Experimental `diff_compaction` requires complete unified hunks with matching
+line counts. Prose, partial patches, and mixed inputs pass through this
+transform unchanged, even with an explicit Git diff format. Verified patches
+can still lose context and, in change-summary mode, change bodies.
+
 MCP and proxy settings come from the host, not discovered project files; a tool
 call cannot widen the host selection. `TOKENFOLD_COMPRESSION_DISABLED` overrides
 the file's disabled list, while a flag or tool call can further restrict it.

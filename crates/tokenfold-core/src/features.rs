@@ -372,7 +372,7 @@ mod tests {
             .fidelity(Fidelity::Lossless)
             .build()
             .unwrap();
-        // The ordered capability digest includes table_fold even when it is off.
+        // The ordered capability digest includes disabled features, including diff_compaction 1.1.
         let snapshot = snapshot(&policy);
         let table = snapshot
             .features
@@ -383,7 +383,7 @@ mod tests {
         assert!(!table.enabled);
         assert_eq!(
             snapshot.feature_digest,
-            "964032fcf15193f3a90cbe4d9a56414e202616e2b4128b22531a1fe4b2324e5f"
+            "142cc8209d705628ebba88458e1159be0e8b8e1b2d6c5464c727968a779a6dbc"
         );
     }
 

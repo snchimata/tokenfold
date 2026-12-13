@@ -1,4 +1,4 @@
-//! `diff_compaction` (canonical id: `"diff_compaction"`, v1.0.0).
+//! `diff_compaction` (canonical id: `"diff_compaction"`, v1.1.0).
 //!
 //! Lossy-with-evidence transform operating on unified-diff text such as the output of
 //! `git diff`. Ships behind `--experimental` until the eval harness's fidelity gate is green
@@ -14,7 +14,7 @@ use super::text_select::{ReversibleTextPlan, SelectionSpan, coalesce_spans, plan
 /// Stable canonical transform id, for future `TransformReport.id` wiring.
 pub const TRANSFORM_ID: &str = "diff_compaction";
 /// Semantic version of this transform's behavior, for future `TransformReport.version` wiring.
-pub const TRANSFORM_VERSION: &str = "1.0.0";
+pub const TRANSFORM_VERSION: &str = "1.1.0";
 pub(crate) const SELECT_ID: &str = "diff_select";
 pub(crate) const SELECT_VERSION: &str = "1.1.0";
 const CONTEXT_LINES: usize = 2;
@@ -292,7 +292,10 @@ fn flush_dropped_run(out: &mut Vec<String>, dropped_run: &mut usize, marker_noun
 
 /// Compacts unified-diff text (e.g. `git diff` output) per the `diff_compaction` contract.
 ///
-/// Processes `input` line by line (via [`str::lines`]) and classifies each line:
+/// If the entire input cannot be verified as consecutive unified patches, return it
+/// byte-for-byte. Never collapse prose or JSON to a removal marker.
+///
+/// Processes verified input line by line (via [`str::lines`]) and classifies each line:
 ///
 /// - **Structural** lines — `diff --git ...`, the git blob-hash `index ...` line, `--- `,
 ///   `+++ `, or `@@` hunk headers (e.g. `@@ -12,5 +12,7 @@ optional context`) — are always
@@ -328,6 +331,18 @@ pub(crate) fn compact_diff_checked(
 ) -> Option<String> {
     if expired() {
         return None;
+    }
+    // A format hint is not proof that discarding context is safe.
+    let mut rest = input;
+    while !rest.is_empty() {
+        let mut cancelled = false;
+        let Some(len) = crate::router::diff_run(rest, || {
+            cancelled = expired();
+            cancelled
+        }) else {
+            return (!cancelled).then(|| input.to_owned());
+        };
+        rest = &rest[len..];
     }
     let marker_noun = if keep_line_bodies {
         "context lines"
@@ -566,10 +581,26 @@ mod tests {
     }
 
     #[test]
-    fn pure_context_input_collapses_to_a_single_marker() {
-        let input = " line one\n line two\n line three";
-        let out = compact_diff(input, true);
-        assert_eq!(out, "[3 context lines dropped]");
+    fn unverified_diff_keeps_every_byte_in_both_modes() {
+        for input in [
+            " line one\n line two\n line three",
+            "{\r\n  \"code\": \"RL_429\"\r\n}\r\n",
+            "--- notes\n+++ prose\n- never discard this\n",
+            "@@ -1,2 +1,2 @@\n-old\n+new\n",
+            &format!("{SAMPLE_DIFF}\nimportant trailing instructions\n"),
+            &format!("instructions\n{SAMPLE_DIFF}"),
+        ] {
+            for keep in [true, false] {
+                assert_eq!(compact_diff(input, keep), input);
+            }
+        }
+        let multi = format!("{SAMPLE_DIFF}\n{SAMPLE_DIFF}");
+        assert_eq!(
+            compact_diff(&multi, true)
+                .matches("[3 context lines dropped]")
+                .count(),
+            4
+        );
     }
 
     #[test]

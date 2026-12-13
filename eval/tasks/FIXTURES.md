@@ -193,10 +193,17 @@ The full explanation has two parts:
    `compressed` fields that did not match the real transform's output (see
    the "Correction" note above). Once corrected to the verified real
    output, both `task_scope` variants score far *worse*, not better,
-   because `compact_diff` has no fallback for non-diff-shaped input: it
+   because `compact_diff` 1.0 had no fallback for non-diff-shaped input: it
    drops literally everything (including critical tokens) when no line
    matches a recognized unified-diff prefix. This is a genuine property of
-   the shipped transform, not a scorer artifact.
+   the historical transform, not a scorer artifact.
+
+Version 1.1 checks the entire patch before dropping any context. The Rust
+regression test replays all eight original inputs: 009–010 have inconsistent
+hunk counts, 011–012 omit the file header pair, and 013–016 are not patches.
+All eight now pass through unchanged. The stored outputs and historical gate
+are deliberately unchanged. Refusals do not measure compaction quality;
+promotion still requires independent evidence on valid patches.
 
 Use the profile's `per_variant` results to examine both forms separately.
 Keep deterministic fixture results separate from held-out task fidelity.
