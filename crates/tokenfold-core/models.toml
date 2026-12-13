@@ -66,3 +66,18 @@ tokenizer = "smollm2"
 is_exact = true
 context_tokens = 8192
 max_output_tokens = 8192
+
+# Standard paid text prices checked 2026-12-13, in USD nanodollars per token.
+# $1 per million tokens = 1,000 nanodollars/token. Excludes batch, priority,
+# tools, storage, regional rates and temporary promotions.
+[text_prices]
+# https://developers.openai.com/api/docs/models/gpt-4o
+"gpt-4o" = { input = 2500, cached = 1250, output = 10000 }
+"gpt-4o-2024-08-06" = { input = 2500, cached = 1250, output = 10000 }
+# https://developers.openai.com/api/docs/models/gpt-4.1
+"gpt-4.1" = { input = 2000, cached = 500, output = 8000 }
+# https://platform.claude.com/docs/en/about-claude/pricing
+"claude-sonnet-4-6" = { input = 3000, cached = 300, write_5m = 3750, write_1h = 6000, output = 15000 }
+"claude-sonnet-5-5" = { input = 2000, cached = 100, write_5m = 2500, write_1h = 4000, output = 10000 }
+# https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite
+"gemini-3.5-flash-lite" = { input = 300, cached = 30, output = 2500 }

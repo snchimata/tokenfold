@@ -124,6 +124,9 @@ impl ProxyProcess {
             .env_remove("TOKENFOLD_PROXY_ATTRIBUTION")
             .env_remove("TOKENFOLD_PROXY_RPM")
             .env_remove("TOKENFOLD_PROXY_TPM")
+            .env_remove("TOKENFOLD_PROXY_BUDGET_USD")
+            .env_remove("TOKENFOLD_PROXY_BUDGET_PERIOD")
+            .env_remove("TOKENFOLD_PROXY_BUDGET_ESTIMATED_BASIS")
             .env_remove("TOKENFOLD_LOG")
             .env_remove("TOKENFOLD_PROXY_LOG_FILE")
             .env_remove("TOKENFOLD_PROXY_RECEIPTS_DIR")
@@ -9672,6 +9675,86 @@ fn retrieve_post_route_rejects_a_body_with_no_reference() {
 }
 
 // ---- /stats, /v1/retrieve/stats ----
+
+#[test]
+fn spend_budget_charges_reported_usage_across_credentials_and_handles_missing_usage() {
+    const EXPENSIVE: &str =
+        r#"{"usage":{"prompt_tokens":100000,"completion_tokens":100,"total_tokens":100100}}"#;
+    const CHEAP: &str = r#"{"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}"#;
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    for (basis, reply, allowed) in [
+        ("block", EXPENSIVE, false),
+        ("block", CHEAP, true),
+        ("block", "{}", false),
+        ("ignore", "{}", true),
+        ("ignore", EXPENSIVE, false),
+        ("count", EXPENSIVE, false),
+        ("", EXPENSIVE, true),
+    ] {
+        let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let mut args = vec!["--workers", "1", "--no-env-proxy"];
+        if !basis.is_empty() {
+            args.extend([
+                "--budget-usd",
+                "0.01",
+                "--budget-period",
+                "hour",
+                "--budget-estimated-basis",
+                basis,
+            ]);
+        }
+        let proxy = ProxyProcess::start(&format!("http://{}", upstream.server_addr()), &args);
+        let provider = thread::spawn(move || {
+            for _ in 0..=usize::from(allowed) {
+                let request = upstream
+                    .recv_timeout(Duration::from_secs(6))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(request.url(), "/v1/chat/completions");
+                request
+                    .respond(Response::from_string(reply).with_header(
+                        Header::from_bytes("Content-Type", "application/json").unwrap(),
+                    ))
+                    .unwrap();
+            }
+            upstream
+        });
+        let post = |model, credential: &str| {
+            client
+                .post(proxy.url("/v1/chat/completions"))
+                .header("Content-Type", "application/json")
+                .header("Authorization", credential)
+                .send(&chat_request(model, false))
+                .unwrap()
+        };
+        if basis == "block" {
+            let unknown = post("unknown-unpriced-model", "Bearer private-budget-a");
+            assert_eq!(unknown.status(), 429);
+            assert!(!body_text(unknown).contains("private-budget"));
+        }
+        let first = post("gpt-4o", "Bearer private-budget-a");
+        assert_eq!(first.status(), 200, "{basis}: {reply}");
+        assert_eq!(body_text(first), reply);
+        let events = wait_for_events(&proxy, 1);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].provider_usage.is_some(), reply != "{}");
+        let next = post("gpt-4o", "Bearer private-budget-b");
+        assert_eq!(
+            next.status(),
+            if allowed { 200 } else { 429 },
+            "{basis}: {reply}"
+        );
+        assert!(!body_text(next).contains("private-budget"));
+        let upstream = provider.join().unwrap();
+        assert!(upstream.try_recv().unwrap().is_none());
+        assert!(!proxy.stderr_snapshot().contains("private-budget"));
+    }
+}
 
 #[test]
 fn proxy_rate_limits_partition_credentials_and_charge_input_before_compression() {

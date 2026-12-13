@@ -100,6 +100,15 @@ pub struct ProxyArgs {
     /// Maximum estimated input tokens per minute per credential (default: unlimited).
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     pub tpm: Option<u64>,
+    /// Spend cap in USD per period, up to six decimal places (default: unlimited).
+    #[arg(long, value_parser = parse_budget_usd)]
+    pub budget_usd: Option<String>,
+    /// Spend window for --budget-usd (month is 30 days).
+    #[arg(long, default_value = "day", value_parser = ["hour", "day", "month"])]
+    pub budget_period: String,
+    /// How to handle estimated spend under --budget-usd.
+    #[arg(long, default_value = "block", value_parser = ["count", "ignore", "block"])]
+    pub budget_estimated_basis: String,
     /// Worker count (default: twice the available CPU count, clamped to 4-16).
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=256))]
     pub workers: Option<u16>,
@@ -258,7 +267,37 @@ pub struct ResolvedProxyArgs {
     pub default_keep_ratio: Option<f64>,
 }
 
+fn usd_micros(value: &str) -> Option<u64> {
+    let (whole, fraction) = match value.split_once('.') {
+        Some((_, "")) => return None,
+        Some(parts) => parts,
+        None => (value, ""),
+    };
+    if whole.is_empty()
+        || fraction.len() > 6
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let micros = format!("{whole}{fraction:0<6}").parse::<u64>().ok()?;
+    (micros > 0).then_some(micros)
+}
+
+fn parse_budget_usd(value: &str) -> Result<String, &'static str> {
+    usd_micros(value)
+        .map(|_| value.to_owned())
+        .ok_or("expected a positive USD amount with at most six decimal places")
+}
+
 impl ProxyArgs {
+    /// The validated spend cap in millionths of one US dollar.
+    pub fn budget_micros(&self) -> Option<u64> {
+        self.budget_usd.as_deref().and_then(usd_micros)
+    }
+
     /// Reuse cannot substitute a different inbound admission limit.
     pub fn uses_default_body_limit(&self) -> bool {
         self.max_body_bytes == DEFAULT_MAX_BODY_BYTES
@@ -270,6 +309,7 @@ impl ProxyArgs {
             && self.max_compress_bytes == DEFAULT_MAX_COMPRESS_BYTES
             && self.rpm.is_none()
             && self.tpm.is_none()
+            && self.budget_usd.is_none()
             && self.output_steering.is_none()
             && !self.allow_trim
             && !self.cache_advisor
@@ -352,6 +392,9 @@ impl ResolvedProxyArgs {
             ("max_compress_bytes", json!(a.max_compress_bytes)),
             ("rpm", json!(a.rpm)),
             ("tpm", json!(a.tpm)),
+            ("budget_usd", json!(a.budget_usd)),
+            ("budget_period", json!(a.budget_period)),
+            ("budget_estimated_basis", json!(a.budget_estimated_basis)),
             ("workers", json!(a.worker_count())),
             ("queue_capacity", json!(a.effective_queue_capacity())),
             ("upstream_pool_max_idle", json!(a.upstream_pool_max_idle)),
@@ -660,6 +703,16 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
                 "invalid proxy option from [proxy], [steering] or TOKENFOLD_PROXY_*; see --help",
             )
         })?;
+    if args.budget_usd.is_none() {
+        for id in ["budget_period", "budget_estimated_basis"] {
+            if sources[id] != ProxySource::Default {
+                return Err(invalid_value(
+                    sources[id],
+                    "--budget-period and --budget-estimated-basis require --budget-usd",
+                ));
+            }
+        }
+    }
     let fixed_body = args.no_compress
         || args.envelope_minify
         || file.policy.role_policy.frozen_prefix_messages != 0;
@@ -920,7 +973,7 @@ fn env_values(action: &ArgAction, value: OsString, id: &str) -> Option<Values> {
                 .map(OsString::from)
                 .collect(),
         )),
-        ArgAction::Set if numeric_setting(id) => {
+        ArgAction::Set if numeric_setting(id) || id == "budget_usd" => {
             Some(Values::Set(vec![OsString::from(value.to_str()?.trim())]))
         }
         ArgAction::Set => Some(Values::Set(vec![value])),
@@ -938,7 +991,8 @@ fn file_values(action: &ArgAction, value: toml::Value, id: &str) -> Option<Value
         (ArgAction::Set, toml::Value::Float(value)) if id == "output_holdout" => {
             Some(Values::Set(vec![OsString::from(value.to_string())]))
         }
-        (ArgAction::Set, toml::Value::Integer(value)) if numeric => {
+        // Fractional budgets use a quoted decimal, never a rounded TOML float.
+        (ArgAction::Set, toml::Value::Integer(value)) if numeric || id == "budget_usd" => {
             Some(Values::Set(vec![OsString::from(value.to_string())]))
         }
         (ArgAction::Append, toml::Value::Array(values)) => values
@@ -1241,6 +1295,82 @@ mod tests {
                 Err(ProxyArgsError::Cli(_))
             ));
         }
+    }
+
+    #[test]
+    fn spend_budget_uses_exact_micros_and_requires_an_explicit_cap() {
+        let resolve = |flags: &[&str]| {
+            let mut argv = vec!["tokenfold-proxy".into()];
+            argv.extend(flags.iter().map(OsString::from));
+            resolve_proxy_args(argv)
+        };
+        let defaults = resolve(&[]).unwrap().args;
+        assert_eq!(defaults.budget_micros(), None);
+        assert_eq!(defaults.budget_period, "day");
+        assert_eq!(defaults.budget_estimated_basis, "block");
+        for amount in [
+            "",
+            "0",
+            "0.000000",
+            "-1",
+            "+1",
+            ".5",
+            "1.",
+            "1.0000001",
+            "1e2",
+            "NaN",
+            "18446744073709.551616",
+        ] {
+            assert!(resolve(&["--budget-usd", amount]).is_err(), "{amount}");
+        }
+        for (amount, micros) in [
+            ("0.000001", 1),
+            ("3.25", 3_250_000),
+            ("18446744073709.551615", u64::MAX),
+        ] {
+            let args = resolve(&["--budget-usd", amount]).unwrap().args;
+            assert_eq!(args.budget_micros(), Some(micros));
+            assert!(!args.uses_default_forwarding_limits());
+        }
+        for flag in ["--budget-period=day", "--budget-estimated-basis=block"] {
+            assert!(resolve(&[flag]).is_err());
+        }
+        for flag in ["--budget-period=year", "--budget-estimated-basis=estimate"] {
+            assert!(resolve(&["--budget-usd=5", flag]).is_err());
+        }
+
+        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("tokenfold-budget-{stamp}.toml"));
+        let config = path.to_str().unwrap();
+        std::fs::write(
+            &path,
+            "[proxy]\nbudget_period='month'\nbudget_estimated_basis='count'",
+        )
+        .unwrap();
+        assert!(resolve(&["--config", config]).is_err());
+        let resolved = resolve(&["--config", config, "--budget-usd=10"]).unwrap();
+        let view = resolved.public_view().unwrap();
+        assert_eq!(view["budget_usd"], json!({"source":"flag", "value":"10"}));
+        assert_eq!(
+            view["budget_period"],
+            json!({"source":"config_file", "value":"month"})
+        );
+        assert_eq!(view["budget_estimated_basis"]["value"], "count");
+        for (value, micros) in [("5", 5_000_000), ("'5.000001'", 5_000_001)] {
+            std::fs::write(&path, format!("[proxy]\nbudget_usd={value}")).unwrap();
+            let args = resolve(&[
+                "--config",
+                config,
+                "--budget-period=hour",
+                "--budget-estimated-basis=ignore",
+            ])
+            .unwrap()
+            .args;
+            assert_eq!(args.budget_micros(), Some(micros));
+        }
+        std::fs::write(&path, "[proxy]\nbudget_usd=0.0000001").unwrap();
+        assert!(resolve(&["--config", config]).is_err());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

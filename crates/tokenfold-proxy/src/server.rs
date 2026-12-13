@@ -135,6 +135,7 @@ pub struct ProxyConfig {
     pub context_limits: crate::context_limit::Limits,
     pub metrics: Metrics,
     pub(crate) quota: Quota,
+    pub(crate) spend_budget: Option<crate::spend::Budget>,
     pub(crate) rate_limit: crate::rate_limit::RateLimit,
     pub idle_exit: Option<Duration>,
     pub workers: usize,
@@ -520,7 +521,8 @@ fn handle(
         project_hash,
         dispatched: false,
         ledger: None,
-        attempts: log_attempts.then(Arc::default),
+        spend: None,
+        attempts: (log_attempts || config.spend_budget.is_some()).then(Arc::default),
         trace_key: (log_attempts || save_receipt || config.wire_debug.is_some()).then(|| {
             let sequence = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
             format!("{}:{sequence}", config.identity.instance_id)
@@ -596,6 +598,17 @@ fn handle(
     if let Some(mut ledger) = accounting.ledger {
         ledger.record.total_ms = Some(handler_started.elapsed().as_secs_f64() * 1000.0);
         ledger.publish(accounting.attempts.as_deref());
+    }
+    if accounting.dispatched
+        && let Some(permit) = accounting.spend
+    {
+        let events = accounting
+            .attempts
+            .as_ref()
+            .expect("budget attempts")
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        permit.settle(&events);
     }
     if let Some((log, pending)) = config.attempt_log.as_ref().zip(accounting.attempts) {
         let events = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
@@ -783,7 +796,7 @@ fn handle_compress(
     config: &ProxyConfig,
     headers: &[Header],
     body: &[u8],
-    accounting: &mut ResponseAccounting,
+    accounting: &mut ResponseAccounting<'_>,
     loopback: bool,
 ) -> (u16, Response<BodyReader>) {
     let value: Value = match serde_json::from_slice(body) {
@@ -1822,14 +1835,14 @@ fn provider_baseline(
     Ok(safe)
 }
 
-fn handle_passthrough(
-    config: &ProxyConfig,
+fn handle_passthrough<'a>(
+    config: &'a ProxyConfig,
     method: Method,
     target: &PathAndQuery,
     headers: &[Header],
     body: Vec<u8>,
     allow_stream_projection: bool,
-    accounting: &mut ResponseAccounting,
+    accounting: &mut ResponseAccounting<'a>,
 ) -> (u16, Response<BodyReader>) {
     let path = target.path();
     let selection_enabled = config.routes.selection_enabled();
@@ -1902,6 +1915,25 @@ fn handle_passthrough(
             .then(|| gemini_generation_model(&method, path))
             .flatten()
     });
+    if let Some(budget) = &config.spend_budget
+        && !count_only
+        && !matches!(method, Method::Get | Method::Head)
+    {
+        let Some(permit) = (single_json && !encoded && method == Method::Post)
+            .then(|| {
+                budget.admit(
+                    provider_adapter(&method, route),
+                    native_gemini,
+                    &body,
+                    estimated_before,
+                )
+            })
+            .flatten()
+        else {
+            return error_response(429, "local spend budget unavailable or exceeded");
+        };
+        accounting.spend = Some(permit);
+    }
     let stable_gemini = if config.stable_cache
         && native_gemini.is_some()
         && config.compress
@@ -3203,7 +3235,8 @@ struct ProxyLedgerAttempt {
     event: Arc<Mutex<Option<MeasurementEvent>>>,
 }
 
-struct ResponseAccounting {
+struct ResponseAccounting<'a> {
+    spend: Option<crate::spend::Permit<'a>>,
     project_hash: Option<String>,
     dispatched: bool,
     ledger: Option<ProxyLedgerAttempt>,
@@ -3997,6 +4030,9 @@ fn handle_stats(
     value["feature_digest"] = host_feature_digest(config).into();
     if loopback {
         value["quota"] = config.quota.summary(Instant::now());
+        if let Some(budget) = &config.spend_budget {
+            value["spend_budget"] = budget.summary();
+        }
         value["process"] = config.metrics.process();
         value["process"]["queue_depth"] = queue.depth().into();
         value["ledger_status"] = ledger_status.into();
@@ -4393,6 +4429,7 @@ mod response_tests {
                 context_limits: crate::context_limit::Limits::default(),
                 metrics: Metrics::default(),
                 quota: Quota::default(),
+                spend_budget: None,
                 rate_limit: Default::default(),
                 identity: ProxyIdentity::new(
                     env!("CARGO_PKG_VERSION"),

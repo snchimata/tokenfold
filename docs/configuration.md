@@ -919,6 +919,41 @@ A refusal returns HTTP 429 with `Retry-After` in seconds. A body larger than the
 entire TPM allowance must be reduced. At 4,096 active keys new credentials are
 refused rather than evicting live limits. Restarting clears all windows.
 
+### Process-local spend budget
+
+`tokenfold-proxy --budget-usd 2.50 --budget-period day --budget-estimated-basis block`
+enables a spend circuit breaker shared across all credentials in this process.
+It is **off by default**. The corresponding `[proxy]` keys are `budget_usd`,
+`budget_period` and `budget_estimated_basis`; use a quoted decimal such as
+`"2.50"` (up to six places) or a whole integer in TOML. The usual
+`TOKENFOLD_PROXY_*` environment overrides apply.
+
+Periods are fixed elapsed windows: `hour`, `day` (default), or `month`
+(30 days), not calendar billing periods. Restarting the proxy resets the
+window and balance. Only one priced request may be in flight, including
+streaming. A competing request, exhausted budget, unsupported write route,
+unpriced model, or input estimate above the remaining balance receives 429
+before dispatch. Local controls, GET, HEAD and token-count routes are exempt.
+Disabling compression or bypassing it does not bypass this check.
+
+The proxy prices complete reported usage using the dated standard text rates
+in `crates/tokenfold-core/models.toml`. These are estimates, not invoices.
+Cache read/write accounting follows each provider; unspecified Claude write
+durations use the five-minute rate. Tools, storage, non-text inputs, regional
+pricing and nonstandard tiers are not covered. For missing, inconsistent or
+incomplete terminal usage, including interrupted streams:
+
+- `block` (default) refuses further priced requests until the next period.
+- `count` charges estimated input plus the model output limit. Failure to price
+  this estimate blocks further requests for the period.
+- `ignore` makes no charge for that request. Reported usage still counts.
+
+Loopback `/stats` exposes `spend_budget`, independent of analytics, with
+nanodollar amounts as decimal strings when available. Rejected upstream
+retries before the terminal attempt do not accrue separate charges. The
+terminal response can exceed the remaining balance before usage is known.
+Use provider-enforced billing limits for a hard ceiling across processes.
+
 ### Passive provider quota
 
 `GET /quota` shows recent upstream rate-limit headers observed on OpenAI Chat

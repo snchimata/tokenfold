@@ -233,8 +233,8 @@ pub struct LedgerRecord {
 
 /// Whether a savings/tokens figure came from an exact estimator (`"measured"`), the byte
 /// heuristic (`"heuristic"`), or is a derived extrapolation like `estimated_lost_tokens`
-/// (`"estimated"`) rather than a directly observed value. There is no per-provider pricing data
-/// anywhere in this codebase, so this labels token-count provenance, not dollar cost.
+/// (`"estimated"`) rather than a directly observed value. This labels token-count provenance, not the
+/// separate standard text price estimate used by the proxy spend budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SavingsProvenance {
     Measured,

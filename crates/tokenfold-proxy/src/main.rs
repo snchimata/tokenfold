@@ -10,6 +10,7 @@ mod rate_limit;
 mod receipt_store;
 mod routes;
 mod server;
+mod spend;
 mod steering;
 mod thinking;
 #[cfg(unix)]
@@ -298,6 +299,9 @@ fn main() {
     });
     let workers = cli.worker_count();
     let queue_capacity = cli.effective_queue_capacity();
+    let spend_budget = cli
+        .budget_micros()
+        .map(|micros| spend::Budget::new(micros, &cli.budget_period, &cli.budget_estimated_basis));
     let default_forwarding_limits = cli.uses_default_forwarding_limits();
     let default_upstream_transport = cli.uses_default_upstream_transport();
     let session_ttl = Duration::from_secs(cli.observation_session_ttl_secs);
@@ -441,6 +445,7 @@ fn main() {
         context_limits: context_limit::Limits::default(),
         metrics: control::Metrics::default(),
         quota: quota::Quota::default(),
+        spend_budget,
         rate_limit: rate_limit::RateLimit::new(cli.rpm, cli.tpm),
         idle_exit: cli.idle_exit_secs.map(Duration::from_secs),
         workers,

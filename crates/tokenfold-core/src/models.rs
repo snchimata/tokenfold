@@ -1,4 +1,4 @@
-//! Dated model limits and tokenizer metadata. Unknown IDs are never guessed.
+//! Dated model limits, standard text prices and tokenizer metadata. Unknown IDs are never guessed.
 
 use std::{collections::BTreeMap, path::Path, sync::OnceLock};
 
@@ -65,6 +65,64 @@ pub struct ModelRegistry {
     /// Date of the bundled provider limits; overrides do not change it.
     pub as_of: String,
     models: BTreeMap<String, ModelSpec>,
+    #[serde(default)]
+    text_prices: BTreeMap<String, TextPrice>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TextPrice {
+    input: u64,
+    output: u64,
+    cached: u64,
+    write_5m: Option<u64>,
+    write_1h: Option<u64>,
+}
+
+/// Standard paid text estimate in billionths of a US dollar, not an invoice.
+/// Uses only dated bundled rates; no inference from aliases, tool fees or local overrides.
+/// Absent cache details mean no reported cache activity. Unsplit Claude writes use 5m.
+pub fn estimated_cost_nanos(model: &str, usage: &crate::measurement::ProviderUsage) -> Option<u64> {
+    let registry = bundled_registry().ok()?;
+    let price = registry.text_prices.get(model)?;
+    let mut input = usage.prompt_tokens?;
+    let mut output = usage.completion_tokens?;
+    let cached = usage.cache_read_tokens.unwrap_or(0);
+    let writes = usage.cache_write_tokens.unwrap_or(0);
+    let long = usage.cache_write_1h_tokens.unwrap_or(0);
+    let short = writes.checked_sub(long)?;
+    match registry.get(model)?.provider {
+        // Anthropic reports uncached input separately from cache reads and writes.
+        ModelProvider::Anthropic => {}
+        provider => {
+            if writes != 0 {
+                return None;
+            }
+            if provider == ModelProvider::Gemini {
+                // Unlike OpenAI completion counts, Gemini candidates exclude thoughts.
+                output = output.checked_add(usage.reasoning_tokens.unwrap_or(0))?;
+            }
+            if let Some(total) = usage.total_tokens
+                && input.checked_add(output)? != total
+            {
+                return None;
+            }
+            input = input.checked_sub(cached)?;
+        }
+    }
+    let mut cost = 0_u64;
+    for (count, rate) in [
+        (input, Some(price.input)),
+        (output, Some(price.output)),
+        (cached, Some(price.cached)),
+        (short, price.write_5m),
+        (long, price.write_1h),
+    ] {
+        if count != 0 {
+            cost = cost.checked_add(u64::try_from(count).ok()?.checked_mul(rate?)?)?;
+        }
+    }
+    Some(cost)
 }
 
 impl ModelRegistry {
@@ -289,6 +347,61 @@ mod tests {
             .unwrap()
             .is_none()
         );
+    }
+
+    #[test]
+    fn standard_text_prices_distinguish_inclusive_and_separate_cache_usage() {
+        let mut usage = crate::measurement::ProviderUsage {
+            prompt_tokens: Some(100),
+            completion_tokens: Some(10),
+            cache_read_tokens: Some(40),
+            reasoning_tokens: Some(3),
+            ..Default::default()
+        };
+        for model in ["gpt-4o", "gpt-4o-2024-08-06"] {
+            assert_eq!(estimated_cost_nanos(model, &usage), Some(300_000));
+        }
+        assert_eq!(estimated_cost_nanos("gpt-4.1", &usage), Some(220_000));
+        assert_eq!(
+            estimated_cost_nanos("gemini-3.5-flash-lite", &usage),
+            Some(51_700)
+        );
+        usage.cache_write_tokens = Some(20);
+        usage.cache_write_1h_tokens = Some(4);
+        assert_eq!(
+            estimated_cost_nanos("claude-sonnet-4-6", &usage),
+            Some(546_000)
+        );
+        assert_eq!(
+            estimated_cost_nanos("claude-sonnet-5-5", &usage),
+            Some(360_000)
+        );
+        assert_eq!(estimated_cost_nanos("gpt-4o", &usage), None);
+        usage.cache_write_1h_tokens = Some(21);
+        assert_eq!(estimated_cost_nanos("claude-sonnet-4-6", &usage), None);
+    }
+
+    #[test]
+    fn unpriced_partial_inconsistent_and_overflowing_usage_are_not_free() {
+        let mut usage = crate::measurement::ProviderUsage {
+            prompt_tokens: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(estimated_cost_nanos("gpt-4o", &usage), None);
+        usage.completion_tokens = Some(0);
+        assert_eq!(estimated_cost_nanos("gpt-4o", &usage), Some(0));
+        assert_eq!(estimated_cost_nanos("gpt-4o-unknown", &usage), None);
+        usage.cache_read_tokens = Some(1);
+        assert_eq!(estimated_cost_nanos("gpt-4o", &usage), None);
+        usage.prompt_tokens = Some(1);
+        usage.total_tokens = Some(4);
+        assert_eq!(estimated_cost_nanos("gpt-4o", &usage), None);
+        #[cfg(target_pointer_width = "64")]
+        {
+            usage.total_tokens = None;
+            usage.prompt_tokens = Some(usize::MAX);
+            assert_eq!(estimated_cost_nanos("gpt-4o", &usage), None);
+        }
     }
 
     #[test]
