@@ -331,6 +331,7 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo build --release --locked -p tokenfold-cli -p tokenfold-proxy
+      - run: python3 scripts/check_readme_metrics.py target/release/tokenfold
       - name: Verify offline CLI and proxy destinations before uploading
         run: |
           set -euo pipefail

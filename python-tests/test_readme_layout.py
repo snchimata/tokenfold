@@ -24,7 +24,7 @@ class ReadmeLayout(unittest.TestCase):
         self.assertTrue(self.text.isascii())
         self.assertEqual(self.text.count('Exact decode proves data recovery'), 1)
         self.assertIn('Up to 96.3% fewer tokens (showcase)', self.text)
-        self.assertIn('45.6-63.9% on two fixtures, lossless', self.text)
+        self.assertIn('63.9% on the API response, lossless', self.text)
         self.assertEqual(self.text.count('```mermaid'), 2)
         self.assertIn('flowchart LR\n    accTitle: Lossless first', self.text)
         self.assertLess(self.text.index('![Terminal demo:'), self.text.index('#### Why Tokenfold'))

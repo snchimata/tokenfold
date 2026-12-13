@@ -95,7 +95,7 @@ Saved fixture results, not universal savings or downstream quality guarantees:
 | Scope | Measured result | Limits and evidence |
 | --- | --- | --- |
 | 0.7 native JSON default | **37.9% fewer local tokens** | 30-record API response, 3,812 -> 2,366; whitespace only, no decode needed |
-| 0.6 structural compression (historical) | **45.6-63.9% on two fixtures, lossless** | Legacy folding, not the 0.7 JSON default; exact JSON-value recovery |
+| 0.6 structural compression (historical) | **63.9% on the API response, lossless** | Legacy folding, not the 0.7 JSON default; exact JSON-value recovery |
 | 0.6 Core vs. Headroom (historical) | **6/6 fixture wins**, 13,071 -> 8,715 tokens (**33.3% saved**) | Saved 0.6 generic-JSON paths; Tokenfold recovered 6/6 exactly, Headroom matched 4/6 |
 | 0.6 Tokenfold JSON vs. TOON 4.1.1 (historical) | **7/7 fixture wins**, 12,776 vs. 14,841 tokens | 13.9% fewer tokens than TOON in this corpus; both paths round-trip |
 | Opt-in, recoverable pruning | **Up to 96.3% fewer tokens (showcase)** | A 100-row heterogeneous feed; omitted rows stored behind local `$tf_ref` handles, not lossless inline compression |
@@ -108,6 +108,15 @@ the bundled 30-record API response fell from 3,812 to 1,376 tokens, a **63.9% re
 The historical **67.6%** result
 is a 50-record CHANGELOG measurement without a versioned source fixture; it was
 not reproduced in the SDK rerun and is not used in the headline.
+The old tool-schema result is also excluded: the 0.6.2 CLI rerun did not match it.
+
+To reproduce the compression rows, check out each manifest build's source commit
+in a clean directory, verify the Cargo.lock and fixture SHA-256 hashes, then run
+its build and inspection commands from the root. Use a fresh user profile with
+`TOKENFOLD_ANALYTICS_ENABLED=false`. Before changing a fixture, tokenizer,
+compression default or published count, rerun the affected rows and update the
+manifest, README and evidence together. Keep historical builds pinned; never
+replace a missing input with a similar one.
 
 In the [saved downstream-answer diagnostic](#sdk-downstream-answer-diagnostic),
 column-only JSON folding matched compact JSON at **8/8 correct with 27.4% fewer
@@ -551,7 +560,7 @@ and compression can allocate more. Set a lower `--max-body-bytes` and
 `--workers` for memory-constrained deployments.
 
 **Capacity and shutdown.** By default, the proxy runs twice as many workers
-as available CPUs (4–16 workers). `--queue-capacity` defaults to twice the
+as available CPUs (4-16 workers). `--queue-capacity` defaults to twice the
 worker count. A full queue or a 30-second wait for a worker returns HTTP 503
 with `Retry-After: 1`. Bodyless GETs to `/livez`, `/readyz` and `/health`
 bypass the worker queue; a healthy response does not mean capacity is free.

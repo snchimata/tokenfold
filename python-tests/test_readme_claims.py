@@ -105,15 +105,22 @@ def test_every_headline_metric_has_versioned_provenance():
     manifest = json.loads(METRICS.read_text(encoding="utf-8"))
     readme = README.read_text(encoding="utf-8")
     compression = manifest["compression"]
-    for name in ("search_rag",):
-        assert f"{compression[name]['reduction_pct']:.1f}% fewer tokens" in readme
-    tool_schema_pct = compression["tool_schemas"]["reduction_pct"]
-    api_response_pct = compression["api_responses"]["reduction_pct"]
-    assert (
-        f"**{tool_schema_pct:.1f}-{api_response_pct:.1f}% on two fixtures, lossless**"
-        in readme
-    )
-    historical = compression["repetitive_json"]["reduction_pct"]
+    for name, build in (("native_json", "native"), ("search_rag", "native"), ("api_responses", "legacy")):
+        row = compression[name]
+        assert row["build"] == build
+        pins = manifest["measurement_builds"][build]
+        assert re.fullmatch("[a-f0-9]{40}", pins["source_commit"])
+        assert re.fullmatch("[a-f0-9]{64}", pins["cargo_lock_sha256"])
+        assert pins["tokenizer"] == "tiktoken-rs 0.7.0 / o200k_base"
+        assert pins["environment"] and pins["build"] == "cargo build --release --locked -p tokenfold-cli"
+        assert hashlib.sha256((REPO_ROOT / row["fixture"]).read_bytes()).hexdigest() == row["sha256"]
+        assert round(100 * (1 - row["compressed_tokens"] / row["original_tokens"]), 1) == row["reduction_pct"]
+    native = compression["native_json"]
+    assert f"**{native['reduction_pct']:.1f}% fewer local tokens**" in readme
+    assert f"{native['original_tokens']:,} -> {native['compressed_tokens']:,}; whitespace only" in readme
+    assert f"{compression['search_rag']['reduction_pct']:.1f}% fewer tokens" in readme
+    assert f"**{compression['api_responses']['reduction_pct']:.1f}% on the API response, lossless**" in readme
+    historical = manifest["historical_unreproduced"]["repetitive_json"]["reduction_pct"]
     assert f"historical **{historical:.1f}%** result" in readme
     for budget, values in manifest["select"]["budgets"].items():
         ratio = str(int(float(budget) * 100))
