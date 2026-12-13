@@ -13,6 +13,16 @@ pub(super) struct DiscoveredProxy {
     pub(super) bind: SocketAddr,
     pub(super) preset: Preset,
     pub(super) version_matches: bool,
+    #[serde(skip)]
+    pub(super) dashboard: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct Health {
+    #[serde(flatten)]
+    identity: ProxyIdentity,
+    #[serde(default)]
+    dashboard: bool,
 }
 
 pub(super) fn discover() -> Vec<DiscoveredProxy> {
@@ -26,27 +36,35 @@ pub(super) fn discover() -> Vec<DiscoveredProxy> {
                 && !run.identity.instance_id.is_empty()
         })
         .take(4)
-        .filter(|run| still_serving(run, Duration::from_millis(250)))
-        .map(|run| DiscoveredProxy {
-            bind: run.bind,
-            preset: run.identity.preset,
-            version_matches: run.identity.version == env!("CARGO_PKG_VERSION"),
+        .filter_map(|run| {
+            let live = verified_health(&run, Duration::from_millis(250))?;
+            Some(DiscoveredProxy {
+                bind: run.bind,
+                preset: run.identity.preset,
+                version_matches: run.identity.version == env!("CARGO_PKG_VERSION"),
+                dashboard: live.dashboard,
+            })
         })
         .collect()
 }
 
 pub(super) fn still_serving(run: &ProxyRun, timeout: Duration) -> bool {
-    health(run.bind, timeout).as_ref() == Some(&run.identity)
-        // Reject a record replaced, or unlocked, during the health request.
-        && read_held_run(run.bind.port()).as_ref() == Some(run)
+    verified_health(run, timeout).is_some()
+}
+
+fn verified_health(run: &ProxyRun, timeout: Duration) -> Option<Health> {
+    // Reject a record replaced, or unlocked, during the health request.
+    health(run.bind, timeout).filter(|live| {
+        live.identity == run.identity && read_held_run(run.bind.port()).as_ref() == Some(run)
+    })
 }
 
 pub(super) fn still_serving_in(root: &Path, run: &ProxyRun, timeout: Duration) -> bool {
-    health(run.bind, timeout).as_ref() == Some(&run.identity)
+    health(run.bind, timeout).is_some_and(|live| live.identity == run.identity)
         && read_held_run_in(root, run.bind.port()).as_ref() == Some(run)
 }
 
-fn health(addr: SocketAddr, timeout: Duration) -> Option<ProxyIdentity> {
+fn health(addr: SocketAddr, timeout: Duration) -> Option<Health> {
     const MAX_HEAD_BYTES: usize = 4096;
     // Never trust a registry-provided remote destination, even if its lock is held.
     if !addr.ip().to_canonical().is_loopback() {
@@ -174,7 +192,7 @@ mod tests {
         let result = health(addr, Duration::from_secs(1));
         let _ = complete.send(());
         server.join().unwrap();
-        assert_eq!(result, Some(identity));
+        assert_eq!(result.map(|live| live.identity), Some(identity));
     }
 
     #[test]
@@ -218,7 +236,10 @@ mod tests {
             let result = health(addr, Duration::from_secs(1));
             let _ = complete.send(());
             server.join().unwrap();
-            assert_eq!(result, fixed_length.then(|| identity.clone()));
+            assert_eq!(
+                result.map(|live| live.identity),
+                fixed_length.then(|| identity.clone())
+            );
         }
     }
 

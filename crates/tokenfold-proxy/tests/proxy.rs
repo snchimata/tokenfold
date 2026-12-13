@@ -1608,6 +1608,9 @@ fn proxy_enforces_host_and_browser_origin_on_control_routes() {
     };
     for path in [
         "/livez",
+        "/dashboard",
+        "/dashboard/style.css",
+        "/config",
         "/stats",
         "/v1/compress",
         "/v1/retrieve/item",
@@ -1620,7 +1623,14 @@ fn proxy_enforces_host_and_browser_origin_on_control_routes() {
             .unwrap();
         assert_error(response, 421);
     }
-    for path in ["/stats", "/stats-history", "/dashboard", "/admin/unknown"] {
+    for path in [
+        "/stats",
+        "/stats-history",
+        "/dashboard",
+        "/dashboard/style.css",
+        "/config",
+        "/admin/unknown",
+    ] {
         let response = client
             .get(proxy.url(path))
             .header("Origin", "http://unlisted.invalid")
@@ -1628,12 +1638,14 @@ fn proxy_enforces_host_and_browser_origin_on_control_routes() {
             .unwrap();
         assert_error(response, 403);
     }
-    let response = client
-        .get(proxy.url("/stats"))
-        .header("Sec-Fetch-Site", "cross-site")
-        .call()
-        .unwrap();
-    assert_error(response, 403);
+    for path in ["/stats", "/dashboard", "/dashboard/style.css", "/config"] {
+        let response = client
+            .get(proxy.url(path))
+            .header("Sec-Fetch-Site", "cross-site")
+            .call()
+            .unwrap();
+        assert_error(response, 403);
+    }
     let response = client
         .get(proxy.url("/stats"))
         .header("Origin", format!("http://{}", proxy.addr))
@@ -1648,6 +1660,94 @@ fn proxy_enforces_host_and_browser_origin_on_control_routes() {
         "POST /v1/compress HTTP/1.1\r\nHost: unlisted.invalid\r\nExpect: 100-continue\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     );
     assert!(refusal.starts_with("HTTP/1.1 421"), "{refusal}");
+}
+
+#[test]
+fn dashboard_and_config_are_private_read_only_and_self_contained() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{}/private-prefix", upstream.server_addr()),
+        &[
+            "--workers",
+            "2",
+            "--preset",
+            "balanced",
+            "--observe",
+            "--no-env-proxy",
+            "--route-header",
+            "Authorization=ENV:TF_FIXTURE_AUTH",
+        ],
+        &[
+            ("TF_FIXTURE_AUTH", "Bearer private-credential"),
+            ("TOKENFOLD_PROXY_TOKEN", "private-proxy-token"),
+        ],
+    );
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    for (path, mime) in [
+        ("/dashboard", "text/html"),
+        ("/dashboard/style.css", "text/css"),
+        ("/config", "application/json"),
+    ] {
+        let response = client
+            .get(proxy.url(path))
+            .header("Origin", format!("http://{}", proxy.addr))
+            .call()
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert!(
+            response.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with(mime)
+        );
+        if path == "/dashboard" {
+            let policy = response.headers()["content-security-policy"]
+                .to_str()
+                .unwrap();
+            assert!(policy.contains("default-src 'none'"));
+            assert!(policy.contains("style-src 'self'"));
+        }
+        let body = body_text(response);
+        for forbidden in [
+            "private-prefix",
+            "private-credential",
+            "private-proxy-token",
+            "TF_FIXTURE_AUTH",
+            "http://",
+            "https://",
+            "<script",
+            "<form",
+        ] {
+            assert!(!body.contains(forbidden), "{path}: {forbidden}");
+        }
+        if path == "/dashboard" {
+            assert!(body.contains("/dashboard/style.css"));
+        } else if path == "/config" {
+            let config: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(config["mode"], "observe");
+            assert_eq!(config["preset"], "balanced");
+            assert_eq!(config["workers"], 2);
+        }
+        assert_eq!(
+            client.post(proxy.url(path)).send(b"{}").unwrap().status(),
+            404
+        );
+        assert_eq!(
+            client
+                .get(proxy.url(&format!("{path}/unknown")))
+                .call()
+                .unwrap()
+                .status(),
+            404
+        );
+    }
+    assert!(upstream.try_recv().unwrap().is_none());
 }
 
 impl Drop for ProxyProcess {

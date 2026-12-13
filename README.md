@@ -589,7 +589,8 @@ use owner-only mode bits; run the processes that share a ledger under the same a
 Use [`tokenfold gain --days 7`](docs/gain.md) for local savings, add
 `--series daily --csv` for daily totals, or merge JSON snapshots offline.
 [`tokenfold perf`](docs/observability.md#local-latency-percentiles) reports
-measured local latency percentiles.
+measured local latency percentiles. Run [`tokenfold dashboard`](docs/observability.md#read-only-dashboard)
+to find read-only dashboards for verified local proxies.
 
 To prepare a provider-shaped body in-process, name its protocol explicitly. This
 changes only eligible tool text and does not send the result:

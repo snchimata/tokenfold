@@ -4,9 +4,9 @@
 //! through unbuffered, reject conflicting-framing (CL.TE/TE.CL) requests before any upstream
 //! call, and never log a credential header value. Alongside those provider-facing duties the
 //! proxy serves the tokenfold-native control routes `/v1/retrieve`, `/v1/retrieve/{hash}`,
-//! `/v1/retrieve/stats`, `/stats`, `/stats-history`, `/metrics`, and `/quota`.
+//! `/v1/retrieve/stats`, `/stats`, `/stats-history`, `/dashboard`, `/config`, `/metrics`, and `/quota`.
 //!
-//! Deliberately still deferred (see `handle`'s route dispatch): `/dashboard`,
+//! Deliberately still deferred (see `handle`'s route dispatch):
 //! `/stats/reset`, `/cache/clear`, and the `/admin/*`/`/debug/*` dev surfaces.
 
 use std::cell::Cell;
@@ -422,15 +422,8 @@ pub(crate) fn health_response(
             &json!({"ready": true, "upstream": config.routes.default_host(), "version": env!("CARGO_PKG_VERSION")}),
         ),
         "/health" => {
-            let mode = if !config.compress {
-                "passthrough"
-            } else if config.observe {
-                "observe"
-            } else {
-                "compress"
-            };
             let mut health = json!({
-                "uptime_secs": config.started_at.elapsed().as_secs(), "mode": mode,
+                "uptime_secs": config.started_at.elapsed().as_secs(), "mode": forwarding_mode(config),
                 "status": "ok", "upstream": config.routes.default_host(),
                 "version": config.identity.version, "feature_digest": host_feature_digest(config),
                 "service": config.identity.service, "preset": config.identity.preset,
@@ -438,6 +431,9 @@ pub(crate) fn health_response(
                 "upstream_sha256": config.identity.upstream_sha256, "registered": config.identity.registered,
                 "reusable": config.identity.reusable
             });
+            if guard::tcp_loopback(head.peer) {
+                health["dashboard"] = json!(true);
+            }
             if let Some(profile) = config.service_profile {
                 health["service_profile"] = json!(profile);
             }
@@ -491,6 +487,9 @@ fn handle(config: &ProxyConfig, admitted: Admitted, body: Vec<u8>, reply: Reply)
             (Method::Get, "/v1/retrieve/stats") => handle_retrieve_stats(config),
             (Method::Get, p) if p.starts_with("/v1/retrieve/") => {
                 handle_retrieve_get(config, &headers, p, &url)
+            }
+            (Method::Get, "/dashboard" | "/dashboard/style.css" | "/config") => {
+                dashboard_response(config, path)
             }
             (Method::Get, "/stats") => handle_stats(config, &url, guard::tcp_loopback(peer)),
             (Method::Get, "/stats-history") => {
@@ -3241,6 +3240,96 @@ fn handle_retrieve_stats(config: &ProxyConfig) -> (u16, Response<BodyReader>) {
             "retrieval": config.retrieval_activity.with_markers(summary.retrieval.markers),
         }),
     )
+}
+
+fn forwarding_mode(config: &ProxyConfig) -> &'static str {
+    if !config.compress {
+        "passthrough"
+    } else if config.observe {
+        "observe"
+    } else {
+        "compress"
+    }
+}
+
+// Only effective runtime settings with fixed vocabularies or numeric values. No argv or paths.
+fn dashboard_settings(config: &ProxyConfig) -> Value {
+    json!({
+        "mode": forwarding_mode(config),
+        "preset": config.preset,
+        "representation": config.representation,
+        "workers": config.workers,
+        "queue_capacity": config.queue_capacity,
+        "max_body_bytes": config.max_body_bytes,
+        "max_compress_bytes": config.max_compress_bytes,
+        "retry_max_attempts": config.retry_max_attempts,
+        "deadline_ms": config.deadline_ms,
+        "target_tokens": config.target_tokens,
+        "analytics_enabled": config.analytics.enabled,
+    })
+}
+
+fn dashboard_response(config: &ProxyConfig, path: &str) -> (u16, Response<BodyReader>) {
+    let (status, mut response) = match path {
+        "/config" => json_response(200, &dashboard_settings(config)),
+        "/dashboard/style.css" => {
+            let (status, mut response) = text_response(200, include_str!("dashboard.css"));
+            response
+                .add_header(Header::from_bytes("Content-Type", "text/css; charset=utf-8").unwrap());
+            (status, response)
+        }
+        _ => {
+            let savings = match ledger_records(config) {
+                Ok(Some(rows)) => {
+                    let totals = stats::savings_totals(&rows);
+                    format!(
+                        "<strong>{}</strong> tokens saved<p>{} requests · {} original tokens · {} after compression</p>",
+                        totals.saved_tokens,
+                        totals.requests,
+                        totals.raw_tokens,
+                        totals.compressed_tokens
+                    )
+                }
+                Ok(None) => "Analytics disabled. No ledger was read.".into(),
+                Err(_) => "Ledger unavailable. Savings cannot be calculated.".into(),
+            };
+            let process = config.metrics.process();
+            let mut settings = String::new();
+            for (key, value) in dashboard_settings(config).as_object().unwrap() {
+                let text = match value {
+                    Value::Null => "Not set".into(),
+                    Value::String(label) => label.clone(),
+                    _ => value.to_string(),
+                };
+                settings.push_str(&format!(
+                    "<div><dt>{}</dt><dd>{}</dd></div>",
+                    key.replace('_', " "),
+                    text
+                ));
+            }
+            let html = format!(
+                include_str!("dashboard.html"),
+                uptime = config.started_at.elapsed().as_secs(),
+                processed = process["requests_processed"],
+                refused = process["refused_locally"],
+                limited = process["upstream_429"],
+                queue = process["queue_rejected"],
+                savings = savings,
+                settings = settings
+            );
+            let (status, mut response) = text_response(200, &html);
+            response.add_header(
+                Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap(),
+            );
+            response.add_header(Header::from_bytes("Content-Security-Policy",
+                "default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'").unwrap());
+            response.add_header(Header::from_bytes("Referrer-Policy", "no-referrer").unwrap());
+            (status, response)
+        }
+    };
+    response.add_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+    response.add_header(Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap());
+    (status, response)
 }
 
 // ---- /stats ----

@@ -1,0 +1,18 @@
+* { box-sizing: border-box }
+body { margin: auto; max-width: 64rem; padding: 0 5% 3rem; background: #f5f7f6; color: #152c30; font: 1rem/1.5 system-ui, sans-serif; font-variant-numeric: tabular-nums }
+header, .settings div { display: flex; justify-content: space-between; flex-wrap: wrap; gap: .5rem; padding: 1rem 0; border-bottom: 1px solid #c9d6d5 }
+header b, a { color: #006754 }
+header span, p { font-size: .9rem; color: #465d61 }
+h1 { margin: 2rem 0 0; font-size: clamp(2rem, 5vw, 3rem); letter-spacing: -.04em }
+h2 { margin: 0 0 .7rem; font-size: 1.15rem }
+section { background: white; border: 1px solid #d5dfdd; border-radius: 1rem; margin-top: 1.4rem; padding: 1.5rem }
+p { margin: .4rem 0 0 }
+.ledger { background: #103b3c; color: white }
+.ledger strong { color: #91f5c9; font-size: 2.5rem; overflow-wrap: anywhere }
+.ledger p { color: #cce4e0 }
+dl { display: grid; gap: 0 2rem; margin: 0 0 1rem }
+.traffic { grid-template-columns: repeat(auto-fit, minmax(min(9rem, 100%), 1fr)) }
+.traffic dd { font-size: 1.8rem; overflow-wrap: anywhere }
+.settings { grid-template-columns: repeat(auto-fit, minmax(min(19rem, 100%), 1fr)) }
+.settings dt::first-letter { text-transform: uppercase }
+dd { margin: 0; font-weight: 650 }

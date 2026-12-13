@@ -2326,11 +2326,12 @@ fn doctor_does_not_take_probe_paths_from_auto_discovered_project_config() {
 #[test]
 fn doctor_discovers_only_verified_local_proxies() {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let root = unique_temp_dir("doctor_registry");
     std::fs::create_dir(&root).unwrap();
     let data = root.join("data");
-    let doctor = || {
+    let run = |args: &[&str]| {
         let out = Command::new(bin())
             .current_dir(&root)
             .env("TOKENFOLD_CONFIG_DIR", &root)
@@ -2340,13 +2341,19 @@ fn doctor_discovers_only_verified_local_proxies() {
             .env("http_proxy", "http://127.0.0.1:1")
             .env("NO_PROXY", "")
             .env("no_proxy", "")
-            .args(["doctor", "--json"])
+            .args(args)
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
-        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("private-doctor-"));
+        out.stdout
     };
+    let doctor =
+        || serde_json::from_slice::<serde_json::Value>(&run(&["doctor", "--json"])).unwrap();
+    let dashboard =
+        || serde_json::from_slice::<serde_json::Value>(&run(&["dashboard", "--json"])).unwrap();
     let empty = doctor();
+    assert_eq!(dashboard(), serde_json::json!([]));
     assert!(!data.exists());
 
     let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
@@ -2359,6 +2366,8 @@ fn doctor_discovers_only_verified_local_proxies() {
     });
     let mut health = record.clone();
     health["upstream"] = serde_json::json!("private-doctor-upstream");
+    let enabled = Arc::new(AtomicBool::new(false));
+    let advertised = Arc::clone(&enabled);
     let serve = Arc::clone(&server);
     let responder = std::thread::spawn(move || {
         let mut probes = 0;
@@ -2369,6 +2378,9 @@ fn doctor_discovers_only_verified_local_proxies() {
                 !header.field.equiv("Authorization")
                     && !header.field.equiv("X-TokenFold-Proxy-Token")
             }));
+            if advertised.load(Ordering::SeqCst) {
+                health["dashboard"] = serde_json::json!(true);
+            }
             request
                 .respond(tiny_http::Response::from_string(health.to_string()))
                 .unwrap();
@@ -2385,11 +2397,18 @@ fn doctor_discovers_only_verified_local_proxies() {
     record["bind"] = serde_json::json!(addr);
     std::fs::write(&path, record.to_string()).unwrap();
     let stale = doctor();
+    assert_eq!(dashboard(), serde_json::json!([]));
     lock.try_lock().unwrap();
+    assert_eq!(dashboard(), serde_json::json!([])); // A live older proxy need not serve a dashboard.
+    enabled.store(true, Ordering::SeqCst);
     let live = doctor();
+    let url = format!("http://{addr}/dashboard");
+    assert_eq!(dashboard(), serde_json::json!([url]));
+    assert_eq!(run(&["dashboard"]), format!("{url}\n").as_bytes());
     record["instance_id"] = serde_json::json!("different-incarnation");
     std::fs::write(&path, record.to_string()).unwrap();
     let mismatched = doctor();
+    assert_eq!(dashboard(), serde_json::json!([]));
 
     server.unblock();
     let probes = responder.join().unwrap();
@@ -2408,7 +2427,7 @@ fn doctor_discovers_only_verified_local_proxies() {
         assert_eq!(result["proxies"], serde_json::json!([]));
     }
     assert!(!live.to_string().contains("private-doctor-"));
-    assert_eq!(probes, 2, "stale records should not be probed");
+    assert_eq!(probes, 6, "stale records should not be probed");
 }
 
 fn unique_temp_dir(tag: &str) -> std::path::PathBuf {

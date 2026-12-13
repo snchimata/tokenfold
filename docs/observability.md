@@ -118,6 +118,28 @@ are excluded per series, not counted as zero. With no samples, human output says
 `unavailable`; JSON has `samples: 0` and zero percentile placeholders.
 The existing `latency` summary in stats and gain uses the total series.
 
+## Read-only dashboard
+
+Start a normal registered proxy, then run `tokenfold dashboard` under the
+same user and data directory. Open one of the printed URLs in your browser.
+The command does not open a browser or start a proxy. `tokenfold dashboard --json`
+prints an array of URLs, or `[]` if none qualify.
+
+Discovery checks up to four local registry candidates, verifies their live
+identity and dashboard support, and rechecks the held run record. Older,
+stateless and Unix-socket proxies are not listed. With a known loopback TCP
+address you can visit `/dashboard` directly.
+
+The page shows retained token counts, current process counters and selected
+effective settings. Reload for a new snapshot. It contains no scripts,
+external assets, prompt content or request identifiers. The dashboard, its
+stylesheet and `GET /config` require loopback TCP and the control-route
+Host and origin checks. Do not expose them through a reverse proxy.
+
+`/config` returns only the settings shown on the page. It omits credentials,
+paths, headers and upstream addresses. Edit `tokenfold.toml` and restart the
+proxy to change settings; CLI and environment overrides still apply.
+
 ## Local process and ledger counts
 
 On loopback TCP, `GET /stats?window=7d` adds these fields to the existing

@@ -245,6 +245,8 @@ enum Command {
         #[arg(long, conflicts_with = "all")]
         output_hook: bool,
     },
+    /// List dashboard URLs for verified local proxies without opening a browser.
+    Dashboard,
     /// Verify estimator availability, config validity, and host integration status.
     #[command(hide = true)]
     Doctor {
@@ -637,6 +639,7 @@ fn main() {
             all,
             output_hook,
         ),
+        Command::Dashboard => cmd_dashboard(&global),
         Command::Doctor { agent } => cmd_doctor(&global, agent),
         Command::Tools {
             action: tools::Action::Doctor,
@@ -2343,6 +2346,26 @@ fn unsupported_agent(
         eprintln!("{message}");
     }
     Ok(2)
+}
+
+fn cmd_dashboard(global: &GlobalFlags) -> Result<i32, TokenFoldError> {
+    let urls: Vec<_> = proxy_discovery::discover()
+        .into_iter()
+        .filter(|proxy| proxy.dashboard)
+        .map(|proxy| format!("http://{}/dashboard", proxy.bind))
+        .collect();
+    if global.json {
+        println!("{}", json_pretty(&urls)?);
+    } else if urls.is_empty() {
+        if !global.quiet {
+            eprintln!("No verified local dashboard found.");
+        }
+    } else {
+        for url in urls {
+            println!("{url}");
+        }
+    }
+    Ok(0)
 }
 
 fn cmd_doctor(global: &GlobalFlags, agent: Option<String>) -> Result<i32, TokenFoldError> {

@@ -116,6 +116,13 @@ impl Admission {
         if control_route(path).is_some() && !same_origin(headers, &host) {
             return Err((403, "control routes require a same-origin request"));
         }
+        if matches!(path, "/dashboard" | "/dashboard/style.css" | "/config") && !tcp_loopback(peer)
+        {
+            return Err((
+                403,
+                "dashboard and configuration are available only on loopback TCP",
+            ));
+        }
         if path == "/stats-history" && !tcp_loopback(peer) {
             return Err((403, "stats history is available only on loopback TCP"));
         }
@@ -392,37 +399,20 @@ mod tests {
         let remote = Some("192.0.2.1:3100".parse().unwrap());
         let local = Some("[::ffff:127.0.0.1]:3100".parse().unwrap());
         assert!(guard.check(&headers, remote, false, "/stats").is_ok());
-        assert!(
-            guard
-                .check(&headers, local, false, "/stats-history")
-                .is_ok()
-        );
-        assert_eq!(
-            guard
-                .check(&headers, remote, false, "/stats-history")
-                .unwrap_err()
-                .0,
-            403
-        );
-        assert_eq!(
-            guard
-                .check(&headers, None, true, "/stats-history")
-                .unwrap_err()
-                .0,
-            403
-        );
-        assert!(guard.check(&headers, local, false, "/quota").is_ok());
-        assert_eq!(
-            guard
-                .check(&headers, remote, false, "/quota")
-                .unwrap_err()
-                .0,
-            403
-        );
-        assert_eq!(
-            guard.check(&headers, None, true, "/quota").unwrap_err().0,
-            403
-        );
+        for path in [
+            "/quota",
+            "/stats-history",
+            "/dashboard",
+            "/dashboard/style.css",
+            "/config",
+        ] {
+            assert!(guard.check(&headers, local, false, path).is_ok());
+            assert_eq!(
+                guard.check(&headers, remote, false, path).unwrap_err().0,
+                403
+            );
+            assert_eq!(guard.check(&headers, None, true, path).unwrap_err().0, 403);
+        }
     }
 
     #[test]
