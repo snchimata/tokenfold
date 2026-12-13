@@ -25,7 +25,11 @@ pub(super) enum Companion {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Integration {
+pub(super) enum Integration<'a> {
+    VscodeClaude {
+        one_million: bool,
+        tool_search: Option<&'a str>,
+    },
     Mcp(Option<Companion>),
     Host(&'static hosts::Host),
     ClaudeOutputHook,
@@ -39,7 +43,15 @@ pub(super) enum Integration {
     },
 }
 
-impl Integration {
+impl Integration<'_> {
+    pub(super) const VSCODE: Self = Self::VscodeClaude {
+        one_million: false,
+        tool_search: None,
+    };
+    fn vscode(self) -> bool {
+        matches!(self, Self::VscodeClaude { .. })
+    }
+
     pub(super) fn path(self, project: &Path) -> PathBuf {
         match self {
             Self::Codex { .. } => project.join(".codex").join("config.toml"),
@@ -47,7 +59,9 @@ impl Integration {
             Self::Host(host) => project.join(host.path),
             Self::OmpRoute => project.join("omp").join("models.yml"),
             Self::OpenCodeRoute => project.join(".opencode").join("tokenfold.json"),
-            Self::ClaudeOutputHook => project.join(".claude").join("settings.local.json"),
+            Self::VscodeClaude { .. } | Self::ClaudeOutputHook => {
+                project.join(".claude").join("settings.local.json")
+            }
         }
     }
 
@@ -96,6 +110,17 @@ impl Integration {
                 hook,
                 companion.is_some(),
             )?
+        } else if let Self::VscodeClaude {
+            one_million,
+            tool_search,
+        } = self
+        {
+            jsonc::insert_claude_env(
+                current.unwrap_or(b"{}"),
+                "http://127.0.0.1:8787",
+                one_million,
+                tool_search,
+            )?
         } else if self == Self::ClaudeOutputHook {
             let command = executable
                 .to_str()
@@ -140,6 +165,8 @@ impl Original {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    vscode_claude: bool,
     version: u8,
     original: Original,
     installed: String,
@@ -274,6 +301,7 @@ pub(super) fn doctor_status() -> serde_json::Value {
         result
     };
     let mut result = inspect(Integration::Mcp(None));
+    result["vscode_claude"] = inspect(Integration::VSCODE);
     result["output_hook"] = inspect(Integration::ClaudeOutputHook);
     result
 }
@@ -297,6 +325,9 @@ fn installation_status(
     let Some(manifest) = state.read_manifest()? else {
         return Ok(if *configured { "unmanaged" } else { "absent" });
     };
+    if manifest.vscode_claude != integration.vscode() {
+        return Ok("absent");
+    }
     if !tokenfold_core::features::is_digest(&manifest.installed)
         || matches!(&manifest.original, Original::Present(hash) if !tokenfold_core::features::is_digest(hash))
     {
@@ -336,7 +367,9 @@ pub(super) fn codex_ownership(path: &Path) -> &'static str {
 pub(super) fn owns(path: &Path, integration: Integration) -> Result<bool, TokenFoldError> {
     let state = State::for_path(path, integration)?;
     state.check_directory(true)?;
-    Ok(state.read_manifest()?.is_some())
+    Ok(state
+        .read_manifest()?
+        .is_some_and(|m| m.vscode_claude == integration.vscode()))
 }
 
 pub(super) fn install(
@@ -365,6 +398,14 @@ pub(super) fn install(
     }
     let current = read(path)?;
     let journal = state.read_manifest()?;
+    if journal
+        .as_ref()
+        .is_some_and(|m| m.vscode_claude != integration.vscode())
+    {
+        return Err(config_error(
+            "another integration owns these settings; uninit it first",
+        ));
+    }
     if let Some(manifest) = &journal
         && manifest.companion_mcp != integration.companion()
     {
@@ -384,11 +425,13 @@ pub(super) fn install(
                         "agent settings backup does not match the original",
                     ));
                 }
-                if matches!(integration, Integration::Codex { .. })
-                    && hex_sha256(&integration.settings(backup.as_deref())?) != manifest.installed
+                if matches!(
+                    integration,
+                    Integration::Codex { .. } | Integration::VscodeClaude { .. }
+                ) && hex_sha256(&integration.settings(backup.as_deref())?) != manifest.installed
                 {
                     return Err(config_error(
-                        "Codex options changed; uninit before reinstalling",
+                        "agent options changed; uninit before reinstalling",
                     ));
                 }
                 if !dry_run {
@@ -466,6 +509,7 @@ fn install_locked(
             }
             regular(&state.manifest.with_extension("stage"))?;
             Some(Manifest {
+                vscode_claude: integration.vscode(),
                 version: 1,
                 original: current.as_deref().map_or(Original::Absent, |bytes| {
                     Original::Present(hex_sha256(bytes))
@@ -573,6 +617,11 @@ fn uninstall_locked(
         regular(&state.backup.with_extension("stage"))?;
     }
     let backup = read(&state.backup)?;
+    if manifest.vscode_claude != integration.vscode() {
+        return Err(config_error(
+            "another integration owns these settings; not removing it",
+        ));
+    }
     if backup.is_some() && !manifest.original.matches(backup.as_deref()) {
         return Err(config_error("MCP backup does not match the original"));
     }
@@ -849,6 +898,7 @@ mod tests {
             fs::write(
                 &state.manifest,
                 serde_json::to_vec(&Manifest {
+                    vscode_claude: false,
                     version: 1,
                     original: Original::Absent,
                     installed: hex_sha256(bytes),

@@ -1,14 +1,14 @@
 use super::*;
 
-const HOOK: Integration = Integration::ClaudeOutputHook;
+const HOOK: Integration<'static> = Integration::ClaudeOutputHook;
 const ROUTE_MANIFEST: &str = "route.json";
 
 // A crashed launcher may have left temporary settings. Never let hook installation
 // adopt those bytes as its permanent original.
 pub(super) fn check_hook(integration: Integration, state: &State) -> Result<(), TokenFoldError> {
-    if integration == HOOK && regular(&state.dir.join(ROUTE_MANIFEST))? {
+    if (integration == HOOK || integration.vscode()) && regular(&state.dir.join(ROUTE_MANIFEST))? {
         return Err(config_error(
-            "recover Claude settings with launch claude --project-settings before changing hooks",
+            "recover Claude settings with launch claude --project-settings before changing persistent settings",
         ));
     }
     Ok(())
@@ -16,7 +16,7 @@ pub(super) fn check_hook(integration: Integration, state: &State) -> Result<(), 
 
 pub(crate) struct ProjectRoute {
     path: PathBuf,
-    integration: Integration,
+    integration: Integration<'static>,
     state: State,
     _lock: File,
     active: bool,
@@ -48,7 +48,7 @@ impl ProjectRoute {
 
     fn start(
         project: &Path,
-        integration: Integration,
+        integration: Integration<'static>,
         value: &str,
     ) -> Result<Self, TokenFoldError> {
         let path = integration.path(project);
@@ -59,7 +59,7 @@ impl ProjectRoute {
     fn begin(
         path: PathBuf,
         mut state: State,
-        integration: Integration,
+        integration: Integration<'static>,
         value: &str,
     ) -> Result<Self, TokenFoldError> {
         // Use the settings path's lock but keep temporary and persistent journals separate.

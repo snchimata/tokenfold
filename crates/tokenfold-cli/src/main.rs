@@ -114,6 +114,12 @@ struct FidelityArgs {
 
 #[derive(clap::Args)]
 struct InstallOptions {
+    /// Request sonnet[1m] in project-local Claude settings (vscode-claude only).
+    #[arg(long = "1m", conflicts_with = "detect")]
+    one_million: bool,
+    /// Set Claude tool search: true, auto, auto:N, or false (vscode-claude only).
+    #[arg(long, conflicts_with = "detect")]
+    tool_search: Option<String>,
     /// Update the user Codex home instead of the project.
     #[arg(long = "global")]
     global_config: bool,
@@ -2482,6 +2488,8 @@ fn cmd_init(
 ) -> Result<i32, TokenFoldError> {
     use agent_config::Integration;
     let InstallOptions {
+        one_million,
+        tool_search,
         global_config,
         mcp,
         companion_mcp,
@@ -2489,7 +2497,41 @@ fn cmd_init(
         hook,
     } = options;
     let mut change = Vec::new();
+    if agent != "vscode-claude" && (one_million || tool_search.is_some()) {
+        return Err(TokenFoldError::ConfigError(
+            "init --1m and --tool-search require --agent vscode-claude".into(),
+        ));
+    }
     let integration = match agent.as_str() {
+        "vscode-claude" => {
+            if global_config || mcp || companion_mcp.is_some() || route || hook || output_hook {
+                return Err(TokenFoldError::ConfigError(
+                    "vscode-claude supports project routing only".into(),
+                ));
+            }
+            if tool_search
+                .as_deref()
+                .is_some_and(|value| !launch::valid_tool_search(value))
+            {
+                return Err(TokenFoldError::ConfigError(
+                    "--tool-search expects true, auto, auto:N (0-100), or false".into(),
+                ));
+            }
+            let tool_search = tool_search
+                .as_deref()
+                .filter(|_| std::env::var_os("ENABLE_TOOL_SEARCH").is_none());
+            change.push("+ env.ANTHROPIC_BASE_URL = http://127.0.0.1:8787");
+            if one_million {
+                change.push("+ env.ANTHROPIC_MODEL = sonnet[1m]");
+            }
+            if tool_search.is_some() {
+                change.push("+ env.ENABLE_TOOL_SEARCH");
+            }
+            Integration::VscodeClaude {
+                one_million,
+                tool_search,
+            }
+        }
         "codex" if !output_hook => {
             if route && !global_config {
                 return Err(TokenFoldError::ConfigError(
@@ -2552,6 +2594,11 @@ fn cmd_init(
         integration.path(&std::env::current_dir()?)
     };
     let changed = agent_config::install(&path, integration, dry_run)?;
+    if agent == "vscode-claude" {
+        eprintln!(
+            "Project route affects Claude Code in both VS Code and the CLI. Only use while a trusted Anthropic proxy owns 127.0.0.1:8787; uninit before stopping it."
+        );
+    }
     let message = if dry_run {
         format!("would configure tokenfold in {}", path.display())
     } else {
@@ -2582,12 +2629,19 @@ fn cmd_uninit(
 ) -> Result<i32, TokenFoldError> {
     use agent_config::Integration;
     let host = agent_config::host(&agent);
-    if agent != "codex" && global_config || (agent == "codex" || host.is_some()) && output_hook {
+    if agent != "codex" && global_config
+        || (matches!(agent.as_str(), "codex" | "vscode-claude") || host.is_some()) && output_hook
+    {
         return Err(TokenFoldError::ConfigError(
             "unsupported integration options for this agent".into(),
         ));
     }
-    if host.is_none() && !matches!(agent.as_str(), "claude" | "claude-code" | "codex") {
+    if host.is_none()
+        && !matches!(
+            agent.as_str(),
+            "claude" | "claude-code" | "codex" | "vscode-claude"
+        )
+    {
         return unsupported_agent(global, &agent, false, true);
     }
     let project = std::env::current_dir()?;
@@ -2595,6 +2649,8 @@ fn cmd_uninit(
     let codex = Integration::CODEX;
     let integration = if let Some(host) = host {
         Integration::Host(host)
+    } else if agent == "vscode-claude" {
+        Integration::VSCODE
     } else if agent == "codex" {
         codex
     } else if output_hook {
@@ -2609,7 +2665,7 @@ fn cmd_uninit(
     };
     let mut removed_paths = Vec::new();
     if all {
-        for extra in [hook, codex]
+        for extra in [hook, codex, Integration::VSCODE]
             .into_iter()
             .chain(agent_config::HOSTS.iter().map(Integration::Host))
         {
@@ -2665,7 +2721,9 @@ fn unsupported_agent(
             .map(|h| h.id)
             .collect::<Vec<_>>()
             .join(", ");
-        format!("agent '{agent}' is not a supported host; supported: claude-code, codex, {names}")
+        format!(
+            "agent '{agent}' is not a supported host; supported: claude-code, codex, vscode-claude, {names}"
+        )
     };
     if global.json {
         println!(

@@ -849,7 +849,7 @@ fn port() -> Result<u16, TokenFoldError> {
     .ok_or_else(|| invalid("TOKENFOLD_PORT must be a decimal port (0–65535)"))
 }
 
-fn valid_tool_search(value: &str) -> bool {
+pub(crate) fn valid_tool_search(value: &str) -> bool {
     matches!(value, "true" | "auto" | "false")
         || value.strip_prefix("auto:").is_some_and(|percent| {
             percent.bytes().all(|b| b.is_ascii_digit())

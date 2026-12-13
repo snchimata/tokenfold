@@ -34,6 +34,9 @@ impl Project {
         Command::new(env!("CARGO_BIN_EXE_tokenfold"))
             .current_dir(&self.0)
             .env("TOKENFOLD_DATA_DIR", self.0.join("data"))
+            .env_remove("ENABLE_TOOL_SEARCH")
+            .env_remove("ANTHROPIC_MODEL")
+            .env_remove("ANTHROPIC_BASE_URL")
             .args(args)
             .output()
             .unwrap()
@@ -72,6 +75,121 @@ fn assert_success(output: &Output) {
         output.status.code(),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn vscode_claude_previews_routes_and_restores_project_settings_exactly() {
+    let project = Project::new();
+    let init = [
+        "init",
+        "--agent",
+        "vscode-claude",
+        "--1m",
+        "--tool-search",
+        "auto:20",
+    ];
+    let mut preview = init.to_vec();
+    preview.push("--dry-run");
+    assert_success(&project.run(&preview));
+    assert_eq!(fs::read_dir(&project.0).unwrap().count(), 0);
+
+    let original = b"{\r\n  \"env\": { \"KEEP\": \"yes\" }, \"permissions\": {}\r\n}\r\n";
+    project.write_settings(original);
+    assert_success(&project.run(&init));
+    let installed = fs::read(project.settings()).unwrap();
+    let settings: Value = serde_json::from_slice(&installed).unwrap();
+    assert_eq!(
+        settings["env"],
+        json!({
+            "KEEP": "yes",
+            "ANTHROPIC_BASE_URL": "http://127.0.0.1:8787",
+            "ANTHROPIC_MODEL": "sonnet[1m]",
+            "ENABLE_TOOL_SEARCH": "auto:20"
+        })
+    );
+    assert_eq!(settings["permissions"], json!({}));
+    assert_success(&project.run(&init));
+    assert_eq!(project.uninstall().status.code(), Some(5));
+    assert_eq!(fs::read(project.settings()).unwrap(), installed);
+    assert_success(&project.run(&["uninit", "--agent", "vscode-claude"]));
+    assert_eq!(fs::read(project.settings()).unwrap(), original);
+}
+
+#[test]
+fn vscode_claude_defaults_to_route_only_and_refuses_unowned_routes() {
+    let project = Project::new();
+    let init = ["init", "--agent", "vscode-claude"];
+    let uninit = ["uninit", "--agent", "vscode-claude"];
+    assert_success(&project.run(&init));
+    let settings: Value = serde_json::from_slice(&fs::read(project.settings()).unwrap()).unwrap();
+    assert_eq!(
+        settings["env"],
+        json!({"ANTHROPIC_BASE_URL": "http://127.0.0.1:8787"})
+    );
+    assert_success(&project.run(&uninit));
+    assert!(!project.settings().exists());
+
+    let original = br#"{"env":{"ANTHROPIC_BASE_URL":"https://example.invalid"}}"#;
+    project.write_settings(original);
+    assert!(!project.run(&init).status.success());
+    assert_eq!(fs::read(project.settings()).unwrap(), original);
+
+    assert_success(&project.install(&[]));
+    let hook = fs::read(project.settings()).unwrap();
+    assert_eq!(project.run(&uninit).status.code(), Some(5));
+    assert_eq!(fs::read(project.settings()).unwrap(), hook);
+    assert_success(&project.uninstall());
+    assert_eq!(fs::read(project.settings()).unwrap(), original);
+}
+
+#[test]
+fn vscode_claude_rejects_option_changes_and_drift_before_restoring_jsonc() {
+    let project = Project::new();
+    let init = ["init", "--agent", "vscode-claude"];
+    for extra in [
+        "--tool-search=auto:101",
+        "--mcp",
+        "--global",
+        "--output-hook",
+    ] {
+        assert!(
+            !project
+                .run(&[init[0], init[1], init[2], extra])
+                .status
+                .success()
+        );
+    }
+    assert!(
+        !project
+            .run(&["init", "--agent", "codex", "--1m"])
+            .status
+            .success()
+    );
+    assert!(!project.settings().exists());
+    let original = br#"{ /* keep */ "env":{"ENABLE_TOOL_SEARCH":"auto",},}"#;
+    project.write_settings(original);
+    assert!(
+        !project
+            .run(&["init", "--agent", "vscode-claude", "--tool-search=false"])
+            .status
+            .success()
+    );
+    assert_success(&project.run(&init));
+    let installed = fs::read(project.settings()).unwrap();
+    assert!(
+        !project
+            .run(&["init", "--agent", "vscode-claude", "--1m"])
+            .status
+            .success()
+    );
+    assert!(!project.install(&[]).status.success());
+    let edited = [installed.as_slice(), b" "].concat();
+    project.write_settings(&edited);
+    assert!(!project.run(&["uninit", "--all"]).status.success());
+    assert_eq!(fs::read(project.settings()).unwrap(), edited);
+    project.write_settings(&installed);
+    assert_success(&project.run(&["uninit", "--all"]));
+    assert_eq!(fs::read(project.settings()).unwrap(), original);
 }
 
 #[test]

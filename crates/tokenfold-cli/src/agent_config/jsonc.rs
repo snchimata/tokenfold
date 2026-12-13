@@ -169,6 +169,15 @@ pub(super) fn insert_server(
 }
 
 pub(super) fn insert_route(source: &[u8], base: &str) -> Result<Vec<u8>, TokenFoldError> {
+    insert_claude_env(source, base, false, None)
+}
+
+pub(super) fn insert_claude_env(
+    source: &[u8],
+    base: &str,
+    one_million: bool,
+    tool_search: Option<&str>,
+) -> Result<Vec<u8>, TokenFoldError> {
     let (normalized, trailing) = normalize(source)?;
     let document = parse_unambiguous_json(&normalized)
         .map_err(|_| config_error("invalid or ambiguous Claude settings JSON/JSONC"))?;
@@ -177,6 +186,9 @@ pub(super) fn insert_route(source: &[u8], base: &str) -> Result<Vec<u8>, TokenFo
     }
     let root = space(&normalized, 0);
     let mut edit = Vec::new();
+    if one_million && document.get("model").is_some() {
+        return Err(config_error("Claude settings already select a model"));
+    }
     let container = match member(&normalized, &trailing, root, "env")? {
         Some(entry) => {
             let env = document["env"]
@@ -188,6 +200,14 @@ pub(super) fn insert_route(source: &[u8], base: &str) -> Result<Vec<u8>, TokenFo
             {
                 return Err(config_error(
                     "Claude settings already define ANTHROPIC_BASE_URL",
+                ));
+            }
+            if env.keys().any(|key| {
+                one_million && key.eq_ignore_ascii_case("ANTHROPIC_MODEL")
+                    || tool_search.is_some() && key.eq_ignore_ascii_case("ENABLE_TOOL_SEARCH")
+            }) {
+                return Err(config_error(
+                    "Claude settings already define a requested environment option",
                 ));
             }
             if env.values().any(|value| !value.is_string()) {
@@ -203,6 +223,14 @@ pub(super) fn insert_route(source: &[u8], base: &str) -> Result<Vec<u8>, TokenFo
     edit.extend_from_slice(br#""ANTHROPIC_BASE_URL":"#);
     serde_json::to_writer(&mut edit, base)
         .map_err(|_| config_error("could not encode the Claude project route"))?;
+    if one_million {
+        edit.extend_from_slice(br#","ANTHROPIC_MODEL":"sonnet[1m]""#);
+    }
+    if let Some(value) = tool_search {
+        edit.extend_from_slice(br#","ENABLE_TOOL_SEARCH":"#);
+        serde_json::to_writer(&mut edit, value)
+            .map_err(|_| config_error("could not encode tool search"))?;
+    }
     if container == root {
         edit.push(b'}');
     }

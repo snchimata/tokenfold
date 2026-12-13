@@ -488,6 +488,34 @@ in the same scope. This removes both owned registrations together, not a
 separately configured Serena server. If either entry was edited, resolve
 the conflict before retrying. Keep the Tokenfold data directory private.
 
+### Claude Code in VS Code
+
+In a trusted project, start your trusted Anthropic proxy on 127.0.0.1:8787
+first. Preview and apply the project route, then restart Claude Code:
+
+```sh
+tokenfold init --agent vscode-claude --dry-run
+tokenfold init --agent vscode-claude
+# Close Claude sessions and remove the route before stopping the proxy:
+tokenfold uninit --agent vscode-claude
+```
+
+This sets `env.ANTHROPIC_BASE_URL` in `.claude/settings.local.json` for
+**both the extension and CLI**. It does not change VS Code user settings,
+start a proxy, check its identity or store a provider key. Another listener
+on this port could receive credentials and requests. Keep the file out of
+version control and the Tokenfold backup directory private. Check the
+effective [Claude settings](https://code.claude.com/docs/en/settings)
+before use; managed settings can take precedence.
+
+Optionally add `--1m` (requests `sonnet[1m]` on eligible accounts) and
+`--tool-search auto:20` to both init commands. Tool search accepts true,
+false, auto or auto:N (0-100); an existing shell ENABLE_TOOL_SEARCH skips
+that setting. Conflicting local values are not overwritten. Uninstall before
+changing options, installing a Claude output hook or using a temporary
+project route. Uninstall restores the original bytes and refuses to
+overwrite subsequent edits.
+
 ### Durable Codex configuration
 
 Run in a trusted project with the native CLI installed in its permanent
