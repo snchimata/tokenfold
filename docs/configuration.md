@@ -159,6 +159,11 @@ one or more options together; with none specified only MCP is installed.
   [user service](service.md). Install it first with the sibling
   `tokenfold-proxy` and `$HOME/.config/tokenfold/tokenfold.toml`. The hook
   requests startup, not readiness, and does not install or replace a service.
+  Review and approve the command in Codex before relying on it. Tokenfold
+  never grants trust. For a global hook, undo recognizes and removes the
+  matching Codex 0.147.0 approval stanza only when every other byte matches
+  the installed file. Project hook approval lives separately in user settings;
+  review that permission in Codex after removing the project hook.
 
 These options share one fenced block. The original bytes and ownership
 journal live in the private Tokenfold data directory. Conflicting keys or

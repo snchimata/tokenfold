@@ -35,6 +35,11 @@ impl Integration {
         hook: false,
     };
 
+    fn installed(self, path: &Path, bytes: &[u8], expected: &str) -> bool {
+        hex_sha256(bytes) == expected
+            || matches!(self, Self::Codex { .. }) && codex::approved_install(path, bytes, expected)
+    }
+
     fn whole_file(self) -> bool {
         self != Self::Mcp
     }
@@ -247,7 +252,7 @@ fn installation_status(
     }
     let intact = if integration.whole_file() {
         check_settings_paths(path, &state.stage)?;
-        read(path)?.is_some_and(|bytes| hex_sha256(&bytes) == manifest.installed)
+        read(path)?.is_some_and(|bytes| integration.installed(path, &bytes, &manifest.installed))
     } else {
         exact
     };
@@ -308,7 +313,7 @@ pub(super) fn install(
         if let Some(manifest) = journal.as_ref() {
             if current
                 .as_deref()
-                .is_some_and(|bytes| hex_sha256(bytes) == manifest.installed)
+                .is_some_and(|bytes| integration.installed(path, bytes, &manifest.installed))
             {
                 let backup = read(&state.backup)?;
                 if !manifest.original.matches(backup.as_deref()) {
@@ -342,7 +347,7 @@ pub(super) fn install(
         if let Some(manifest) = journal
             && current
                 .as_deref()
-                .is_some_and(|bytes| hex_sha256(bytes) == manifest.installed)
+                .is_some_and(|bytes| integration.installed(path, bytes, &manifest.installed))
         {
             // A crash between linking a fresh config and unlinking its stage leaves both names.
             if dry_run {
@@ -480,7 +485,7 @@ pub(super) fn uninstall(path: &Path, integration: Integration) -> Result<bool, T
     }
     let installed = current
         .as_deref()
-        .is_some_and(|bytes| hex_sha256(bytes) == manifest.installed);
+        .is_some_and(|bytes| integration.installed(path, bytes, &manifest.installed));
     if integration.whole_file() && !installed {
         return Err(config_error(
             "owned agent settings changed; keeping recovery files",

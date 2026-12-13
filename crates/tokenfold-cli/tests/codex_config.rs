@@ -168,6 +168,47 @@ fn codex_session_hook_is_explicit_and_linux_only() {
     assert!(!project.local().exists());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn codex_user_hook_approval_is_not_unrelated_drift() {
+    let project = Project::new("approval");
+    let path = project.0.join("codex home/config.toml");
+    let options = ["--global", "--hook"];
+    for original in ["", "model=\"fixture\"\n[analytics]\nenabled=false\n"] {
+        fs::write(&path, original).unwrap();
+        project.run("init", &options, true);
+        let installed = fs::read_to_string(&path).unwrap();
+        let pos = if original.is_empty() {
+            "# END tokenfold"
+        } else {
+            "[analytics]"
+        };
+        let approved = installed.replace(
+            pos,
+            &format!(
+                "\n[hooks.state.\"{}:session_start:0:0\"]\ntrusted_hash = \"sha256:{}\"\n{pos}",
+                path.display(),
+                "a".repeat(64)
+            ),
+        );
+        for invalid in [
+            approved.replace(":0:0", ":0:1"),
+            approved.replace("sha256:", "md5:"),
+            format!("{approved}# unrelated\n"),
+        ] {
+            fs::write(&path, &invalid).unwrap();
+            project.run("uninit", &["--global"], false);
+            assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        }
+        fs::write(&path, &approved).unwrap();
+        assert_eq!(project.ownership()["global"], "managed");
+        project.run("init", &options, true);
+        assert_eq!(fs::read_to_string(&path).unwrap(), approved);
+        project.run("uninit", &["--global"], true);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn codex_rejects_linked_settings_directory_or_file() {

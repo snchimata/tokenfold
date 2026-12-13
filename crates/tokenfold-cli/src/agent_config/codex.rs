@@ -109,6 +109,40 @@ pub(super) fn insert(
     Ok(block.into_bytes())
 }
 
+// Codex writes this stanza on user approval. It can land inside the fence or
+// after existing root keys. Never accept drift in any other byte, even comments.
+pub(super) fn approved_install(path: &Path, bytes: &[u8], expected: &str) -> bool {
+    let (Ok(text), Some(path)) = (std::str::from_utf8(bytes), path.to_str()) else {
+        return false;
+    };
+    let Some((block, _)) = text.split_once(END) else {
+        return false;
+    };
+    if !block
+        .lines()
+        .any(|line| line.starts_with("hooks.SessionStart = "))
+    {
+        return false;
+    }
+    let key = format!("{path}:session_start:0:0");
+    let prefix = format!(
+        "\n[hooks.state.{}]\ntrusted_hash = \"sha256:",
+        serde_json::to_string(&key).expect("string")
+    );
+    let Some((before, rest)) = text.split_once(&prefix) else {
+        return false;
+    };
+    let Some((hash, after)) = rest.split_once("\"\n") else {
+        return false;
+    };
+    if !before.ends_with('\n') || !tokenfold_core::features::is_digest(hash) {
+        return false;
+    }
+    let mut original = before.as_bytes().to_vec();
+    original.extend_from_slice(after.as_bytes());
+    super::hex_sha256(&original) == expected
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
