@@ -463,7 +463,7 @@ test("release publication only sees assets checked by the allowlist", () => {
   assert.deepEqual(targets.map(target => target.replace(/-musl$/, "-gnu")).sort(),
     sdkTargets(sdk));
   const publish = release.slice(release.indexOf("\n  publish-github-release:"));
-  assert.match(publish, /run: python3 scripts\/stage-release-assets\.py "\$\{GITHUB_REF_NAME#v\}" dist release/);
+  assert.match(publish, /^          python3 scripts\/stage-release-assets\.py "\$\{GITHUB_REF_NAME#v\}" dist release$/m);
   assert.doesNotMatch(publish, /find dist|merge-multiple: true/);
   assert.ok(publish.indexOf("stage-release-assets.py") < publish.indexOf("uses: softprops/action-gh-release"));
   assert.match(publish, /files: release\/\*/);
@@ -527,7 +527,7 @@ test("manual release rehearsal validates native container images without pushing
   assert.doesNotMatch(runner, /docker (?:push|login)|cargo build/);
 });
 
-test("only new canonical release tags attest the five exact staged CLI/proxy archives", () => {
+test("only new canonical release tags attest all eleven exact staged uploads", () => {
   const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
   const start = release.indexOf("\n  publish-github-release:");
   const publish = release.slice(start);
@@ -543,7 +543,15 @@ test("only new canonical release tags attest the five exact staged CLI/proxy arc
   const targets = [...release.matchAll(/^\s+- target: (\S+)$/gm)].map(m => m[1]);
   assert.equal(targets.length, 5);
   assert.ok(attest, "the publish step must immediately follow attesting explicit staged paths");
-  assert.deepEqual(attest[1].trim().split(/\s+/).sort(), targets.map(target => `release/tokenfold-${target}.tar.gz`).sort());
+  const images = ["x86_64", "aarch64"].flatMap(arch => {
+    const image = `release/tokenfold-\${{ steps.stage.outputs.version }}-anylinux-${arch}.AppImage`;
+    return [image, image + ".zsync"];
+  });
+  assert.deepEqual(attest[1].trim().split(/\n +/).sort(), [
+    ...targets.map(target => `release/tokenfold-${target}.tar.gz`), ...images,
+    "release/tokenfold-sboms.tar.gz", "release/SHA256SUMS",
+  ].sort());
+  assert.match(publish, /id: stage\s+shell: bash\s+run: \|\s+set -euo pipefail\s+python3 scripts\/stage-release-assets\.py "\$\{GITHUB_REF_NAME#v\}" dist release\s+printf 'version=%s\\n' "\$\{GITHUB_REF_NAME#v\}" >> "\$GITHUB_OUTPUT"/);
   assert.ok(publish.indexOf("stage-release-assets.py") < attest.index);
   assert.doesNotMatch(publish, /continue-on-error|always\(\)|bundle-path|push-to-registry/);
 });
@@ -746,6 +754,23 @@ test("registry publishing is opt-in, and qualification still runs the full relea
     assert.match(body, /if: \$\{\{ !inputs\.qualification_only \}\}/);
   }
   assert.match(workflow, /release-ready:\s+needs: \[validate, python-wheels, python-musl-wheels, python-sdist, runtime-python, npm-smoke\]/);
+});
+
+test("PyPI publishes only the qualified distribution set through a dedicated trusted publisher", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/publish-packages.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const ready = workflow.slice(workflow.indexOf("\n  release-ready:"), workflow.indexOf("\n  publish-npm:"));
+  const publish = workflow.slice(workflow.indexOf("\n  publish-python:"), workflow.indexOf("\n  npm-pack:"));
+  assert.match(ready, /ref: \$\{\{ needs.validate.outputs.commit \}\}/);
+  assert.match(ready, /pattern: python-\*\s+path: distributions\s+- run: python3 -I scripts\/stage_python_distributions.py "\$VERSION" distributions staged/);
+  assert.match(ready, /python-id: \$\{\{ steps.staged.outputs.artifact-id \}\}/);
+  assert.match(ready, /id: staged\s+uses: actions\/upload-artifact@[0-9a-f]{40}[^\n]*\s+with:\s+name: [^\n]+\s+path: staged\/\s+if-no-files-found: error/);
+  assert.doesNotMatch(ready, /merge-multiple|id-token: write|qualification_only/);
+  assert.match(publish, /needs: \[release-ready, publish-crates\]/);
+  assert.match(publish, /environment: pypi\s+permissions:\s+id-token: write/);
+  assert.match(publish, /artifact-ids: \$\{\{ needs.release-ready.outputs.python-id \}\}\s+merge-multiple: true\s+path: dist/);
+  assert.deepEqual([...publish.matchAll(/pypa\/gh-action-pypi-publish@[a-f0-9]{40}[^\n]*\s+with:\s+packages-dir: dist\/([^/]+)\/\s+attestations: true/g)].map(m => m[1]), ["tokenfold", "tokenfold-select-runtime"]);
+  assert.doesNotMatch(publish, /checkout|password:|skip-existing|continue-on-error|secrets\.|pattern:/);
+  assert.doesNotMatch(workflow, /PYPI_API_TOKEN/);
 });
 
 test("all registry artifacts use one validated release tag commit", () => {

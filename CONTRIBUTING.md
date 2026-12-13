@@ -111,7 +111,8 @@ the existing workspace, Windows smoke, and cross-platform golden CI jobs.
 
 Release publication validates the private build inputs and stages 11 public
 uploads: five paired CLI/proxy archives, two AppImages, two AppImage `.zsync`
-files, one SBOM bundle, and one `SHA256SUMS`. GitHub adds two source archives.
+files, one SBOM bundle, and one `SHA256SUMS`. The publisher attests those exact 11 files before upload. GitHub adds two source
+archives outside that attestation.
 The raw CLI binaries and individual checksum sidecars are used for validation
 but are not uploaded. `tokenfold-sboms.tar.gz` contains indexed CLI and proxy
 CycloneDX inventories for all five release targets; it does not describe the
@@ -189,6 +190,17 @@ including a draft or partial release, or if absence cannot be verified. Do not
 publish the same tag outside the workflow while it runs. A failed partial
 release needs manual investigation and recovery using the original verified
 artifacts; do not rerun to replace assets, delete the tag, or move it.
+
+Before the first 0.7 publication, configure a [PyPI trusted publisher](https://docs.pypi.org/trusted-publishers/using-a-publisher/)
+on **both** `tokenfold` and `tokenfold-select-runtime` for repository
+`snchimata/tokenfold`, workflow `publish-packages.yml`, environment `pypi`.
+Restrict that GitHub environment to protected release tags. Qualification
+validates seven native wheels, one runtime wheel and both source distributions;
+it neither requests PyPI credentials nor proves the trust relationship.
+Only the publish job requests PyPI identity and generates package attestations.
+It uses the staged artifact ID without a checkout or API token. If a file
+already exists, stop and reconcile its digest and provenance before recovery;
+do not silently skip or overwrite existing distributions.
 
 The npm addon tarballs are copied unchanged from the pinned Release run; keep
 its receipt for retries. The Release workflow retains these Actions artifacts

@@ -7,7 +7,7 @@ name: Release
 # door, so it stays a manual step until explicitly wanted.
 #
 # Creating a `v*.*.*` tag in the canonical repository builds and publishes the matching release.
-# The publish job attests the staged CLI/proxy archives; no detached signatures are uploaded.
+# The publish job attests all eleven staged uploads; no detached signatures are uploaded.
 # A manual run validates the same artifact set without publishing it.
 
 on:
@@ -298,7 +298,12 @@ jobs:
         with:
           path: dist
       - name: Verify and stage allowed release assets
-        run: python3 scripts/stage-release-assets.py "${GITHUB_REF_NAME#v}" dist release
+        id: stage
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/stage-release-assets.py "${GITHUB_REF_NAME#v}" dist release
+          printf 'version=%s\n' "${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
       - name: Record the npm addon handoff receipt
         env:
           GH_TOKEN: ${{ github.token }}
@@ -352,12 +357,18 @@ jobs:
             release/tokenfold-x86_64-unknown-linux-musl.tar.gz
             release/tokenfold-aarch64-unknown-linux-musl.tar.gz
             release/tokenfold-x86_64-pc-windows-msvc.tar.gz
+            release/tokenfold-${{ steps.stage.outputs.version }}-anylinux-x86_64.AppImage
+            release/tokenfold-${{ steps.stage.outputs.version }}-anylinux-x86_64.AppImage.zsync
+            release/tokenfold-${{ steps.stage.outputs.version }}-anylinux-aarch64.AppImage
+            release/tokenfold-${{ steps.stage.outputs.version }}-anylinux-aarch64.AppImage.zsync
+            release/tokenfold-sboms.tar.gz
+            release/SHA256SUMS
       - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           files: release/*
           body: >-
             Download the CLI and proxy in your platform archive. Check downloads against `SHA256SUMS`.
-            The five CLI/proxy archives also have GitHub build provenance attestations; verify with
+            All eleven workflow uploads have GitHub build provenance attestations; verify with
             [`gh attestation verify`](https://cli.github.com/manual/gh_attestation_verify).
           prerelease: ${{ steps.release-channel.outputs.prerelease }}
           generate_release_notes: true
