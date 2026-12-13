@@ -2900,9 +2900,8 @@ const model = wrap(applicationGatewayModel, { protocol: 'ai_sdk' });
 ```
 
 Use the wrapped model where your app already uses a Vercel AI Gateway V4
-model. Tokenfold supports only the explicit `ai_sdk` wrapper, not other model
-versions, non-Gateway adapters, model ID strings, or a manual
-`prepareRequest` format. It does not import the AI SDK. Authentication,
+model. Tokenfold supports Gateway V4 only, not other model versions,
+non-Gateway adapters or model ID strings. It does not import the AI SDK. Authentication,
 routing, retries and streaming still belong to your chosen model and app.
 
 Only scalar text from a complete client tool-result group at the end of the
@@ -2913,6 +2912,22 @@ multimodal tool results make the wrapper pass through the original call.
 Set `policy.frozenPrefixMessages` to include the final tool message if it
 was previously sent. `doGenerate` and `doStream` return the model's original
 thenable or promise unchanged.
+
+For a JSON-compatible Gateway V4 prompt ending in a complete assistant/tool
+pair with text results, you can prepare the prompt array directly:
+
+```ts
+const decision = await prepareRequest(prompt, { protocol: 'ai_sdk' });
+const preparedPrompt = decision.output;
+```
+
+Manual preparation has no model or call options to inspect. Use it only when
+you know the provider and tool definitions are eligible; otherwise use the
+wrapper. An unsupported prompt rejects with `InputError` rather than silently
+editing an ambiguous result. The same wrapper policies and protection hooks
+apply. Full-prompt budgets, counters and receipt callbacks are not supported.
+The receipt describes the native tool projection (`tokenfold:wrapper-skeleton`),
+not the prompt or billable usage. Decision token counts and savings are null.
 
 Offline tests use `ai@7.0.181` / `@ai-sdk/provider@4.0.39` and the
 `@ai-sdk/gateway@4.0.154` adapter with injected responses. They establish how

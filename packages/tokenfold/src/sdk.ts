@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 import { types as nodeTypes } from 'node:util';
 import { native, type NativeCancellation, type NativeSdkClient } from './native.js';
 import { InvalidInputError } from './errors.js';
-import { providerWrapper, type WrapperProtocol } from './provider-wrapper.js';
+import { gatewayProjection, providerWrapper, type WrapperProtocol } from './provider-wrapper.js';
 import { freeze, hasOpaqueToolBrand, json, JsonBudgetExceeded, tokenCount, type AccountingScope, type CountBasis, type JsonLimits, type JsonObject, type JsonValue, type TokenCount } from './types.js';
 
 type Mode = 'optimize' | 'observe' | 'passthrough';
@@ -128,6 +128,8 @@ export interface WrapOptions {
   compressors?: readonly string[];
   policy?: Pick<Policy, 'deadlineMs' | 'frozenPrefixMessages' | 'minUnitTokens' | 'excludeTools' | 'protectReads'>;
 }
+export type GatewayPromptOptions = WrapOptions & { protocol: 'ai_sdk' };
+type ProviderOptions<B> = RequestOptions | (B extends readonly unknown[] ? GatewayPromptOptions : never);
 export interface SaveOptions {
   readonly key?: string;
   readonly ttl?: number;
@@ -475,6 +477,11 @@ function opaqueToolPart(body: object, protocol: FrameProtocol): { request: strin
   catch { return; }
 }
 
+// Protection callbacks may mutate caller-owned objects or install accessors.
+function unchangedSinceHook(body: object, source: string) {
+  try { return wire(body) === source; } catch { return false; }
+}
+
 function reuse(original: unknown, output: unknown): unknown {
   if (Object.is(original, output) || (output === 0 && Object.is(original, -0))) return original;
   if (!original || !output || typeof original !== 'object' || typeof output !== 'object' ||
@@ -556,10 +563,29 @@ export class Tokenfold {
     return decision(await this.#prepare('prepareJson', `{"input":${input},"options":${opts}}`, hook, counter, signal));
   }
 
-  async prepareRequest<B extends object>(body: B, options: RequestOptions): Promise<Decision<B>> {
+  async prepareRequest<B extends object>(body: B, options: ProviderOptions<B>): Promise<Decision<B>> {
     const [settings, protect] = splitProtection(options);
     const { options: { protocol, ...rest }, hook, counter, signal } = splitOptions(settings, this.#onReceipt, this.#counter);
     if (signal) throwIfAborted.call(signal);
+    if (protocol === 'ai_sdk') {
+      if (counter || hook) throw new InputError('bad_option', 'AI SDK prompts do not support count or receipt hooks');
+      const options = this.#wrapperSettings(rest);
+      const source = wire(body);
+      let projection;
+      try { projection = gatewayProjection({ prompt: JSON.parse(source) }); }
+      catch { throw new InputError('bad_input', 'expected a Gateway V4 prompt ending in paired text tool results'); }
+      const input = JSON.stringify({ protocol: 'anthropic_messages', request: projection.request, options });
+      const plan = this.#protectedWire(input, protect, true, false, signal);
+      const { patches, reason, receipt } = reply<{
+        patches: { path: string; text: string }[]; reason: string | null; receipt: JsonObject;
+      }>(this.#client.prepareWrapperJson(plan));
+      const { prompt } = projection.patch(patches) as { prompt: B };
+      const original = (protect || this.#protect) && !unchangedSinceHook(body, source) ? undefined : body;
+      // The native receipt accounts for the wrapper skeleton, not the caller's whole prompt.
+      return decision({ output: reuse(original, prompt) as B, kind: 'ai_sdk', mode: receipt.mode as Mode,
+        fidelity: 'lossless', changed: patches.length > 0, reason, receipt, tokens_before: null,
+        tokens_after: null, saved: null, would_save: null, exact: false, budget_status: null });
+    }
     let request: string;
     let opaque: OpaquePartPath[] | undefined;
     try { request = wire(body); }
@@ -577,13 +603,8 @@ export class Tokenfold {
       opaque_tool_slots: opaque && opaque.length > 1 ? opaque : undefined });
     const plan = opaque ? input : this.#protectedWire(input, protect, false, !!counter, signal);
     const fields = await this.#prepare('prepareRequestJson', plan, hook, opaque ? null : counter, signal);
-    let original = body;
-    if (!opaque && (protect || this.#protect)) {
-      // Hooks may mutate caller-owned objects, including installing accessors or proxies.
-      let current: string | undefined;
-      try { current = wire(body); } catch { /* Only reuse verified input. */ }
-      if (current !== request) original = JSON.parse(request);
-    }
+    const original = !opaque && (protect || this.#protect) && !unchangedSinceHook(body, request)
+      ? JSON.parse(request) : body;
     const output = !opaque && fields.changed ? reuse(original, JSON.parse(fields.output)) as B : original;
     return decision({ ...fields, output });
   }
@@ -610,6 +631,17 @@ export class Tokenfold {
     return decision(await this.#prepare('prepareRequestJson', plan, hook, counter, signal));
   }
 
+  #wrapperSettings(settings: Record<string, unknown>) {
+    if (Object.keys(settings).some(key => !['mode', 'policy', 'disable', 'compressors'].includes(key)) ||
+        (settings.policy !== undefined && Object.keys(optionObject(settings.policy)).some(key =>
+          !['deadlineMs', 'frozenPrefixMessages', 'minUnitTokens', 'excludeTools', 'protectReads'].includes(key)))) {
+      throw new InputError('bad_option', 'unsupported provider wrapper option');
+    }
+    const nativeSettings = { ...nativeOptions(settings), fidelity: 'lossless', representation: 'json', allow_unrecoverable: false };
+    reply(this.#client.validateWrapperOptionsJson(JSON.stringify({ options: nativeSettings })));
+    return nativeSettings;
+  }
+
   /** Prepare eligible OpenAI, Anthropic, or Vercel AI Gateway V4 tool results before the original provider call. */
   wrap<T extends object>(client: T, options: WrapOptions = {}): T {
     if (this.#counter || this.#onReceipt) {
@@ -617,14 +649,11 @@ export class Tokenfold {
     }
     const [rest, protect] = splitProtection(options);
     const { protocol, ...settings } = optionObject(rest, HANDOFF_OPTIONS_LIMIT);
-    if ((protocol !== undefined && protocol !== 'openai_chat' && protocol !== 'openai_responses' && protocol !== 'anthropic_messages' && protocol !== 'ai_sdk') ||
-        Object.keys(settings).some(key => !['mode', 'policy', 'disable', 'compressors'].includes(key)) ||
-        (settings.policy !== undefined && Object.keys(optionObject(settings.policy)).some(key =>
-          !['deadlineMs', 'frozenPrefixMessages', 'minUnitTokens', 'excludeTools', 'protectReads'].includes(key)))) {
+    if (protocol !== undefined && protocol !== 'openai_chat' && protocol !== 'openai_responses' && protocol !== 'anthropic_messages' &&
+        protocol !== 'ai_sdk') {
       throw new InputError('bad_option', 'unsupported provider wrapper option');
     }
-    const nativeSettings = { ...nativeOptions(settings), fidelity: 'lossless', representation: 'json', allow_unrecoverable: false };
-    reply(this.#client.validateWrapperOptionsJson(JSON.stringify({ options: nativeSettings })));
+    const nativeSettings = this.#wrapperSettings(settings);
     let wrapped: T | undefined;
     try {
       wrapped = providerWrapper(client, (route, request) => {
@@ -808,7 +837,7 @@ function root(): Tokenfold { return defaultClient ??= new Tokenfold(); }
 export async function prepare(value: JsonValue, options?: PrepareOptions): Promise<Decision<string>> {
   return root().prepare(value, options);
 }
-export async function prepareRequest<B extends object>(body: B, options: RequestOptions): Promise<Decision<B>> {
+export async function prepareRequest<B extends object>(body: B, options: ProviderOptions<B>): Promise<Decision<B>> {
   return root().prepareRequest(body, options);
 }
 export async function prepareRequestJson(request: string, options: RawRequestOptions): Promise<Decision<string>> {

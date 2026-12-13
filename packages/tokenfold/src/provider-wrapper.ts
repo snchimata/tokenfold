@@ -141,7 +141,7 @@ function project(body: object, protocol: NativeWrapperProtocol) {
   return { request, text };
 }
 
-function gatewayProjection(body: object) {
+export function gatewayProjection(body: object) {
   const shape = (value: unknown, ...keys: string[]) => {
     if (!plain(value) || Reflect.ownKeys(value).some(key => typeof key !== 'string' || !keys.includes(key)) ||
         field(value, 'providerOptions') !== undefined) throw Error();
@@ -242,7 +242,17 @@ function gatewayProjection(body: object) {
     { role: 'assistant', content: toolCalls }, { role: 'user', content: response },
   ] });
   if (Buffer.byteLength(request) > INLINE_BYTES) throw Error();
-  return { request, paths, text };
+  checkCopyWidths(body, text.keys());
+  return {
+    request,
+    patch(patches: readonly Patch[]) {
+      return apply(body, patches.map(({ path, text }) => {
+        const target = paths.get(path);
+        if (!target) throw Error();
+        return { path: target, text };
+      }), text);
+    },
+  };
 }
 
 function checkCopyWidths(body: object, paths: Iterable<string>) {
@@ -331,14 +341,8 @@ function gatewayWrapper<T extends object>(model: T, plan: Plan): T | undefined {
         try {
           const signal = field(args[0], 'abortSignal');
           if (signal === undefined || !signalAborted.call(signal)) {
-            const { request, paths, text } = gatewayProjection(args[0]);
-            checkCopyWidths(args[0], text.keys());
-            const patches = plan('anthropic_messages', request).map(({ path, text }) => {
-              const target = paths.get(path);
-              if (!target) throw Error();
-              return { path: target, text };
-            });
-            args[0] = apply(args[0], patches, text);
+            const { request, patch } = gatewayProjection(args[0]);
+            args[0] = patch(plan('anthropic_messages', request));
           }
         } catch { /* An unproven projection never replaces the caller's argument. */ }
       }

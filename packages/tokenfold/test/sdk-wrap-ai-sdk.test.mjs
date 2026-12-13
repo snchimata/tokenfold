@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { prepare, Tokenfold, wrap } from '../dist/index.js';
+import { prepare, prepareRequest, Tokenfold, wrap } from '../dist/index.js';
 
 const original = '{ "rows" : [ 1, 2, 3, 4, 5 ] }';
 const compact = '{"rows":[1,2,3,4,5]}';
@@ -118,4 +118,47 @@ test('Gateway V4 protects options, known cache and provider-owned groups, and am
   assert.throws(() => wrap(source), { code: 'unknown_client' });
   assert.throws(() => wrap(Object.assign(new GatewayV4(), { specificationVersion: 'v3' }), options), { code: 'unknown_client' });
   assert.throws(() => wrap(Object.defineProperty(new GatewayV4(), 'provider', { value: 'unknown' }), options), { code: 'unknown_client' });
+});
+
+test('manual Gateway prompt agrees with the wrapper without claiming full-prompt counts', async () => {
+  const body = request();
+  const model = new GatewayV4();
+  wrap(model, options).doGenerate(body);
+  const result = await prepareRequest(body.prompt, options);
+  assert.deepEqual(result.output, model.calls[0][0].prompt);
+  assert.equal(result.changed, true);
+  assert.equal(result.kind, 'ai_sdk');
+  assert.equal(result.mode, 'optimize');
+  assert.equal(result.receipt.sdk_accounting.counter_id, 'tokenfold:wrapper-skeleton');
+  assert.ok(Object.isFrozen(result.receipt));
+  for (const field of ['tokens_before', 'tokens_after', 'saved', 'would_save', 'budget_status']) {
+    assert.equal(result[field], null);
+  }
+  assert.equal(result.exact, false);
+  assert.equal(result.output[0], body.prompt[0]);
+  assert.equal(newest(body)[0].output.value, original);
+  for (const extra of [{ mode: 'observe' }, { mode: 'passthrough' },
+    { policy: { frozenPrefixMessages: body.prompt.length } }, { protect: () => true }]) {
+    const kept = await prepareRequest(body.prompt, { ...options, ...extra });
+    assert.equal(kept.changed, false);
+    assert.equal(kept.output, body.prompt);
+  }
+});
+
+test('manual Gateway prompts reject ambiguous inputs and plan only against pre-hook bytes', async () => {
+  const client = new Tokenfold();
+  const { prompt } = request();
+  for (const extra of [{ targetTokens: 1 }, { counter: () => 1 }, { onReceipt() {} }]) {
+    await assert.rejects(client.prepareRequest(prompt, { ...options, ...extra }), { code: 'bad_option' });
+  }
+  const changed = await client.prepareRequest(prompt, { ...options, protect() {
+    prompt[0].content = 'mutated';
+    return false;
+  } });
+  assert.equal(changed.output[0].content, 'immutable instructions');
+  assert.equal(changed.output.at(-1).content[0].output.value, compact);
+  prompt.at(-1).content[0].toolCallId = 'unknown';
+  await assert.rejects(client.prepareRequest(prompt, options), { code: 'bad_input' });
+  await client.close();
+  await assert.rejects(client.prepareRequest(request().prompt, options));
 });

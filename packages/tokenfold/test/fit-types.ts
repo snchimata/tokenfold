@@ -44,8 +44,11 @@ declare const aiGatewayV4: { specificationVersion: 'v4'; provider: string;
 const wrappedGateway = wrap(aiGatewayV4, { protocol: 'ai_sdk' });
 const gatewayGenerated: PromiseLike<{ content: string[] }> = wrappedGateway.doGenerate({ prompt: [] });
 const gatewayStreamed: PromiseLike<{ stream: ReadableStream<string> }> = wrappedGateway.doStream({ prompt: [] });
-// @ts-expect-error AI SDK prompts are accepted by the wrapper only
 prepareRequest([], { protocol: 'ai_sdk' });
+// @ts-expect-error manual AI SDK input is a prompt, not model call options
+prepareRequest({ prompt: [] }, { protocol: 'ai_sdk' });
+// @ts-expect-error no full-prompt target from a wrapper projection
+prepareRequest([], { protocol: 'ai_sdk', targetTokens: 100 });
 void [gatewayGenerated, gatewayStreamed];
 // @ts-expect-error Gemini wrappers are not exposed
 wrap(openAI, { protocol: 'gemini_generate' });

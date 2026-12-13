@@ -6,7 +6,7 @@ export {
 } from './sdk.js';
 export type {
   ClientOptions, CountInput, CounterHook, Decision, DoctorCheck, DoctorReport, FormatHint, Policy, PrepareOptions, ProtectHook, ProtectionUnit, Protocol,
-  LedgerStats, RawRequestOptions, ReceiptHook, RequestOptions, RestoreOptions, SaveOptions, SavedContext, Stats, StatsOptions, WrapOptions,
+  GatewayPromptOptions, LedgerStats, RawRequestOptions, ReceiptHook, RequestOptions, RestoreOptions, SaveOptions, SavedContext, Stats, StatsOptions, WrapOptions,
 } from './sdk.js';
 export type { AccountingScope, CountBasis, JsonObject, JsonValue, TokenCount } from './types.js';
 
