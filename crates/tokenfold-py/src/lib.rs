@@ -579,6 +579,49 @@ fn parse_measurement_event(py: Python<'_>, bytes: &[u8]) -> PyResult<Py<PyAny>> 
     json_to_py(py, &value)
 }
 
+#[pyfunction]
+fn _bm25_indices(
+    py: Python<'_>,
+    texts: Vec<String>,
+    query: String,
+    top_k: usize,
+) -> PyResult<Vec<usize>> {
+    use tokenfold_core::relevance::{Bm25Index, Chunk};
+    use tokenfold_core::transforms::redaction::contains_secret;
+
+    py.detach(move || {
+        if !(1..=texts.len()).contains(&top_k)
+            || texts.len() > 10_000
+            || query.len() > 4096
+            || !query.chars().any(char::is_alphanumeric)
+            || texts.iter().map(String::len).sum::<usize>() > 8 * 1024 * 1024
+            || contains_secret(query.as_bytes())
+            || texts.iter().any(|text| contains_secret(text.as_bytes()))
+        {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "Invalid or sensitive ranking input",
+            ));
+        }
+        let chunks: Vec<_> = texts
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| Chunk {
+                id: i.to_string(),
+                text,
+            })
+            .collect();
+        Bm25Index::build(&chunks)
+            .retrieve(&query, top_k)
+            .into_iter()
+            .map(|hit| {
+                hit.id
+                    .parse::<usize>()
+                    .map_err(|_| pyo3::exceptions::PyValueError::new_err("Invalid ranking index"))
+            })
+            .collect()
+    })
+}
+
 #[pyfunction(name = "_sdk_prepare_json")]
 fn sdk_prepare_json(py: Python<'_>, wire: String) -> PyResult<String> {
     py.detach(move || tokenfold_adapters::sdk::prepare_json(&wire))
@@ -1290,6 +1333,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(inspect, m)?)?;
     m.add_function(wrap_pyfunction!(parse_report, m)?)?;
     m.add_function(wrap_pyfunction!(parse_measurement_event, m)?)?;
+    m.add_function(wrap_pyfunction!(_bm25_indices, m)?)?;
     m.add_function(wrap_pyfunction!(sdk_prepare_json, m)?)?;
     m.add_function(wrap_pyfunction!(sdk_prepare_request_json, m)?)?;
     m.add_function(wrap_pyfunction!(sdk_begin_prepare, m)?)?;

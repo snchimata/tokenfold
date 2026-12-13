@@ -17,7 +17,7 @@ def test_installed_offline_base_operation(tmp_path):
     code = r'''
 import builtins, json, os, sys
 original = builtins.__import__
-forbidden = {"openai", "anthropic", "torch", "transformers", "tokenizers", "huggingface_hub", "tokenfold_select_runtime", "tokenfold_select", "tokenfold_select_v3"}
+forbidden = {"langchain_core", "langgraph", "langsmith", "openai", "anthropic", "torch", "transformers", "tokenizers", "huggingface_hub", "tokenfold_select_runtime", "tokenfold_select", "tokenfold_select_v3"}
 def guarded(name, *args, **kwargs):
     assert name.split(".")[0] not in forbidden, name
     return original(name, *args, **kwargs)
@@ -158,8 +158,11 @@ def test_installed_version_and_select_extra_match_release_metadata():
         version = tomllib.load(manifest)["workspace"]["package"]["version"]
     assert distribution.version == str(Version(version))
     with (root / "crates/tokenfold-py/pyproject.toml").open("rb") as manifest:
-        (select,) = tomllib.load(manifest)["project"]["optional-dependencies"]["select"]
+        extras = tomllib.load(manifest)["project"]["optional-dependencies"]
+        (select,) = extras["select"]
+        (langchain,) = extras["langchain"]
     assert [Requirement(item) for item in distribution.requires or []] == [
+        Requirement(f'{langchain}; extra == "langchain"'),
         Requirement(f'{select}; extra == "select"')
     ]
 

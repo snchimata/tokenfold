@@ -26,6 +26,7 @@ classifiers = [
 dynamic = ["version"]
 
 [project.optional-dependencies]
+langchain = ["langchain-core>=1.9.4,<2"]
 select = ["tokenfold-select-runtime>=0.6.0,<0.7.0"]
 
 [tool.maturin]

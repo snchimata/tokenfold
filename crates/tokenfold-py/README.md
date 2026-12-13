@@ -33,3 +33,28 @@ With `Tokenfold(store=True, namespace=...)`, use `save`, `load`, `keys`, and
 and namespace.
 
 See the [0.7 migration guide](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration.md).
+
+## Optional LangChain integration
+
+Install `tokenfold[langchain]` for LangChain Core 1.x (>=1.9.4).
+
+```python
+from tokenfold.integrations.langchain import TokenfoldChatModel, TokenfoldCallbackHandler
+
+metadata = {}
+wrapped = TokenfoldChatModel(llm, on_receipt=TokenfoldCallbackHandler(metadata))
+```
+
+The wrapper prepares successful JSON tool messages before invocation or streaming.
+Only whitespace changes with positive token savings are adopted. Detected secret redactions raise ValueError instead of forwarding the original. The handler
+writes numeric totals to local metadata; it does not enable LangSmith tracing.
+Alternatively, use `prepare_tools(tools)` on stock tools, or `tokenfold_node`
+with LangGraph MessagesState to replace only messages with IDs.
+`TokenfoldChatMessageHistory(inner)` prepares read views at 1024 tokens and
+keeps the latest human-led turn unchanged. Writes retain the original messages.
+
+`TokenfoldDocumentCompressor()` keeps all documents. Setting `top_k` explicitly
+opts into lossy local BM25 ranking. Use `compress_documents_with_receipt(docs, query)`
+for the documents and zero-based kept/dropped positions. Ranking rejects sensitive
+inputs and limits the query to 4096 bytes and the corpus to 10,000 documents
+and 8 MiB of text.
