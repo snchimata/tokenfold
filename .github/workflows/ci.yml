@@ -85,6 +85,8 @@ jobs:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: python3 -B tests/spikes/test_launchd_fixture.py -v
       - run: cargo test --workspace --locked
+      - name: Verify opaque WebSocket frames and sanitized connection events
+        run: python3 -I -Werror scripts/qualify-websocket.py --proxy target/debug/tokenfold-proxy
       - name: Compare stdio and authenticated loopback MCP
         run: python3 scripts/test_mcp_transports.py target/debug/tokenfold target/debug/tokenfold-proxy
       - name: Check Grafana selectors against the local proxy
@@ -164,6 +166,8 @@ jobs:
         run: |
           git rev-parse HEAD 'HEAD^{tree}'
           python -I scripts/qualify-transport.py
+      - name: Verify native WebSocket relay
+        run: python -I -Werror scripts/qualify-websocket.py --proxy target/debug/tokenfold-proxy${{ runner.os == 'Windows' && '.exe' || '' }}
 
   windows-release-transport:
     if: >-
@@ -203,6 +207,9 @@ jobs:
           Write-Host "Proxy SHA256 $digest; harness SHA256 $((Get-FileHash $harness).Hash)"
           python -I scripts/qualify-transport.py --release "$harness" "$proxy"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -I -Werror scripts/qualify-websocket.py --proxy "$proxy"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ((Get-FileHash $proxy).Hash -ne $digest) { throw 'Distribution proxy changed during qualification' }
 
   transform-latency:
     name: transform-latency

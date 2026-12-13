@@ -167,10 +167,14 @@ test("launchd evidence is confined to an opt-in, read-only same-repository Mac j
 
 test("native qualification requires exact transport and SDK passes even when a selector is missing", () => {
   const raw = job("raw-transport-qualification");
-  assert.match(raw, /python -I scripts\/qualify-transport\.py\s*$/);
+  assert.match(raw, /python -I scripts\/qualify-transport\.py\s+- name: Verify native WebSocket relay/);
+  assert.ok(raw.includes("python -I -Werror scripts/qualify-websocket.py --proxy target/debug/tokenfold-proxy${{ runner.os == 'Windows' && '.exe' || '' }}"));
+  assert.match(job("test"), /cargo test --workspace --locked[\s\S]*python3 -I -Werror scripts\/qualify-websocket\.py --proxy target\/debug\/tokenfold-proxy/);
   const script = new URL("./qualify-transport.py", import.meta.url);
   const source = readFileSync(script, "utf8");
   for (const name of [
+    "ordinary_websocket_offer_gets_the_complete_http_fallback_response",
+    "websocket_relay_requires_verified_tls_and_preserves_early_bytes",
     "retrieval_errors_deliver_full_bodies_on_raw_connection_close",
     "retrieval_refusal_delivers_the_full_body_after_client_half_close",
     "a_refused_request_with_a_body_returns_the_refusal_instead_of_resetting",
@@ -203,6 +207,7 @@ test("Windows distribution transport checks the shipping binary and rejects empt
   assert.doesNotMatch(release, /continue-on-error:|contents: write|secrets\./);
   assert.match(release, /--no-run[\s\S]+cargo build --release --locked --target \$target -p tokenfold-cli -p tokenfold-proxy[\s\S]+python -I scripts\/qualify-transport\.py --release "\$harness" "\$proxy"/);
   assert.match(release, /--release "\$harness" "\$proxy"\s+if \(\$LASTEXITCODE\) \{ exit \$LASTEXITCODE \}/);
+  assert.match(release, /python -I -Werror scripts\/qualify-websocket\.py --proxy "\$proxy"\s+if \(\$LASTEXITCODE\) \{ exit \$LASTEXITCODE \}\s+if \(\(Get-FileHash \$proxy\).Hash -ne \$digest\) \{ throw/);
   const runner = readFileSync(new URL("./qualify-transport.py", import.meta.url), "utf8");
   assert.match(runner, /for name in PROXY:[\s\S]*passed &= check\(\[harness\], \[name\]\)[\s\S]*proxy\.read_bytes\(\)\).digest\(\) != digest/);
 });
