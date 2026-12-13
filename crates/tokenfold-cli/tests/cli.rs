@@ -1821,6 +1821,18 @@ fn main() {
         "extension stderr"
     );
 
+    // Optional builtins must not hand sensitive input to a PATH extension when absent.
+    for (name, enabled) in [
+        ("prepare-images", cfg!(feature = "image-resize")),
+        ("sheet-csv", cfg!(feature = "docs")),
+        ("inspect-documents", cfg!(feature = "docs")),
+    ] {
+        std::fs::copy(&binary, first.join(executable(name))).unwrap();
+        let output = command().args([name, "--help"]).output().unwrap();
+        assert_eq!(output.status.success(), enabled, "{name}");
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("extension stderr"));
+    }
+
     let builtin = command().args(["detect", "--help"]).output().unwrap();
     assert!(builtin.status.success());
     assert!(String::from_utf8_lossy(&builtin.stdout).contains("Print the detected content kind"));

@@ -14,10 +14,13 @@ name = "tokenfold"
 path = "src/main.rs"
 
 [features]
+docs = ["dep:roxmltree", "dep:zip"]
 image-resize = ["dep:base64", "dep:tokenfold-image", "tokenfold-image/image-resize"]
 html = ["tokenfold-adapters/html"]
 
 [dependencies]
+roxmltree = { version = "0.21.3", optional = true }
+zip = { version = "9.9", optional = true, default-features = false, features = ["deflate-flate2-zlib-rs"] }
 base64 = { version = "0.22.1", optional = true }
 tokenfold-image = { version = "0.6.2", path = "../tokenfold-image", optional = true }
 tokenfold-adapters = { version = "0.6.2", path = "../tokenfold-adapters", features = ["mcp"] }

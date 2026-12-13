@@ -1,5 +1,5 @@
 use super::{GlobalFlags, RetrievalStore, RetrievalStrategy, TokenFoldError, config};
-use std::io::{Read, Write};
+use std::io::Write;
 use tokenfold_core::retrieval_store::{DEFAULT_TTL_SECONDS, hex_sha256};
 use tokenfold_core::safety::{json_matches_minified_checked, parse_unambiguous_json};
 use tokenfold_core::transforms::redaction::contains_secret;
@@ -29,21 +29,7 @@ pub(super) fn run(args: Args, global: &GlobalFlags) -> Result<i32, TokenFoldErro
     if args.provider == "openai" && args.max_edge.is_some() {
         return Err(refuse("OpenAI uses detail=low, not --max-edge"));
     }
-    const LIMIT: usize = 16 * 1024 * 1024;
-    let mut raw = Vec::new();
-    std::io::stdin()
-        .lock()
-        .take(LIMIT as u64 + 1)
-        .read_to_end(&mut raw)?;
-    if raw.len() > LIMIT
-        || raw
-            .iter()
-            .filter(|&&b| matches!(b, b'[' | b'{' | b','))
-            .count()
-            > 65536
-    {
-        return Err(refuse("image request exceeds size or complexity limits"));
-    }
+    let raw = super::read_provider_stdin()?;
     let mut request =
         parse_unambiguous_json(&raw).map_err(|_| refuse("expected unambiguous provider JSON"))?;
     // Don't let a numeric round trip or normalized escapes change unrelated fields.

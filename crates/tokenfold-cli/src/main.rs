@@ -5,6 +5,8 @@ mod config;
 mod diff;
 mod doctor_route;
 mod doctor_store;
+#[cfg(feature = "docs")]
+mod documents;
 mod format;
 mod hook;
 #[cfg(feature = "image-resize")]
@@ -26,6 +28,8 @@ mod stats_cmd;
 mod telemetry;
 mod tools;
 mod update;
+#[cfg(feature = "docs")]
+mod xlsx;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -129,6 +133,16 @@ struct InstallOptions {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Project one visible XLSX worksheet to CSV on stdout (requires --experimental).
+    #[cfg(feature = "docs")]
+    SheetCsv {
+        #[arg(long)]
+        sheet: String,
+        workbook: PathBuf,
+    },
+    /// Report document counts and optional page-based estimates without forwarding input.
+    #[cfg(feature = "docs")]
+    InspectDocuments(documents::Args),
     /// Experimentally prepare user images from a provider JSON request on stdin.
     #[cfg(feature = "image-resize")]
     PrepareImages(images::Args),
@@ -604,6 +618,10 @@ fn main() {
     }
     let global = GlobalFlags::from_cli(&cli);
     let result = match cli.cmd {
+        #[cfg(feature = "docs")]
+        Command::InspectDocuments(args) => documents::run(args),
+        #[cfg(feature = "docs")]
+        Command::SheetCsv { sheet, workbook } => sheet_csv(global.experimental, &workbook, &sheet),
         #[cfg(feature = "image-resize")]
         Command::PrepareImages(args) => images::run(args, &global),
         Command::Update(options) => update::run(options, global.json),
@@ -869,6 +887,16 @@ fn main() {
         Command::External(argv) if argv.first().is_some_and(|s| s == "prepare-images") => Err(
             TokenFoldError::ConfigError("prepare-images requires a build with image-resize".into()),
         ),
+        #[cfg(not(feature = "docs"))]
+        Command::External(argv)
+            if argv
+                .first()
+                .is_some_and(|s| s == "sheet-csv" || s == "inspect-documents") =>
+        {
+            Err(TokenFoldError::ConfigError(
+                "document commands require a build with the docs feature".into(),
+            ))
+        }
         Command::External(argv) => Ok(run_extension(&argv)),
     };
     match result {
@@ -878,6 +906,65 @@ fn main() {
             std::process::exit(err.exit_code());
         }
     }
+}
+
+#[cfg(any(feature = "docs", feature = "image-resize"))]
+fn read_provider_stdin() -> Result<Vec<u8>, TokenFoldError> {
+    use std::io::Read;
+    const LIMIT: usize = 16 * 1024 * 1024;
+    let mut raw = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(LIMIT as u64 + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() > LIMIT
+        || raw
+            .iter()
+            .filter(|&&b| matches!(b, b'[' | b'{' | b','))
+            .count()
+            > 65536
+    {
+        return Err(TokenFoldError::InvalidInput(
+            "provider request exceeds size or complexity limits".into(),
+        ));
+    }
+    Ok(raw)
+}
+
+#[cfg(feature = "docs")]
+fn sheet_csv(experimental: bool, path: &Path, sheet: &str) -> Result<i32, TokenFoldError> {
+    use std::io::{Read, Write};
+
+    if !experimental {
+        return Err(TokenFoldError::ConfigError(
+            "sheet-csv requires --experimental".into(),
+        ));
+    }
+    const MAX_BYTES: u64 = 16 * 1024 * 1024;
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() > MAX_BYTES || sheet.is_empty() {
+        return Err(TokenFoldError::InvalidInput(
+            "expected a named sheet in a regular XLSX file up to 16 MiB".into(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(TokenFoldError::InvalidInput(
+            "workbook exceeds 16 MiB".into(),
+        ));
+    }
+    let csv = xlsx::to_csv(&bytes, sheet)
+        .map_err(|reason| TokenFoldError::InvalidInput(reason.into()))?;
+    if tokenfold_core::transforms::redaction::contains_secret(csv.as_bytes()) {
+        return Err(TokenFoldError::SafetyViolation(
+            "refusing to export sensitive worksheet values".into(),
+        ));
+    }
+    std::io::stdout().lock().write_all(csv.as_bytes())?;
+    Ok(0)
 }
 
 fn run_extension(argv: &[OsString]) -> i32 {
