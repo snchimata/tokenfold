@@ -305,6 +305,47 @@ fn launch_claude_previews_managed_args_without_echoing_child_args_or_secrets() {
 }
 
 #[test]
+fn launch_project_settings_previews_only_the_claude_file_without_writing() {
+    let root = unique_temp_dir("project_preview");
+    std::fs::create_dir(&root).unwrap();
+    let preview = |agent: &str, extra: &[&str]| {
+        Command::new(bin())
+            .current_dir(&root)
+            .args(["launch", agent, "--project-settings", "--dry-run"])
+            .args(extra)
+            .env("TOKENFOLD_DATA_DIR", root.join("data"))
+            .env_remove("TOKENFOLD_PORT")
+            .env_remove("CLAUDE_CODE_SIMPLE")
+            .env_remove("ANTHROPIC_BASE_URL")
+            .output()
+            .unwrap()
+    };
+    let output = preview("claude", &[]);
+    assert!(output.status.success(), "{output:?}");
+    let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(plan["routing"], "file");
+    assert_eq!(
+        plan["files"],
+        serde_json::json!([".claude/settings.local.json"])
+    );
+    assert!(plan["env"].get("ANTHROPIC_BASE_URL").is_none());
+    assert!(!preview("codex", &[]).status.success());
+    for flag in [
+        "--settings=private",
+        "--setting-sources",
+        "--bare",
+        "--worktree",
+        "-w",
+        "--remote",
+        "--cwd",
+    ] {
+        let denied = preview("claude", &["--", flag]);
+        assert!(!denied.status.success(), "{flag}: {denied:?}");
+    }
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
 fn launch_codex_previews_the_builtin_provider_and_refuses_websocket_requirements() {
     let root = unique_temp_dir("launch_codex");
     let run = |args: &[&str], port: &str| {
@@ -667,14 +708,18 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
     std::fs::copy(&agent, &proxy).unwrap();
     let ended = root.join("proxy-exited");
 
-    let run_quiet = |version: &str,
-                     port: u16,
-                     stateless: bool,
-                     config: Option<&std::path::Path>,
-                     quiet: bool,
-                     debug: bool| {
+    let prepare = |version: &str,
+                   port: u16,
+                   stateless: bool,
+                   config: Option<&std::path::Path>,
+                   quiet: bool,
+                   debug: bool,
+                   project: bool| {
         let mut command = Command::new(&launcher);
         command.args(["launch", "claude"]);
+        if project {
+            command.arg("--project-settings");
+        }
         if debug {
             command
                 .arg("--wire-debug")
@@ -748,10 +793,16 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
                 tokenfold_core::retrieval_store::hex_sha256(b"https://api.anthropic.com"),
             )
             .env_remove("ENABLE_TOOL_SEARCH")
-            .current_dir(&scratch)
-            .output()
-            .unwrap()
+            .env_remove("TOKENFOLD_TEST_PROJECT")
+            .current_dir(&scratch);
+        command
     };
+    let run_quiet =
+        |version: &str, port, stateless, config: Option<&std::path::Path>, quiet, debug| {
+            prepare(version, port, stateless, config, quiet, debug, false)
+                .output()
+                .unwrap()
+        };
     for quiet in [false, true] {
         let success = run_quiet(env!("CARGO_PKG_VERSION"), 0, true, None, quiet, false);
         assert_eq!(
@@ -780,6 +831,28 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
     launch_reuse_checks(&scratch, &ended, run, || {
         run_quiet(env!("CARGO_PKG_VERSION"), 0, false, None, false, true)
     });
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    launch_project_checks(&project, || {
+        let mut command = prepare(
+            env!("CARGO_PKG_VERSION"),
+            0,
+            false,
+            None,
+            false,
+            false,
+            true,
+        );
+        command
+            .current_dir(&project)
+            .env("TOKENFOLD_DATA_DIR", project.join("data"))
+            .env("TOKENFOLD_TEST_PROXY_EXITED", project.join("closed"))
+            .env_remove("CLAUDE_CODE_SIMPLE")
+            .env("ANTHROPIC_BASE_URL", "https://inherited.invalid")
+            .env("TOKENFOLD_TEST_PROJECT", "1");
+        command
+    });
+    std::fs::remove_dir_all(project).unwrap();
     std::fs::remove_file(proxy).unwrap();
     std::fs::remove_file(agent).unwrap();
     std::fs::remove_file(launcher).unwrap();
@@ -788,6 +861,60 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
     }
     std::fs::remove_dir(scratch).unwrap();
     std::fs::remove_dir(root).unwrap();
+}
+
+fn launch_project_checks(project: &std::path::Path, prepare: impl Fn() -> Command) {
+    use std::fs;
+    use std::io::{BufRead, BufReader};
+
+    let path = project.join(".claude/settings.local.json");
+    let run = || {
+        let output = prepare().output().unwrap();
+        assert_eq!(output.status.code(), Some(47), "{output:?}");
+        let installed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let url = installed["env"]["ANTHROPIC_BASE_URL"].as_str().unwrap();
+        assert!(url.starts_with("http://127.0.0.1:"));
+        assert!(!url.ends_with(":0"));
+        installed
+    };
+    run();
+    assert!(!path.exists());
+
+    let original = b"{\r\n  \"env\": {\"KEEP\": \"yes\"}, \"other\": true\r\n}\r\n";
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, original).unwrap();
+    let mut launcher = prepare()
+        .env("TOKENFOLD_TEST_PROJECT", "wait")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    BufReader::new(launcher.stdout.as_mut().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    assert_eq!(ready.trim(), "ready");
+    let during = fs::read(&path).unwrap();
+    let active: serde_json::Value = serde_json::from_slice(&during).unwrap();
+    let url = active["env"]["ANTHROPIC_BASE_URL"].as_str().unwrap();
+    assert!(url.starts_with("http://127.0.0.1:"));
+    std::net::TcpStream::connect(url.strip_prefix("http://").unwrap()).unwrap();
+    launcher.kill().unwrap();
+    launcher.wait_with_output().unwrap();
+    assert_eq!(fs::read(&path).unwrap(), during);
+    let recovered = run();
+    assert_eq!(recovered["env"]["KEEP"], "yes");
+    assert_eq!(recovered["other"], true);
+    assert_eq!(fs::read(&path).unwrap(), original);
+
+    let foreign = br#"{"env":{"ANTHROPIC_BASE_URL":"https://foreign.invalid"}}"#;
+    fs::write(&path, foreign).unwrap();
+    let denied = prepare().output().unwrap();
+    assert!(
+        !denied.status.success() && denied.stdout.is_empty(),
+        "{denied:?}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), foreign);
 }
 
 fn launch_reuse_checks(

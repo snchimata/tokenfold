@@ -352,6 +352,8 @@ jobs:
             python3 -B tests/spikes/claude_stream_loopback.py \
               --claude "$PWD/claude" --tokenfold "$PWD/tokenfold/tokenfold" --seconds 1 --mcp
             python3 -B tests/spikes/claude_stream_loopback.py \
+              --claude "$PWD/claude" --tokenfold "$PWD/tokenfold/tokenfold" --seconds 1 --project-settings
+            python3 -B tests/spikes/claude_stream_loopback.py \
               --claude "$PWD/claude" --tokenfold "$PWD/tokenfold/tokenfold" --seconds 602
           } </dev/null
           PROBES

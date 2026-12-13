@@ -92,6 +92,47 @@ impl<'a> Config<'a> {
     }
 }
 
+pub(super) fn insert_route(source: &[u8], base: &str) -> Result<Vec<u8>, TokenFoldError> {
+    let (normalized, trailing) = normalize(source)?;
+    let document = parse_unambiguous_json(&normalized)
+        .map_err(|_| config_error("invalid or ambiguous Claude settings JSON/JSONC"))?;
+    if !document.is_object() {
+        return Err(config_error("Claude settings must be a JSON object"));
+    }
+    let root = space(&normalized, 0);
+    let mut edit = Vec::new();
+    let container = match member(&normalized, &trailing, root, "env")? {
+        Some(entry) => {
+            let env = document["env"]
+                .as_object()
+                .ok_or_else(|| config_error("Claude settings env must be an object"))?;
+            if env
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case("ANTHROPIC_BASE_URL"))
+            {
+                return Err(config_error(
+                    "Claude settings already define ANTHROPIC_BASE_URL",
+                ));
+            }
+            if env.values().any(|value| !value.is_string()) {
+                return Err(config_error("Claude settings env values must be strings"));
+            }
+            entry.value.start
+        }
+        None => {
+            edit.extend_from_slice(br#""env":{"#);
+            root
+        }
+    };
+    edit.extend_from_slice(br#""ANTHROPIC_BASE_URL":"#);
+    serde_json::to_writer(&mut edit, base)
+        .map_err(|_| config_error("could not encode the Claude project route"))?;
+    if container == root {
+        edit.push(b'}');
+    }
+    prepend(source, &normalized, container, b'}', edit)
+}
+
 pub(super) fn insert_hook(source: &[u8], command: &str) -> Result<Vec<u8>, TokenFoldError> {
     let (normalized, trailing) = normalize(source)?;
     let document = parse_unambiguous_json(&normalized)
@@ -138,15 +179,25 @@ pub(super) fn insert_hook(source: &[u8], command: &str) -> Result<Vec<u8>, Token
     serde_json::to_writer(&mut edit, &group)
         .map_err(|_| config_error("could not encode the Claude output hook"))?;
     edit.extend_from_slice(suffix);
+    prepend(source, &normalized, container, end, edit)
+}
+
+fn prepend(
+    source: &[u8],
+    normalized: &[u8],
+    container: usize,
+    end: u8,
+    mut edit: Vec<u8>,
+) -> Result<Vec<u8>, TokenFoldError> {
     let start = container + 1;
-    if normalized[space(&normalized, start)] != end {
+    if normalized[space(normalized, start)] != end {
         edit.push(b',');
     }
     let mut installed = source.to_vec();
     installed.splice(start..start, edit);
     let (normalized, _) = normalize(&installed)?;
     parse_unambiguous_json(&normalized)
-        .map_err(|_| config_error("could not verify installed Claude hook settings"))?;
+        .map_err(|_| config_error("could not verify installed Claude settings"))?;
     Ok(installed)
 }
 
@@ -284,4 +335,57 @@ fn normalize(input: &[u8]) -> Result<(Vec<u8>, Vec<usize>), TokenFoldError> {
         at += 1;
     }
     Ok((json, trailing))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = "http://127.0.0.1:9876";
+
+    #[test]
+    fn route_only_inserts_the_missing_member_in_jsonc() {
+        for (before, after) in [
+            (
+                "{}",
+                r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9876"}}"#,
+            ),
+            (
+                r#"{"env":{/*empty*/}}"#,
+                r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9876"/*empty*/}}"#,
+            ),
+            (
+                r#"{"hooks":{},}"#,
+                r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9876"},"hooks":{},}"#,
+            ),
+            (
+                r#"{"\u0065nv":{/*keep*/"X":"1",},}"#,
+                r#"{"\u0065nv":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9876",/*keep*/"X":"1",},}"#,
+            ),
+        ] {
+            let original = format!("\u{feff}// settings\r\n{before}\r\n");
+            let installed = insert_route(original.as_bytes(), BASE).unwrap();
+            assert_eq!(
+                installed,
+                format!("\u{feff}// settings\r\n{after}\r\n").as_bytes()
+            );
+            assert!(insert_route(&installed, BASE).is_err());
+        }
+    }
+
+    #[test]
+    fn route_refuses_ambiguous_or_conflicting_settings() {
+        for source in [
+            "[]",
+            r#"{"env":null}"#,
+            r#"{"env":[]}"#,
+            r#"{"env":{"X":{}}}"#,
+            r#"{"env":{},"\u0065nv":{}}"#,
+            r#"{"env":{"X":"1","X":"2"}}"#,
+            r#"{"env":{"anthropic_base_url":"elsewhere"}}"#,
+            r#"{"env":{"\u0041NTHROPIC_BASE_URL":"elsewhere"}}"#,
+        ] {
+            assert!(insert_route(source.as_bytes(), BASE).is_err(), "{source}");
+        }
+    }
 }

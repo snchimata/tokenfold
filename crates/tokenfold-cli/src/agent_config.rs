@@ -1,5 +1,8 @@
 mod codex;
 mod jsonc;
+mod project;
+
+pub(crate) use project::ProjectRoute;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -307,6 +310,7 @@ pub(super) fn install(
     if integration.whole_file() && !dry_run {
         check_settings_paths(path, &state.stage)?;
     }
+    project::check_hook(integration, &state)?;
     let current = read(path)?;
     let journal = state.read_manifest()?;
     let candidate = if integration.whole_file() {
@@ -358,6 +362,26 @@ pub(super) fn install(
         }
         return Ok(false);
     };
+    install_locked(
+        path,
+        integration,
+        &state,
+        dry_run,
+        current,
+        journal,
+        installed,
+    )
+}
+
+fn install_locked(
+    path: &Path,
+    integration: Integration,
+    state: &State,
+    dry_run: bool,
+    current: Option<Vec<u8>>,
+    journal: Option<Manifest>,
+    installed: Vec<u8>,
+) -> Result<bool, TokenFoldError> {
     let installed_hash = hex_sha256(&installed);
     let staged = regular(&state.stage)?;
     let new_manifest = match journal {
@@ -452,6 +476,15 @@ pub(super) fn uninstall(path: &Path, integration: Integration) -> Result<bool, T
         check_settings_paths(path, &state.stage)?;
     }
     let _lock = state.lock()?;
+    project::check_hook(integration, &state)?;
+    uninstall_locked(path, integration, &state)
+}
+
+fn uninstall_locked(
+    path: &Path,
+    integration: Integration,
+    state: &State,
+) -> Result<bool, TokenFoldError> {
     if integration.whole_file() {
         check_settings_paths(path, &state.stage)?;
     }

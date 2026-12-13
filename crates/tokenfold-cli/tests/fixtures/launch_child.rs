@@ -43,6 +43,17 @@ fn main() {
         io::stdout().flush().unwrap();
         let _ = io::stdin().read(&mut [0]);
         std::fs::write(state, b"closed").unwrap();
+    } else if let Ok(mode) = env::var("TOKENFOLD_TEST_PROJECT") {
+        assert!(env::var_os("ANTHROPIC_BASE_URL").is_none());
+        let settings = std::fs::read(".claude/settings.local.json").unwrap();
+        if mode == "wait" {
+            println!("ready");
+            io::stdout().flush().unwrap();
+            let _ = io::stdin().read(&mut [0]);
+        } else {
+            io::stdout().write_all(&settings).unwrap();
+        }
+        std::process::exit(47);
     } else {
         let base = env::var("ANTHROPIC_BASE_URL").unwrap();
         let addr: SocketAddr = base.strip_prefix("http://").unwrap().parse().unwrap();

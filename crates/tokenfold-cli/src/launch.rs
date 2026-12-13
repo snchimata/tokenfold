@@ -40,6 +40,7 @@ enum Agent {
 enum Routing {
     Env,
     Argv,
+    File,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -94,6 +95,9 @@ pub(crate) struct LaunchArgs {
     /// Save bounded redacted wire snapshots to an existing owner-only directory (Claude only).
     #[arg(long, value_name = "DIR", conflicts_with_all = ["list", "print_setup", "stateless", "service_profile"])]
     wire_debug: Option<PathBuf>,
+    /// Temporarily route Claude through .claude/settings.local.json instead of the child environment.
+    #[arg(long, conflicts_with_all = ["list", "print_setup"])]
+    project_settings: bool,
     /// Request Claude Code's 1M context model variant (Sonnet by default).
     #[arg(long = "1m")]
     one_million: bool,
@@ -125,7 +129,7 @@ struct Preview<'a> {
     target: Target<'a>,
     env: BTreeMap<&'static str, String>,
     argv: Vec<String>,
-    files: [&'static str; 0],
+    files: &'static [&'static str],
     forwarded_arg_count: usize,
     stateless: bool,
     client_usage: &'static str,
@@ -179,7 +183,38 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
         println!("{}", super::json_pretty(&TARGETS)?);
         return Ok(0);
     };
-    let target = *TARGETS.iter().find(|target| target.agent == agent).unwrap();
+    let mut target = *TARGETS.iter().find(|target| target.agent == agent).unwrap();
+    if args.project_settings {
+        if agent != Agent::Claude {
+            return Err(invalid("--project-settings requires launch claude"));
+        }
+        if env::var_os("CLAUDE_CODE_SIMPLE").is_some_and(|v| v == "1" || v == "true")
+            || args
+                .forwarded
+                .iter()
+                .take_while(|arg| *arg != "--")
+                .any(|arg| {
+                    let arg = arg.to_string_lossy();
+                    matches!(
+                        arg.split('=').next(),
+                        Some(
+                            "--settings"
+                                | "--setting-sources"
+                                | "--bare"
+                                | "--worktree"
+                                | "-w"
+                                | "--remote"
+                                | "--cwd"
+                        )
+                    )
+                })
+        {
+            return Err(invalid(
+                "--project-settings requires the current project and local settings source",
+            ));
+        }
+        target.routing = Routing::File;
+    }
     let upstream = runtime::upstream(args.upstream.as_deref().unwrap_or(target.upstream))?;
     let mut env = BTreeMap::new();
     if args.quiet_env {
@@ -211,7 +246,9 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
     let local = format!("http://127.0.0.1:{port}");
     match agent {
         Agent::Claude => {
-            env.insert("ANTHROPIC_BASE_URL", local);
+            if !args.project_settings {
+                env.insert("ANTHROPIC_BASE_URL", local);
+            }
             if let Some(search) = args.tool_search.as_deref() {
                 if !valid_tool_search(search) {
                     return Err(invalid(
@@ -294,7 +331,7 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
                 }
                 child.args(forwarded);
                 runtime::codex_http_proxy(&mut child, &local, "127.0.0.1");
-                child
+                Ok((child, None))
             });
         }
         let mut child = runtime::claude_command()?;
@@ -305,8 +342,17 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
                 child.args(mcp_args(agent, &local));
             }
             child.args(&argv).args(&args.forwarded);
-            child.env("ANTHROPIC_BASE_URL", local);
-            child
+            let route = if args.project_settings {
+                child.env_remove("ANTHROPIC_BASE_URL");
+                Some(crate::agent_config::ProjectRoute::install(
+                    &env::current_dir()?,
+                    &local,
+                )?)
+            } else {
+                child.env("ANTHROPIC_BASE_URL", local);
+                None
+            };
+            Ok((child, route))
         });
     }
     if args.mcp {
@@ -326,7 +372,11 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
             },
             env,
             argv,
-            files: [],
+            files: if args.project_settings {
+                &[".claude/settings.local.json"]
+            } else {
+                &[]
+            },
             forwarded_arg_count: args.forwarded.len(),
             service_profile: args.service_profile,
             wire_debug: wire_debug.map(|_| true),

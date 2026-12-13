@@ -278,8 +278,9 @@ key there. The launcher is not a network sandbox.
 
 Claude live launch requires the native `claude` executable on `PATH` and
 `tokenfold-proxy` beside `tokenfold` or on `PATH` when starting a new proxy.
-The launcher closes its own proxy when the agent exits, without editing Claude
-settings. It can instead reuse an independently running proxy when its locked
+By default, the launcher routes Claude through the child environment and leaves
+Claude settings alone. It closes its own proxy when the agent exits. It can
+instead reuse an independently running proxy when its locked
 run record and live `/health` agree on identity, version, preset, exact upstream,
 and client usage mode. Claude launch selects `uncompressed` in the proxy to help
 its compaction loop, without changing recorded provider billing. A reused proxy
@@ -290,6 +291,18 @@ an alternate origin; plain HTTP is accepted only for numeric loopback addresses.
 Only select an upstream you trust with your provider credentials.
 Live launch currently supports Claude's direct API mode, not its alternate
 cloud-provider backends.
+
+For a trusted project that needs file-based routing, run
+`tokenfold launch claude --project-settings --dry-run` from the project root.
+Remove `--dry-run` to temporarily add `env.ANTHROPIC_BASE_URL` in
+`.claude/settings.local.json`. This affects **all Claude sessions in that
+project** while active. Use only with local settings enabled; do not run
+other sessions or edit settings during the launch. An existing route is
+not overwritten. The launcher restores the original bytes on exit. After
+a crash, rerun with `--project-settings` using the same Tokenfold data
+directory before opening Claude again. If the file changed, Tokenfold
+refuses to overwrite it. The recovery backup can contain private settings;
+`--stateless` applies to proxy state, not this backup.
 
 <br />
 

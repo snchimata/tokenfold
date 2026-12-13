@@ -206,7 +206,12 @@ pub(super) fn run(
     port: u16,
     mode: ProxyMode<'_>,
     terminal: Option<super::terminal::TerminalState>,
-    prepare_agent: impl FnOnce(SocketAddr) -> Command,
+    prepare_agent: impl FnOnce(
+        SocketAddr,
+    ) -> Result<
+        (Command, Option<crate::agent_config::ProjectRoute>),
+        TokenFoldError,
+    >,
 ) -> Result<i32, TokenFoldError> {
     let codex = agent == super::Agent::Codex;
     let client_usage = if codex {
@@ -298,24 +303,30 @@ pub(super) fn run(
     if interrupted.load(Ordering::SeqCst) {
         return Ok(130);
     }
-    let mut command = prepare_agent(address);
+    let (mut command, route) = prepare_agent(address)?;
     if let Some(token) = mcp_token {
         command.env(super::MCP_TOKEN_ENV, token);
     }
-    let mut agent = command.spawn()?;
-    let result = supervise(
-        &mut agent,
-        owned.as_mut().map(|proxy| &mut proxy.0),
-        &interrupted,
-    );
-    let forced = !matches!(agent.try_wait(), Ok(Some(_)));
-    if forced {
-        kill_and_wait(&mut agent);
-    }
-    if let Some(terminal) = terminal
-        && (forced || result.is_err() || interrupted.load(Ordering::SeqCst))
-    {
-        terminal.restore();
+    let result = (|| {
+        let mut agent = command.spawn()?;
+        let result = supervise(
+            &mut agent,
+            owned.as_mut().map(|proxy| &mut proxy.0),
+            &interrupted,
+        );
+        let forced = !matches!(agent.try_wait(), Ok(Some(_)));
+        if forced {
+            kill_and_wait(&mut agent);
+        }
+        if let Some(terminal) = terminal
+            && (forced || result.is_err() || interrupted.load(Ordering::SeqCst))
+        {
+            terminal.restore();
+        }
+        result
+    })();
+    if let Some(route) = route {
+        route.restore()?;
     }
     result
 }

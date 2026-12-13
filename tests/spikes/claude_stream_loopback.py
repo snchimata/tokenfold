@@ -4,6 +4,7 @@ Pass absolute paths to a test-built tokenfold (with its sibling proxy) and nativ
 The synthetic provider holds a single SSE response open for 602 seconds. The proxy
 uses its default deadline and the Claude API deadline is set explicitly. Use
 --seconds 1 for a smoke only. Add --mcp to require the launcher-provided retrieval tool.
+--project-settings verifies file-only routing and byte-exact restoration.
 --service-profile requires the isolated Linux service harness with a TLS fixture.
 """
 
@@ -54,7 +55,7 @@ def run_launcher(command, root, env, timeout):
         return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
-def qualify(cli, claude, hold, mcp=False, service_profile=False):
+def qualify(cli, claude, hold, mcp=False, service_profile=False, project_settings=False):
     if service_profile:
         if {name for _, name in socket.if_nameindex()} != {"lo"}:
             raise RuntimeError("service probe requires a loopback-only network namespace")
@@ -169,13 +170,20 @@ def qualify(cli, claude, hold, mcp=False, service_profile=False):
             launch = (["launch", "claude", "--mcp", "--tool-search", "false"] if mcp
                       else ["launch", "claude", "--stateless"])
             launch.extend(["--upstream", f"http://127.0.0.1:{server.server_port}"])
+        if project_settings:
+            launch.append("--project-settings")
+            settings = root / ".claude/settings.local.json"
+            settings.parent.mkdir()
+            original = b'{ "env": { "KEEP": "yes" } }\r\n'
+            settings.write_bytes(original)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             try:
                 proc = run_launcher([
                     str(root / cli.name), *launch, "--", "-p", "--output-format", "json",
-                    "--model", "claude-sonnet-4-6", "--setting-sources", "", "--strict-mcp-config",
+                    "--model", "claude-sonnet-4-6",
+                    *([] if project_settings else ["--setting-sources", ""]), "--strict-mcp-config",
                     "--no-session-persistence", "--tools", "", "--", "Return this simulated stream.",
                 ], root, env, timeout=hold + 88)
             except subprocess.TimeoutExpired as error:
@@ -184,6 +192,8 @@ def qualify(cli, claude, hold, mcp=False, service_profile=False):
             if proc.returncode:
                 detail = "" if mcp else f"; {proc.stderr[-800:]}"
                 raise RuntimeError(f"isolated Claude launch exited {proc.returncode}: {proof}{detail}")
+            if project_settings:
+                assert settings.read_bytes() == original, "Claude project settings were not restored"
             result = json.loads(proc.stdout)
             assert not result.get("is_error") and FINAL_TEXT in result["result"], proof
             assert len(requests) == 1 and len(elapsed) == 1 and elapsed[0] >= hold, proof
@@ -209,8 +219,9 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--service-profile", action="store_true", help="Join the isolated Claude user service")
     mode.add_argument("--mcp", action="store_true", help="Verify launch-time Tokenfold MCP registration")
+    mode.add_argument("--project-settings", action="store_true", help="Verify temporary local settings routing")
     options = parser.parse_args()
     if not 1 <= options.seconds <= 602:
         parser.error("--seconds must be in 1..602")
     qualify(options.tokenfold.resolve(strict=True), options.claude.resolve(strict=True),
-            options.seconds, options.mcp, options.service_profile)
+            options.seconds, options.mcp, options.service_profile, options.project_settings)
