@@ -4093,6 +4093,14 @@ fn health_and_startup_hide_a_secret_shaped_upstream_host() {
 
 // ---- /v1/compress ----
 
+fn golden_client() -> ureq::Agent {
+    // Cold debug tokenizers on hosted Intel Macs can take over five seconds.
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(15)))
+        .build()
+        .into()
+}
+
 #[test]
 fn compress_route_matches_the_lossless_sdk_goldens_and_receipts() {
     let fixtures: Vec<serde_json::Value> = serde_json::from_str(include_str!(
@@ -4105,10 +4113,7 @@ fn compress_route_matches_the_lossless_sdk_goldens_and_receipts() {
         &[],
         &[("TOKENFOLD_CONFIG_DIR", config.to_str().unwrap())],
     );
-    let client: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(5)))
-        .build()
-        .into();
+    let client = golden_client();
     for fixture in fixtures {
         let call = &fixture["call"];
         let label = fixture["name"].as_str().unwrap();
@@ -4157,10 +4162,7 @@ fn compress_route_explicit_provider_formats_match_sdk_unit_goldens() {
         &[],
         &[("TOKENFOLD_CONFIG_DIR", config.to_str().unwrap())],
     );
-    let client: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(5)))
-        .build()
-        .into();
+    let client = golden_client();
     for fixture in fixtures {
         let call = &fixture["call"];
         let label = fixture["name"].as_str().unwrap();

@@ -59,7 +59,8 @@ if ($ValidateOnly) {
     return
 }
 
-function Wait-Proxy([Diagnostics.Stopwatch]$Clock, [int]$Limit) {
+function Wait-Proxy([Diagnostics.Stopwatch]$Clock, [int]$Limit, [string]$Phase) {
+    $lastStatus = 'no attempt'
     while ($Clock.Elapsed.TotalSeconds -lt $Limit) {
         Start-Sleep -Milliseconds 250
         $request = [Net.HttpWebRequest]::Create("http://127.0.0.1:$port/health")
@@ -68,7 +69,14 @@ function Wait-Proxy([Diagnostics.Stopwatch]$Clock, [int]$Limit) {
         $request.Timeout = 1000
         $request.ReadWriteTimeout = 1000
         try { $response = $request.GetResponse() }
-        catch [Net.WebException] { continue }
+        catch [Net.WebException] {
+            $lastStatus = $_.Exception.Status
+            if ($null -ne $_.Exception.Response) {
+                $lastStatus = $_.Exception.Response.StatusCode
+                $_.Exception.Response.Dispose()
+            }
+            continue
+        }
         try {
             $health = [IO.StreamReader]::new($response.GetResponseStream()).ReadToEnd() | ConvertFrom-Json
         } finally { $response.Dispose() }
@@ -82,7 +90,9 @@ function Wait-Proxy([Diagnostics.Stopwatch]$Clock, [int]$Limit) {
         }
         return $process
     }
-    throw 'Timed out waiting for the scheduled proxy'
+    $snapshot = $folder.GetTask($name)
+    throw ('Scheduled proxy {0} timed out after {1} ms: task state={2}, last result=0x{3:X8}, health={4}' -f
+        $Phase, $Clock.ElapsedMilliseconds, $snapshot.State, $snapshot.LastTaskResult, $lastStatus)
 }
 
 $null = New-Item -ItemType Directory -Path $dir
@@ -95,11 +105,13 @@ try {
     $task = $folder.RegisterTaskDefinition($name, $definition, 2, $user, $null, 3)
     $registered = $task.Xml
     $null = $task.Run($null)
-    $first = Wait-Proxy ([Diagnostics.Stopwatch]::StartNew()) 30
+    $first = Wait-Proxy ([Diagnostics.Stopwatch]::StartNew()) 30 'initial start'
+    Write-Host 'Initial scheduled proxy passed identity and health checks'
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $first.Kill()
     if (!$first.WaitForExit(5000)) { throw 'Original process did not exit' }
-    $next = Wait-Proxy $clock 90
+    Write-Host ("Original process exited with code {0}; waiting for automatic recovery" -f $first.ExitCode)
+    $next = Wait-Proxy $clock 90 'automatic restart'
     $elapsed = $clock.ElapsedMilliseconds
     if ($next.Id -eq $first.Id -or $elapsed -ge 90000) { throw 'Automatic restart failed' }
 } finally {
