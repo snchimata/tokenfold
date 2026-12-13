@@ -124,6 +124,37 @@ const QUIET_ENV_EXPECTED: [(&str, &str); 6] = [
 ];
 
 #[test]
+fn launch_wire_debug_is_explicit_and_only_for_owned_stateful_proxies() {
+    let root = unique_temp_dir("launch_wire_debug");
+    let run = |args: &[&str]| {
+        Command::new(bin())
+            .args(["launch", "--wire-debug"])
+            .arg(&root)
+            .args(args)
+            .env("TOKENFOLD_PORT", "0")
+            .output()
+            .unwrap()
+    };
+    let preview = run(&["claude", "--dry-run", "--mcp"]);
+    assert!(preview.status.success(), "{preview:?}");
+    let json: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(json["wire_debug"], true);
+    assert!(!json.to_string().contains("launch_wire_debug"));
+    assert!(!root.exists());
+    for args in [
+        &["codex", "--dry-run"][..],
+        &["claude", "--dry-run", "--stateless"],
+        &["claude", "--dry-run", "--service-profile", "claude"],
+        &["--list"],
+        &["--print-setup", "cursor"],
+    ] {
+        let denied = run(args);
+        assert!(!denied.status.success(), "{args:?}");
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("--wire-debug"));
+    }
+}
+
+#[test]
 fn launch_quiet_env_previews_exact_child_values_for_both_routes() {
     let root = unique_temp_dir("launch_quiet_preview");
     for agent in ["claude", "codex"] {
@@ -640,9 +671,18 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
                      port: u16,
                      stateless: bool,
                      config: Option<&std::path::Path>,
-                     quiet: bool| {
+                     quiet: bool,
+                     debug: bool| {
         let mut command = Command::new(&launcher);
         command.args(["launch", "claude"]);
+        if debug {
+            command
+                .arg("--wire-debug")
+                .arg(&scratch)
+                .env("TOKENFOLD_TEST_DEBUG", &scratch);
+        } else {
+            command.env_remove("TOKENFOLD_TEST_DEBUG");
+        }
         if stateless {
             command.arg("--stateless");
         }
@@ -675,6 +715,7 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
             .env_remove("TOKENFOLD_LOG")
             .env_remove("TOKENFOLD_PROXY_LOG_FILE")
             .env_remove("TOKENFOLD_PROXY_RECEIPTS_DIR")
+            .env_remove("TOKENFOLD_PROXY_DEBUG_DUMP_DIR")
             .env_remove("TOKENFOLD_CONFIG")
             .env_remove("TOKENFOLD_PROXY_STATELESS")
             .env_remove("TOKENFOLD_PROXY_HTTP_PROXY")
@@ -712,7 +753,7 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
             .unwrap()
     };
     for quiet in [false, true] {
-        let success = run_quiet(env!("CARGO_PKG_VERSION"), 0, true, None, quiet);
+        let success = run_quiet(env!("CARGO_PKG_VERSION"), 0, true, None, quiet, false);
         assert_eq!(
             success.status.code(),
             Some(47),
@@ -727,7 +768,7 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
     }
 
     let run = |version: &str, port, stateless, config: Option<&std::path::Path>| {
-        run_quiet(version, port, stateless, config, false)
+        run_quiet(version, port, stateless, config, false, false)
     };
 
     let mismatch = run("wrong-version", 0, true, None);
@@ -736,7 +777,9 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
     assert!(String::from_utf8_lossy(&mismatch.stderr).contains("proxy identity"));
     assert_eq!(std::fs::read(&ended).unwrap(), b"closed");
     std::fs::remove_file(&ended).unwrap();
-    launch_reuse_checks(&scratch, &ended, run);
+    launch_reuse_checks(&scratch, &ended, run, || {
+        run_quiet(env!("CARGO_PKG_VERSION"), 0, false, None, false, true)
+    });
     std::fs::remove_file(proxy).unwrap();
     std::fs::remove_file(agent).unwrap();
     std::fs::remove_file(launcher).unwrap();
@@ -751,6 +794,7 @@ fn launch_reuse_checks(
     data: &std::path::Path,
     ended: &std::path::Path,
     run: impl Fn(&str, u16, bool, Option<&std::path::Path>) -> std::process::Output,
+    run_debug: impl Fn() -> std::process::Output,
 ) {
     use std::net::TcpStream;
     use std::sync::{
@@ -810,6 +854,10 @@ fn launch_reuse_checks(
     let net_open = TcpStream::connect(addr).is_ok();
     let unchanged = !ended.exists();
 
+    let debug = run_debug();
+    assert_eq!(debug.status.code(), Some(47), "{debug:?}");
+    assert_eq!(std::fs::read(ended).unwrap(), b"closed");
+    std::fs::remove_file(ended).unwrap();
     let fresh = run(env!("CARGO_PKG_VERSION"), 0, true, None);
     let stateless_created = ended.exists();
     if stateless_created {
@@ -847,6 +895,7 @@ fn launch_reuse_checks(
         "[proxy]\nmax_compress_bytes = 0",
         "[proxy]\nmax_compress_bytes = 524288",
         "[proxy]\nca_bundle = 'missing-reuse-ca.pem'",
+        "[proxy]\ndebug_dump_dir = 'private-wire'",
         "[proxy]\ndisable = [\"json_minify\"]",
         "[proxy]\ncompressors = []",
         "[compression]\ndisabled = [\"json_minify\"]",

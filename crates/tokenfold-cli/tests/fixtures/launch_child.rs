@@ -25,6 +25,11 @@ fn main() {
     if proxy {
         let arg = |key| args.iter().position(|arg| arg == key).unwrap() + 1;
         assert_eq!(args[arg("--client-usage")], "uncompressed");
+        if let Ok(dir) = env::var("TOKENFOLD_TEST_DEBUG") {
+            assert_eq!(args[arg("--debug-dump-dir")], dir);
+        } else {
+            assert!(!args.iter().any(|a| a == "--debug-dump-dir"));
+        }
         let listener = TcpListener::bind(&args[arg("--bind")]).unwrap();
         let addr = listener.local_addr().unwrap();
         let state = env::var("TOKENFOLD_TEST_PROXY_EXITED").unwrap();

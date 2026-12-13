@@ -189,11 +189,14 @@ pub(super) fn codex_http_proxy(command: &mut Command, base: &str, no_proxy: &str
     command.env("NO_PROXY", no_proxy).env("no_proxy", no_proxy);
 }
 
-pub(super) enum ProxyMode {
+pub(super) enum ProxyMode<'a> {
     Automatic,
-    Stateless,
     Service(crate::service::Profile),
-    Mcp { stateless: bool },
+    Owned {
+        stateless: bool,
+        mcp: bool,
+        wire_debug: Option<&'a Path>,
+    },
 }
 
 pub(super) fn run(
@@ -201,7 +204,7 @@ pub(super) fn run(
     config: Option<&Path>,
     upstream: &str,
     port: u16,
-    mode: ProxyMode,
+    mode: ProxyMode<'_>,
     terminal: Option<super::terminal::TerminalState>,
     prepare_agent: impl FnOnce(SocketAddr) -> Command,
 ) -> Result<i32, TokenFoldError> {
@@ -237,12 +240,25 @@ pub(super) fn run(
     if upstream.starts_with("http://") {
         options.push("--insecure-upstream".into());
     }
+    if let ProxyMode::Owned {
+        wire_debug: Some(dir),
+        ..
+    } = mode
+    {
+        options.extend([
+            OsString::from("--debug-dump-dir"),
+            dir.as_os_str().to_owned(),
+        ]);
+    }
     let stateless = matches!(
         mode,
-        ProxyMode::Stateless | ProxyMode::Mcp { stateless: true }
+        ProxyMode::Owned {
+            stateless: true,
+            ..
+        }
     );
     // The proxy and agent inherit the same per-launch key. It never goes into argv or the registry.
-    let mcp_token = if matches!(mode, ProxyMode::Mcp { .. }) {
+    let mcp_token = if matches!(mode, ProxyMode::Owned { mcp: true, .. }) {
         let mut bytes = [0u8; 32];
         getrandom::fill(&mut bytes).map_err(|_| internal("could not create launcher MCP token"))?;
         options.push("--mcp-http".into());
@@ -254,7 +270,7 @@ pub(super) fn run(
         options.push("--stateless".into());
     }
     let borrowed = match mode {
-        ProxyMode::Stateless | ProxyMode::Mcp { .. } => None,
+        ProxyMode::Owned { .. } => None,
         ProxyMode::Automatic => super::reuse::find(port, upstream, &options),
         ProxyMode::Service(profile) => {
             Some(super::reuse::find_service(profile).ok_or_else(|| {

@@ -16,6 +16,7 @@ mod thinking;
 mod uds;
 mod upstream;
 mod usage;
+mod wire_debug;
 
 use tokenfold_adapters::observation::ObservationPolicy;
 use tokenfold_adapters::session::SessionLedger;
@@ -384,6 +385,7 @@ fn main() {
         && cli.upstream_provider.is_none()
         && cli.log_file.is_none()
         && cli.receipts_dir.is_none()
+        && cli.debug_dump_dir.is_none()
         && cli.attribution.is_none()
         && !cli.no_env_proxy
         && cli.http_proxy.is_none()
@@ -414,7 +416,14 @@ fn main() {
             std::process::exit(5);
         })
     });
+    let wire_debug = cli.debug_dump_dir.as_deref().map(|path| {
+        wire_debug::WireDebug::open(path).unwrap_or_else(|_| {
+            eprintln!("error: could not open or lock the private wire snapshot directory");
+            std::process::exit(5);
+        })
+    });
     let config = server::ProxyConfig {
+        wire_debug,
         attribution_agent,
         attribution_project,
         attribution_tag,

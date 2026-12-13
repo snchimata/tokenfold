@@ -1027,6 +1027,23 @@ Use `[proxy].log_file` in trusted TOML or `TOKENFOLD_PROXY_LOG_FILE` in the
 environment. `TOKENFOLD_LOG` is a fallback path when the explicit environment
 variable is not set. The command-line flag takes precedence over both.
 
+### Private wire snapshots
+
+Use `--debug-dump-dir DIR`, `[proxy].debug_dump_dir` or
+`TOKENFOLD_PROXY_DEBUG_DUMP_DIR` with a dedicated existing directory (Unix:
+`chmod 700`). Off by default; incompatible with stateless operation and proxy
+reuse. For Claude launches use `--wire-debug DIR`.
+
+For dispatched provider JSON requests, each owner-only `NNN.wire.json` records
+an opaque request ID and the before/after request sizes and structural shapes.
+Only known field names survive. Other keys become positional labels; string
+values become byte lengths, and numbers and booleans become type names.
+No headers, literal prompt text or responses are captured. Treat sizes and
+structure as sensitive. Encoded, bypassed, count-only, ambiguous or oversized
+requests are skipped. Each side is limited to 256 KiB and 512 JSON nodes.
+At most 64 snapshots of up to 64 KiB each are written across restarts. Files
+are never overwritten; use a fresh directory to resume after the limit.
+
 ### Opt-in compression receipts
 
 Use `--receipts-dir PATH`, `[proxy].receipts_dir`, or

@@ -131,6 +131,7 @@ pub struct ProxyConfig {
     pub identity: ProxyIdentity,
     pub attempt_log: Option<Arc<AttemptLog>>,
     pub receipts: Option<ReceiptStore>,
+    pub wire_debug: Option<crate::wire_debug::WireDebug>,
     pub context_limits: crate::context_limit::Limits,
     pub metrics: Metrics,
     pub(crate) quota: Quota,
@@ -520,11 +521,12 @@ fn handle(
         dispatched: false,
         ledger: None,
         attempts: log_attempts.then(Arc::default),
-        trace_key: (log_attempts || save_receipt).then(|| {
+        trace_key: (log_attempts || save_receipt || config.wire_debug.is_some()).then(|| {
             let sequence = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
             format!("{}:{sequence}", config.identity.instance_id)
         }),
         receipt: None,
+        snapshot: None,
     };
     let (status, mut resp) = if let Some(response) = health {
         (200, response)
@@ -604,6 +606,11 @@ fn handle(
         for event in &events {
             log.record(id, event);
         }
+    }
+    if accounting.dispatched
+        && let Some((debug, snapshot)) = config.wire_debug.as_ref().zip(accounting.snapshot)
+    {
+        debug.publish(&snapshot);
     }
     if let Some((store, receipt)) = config.receipts.as_ref().zip(accounting.receipt) {
         store.record(&receipt);
@@ -2823,6 +2830,17 @@ fn handle_passthrough(
     } else {
         None
     };
+    if let Some(debug) = &config.wire_debug
+        && single_json
+        && !encoded
+        && !bypassed
+        && !count_only
+        && !oversized
+        && adapter.is_some()
+        && let Some(id) = accounting.trace_key.as_deref()
+    {
+        accounting.snapshot = debug.snapshot(id, &body, &forward_body);
+    }
     let forward_body = match forward_body {
         Cow::Borrowed(_) => body,
         Cow::Owned(bytes) => {
@@ -3194,6 +3212,7 @@ struct ResponseAccounting {
     attempts: Option<Arc<Mutex<Vec<MeasurementEvent>>>>,
     trace_key: Option<String>,
     receipt: Option<Receipt>,
+    snapshot: Option<Vec<u8>>,
 }
 
 impl ProxyLedgerAttempt {
@@ -4370,6 +4389,7 @@ mod response_tests {
                 attribution_tag: None,
                 attempt_log: None,
                 receipts: None,
+                wire_debug: None,
                 context_limits: crate::context_limit::Limits::default(),
                 metrics: Metrics::default(),
                 quota: Quota::default(),

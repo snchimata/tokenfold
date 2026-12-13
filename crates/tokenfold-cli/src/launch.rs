@@ -4,7 +4,12 @@ pub(crate) use runtime::claude_cloud_backend;
 mod terminal;
 
 use std::io::{self, IsTerminal};
-use std::{collections::BTreeMap, env, ffi::OsString, path::Path};
+use std::{
+    collections::BTreeMap,
+    env,
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 
 use clap::{Args, ValueEnum};
 use serde::Serialize;
@@ -86,6 +91,9 @@ pub(crate) struct LaunchArgs {
     /// Suppress supported color, paging, and progress output in the agent's environment.
     #[arg(long)]
     quiet_env: bool,
+    /// Save bounded redacted wire snapshots to an existing owner-only directory (Claude only).
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["list", "print_setup", "stateless", "service_profile"])]
+    wire_debug: Option<PathBuf>,
     /// Request Claude Code's 1M context model variant (Sonnet by default).
     #[arg(long = "1m")]
     one_million: bool,
@@ -121,6 +129,8 @@ struct Preview<'a> {
     forwarded_arg_count: usize,
     stateless: bool,
     client_usage: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wire_debug: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     service_profile: Option<crate::service::Profile>,
 }
@@ -194,6 +204,10 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
         port = crate::service::PROFILE_PORT;
     }
     let stateless = args.stateless || agent == Agent::Codex;
+    let wire_debug = args.wire_debug.as_deref();
+    if stateless && wire_debug.is_some() {
+        return Err(invalid("--wire-debug requires a stateful Claude launch"));
+    }
     let local = format!("http://127.0.0.1:{port}");
     match agent {
         Agent::Claude => {
@@ -240,8 +254,11 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
     }
     let mode = match args.service_profile {
         Some(profile) => runtime::ProxyMode::Service(profile),
-        None if args.mcp => runtime::ProxyMode::Mcp { stateless },
-        None if stateless => runtime::ProxyMode::Stateless,
+        None if args.mcp || stateless || wire_debug.is_some() => runtime::ProxyMode::Owned {
+            stateless,
+            mcp: args.mcp,
+            wire_debug,
+        },
         None => runtime::ProxyMode::Automatic,
     };
     if !args.dry_run {
@@ -312,6 +329,7 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
             files: [],
             forwarded_arg_count: args.forwarded.len(),
             service_profile: args.service_profile,
+            wire_debug: wire_debug.map(|_| true),
             stateless,
             client_usage: if agent == Agent::Claude {
                 CLAUDE_CLIENT_USAGE

@@ -223,6 +223,9 @@ pub struct ProxyArgs {
     /// Store private metadata-only compression receipts in this existing directory.
     #[arg(long)]
     pub receipts_dir: Option<PathBuf>,
+    /// Write private, bounded JSON request shape snapshots before and after optimization (no literal values).
+    #[arg(long, value_name = "DIR")]
+    pub debug_dump_dir: Option<PathBuf>,
 
     /// Operator labels: agent=ID,project=LABEL,tag=LABEL (any subset). Only hashes are recorded.
     #[arg(long)]
@@ -434,6 +437,7 @@ impl ResolvedProxyArgs {
             ("token_file", a.token_file.is_some()),
             ("log_file", a.log_file.is_some()),
             ("receipts_dir", a.receipts_dir.is_some()),
+            ("debug_dump_dir", a.debug_dump_dir.is_some()),
             ("attribution", a.attribution.is_some()),
             ("retrieval_store_path", a.retrieval_store_path.is_some()),
             (
@@ -738,6 +742,12 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
             "--stateless cannot use --log-file",
         ));
     }
+    if args.stateless && args.debug_dump_dir.is_some() {
+        return Err(invalid_value(
+            sources["debug_dump_dir"],
+            "--stateless cannot use --debug-dump-dir",
+        ));
+    }
     if args.stateless && args.receipts_dir.is_some() {
         return Err(invalid_value(
             sources["receipts_dir"],
@@ -999,6 +1009,38 @@ mod tests {
         ] {
             assert!(ProxyArgs::try_parse_from(["tokenfold-proxy", limit, "257"]).is_err());
         }
+    }
+
+    #[test]
+    fn debug_snapshots_require_persistence_and_never_report_the_path() {
+        let resolve = |flags: &[&str]| {
+            let mut argv = vec!["tokenfold-proxy".into()];
+            argv.extend(flags.iter().map(OsString::from));
+            resolve_proxy_args(argv)
+        };
+        assert!(resolve(&[]).unwrap().args.debug_dump_dir.is_none());
+        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("tokenfold-debug-{stamp}.toml"));
+        std::fs::write(&path, "[proxy]\ndebug_dump_dir='private-wire'").unwrap();
+        let config = path.to_str().unwrap();
+        let saved = resolve(&["--config", config]).unwrap();
+        assert_eq!(
+            saved.args.debug_dump_dir,
+            Some(PathBuf::from("private-wire"))
+        );
+        assert_eq!(
+            saved.public_view().unwrap()["debug_dump_dir"],
+            json!({"configured": true, "source": "config_file"})
+        );
+        let explicit = resolve(&["--config", config, "--debug-dump-dir", "override"]).unwrap();
+        assert_eq!(
+            explicit.args.debug_dump_dir,
+            Some(PathBuf::from("override"))
+        );
+        assert_eq!(explicit.sources["debug_dump_dir"], ProxySource::Flag);
+        assert!(resolve(&["--config", config, "--stateless"]).is_err());
+        assert!(resolve(&["--debug-dump-dir", "wire", "--stateless"]).is_err());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

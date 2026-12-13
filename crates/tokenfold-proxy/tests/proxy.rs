@@ -127,6 +127,7 @@ impl ProxyProcess {
             .env_remove("TOKENFOLD_LOG")
             .env_remove("TOKENFOLD_PROXY_LOG_FILE")
             .env_remove("TOKENFOLD_PROXY_RECEIPTS_DIR")
+            .env_remove("TOKENFOLD_PROXY_DEBUG_DUMP_DIR")
             .env_remove("TOKENFOLD_PROXY_ROUTE")
             .env_remove("TOKENFOLD_PROXY_ALLOW_CLIENT_UPSTREAM")
             .env_remove("TOKENFOLD_PROXY_ROUTE_HEADER")
@@ -3028,6 +3029,70 @@ fn private_attempt_log_keeps_retries_and_never_echoes_request_material() {
     drop(proxy);
     std::fs::remove_file(logfile).unwrap();
     std::fs::remove_file(root.join("attempts.jsonl.lock")).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn wire_debug_is_opt_in_and_only_records_private_request_shapes() {
+    let root = unique_temp_path("wire_debug");
+    std::fs::create_dir(&root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let (upstream, sent) = spawn_echo_upstream_for(2);
+    let base = format!("http://{upstream}");
+    let wire = serde_json::json!({
+        "model": "gpt-4o-mini",
+        "messages": [{"role":"user", "content":"private-prompt-canary"}],
+        "metadata": {"private-key-canary":"private-value-canary"}
+    });
+    let original = serde_json::to_vec_pretty(&wire).unwrap();
+    let mut args = LEGACY_ENVELOPE.to_vec();
+    for enabled in [false, true] {
+        if enabled {
+            args.extend(["--debug-dump-dir", root.to_str().unwrap()]);
+        }
+        let proxy = ProxyProcess::start_in_dir(&base, &args, &[], Some(&root));
+        let response = ureq::post(proxy.url("/v1/chat/completions"))
+            .header("Content-Type", "application/json")
+            .header("Authorization", "Bearer credential-canary")
+            .send(original.as_slice())
+            .unwrap();
+        assert_eq!(body_text(response), r#"{"echo":true}"#);
+        assert_eq!(*sent.lock().unwrap(), serde_json::to_vec(&wire).unwrap());
+        if enabled {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !std::fs::read(root.join("000.wire.json")).is_ok_and(|v| v.ends_with(b"}")) {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        drop(proxy);
+        if !enabled {
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        }
+    }
+    let path = root.join("000.wire.json");
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(!raw.contains("canary") && !raw.contains("gpt-4o-mini"));
+    let snapshot: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(snapshot["before"]["bytes"], original.len());
+    assert_eq!(snapshot["after"]["bytes"], sent.lock().unwrap().len());
+    for side in ["before", "after"] {
+        assert!(!snapshot[side]["shape"].is_null());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(root.join(".tokenfold-wire.lock")).unwrap();
     std::fs::remove_dir(root).unwrap();
 }
 
