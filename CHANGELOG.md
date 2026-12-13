@@ -3,6 +3,10 @@
 
 ## [Unreleased]
 
+- Add a macOS GUI LaunchAgent backend for `tokenfold service`. The CLI
+  checks the file and loaded job before changing either. Native lifecycle
+  qualification is pending; Claude service profiles still require Linux.
+
 - Store constant fields once per repeated log template, including in mixed text.
   Preserve identifiers in one-off log lines when folding repeated templates.
   Existing folded logs still decode with the same wire format.

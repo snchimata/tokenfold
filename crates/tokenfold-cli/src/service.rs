@@ -5,6 +5,8 @@ use serde::Serialize;
 use tokenfold_core::TokenFoldError;
 
 mod container;
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+mod macos;
 
 #[derive(Clone, Copy, ValueEnum)]
 pub(super) enum Runtime {
@@ -90,11 +92,14 @@ pub(super) fn run(
     let proxy = action.installation_proxy();
     #[cfg(target_os = "linux")]
     return linux::run(&action, proxy, config, json, quiet);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    return macos::run(&action, proxy, config, json, quiet);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (proxy, config, json, quiet);
         Err(TokenFoldError::ConfigError(
-            "native service management currently requires Linux with a systemd user manager".into(),
+            "native service management requires a Linux systemd user manager or macOS GUI session"
+                .into(),
         ))
     }
 }

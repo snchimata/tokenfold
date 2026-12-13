@@ -1,7 +1,40 @@
-# Run Tokenfold as a Linux user service
+# Run Tokenfold as a user service
 
 For Docker or Podman, see [Manage a local container service](container.md#manage-a-local-container-service).
-The instructions below apply when you omit `--runtime`.
+Without `--runtime`, use [Linux systemd](#linux-systemd) or the
+[macOS LaunchAgent](#macos-launchagent). Native Windows lifecycle management
+is not yet supported.
+
+## macOS LaunchAgent
+
+The macOS backend is under qualification. Use a non-root GUI login with a
+local home under `/Users`. Install the native proxy and config as ordinary
+files in trusted directories, then run:
+
+```sh
+tokenfold service ensure --proxy "$HOME/.local/bin/tokenfold-proxy" \
+  --config "$HOME/.config/tokenfold/tokenfold.toml"
+tokenfold service status --json
+```
+
+`install` takes the same paths but only creates the login definition.
+`ensure` starts it as needed; `ensure --installed-only` refuses a missing
+definition. Use `start`, `restart`, or `stop` without paths. Stopping leaves
+the next-login definition intact. `uninstall` unloads the verified job and
+removes only `~/Library/LaunchAgents/io.github.snchimata.tokenfold.plist`.
+The proxy listens on `127.0.0.1:8787`. The manager restarts it on failure.
+An active job is not proof of HTTP readiness. If startup fails, check
+`status` before retrying; the installed definition may remain.
+
+Use absolute paths without aliases, symlinks, hard links, control characters,
+`&`, `<` or `>`. The proxy and configuration must belong to you or root and
+must not be writable by other users. Extended ACLs on these files or their
+immediate directories are refused. Changed definitions, launchd overrides
+and unrecognized manager state stop the operation. The CLI never changes
+external overrides or replaces another job. Claude service profiles remain
+Linux-only.
+
+## Linux systemd
 
 `tokenfold service` manages one `tokenfold.service` in your existing systemd
 user manager. It does not require `sudo` or install a system-wide unit. Both
@@ -38,8 +71,7 @@ Executable and configuration paths may contain spaces but must not contain
 quotes, backslashes, `%`, `$`, or control characters. If systemd doesn't load
 the exact installed path or reports a stale definition, Tokenfold refuses to operate it.
 
-Without `--runtime`, service management requires Linux and
-`/usr/bin/systemctl`. Native macOS and Windows services are not yet supported.
+The Linux backend requires `/usr/bin/systemctl`.
 The automated unit tests use a fake manager. In a separate offline Ubuntu guest with systemd 255,
 Claude Code 2.1.178 and Copilot CLI 1.0.110 each started their matching
 service and reused its healthy process on a second startup. This does not

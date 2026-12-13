@@ -383,7 +383,7 @@ enum Command {
         #[command(subcommand)]
         action: tools::Action,
     },
-    /// Manage a Linux user service or a local Docker or Podman proxy.
+    /// Manage a Linux or macOS user service or a local Docker or Podman proxy.
     Service {
         /// Use a local container manager instead of the native user service.
         #[arg(long, global = true, value_enum)]
