@@ -126,6 +126,7 @@ test("Linux service probe uses a separate manager and a namespace-local TLS orig
   assert.match(probe, /test "\$\(readlink \/proc\/self\/ns\/net\)" != "\$2"/);
   assert.match(probe, /test "\$\(readlink \/proc\/self\/ns\/mnt\)" != "\$3"/);
   assert.match(probe, /setpriv --reuid=nobody[\s\S]*env -i[\s\S]*systemd --user/);
+  assert.match(probe, /env -i[\s\S]*TOKENFOLD_CONFIG_DIR=\/tmp\/home\/\.config\/tokenfold[\s\S]*systemd --user[\s\S]*systemctl --user show-environment \| grep -Fx "TOKENFOLD_CONFIG_DIR=\$TOKENFOLD_CONFIG_DIR"/);
   assert.match(probe, /127\.0\.0\.1 localhost api\.anthropic\.com/);
   assert.match(qualification, /service_restart\}\.py "\$stage\/tests\/spikes\//);
   assert.match(probe, /python3 -I \/tmp\/fixture\/tests\/spikes\/service_restart\.py "\$cli"/);

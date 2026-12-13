@@ -46,10 +46,12 @@ exec setpriv --reuid=nobody --regid=nogroup --clear-groups \
   --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs \
   env -i HOME=/tmp/home PATH=/usr/bin:/bin XDG_RUNTIME_DIR=/run/user/65534 \
   SYSTEMD_UNIT_PATH=/tmp/home/.config/systemd/user XDG_CONFIG_HOME=/tmp/home/.config \
-  TOKENFOLD_DATA_DIR=/tmp/home/data bash -euo pipefail <<'TEST'
+  TOKENFOLD_CONFIG_DIR=/tmp/home/.config/tokenfold TOKENFOLD_DATA_DIR=/tmp/home/data bash -euo pipefail <<'TEST'
 {
   cd /tmp/home
-  mkdir -p .config/systemd/user data
+  # A user manager can derive XDG paths from the runner account instead of our
+  # private HOME. Compression policy lookup must stay inside this namespace.
+  mkdir -p .config/systemd/user "$TOKENFOLD_CONFIG_DIR" data
   printf '[Unit]\nDescription=Temporary Test\nDefaultDependencies=no\n' > .config/systemd/user/default.target
   cp .config/systemd/user/{default,basic}.target
   /usr/lib/systemd/systemd --user --log-target=console --log-level=warning &
@@ -58,6 +60,8 @@ exec setpriv --reuid=nobody --regid=nogroup --clear-groups \
     sleep .05
   done
   systemctl --user is-active default.target
+  systemctl --user set-environment "TOKENFOLD_CONFIG_DIR=$TOKENFOLD_CONFIG_DIR" "TOKENFOLD_DATA_DIR=$TOKENFOLD_DATA_DIR"
+  systemctl --user show-environment | grep -Fx "TOKENFOLD_CONFIG_DIR=$TOKENFOLD_CONFIG_DIR" >/dev/null
   cli=/tmp/fixture/tokenfold/tokenfold
   printf '[proxy]\nupstream="https://api.anthropic.com"\n[analytics]\nenabled=false\n' > "$HOME/config.toml"
   paths=(--proxy "$cli-proxy" --config "$HOME/config.toml")

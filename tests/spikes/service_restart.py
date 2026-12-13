@@ -46,7 +46,15 @@ def request():
                    b'{"model":"fixture","messages":[],"stream":true}',
                    {"Content-Type": "application/json", "Connection": "close"})
     response = client.getresponse()
-    assert response.status == 200, response.status
+    if response.status != 200:
+        # Report only known local causes, never echo manager or provider data.
+        with response:
+            reason = {
+                b'{"error":"compression configuration unavailable"}': "compression config",
+                b'{"error":"compression safety fallback failed"}': "safety fallback",
+                b'{"error":"proxy request stopped"}': "worker stopped",
+            }.get(response.read(128), "unknown")
+        raise AssertionError((response.status, reason))
     return response
 
 
