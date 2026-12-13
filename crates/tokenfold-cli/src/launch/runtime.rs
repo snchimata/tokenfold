@@ -16,7 +16,7 @@ use tokenfold_core::transforms::redaction::contains_secret;
 const POLL: Duration = Duration::from_millis(50);
 const SHUTDOWN_SECS: u64 = 3;
 
-pub(super) fn upstream(raw: &str) -> Result<String, TokenFoldError> {
+pub(crate) fn upstream(raw: &str) -> Result<String, TokenFoldError> {
     let invalid = || {
         super::invalid(
             "--upstream needs a credential-free HTTPS origin or numeric loopback HTTP origin",

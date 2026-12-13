@@ -1,6 +1,6 @@
 mod reuse;
 mod runtime;
-pub(crate) use runtime::claude_cloud_backend;
+pub(crate) use runtime::{claude_cloud_backend, upstream};
 mod terminal;
 
 use std::io::{self, IsTerminal};

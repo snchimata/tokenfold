@@ -1,5 +1,8 @@
 # Run Tokenfold as a Linux user service
 
+For Docker or Podman, see [Manage a local container service](container.md#manage-a-local-container-service).
+The instructions below apply when you omit `--runtime`.
+
 `tokenfold service` manages one `tokenfold.service` in your existing systemd
 user manager. It does not require `sudo` or install a system-wide unit. Both
 the CLI and a native `tokenfold-proxy` must already be installed. Use absolute

@@ -66,10 +66,13 @@ if [[ $ready != true ]]; then docker logs "$name"; exit 1; fi
 mountpoint=$(docker volume inspect --format '{{.Mountpoint}}' "$volume")
 test "$(sudo stat -c '%u:%g' "$mountpoint")" = '65532:65532'
 status() { curl --silent --show-error --max-time 3 -o /dev/null -w '%{http_code}' "$@" "$base/health"; }
-test "$(status)" = 401
-test "$(status -H 'X-TokenFold-Proxy-Token: wrong-token')" = 401
-test "$(status -H "X-TokenFold-Proxy-Token: $token")" = 200
-test "$(status -H "X-TokenFold-Proxy-Token: $token" -H 'Host: unapproved.example')" = 421
+check_auth() {
+    test "$(status)" = 401
+    test "$(status -H 'X-TokenFold-Proxy-Token: wrong-token')" = 401
+    test "$(status -H "X-TokenFold-Proxy-Token: $token")" = 200
+    test "$(status -H "X-TokenFold-Proxy-Token: $token" -H 'Host: unapproved.example')" = 421
+}
+check_auth
 docker stop "$name" >/dev/null
 if docker run --rm --network none --entrypoint /usr/local/bin/tokenfold-proxy "$image" \
     --healthcheck --bind 0.0.0.0:8787; then
@@ -78,4 +81,28 @@ if docker run --rm --network none --entrypoint /usr/local/bin/tokenfold-proxy "$
 fi
 python3 scripts/smoke_container_https.py "$image" "$name-tls"
 python3 scripts/smoke_compose.py "$image"
+# Fixed service names belong only on a disposable hosted runner.
+if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
+    export TOKENFOLD_PROXY_TOKEN="$token" TOKENFOLD_PROXY_UPSTREAM=https://example.invalid
+    TOKENFOLD_IMAGE=$(docker image inspect --format '{{.Id}}' "$image")
+    export TOKENFOLD_IMAGE
+    service() { "$context/tokenfold" service "$1" --runtime docker "${@:2}"; }
+    service install
+    test "$(docker inspect --format '{{.State.Status}}' tokenfold-proxy)" = created
+    service ensure --installed-only
+    service status --json
+    service restart
+    base=http://127.0.0.1:8787
+    for _ in {1..30}; do
+        if [[ $(status) == 401 ]]; then break; fi
+        sleep 1
+    done
+    check_auth
+    service stop
+    test "$(docker inspect --format '{{.State.Running}}' tokenfold-proxy)" = false
+    service uninstall
+    test "$(service status --json | python3 -c 'import sys,json; print(json.load(sys.stdin)["state"])')" = not-installed
+    docker volume inspect tokenfold-data >/dev/null
+fi
+
 echo 'Image smoke passed; no live-provider TLS or OCI provenance was tested.'

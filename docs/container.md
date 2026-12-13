@@ -47,6 +47,50 @@ authorization, then recreates the service and reads back a synthetic CLI
 output from its data volume. It removes its own test project and volume.
 This checks Docker Compose, not Podman compatibility or a registry download.
 
+On disposable GitHub-hosted runners the same rehearsal also exercises
+the CLI service lifecycle against this image, including host authentication
+after restart and volume retention after uninstall.
+
+## Manage a local container service
+
+Use a trusted local Docker engine (default context) or native Linux Podman.
+Use a trusted PATH and a **verified local image ID**, not a tag. The CLI
+doesn't pull images or verify provenance. Set `TOKENFOLD_PROXY_TOKEN` privately
+before running these commands. The engine stores the token in container
+configuration, so anyone with engine access can read it.
+
+```sh
+export TOKENFOLD_IMAGE=sha256:...  # replace with the full 64-hex image ID
+export TOKENFOLD_PROXY_UPSTREAM=https://api.openai.com
+tokenfold service install --runtime docker
+tokenfold service ensure --runtime docker --installed-only
+tokenfold service status --runtime docker --json
+tokenfold service restart --runtime docker
+tokenfold service stop --runtime docker
+tokenfold service start --runtime docker
+tokenfold service uninstall --runtime docker
+```
+
+Use `--runtime podman` instead for Podman. Repeat the runtime on every
+command; omitting it selects the native service, not the last runtime.
+Don't pass `--proxy`, `--config` or a Claude profile. Use an HTTPS upstream
+origin, with no credentials, query or fragment.
+
+`install` creates a stopped `tokenfold-proxy` container with a read-only
+root filesystem, a writable `tokenfold-data` volume and a host port fixed
+to `127.0.0.1:8787`. `ensure` installs if needed and starts the container.
+Keep the same environment for install and ensure. Uninstall before changing
+the image, upstream or token. Uninstall retains the data volume; don't
+share it with other deployments. The engine handles failure restarts, not
+login startup.
+
+Status reports engine state, **not** readiness. Before routing traffic,
+check that host requests to `/health` without a token and with an invalid
+token return 401, then that the correct `X-TokenFold-Proxy-Token` returns
+200. Stop the service if these checks fail. See the network caveats below.
+
+## Compose and network checks
+
 To run the local image with Compose or Podman Compose:
 
 ```sh

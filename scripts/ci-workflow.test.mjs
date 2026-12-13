@@ -518,6 +518,8 @@ test("manual release rehearsal validates native container images without pushing
   assert.ok(runner.includes('"${output[@]}" "$context"'));
   assert.ok(runner.includes('python3 scripts/smoke_compose.py "$image"'));
   assert.match(runner, /--healthcheck/);
+  assert.ok(runner.includes('"$context/tokenfold" service "$1" --runtime docker'));
+  assert.match(runner, /RUNNER_ENVIRONMENT.*github-hosted[\s\S]*service install[\s\S]*service ensure --installed-only[\s\S]*service restart[\s\S]*check_auth[\s\S]*service stop[\s\S]*service uninstall[\s\S]*docker volume inspect tokenfold-data/);
   assert.match(runner, /X-TokenFold-Proxy-Token/);
   assert.match(runner, /python3 scripts\/smoke_container_https\.py "\$image"/);
   assert.match(runner, /program_headers=\$\(readelf -l "\$context\/\$binary"\)/);

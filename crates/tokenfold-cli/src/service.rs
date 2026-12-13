@@ -4,6 +4,14 @@ use clap::{Subcommand, ValueEnum};
 use serde::Serialize;
 use tokenfold_core::TokenFoldError;
 
+mod container;
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(super) enum Runtime {
+    Docker,
+    Podman,
+}
+
 pub(super) const PROFILE_PORT: u16 = 8787;
 
 #[derive(Clone, Copy, Serialize, ValueEnum)]
@@ -37,15 +45,15 @@ pub(super) fn active_profile(profile: Profile) -> Option<ActiveProfile> {
 pub(super) enum Action {
     /// Install and enable the service without starting it.
     Install {
-        /// Absolute path to the trusted tokenfold-proxy executable.
-        #[arg(long)]
-        proxy: PathBuf,
+        /// Absolute path to the trusted native tokenfold-proxy (required without --runtime).
+        #[arg(long, required_unless_present = "runtime", conflicts_with = "runtime")]
+        proxy: Option<PathBuf>,
     },
     /// Install, enable, and start the service if needed.
     Ensure {
-        /// Absolute path to the trusted tokenfold-proxy executable.
-        #[arg(long)]
-        proxy: PathBuf,
+        /// Absolute path to the trusted native tokenfold-proxy (required without --runtime).
+        #[arg(long, required_unless_present = "runtime", conflicts_with = "runtime")]
+        proxy: Option<PathBuf>,
         /// Install an isolated service for explicit warm joins by Claude Code.
         #[arg(long, value_enum)]
         profile: Option<Profile>,
@@ -63,7 +71,7 @@ pub(super) enum Action {
 impl Action {
     fn installation_proxy(&self) -> Option<&Path> {
         match self {
-            Self::Install { proxy } | Self::Ensure { proxy, .. } => Some(proxy),
+            Self::Install { proxy } | Self::Ensure { proxy, .. } => proxy.as_deref(),
             _ => None,
         }
     }
@@ -71,10 +79,14 @@ impl Action {
 
 pub(super) fn run(
     action: Action,
+    runtime: Option<Runtime>,
     config: Option<&Path>,
     json: bool,
     quiet: bool,
 ) -> Result<i32, TokenFoldError> {
+    if let Some(runtime) = runtime {
+        return container::run(&action, runtime, config, json, quiet);
+    }
     let proxy = action.installation_proxy();
     #[cfg(target_os = "linux")]
     return linux::run(&action, proxy, config, json, quiet);
@@ -793,7 +805,7 @@ mod tests {
         );
         assert!(!unit.exists());
         let ensure = Action::Ensure {
-            proxy: proxy.clone(),
+            proxy: Some(proxy.clone()),
             profile: None,
             installed_only: true,
         };
@@ -804,7 +816,7 @@ mod tests {
         );
         assert!(!unit.exists() && !enable.exists() && !active.get());
         let install = Action::Install {
-            proxy: proxy.clone(),
+            proxy: Some(proxy.clone()),
         };
         service
             .handle(&install, Some(&proxy), Some(&config))
@@ -854,7 +866,7 @@ mod tests {
         fs::set_permissions(&proxy, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(&config, "[proxy]\n").unwrap();
         let install = Action::Install {
-            proxy: proxy.clone(),
+            proxy: Some(proxy.clone()),
         };
         let fail_reload = Cell::new(true);
         let drops = Cell::new("");
@@ -988,7 +1000,7 @@ mod tests {
         let mut service = Service { paths, run };
         let ensure = Action::Ensure {
             installed_only: false,
-            proxy: proxy.clone(),
+            proxy: Some(proxy.clone()),
             profile: Some(Profile::Claude),
         };
         for _ in 0..2 {
@@ -1114,7 +1126,7 @@ mod tests {
             };
             let ensure = Action::Ensure {
                 installed_only: false,
-                proxy: proxy.clone(),
+                proxy: Some(proxy.clone()),
                 profile: Some(Profile::Claude),
             };
             assert!(
@@ -1171,7 +1183,7 @@ mod tests {
                 service
                     .handle(
                         &Action::Install {
-                            proxy: proxy.clone()
+                            proxy: Some(proxy.clone())
                         },
                         Some(&proxy),
                         Some(&config)
