@@ -81,7 +81,10 @@ root filesystem, a writable `tokenfold-data` volume and a host port fixed
 to `127.0.0.1:8787`. `ensure` installs if needed and starts the container.
 Keep the same environment for install and ensure. Uninstall before changing
 the image, upstream or token. Uninstall retains the data volume; don't
-share it with other deployments. The engine handles failure restarts, not
+share it with other deployments. Install, ensure, start and restart check
+the existing volume's ownership label, local driver and driver options.
+A failed volume check does not prevent stopping the container.
+The engine handles failure restarts, not
 login startup.
 
 Status reports engine state, **not** readiness. Before routing traffic,

@@ -139,6 +139,10 @@ impl Engine {
         {
             self.call(&["volume", "create", "--label", OWNER, DATA])?;
         }
+        self.verify_volume()
+    }
+
+    fn verify_volume(&self) -> Result<(), TokenFoldError> {
         let volume = self.inspect("volume", DATA)?;
         if volume["Name"] != DATA
             || volume["Labels"][LABEL] != "v1"
@@ -240,6 +244,15 @@ impl Engine {
         let Container { id, state } = self.read(settings.as_ref())?;
         if created.is_some_and(|result| result.trim() != id) {
             return Err(problem(FOREIGN));
+        }
+        // A matching container label alone does not establish ownership of its data.
+        if exists
+            && matches!(
+                action,
+                Action::Install { .. } | Action::Ensure { .. } | Action::Start | Action::Restart
+            )
+        {
+            self.verify_volume()?;
         }
         let operation = match action {
             Action::Status | Action::Install { .. } => return Ok(state),

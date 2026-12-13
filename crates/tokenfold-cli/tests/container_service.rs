@@ -142,7 +142,16 @@ fn container_services_are_local_owned_and_do_not_disclose_tokens() {
         check(&mut invoke("start"), Some("running"));
         check(invoke("ensure").arg("--installed-only"), Some("running"));
         check(&mut invoke("status"), Some("running"));
+        fs::write(&volume, "other\n").unwrap();
+        for action in ["install", "ensure", "start", "restart"] {
+            check(&mut invoke(action), None);
+        }
+        // A mismatched volume must not prevent shutdown or trigger automatic repair.
         check(&mut invoke("stop"), Some("exited"));
+        fs::remove_file(&volume).unwrap();
+        check(invoke("ensure").arg("--installed-only"), None);
+        assert!(!volume.exists());
+        fs::write(&volume, "v1\n").unwrap();
         check(&mut invoke("ensure"), Some("running"));
         check(&mut invoke("restart"), Some("running"));
         check(
