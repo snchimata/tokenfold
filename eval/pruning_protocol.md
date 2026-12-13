@@ -29,6 +29,11 @@ Run from the repository root with Python 3.11+ and a locked CLI build:
     cargo build --release --locked -p tokenfold-cli
     python eval/run_pruning.py target/release/tokenfold > pruning-results.json
 
+Additional stress cohort (declared after v1, not a replacement): repeat with
+`--verbose-trace` after the binary argument. Add a collector trace to every row
+of all five fixtures. Questions, consumers, thresholds and accounting stay
+unchanged. Report each cohort separately, including no-op pruning.
+
 Keep the report local. Reviewers should check each question, expected answer,
 computed answer, dropped rows and recovery costs against the pinned generator.
 Record reviewer identity, revision, report digest and disposition separately;

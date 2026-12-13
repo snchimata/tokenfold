@@ -1,5 +1,7 @@
 # Evaluation harnesses
 
+For recoverable JSON pruning, see the [executable pilot](pruning_protocol.md).
+
 ## ContextDoctor (experimental)
 
 Compare a recorded baseline and **one** context transformation by independently

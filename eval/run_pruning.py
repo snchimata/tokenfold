@@ -1,5 +1,6 @@
 """Offline executable downstream pilot. See pruning_protocol.md before running."""
 
+import argparse
 import hashlib
 import json
 import os
@@ -72,9 +73,9 @@ def evaluate(binary, root, task):
                 sha256=hashlib.sha256(payload).hexdigest(), dropped_indices=dropped, arms=arms)
 
 
-def main(binary):
+def main(binary, verbose):
     rows = []
-    for task in tasks():
+    for task in tasks(verbose):
         with tempfile.TemporaryDirectory() as tmp:
             rows.append(evaluate(binary, Path(tmp), task))
     if len({r["id"] for r in rows}) != 5 or len(rows) != 5:
@@ -87,11 +88,15 @@ def main(binary):
     pins = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (
         binary, Path(__file__), Path(__file__).with_name("pruning_tasks.py"),
         Path(__file__).with_name("pruning_protocol.md"))}
-    print(json.dumps(dict(sha256=pins, python=sys.version, platform=platform.platform(),
+    print(json.dumps(dict(verbose_trace=verbose, sha256=pins, python=sys.version, platform=platform.platform(),
                           tokenizer="o200k_base", keep_ratio=0.35, repetitions=1,
                           critical_failures=failures, failed_controls=invalid,
                           pilot_pass=not invalid and not any(failures.values()), cases=rows), indent=2))
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]).resolve(strict=True))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--verbose-trace", action="store_true")
+    args = parser.parse_args()
+    main(args.binary.resolve(strict=True), args.verbose_trace)

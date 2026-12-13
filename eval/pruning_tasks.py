@@ -3,8 +3,16 @@
 import json
 
 
-def tasks():
+def tasks(verbose=False):
     def case(name, question, rows, expected):
+        if verbose:
+            for index, row in enumerate(rows):
+                row["trace"] = (
+                    f"Collector {index % 9} processed entry {index} in partition {index // 8}. "
+                    "The collector verified the schema revision, recorded the source timestamp, "
+                    "and attached the partition offset before forwarding this entry to storage. "
+                    "The archive retains the original payload alongside its normalized fields."
+                )
         return name, question, json.dumps({"results": rows}, indent=2), expected
 
     yield case("log_qa", "How many milliseconds elapsed between checkout-17 start and finish?", [
