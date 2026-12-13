@@ -313,6 +313,32 @@ pub fn request_target(raw: &str) -> Option<PathAndQuery> {
     Some(target)
 }
 
+/// Strip attribution only from forwarding routes, before admission or any route selection.
+pub(crate) fn attributed_target(
+    raw: &str,
+    headers: &[Header],
+) -> Option<(PathAndQuery, Option<String>)> {
+    let target = request_target(raw)?;
+    let header = single_header(headers, "X-TokenFold-Project").ok()?;
+    if let Some(prefix) = target.path().strip_prefix("/p/") {
+        let (project, _) = prefix.split_once('/')?;
+        if header.is_some_and(|value| value != project) {
+            return None;
+        }
+        let id = tokenfold_core::stats::attribution_id(project)?;
+        let stripped = request_target(raw.strip_prefix("/p/")?.strip_prefix(project)?)?;
+        if path_has_prefix(stripped.path(), "/p") || control_route(stripped.path()).is_some() {
+            return None;
+        }
+        return Some((stripped, Some(id)));
+    }
+    let id = match header {
+        Some(value) => Some(tokenfold_core::stats::attribution_id(value)?),
+        None => None,
+    };
+    Some((target, id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

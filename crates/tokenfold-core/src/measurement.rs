@@ -206,6 +206,10 @@ pub struct MeasurementSpec {
     pub projected_saved_tokens: Option<usize>,
     /// Opaque, privacy-safe session key — see [`opaque_id`]. Absent when the caller supplied none.
     pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_hash: Option<String>,
     /// 1-based attempt number within `request_id` (retries and agent steps increment it).
     pub attempt: u32,
     pub model: Option<ModelResolution>,
@@ -233,6 +237,8 @@ impl MeasurementSpec {
             status: None,
             projected_saved_tokens: None,
             session_id: None,
+            agent_label: None,
+            project_hash: None,
             attempt: 1,
             model: None,
             policy_revision: None,
@@ -265,6 +271,8 @@ impl MeasurementSpec {
             status: self.status.clone(),
             projected_saved_tokens: self.projected_saved_tokens,
             session_id: self.session_id.clone(),
+            agent_label: self.agent_label.clone(),
+            project_hash: self.project_hash.clone(),
             attempt: self.attempt,
             model: self.model.clone(),
             policy_revision: self.policy_revision.clone(),
@@ -297,6 +305,10 @@ pub struct MeasurementEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub projected_saved_tokens: Option<usize>,
     pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_hash: Option<String>,
     pub attempt: u32,
     pub model: Option<ModelResolution>,
     pub policy_revision: Option<String>,

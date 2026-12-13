@@ -653,6 +653,19 @@ pub enum Breakdown {
     SessionAgent,
 }
 
+/// Proxy labels share a bounded grammar across CLI, headers and path segments.
+pub fn attribution_id(label: &str) -> Option<String> {
+    (label.len() <= 128
+        && label
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+    .then(|| crate::measurement::opaque_id(label))
+}
+
 fn is_opaque_id(id: &str) -> bool {
     id.len() == 16
         && id

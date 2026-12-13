@@ -121,6 +121,7 @@ impl ProxyProcess {
         ]);
         cmd.args(extra_args)
             .env_remove("TOKENFOLD_PROXY_TOKEN")
+            .env_remove("TOKENFOLD_PROXY_ATTRIBUTION")
             .env_remove("TOKENFOLD_LOG")
             .env_remove("TOKENFOLD_PROXY_LOG_FILE")
             .env_remove("TOKENFOLD_PROXY_RECEIPTS_DIR")
@@ -10945,6 +10946,132 @@ fn proxy_omits_accept_encoding_and_measures_nested_stream_usage() {
     let usage = serde_json::to_value(events[0].provider_usage.unwrap()).unwrap();
     assert_eq!(usage["cache_read_tokens"], 9);
     assert_eq!(usage["cache_write_tokens"], 3);
+}
+
+#[test]
+fn proxy_attribution_stays_local_and_hashes_only_the_effective_labels() {
+    let ledger = unique_temp_path("proxy_attribution").with_extension("db");
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{}", upstream.server_addr()),
+        &[
+            "--no-env-proxy",
+            "--workers",
+            "1",
+            "--attribution",
+            "agent=private-worker,project=private-default",
+        ],
+        &[
+            ("TOKENFOLD_ANALYTICS_ENABLED", "true"),
+            ("TOKENFOLD_ANALYTICS_LEDGER_DB", ledger.to_str().unwrap()),
+        ],
+    );
+    const PATH: &str = "/v1/messages?beta=a%2Fb&k=a&k=b";
+    const BODY: &str = r#"{"model":"claude-test","messages":[{"role":"user","content":"hello"}]}"#;
+    let cases = [
+        ("", None, "private-default"),
+        ("", Some("private-header"), "private-header"),
+        ("/p/private-path", None, "private-path"),
+        (
+            "/p/private-match.1_2",
+            Some("private-match.1_2"),
+            "private-match.1_2",
+        ),
+    ];
+    let count = cases.len();
+    let handler = thread::spawn(move || {
+        for _ in 0..count {
+            let mut request = upstream
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.url(), PATH);
+            assert!(
+                !request
+                    .headers()
+                    .iter()
+                    .any(|h| h.field.equiv("X-TokenFold-Project"))
+            );
+            let mut body = String::new();
+            request.as_reader().read_to_string(&mut body).unwrap();
+            assert_eq!(body, BODY);
+            request.respond(Response::from_string("ok")).unwrap();
+        }
+    });
+    for (prefix, header, _) in cases {
+        let mut request = ureq::post(proxy.url(&format!("{prefix}{PATH}")))
+            .header("Content-Type", "application/json");
+        if let Some(label) = header {
+            request = request.header("X-TokenFold-Project", label);
+        }
+        assert_eq!(body_text(request.send(BODY.as_bytes()).unwrap()), "ok");
+    }
+    handler.join().unwrap();
+    let events = wait_for_events(&proxy, count);
+    let rows = tokenfold_core::stats::LedgerStore::new(&ledger)
+        .read_all()
+        .unwrap();
+    assert_eq!(events.len(), count);
+    assert_eq!(rows.len(), count);
+    let agent = opaque_id("private-worker");
+    for ((event, row), (_, _, label)) in events.iter().zip(&rows).zip(cases) {
+        let project = opaque_id(label);
+        assert_eq!(event.agent_label.as_deref(), Some(agent.as_str()));
+        assert_eq!(event.project_hash.as_deref(), Some(project.as_str()));
+        assert_eq!(row.agent_label, event.agent_label);
+        assert_eq!(row.project_hash, event.project_hash);
+        assert_eq!(row.route.as_deref(), Some("/v1/messages"));
+    }
+    assert!(!proxy.stderr_snapshot().contains("private-"));
+    assert!(
+        !std::fs::read_to_string(&ledger)
+            .unwrap()
+            .contains("private-")
+    );
+    drop(proxy);
+    std::fs::remove_file(ledger.with_extension("db.lock")).ok();
+    std::fs::remove_file(ledger).unwrap();
+}
+
+#[test]
+fn invalid_or_ambiguous_attribution_never_reaches_an_upstream_or_control_route() {
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(
+        &format!("http://{}", upstream.local_addr().unwrap()),
+        &["--no-env-proxy"],
+    );
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(3)))
+        .build()
+        .into();
+    let oversized = "a".repeat(129);
+    for (path, labels) in [
+        ("/v1/models", &["private-dup", "private-dup"][..]),
+        ("/v1/models", &["private-invalid/value"]),
+        ("/v1/models", &[oversized.as_str()]),
+        ("/p/private-path/v1/models", &["private-other"]),
+        ("/p/_private-bad/v1/models", &[]),
+        ("/p/private-path/p/private-other/v1/models", &[]),
+        ("/p/private-path//v1/models", &[]),
+        ("/p/private-path/stats", &[]),
+        ("/p/private-path/dashboard", &[]),
+    ] {
+        let mut request = client.get(proxy.url(path));
+        for label in labels {
+            request = request.header("X-TokenFold-Project", *label);
+        }
+        let response = request.call().unwrap();
+        assert_eq!(response.status(), 400, "{path}");
+        assert!(!body_text(response).contains("private-"));
+    }
+    upstream.set_nonblocking(true).unwrap();
+    assert_eq!(
+        upstream.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(!proxy.stderr_snapshot().contains("private-"));
 }
 
 #[test]

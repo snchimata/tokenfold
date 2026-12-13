@@ -118,6 +118,8 @@ fn ledger_client(
 
 fn main() {
     let ResolvedProxyArgs {
+        attribution_agent,
+        attribution_project,
         args: cli,
         claude_service,
         sources,
@@ -367,6 +369,7 @@ fn main() {
         && cli.upstream_provider.is_none()
         && cli.log_file.is_none()
         && cli.receipts_dir.is_none()
+        && cli.attribution.is_none()
         && !cli.no_env_proxy
         && cli.http_proxy.is_none()
         && !ambient_egress
@@ -397,6 +400,8 @@ fn main() {
         })
     });
     let config = server::ProxyConfig {
+        attribution_agent,
+        attribution_project,
         started_at: std::time::Instant::now(),
         service_profile: claude_service.then_some("claude"),
         ledger_client: ledger_client(

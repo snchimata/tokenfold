@@ -120,6 +120,8 @@ pub struct ProxyConfig {
     pub started_at: Instant,
     pub service_profile: Option<&'static str>,
     pub ledger_client: Option<&'static str>,
+    pub attribution_agent: Option<String>,
+    pub attribution_project: Option<String>,
     pub identity: ProxyIdentity,
     pub attempt_log: Option<Arc<AttemptLog>>,
     pub receipts: Option<ReceiptStore>,
@@ -317,6 +319,7 @@ pub(crate) fn busy_response(message: &str) -> Response<BodyReader> {
 }
 
 pub(crate) struct Admitted {
+    project_hash: Option<String>,
     method: Method,
     url: String,
     headers: Vec<Header>,
@@ -345,9 +348,10 @@ pub(crate) fn admit(
     }: RequestHead,
     unix_listener: bool,
 ) -> Result<Admitted, Response<BodyReader>> {
-    let target = check_framing(&headers)
+    let (target, project_hash) = check_framing(&headers)
         .and_then(|()| {
-            guard::request_target(&url).ok_or_else(|| "invalid HTTP request target".to_string())
+            guard::attributed_target(&url, &headers)
+                .ok_or_else(|| "invalid HTTP request target".to_string())
         })
         .map_err(|message| error_response(400, &message).1)?;
     let path = target.path();
@@ -398,6 +402,7 @@ pub(crate) fn admit(
     let retain_body =
         !is_control || (method == Method::Post && matches!(path, "/v1/compress" | "/v1/retrieve"));
     Ok(Admitted {
+        project_hash,
         method,
         url,
         headers,
@@ -453,6 +458,7 @@ fn handle(config: &ProxyConfig, admitted: Admitted, body: Vec<u8>, reply: Reply)
     let handler_started = Instant::now();
     let health = health_response(config, &admitted);
     let Admitted {
+        project_hash,
         method,
         url,
         headers,
@@ -467,6 +473,7 @@ fn handle(config: &ProxyConfig, admitted: Admitted, body: Vec<u8>, reply: Reply)
     let log_attempts = config.attempt_log.is_some() && !is_control;
     let save_receipt = config.receipts.is_some() && (!is_control || path == "/v1/compress");
     let mut accounting = ResponseAccounting {
+        project_hash,
         dispatched: false,
         ledger: None,
         attempts: log_attempts.then(Arc::default),
@@ -2213,6 +2220,11 @@ fn handle_passthrough(
     }
     spec.feature_digest = Some(feature_digest.clone());
     spec.provider_label = upstream.provider_label.clone();
+    spec.agent_label.clone_from(&config.attribution_agent);
+    spec.project_hash = accounting
+        .project_hash
+        .take()
+        .or_else(|| config.attribution_project.clone());
     if config.observe {
         spec.status = Some("observed".into());
         spec.projected_saved_tokens = projected_saved_tokens;
@@ -2291,6 +2303,8 @@ fn handle_passthrough(
         record.surface = "proxy".into();
         record.client = config.ledger_client.map(str::to_owned);
         record.session_id.clone_from(&spec.session_id);
+        record.agent_label.clone_from(&spec.agent_label);
+        record.project_hash.clone_from(&spec.project_hash);
         if vertex_model.is_some() {
             record.route = Some(
                 if path.ends_with(":streamGenerateContent") {
@@ -2635,6 +2649,7 @@ struct ProxyLedgerAttempt {
 }
 
 struct ResponseAccounting {
+    project_hash: Option<String>,
     dispatched: bool,
     ledger: Option<ProxyLedgerAttempt>,
     // Bounded by the retry limit plus the terminal attempt. Disk writes must not consume the
@@ -3757,6 +3772,8 @@ mod response_tests {
                 started_at: Instant::now(),
                 service_profile: None,
                 ledger_client: None,
+                attribution_agent: None,
+                attribution_project: None,
                 attempt_log: None,
                 receipts: None,
                 context_limits: crate::context_limit::Limits::default(),

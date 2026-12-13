@@ -103,6 +103,22 @@ and returns only its detected kind without storing the input. `tokenfold_retriev
 `tokenfold_stats` intentionally read only their listed
 environment overrides; MCP compression arguments do not load a project config file.
 
+### Attribute proxy requests
+
+Set either or both defaults with `--attribution agent=reviewer,project=project-73`.
+This disables automatic proxy reuse. Labels are 1-128 ASCII characters, starting
+with a letter or digit and continuing with letters, digits, dots, underscores or hyphens.
+
+Clients can override the project with `X-TokenFold-Project: widget` or
+`/p/widget/v1/messages`. If both are present they must match. The proxy removes
+the header and prefix before forwarding and preserves the query. Nested prefixes
+and prefixed control routes are rejected.
+
+These are untrusted accounting labels, not authorization or tenant boundaries.
+Measurement events and the optional ledger use stable opaque IDs, hashing even
+prehashed labels. The private attempt log omits both IDs. Avoid sensitive labels:
+hashing does not prevent guessing, and clients may log paths.
+
 ### Group MCP savings by session or agent
 
 With local analytics enabled, callers can attach optional `session_id` and

@@ -197,6 +197,10 @@ pub struct ProxyArgs {
     /// Store private metadata-only compression receipts in this existing directory.
     #[arg(long)]
     pub receipts_dir: Option<PathBuf>,
+
+    /// Operator labels: agent=ID,project=LABEL (either or both). Only hashes are recorded.
+    #[arg(long)]
+    pub attribution: Option<String>,
     /// Opt in to a private directory for bounded lossless result-cache snapshots.
     #[arg(long)]
     pub observation_cache_dir: Option<PathBuf>,
@@ -215,6 +219,8 @@ pub enum ProxySource {
 pub struct ResolvedProxyArgs {
     /// Explicit service launch marker, not inferred from provider or client usage.
     pub claude_service: bool,
+    pub attribution_agent: Option<String>,
+    pub attribution_project: Option<String>,
     pub args: ProxyArgs,
     pub sources: BTreeMap<String, ProxySource>,
     pub policy: super::PolicySection,
@@ -384,6 +390,7 @@ impl ResolvedProxyArgs {
             ("token_file", a.token_file.is_some()),
             ("log_file", a.log_file.is_some()),
             ("receipts_dir", a.receipts_dir.is_some()),
+            ("attribution", a.attribution.is_some()),
             ("retrieval_store_path", a.retrieval_store_path.is_some()),
             (
                 "observation_ledger_path",
@@ -605,6 +612,24 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
         args.upstream_timeout_secs = args.launcher_exchange_default_secs();
     }
     args.config = loaded;
+    let (mut attribution_agent, mut attribution_project) = (None, None);
+    if let Some(value) = &args.attribution {
+        let invalid = || {
+            invalid_value(
+                sources["attribution"],
+                "invalid proxy attribution; expected agent=ID,project=LABEL (either or both, without duplicates)",
+            )
+        };
+        for entry in value.split(',') {
+            let (name, label) = entry.split_once('=').ok_or_else(invalid)?;
+            let slot = match name {
+                "agent" if attribution_agent.is_none() => &mut attribution_agent,
+                "project" if attribution_project.is_none() => &mut attribution_project,
+                _ => return Err(invalid()),
+            };
+            *slot = Some(crate::stats::attribution_id(label).ok_or_else(invalid)?);
+        }
+    }
     if args.stateless && args.log_file.is_some() {
         return Err(invalid_value(
             sources["log_file"],
@@ -693,6 +718,8 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
         }
     }
     Ok(ResolvedProxyArgs {
+        attribution_agent,
+        attribution_project,
         claude_service,
         args,
         sources,
@@ -848,6 +875,48 @@ mod tests {
             "--upstream-pool-max-idle-per-host",
         ] {
             assert!(ProxyArgs::try_parse_from(["tokenfold-proxy", limit, "257"]).is_err());
+        }
+    }
+
+    #[test]
+    fn proxy_attribution_hashes_labels_and_keeps_values_private() {
+        let resolve = |value: &str| {
+            resolve_proxy_args(vec![
+                "tokenfold-proxy".into(),
+                format!("--attribution={value}").into(),
+            ])
+        };
+        let resolved = resolve("project=private-project,agent=private-agent").unwrap();
+        assert_eq!(
+            resolved.attribution_agent,
+            Some(crate::measurement::opaque_id("private-agent"))
+        );
+        assert_eq!(
+            resolved.attribution_project,
+            Some(crate::measurement::opaque_id("private-project"))
+        );
+        let view = resolved.public_view().unwrap();
+        assert_eq!(
+            view["attribution"],
+            json!({"configured":true, "source":ProxySource::Flag})
+        );
+        assert!(!view.to_string().contains("private-"));
+        assert!(resolve("agent=a").unwrap().attribution_project.is_none());
+        assert!(resolve("project=b").unwrap().attribution_agent.is_none());
+
+        for value in [
+            "",
+            "agent=",
+            "private-value",
+            "user=private-value",
+            "agent=private-value/",
+            "agent=private-value,agent=a",
+            "project=b,project=private-value",
+            "agent=private-value,",
+        ] {
+            let error = resolve(value).err().unwrap();
+            assert!(matches!(error, ProxyArgsError::Cli(_)));
+            assert!(!format!("{error:?}").contains("private-value"));
         }
     }
 
