@@ -37,7 +37,8 @@ frozen prefixes, observe-only, disabled compression and envelope minification.
 Use a new ID per experiment. The private data directory holds up to 10,000
 route-scoped hashed session pins in `steering/pins.v1`; one proxy owns the
 file at a time. Existing pins keep their assignment and level across restarts.
-Unsupported shapes do not reserve a pin. New assignments fail closed at capacity. Use a fresh data directory for a
+Unsupported shapes do not reserve a pin. New assignments fail closed at
+capacity. Use a fresh data directory for a
 new experiment, not a reset during a conversation. Keep settings and
 upstream fixed for the experiment. Disabling steering stops injection.
 

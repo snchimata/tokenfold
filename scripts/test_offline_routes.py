@@ -42,7 +42,16 @@ class Origin(BaseHTTPRequestHandler):
         self.wfile.write(b"{}")
 
 
-def check(cli, proxy, root):
+def metrics(client, count):
+    client.request("GET", "/metrics")
+    response = client.getresponse()
+    assert response.status == 200
+    body = response.read()
+    assert f"tokenfold_proxy_requests_processed_total {count}".encode() in body.splitlines()
+    return body
+
+
+def check(cli, proxy, root, promtool=None):
     trace = ["strace", "-f", "-qq", "-e", "trace=connect,sendto,sendmsg,sendmmsg", "-o"]
     env = dict(PATH=os.environ["PATH"], HOME=str(root), TOKENFOLD_DATA_DIR=str(root / "data"),
                TOKENFOLD_OFFLINE="1", TOKENFOLD_ANALYTICS_ENABLED="false")
@@ -59,7 +68,7 @@ def check(cli, proxy, root):
     with HTTPServer(("127.0.0.1", 0), Origin) as origin:
         threading.Thread(target=origin.serve_forever, daemon=True).start()
         command = [*trace, forwarded, proxy, "--upstream", f"http://127.0.0.1:{origin.server_port}",
-                   "--bind", "127.0.0.1:0", "--insecure-upstream", "--idle-exit-secs", "2"]
+                   "--bind", "127.0.0.1:0", "--insecure-upstream", "--workers", "1", "--idle-exit-secs", "2"]
         with stderr.open("wb") as log, subprocess.Popen(
             command, stderr=log, stdin=subprocess.DEVNULL, cwd=root, env=env,
         ) as process:
@@ -74,6 +83,8 @@ def check(cli, proxy, root):
                 reply = client.getresponse()
                 assert reply.status == 200 and json.loads(reply.read())
                 assert destinations(forwarded) == 0
+                if promtool:
+                    empty = metrics(client, 0)
                 for expected in (200, 307):
                     headers = {"Content-Type": "application/json"}
                     if expected == 307:
@@ -83,10 +94,16 @@ def check(cli, proxy, root):
                                    headers)
                     reply = client.getresponse()
                     assert reply.status == expected and reply.read() == b"{}"
+                if promtool:
+                    populated = metrics(client, 2)
             finally:
                 client.close()
             assert process.wait(timeout=15) == 0
         origin.shutdown()
+        if promtool:
+            for scrape in (empty, populated):
+                subprocess.run([promtool, "check", "metrics"], input=scrape, check=True, timeout=10)
+            print("PASS: promtool checked empty and populated proxy metrics")
         assert destinations(forwarded, origin.server_port) > 0
         try:
             destinations(forwarded)
@@ -101,4 +118,5 @@ if __name__ == "__main__":
     if not __debug__ or os.getuid() == 0 or {name for _, name in socket.if_nameindex()} != {"lo"}:
         raise SystemExit("requires assertions and an unprivileged loopback-only Linux namespace")
     with tempfile.TemporaryDirectory() as directory:
-        check(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).resolve(strict=True), Path(directory))
+        check(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).resolve(strict=True), Path(directory),
+              Path(sys.argv[3]).resolve(strict=True) if len(sys.argv) > 3 else None)

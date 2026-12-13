@@ -80,7 +80,10 @@ scrape can return 503 when the queue is full. Metrics reset on proxy restart.
 ## Check the dashboard against the running proxy
 
 The Linux CI test runs the dependency-free selector check with the
-already-built debug proxy. To repeat it locally, pass your built binary
+already-built debug proxy. Before artifact upload, the Linux release-binary
+job also runs a checksum-pinned `promtool check metrics` on empty and populated
+scrapes in a loopback-only network namespace. It does not start Prometheus.
+To repeat the selector check locally, pass your built binary
 (use `.exe` on Windows):
 
 ```sh

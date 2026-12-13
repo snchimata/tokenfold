@@ -114,6 +114,7 @@ test("stock Linux launcher qualification runs the 602-second probe inside the ex
 test("offline release smoke runs unprivileged before artifact upload and docs cannot drift", () => {
   const linux = job("linux-binaries");
   assert.match(linux, /unshare --net[\s\S]*setpriv --reuid=[\s\S]*test_offline_routes\.py[\s\S]*target\/release\/tokenfold target\/release\/tokenfold-proxy[\s\S]*actions\/upload-artifact/);
+  assert.match(linux, /[a-f0-9]{64}  \$stage\/prometheus\.deb.*sha256sum -c -[\s\S]*dpkg-deb --fsys-tarfile[\s\S]*test_offline_routes\.py[\s\S]*tokenfold-proxy "\$3"\s+' _ .*"\$stage\/usr\/bin\/promtool"/);
   assert.match(job("lint"), /generate_llms\.py --check/);
   assert.match(job("lint"), /\.devcontainer\/check\.py --pins-only/);
 });

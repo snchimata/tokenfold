@@ -333,12 +333,18 @@ jobs:
             sudo -n apt-get update
             sudo -n apt-get install -y --no-install-recommends strace
           fi
+          # Extract only the linter. Do not install or start the Prometheus service.
+          stage=$(mktemp -d "$RUNNER_TEMP/promtool.XXXXXXXX")
+          curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 60 --retry 2 \
+            https://security.ubuntu.com/ubuntu/pool/universe/p/prometheus/prometheus_2.45.3+ds-2ubuntu0.3_amd64.deb -o "$stage/prometheus.deb"
+          echo "299dda2866a1efa3a085ac19938528eb918a66c74ccc8025ffc59a753f78d8d3  $stage/prometheus.deb" | sha256sum -c -
+          dpkg-deb --fsys-tarfile "$stage/prometheus.deb" | tar -x -C "$stage" ./usr/bin/promtool
           sudo -n unshare --net -- bash -euc '
             ip link set dev lo up
             exec setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs \
               env -i PATH=/usr/bin:/bin timeout 60 python3 -I scripts/test_offline_routes.py \
-              target/release/tokenfold target/release/tokenfold-proxy
-          ' _ "$(id -u)" "$(id -g)"
+              target/release/tokenfold target/release/tokenfold-proxy "$3"
+          ' _ "$(id -u)" "$(id -g)" "$stage/usr/bin/promtool"
       - name: Paired loopback route latency and process RSS
         if: github.event_name == 'push'
         run: |
