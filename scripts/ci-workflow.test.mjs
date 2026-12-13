@@ -219,6 +219,7 @@ test("Windows distribution transport checks the shipping binary and rejects empt
   assert.match(release, /--release "\$harness" "\$proxy"\s+if \(\$LASTEXITCODE\) \{ exit \$LASTEXITCODE \}/);
   assert.match(release, /python -I -Werror scripts\/qualify-websocket\.py --proxy "\$proxy"\s+if \(\$LASTEXITCODE\) \{ exit \$LASTEXITCODE \}\s+if \(\(Get-FileHash \$proxy\).Hash -ne \$digest\) \{ throw/);
   const runner = readFileSync(new URL("./qualify-transport.py", import.meta.url), "utf8");
+  assert.match(runner, /if not check\(\[harness\], \["distribution_proxy_matches_embedded_binary_path"\]\):\s+return False[\s\S]*for name in PROXY:/);
   assert.match(runner, /for name in PROXY:[\s\S]*passed &= check\(\[harness\], \[name\]\)[\s\S]*proxy\.read_bytes\(\)\).digest\(\) != digest/);
 });
 

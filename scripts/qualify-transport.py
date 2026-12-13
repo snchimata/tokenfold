@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import subprocess
 
@@ -45,6 +46,10 @@ def main():
     if args.release:
         harness, proxy = args.release
         digest = hashlib.sha256(proxy.read_bytes()).digest()
+        # Hashing a different distribution file would not qualify Cargo's embedded path.
+        os.environ["TOKENFOLD_TEST_DISTRIBUTION_PROXY"] = str(proxy.resolve(strict=True))
+        if not check([harness], ["distribution_proxy_matches_embedded_binary_path"]):
+            return False
         passed = True
         for name in PROXY:
             passed &= check([harness], [name])

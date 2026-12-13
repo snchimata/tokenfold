@@ -26,6 +26,16 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_tokenfold-proxy")
 }
 
+#[test]
+#[ignore = "requires the distribution proxy path from qualify-transport.py"]
+fn distribution_proxy_matches_embedded_binary_path() {
+    let expected = std::env::var_os("TOKENFOLD_TEST_DISTRIBUTION_PROXY").unwrap();
+    assert_eq!(
+        std::fs::canonicalize(bin()).unwrap(),
+        std::fs::canonicalize(expected).unwrap()
+    );
+}
+
 fn free_addr() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
