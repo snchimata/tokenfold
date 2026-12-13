@@ -103,6 +103,34 @@ and returns only its detected kind without storing the input. `tokenfold_retriev
 `tokenfold_stats` intentionally read only their listed
 environment overrides; MCP compression arguments do not load a project config file.
 
+### Group MCP savings by session or agent
+
+With local analytics enabled, callers can attach optional `session_id` and
+`agent_label` strings to `tokenfold_compress`. Each must be nonblank, at most
+128 UTF-8 bytes and free of control characters. For example, send these
+tool arguments when compressing a worker's output:
+
+```json
+{"content":"job complete","session_id":"run-73","agent_label":"reviewer"}
+```
+
+Call `tokenfold_stats` with `{"group_by":"session_agent","window":"24h"}`
+to compare workers within each session. Use `session` or `agent` for a single
+dimension. Omit `window` for all retained records. Do not combine grouping
+with `scope`. Grouped results contain only `groups`, each with `label`,
+`requests`, `raw_tokens`, `compressed_tokens` and `saved_tokens`. Savings are
+net per group, excluding projections. Calls without `group_by` retain the
+usual summary format.
+
+The ledger stores opaque labels (the first 16 lowercase hex digits of SHA-256
+over the supplied UTF-8 bytes), not the input names. Pair labels are
+`session:agent`. Missing values, including those in older rows, use `unknown`.
+When the proxy shares the same ledger, forwarded requests with an explicit
+`X-TokenFold-Session-Id` use the same session hash. Other writers' rows count
+too. These are correlation hints, not authorization or anonymous identifiers:
+use non-sensitive, unique values. They do not enable analytics, change
+compression or grant access to stored content.
+
 ### Opt-in workspace reads
 
 To expose `tokenfold_read`, set both variables in the MCP server's trusted host environment:

@@ -241,6 +241,10 @@ fn stats_input_schema() -> Value {
         "type": "object",
         "properties": {
             "scope": {"type": "string", "enum": ["session", "project", "user"]},
+            "group_by": {
+                "type": "string", "enum": ["session", "agent", "session_agent"],
+                "description": "Return aggregate groups only, labeled by opaque identifiers. Cannot be combined with scope."
+            },
             "window": {
                 "type": "string",
                 "description": "Duration shorthand like \"30d\", \"24h\", \"90m\", \"120s\", or a bare integer of seconds.",
@@ -250,11 +254,18 @@ fn stats_input_schema() -> Value {
 }
 
 fn handle_tools_list(read_enabled: bool) -> Value {
+    let mut compress_schema = tool_input_schema();
+    for name in ["session_id", "agent_label"] {
+        compress_schema["properties"][name] = json!({
+            "type": "string", "minLength": 1, "maxLength": 128,
+            "description": "Optional nonblank analytics label (at most 128 UTF-8 bytes, no control characters). Only a hash is recorded.",
+        });
+    }
     let mut tools = vec![
         json!({
             "name": "tokenfold_compress",
             "description": "Compress a text payload or chat-message array to reduce LLM token usage.",
-            "inputSchema": tool_input_schema(),
+            "inputSchema": compress_schema,
         }),
         json!({
             "name": "tokenfold_inspect",
@@ -334,7 +345,31 @@ fn call_compress(
     analytics: &AnalyticsSettings,
     compression: &CompressionSettings,
 ) -> Value {
-    let attempt = run_compress(arguments, is_inspect, compression);
+    let label = |key: &str| {
+        if is_inspect {
+            return Ok(None);
+        }
+        let Some(value) = arguments.get(key) else {
+            return Ok(None);
+        };
+        let Some(text) = value
+            .as_str()
+            .filter(|s| !s.trim().is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
+        else {
+            return Err(format!(
+                "{key} must be a nonblank string of up to 128 bytes without control characters"
+            ));
+        };
+        Ok(Some(text))
+    };
+    let (attempt, session_id, agent_label) = match (label("session_id"), label("agent_label")) {
+        (Ok(session), Ok(agent)) => (
+            run_compress(arguments, is_inspect, compression),
+            session,
+            agent,
+        ),
+        (Err(error), _) | (_, Err(error)) => (Err(error), None, None),
+    };
     if !is_inspect && let Some(store) = analytics.store() {
         let request_id = stats::generate_request_id();
         let timestamp = stats::format_unix_timestamp(stats::now_unix());
@@ -352,6 +387,8 @@ fn call_compress(
             },
         };
         record.surface = "mcp".into();
+        record.session_id = session_id.map(tokenfold_core::measurement::opaque_id);
+        record.agent_label = agent_label.map(tokenfold_core::measurement::opaque_id);
         let _ = store.append(&record);
     }
     match attempt {
@@ -823,14 +860,24 @@ fn retrieve_outcome_to_value(outcome: RetrievalOutcome<RetrievedOriginal>) -> Va
     }
 }
 
-/// Aggregates the local ledger (no ad-hoc report-glob support here — the tool schema is
-/// just `{ scope?, window? }`) through the one shared `tokenfold_core::stats::aggregate` path.
-/// Never touches raw payload bytes: `StatsSummary` structurally carries none.
+/// Grouped reports omit request rows; ungrouped reports keep the standard summary shape.
 fn run_stats(
     arguments: &Value,
     analytics: &AnalyticsSettings,
     retrieval: &RetrievalActivity,
 ) -> Result<Value, String> {
+    let group_by = match arguments.get("group_by") {
+        None => None,
+        Some(_) if arguments.get("scope").is_some() => {
+            return Err("group_by cannot be combined with scope".into());
+        }
+        Some(value) => Some(match value.as_str() {
+            Some("session") => stats::Breakdown::Session,
+            Some("agent") => stats::Breakdown::Agent,
+            Some("session_agent") => stats::Breakdown::SessionAgent,
+            _ => return Err("group_by must be session, agent or session_agent".into()),
+        }),
+    };
     let scope = match arguments.get("scope").and_then(Value::as_str) {
         Some(s @ ("session" | "project" | "user")) => s.to_string(),
         Some(other) => {
@@ -840,7 +887,11 @@ fn run_stats(
         }
         None => "project".to_string(),
     };
-    let window = arguments.get("window").and_then(Value::as_str);
+    let window = match arguments.get("window") {
+        Some(Value::String(w)) => Some(w.as_str()),
+        Some(_) if group_by.is_some() => return Err("window must be a duration string".into()),
+        _ => None,
+    };
 
     let all = match analytics.store() {
         Some(store) => store.read_all().map_err(|e| e.to_string())?,
@@ -849,12 +900,21 @@ fn run_stats(
 
     let records = match window {
         Some(w) => {
-            let window_secs = stats::parse_duration_secs(w).map_err(|e| e.to_string())?;
+            let window_secs = stats::parse_duration_secs(w).map_err(|e| {
+                if group_by.is_some() {
+                    "invalid window duration".to_string()
+                } else {
+                    e.to_string()
+                }
+            })?;
             stats::filter_since(&all, stats::now_unix(), window_secs)
         }
         None => all,
     };
 
+    if let Some(dimension) = group_by {
+        return Ok(json!({"groups":stats::breakdown(&records, dimension)}));
+    }
     let mut summary = stats::aggregate(&records);
     if arguments.get("scope").is_none() && window.is_none() {
         summary.retrieval = retrieval.with_markers(summary.retrieval.markers);

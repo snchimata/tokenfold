@@ -10993,6 +10993,7 @@ fn proxy_writes_one_private_ledger_row_per_forward_and_sums_cache_usage() {
             .post(proxy.url(path))
             .header("Content-Type", "application/json")
             .header("X-TokenFold-Request-Id", "excluded-request-id")
+            .header("X-TokenFold-Session-Id", "excluded-session-id")
             .send(request.to_string().as_bytes())
             .unwrap();
         assert_eq!(response.status(), status);
@@ -11008,6 +11009,8 @@ fn proxy_writes_one_private_ledger_row_per_forward_and_sums_cache_usage() {
     assert_eq!(stats["cache"]["cache_write_tokens"], 8);
     assert_eq!(stats["cache"]["cache_write_1h_tokens"], 4);
     let rows = stats["recent_requests"].as_array().unwrap();
+    let session = tokenfold_core::measurement::opaque_id("excluded-session-id");
+    assert!(rows.iter().all(|row| row["session_id"] == session));
     for row in rows {
         let total = row["total_ms"].as_f64().unwrap();
         assert!(total >= row["upstream_ttfb_ms"].as_f64().unwrap());

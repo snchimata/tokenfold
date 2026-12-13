@@ -198,6 +198,19 @@ pub struct LedgerRecord {
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client: Option<String>,
+    /// Opaque correlation labels only, never raw session or agent names.
+    #[serde(
+        default,
+        deserialize_with = "read_opaque_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub session_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "read_opaque_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub estimator_is_exact: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -635,6 +648,24 @@ pub fn ledger_model(model: &str) -> Option<String> {
 pub enum Breakdown {
     Model,
     Client,
+    Session,
+    Agent,
+    SessionAgent,
+}
+
+fn is_opaque_id(id: &str) -> bool {
+    id.len() == 16
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn read_opaque_id<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(input)?.filter(|id| is_opaque_id(id)))
+}
+
+fn correlation_label(value: Option<&str>) -> &str {
+    value.filter(|id| is_opaque_id(id)).unwrap_or("unknown")
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -672,19 +703,14 @@ pub fn breakdown(records: &[LedgerRecord], dimension: Breakdown) -> Vec<SavingsG
     let mut groups = BTreeMap::new();
     for record in records {
         let label = match dimension {
+            Breakdown::Session | Breakdown::SessionAgent => {
+                correlation_label(record.session_id.as_deref())
+            }
+            Breakdown::Agent => correlation_label(record.agent_label.as_deref()),
             Breakdown::Model => match record.model.as_deref() {
                 Some(name @ ("claude" | "gemini")) => name,
                 Some(name) if PUBLIC_MODELS.contains(&name) => name,
-                Some(name)
-                    if name.strip_prefix("model-").is_some_and(|id| {
-                        id.len() == 16
-                            && id
-                                .bytes()
-                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                    }) =>
-                {
-                    name
-                }
+                Some(name) if name.strip_prefix("model-").is_some_and(is_opaque_id) => name,
                 _ => "unknown",
             },
             Breakdown::Client => match (record.surface.as_str(), record.client.as_deref()) {
@@ -693,10 +719,15 @@ pub fn breakdown(records: &[LedgerRecord], dimension: Breakdown) -> Vec<SavingsG
                 _ => "unknown",
             },
         };
+        let agent = matches!(dimension, Breakdown::SessionAgent)
+            .then(|| correlation_label(record.agent_label.as_deref()));
         groups
-            .entry(label)
+            .entry((label, agent))
             .or_insert_with(|| SavingsGroup {
-                label: label.into(),
+                label: match agent {
+                    Some(agent) => format!("{label}:{agent}"),
+                    None => label.into(),
+                },
                 ..SavingsGroup::default()
             })
             .add(record);
@@ -2558,6 +2589,24 @@ mod tests {
         assert_eq!(ledger_model("gemini-example").as_deref(), Some("gemini"));
         assert_eq!(ledger_model("gpt-4o").as_deref(), Some("gpt-4o"));
         assert_eq!(ledger_model("sk-TESTONLY0123456789abcdefghijkl"), None);
+    }
+
+    #[test]
+    fn correlation_groups_do_not_trust_unvalidated_ledger_labels() {
+        let mut row = sample_record("id", "2026-01-01T00:00:00Z");
+        row.session_id = Some(crate::measurement::opaque_id("session"));
+        row.agent_label = Some("private-agent".into());
+        let decoded: LedgerRecord =
+            serde_json::from_value(serde_json::to_value(&row).unwrap()).unwrap();
+        assert_eq!(decoded.session_id, row.session_id);
+        assert!(decoded.agent_label.is_none());
+        let groups = breakdown(&[row, decoded], Breakdown::SessionAgent);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].requests, 2);
+        assert_eq!(
+            groups[0].label,
+            format!("{}:unknown", crate::measurement::opaque_id("session"))
+        );
     }
 
     #[test]

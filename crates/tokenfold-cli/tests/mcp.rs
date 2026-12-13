@@ -949,6 +949,21 @@ fn initialize_and_tools_list_contract() {
     // The retrieval store and stats ledger now exist, so both are wired and listed.
     assert!(names.contains(&"tokenfold_retrieve"));
     assert!(names.contains(&"tokenfold_stats"));
+    for tool in tools {
+        let properties = &tool["inputSchema"]["properties"];
+        match tool["name"].as_str() {
+            Some("tokenfold_compress") => {
+                assert_eq!(properties["agent_label"]["maxLength"], 128);
+                assert_eq!(properties["session_id"]["type"], "string");
+            }
+            Some("tokenfold_inspect") => assert!(properties.get("agent_label").is_none()),
+            Some("tokenfold_stats") => assert_eq!(
+                properties["group_by"]["enum"],
+                json!(["session", "agent", "session_agent"])
+            ),
+            _ => {}
+        }
+    }
 }
 
 #[test]
@@ -1839,6 +1854,128 @@ fn tools_call_stats_aggregates_the_local_ledger_and_carries_no_raw_payload() {
     assert!(structured.get("recent_requests").is_some());
 
     std::fs::remove_file(&ledger_path).ok();
+}
+
+#[test]
+fn mcp_stats_groups_private_session_and_agent_labels_within_the_window() {
+    use tokenfold_core::{measurement::opaque_id, stats};
+    let ledger = unique_temp_path("stats_groups").with_extension("db");
+    let store = stats::LedgerStore::new(&ledger);
+    store
+        .append(&stats::LedgerRecord {
+            timestamp: stats::format_unix_timestamp(stats::now_unix() - 86_400),
+            request_id: "old-request".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let call = |id, name: &str, arguments| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+    let first =
+        json!({"content":"sample", "session_id":"private-session", "agent_label":"private-first"});
+    let requests = [
+        call(1, "tokenfold_compress", first.clone()),
+        call(
+            2,
+            "tokenfold_compress",
+            json!({"content":"other", "session_id":"private-session", "agent_label":"private-second"}),
+        ),
+        call(3, "tokenfold_inspect", first),
+        call(
+            4,
+            "tokenfold_stats",
+            json!({"group_by":"session", "window":"1h"}),
+        ),
+        call(
+            5,
+            "tokenfold_stats",
+            json!({"group_by":"agent", "window":"1h"}),
+        ),
+        call(
+            6,
+            "tokenfold_stats",
+            json!({"group_by":"session_agent", "window":"1h"}),
+        ),
+    ];
+    let responses = run_mcp_with_env(
+        &requests.map(|r| format!("{r}\n")).concat(),
+        &[
+            ("TOKENFOLD_ANALYTICS_ENABLED", "true"),
+            ("TOKENFOLD_ANALYTICS_LEDGER_DB", ledger.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(responses.len(), 6);
+    for response in &responses {
+        assert_eq!(response["result"]["isError"], false);
+        assert!(!response.to_string().contains("private-"));
+    }
+    let session = opaque_id("private-session");
+    let agent = opaque_id("private-first");
+    let rows = store.read_all().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1].session_id.as_ref(), Some(&session));
+    assert_eq!(rows[1].agent_label.as_ref(), Some(&agent));
+    assert!(
+        !std::fs::read_to_string(&ledger)
+            .unwrap()
+            .contains("private-")
+    );
+    let groups = |i: usize| {
+        let value = &responses[i]["result"]["structuredContent"];
+        assert_eq!(value.as_object().unwrap().len(), 1);
+        value["groups"].as_array().unwrap()
+    };
+    assert_eq!(groups(3).len(), 1);
+    assert_eq!(groups(3)[0]["label"], session);
+    assert_eq!(groups(3)[0]["requests"], 2);
+    assert_eq!(groups(4).len(), 2);
+    assert!(groups(4).iter().any(|g| g["label"] == agent));
+    assert_eq!(groups(5).len(), 2);
+    let pair = format!("{session}:{agent}");
+    assert!(
+        groups(5)
+            .iter()
+            .any(|g| g["label"] == pair && g["requests"] == 1)
+    );
+    for path in [ledger.with_extension("db.lock"), ledger] {
+        std::fs::remove_file(path).ok();
+    }
+}
+
+#[test]
+fn mcp_rejects_invalid_attribution_without_echoing_labels() {
+    let mut requests = String::new();
+    for (id, (name, mut args)) in [
+        ("tokenfold_compress", json!({"session_id":"   "})),
+        ("tokenfold_compress", json!({"session_id":42})),
+        (
+            "tokenfold_compress",
+            json!({"agent_label":"private-\nagent"}),
+        ),
+        ("tokenfold_compress", json!({"agent_label":"é".repeat(65)})),
+        ("tokenfold_stats", json!({"group_by":"private-invalid"})),
+        (
+            "tokenfold_stats",
+            json!({"group_by":"agent", "scope":"project"}),
+        ),
+        (
+            "tokenfold_stats",
+            json!({"group_by":"session", "window":false}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if name == "tokenfold_compress" {
+            args["content"] = json!("sample");
+        }
+        let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}});
+        requests.push_str(&format!("{request}\n"));
+    }
+    let responses = run_mcp(&requests);
+    assert_eq!(responses.len(), 7);
+    for response in responses {
+        assert_eq!(response["result"]["isError"], true);
+        assert!(!response.to_string().contains("private-"));
+    }
 }
 
 #[test]

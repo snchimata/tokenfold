@@ -2290,6 +2290,7 @@ fn handle_passthrough(
         }
         record.surface = "proxy".into();
         record.client = config.ledger_client.map(str::to_owned);
+        record.session_id.clone_from(&spec.session_id);
         if vertex_model.is_some() {
             record.route = Some(
                 if path.ends_with(":streamGenerateContent") {
