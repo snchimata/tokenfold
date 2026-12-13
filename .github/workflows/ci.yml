@@ -134,13 +134,13 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - run: git rev-parse HEAD 'HEAD^{tree}'
-      - run: cargo build --locked --release -p tokenfold-proxy
-      - name: Qualify the disposable Task Scheduler fixture
+      - run: cargo build --locked --release -p tokenfold-proxy --bin tokenfold-proxy --example tokenfold-supervisor
+      - name: Qualify bounded proxy recovery under the scheduled supervisor
         env:
           TOKENFOLD_WINDOWS_SERVICE_FIXTURE: '1'
         run: |
           $env:RUNNER_ENVIRONMENT = '${{ runner.environment }}'
-          powershell.exe -NoProfile -NonInteractive -File tests/spikes/windows_service_fixture.ps1 -Proxy target/release/tokenfold-proxy.exe
+          powershell.exe -NoProfile -NonInteractive -File tests/spikes/windows_service_fixture.ps1 -Proxy target/release/tokenfold-proxy.exe -Supervisor target/release/examples/tokenfold-supervisor.exe
 
   launchd-fixture-qualification:
     name: launchd-fixture-qualification (${{ matrix.os }})

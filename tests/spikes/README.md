@@ -124,6 +124,22 @@ bytes must match. No real Vertex region, external DNS, system trust changes,
 or provider calls are involved. This qualifies positive HTTP/TLS transport,
 not live IAM, streaming, rewrites, or route refusal.
 
+## Windows scheduled proxy recovery
+
+The labeled Windows draft job runs a single registration-triggered action on
+a disposable hosted runner. Task Scheduler starts a test-only Rust example,
+not a periodic task. The supervisor launches the same-directory proxy on
+loopback with an empty configuration and no persistent store. It permits
+one replacement after verified startup and abnormal exit, not after startup
+failure, a clean exit, or a changed proxy or configuration. Closing the
+supervisor's pipe requests proxy shutdown.
+
+The probe checks that a new healthy proxy owns the port under the same
+supervisor within 90 seconds. It then removes the task and checks cleanup.
+This tests supervised recovery, not Task Scheduler's restart policy,
+login, standard-user installation, or a supported Windows service command.
+Never run the registration path on a personal machine.
+
 ## macOS launchd identity fixture
 
 Run `python3 -B tests/spikes/test_launchd_fixture.py -v` for synthetic

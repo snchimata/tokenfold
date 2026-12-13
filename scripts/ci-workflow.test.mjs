@@ -160,8 +160,12 @@ test("Task Scheduler evidence requires a labeled same-repository draft on hosted
   assert.match(fixture, /github\.event_name == 'pull_request' &&\s+github\.event\.pull_request\.draft &&\s+github\.event\.pull_request\.head\.repo\.full_name == github\.repository &&\s+contains\(github\.event\.pull_request\.labels\.\*\.name, 'windows-service-qualification'\)/);
   assert.match(fixture, /permissions:\n      contents: read\n    runs-on: windows-2025/);
   assert.match(fixture, /if \('\$\{\{ runner\.environment \}\}' -ne 'github-hosted'\) \{ throw [\s\S]*persist-credentials: false/);
-  assert.match(fixture, /cargo build --locked --release -p tokenfold-proxy[\s\S]*TOKENFOLD_WINDOWS_SERVICE_FIXTURE: '1'/);
-  assert.match(fixture, /powershell\.exe -NoProfile -NonInteractive -File tests\/spikes\/windows_service_fixture\.ps1 -Proxy target\/release\/tokenfold-proxy\.exe/);
+  assert.match(fixture, /cargo build --locked --release -p tokenfold-proxy --bin tokenfold-proxy --example tokenfold-supervisor[\s\S]*TOKENFOLD_WINDOWS_SERVICE_FIXTURE: '1'/);
+  assert.match(fixture, /powershell\.exe -NoProfile -NonInteractive -File tests\/spikes\/windows_service_fixture\.ps1 -Proxy target\/release\/tokenfold-proxy\.exe -Supervisor target\/release\/examples\/tokenfold-supervisor\.exe/);
+  const probe = readFileSync(new URL("../tests/spikes/windows_service_fixture.ps1", import.meta.url), "utf8");
+  assert.match(probe, /\$action\.Path = \$supervisorExe[\s\S]*\$action\.Arguments = \[string\]\$port/);
+  assert.match(probe, /\$next\.ParentId -ne \$first\.ParentId -or \$next\.ParentStart -ne \$first\.ParentStart/);
+  assert.doesNotMatch(probe, /RestartCount|RestartInterval|\.Repetition|\.Run\(/);
   assert.doesNotMatch(fixture, /-Verb RunAs|continue-on-error:|secrets\.|: write|upload-artifact|ExecutionPolicy/i);
 });
 
