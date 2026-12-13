@@ -75,6 +75,41 @@ stop using references and replay the original content from the client;
 don't silently drop referenced data. Spend limits, metrics and response
 cache entries are local, not fleet-wide.
 
+## Claude Code cloud routes
+
+Use native Claude Code **2.1.337** in a trusted project. These experimental
+targets start their own stateless loopback proxy, not a shared service.
+Configure cloud authentication for the native client. Set identifiers in
+the launcher environment, not in project settings. Remove conflicting
+backend selectors and base URL overrides before previewing.
+
+```sh
+# Microsoft Foundry: bare resource name, not a URL
+ANTHROPIC_FOUNDRY_RESOURCE=example-resource tokenfold launch claude-foundry --dry-run
+# Vertex AI: project ID or number and a single matching region
+ANTHROPIC_VERTEX_PROJECT_ID=example-project CLOUD_ML_REGION=us-east5 tokenfold launch claude-vertex --dry-run
+```
+
+- [Foundry](https://code.claude.com/docs/en/microsoft-foundry): the child
+  uses a local `/anthropic` base. Requests go to the named resource under
+  `services.ai.azure.com` with one API key or bearer credential.
+- [Vertex](https://code.claude.com/docs/en/google-vertex-ai): the child
+  uses a local `/v1` base with a bearer credential. The project, location
+  and Anthropic publisher path must match the selected regional or global
+  Google endpoint. Do not use a per-model region override.
+- [Bedrock](#bedrock-through-a-signing-gateway): use your translating and
+  signing gateway. Tokenfold does not sign AWS requests.
+
+Remove `--dry-run` only when ready to contact the provider. Use `--model`
+for a deployed model and put native arguments after `--`. The launcher
+disables user, project and local Claude setting sources to prevent endpoint
+overrides. Managed policies still apply. The proxy rejects conflicting
+credentials, off-route requests and bodies outside its inspection limit.
+It does not sandbox the native client or its tools. Numeric loopback HTTP
+upstreams are for isolated fixtures with explicit **synthetic** credentials
+only, never cloud credentials. Local routing checks do not verify IAM,
+deployment availability or live provider responses.
+
 ## Bedrock through a signing gateway
 
 If your client already uses the AWS SDK, prefer [preparing Converse kwargs

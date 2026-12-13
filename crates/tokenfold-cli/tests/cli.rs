@@ -50,7 +50,12 @@ fn launch_lists_routes_without_discovering_agents_or_config() {
         .unwrap();
     assert!(output.status.success(), "{:?}", output);
     let list: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(list.as_array().unwrap().len(), 11);
+    assert_eq!(list.as_array().unwrap().len(), 13);
+    for (index, name) in [(11, "claude-foundry"), (12, "claude-vertex")] {
+        assert_eq!(list[index]["agent"], name);
+        assert_eq!(list[index]["routing"], "env");
+        assert_eq!(list[index]["recorded_version"], "2.1.337");
+    }
     assert_eq!(list[10]["agent"], "copilot");
     assert_eq!(list[10]["routing"], "env");
     assert_eq!(list[10]["upstream"], "https://api.openai.com");
@@ -194,9 +199,14 @@ fn launch_quiet_env_previews_exact_child_values_for_all_routes() {
         "vibe",
         "omp",
         "copilot",
+        "claude-foundry",
+        "claude-vertex",
     ] {
         let mut command = Command::new(bin());
         clear_gemini_env(&mut command);
+        if matches!(agent, "claude-foundry" | "claude-vertex") {
+            claude_cloud_env(&mut command, agent);
+        }
         command
             .args(["launch", agent, "--dry-run"])
             .env("PATH", root.join("no-binaries"))
@@ -288,6 +298,121 @@ fn launch_mcp_previews_only_session_registration_without_tokens_or_files() {
         assert!(!out.status.success());
         assert!(out.stdout.is_empty());
         assert!(String::from_utf8_lossy(&out.stderr).contains("--mcp"));
+    }
+    assert!(!root.exists());
+}
+
+fn claude_cloud_env(command: &mut Command, agent: &str) {
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        if name.starts_with("ANTHROPIC_") || name.starts_with("CLAUDE_CODE_") {
+            command.env_remove(key);
+        }
+    }
+    if agent == "claude-foundry" {
+        command
+            .env("ANTHROPIC_FOUNDRY_RESOURCE", "example-resource")
+            .env("ANTHROPIC_FOUNDRY_API_KEY", "private credential");
+    } else {
+        command
+            .env("ANTHROPIC_VERTEX_PROJECT_ID", "example-project")
+            .env("CLOUD_ML_REGION", "us-east5")
+            .env("GOOGLE_APPLICATION_CREDENTIALS", "private adc path");
+    }
+}
+
+#[test]
+fn launch_claude_cloud_pins_provider_paths_without_credentials_or_overrides() {
+    let root = unique_temp_dir("launch_claude_cloud");
+    let preview = |agent: &str, options: &[&str], overrides: &[(&str, &str)]| {
+        let mut command = Command::new(bin());
+        claude_cloud_env(&mut command, agent);
+        let output = command
+            .args(["launch", agent, "--dry-run"])
+            .args(options)
+            .env("TOKENFOLD_PORT", "8791")
+            .env("TOKENFOLD_DATA_DIR", root.join("data"))
+            .env("PATH", root.join("no-binaries"))
+            .envs(overrides.iter().copied())
+            .output()
+            .unwrap();
+        for bytes in [&output.stdout, &output.stderr] {
+            assert!(!String::from_utf8_lossy(bytes).contains("private "));
+        }
+        output
+    };
+    for (agent, backend, upstream, suffix, conflicting) in [
+        (
+            "claude-foundry",
+            "FOUNDRY",
+            "https://example-resource.services.ai.azure.com",
+            "/anthropic",
+            "CLAUDE_CODE_USE_VERTEX",
+        ),
+        (
+            "claude-vertex",
+            "VERTEX",
+            "https://us-east5-aiplatform.googleapis.com",
+            "/v1",
+            "CLAUDE_CODE_USE_FOUNDRY",
+        ),
+    ] {
+        let out = preview(agent, &[], &[]);
+        assert!(out.status.success(), "{agent}: {out:?}");
+        let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(plan["agent"], agent);
+        assert_eq!(plan["upstream"], upstream);
+        assert_eq!(plan["stateless"], true);
+        assert_eq!(plan["files"], serde_json::json!([]));
+        let env = &plan["env"];
+        let base = format!("ANTHROPIC_{backend}_BASE_URL");
+        assert_eq!(env[&base], format!("http://127.0.0.1:8791{suffix}"));
+        assert_eq!(env[format!("CLAUDE_CODE_USE_{backend}")], "1");
+        assert!(env.get("ANTHROPIC_BASE_URL").is_none());
+        for args in [
+            &["--mcp"][..],
+            &["--project-settings"],
+            &["--upstream", "https://elsewhere.invalid"],
+        ] {
+            let denied = preview(agent, args, &[]);
+            assert!(
+                !denied.status.success() && denied.stdout.is_empty(),
+                "{agent}: {args:?}"
+            );
+        }
+        for pair in [
+            (base.as_str(), "https://stale.invalid"),
+            (conflicting, "1"),
+            ("CLAUDE_CODE_USE_BEDROCK", "1"),
+        ] {
+            let denied = preview(agent, &[], &[pair]);
+            assert!(
+                !denied.status.success() && denied.stdout.is_empty(),
+                "{agent}: {pair:?}"
+            );
+        }
+    }
+    for (agent, key, invalid) in [
+        (
+            "claude-foundry",
+            "ANTHROPIC_FOUNDRY_RESOURCE",
+            "example.invalid",
+        ),
+        ("claude-foundry", "ANTHROPIC_FOUNDRY_RESOURCE", "user@other"),
+        (
+            "claude-vertex",
+            "ANTHROPIC_VERTEX_PROJECT_ID",
+            "example/other",
+        ),
+        ("claude-vertex", "CLOUD_ML_REGION", "us-east5.invalid"),
+    ] {
+        for value in ["", invalid] {
+            let denied = preview(agent, &[], &[(key, value)]);
+            assert!(
+                !denied.status.success() && denied.stdout.is_empty(),
+                "{agent}: {key}={value}"
+            );
+        }
     }
     assert!(!root.exists());
 }

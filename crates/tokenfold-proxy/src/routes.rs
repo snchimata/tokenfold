@@ -55,24 +55,7 @@ fn vertex_origin(prefix: &str) -> Option<String> {
     let (project, location) = prefix
         .strip_prefix("/v1/projects/")?
         .split_once("/locations/")?;
-    let lower = |byte: u8| byte.is_ascii_lowercase();
-    let lowercase_alnum = |byte: u8| lower(byte) || byte.is_ascii_digit();
-    let project_id = (6..=30).contains(&project.len())
-        && project.bytes().next().is_some_and(lower)
-        && project.bytes().last().is_some_and(lowercase_alnum)
-        && project
-            .bytes()
-            .all(|byte| lowercase_alnum(byte) || byte == b'-');
-    let project_number = project
-        .bytes()
-        .next()
-        .is_some_and(|byte| matches!(byte, b'1'..=b'9'))
-        && project.bytes().all(|byte| byte.is_ascii_digit())
-        && project.parse::<u64>().is_ok();
-    if !(project_id || project_number) {
-        return None;
-    }
-    tokenfold_core::models::vertex_origin_for_location(location)
+    tokenfold_core::proxy_registry::vertex_project_origin(project, location)
 }
 
 pub(crate) fn count_generation_path<'a>(method: &Method, path: &'a str) -> Option<&'a str> {

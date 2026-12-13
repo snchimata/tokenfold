@@ -283,6 +283,11 @@ providers and tools can still bypass this route. These targets are not a
 network sandbox. Check proxy traffic before relying on routing. The launcher
 accepts only the OpenAI origin or a numeric loopback HTTP test origin for them.
 
+For Claude Code 2.1.337 on [Microsoft Foundry or Vertex AI](docs/deployment.md#claude-code-cloud-routes),
+preview `tokenfold launch claude-foundry --dry-run` or
+`tokenfold launch claude-vertex --dry-run` with the cloud identifiers set.
+These variants do not use Claude subscription routing.
+
 For **GitHub Copilot CLI 1.0.110**, use a trusted project and an OpenAI
 provider key in `COPILOT_PROVIDER_API_KEY`, not a GitHub subscription token.
 Preview with `tokenfold launch copilot --dry-run`. This is a

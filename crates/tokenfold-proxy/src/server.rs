@@ -123,6 +123,7 @@ mod trim;
 pub(crate) use session_originals::Expansions;
 
 pub struct ProxyConfig {
+    pub(crate) claude_vertex_prefix: Option<String>,
     pub mcp_http: bool,
     pub started_at: Instant,
     pub service_profile: Option<&'static str>,
@@ -386,12 +387,41 @@ pub(crate) fn admit(
         .check(&headers, peer, unix_listener, path)
         .map_err(|(status, message)| error_response(status, message).1)?;
 
+    if let Some(cloud) = config.identity.claude_cloud.as_deref() {
+        match (&method, url.as_str()) {
+            (Method::Get, "/livez" | "/readyz" | "/health") => {}
+            (Method::Post, raw)
+                if raw == target.as_str()
+                    && claude_cloud_path(
+                        cloud,
+                        config.claude_vertex_prefix.as_deref(),
+                        &target,
+                    ) =>
+            {
+                if !claude_cloud_auth(cloud, &headers) {
+                    return Err(error_response(
+                        401,
+                        "Claude cloud requires one provider credential",
+                    )
+                    .1);
+                }
+                if !plain_launcher_json(&headers) {
+                    return Err(error_response(
+                        400,
+                        "Claude cloud requires plain JSON without request overrides",
+                    )
+                    .1);
+                }
+            }
+            _ => return Err(error_response(404, "unsupported Claude cloud route").1),
+        }
+    }
     if config.identity.copilot_passthrough {
         // Match the original target: project prefixes and query parameters are not BYOK routes.
         match (&method, url.as_str()) {
             (Method::Get, "/livez" | "/readyz" | "/health") => {}
             (Method::Post, "/v1/chat/completions") => {
-                if !copilot_headers(&headers) {
+                if !plain_launcher_json(&headers) {
                     return Err(error_response(
                         400,
                         "Copilot requires plain JSON without request overrides",
@@ -522,7 +552,9 @@ pub(crate) fn health_response(
                 "upstream_sha256": config.identity.upstream_sha256, "registered": config.identity.registered,
                 "reusable": config.identity.reusable
             });
-            if config.identity.copilot_passthrough {
+            if let Some(backend) = &config.identity.claude_cloud {
+                health["claude_cloud"] = json!(backend);
+            } else if config.identity.copilot_passthrough {
                 health["copilot_passthrough"] = json!(true);
             } else if guard::tcp_loopback(head.peer) {
                 health["dashboard"] = json!(true);
@@ -811,7 +843,57 @@ fn single_policy_header<'a>(headers: &'a [Header], name: &str) -> Result<Option<
     Ok(value)
 }
 
-fn copilot_headers(headers: &[Header]) -> bool {
+fn claude_cloud_auth(backend: &str, headers: &[Header]) -> bool {
+    let Some(scope) = lineage_credential_scope(headers) else {
+        return false;
+    };
+    if header_value(headers, "Cookie").is_some() {
+        return false;
+    }
+    let token =
+        |value: &str| !value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic() && b != b',');
+    match (scope[0], scope[1]) {
+        (Some(bearer), None) => bearer
+            .split_once(' ')
+            .is_some_and(|(scheme, key)| scheme.eq_ignore_ascii_case("Bearer") && token(key)),
+        (None, Some(key)) => backend == "foundry" && token(key),
+        _ => false,
+    }
+}
+
+fn claude_cloud_path(backend: &str, vertex_prefix: Option<&str>, target: &PathAndQuery) -> bool {
+    if target.query().is_some() && !(backend == "foundry" && target.query() == Some("beta=true")) {
+        return false;
+    }
+    let path = target.path();
+    match backend {
+        "foundry" => matches!(
+            path,
+            "/anthropic/v1/messages" | "/anthropic/v1/messages/count_tokens"
+        ),
+        "vertex" => {
+            let Some(suffix) = vertex_prefix.and_then(|prefix| path.strip_prefix(prefix)) else {
+                return false;
+            };
+            if suffix == "count-tokens:rawPredict" {
+                return true;
+            }
+            let Some((model, operation)) = suffix.split_once(':') else {
+                return false;
+            };
+            matches!(operation, "rawPredict" | "streamRawPredict")
+                && model.strip_prefix("claude-").is_some_and(|name| {
+                    !name.is_empty()
+                        && name.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'@')
+                        })
+                })
+        }
+        _ => false,
+    }
+}
+
+fn plain_launcher_json(headers: &[Header]) -> bool {
     let Ok(Some(content_type)) = single_policy_header(headers, "Content-Type") else {
         return false;
     };
@@ -2010,6 +2092,22 @@ fn handle_passthrough<'a>(
     let Some(uri) = upstream.request_uri(target) else {
         return error_response(400, "invalid HTTP request target");
     };
+    let claude_vertex = config.claude_vertex_prefix.is_some();
+    let vertex_count = claude_vertex && path.ends_with("/count-tokens:rawPredict");
+    if config.identity.claude_cloud.is_some() {
+        if uri.path() != path || body.len() > config.max_compress_bytes {
+            return error_response(400, "Claude cloud request outside inspection boundary");
+        }
+        let Ok(document) = tokenfold_core::safety::parse_unambiguous_json(&body) else {
+            return error_response(400, "invalid Claude cloud JSON");
+        };
+        if document["messages"].as_array().is_none_or(Vec::is_empty)
+            || (vertex_count && contains_secret(&body))
+            || (body.contains(&b'\\') && thinking::decoded_secret(&document))
+        {
+            return error_response(400, "invalid or sensitive Claude cloud request");
+        }
+    }
     if config.identity.copilot_passthrough
         && (uri.path() != path || body.len() > config.max_compress_bytes || !copilot_chat(&body))
     {
@@ -2032,8 +2130,14 @@ fn handle_passthrough<'a>(
     let route_header_scope = upstream.route_header_scope();
     // Count uses the generation policy, not its upstream URI or its publication rights.
     let generation = count_generation_path(&method, path);
-    let count_only = generation.is_some();
-    let route = generation.unwrap_or(path);
+    let count_only = generation.is_some() || vertex_count;
+    // Select the Messages adapter only after checking the owned Vertex route.
+    // The actual outbound URI remains the caller's complete, validated target.
+    let route = if claude_vertex {
+        "/v1/messages"
+    } else {
+        generation.unwrap_or(path)
+    };
     let (preset, target_tokens) = match effective_request_policy(config, headers, None, None) {
         Ok(defaults) => defaults,
         Err(message) => return error_response(400, &message),
@@ -2178,6 +2282,7 @@ fn handle_passthrough<'a>(
     // Both opaque and large bodies skip even the metadata parse. The compression cap does not
     // reject an already admitted body, and the forwarded bytes must stay untouched.
     let can_compress_json = config.compress
+        && !vertex_count
         && !encoded
         && !bypassed
         && !oversized
@@ -4727,11 +4832,64 @@ mod response_tests {
     use super::*;
 
     #[test]
+    fn claude_cloud_checks_one_provider_credential_and_exact_endpoint() {
+        let key = Header::from_bytes("X-Api-Key", "fixture").unwrap();
+        let bearer = Header::from_bytes("Authorization", "Bearer fixture").unwrap();
+        assert!(claude_cloud_auth("foundry", std::slice::from_ref(&key)));
+        assert!(!claude_cloud_auth("vertex", std::slice::from_ref(&key)));
+        for backend in ["foundry", "vertex"] {
+            assert!(claude_cloud_auth(backend, std::slice::from_ref(&bearer)));
+            for headers in [
+                vec![],
+                vec![Header::from_bytes("Authorization", "Bearer   ").unwrap()],
+                vec![bearer.clone(), bearer.clone()],
+                vec![key.clone(), bearer.clone()],
+                vec![key.clone(), key.clone()],
+            ] {
+                assert!(!claude_cloud_auth(backend, &headers));
+            }
+        }
+        let foundry = |target: &str| claude_cloud_path("foundry", None, &target.parse().unwrap());
+        assert!(foundry("/anthropic/v1/messages?beta=true"));
+        assert!(foundry("/anthropic/v1/messages/count_tokens"));
+        assert!(!foundry("/v1/messages"));
+        assert!(!foundry("/anthropic/v1/messages?key=fixture"));
+        let prefix = "/v1/projects/my-project/locations/us-east5/publishers/anthropic/models/";
+        let vertex = |suffix: &str| {
+            claude_cloud_path(
+                "vertex",
+                Some(prefix),
+                &format!("{prefix}{suffix}").parse().unwrap(),
+            )
+        };
+        assert!(vertex("claude-sonnet-4-6:streamRawPredict"));
+        assert!(vertex("claude-3@20240307:rawPredict"));
+        assert!(vertex("count-tokens:rawPredict"));
+        for invalid in [
+            "claude-sonnet:rawPredict?alt=sse",
+            "claude-3/extra:rawPredict",
+            "claude-3:generateContent",
+            "gemini:rawPredict",
+            "count-tokens:streamRawPredict",
+        ] {
+            assert!(!vertex(invalid));
+        }
+        assert!(!claude_cloud_path(
+            "vertex",
+            Some(prefix),
+            &format!("{prefix}claude-sonnet:rawPredict")
+                .replace("my-project", "other-project")
+                .parse()
+                .unwrap()
+        ));
+    }
+
+    #[test]
     fn copilot_requires_unique_chat_json_without_raw_or_escaped_secrets() {
         let media = Header::from_bytes("Content-Type", "application/json; charset=utf-8").unwrap();
-        assert!(copilot_headers(std::slice::from_ref(&media)));
-        assert!(!copilot_headers(&[media.clone(), media.clone()]));
-        assert!(!copilot_headers(&[
+        assert!(plain_launcher_json(std::slice::from_ref(&media)));
+        assert!(!plain_launcher_json(&[media.clone(), media.clone()]));
+        assert!(!plain_launcher_json(&[
             media,
             Header::from_bytes("Content-Encoding", "gzip").unwrap()
         ]));
@@ -4968,6 +5126,7 @@ mod response_tests {
                 stream: None,
             };
             let config = ProxyConfig {
+                claude_vertex_prefix: None,
                 mcp_http: false,
                 started_at: Instant::now(),
                 service_profile: None,

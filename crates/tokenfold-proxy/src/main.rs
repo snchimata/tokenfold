@@ -43,8 +43,8 @@ use tokenfold_core::config::proxy::{
 };
 use tokenfold_core::config::{AnalyticsSettings, CompressorControls, RetrievalRetention};
 use tokenfold_core::proxy_registry::{
-    LAUNCH_CODEX_API_ENV, LAUNCH_COPILOT_ENV, LAUNCH_REUSE_CONTRACT, MAX_RECORD_BYTES,
-    ProxyIdentity, ProxyRegistration, ProxyRun,
+    LAUNCH_CLAUDE_CLOUD_ENV, LAUNCH_CODEX_API_ENV, LAUNCH_COPILOT_ENV, LAUNCH_REUSE_CONTRACT,
+    MAX_RECORD_BYTES, ProxyIdentity, ProxyRegistration, ProxyRun,
 };
 use tokenfold_core::retrieval_store::RetrievalStore;
 
@@ -190,6 +190,28 @@ fn main() {
         && std::env::var_os(LAUNCH_CODEX_API_ENV).is_some_and(|value| value == "1");
     let copilot_passthrough =
         cli.launch_stdio && std::env::var_os(LAUNCH_COPILOT_ENV).is_some_and(|value| value == "1");
+    let claude_cloud = cli
+        .launch_stdio
+        .then(|| std::env::var_os(LAUNCH_CLAUDE_CLOUD_ENV))
+        .flatten();
+    if claude_cloud.is_some()
+        && (codex_api_key_only
+            || copilot_passthrough
+            || !cli.stateless
+            || cli.no_compress
+            || cli.observe
+            || cli.client_usage != "uncompressed"
+            || cli.uds.is_some()
+            || cli.mcp_http
+            || !cli.route_headers.is_empty()
+            || cli.upstream_provider.is_some()
+            || cli.http_proxy.is_some()
+            || cli.model_routes.is_some()
+            || cli.ca_bundle.is_some())
+    {
+        eprintln!("error: Claude cloud requires owned stateless direct routing without overrides");
+        std::process::exit(5);
+    }
     if copilot_passthrough
         && (codex_api_key_only
             || !cli.stateless
@@ -257,6 +279,22 @@ fn main() {
     .unwrap_or_else(|message| {
         eprintln!("error: {message}");
         std::process::exit(5);
+    });
+    let claude_cloud = claude_cloud.map(|backend| {
+        let backend = backend.to_str().unwrap_or_default();
+        let expected = tokenfold_core::proxy_registry::claude_cloud_origin(backend);
+        let mock = direct_loopback && !default_uses_tls && upstream.parse::<ureq::http::Uri>().is_ok_and(|uri| uri.path() == "/");
+        if outbound_proxy.is_some() || expected.as_deref().is_none_or(|origin| !mock && upstream != origin) {
+            eprintln!("error: invalid Claude cloud backend or upstream; expected the direct regional or resource origin");
+            std::process::exit(5);
+        }
+        backend.to_owned()
+    });
+    let claude_vertex_prefix = (claude_cloud.as_deref() == Some("vertex")).then(|| {
+        // Project and location were validated while deriving the pinned origin.
+        let project = std::env::var("ANTHROPIC_VERTEX_PROJECT_ID").expect("validated project");
+        let region = std::env::var("CLOUD_ML_REGION").expect("validated region");
+        format!("/v1/projects/{project}/locations/{region}/publishers/anthropic/models/")
     });
     if copilot_passthrough && outbound_proxy.is_some() {
         eprintln!("error: Copilot BYOK requires a direct upstream");
@@ -448,6 +486,7 @@ fn main() {
     identity.uncompressed_client_usage = cli.client_usage == "uncompressed";
     identity.codex_api_key_only = codex_api_key_only;
     identity.copilot_passthrough = copilot_passthrough;
+    identity.claude_cloud = claude_cloud;
     identity.reusable = identity.registered
         && !cli.mcp_http
         && !cli.launch_stdio
@@ -499,6 +538,7 @@ fn main() {
         })
     });
     let config = server::ProxyConfig {
+        claude_vertex_prefix,
         wire_debug,
         attribution_agent,
         attribution_project,

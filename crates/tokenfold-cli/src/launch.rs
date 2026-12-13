@@ -29,7 +29,7 @@ const QUIET_ENV: [(&str, &str); 6] = [
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 enum Agent {
     Claude,
     Codex,
@@ -42,6 +42,26 @@ enum Agent {
     Vibe,
     Omp,
     Copilot,
+    ClaudeFoundry,
+    ClaudeVertex,
+}
+
+impl Agent {
+    fn cloud(self) -> Option<&'static str> {
+        match self {
+            Self::ClaudeFoundry => Some("foundry"),
+            Self::ClaudeVertex => Some("vertex"),
+            _ => None,
+        }
+    }
+
+    fn claude_base(self) -> (&'static str, &'static str) {
+        match self {
+            Self::ClaudeFoundry => ("ANTHROPIC_FOUNDRY_BASE_URL", "/anthropic"),
+            Self::ClaudeVertex => ("ANTHROPIC_VERTEX_BASE_URL", "/v1"),
+            _ => ("ANTHROPIC_BASE_URL", ""),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -60,7 +80,7 @@ struct Target<'a> {
     recorded_version: &'static str,
 }
 
-const TARGETS: [Target<'static>; 11] = [
+const TARGETS: [Target<'static>; 13] = [
     Target {
         agent: Agent::Claude,
         routing: Routing::Env,
@@ -126,6 +146,18 @@ const TARGETS: [Target<'static>; 11] = [
         routing: Routing::Env,
         upstream: "https://api.openai.com",
         recorded_version: "1.0.110",
+    },
+    Target {
+        agent: Agent::ClaudeFoundry,
+        routing: Routing::Env,
+        upstream: "https://<resource>.services.ai.azure.com",
+        recorded_version: "2.1.337",
+    },
+    Target {
+        agent: Agent::ClaudeVertex,
+        routing: Routing::Env,
+        upstream: "https://<region>-aiplatform.googleapis.com",
+        recorded_version: "2.1.337",
     },
 ];
 
@@ -289,12 +321,17 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
         }
         target.routing = Routing::File;
     }
-    let vertex = if agent == Agent::Gemini {
+    let cloud = agent.cloud();
+    let origin = if let Some(backend) = cloud {
+        Some(tokenfold_core::proxy_registry::claude_cloud_origin(backend)
+            .ok_or_else(|| invalid("Claude cloud requires ANTHROPIC_FOUNDRY_RESOURCE or ANTHROPIC_VERTEX_PROJECT_ID and CLOUD_ML_REGION for the selected backend"))?)
+    } else if agent == Agent::Gemini {
         gemini_vertex_origin()?
     } else {
         None
     };
-    if let Some(origin) = vertex.as_deref() {
+    let vertex = agent == Agent::Gemini && origin.is_some();
+    if let Some(origin) = origin.as_deref() {
         target.upstream = origin;
     }
     let upstream = runtime::upstream(args.upstream.as_deref().unwrap_or(target.upstream))?;
@@ -320,7 +357,8 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
         }
         port = crate::service::PROFILE_PORT;
     }
-    let stateless = args.stateless || matches!(agent, Agent::Codex | Agent::Copilot);
+    let stateless =
+        args.stateless || cloud.is_some() || matches!(agent, Agent::Codex | Agent::Copilot);
     let wire_debug = args.wire_debug.as_deref();
     if stateless && wire_debug.is_some() {
         return Err(invalid("--wire-debug requires a stateful Claude launch"));
@@ -380,9 +418,57 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
                 });
             }
         }
-        Agent::Claude => {
+        Agent::Claude | Agent::ClaudeFoundry | Agent::ClaudeVertex => {
+            if cloud.is_some() {
+                let backend_flag = if agent == Agent::ClaudeFoundry {
+                    "CLAUDE_CODE_USE_FOUNDRY"
+                } else {
+                    "CLAUDE_CODE_USE_VERTEX"
+                };
+                if args.mcp
+                    || (upstream != target.upstream && !upstream.starts_with("http://"))
+                    || runtime::conflicting_backend(Some(backend_flag))
+                    || [
+                        "ANTHROPIC_BASE_URL",
+                        "ANTHROPIC_FOUNDRY_BASE_URL",
+                        "ANTHROPIC_VERTEX_BASE_URL",
+                    ]
+                    .iter()
+                    .any(|key| env::var_os(key).is_some())
+                {
+                    return Err(invalid(
+                        "Claude cloud requires its derived origin, no conflicting endpoints or backends, and no launcher MCP",
+                    ));
+                }
+                if args
+                    .forwarded
+                    .iter()
+                    .take_while(|arg| *arg != "--")
+                    .any(|arg| {
+                        matches!(
+                            arg.to_string_lossy().split('=').next(),
+                            Some(
+                                "--settings"
+                                    | "--setting-sources"
+                                    | "--remote"
+                                    | "--bare"
+                                    | "--sdk-url"
+                                    | "--chrome"
+                            )
+                        )
+                    })
+                {
+                    return Err(invalid(
+                        "Claude cloud does not accept routing or settings overrides",
+                    ));
+                }
+                env.insert(backend_flag, "1".into());
+                // Project and user settings can replace the managed endpoint.
+                argv.extend(["--setting-sources".into(), String::new()]);
+            }
             if !args.project_settings {
-                env.insert("ANTHROPIC_BASE_URL", local);
+                let (key, suffix) = agent.claude_base();
+                env.insert(key, format!("{local}{suffix}"));
             }
             if let Some(search) = args.tool_search.as_deref() {
                 if !valid_tool_search(search) {
@@ -600,14 +686,14 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
                     "Gemini requires the selected Google API origin or numeric loopback HTTP",
                 ));
             }
-            let (key, other) = if vertex.is_some() {
+            let (key, other) = if vertex {
                 ("GOOGLE_VERTEX_BASE_URL", "GOOGLE_GEMINI_BASE_URL")
             } else {
                 ("GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL")
             };
             if !args.dry_run {
                 let set = |name| env::var(name).is_ok_and(|value| !value.trim().is_empty());
-                if vertex.is_some() {
+                if vertex {
                     if !(set("GOOGLE_API_KEY")
                         || set("GOOGLE_CLOUD_PROJECT")
                         || set("GOOGLE_CLOUD_PROJECT_ID"))
@@ -746,7 +832,15 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
                 Ok((child, None))
             });
         }
-        let mut child = runtime::claude_command()?;
+        let mut child = if cloud.is_some() {
+            runtime::cloud_command(
+                agent,
+                target.recorded_version,
+                upstream.starts_with("http://"),
+            )?
+        } else {
+            runtime::claude_command()?
+        };
         child.envs(env);
         return runtime::run(agent, config, &upstream, port, mode, None, |address| {
             let local = format!("http://{address}");
@@ -761,7 +855,8 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
                     &local,
                 )?)
             } else {
-                child.env("ANTHROPIC_BASE_URL", local);
+                let (key, suffix) = agent.claude_base();
+                child.env(key, format!("{local}{suffix}"));
                 None
             };
             Ok((child, route))
@@ -820,7 +915,9 @@ fn mcp_args(agent: Agent, local: &str) -> [String; 2] {
             }}});
             ["--mcp-config".into(), config.to_string()]
         }
-        Agent::Opencode
+        Agent::ClaudeFoundry
+        | Agent::ClaudeVertex
+        | Agent::Opencode
         | Agent::Gemini
         | Agent::Aider
         | Agent::Goose

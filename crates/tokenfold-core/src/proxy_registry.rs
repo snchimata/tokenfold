@@ -22,6 +22,54 @@ pub const LAUNCH_CODEX_API_ENV: &str = "TOKENFOLD_LAUNCH_CODEX_API";
 /// Internal marker for an owned, stateless Copilot BYOK passthrough proxy.
 pub const LAUNCH_COPILOT_ENV: &str = "TOKENFOLD_LAUNCH_COPILOT";
 
+/// Internal marker for a launcher-owned Claude cloud route.
+pub const LAUNCH_CLAUDE_CLOUD_ENV: &str = "TOKENFOLD_LAUNCH_CLAUDE_CLOUD";
+
+/// Only literal project IDs or numbers may form a Vertex route.
+pub fn vertex_project_origin(project: &str, location: &str) -> Option<String> {
+    let lower = |byte: u8| byte.is_ascii_lowercase();
+    let lowercase_alnum = |byte: u8| lower(byte) || byte.is_ascii_digit();
+    let project_id = (6..=30).contains(&project.len())
+        && project.bytes().next().is_some_and(lower)
+        && project.bytes().last().is_some_and(lowercase_alnum)
+        && project
+            .bytes()
+            .all(|byte| lowercase_alnum(byte) || byte == b'-');
+    let project_number = project
+        .bytes()
+        .next()
+        .is_some_and(|byte| matches!(byte, b'1'..=b'9'))
+        && project.bytes().all(|byte| byte.is_ascii_digit())
+        && project.parse::<u64>().is_ok();
+    if !(project_id || project_number) {
+        return None;
+    }
+    crate::models::vertex_origin_for_location(location)
+}
+
+fn foundry_origin(resource: &str) -> Option<String> {
+    ((2..=63).contains(&resource.len())
+        && !resource.starts_with('-')
+        && !resource.ends_with('-')
+        && resource
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+    .then(|| format!("https://{resource}.services.ai.azure.com"))
+}
+
+/// Derive the same pinned origin independently in the launcher and its proxy.
+pub fn claude_cloud_origin(backend: &str) -> Option<String> {
+    let read = |name: &str| std::env::var(name).ok();
+    match backend {
+        "foundry" => foundry_origin(&read("ANTHROPIC_FOUNDRY_RESOURCE")?),
+        "vertex" => vertex_project_origin(
+            &read("ANTHROPIC_VERTEX_PROJECT_ID")?,
+            &read("CLOUD_ML_REGION")?,
+        ),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyIdentity {
     pub service: String,
@@ -46,6 +94,9 @@ pub struct ProxyIdentity {
     /// The owned Copilot proxy has pinned the provider bearer and disabled rewrites.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub copilot_passthrough: bool,
+    /// Present only for an owned, origin-pinned Claude cloud launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_cloud: Option<String>,
 }
 
 impl ProxyIdentity {
@@ -69,6 +120,7 @@ impl ProxyIdentity {
             uncompressed_client_usage: false,
             codex_api_key_only: false,
             copilot_passthrough: false,
+            claude_cloud: None,
         }
     }
 }
@@ -244,6 +296,29 @@ impl Drop for ProxyRegistration {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cloud_origins_reject_authority_and_path_injection() {
+        assert_eq!(
+            super::foundry_origin("my-resource").as_deref(),
+            Some("https://my-resource.services.ai.azure.com")
+        );
+        for resource in [
+            "a.b",
+            "evil@other",
+            "a/b",
+            "-bad",
+            "bad-",
+            "a:b",
+            "a?b",
+            "a#b",
+        ] {
+            assert!(super::foundry_origin(resource).is_none());
+        }
+        assert!(super::vertex_project_origin("valid-project", "global").is_some());
+        assert!(super::vertex_project_origin("valid-project/other", "global").is_none());
+        assert!(super::vertex_project_origin("valid-project", "us-east5.evil").is_none());
+    }
+
     use super::*;
 
     #[test]

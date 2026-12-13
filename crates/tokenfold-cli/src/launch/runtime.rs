@@ -10,7 +10,7 @@ use std::{env, thread};
 
 use tokenfold_core::TokenFoldError;
 use tokenfold_core::proxy_registry::{
-    LAUNCH_CODEX_API_ENV, LAUNCH_COPILOT_ENV, MAX_RECORD_BYTES, ProxyRun,
+    LAUNCH_CLAUDE_CLOUD_ENV, LAUNCH_CODEX_API_ENV, LAUNCH_COPILOT_ENV, MAX_RECORD_BYTES, ProxyRun,
 };
 use tokenfold_core::retrieval_store::hex_sha256;
 use tokenfold_core::transforms::redaction::contains_secret;
@@ -50,6 +50,10 @@ pub(crate) fn upstream(raw: &str) -> Result<String, TokenFoldError> {
 }
 
 pub(crate) fn claude_cloud_backend() -> bool {
+    conflicting_backend(None)
+}
+
+pub(super) fn conflicting_backend(selected: Option<&str>) -> bool {
     [
         "CLAUDE_CODE_USE_ANTHROPIC_AWS",
         "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
@@ -60,9 +64,45 @@ pub(crate) fn claude_cloud_backend() -> bool {
     ]
     .into_iter()
     .any(|backend| {
-        env::var_os(backend)
-            .is_some_and(|value| !value.is_empty() && value != "0" && value != "false")
+        Some(backend) != selected
+            && env::var_os(backend)
+                .is_some_and(|value| !value.is_empty() && value != "0" && value != "false")
     })
+}
+
+pub(super) fn cloud_command(
+    agent: super::Agent,
+    version: &str,
+    loopback: bool,
+) -> Result<Command, TokenFoldError> {
+    // Never ask a cloud credential chain for tokens destined for a local test server.
+    if loopback {
+        let explicit = if agent == super::Agent::ClaudeFoundry {
+            env::var_os("ANTHROPIC_FOUNDRY_API_KEY").is_some_and(|s| !s.is_empty())
+                && env::var_os("ANTHROPIC_FOUNDRY_AUTH_TOKEN").is_none()
+        } else {
+            env::var("CLAUDE_CODE_SKIP_VERTEX_AUTH").as_deref() == Ok("1")
+                && env::var_os("ANTHROPIC_AUTH_TOKEN").is_some_and(|s| !s.is_empty())
+        };
+        if !explicit {
+            return Err(super::invalid(
+                "Claude cloud loopback testing requires explicit test credentials, not automatic cloud authentication",
+            ));
+        }
+    }
+    let mut command = local_command("claude")?;
+    let mut probe = Command::new(command.get_program());
+    probe
+        .arg("--version")
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+    let expected = format!("{version} (Claude Code)");
+    if !probe_output(probe, false).is_some_and(|out| out.trim() == expected) {
+        return Err(super::invalid(&format!(
+            "Claude cloud launch requires Claude Code {version}"
+        )));
+    }
+    command.env_remove("ANTHROPIC_FOUNDRY_RESOURCE");
+    Ok(command)
 }
 
 pub(super) fn claude_command() -> Result<Command, TokenFoldError> {
@@ -317,6 +357,9 @@ pub(super) fn run(
     if agent == super::Agent::Copilot {
         options.extend(["--no-compress".into(), "--no-env-proxy".into()]);
     }
+    if agent.cloud().is_some() {
+        options.push("--no-env-proxy".into());
+    }
     if agent == super::Agent::Gemini {
         options.extend(["--upstream-provider".into(), "gemini".into()]);
     }
@@ -435,6 +478,21 @@ fn start_proxy(
     } else {
         command.env_remove(LAUNCH_COPILOT_ENV);
     }
+    if let Some(backend) = agent.cloud() {
+        command.env(LAUNCH_CLAUDE_CLOUD_ENV, backend);
+        for key in [
+            "ANTHROPIC_FOUNDRY_API_KEY",
+            "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "AZURE_CLIENT_SECRET",
+        ] {
+            command.env_remove(key);
+        }
+    } else {
+        command.env_remove(LAUNCH_CLAUDE_CLOUD_ENV);
+    }
     if agent == super::Agent::Codex {
         command.env(LAUNCH_CODEX_API_ENV, "1");
     } else {
@@ -531,6 +589,7 @@ impl OwnedProxy {
                 == matches!(agent, super::Agent::Codex | super::Agent::Copilot)
             || run.identity.codex_api_key_only != (agent == super::Agent::Codex)
             || run.identity.copilot_passthrough != (agent == super::Agent::Copilot)
+            || run.identity.claude_cloud.as_deref() != agent.cloud()
             || (stateless && run.identity.registered)
             || self.0.try_wait()?.is_some()
         {
