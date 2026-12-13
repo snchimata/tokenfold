@@ -181,6 +181,10 @@ test('fresh packed install outside checkout: public SDK, CLI launcher, missing a
     const packedTestCounts=Object.fromEntries([...installedTests.matchAll(/^# (tests|pass|skipped) (\d+)$/gm)]
       .map(([,key,count])=>[key,Number(count)]));
     assert.ok(packedTestCounts.pass > 0);
+    if (installedSuiteEnv.TOKENFOLD_TEST_PYTHON) {
+      // A green suite with a missing or skipped native close test is not closure evidence.
+      assert.match(installedTests, /^ok \d+ - close rejects an admitted waiting score and concurrent cold warmups own one child$/m);
+    }
     copyFileSync(join(facade,'test/fit-types.ts'),join(install,'fit-types.ts'));
     execFileSync(process.execPath,[join(facade,'node_modules/typescript/bin/tsc'),'--noEmit','--strict','--target','ES2022','--lib','ES2024','--module','NodeNext','--moduleResolution','NodeNext','--typeRoots',join(facade,'node_modules/@types'),'fit-types.ts'],{cwd:install,stdio:'pipe'});
     const addon=join(install,'node_modules/@tokenfold',`native-${platform}`,'tokenfold.node');
