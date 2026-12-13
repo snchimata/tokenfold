@@ -49,6 +49,30 @@ pub(crate) fn upstream(raw: &str) -> Result<String, TokenFoldError> {
     Ok(format!("{scheme}://{authority}"))
 }
 
+pub(super) fn validate_https_origin(origin: &str) -> Result<(), TokenFoldError> {
+    // runtime::upstream already rejects paths, userinfo, queries, fragments and bad ports.
+    let uri: http::Uri = upstream(origin)?
+        .parse()
+        .map_err(|_| super::invalid("invalid provider origin"))?;
+    let host = uri.host().unwrap_or_default();
+    if uri.scheme_str() != Some("https")
+        || host.len() > 253
+        || !host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return Err(super::invalid(
+            "expected an HTTPS origin with a valid DNS hostname",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn claude_cloud_backend() -> bool {
     conflicting_backend(None)
 }
@@ -241,7 +265,7 @@ fn codex_probe(path: &Path, args: &[&str], read_stderr: bool) -> Option<String> 
     probe_output(command, read_stderr)
 }
 
-fn probe_output(mut command: Command, read_stderr: bool) -> Option<String> {
+pub(super) fn probe_output(mut command: Command, read_stderr: bool) -> Option<String> {
     command
         .stdin(Stdio::null())
         .stdout(if read_stderr {
@@ -357,7 +381,12 @@ pub(super) fn run(
     if agent == super::Agent::Copilot {
         options.extend(["--no-compress".into(), "--no-env-proxy".into()]);
     }
-    if agent.cloud().is_some() {
+    if agent.cloud().is_some()
+        || matches!(
+            agent,
+            super::Agent::Grok | super::Agent::Droid | super::Agent::Hermes
+        )
+    {
         options.push("--no-env-proxy".into());
     }
     if agent == super::Agent::Gemini {
@@ -469,6 +498,20 @@ fn start_proxy(
             )
         })?;
     let mut command = Command::new(path);
+    if matches!(
+        agent,
+        super::Agent::Grok | super::Agent::Droid | super::Agent::Hermes
+    ) {
+        for key in [
+            "OPENAI_API_KEY",
+            "XAI_API_KEY",
+            "FACTORY_API_KEY",
+            "TOKENFOLD_DROID_API_KEY",
+            "TOKENFOLD_HERMES_API_KEY",
+        ] {
+            command.env_remove(key);
+        }
+    }
     if let Some(token) = mcp_token {
         command.env("TOKENFOLD_PROXY_TOKEN", token);
     }

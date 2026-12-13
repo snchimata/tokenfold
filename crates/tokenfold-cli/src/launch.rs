@@ -1,3 +1,4 @@
+mod droid;
 mod reuse;
 mod runtime;
 pub(crate) use runtime::{claude_cloud_backend, upstream};
@@ -44,6 +45,9 @@ enum Agent {
     Copilot,
     ClaudeFoundry,
     ClaudeVertex,
+    Grok,
+    Droid,
+    Hermes,
 }
 
 impl Agent {
@@ -80,7 +84,7 @@ struct Target<'a> {
     recorded_version: &'static str,
 }
 
-const TARGETS: [Target<'static>; 13] = [
+const TARGETS: [Target<'static>; 16] = [
     Target {
         agent: Agent::Claude,
         routing: Routing::Env,
@@ -159,6 +163,24 @@ const TARGETS: [Target<'static>; 13] = [
         upstream: "https://<region>-aiplatform.googleapis.com",
         recorded_version: "2.1.337",
     },
+    Target {
+        agent: Agent::Grok,
+        routing: Routing::Env,
+        upstream: "https://api.x.ai",
+        recorded_version: "1.0.112",
+    },
+    Target {
+        agent: Agent::Droid,
+        routing: Routing::File,
+        upstream: "https://api.openai.com",
+        recorded_version: droid::VERSION,
+    },
+    Target {
+        agent: Agent::Hermes,
+        routing: Routing::File,
+        upstream: "https://api.openai.com",
+        recorded_version: "0.19.0",
+    },
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
@@ -202,7 +224,7 @@ pub(crate) struct LaunchArgs {
     /// Add a model ID to OpenCode's local provider (repeatable).
     #[arg(long, conflicts_with_all = ["list", "print_setup"])]
     extra_model: Vec<String>,
-    /// Model name for Claude Code, OpenCode or Copilot BYOK.
+    /// Model name for Claude Code, OpenCode, Copilot BYOK, Grok, Droid or Hermes.
     #[arg(long)]
     model: Option<String>,
     /// Claude Code tool search: true, auto, auto:N (0–100), or false.
@@ -357,23 +379,166 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
         }
         port = crate::service::PROFILE_PORT;
     }
-    let stateless =
-        args.stateless || cloud.is_some() || matches!(agent, Agent::Codex | Agent::Copilot);
+    let stateless = args.stateless
+        || cloud.is_some()
+        || matches!(
+            agent,
+            Agent::Codex | Agent::Copilot | Agent::Droid | Agent::Grok
+        );
     let wire_debug = args.wire_debug.as_deref();
     if stateless && wire_debug.is_some() {
         return Err(invalid("--wire-debug requires a stateful Claude launch"));
     }
     let mode = match args.service_profile {
         Some(profile) => runtime::ProxyMode::Service(profile),
-        None if args.mcp || stateless || wire_debug.is_some() => runtime::ProxyMode::Owned {
-            stateless,
-            mcp: args.mcp,
-            wire_debug,
-        },
+        None if args.mcp || stateless || wire_debug.is_some() || agent == Agent::Hermes => {
+            runtime::ProxyMode::Owned {
+                stateless,
+                mcp: args.mcp,
+                wire_debug,
+            }
+        }
         None => runtime::ProxyMode::Automatic,
     };
     let local = format!("http://127.0.0.1:{port}");
     match agent {
+        Agent::Droid => return droid::run(&args, config, &upstream, port, mode, env),
+        Agent::Grok | Agent::Hermes => {
+            let hermes = agent == Agent::Hermes;
+            if args.one_million
+                || args.tool_search.is_some()
+                || wire_debug.is_some()
+                || (args.mcp && !hermes)
+                || (!hermes && upstream != target.upstream && !upstream.starts_with("http://"))
+            {
+                return Err(invalid(
+                    "use the registered agent origin or numeric loopback HTTP, without conflicting launcher options",
+                ));
+            }
+            if hermes
+                && ["HERMES_SAFE_MODE", "HERMES_IGNORE_USER_CONFIG"]
+                    .iter()
+                    .any(|name| env::var_os(name).is_some())
+            {
+                return Err(invalid(
+                    "Hermes requires its isolated configuration; cannot override safe mode",
+                ));
+            }
+            let (name, key, home_var, flag) = if hermes {
+                let key = if upstream != target.upstream && !upstream.starts_with("http://") {
+                    runtime::validate_https_origin(&upstream)?;
+                    "TOKENFOLD_HERMES_API_KEY"
+                } else {
+                    "OPENAI_API_KEY"
+                };
+                ("hermes", key, "HERMES_HOME", "-q")
+            } else {
+                ("grok", "XAI_API_KEY", "GROK_HOME", "-p")
+            };
+            let prompt = match args.forwarded.as_slice() {
+                [] if args.dry_run => None,
+                [value] | [_, value]
+                    if (args.forwarded.len() == 1 || args.forwarded[0] == flag)
+                        && !value.is_empty()
+                        && !value.to_string_lossy().starts_with('-') =>
+                {
+                    Some(value)
+                }
+                _ => {
+                    return Err(invalid(
+                        "expected one prompt after -- without native overrides",
+                    ));
+                }
+            };
+            let model = args.model.as_deref().unwrap_or("gpt-4o-mini");
+            if !plain_model(model) || model.eq_ignore_ascii_case("auto") {
+                return Err(invalid("expected a plain provider model identifier"));
+            }
+            env.insert(home_var, "$TEMP".into());
+            if hermes {
+                argv.extend(["chat".into(), "--provider".into(), "custom".into()]);
+            } else {
+                env.insert("GROK_DISABLE_AUTOUPDATER", "1".into());
+            }
+            // Grok validates an explicit model against discovery even for its native default.
+            if hermes || args.model.is_some() {
+                argv.extend(["--model".into(), model.to_owned()]);
+            }
+            argv.push(flag.into());
+            let grok_env = |base: &str| {
+                [
+                    ("GROK_XAI_API_BASE_URL", format!("{base}/v1")),
+                    ("GROK_MODELS_BASE_URL", format!("{base}/v1")),
+                    ("GROK_MODELS_LIST_URL", format!("{base}/v1/models")),
+                ]
+            };
+            if args.dry_run {
+                if !hermes {
+                    env.extend(grok_env(&local));
+                }
+            } else {
+                if env::var_os(key).is_none_or(|s| s.is_empty()) {
+                    return Err(invalid(&format!("{name} requires {key}")));
+                }
+                let home = crate::rtk::CaptureDir::private()?;
+                let mut child = runtime::local_command(name)?;
+                let mut probe = std::process::Command::new(child.get_program());
+                for command in [&mut child, &mut probe] {
+                    command
+                        .envs(&env)
+                        .env(home_var, &home.0)
+                        .env_remove("CUSTOM_BASE_URL")
+                        .env_remove("OPENAI_BASE_URL")
+                        .env_remove("OPENAI_API_BASE");
+                    for other in [
+                        "OPENAI_API_KEY",
+                        "TOKENFOLD_HERMES_API_KEY",
+                        "XAI_API_KEY",
+                        "CUSTOM_API_KEY",
+                    ] {
+                        if other != key {
+                            command.env_remove(other);
+                        }
+                    }
+                }
+                probe.env_remove(key).arg("--version");
+                let expected = if hermes {
+                    format!("Hermes Agent v{} ", target.recorded_version)
+                } else {
+                    format!("grok {} ", target.recorded_version)
+                };
+                if !runtime::probe_output(probe, false).is_some_and(|s| s.starts_with(&expected)) {
+                    return Err(invalid(&format!(
+                        "{name} requires version {}",
+                        target.recorded_version
+                    )));
+                }
+                child.args(&argv).arg(prompt.expect("validated prompt"));
+                return runtime::run(agent, config, &upstream, port, mode, None, |address| {
+                    let base = format!("http://{address}");
+                    if hermes {
+                        let mut settings = serde_json::json!({
+                            "model": {"default": model, "provider": "custom",
+                                "base_url": format!("{base}/v1"), "api_key": format!("${{{key}}}")}
+                        });
+                        if args.mcp {
+                            settings["mcp_servers"] = serde_json::json!({"tokenfold": {
+                                "url": format!("{base}/mcp"),
+                                "headers": {"X-TokenFold-Proxy-Token": format!("${{{MCP_TOKEN_ENV}}}")},
+                                "skip_preflight": true,
+                                "tools": {"include": ["tokenfold_retrieve"]}
+                            }});
+                        }
+                        let file = std::fs::File::create_new(home.0.join("config.yaml"))?;
+                        serde_json::to_writer(file, &settings)
+                            .map_err(|_| invalid("cannot write Hermes settings"))?;
+                    } else {
+                        child.envs(grok_env(&base));
+                    }
+                    Ok((child, None))
+                });
+            }
+        }
         Agent::Copilot => {
             if args.mcp
                 || args.one_million
@@ -862,7 +1027,7 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
             Ok((child, route))
         });
     }
-    if args.mcp {
+    if args.mcp && agent != Agent::Hermes {
         let registration = mcp_args(agent, &format!("http://127.0.0.1:{port}"));
         if matches!(agent, Agent::Claude) {
             argv.splice(..0, registration);
@@ -879,7 +1044,9 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
             },
             env,
             argv,
-            files: if agent == Agent::Omp {
+            files: if agent == Agent::Hermes {
+                &["$TEMP/config.yaml"]
+            } else if agent == Agent::Omp {
                 &["$TOKENFOLD_DATA_DIR/omp/models.yml"]
             } else if args.standalone {
                 &[".opencode/tokenfold.json"]
@@ -925,6 +1092,9 @@ fn mcp_args(agent: Agent, local: &str) -> [String; 2] {
         | Agent::Kimi
         | Agent::Vibe
         | Agent::Omp
+        | Agent::Grok
+        | Agent::Hermes
+        | Agent::Droid
         | Agent::Copilot => {
             unreachable!("target rejects --mcp")
         }

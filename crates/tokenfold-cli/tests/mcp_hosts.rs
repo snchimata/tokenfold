@@ -201,3 +201,54 @@ fn mcp_hosts_refuse_to_shadow_an_alternate_project_configuration() {
         assert_eq!(fs::read(path).unwrap(), b"{}\n");
     }
 }
+
+#[test]
+fn grok_build_installs_only_project_stdio_toml_and_refuses_drift() {
+    let project = Project::new("grok-build");
+    let path = project.0.join(".grok/config.toml");
+    let init = ["init", "--agent", "grok-build"];
+    let undo = ["uninit", "--agent", "grok-build"];
+    project.run(&["init", "--agent", "grok-build", "--dry-run"], true);
+    assert_eq!(fs::read_dir(&project.0).unwrap().count(), 0);
+    for flag in [
+        "--route",
+        "--global",
+        "--hook",
+        "--output-hook",
+        "--companion-mcp=serena",
+    ] {
+        project.run(&[init[0], init[1], init[2], flag], false);
+    }
+    project.run(&init, true);
+    let data = fs::read_to_string(&path)
+        .unwrap()
+        .parse::<toml::Table>()
+        .unwrap();
+    let server = &data["mcp_servers"]["tokenfold"];
+    assert!(Path::new(server["command"].as_str().unwrap()).is_absolute());
+    assert_eq!(
+        server["args"],
+        toml::Value::Array(vec!["mcp".into(), "serve".into()])
+    );
+    assert_eq!(data.len(), 1);
+    project.run(&["init", "--agent", "grok-build", "--mcp"], true);
+    project.run(&["uninit", "--all"], true);
+    assert!(!path.exists());
+
+    let foreign = "[mcp_servers.tokenfold]\ncommand = 'private-canary'\n";
+    fs::write(&path, foreign).unwrap();
+    project.run(&init, false);
+    assert_eq!(fs::read_to_string(&path).unwrap(), foreign);
+    let original = "# private-canary\r\n[mcp_servers.other]\r\ncommand = 'other'\r\n";
+    fs::write(&path, original).unwrap();
+    project.run(&init, true);
+    let installed = fs::read_to_string(&path).unwrap();
+    assert!(installed.ends_with(original));
+    let changed = format!("{installed}# edited\n");
+    fs::write(&path, &changed).unwrap();
+    project.run(&undo, false);
+    assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+    fs::write(&path, installed).unwrap();
+    project.run(&undo, true);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+}

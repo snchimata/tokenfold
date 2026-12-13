@@ -25,6 +25,12 @@ pub(crate) const HOSTS: &[Host] = &[
         executable: Some("gemini"),
     },
     Host {
+        id: "grok-build",
+        path: ".grok/config.toml",
+        section: "mcp_servers",
+        executable: Some("grok"),
+    },
+    Host {
         id: "kilo",
         path: ".kilo/kilo.jsonc",
         section: "mcp",
@@ -72,6 +78,7 @@ impl Host {
             "servers" => "+ servers.tokenfold",
             "context_servers" => "+ context_servers.tokenfold",
             "mcp" => "+ mcp.tokenfold",
+            "mcp_servers" => "+ mcp_servers.tokenfold",
             _ => "+ mcpServers.tokenfold",
         }
     }
@@ -93,7 +100,25 @@ impl Host {
         Ok(())
     }
 
-    pub(super) fn insert(&self, current: Option<&[u8]>) -> Result<Vec<u8>, TokenFoldError> {
+    pub(super) fn insert(
+        &self,
+        current: Option<&[u8]>,
+        executable: &Path,
+    ) -> Result<Vec<u8>, TokenFoldError> {
+        if self.section == "mcp_servers" {
+            // Grok shares Codex's stdio TOML schema, not its hooks or routes.
+            return super::codex::insert(
+                current.unwrap_or_default(),
+                executable,
+                true,
+                false,
+                false,
+                false,
+            )
+            .map_err(|_| {
+                config_error("invalid or conflicting Grok MCP configuration; no settings changed")
+            });
+        }
         let server = match self.section {
             "mcp" => json!({"type":"local","command":["tokenfold","mcp","serve"]}),
             "servers" => {

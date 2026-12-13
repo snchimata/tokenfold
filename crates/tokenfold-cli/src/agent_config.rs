@@ -94,7 +94,7 @@ impl Integration<'_> {
     fn settings(self, current: Option<&[u8]>) -> Result<Vec<u8>, TokenFoldError> {
         let executable = std::env::current_exe()?;
         let bytes = if let Self::Host(host) = self {
-            host.insert(current)?
+            host.insert(current, &executable)?
         } else if let Self::Codex {
             mcp,
             route,

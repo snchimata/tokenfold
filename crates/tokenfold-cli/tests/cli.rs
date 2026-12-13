@@ -50,7 +50,17 @@ fn launch_lists_routes_without_discovering_agents_or_config() {
         .unwrap();
     assert!(output.status.success(), "{:?}", output);
     let list: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(list.as_array().unwrap().len(), 13);
+    assert_eq!(list.as_array().unwrap().len(), 16);
+    for (index, name, routing, version, upstream) in [
+        (13, "grok", "env", "1.0.112", "https://api.x.ai"),
+        (14, "droid", "file", "1.33.0", "https://api.openai.com"),
+        (15, "hermes", "file", "0.19.0", "https://api.openai.com"),
+    ] {
+        assert_eq!(list[index]["agent"], name);
+        assert_eq!(list[index]["routing"], routing);
+        assert_eq!(list[index]["recorded_version"], version);
+        assert_eq!(list[index]["upstream"], upstream);
+    }
     for (index, name) in [(11, "claude-foundry"), (12, "claude-vertex")] {
         assert_eq!(list[index]["agent"], name);
         assert_eq!(list[index]["routing"], "env");
@@ -201,6 +211,9 @@ fn launch_quiet_env_previews_exact_child_values_for_all_routes() {
         "copilot",
         "claude-foundry",
         "claude-vertex",
+        "grok",
+        "droid",
+        "hermes",
     ] {
         let mut command = Command::new(bin());
         clear_gemini_env(&mut command);
@@ -546,6 +559,7 @@ const ROUTED_AGENTS: [(&str, &[&str]); 6] = [
 
 fn agent_origin(name: &str) -> &'static str {
     match name {
+        "grok" => "https://api.x.ai",
         "kimi" => "https://api.moonshot.ai",
         "vibe" => "https://api.mistral.ai",
         _ => "https://api.openai.com",
@@ -664,6 +678,73 @@ fn launch_routed_agents_preview_without_credentials_or_discovery() {
             !out.status.success() && out.stdout.is_empty(),
             "{agent}: {out:?}"
         );
+    }
+    assert!(!root.exists());
+}
+
+#[test]
+fn launch_grok_droid_hermes_preview_only_managed_arguments_and_reject_overrides() {
+    let root = unique_temp_dir("agent_profiles");
+    let preview = |agent: &str, args: &[&str], success: bool| {
+        let out = Command::new(bin())
+            .args(["launch", agent, "--dry-run"])
+            .args(args)
+            .env("TOKENFOLD_PORT", "8791")
+            .env("TOKENFOLD_DATA_DIR", root.join("data"))
+            .env("PATH", root.join("no-binaries"))
+            .env("HOME", root.join("home"))
+            .env("USERPROFILE", root.join("home"))
+            .env("XAI_API_KEY", "private-canary-xai")
+            .env("OPENAI_API_KEY", "private-canary-openai")
+            .env("FACTORY_API_KEY", "private-canary-factory")
+            .env("TOKENFOLD_LAUNCH_MCP_TOKEN", "private-canary-mcp")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), success, "{agent}: {args:?} {out:?}");
+        for bytes in [&out.stdout, &out.stderr] {
+            assert!(!String::from_utf8_lossy(bytes).contains("private-canary"));
+        }
+        if !success {
+            assert!(out.stdout.is_empty());
+            return serde_json::Value::Null;
+        }
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    for agent in ["grok", "droid", "hermes"] {
+        let plan = preview(
+            agent,
+            &["--model", "fixture", "--", "private-canary-prompt"],
+            true,
+        );
+        assert_eq!(plan["agent"], agent);
+        if agent == "grok" {
+            assert_eq!(
+                plan["env"]["GROK_XAI_API_BASE_URL"],
+                "http://127.0.0.1:8791/v1"
+            );
+            assert_eq!(plan["files"], serde_json::json!([]));
+        } else {
+            assert!(!plan["files"].as_array().unwrap().is_empty());
+        }
+        preview(agent, &["--", "--model", "other"], false);
+        preview(agent, &["--", "--config=other"], false);
+    }
+    preview("grok", &["--", "-p", "private-canary-prompt"], true);
+    let hermes = preview(
+        "hermes",
+        &["--mcp", "--stateless", "--", "-q", "private-canary-prompt"],
+        true,
+    );
+    assert_eq!(hermes["stateless"], true);
+    assert_eq!(hermes["env"]["HERMES_HOME"], "$TEMP");
+    assert_eq!(hermes["files"], serde_json::json!(["$TEMP/config.yaml"]));
+    for origin in [
+        "http://127.0.0.1:8899",
+        "https://private-canary-user@host.invalid",
+        "https://host.invalid?key=private-canary-query",
+        "https://host.invalid#private-canary-fragment",
+    ] {
+        preview("droid", &["--upstream", origin], false);
     }
     assert!(!root.exists());
 }
@@ -1506,7 +1587,9 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
         std::fs::remove_file(&ended).unwrap();
     }
     std::fs::remove_file(gemini).unwrap();
-    for (name, args) in ROUTED_AGENTS {
+    let prompt: &[&str] = &["literal prompt"];
+    let isolated = ["grok", "hermes", "droid"].map(|agent| (agent, prompt));
+    for (name, args) in ROUTED_AGENTS.into_iter().chain(isolated) {
         let path = root.join(format!("{name}{suffix}"));
         std::fs::copy(&agent, &path).unwrap();
         let mut cmd = prepare(
@@ -1519,6 +1602,14 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
             &[name],
         );
         agent_env_fixture(&mut cmd);
+        cmd.env_remove("XAI_API_KEY")
+            .env_remove("FACTORY_API_KEY")
+            .env_remove("TOKENFOLD_DROID_API_KEY")
+            .env_remove("HERMES_SAFE_MODE")
+            .env_remove("HERMES_IGNORE_USER_CONFIG");
+        if name == "hermes" {
+            cmd.arg("--mcp");
+        }
         cmd.arg("--")
             .args(args)
             .env("TOKENFOLD_TEST_ROUTED_AGENT", name)
@@ -1536,7 +1627,13 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
             !ended.exists(),
             "missing credentials must fail before starting the proxy"
         );
+        if name == "droid" {
+            cmd.env("FACTORY_API_KEY", "synthetic-factory-key");
+            assert!(!cmd.output().unwrap().status.success());
+            assert!(!ended.exists());
+        }
         let key = match name {
+            "grok" => "XAI_API_KEY",
             "openhands" => "LLM_API_KEY",
             "kimi" => "KIMI_API_KEY",
             "vibe" => "MISTRAL_API_KEY",
@@ -1560,6 +1657,39 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
         }
         let out = cmd.output().unwrap();
         assert_eq!(out.status.code(), Some(47), "{name}: {out:?}");
+        if matches!(name, "grok" | "hermes" | "droid") {
+            let text = std::str::from_utf8(&out.stdout).unwrap();
+            let (home, settings) = text.split_once('\n').unwrap();
+            let home = std::path::Path::new(home.trim_end());
+            assert!(
+                home.is_absolute() && !home.exists(),
+                "{name}: temporary profile left behind"
+            );
+            if name != "grok" {
+                let doc: serde_json::Value = serde_json::from_str(settings).unwrap();
+                let base = std::fs::read_to_string(scratch.join("test-origin")).unwrap();
+                if name == "hermes" {
+                    assert_eq!(doc["model"]["base_url"], format!("{base}/v1"));
+                    assert_eq!(doc["model"]["api_key"], "${OPENAI_API_KEY}");
+                    let server = &doc["mcp_servers"]["tokenfold"];
+                    assert_eq!(server["url"], format!("{base}/mcp"));
+                    assert_eq!(
+                        server["headers"]["X-TokenFold-Proxy-Token"],
+                        "${TOKENFOLD_LAUNCH_MCP_TOKEN}"
+                    );
+                    assert_eq!(
+                        server["tools"]["include"],
+                        serde_json::json!(["tokenfold_retrieve"])
+                    );
+                } else {
+                    let model = &doc["customModels"][0];
+                    assert_eq!(model["baseUrl"], format!("{base}/v1"));
+                    assert_eq!(model["apiKey"], "${OPENAI_API_KEY}");
+                    assert_eq!(model["id"], "custom:tokenfold");
+                }
+            }
+            std::fs::remove_file(scratch.join("test-origin")).unwrap();
+        }
         if matches!(name, "vibe" | "omp") {
             let document: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
             let url = if name == "omp" {

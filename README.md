@@ -288,6 +288,22 @@ preview `tokenfold launch claude-foundry --dry-run` or
 `tokenfold launch claude-vertex --dry-run` with the cloud identifiers set.
 These variants do not use Claude subscription routing.
 
+Three more experimental, single-prompt launchers use temporary profiles.
+Preview with `tokenfold launch <agent> --dry-run`. Keep credentials in the
+parent environment, never in arguments. Use only trusted projects: native
+agents and their tools are not sandboxed.
+
+| Target | Parent credentials | Example |
+| --- | --- | --- |
+| [Grok Build 1.0.112](https://docs.grok.com/build/settings/reference) | `XAI_API_KEY` | `tokenfold launch grok -- "Explain this project"` |
+| [Factory Droid 1.33.0](https://docs.factory.com/model-independence/byok) | `FACTORY_API_KEY` and `OPENAI_API_KEY` | `tokenfold launch droid -- "Explain this project"` |
+| [Hermes Agent 0.19.0](https://hermes-agent.nousresearch.com/docs/) | `OPENAI_API_KEY` | `tokenfold launch hermes --mcp -- "Explain this project"` |
+
+Grok uses the native model unless you supply `--model`. Droid and Hermes
+default to `gpt-4o-mini`. See [routing and retrieval](docs/configuration.md#single-prompt-agent-routing)
+before selecting a custom upstream. Named local checks are not live
+qualification; Factory authentication remains unverified.
+
 For **GitHub Copilot CLI 1.0.110**, use a trusted project and an OpenAI
 provider key in `COPILOT_PROVIDER_API_KEY`, not a GitHub subscription token.
 Preview with `tokenfold launch copilot --dry-run`. This is a

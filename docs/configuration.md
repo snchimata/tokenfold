@@ -142,7 +142,7 @@ tokenfold init --agent cursor --mcp
 tokenfold uninit --agent cursor
 ```
 
-These project-only targets require `--mcp` on install. They register
+These project-only targets require `--mcp` on install except for `grok-build`. They register
 `tokenfold mcp serve` over stdio. Ensure that the host resolves `tokenfold`
 to the intended executable. Installation does not grant tool approval.
 
@@ -150,6 +150,7 @@ to the intended executable. Installation does not grant tool approval.
 |---|---|---|
 | `cursor` | `.cursor/mcp.json` | `mcpServers` |
 | `gemini` | `.gemini/settings.json` | `mcpServers` |
+| `grok-build` | `.grok/config.toml` | `mcp_servers` |
 | `kilo` | `.kilo/kilo.jsonc` | `mcp` |
 | `opencode` | `.opencode/opencode.json` | `mcp` (OpenCode 1.x) |
 | `qwen` | `.qwen/settings.json` | `mcpServers` |
@@ -1452,6 +1453,38 @@ there is no writable absolute data root or the proxy must not publish state.
 redaction**. Only use it with an upstream trusted to receive the original
 input. Neither a loopback listener nor `--stateless` prevents the upstream
 from receiving that input.
+
+### Single-prompt agent routing
+
+Run `tokenfold launch <agent> --dry-run` before a real prompt. These
+version-checked targets start their own loopback proxy and use temporary
+profiles that are removed on normal exit. Each invocation takes one prompt
+after `--`. A profile does not isolate the working directory or prevent
+native tools from contacting other services.
+
+- **Grok Build 1.0.112**: `tokenfold launch grok -- -p "Explain this project"`
+  routes the xAI client and model discovery to the proxy, with
+  `https://api.x.ai` upstream. Set `XAI_API_KEY`. To register the stdio
+  server in a project separately, use `tokenfold init --agent grok-build`,
+  verify with `grok mcp list --json` and remove it with
+  `tokenfold uninit --agent grok-build`.
+- **Droid 1.33.0**: `tokenfold launch droid -- "Explain this project"`
+  selects a temporary custom model. Factory requires its own
+  `FACTORY_API_KEY` in addition to the model provider key. The launcher
+  requests no telemetry or cloud sync; organization policy can refuse
+  these flags. Factory service calls are separate from model routing.
+- **Hermes Agent 0.19.0**: `tokenfold launch hermes --mcp -- -q "Explain this project"`
+  uses one proxy per launch and upstream. Install the matching Hermes MCP
+  extra to expose the authenticated retrieval tool. Registration is
+  temporary and does not enable original storage or reversible compression.
+  Safe mode and ignored user configuration are incompatible with this route.
+
+Droid and Hermes use `OPENAI_API_KEY` for `https://api.openai.com`.
+An explicit custom HTTPS origin requires `TOKENFOLD_DROID_API_KEY` or
+`TOKENFOLD_HERMES_API_KEY`, respectively. Specify only the origin, without
+a path, credentials, query or fragment. Grok and Hermes also accept numeric
+loopback HTTP test origins; use only synthetic keys there. Droid requires
+HTTPS even for tests.
 
 ### Copilot CLI BYOK
 

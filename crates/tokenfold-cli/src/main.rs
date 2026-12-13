@@ -2579,7 +2579,13 @@ fn cmd_init(
             let Some(host) = agent_config::host(&agent) else {
                 return unsupported_agent(global, &agent, dry_run, false);
             };
-            if !mcp || global_config || output_hook || hook || route || companion_mcp.is_some() {
+            if (!mcp && agent != "grok-build")
+                || global_config
+                || output_hook
+                || hook
+                || route
+                || companion_mcp.is_some()
+            {
                 return Err(TokenFoldError::ConfigError(
                     "this host requires project --mcp only".into(),
                 ));

@@ -36,6 +36,17 @@ fn main() {
         }
         let listener = TcpListener::bind(&args[arg("--bind")]).unwrap();
         let addr = listener.local_addr().unwrap();
+        if let Ok(name) = env::var("TOKENFOLD_TEST_ROUTED_AGENT") {
+            if matches!(name.as_str(), "grok" | "hermes" | "droid") {
+                assert!(args.iter().any(|arg| arg == "--no-env-proxy"));
+                for key in ["OPENAI_API_KEY", "XAI_API_KEY", "FACTORY_API_KEY"] {
+                    assert!(env::var_os(key).is_none(), "provider key leaked to proxy");
+                }
+                assert_eq!(args.iter().any(|arg| arg == "--mcp-http"), name == "hermes");
+                assert!(addr.ip().is_loopback() && addr.port() != 0);
+                std::fs::write("test-origin", format!("http://{addr}")).unwrap();
+            }
+        }
         let state = env::var("TOKENFOLD_TEST_PROXY_EXITED").unwrap();
         let version = env::var("TOKENFOLD_TEST_PROXY_VERSION").unwrap();
         let fingerprint = env::var("TOKENFOLD_TEST_PROXY_FINGERPRINT").unwrap();
@@ -78,13 +89,98 @@ fn main() {
     } else {
         let base = if let Ok(name) = env::var("TOKENFOLD_TEST_ROUTED_AGENT") {
             let credential = match name.as_str() {
+                "grok" => "XAI_API_KEY",
                 "openhands" => "LLM_API_KEY",
                 "kimi" => "KIMI_API_KEY",
                 "vibe" => "MISTRAL_API_KEY",
                 _ => "OPENAI_API_KEY",
             };
+            if args == ["--version"] {
+                assert!(env::var_os(credential).is_none());
+                assert!(env::var_os("FACTORY_API_KEY").is_none());
+                println!(
+                    "{}",
+                    match name.as_str() {
+                        "grok" => "grok 1.0.112 fixture",
+                        "hermes" => "Hermes Agent v0.19.0 fixture",
+                        "droid" => "1.33.0",
+                        _ => panic!("unexpected version probe"),
+                    }
+                );
+                return;
+            }
             assert_eq!(env::var(credential).as_deref(), Ok("synthetic-agent-key"));
             match name.as_str() {
+                "grok" | "hermes" | "droid" => {
+                    let home_var = match name.as_str() {
+                        "grok" => "GROK_HOME",
+                        "hermes" => "HERMES_HOME",
+                        _ => "HOME",
+                    };
+                    let home = std::path::PathBuf::from(env::var_os(home_var).unwrap());
+                    assert!(home.is_absolute() && home.is_dir());
+                    println!("{}", home.display());
+                    let base = std::fs::read_to_string("test-origin").unwrap();
+                    if name == "grok" {
+                        assert_eq!(args, ["-p", "literal prompt"]);
+                        for key in ["GROK_XAI_API_BASE_URL", "GROK_MODELS_BASE_URL"] {
+                            assert_eq!(env::var(key).unwrap(), format!("{base}/v1"));
+                        }
+                        assert_eq!(
+                            env::var("GROK_MODELS_LIST_URL").unwrap(),
+                            format!("{base}/v1/models")
+                        );
+                        base
+                    } else {
+                        let file = if name == "hermes" {
+                            assert_eq!(
+                                args,
+                                [
+                                    "chat",
+                                    "--provider",
+                                    "custom",
+                                    "--model",
+                                    "gpt-4o-mini",
+                                    "-q",
+                                    "literal prompt"
+                                ]
+                            );
+                            home.join("config.yaml")
+                        } else {
+                            assert_eq!(
+                                env::var("FACTORY_API_KEY").as_deref(),
+                                Ok("synthetic-factory-key")
+                            );
+                            let file = home.join("settings.json");
+                            assert_eq!(
+                                args,
+                                [
+                                    "exec",
+                                    "--settings",
+                                    file.to_str().unwrap(),
+                                    "--model",
+                                    "custom:tokenfold",
+                                    "--no-telemetry",
+                                    "--no-cloud-sync",
+                                    "literal prompt"
+                                ]
+                            );
+                            file
+                        };
+                        let data = std::fs::read_to_string(file).unwrap();
+                        assert!(
+                            !data.contains("synthetic-agent-key")
+                                && !data.contains("synthetic-factory-key")
+                        );
+                        if name == "hermes" {
+                            let token = env::var("TOKENFOLD_LAUNCH_MCP_TOKEN").unwrap();
+                            assert!(!token.is_empty() && !data.contains(&token));
+                        }
+                        assert!(env::var("NO_PROXY").unwrap().contains("127.0.0.1"));
+                        println!("{data}");
+                        std::process::exit(47);
+                    }
+                }
                 "aider" => {
                     assert_eq!(
                         args,
