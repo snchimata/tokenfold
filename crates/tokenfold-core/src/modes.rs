@@ -389,6 +389,10 @@ pub static ALL_ENTRIES: &[ModeEntry] = &[
 /// Validate the stable ID accepted by compressor-control inputs. Safety redaction
 /// may be listed but can never be killed.
 pub fn validate_compressor_id(id: &str, disable: bool) -> Result<(), String> {
+    #[cfg(feature = "html")]
+    if id == crate::transforms::html::TRANSFORM_ID {
+        return Ok(());
+    }
     if disable && id == NATIVE_FOLDS_DISABLE {
         return Ok(());
     }
@@ -439,6 +443,12 @@ pub fn pipeline_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(feature = "html"))]
+    #[test]
+    fn unavailable_html_extraction_is_not_an_accepted_compressor() {
+        assert!(validate_compressor_id("html_extract", false).is_err());
+    }
 
     #[test]
     fn transform_id_as_str_matches_canonical_ids() {

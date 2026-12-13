@@ -167,6 +167,8 @@ pub struct DroppedItem {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvidenceProducer {
+    #[cfg(feature = "html")]
+    HtmlExtract,
     ConfigCompact,
     TableSelect,
     DiffSelect,
@@ -194,6 +196,8 @@ impl EvidenceProducer {
                 super::json_string_offload::TRANSFORM_ID,
                 super::json_string_offload::TRANSFORM_VERSION,
             ),
+            #[cfg(feature = "html")]
+            Self::HtmlExtract => (super::html::TRANSFORM_ID, super::html::TRANSFORM_VERSION),
             Self::ConfigCompact => (
                 super::config::TRANSFORM_ID,
                 super::config::TRANSFORM_VERSION,

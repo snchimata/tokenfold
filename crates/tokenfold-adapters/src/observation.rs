@@ -3468,6 +3468,7 @@ fn tool_result_format(
         return Some(InputFormat::PlainText);
     }
     let format = match kind {
+        ContentKind::Html if compression.html_extraction_enabled() => Some(InputFormat::PlainText),
         ContentKind::Table if allow_table_fold => Some(InputFormat::PlainText),
         ContentKind::Table | ContentKind::Config if allow_structured => {
             Some(InputFormat::PlainText)

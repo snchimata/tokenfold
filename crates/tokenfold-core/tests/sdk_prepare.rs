@@ -954,10 +954,17 @@ fn table_fold_is_opt_in_and_restores_exact_cells_without_a_store() {
 }
 
 #[test]
-fn reversible_tables_and_configs_publish_only_admitted_restorable_frames() {
+fn reversible_structured_text_publishes_only_admitted_restorable_frames() {
     use serde_json::{Value, json};
 
     for (case, header, row, tail) in [
+        #[cfg(feature = "html")]
+        (
+            "html",
+            "<!doctype html><html><body><nav>",
+            "navigation link {}\r\n",
+            "</nav><main><p>Visible text</p></main></body></html>",
+        ),
         (
             "csv",
             "name,region,balance\r\n",
@@ -1002,10 +1009,10 @@ fn reversible_tables_and_configs_publish_only_admitted_restorable_frames() {
         ),
     ] {
         let table = matches!(case, "csv" | "tsv" | "markdown" | "fixed");
-        let id = if table {
-            "table_select"
-        } else {
-            "config_compact"
+        let id = match case {
+            "html" => "html_extract",
+            _ if table => "table_select",
+            _ => "config_compact",
         };
         let root =
             std::env::temp_dir().join(format!("tokenfold-sdk-{case}-{}", std::process::id()));
@@ -1036,6 +1043,16 @@ fn reversible_tables_and_configs_publish_only_admitted_restorable_frames() {
         let mut protected = call.clone();
         protected["options"]["preserve_patterns"] = json!(["037"]);
         assert_eq!(prepare_wire(&protected)["output"], original, "{case}");
+        #[cfg(feature = "html")]
+        if case == "html" {
+            let secret = original.replace("037", &format!("ghp_{}", "A".repeat(36)));
+            let mut screened = call.clone();
+            screened["input"]["text"] = json!(secret);
+            let reply = prepare_wire(&screened);
+            assert_eq!(reply["output"], secret);
+            assert_eq!(reply["reason"], "secret_detected");
+            assert!(!reply["receipt"].to_string().contains("ghp_"));
+        }
         let mut hard = call.clone();
         hard["options"]["target_tokens"] = json!(1);
         hard["options"]["require_target"] = json!(true);
@@ -1052,11 +1069,14 @@ fn reversible_tables_and_configs_publish_only_admitted_restorable_frames() {
         let frame: Value = serde_json::from_str(output).unwrap();
         let parts = frame["$tf_text_v1"].as_array().unwrap();
         let visible = parts.iter().filter_map(Value::as_str).collect::<String>();
-        assert!(
-            visible.starts_with(header) && visible.ends_with(tail),
-            "{case}"
-        );
-        if !table {
+        if case == "html" {
+            assert_eq!(visible, "Visible text");
+        } else if table {
+            assert!(
+                visible.starts_with(header) && visible.ends_with(tail),
+                "{case}"
+            );
+        } else {
             assert_eq!(visible, format!("{header}{tail}"));
         }
         let markers = parts.iter().filter(|p| p.get("$tf_ref").is_some()).count();

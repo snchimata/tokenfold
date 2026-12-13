@@ -358,7 +358,16 @@ impl CompressionPolicy {
 
     #[doc(hidden)]
     pub fn structured_text_enabled(&self) -> bool {
-        self.table_selection_enabled() || self.config_compact_enabled()
+        self.table_selection_enabled()
+            || self.config_compact_enabled()
+            || self.html_extraction_enabled()
+    }
+
+    #[doc(hidden)]
+    pub fn html_extraction_enabled(&self) -> bool {
+        cfg!(feature = "html")
+            && self.enable.iter().any(|value| value == "html_extract")
+            && self.reversible_selection_enabled("html_extract")
     }
 
     pub(crate) fn table_selection_enabled(&self) -> bool {
@@ -760,6 +769,8 @@ impl CompressionPolicyBuilder {
                 crate::transforms::search::SELECT_ID,
                 crate::transforms::log_select::TRANSFORM_ID,
                 crate::transforms::table::TRANSFORM_ID,
+                #[cfg(feature = "html")]
+                crate::transforms::html::TRANSFORM_ID,
                 crate::transforms::config::TRANSFORM_ID,
                 crate::transforms::diff::SELECT_ID,
             ]);

@@ -32,6 +32,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 proptest = { workspace = true }
 
 [features]
+html = []
 default = ["tiktoken"]
 tiktoken = ["dep:tiktoken-rs"]
 compact-tokenizers = ["tiktoken"]

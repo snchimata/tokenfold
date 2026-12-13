@@ -247,6 +247,12 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
         ));
     }
     for (id, version, enabled) in [
+        #[cfg(feature = "html")]
+        (
+            crate::transforms::html::TRANSFORM_ID,
+            crate::transforms::html::TRANSFORM_VERSION,
+            policy.html_extraction_enabled(),
+        ),
         (
             crate::transforms::table::TRANSFORM_ID,
             crate::transforms::table::TRANSFORM_VERSION,

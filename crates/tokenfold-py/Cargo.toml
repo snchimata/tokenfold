@@ -22,6 +22,7 @@ tokenfold-adapters = { version = "0.6.2", path = "../tokenfold-adapters" }
 pyo3 = { version = "0.29.0", features = ["abi3-py311"] }
 
 [features]
+html = ["tokenfold-adapters/html"]
 # pyo3's "extension-module" feature must stay OFF for plain `cargo build`/`cargo test
 # --workspace` -- it disables linking against libpython, which is exactly what a normal
 # rlib/cdylib build (outside maturin) needs. maturin enables it itself only for the

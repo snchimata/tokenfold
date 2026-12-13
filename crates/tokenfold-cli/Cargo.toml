@@ -13,6 +13,9 @@ categories = ["command-line-utilities", "compression"]
 name = "tokenfold"
 path = "src/main.rs"
 
+[features]
+html = ["tokenfold-adapters/html"]
+
 [dependencies]
 tokenfold-adapters = { version = "0.6.2", path = "../tokenfold-adapters", features = ["mcp"] }
 tokenfold-core = { version = "0.6.2", path = "../tokenfold-core", features = ["proxy-config"] }

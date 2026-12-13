@@ -9,6 +9,7 @@ description = "Explicit, model-free provider observation adapters for Tokenfold.
 readme = "README.md"
 
 [features]
+html = ["tokenfold-core/html"]
 mcp = ["dep:tokenfold-rag"]
 
 [dependencies]

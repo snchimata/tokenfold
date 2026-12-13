@@ -1894,12 +1894,22 @@ fn structured_tool_results_require_retrieval_and_restore_exact_source_rows() {
     }
     table.push_str("priority,south,42\r\n");
     config.push_str("retries = 2\r\n");
+    #[cfg(feature = "html")]
+    let html = format!(
+        "<!doctype html><html><body><nav>{}</nav><main><p>Visible text</p></main></body></html>",
+        "navigation link\r\n".repeat(180)
+    );
     for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
         .into_iter()
         .zip(&FIXTURES)
     {
         let catalog = retrieve_catalog(protocol);
-        for (id, original) in [("table_select", &table), ("config_compact", &config)] {
+        for (id, original) in [
+            ("table_select", &table),
+            ("config_compact", &config),
+            #[cfg(feature = "html")]
+            ("html_extract", &html),
+        ] {
             let body = |text: &str| {
                 fixture
                     .render("queue-1", "queue-1", &fixture.wire(text))
@@ -1916,6 +1926,10 @@ fn structured_tool_results_require_retrieval_and_restore_exact_source_rows() {
             let parsed: Value = serde_json::from_str(response).unwrap();
             let marked = parsed.pointer(fixture.unit_path).unwrap().as_str().unwrap();
             assert_eq!(response, catalog_prefix(&body(marked), &catalog));
+            if id == "html_extract" {
+                assert!(marked.contains("Visible text"));
+                assert!(!marked.contains("navigation link"));
+            }
             let restored = tokenfold_core::sdk::restore_json(
                 &json!({"text":marked,"store":store}).to_string(),
             )

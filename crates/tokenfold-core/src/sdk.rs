@@ -394,6 +394,7 @@ fn prepare_policy(
                 matches!(
                     id.as_str(),
                     crate::transforms::log_select::TRANSFORM_ID
+                        | "html_extract"
                         | crate::transforms::config::TRANSFORM_ID
                         | crate::transforms::table::TRANSFORM_ID
                         | crate::transforms::diff::SELECT_ID
@@ -435,6 +436,7 @@ fn prepare_policy(
             matches!(
                 id.as_str(),
                 crate::transforms::terminal::ID
+                    | "html_extract"
                     | crate::transforms::config::TRANSFORM_ID
                     | crate::transforms::table::TRANSFORM_ID
                     | crate::transforms::mixed::ID

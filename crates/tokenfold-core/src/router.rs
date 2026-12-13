@@ -733,10 +733,11 @@ fn html_start(mut text: &str) -> bool {
         .next()
         .unwrap_or("");
     if tag.eq_ignore_ascii_case("<!doctype") {
-        return first
-            .split_ascii_whitespace()
-            .nth(1)
-            .is_some_and(|name| name.trim_end_matches('>').eq_ignore_ascii_case("html"));
+        return first.split_ascii_whitespace().nth(1).is_some_and(|name| {
+            name.split('>')
+                .next()
+                .is_some_and(|root| root.eq_ignore_ascii_case("html"))
+        });
     }
     first.contains('>')
         && [

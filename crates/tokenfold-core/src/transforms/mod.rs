@@ -4,6 +4,8 @@
 
 pub(crate) mod config;
 pub mod diff;
+#[cfg(feature = "html")]
+pub(crate) mod html;
 pub mod json;
 pub mod json_dict;
 pub mod json_fold;

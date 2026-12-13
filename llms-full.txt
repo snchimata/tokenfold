@@ -2687,8 +2687,8 @@ more than eight error hits come from one path, or the frame does not beat the
 lossless result, that result is kept. Eligible provider
 tool results use the latest user query. `restore` recovers the exact original hits.
 
-For tables and configuration files, select the compressor explicitly with
-reversible fidelity and an enabled store. Neither option changes the default
+For tables, configuration files and HTML, select the compressor explicitly with
+reversible fidelity and an enabled store. These options do not change the default
 lossless behavior.
 
 - `compressors=["table_select"]` ranks complete rows using the JSON row
@@ -2698,6 +2698,11 @@ lossless behavior.
   ASCII fixed-width tables with dashed separators. Multiline CSV records,
   duplicate column names and inconsistent widths are not selected. Limits
   are 8,192 data rows, 64 columns, 65,536 cells and 64 KiB per line.
+- `compressors=["html_extract"]` requires a build with the optional Cargo
+  feature `html`. It keeps original text spans from a main or article element,
+  interleaved with retrieval references for omitted markup and surrounding
+  content. It does not render the page or fetch resources. If the text cannot
+  fit or the complete frame does not save tokens, extraction is skipped.
 - `compressors=["config_compact"]` keeps assignments, section headers and
   inline comments in simple YAML, TOML and INI files. It can move runs of
   blank and comment lines into the store. Multiline values and unsupported

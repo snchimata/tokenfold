@@ -1387,6 +1387,26 @@ fn apply_transforms(
             )
             .and_then(admit)
         } else if input.format == InputFormat::PlainText
+            && kind == crate::router::ContentKind::Html
+            && policy.html_extraction_enabled()
+        {
+            #[cfg(feature = "html")]
+            {
+                transforms::html::plan_selection(
+                    text,
+                    query,
+                    structured_budget,
+                    &policy.retrieval_namespace,
+                    policy.pruning_max_items,
+                    || deadline.expired(),
+                )
+                .and_then(admit)
+            }
+            #[cfg(not(feature = "html"))]
+            {
+                None
+            }
+        } else if input.format == InputFormat::PlainText
             && kind == crate::router::ContentKind::Config
             && policy.config_compact_enabled()
         {
