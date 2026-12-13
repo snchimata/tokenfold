@@ -9521,6 +9521,103 @@ fn stats_separate_admission_and_worker_refusals_from_terminal_rate_limits() {
 }
 
 #[test]
+fn stats_reset_requires_token_and_confirmation_and_invalidates_pending_turns() {
+    use tokenfold_core::stats::{LedgerStore, format_unix_timestamp, now_unix};
+    const TOKEN: &str = "unit-test-token";
+    const RESET: &str = "/stats/reset";
+    const YES: &str = r#"{"confirm":true}"#;
+    let ledger = unique_temp_path("stats_reset").with_extension("db");
+    let store = LedgerStore::new(&ledger);
+    let mut row = sample_ledger_record();
+    row.timestamp = format_unix_timestamp(now_unix());
+    store.append(&row).unwrap();
+    let start = |enabled, configured| {
+        let mut env = vec![
+            ("TOKENFOLD_ANALYTICS_ENABLED", enabled),
+            ("TOKENFOLD_ANALYTICS_LEDGER_DB", ledger.to_str().unwrap()),
+        ];
+        if configured {
+            env.push(("TOKENFOLD_PROXY_TOKEN", TOKEN));
+        }
+        ProxyProcess::start_with_env("https://example.invalid", &[], &env)
+    };
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    let post = |proxy: &ProxyProcess, path: &str, token: Option<&str>, body: &str| {
+        let mut request = client
+            .post(proxy.url(path))
+            .header("Content-Type", "application/json");
+        if let Some(token) = token {
+            request = request.header("X-TokenFold-Proxy-Token", token);
+        }
+        request.send(body.as_bytes()).unwrap()
+    };
+    assert_eq!(
+        post(&start("true", false), RESET, Some(TOKEN), YES).status(),
+        401
+    );
+    assert_eq!(
+        post(&start("false", true), RESET, Some(TOKEN), YES).status(),
+        403
+    );
+    let proxy = start("true", true);
+    for token in [None, Some("wrong-token")] {
+        assert_eq!(post(&proxy, RESET, token, YES).status(), 401);
+    }
+    for invalid in [
+        "{",
+        "{}",
+        r#"{"confirm":false}"#,
+        r#"{"confirm":"true"}"#,
+        r#"{"confirm":true,"extra":1}"#,
+        r#"{"confirm":false,"confirm":true}"#,
+    ] {
+        assert_eq!(post(&proxy, RESET, Some(TOKEN), invalid).status(), 400);
+    }
+    assert_eq!(
+        post(&proxy, "/stats/reset?confirm=true", Some(TOKEN), YES).status(),
+        400
+    );
+    assert_eq!(store.read_all().unwrap(), [row]);
+    let compressed = post(
+        &proxy,
+        "/v1/compress",
+        Some(TOKEN),
+        r#"{"content":"pending"}"#,
+    );
+    let value: serde_json::Value = serde_json::from_str(&body_text(compressed)).unwrap();
+    let usage = serde_json::json!({
+        "turn_id": value["turn_id"].as_str().unwrap(),
+        "provider_usage": {"prompt_tokens": 10}
+    });
+    let original = std::fs::read(&ledger).unwrap();
+    std::fs::write(&ledger, b"not a ledger").unwrap();
+    assert_eq!(post(&proxy, RESET, Some(TOKEN), YES).status(), 409);
+    assert_eq!(std::fs::read(&ledger).unwrap(), b"not a ledger");
+    std::fs::write(&ledger, original).unwrap();
+    for removed in [1, 0] {
+        let response = post(&proxy, RESET, Some(TOKEN), YES);
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+        assert_eq!(body, serde_json::json!({"removed": removed}));
+        if removed == 1 {
+            assert_eq!(
+                post(&proxy, "/v1/usage", Some(TOKEN), &usage.to_string()).status(),
+                404
+            );
+        }
+        assert!(store.read_all().unwrap().is_empty());
+    }
+    drop(proxy);
+    std::fs::remove_file(ledger.with_extension("db.lock")).ok();
+    std::fs::remove_file(ledger).unwrap();
+}
+
+#[test]
 fn stats_history_is_private_windowed_and_aggregate_only() {
     use tokenfold_core::stats::{LedgerStore, format_unix_timestamp, now_unix};
     let ledger = unique_temp_path("history").with_extension("db");

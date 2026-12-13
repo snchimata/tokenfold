@@ -4,10 +4,10 @@
 //! through unbuffered, reject conflicting-framing (CL.TE/TE.CL) requests before any upstream
 //! call, and never log a credential header value. Alongside those provider-facing duties the
 //! proxy serves the tokenfold-native control routes `/v1/retrieve`, `/v1/retrieve/{hash}`,
-//! `/v1/retrieve/stats`, `/stats`, `/stats-history`, `/dashboard`, `/config`, `/metrics`, and `/quota`.
+//! `/v1/retrieve/stats`, `/stats`, `/stats-history`, `/stats/reset`, `/dashboard`, `/config`, `/metrics`, and `/quota`.
 //!
 //! Deliberately still deferred (see `handle`'s route dispatch):
-//! `/stats/reset`, `/cache/clear`, and the `/admin/*`/`/debug/*` dev surfaces.
+//! `/cache/clear`, and the `/admin/*`/`/debug/*` dev surfaces.
 
 use std::cell::Cell;
 use std::io::{self, Cursor, Read};
@@ -362,6 +362,14 @@ pub(crate) fn admit(
         .check(&headers, peer, unix_listener, path)
         .map_err(|(status, message)| error_response(status, message).1)?;
 
+    if path == "/stats/reset" && method == Method::Post {
+        if !config.analytics.enabled {
+            return Err(error_response(403, "stats reset requires local analytics").1);
+        }
+        if target.query().is_some() {
+            return Err(error_response(400, "stats reset takes no query parameters").1);
+        }
+    }
     let is_control = guard::control_route(path).is_some();
     let upgrade_requested = headers
         .iter()
@@ -403,7 +411,10 @@ pub(crate) fn admit(
     }
     let retain_body = !is_control
         || (method == Method::Post
-            && matches!(path, "/v1/compress" | "/v1/retrieve" | "/v1/usage"));
+            && matches!(
+                path,
+                "/v1/compress" | "/v1/retrieve" | "/v1/usage" | "/stats/reset"
+            ));
     Ok(Admitted {
         project_hash,
         method,
@@ -506,6 +517,7 @@ fn handle(config: &ProxyConfig, admitted: Admitted, body: Vec<u8>, reply: Reply)
             (Method::Get, "/dashboard" | "/dashboard/style.css" | "/config") => {
                 dashboard_response(config, path)
             }
+            (Method::Post, "/stats/reset") => handle_stats_reset(config, &body),
             (Method::Get, "/stats") => handle_stats(config, &url, guard::tcp_loopback(peer)),
             (Method::Get, "/stats-history") => {
                 let (status, mut response) = handle_stats_history(config, &url);
@@ -3414,6 +3426,22 @@ fn query_param(query: &str, name: &str) -> Option<String> {
         let (key, val) = pair.split_once('=')?;
         (key == name).then(|| val.to_string())
     })
+}
+
+fn handle_stats_reset(config: &ProxyConfig, body: &[u8]) -> (u16, Response<BodyReader>) {
+    if body.len() > 128
+        || tokenfold_core::safety::parse_unambiguous_json(body).ok()
+            != Some(json!({"confirm": true}))
+    {
+        return error_response(400, "stats reset requires explicit confirmation");
+    }
+    let Some(store) = config.analytics.store() else {
+        return error_response(403, "stats reset requires local analytics");
+    };
+    match config.turns.reset_ledger(&store) {
+        Some(removed) => json_response(200, &json!({"removed": removed})),
+        None => error_response(409, "could not safely reset the local ledger"),
+    }
 }
 
 fn handle_stats_history(config: &ProxyConfig, url: &str) -> (u16, Response<BodyReader>) {

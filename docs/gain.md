@@ -108,6 +108,22 @@ Use `--json` for `{"reset":true,"removed_records":N}`. Reset cannot be combined
 with reporting options or `--merge`. Export any report you intend to keep before
 resetting, and store exported metadata privately.
 
+### Reset through a running proxy
+
+`POST /stats/reset` permanently clears **the entire configured analytics ledger**,
+including rows from other clients sharing that file. The proxy must have analytics
+enabled and a token configured via `--token-file` or `TOKENFOLD_PROXY_TOKEN`.
+Use a direct TCP loopback connection and send the token in
+`X-TokenFold-Proxy-Token`, even on localhost. The open-bind option does not
+waive authentication. Do not expose this route through a reverse proxy.
+
+Send exactly `{"confirm":true}` as JSON (maximum 128 bytes), with no query
+parameters. Success returns `{"removed":N}` and invalidates this proxy's pending
+usage turns. An absent ledger returns zero. HTTP 409 means the proxy could not
+safely reset the ledger; check for active writers and verify the ledger before
+retrying. In-flight requests and other processes may still add rows. This does
+not clear metrics, quota state, receipts, retrieval data or exported reports.
+
 ## Static savings reports
 
 Print a standalone HTML page or a Markdown table to standard output:

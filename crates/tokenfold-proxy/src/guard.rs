@@ -97,17 +97,21 @@ impl Admission {
             })
             .ok_or((421, "request Host is not allowed"))?;
 
+        let reset = path == "/stats/reset";
+        if reset && (unix_listener || !tcp_loopback(peer)) {
+            return Err((403, "stats reset is available only on loopback TCP"));
+        }
         // Only the listener can establish Unix locality; a TCP request still needs its actual peer.
         let local = match peer {
             Some(peer) => tcp_loopback(Some(peer)),
             None if unix_listener => true,
             None => return Err((401, "TCP peer could not be authenticated")),
         };
-        if !local {
+        if !local || reset {
             let authenticated = match &self.token {
                 Some(token) => single_header(headers, TOKEN_HEADER)
                     .is_ok_and(|value| value.is_some_and(|value| token.matches(value.as_bytes()))),
-                None => self.allow_unauthenticated && path != "/metrics",
+                None => !reset && self.allow_unauthenticated && path != "/metrics",
             };
             if !authenticated {
                 return Err((401, "proxy token required"));
@@ -432,6 +436,7 @@ mod tests {
             "/quota",
             "/v1/usage",
             "/stats-history",
+            "/stats/reset",
             "/dashboard",
             "/dashboard/style.css",
             "/config",
@@ -443,6 +448,37 @@ mod tests {
             );
             assert_eq!(guard.check(&headers, None, true, path).unwrap_err().0, 403);
         }
+    }
+
+    #[test]
+    fn stats_reset_requires_one_configured_token_even_on_loopback() {
+        let mut guard = Admission {
+            allowed_hosts: Vec::new(),
+            token: None,
+            codex_key: None,
+            allow_unauthenticated: true,
+        };
+        let local = Some("127.0.0.1:3100".parse().unwrap());
+        let mut headers = vec![Header::from_bytes("Host", "localhost").unwrap()];
+        let check = |guard: &Admission, headers: &[Header]| {
+            guard
+                .check(headers, local, false, "/stats/reset")
+                .map_err(|e| e.0)
+        };
+        let token = || Header::from_bytes(TOKEN_HEADER, "unit-test-token").unwrap();
+        headers.push(token());
+        assert_eq!(check(&guard, &headers), Err(401));
+        guard.token = Some(ProxyToken::new(b"unit-test-token").unwrap());
+        assert_eq!(check(&guard, &headers[..1]), Err(401));
+        assert_eq!(check(&guard, &headers), Ok(()));
+        headers.push(token());
+        assert_eq!(check(&guard, &headers), Err(401));
+        headers.pop();
+        headers.push(Header::from_bytes("Origin", "https://other.invalid").unwrap());
+        assert_eq!(check(&guard, &headers), Err(403));
+        headers.truncate(1);
+        headers.push(Header::from_bytes(TOKEN_HEADER, "wrong").unwrap());
+        assert_eq!(check(&guard, &headers), Err(401));
     }
 
     #[test]

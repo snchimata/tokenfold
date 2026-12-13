@@ -3,7 +3,7 @@ use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
-use tokenfold_core::stats::LedgerRecord;
+use tokenfold_core::stats::{LedgerRecord, LedgerStore};
 use tokenfold_core::{measurement::ProviderUsage, safety::parse_unambiguous_json};
 
 #[derive(Default)]
@@ -20,6 +20,13 @@ impl PendingTurns {
         }
         pending.push_back((Instant::now(), id.clone(), record));
         Some(id)
+    }
+
+    pub fn reset_ledger(&self, store: &LedgerStore) -> Option<usize> {
+        let mut pending = self.0.try_lock().ok()?;
+        let removed = store.reset().ok()?;
+        pending.clear();
+        Some(removed)
     }
 
     pub fn take(&self, id: &str) -> Option<LedgerRecord> {
