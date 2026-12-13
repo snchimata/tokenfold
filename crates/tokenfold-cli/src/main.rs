@@ -964,6 +964,7 @@ fn build_policy(
         .role_policy(effective.role_policy)
         .excluded_tools(effective.tool_policy.excluded_tools.clone())
         .protect_reads(effective.tool_policy.protect_reads.unwrap_or(true))
+        .read_lifecycle(effective.tool_policy.read_lifecycle.unwrap_or(false))
         .protect_recent_turns(effective.tool_policy.protect_recent_turns)
         .tool_pruning(effective.tool_policy.pruning.clone())
         .experimental(effective.experimental)

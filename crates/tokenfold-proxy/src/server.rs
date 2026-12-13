@@ -1219,6 +1219,7 @@ fn compression_builder(
         .role_policy(config.role_policy)
         .excluded_tools(config.tool_policy.excluded_tools.clone())
         .protect_reads(config.tool_policy.protect_reads.unwrap_or(true))
+        .read_lifecycle(config.tool_policy.read_lifecycle.unwrap_or(false))
         .protect_recent_turns(config.tool_policy.protect_recent_turns)
         .tool_pruning(config.tool_policy.pruning.clone());
     if let Some(target) = target {

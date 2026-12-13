@@ -60,6 +60,7 @@ pub struct PolicySection {
     #[serde(default)]
     exclude_tools: BTreeSet<String>,
     pub protect_reads: Option<bool>,
+    pub read_lifecycle: Option<bool>,
     #[serde(default)]
     protect_recent_turns: usize,
     #[serde(default)]
@@ -78,6 +79,7 @@ struct ToolSettings {
 pub struct ToolPolicySettings {
     pub excluded_tools: BTreeSet<String>,
     pub protect_reads: Option<bool>,
+    pub read_lifecycle: Option<bool>,
     pub protect_recent_turns: usize,
     pub pruning: BTreeMap<String, ToolPruningLimits>,
 }
@@ -132,6 +134,7 @@ impl PolicySection {
         Ok(ToolPolicySettings {
             excluded_tools: excluded,
             protect_reads: self.protect_reads,
+            read_lifecycle: self.read_lifecycle,
             protect_recent_turns: self.protect_recent_turns,
             pruning,
         })

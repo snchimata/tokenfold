@@ -25,6 +25,38 @@ pub struct ReversibleTextPlan {
     pub originals: Vec<DroppedItem>,
 }
 
+/// Frame one superseded tool result with the same exact-text inverse as prose.
+pub fn plan_superseded_read(
+    text: &str,
+    policy: &crate::CompressionPolicy,
+    expired: &dyn Fn() -> bool,
+) -> Option<ReversibleTextPlan> {
+    if !policy.read_lifecycle
+        || !policy.lossy_preserve.is_empty()
+        || policy.preserve_patterns.is_some()
+        || text.len() > crate::sdk::MAX_RESTORE_BYTES
+        || policy
+            .original_rewrite_guard(text.as_bytes(), expired)
+            .is_some()
+    {
+        return None;
+    }
+    plan_with_checked(
+        text,
+        "",
+        0,
+        &policy.retrieval_namespace,
+        EvidenceProducer::ReadLifecycle,
+        expired,
+        |text, _, _| {
+            Some(vec![SelectionSpan {
+                range: 0..text.len(),
+                keep: false,
+            }])
+        },
+    )
+}
+
 /// Encode one existing SHA-256 reference per dropped run. Does not open the store.
 pub fn plan_reversible(
     text: &str,

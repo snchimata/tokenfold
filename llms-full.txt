@@ -616,6 +616,21 @@ Code paths, ambiguous paths, and multi-file reads stay inline. Set
 guard, not the built-in or configured exclusions. The SDK controls are
 `policy.protect_reads` (Python) and `policy.protectReads` (TypeScript).
 
+To offload older complete snapshots, set `read_lifecycle = true` in trusted
+`[policy]` or use `policy.read_lifecycle` (Python) / `policy.readLifecycle`
+(TypeScript) for reversible provider preparation. This requires an authorized
+evidence store and retrieval tool. It does not enable either one. The model
+sees a retrieval marker instead of the earlier data, so leave it off when
+comparing versions. The marker restores the exact prior result text while the
+evidence is retained.
+
+The match requires two eligible, single-result `read`, `read_file` or
+`read_text_file` calls with the same tool and identical absolute data path,
+no range arguments, and complete JSON object or array results. It never
+opens a file. Ambiguous batches, protected tools (including `Read`), frozen
+history, error results and recognized partial responses do not qualify.
+Other configured compression rules still apply independently.
+
 In Chat Completions, tool results must match the preceding assistant's call
 IDs exactly and in order. An incomplete batch, duplicate ID, or result with
 no matching call is left unchanged by the observation adapter. Results can

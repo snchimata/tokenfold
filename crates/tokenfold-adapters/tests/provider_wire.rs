@@ -1277,6 +1277,84 @@ fn trusted_tool_limits_apply_and_reversible_caps_restore_exact_rows() {
 }
 
 #[test]
+fn read_lifecycle_replaces_only_superseded_whole_reads_and_restores_exact_text() {
+    let root =
+        std::env::temp_dir().join(format!("tokenfold-read-lifecycle-{}", std::process::id()));
+    let store = json!({"namespace":"reads","data_dir":root});
+    let protocol = "openai_chat";
+    let whole = json!({"file_path":"/tmp/rows.json"});
+    let previous = reversible_rows().to_string();
+    let latest = previous.replace("original tool record", "updated tool record");
+    let call = |id: &str, args: &Value| {
+        json!({"role":"assistant","tool_calls":[{"id":id,"type":"function",
+            "function":{"name":"read_file","arguments":args.to_string()}}]})
+    };
+    let request = |args: &Value, first: &str| {
+        let body = json!({"model":"fixture","messages":[
+            {"role":"user","content":"Check the queue."},
+            call("first", &whole),
+            {"role":"tool","tool_call_id":"first","content":first},
+            call("second", args),
+            {"role":"tool","tool_call_id":"second","content":latest}
+        ]});
+        catalog_prefix(&body.to_string(), &retrieve_catalog(protocol))
+    };
+    let prepare = |body: &str, policy: Value| {
+        let mut wire = reversible_wire(protocol, body, &store);
+        wire["options"]["policy"] = policy;
+        native_wire(&wire)
+    };
+    let enabled = json!({"read_lifecycle":true});
+    for (args, policy) in [
+        (whole.clone(), json!({})),
+        (
+            whole.clone(),
+            json!({"read_lifecycle":true,"frozen_prefix_messages":3}),
+        ),
+        (
+            json!({"file_path":"/tmp/rows.json","offset":3}),
+            enabled.clone(),
+        ),
+        (json!({"file_path":"/tmp/other.json"}), enabled.clone()),
+    ] {
+        let body = request(&args, &previous);
+        let reply = prepare(&body, policy);
+        assert!(reply["output"].as_str() == Some(body.as_str()));
+        assert!(reply["receipt"]["retrieval"].is_null());
+        assert!(!root.exists());
+    }
+
+    let body = request(&whole, &previous);
+    for guarded in [
+        body.replace("read_file", "Read"),
+        body.replace(
+            &serde_json::to_string(&latest).unwrap(),
+            &serde_json::to_string(r#"{"error":true}"#).unwrap(),
+        ),
+    ] {
+        let reply = prepare(&guarded, enabled.clone());
+        assert!(reply["receipt"]["retrieval"].is_null());
+        assert!(!root.exists());
+    }
+    let reply = prepare(&body, enabled);
+    assert_eq!(reply["fidelity"], "reversible");
+    assert_eq!(reply["receipt"]["retrieval"]["marker_count"], 1);
+    let output = reply["output"].as_str().unwrap();
+    let envelope: Value = serde_json::from_str(output).unwrap();
+    let marker = envelope["messages"][2]["content"].as_str().unwrap();
+    assert!(marker.len() < previous.len());
+    assert!(output == request(&whole, marker));
+    let restored =
+        tokenfold_core::sdk::restore_json(&json!({"text":marker,"store":store}).to_string())
+            .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&restored).unwrap()["output"],
+        previous
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn native_read_protection_requires_a_confident_single_data_path() {
     let lossy = json!({"fidelity":"lossy","allow_unrecoverable":true,"policy":{"keep_ratio":0.4}});
     for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]

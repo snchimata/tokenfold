@@ -111,6 +111,7 @@ class Policy(TypedDict, total=False):
     protect_recent_turns: int
     exclude_tools: Sequence[str]
     protect_reads: bool
+    read_lifecycle: bool
     compress_user_messages: bool
     compress_system: bool
     min_unit_tokens: int

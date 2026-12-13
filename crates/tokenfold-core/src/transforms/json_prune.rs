@@ -169,6 +169,7 @@ pub struct DroppedItem {
 pub enum EvidenceProducer {
     #[cfg(feature = "html")]
     HtmlExtract,
+    ReadLifecycle,
     ConfigCompact,
     TableSelect,
     DiffSelect,
@@ -198,6 +199,7 @@ impl EvidenceProducer {
             ),
             #[cfg(feature = "html")]
             Self::HtmlExtract => (super::html::TRANSFORM_ID, super::html::TRANSFORM_VERSION),
+            Self::ReadLifecycle => ("read_lifecycle", "1.0.0"),
             Self::ConfigCompact => (
                 super::config::TRANSFORM_ID,
                 super::config::TRANSFORM_VERSION,
@@ -1267,7 +1269,7 @@ fn has_structural_failure_signal(item: &Value) -> bool {
 }
 
 /// Match typed failure fields, not substrings in serialized text. None means expiry.
-pub(super) fn structural_failure_signal_checked(
+pub fn structural_failure_signal_checked(
     item: &Value,
     mut expired: impl FnMut() -> bool,
 ) -> Option<bool> {

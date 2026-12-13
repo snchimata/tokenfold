@@ -112,6 +112,8 @@ struct PreparePolicy {
     #[serde(deserialize_with = "present")]
     protect_reads: Option<bool>,
     #[serde(deserialize_with = "present")]
+    read_lifecycle: Option<bool>,
+    #[serde(deserialize_with = "present")]
     protect_recent_turns: Option<usize>,
     tools: BTreeMap<String, crate::budget::ToolPruningLimits>,
     min_unit_tokens: usize,
@@ -366,6 +368,7 @@ fn prepare_policy(
         })
         .excluded_tools(settings.exclude_tools.clone())
         .protect_reads(settings.protect_reads.unwrap_or(true))
+        .read_lifecycle(settings.read_lifecycle.unwrap_or(false))
         .protect_recent_turns(settings.protect_recent_turns.unwrap_or_default())
         .tool_pruning(settings.tools.clone())
         .thresholds(thresholds)
@@ -612,6 +615,7 @@ fn prepare_with_diagnostics(
     if options.policy.compress_system.is_some()
         || options.policy.compress_user_messages.is_some()
         || options.policy.frozen_prefix_messages.is_some()
+        || options.policy.read_lifecycle.is_some()
         || options.policy.protect_recent_turns.is_some()
         || options.policy.reserve_output_tokens.is_some()
     {

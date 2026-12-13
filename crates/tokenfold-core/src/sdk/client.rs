@@ -116,6 +116,9 @@ fn config_defaults(
     if let Some(protect_reads) = tools.protect_reads {
         policy.insert("protect_reads".into(), protect_reads.into());
     }
+    if let Some(enabled) = tools.read_lifecycle {
+        policy.insert("read_lifecycle".into(), enabled.into());
+    }
     if tools.protect_recent_turns != 0 {
         policy.insert(
             "protect_recent_turns".into(),
@@ -186,6 +189,11 @@ fn merge_defaults(defaults: &mut Map<String, Value>, options: Map<String, Value>
                         && given.get("protect_reads") == Some(&Value::Bool(false))
                     {
                         given.insert("protect_reads".into(), true.into());
+                    }
+                    if default.get("read_lifecycle") == Some(&Value::Bool(false))
+                        && given.get("read_lifecycle") == Some(&Value::Bool(true))
+                    {
+                        given.insert("read_lifecycle".into(), false.into());
                     }
                     for key in ["protect_recent_turns", "frozen_prefix_messages"] {
                         if let (Some(host), Some(request)) = (
@@ -611,7 +619,10 @@ impl SdkClient {
                 (!matches!(kind, CallKind::Provider)
                     && matches!(
                         key,
-                        "compress_system" | "compress_user_messages" | "reserve_output_tokens"
+                        "compress_system"
+                            | "compress_user_messages"
+                            | "reserve_output_tokens"
+                            | "read_lifecycle"
                     ))
                     || (!provider
                         && matches!(key, "frozen_prefix_messages" | "protect_recent_turns"))
@@ -845,6 +856,20 @@ mod tests {
                 .into()
         );
         assert_eq!(parsed.policy.protect_reads, Some(true));
+    }
+
+    #[test]
+    fn explicit_read_lifecycle_veto_survives_policy_merge() {
+        for (host, call) in [(false, true), (true, false), (true, true)] {
+            let mut defaults = serde_json::json!({"policy":{"read_lifecycle":host}});
+            let request = serde_json::json!({"policy":{"read_lifecycle":call}});
+            merge_defaults(
+                defaults.as_object_mut().unwrap(),
+                request.as_object().unwrap().clone(),
+            );
+            let parsed: PrepareOptions = serde_json::from_value(defaults).unwrap();
+            assert_eq!(parsed.policy.read_lifecycle, Some(host && call));
+        }
     }
 
     #[test]

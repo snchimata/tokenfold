@@ -80,6 +80,7 @@ use crate::{AdapterFormat, verify_shape_parity_until};
 pub(crate) mod block_dedup;
 mod gemini_replay;
 mod provider;
+mod read_lifecycle;
 mod roles;
 mod simulation;
 mod steering;
@@ -589,7 +590,7 @@ fn compress_local_wire(
         );
     let explicit_reversible_provider = explicit_provider
         && compression.fidelity == Some(Fidelity::Reversible)
-        && compression.pruning.is_some();
+        && (compression.pruning.is_some() || compression.read_lifecycle);
     let guarded_provider = (explicit_provider && compression.fidelity == Some(Fidelity::Lossless))
         || (shape.is_some() && !explicit_reversible_provider);
     if shape.is_none()
@@ -1581,7 +1582,7 @@ fn prepare_provider_request(
     }
     let inject_tool = forwarding.is_some()
         && policy.role_policy.frozen_prefix_messages == 0
-        && policy.pruning.is_some()
+        && (policy.pruning.is_some() || policy.read_lifecycle)
         && wire.get("tools").is_none_or(Value::is_array)
         && !catalog_declares_retrieve(&wire)
         && retrieve_choice_allows(format, &wire);
@@ -1735,11 +1736,12 @@ fn prepare_provider_request(
             .is_some_and(|target| original_tokens <= target);
     let can_omit =
         (retrieve || irreversible) && !target_already_met && unit_policy.pruning.is_some();
-    let user_text = can_omit
+    let lifecycle = retrieve && !target_already_met && unit_policy.read_lifecycle;
+    let user_text = (can_omit || lifecycle)
         .then(|| latest_user_text(format, &wire, &expired))
         .flatten();
     let analysis_intent = user_text.as_deref().is_some_and(has_analysis_intent);
-    let recent_from = if can_omit {
+    let recent_from = if can_omit || lifecycle {
         recent_user_boundary(format, &wire, unit_policy.protect_recent_turns, &expired)
     } else {
         None
@@ -1758,6 +1760,7 @@ fn prepare_provider_request(
     let mut sdk = (sdk_surface || reversible).then(|| SdkTools {
         guard_numbers: sdk_surface,
         reversible,
+        lifecycle,
         pruning: can_omit.then_some(&unit_policy),
         prose: allow_prose.then_some(&unit_policy),
         last_assistant: last_assistant.filter(|_| !sdk_surface),
@@ -1971,6 +1974,8 @@ fn retrieve_choice_allows(format: AdapterFormat, wire: &Value) -> bool {
 struct SdkTools<'a> {
     guard_numbers: bool,
     reversible: bool,
+    lifecycle: bool,
+    superseded: HashSet<String>,
     pruning: Option<&'a CompressionPolicy>,
     prose: Option<&'a CompressionPolicy>,
     last_assistant: Option<usize>,
@@ -2315,6 +2320,12 @@ fn observe_since(
         }
     };
     let mut eligible = select_tools(&selection);
+    if let Some(tools) = sdk
+        .as_deref_mut()
+        .filter(|s| s.lifecycle && !s.analysis_intent)
+    {
+        tools.superseded = read_lifecycle::superseded(format, &baseline, &eligible, &expired);
+    }
     let mut tool_count = eligible.len();
     if role_units {
         match format {
@@ -4014,6 +4025,27 @@ fn splice_unit(
         let after_assistant = sdk
             .last_assistant
             .is_none_or(|index| item_index.is_some_and(|item| item > index));
+        if sdk.superseded.contains(&item.path)
+            && after_assistant
+            && sdk
+                .recent_from
+                .is_none_or(|from| item_index.is_some_and(|index| index < from))
+            && let Some(plan) = tokenfold_core::transforms::text_select::plan_superseded_read(
+                item.content,
+                compression,
+                &expired,
+            )
+            && let Ok(frame) = std::str::from_utf8(&plan.wire)
+            && let Ok(replacement) = serde_json::to_vec(frame)
+            && replacement.len() < wire.len()
+            && candidate_count(estimator, compression, start, wire)
+                .zip(candidate_count(estimator, compression, start, &replacement))
+                .is_some_and(|(before, after)| after < before)
+        {
+            sdk.originals.extend(plan.originals);
+            candidate.extend_from_slice(&replacement);
+            return Ok(UnitEdit::Pruned(Fidelity::Reversible));
+        }
         let pruning = match item.format {
             InputFormat::Json => sdk.pruning,
             InputFormat::PlainText => sdk.prose.or_else(|| {

@@ -439,6 +439,7 @@ fn build_policy(
         .role_policy(compression.role_policy)
         .excluded_tools(compression.tool_policy.excluded_tools.clone())
         .protect_reads(compression.tool_policy.protect_reads.unwrap_or(true))
+        .read_lifecycle(compression.tool_policy.read_lifecycle.unwrap_or(false))
         .protect_recent_turns(compression.tool_policy.protect_recent_turns)
         .tool_pruning(compression.tool_policy.pruning.clone())
         .task_scope(compression.task_scope)

@@ -69,6 +69,8 @@ export interface Policy {
   excludeTools?: readonly string[];
   /** Protect matched code and ambiguous file reads from pruning. Defaults to true. */
   protectReads?: boolean;
+  /** Reversible provider preparation only: offload superseded complete file reads. */
+  readLifecycle?: boolean;
   /** Only changes eligible earlier user text in prepareRequest. */
   compressUserMessages?: boolean;
   /** Only changes eligible system text in prepareRequest. */
@@ -323,7 +325,7 @@ function nativeOptions(options: Record<string, unknown>) {
   if (Object.hasOwn(options, 'policy')) {
     options.policy = rename(optionObject(options.policy), {
       deadlineMs: 'deadline_ms', keepRatio: 'keep_ratio', frozenPrefixMessages: 'frozen_prefix_messages',
-      excludeTools: 'exclude_tools', protectReads: 'protect_reads',
+      excludeTools: 'exclude_tools', protectReads: 'protect_reads', readLifecycle: 'read_lifecycle',
       protectRecentTurns: 'protect_recent_turns',
       reserveOutputTokens: 'reserve_output_tokens',
       compressUserMessages: 'compress_user_messages', compressSystem: 'compress_system',

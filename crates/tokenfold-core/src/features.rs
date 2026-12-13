@@ -86,6 +86,8 @@ pub struct FeatureSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protect_reads: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_lifecycle: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protect_recent_turns: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_pruning_digest: Option<String>,
@@ -140,6 +142,7 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
             hex_sha256(&serde_json::to_vec(&policy.excluded_tools).expect("tool names are strings"))
         }),
         protect_reads: (!policy.protect_reads).then_some(false),
+        read_lifecycle: policy.read_lifecycle.then_some(true),
         protect_recent_turns: Some(policy.protect_recent_turns).filter(|&turns| turns != 0),
         tool_pruning_digest: (!policy.tool_pruning.is_empty()).then(|| {
             hex_sha256(
@@ -373,6 +376,22 @@ mod tests {
             snapshot.feature_digest,
             "964032fcf15193f3a90cbe4d9a56414e202616e2b4128b22531a1fe4b2324e5f"
         );
+    }
+
+    #[test]
+    fn read_lifecycle_is_opt_in_and_partitions_policy_identity() {
+        let default = CompressionPolicy::builder().build().unwrap();
+        let read = |enabled| {
+            snapshot(
+                &CompressionPolicy::builder()
+                    .read_lifecycle(enabled)
+                    .build()
+                    .unwrap(),
+            )
+        };
+        assert!(!default.read_lifecycle);
+        assert_eq!(snapshot(&default), read(false));
+        assert_ne!(read(true).feature_digest, read(false).feature_digest);
     }
 
     #[test]
