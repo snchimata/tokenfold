@@ -45,7 +45,7 @@ pub struct ProxyArgs {
     /// Default upstream base URL (e.g. <https://api.openai.com>), fixed at process start.
     #[arg(long)]
     pub upstream: Option<String>,
-    /// Optional default provider label: ollama, vllm, llama.cpp, openai-compatible or gemini.
+    /// Optional default provider label: ollama, vllm, llama.cpp, openai-compatible, gemini or the restricted codex-chatgpt preset.
     #[arg(long)]
     pub upstream_provider: Option<String>,
     /// Trusted path route, `PREFIX=URL[,name=N][,provider=LABEL]` or

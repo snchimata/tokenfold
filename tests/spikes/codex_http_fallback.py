@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import nullcontext
+from datetime import datetime, timezone
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -101,13 +102,84 @@ def run_interactive(command, cwd, env, answer, interrupt=False):
         process.close(force=True)
 
 
-def assert_exec_http_fallback(stderr, endpoint):
+def assert_exec_http_fallback(stderr, endpoint, path="/v1/responses"):
     # An early refusal need not reach the proxy worker's access log.
-    websocket = f"ws://{endpoint.removeprefix('http://')}/v1/responses"
+    websocket = f"ws://{endpoint.removeprefix('http://')}{path}"
     expected = f"failed to connect to websocket: HTTP error: 426 Upgrade Required, url: {websocket}"
     assert any(line.rstrip().endswith(expected) for line in stderr.splitlines()), (
         f"Codex did not observe a local 426 at {websocket}: {stderr[-2500:]}"
     )
+
+
+def probe_chatgpt(codex, tokenfold):
+    path = "/backend-api/codex/responses"
+    requests = []
+
+    class Fixture(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            requests.append("unexpected_get")
+            self.send_error(404)
+
+        def do_POST(self):
+            requests.append(self.path)
+            size = int(self.headers.get("Content-Length", "0"))
+            if (self.path != path or not 0 < size <= 1024 * 1024
+                    or self.headers.get_all("Authorization") != [f"Bearer {FIXTURE_KEY}"]
+                    or self.headers.get_all("ChatGPT-Account-Id") != ["fixture-account"]
+                    or self.headers.get_content_type() != "application/json"
+                    or "Content-Encoding" in self.headers):
+                self.send_error(400)
+                return
+            body = json.loads(self.rfile.read(size))
+            if body.get("model") != "gpt-5.4" or not body.get("input") or body.get("stream") is not True:
+                self.send_error(400)
+                return
+            data = b"".join(response_events(body["model"], 1))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with (tempfile.TemporaryDirectory(prefix="tokenfold-account-") as temp,
+          ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server):
+        env = {"HOME": temp, "CODEX_HOME": temp, "PATH": os.defpath}
+        root = Path(temp)
+        (root / "config.toml").write_text(
+            'web_search = "disabled"\ncheck_for_update_on_startup = false\n'
+            '[analytics]\nenabled = false\n[features]\napps = false\nenable_request_compression = false\n',
+            encoding="utf8",
+        )
+        # Keep the synthetic login fresh so a later CI run never needs token refresh.
+        auth = json.dumps({
+            "auth_mode": "chatgpt",
+            "tokens": {"id_token": "fixture.e30.fixture", "access_token": FIXTURE_KEY,
+                       "refresh_token": "not-a-credential", "account_id": "fixture-account"},
+            "last_refresh": datetime.now(timezone.utc).isoformat(),
+        }).encode()
+        (root / "auth.json").write_bytes(auth)
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            with provider_only(tokenfold, temp, env, f"http://127.0.0.1:{server.server_port}",
+                               extra_args=("--no-env-proxy", "--upstream-provider", "codex-chatgpt")) as endpoint:
+                result = subprocess.run([
+                    str(codex), "exec", "-c", f'openai_base_url="{endpoint}/backend-api/codex"',
+                    "-c", f'chatgpt_base_url="{endpoint}/backend-api/"', "--model", "gpt-5.4",
+                    "--skip-git-repo-check", "--sandbox", "read-only", "--json", "--ephemeral", PROMPTS[0],
+                ], cwd=temp, env=env, stdin=subprocess.DEVNULL, timeout=40, capture_output=True, text=True)
+                assert_exec_http_fallback(result.stderr, endpoint, path)
+                assert result.returncode == 0 and ANSWER in result.stdout, result.stderr[-2500:]
+                assert '"type":"turn.completed"' in result.stdout, result.stdout[-2500:]
+        finally:
+            server.shutdown()
+            worker.join()
+        assert requests == [path], requests
+        assert (root / "auth.json").read_bytes() == auth, "Codex modified the synthetic credential"
+    print(json.dumps({"provider": "codex-chatgpt", "synthetic": True, "http_fallback": True, "completed": True}))
 
 
 def offers_retrieve(tools):
@@ -386,6 +458,7 @@ if __name__ == "__main__":
     parser.add_argument("--launcher", action="store_true", help="Run the real Tokenfold launcher rather than its preview")
     parser.add_argument("--mcp", action="store_true", help="Require the launcher's Tokenfold retrieval tool on both turns")
     parser.add_argument("--interactive", action="store_true", help="Use the stock TUI with the preview (Windows; requires pywinpty)")
+    parser.add_argument("--codex-chatgpt", action="store_true", help="Probe only the synthetic ChatGPT account route")
     args = parser.parse_args()
     if args.mcp and not args.launcher:
         parser.error("--mcp requires --launcher")
@@ -395,6 +468,15 @@ if __name__ == "__main__":
         parser.error("--launcher requires --tokenfold")
     if args.interactive and (os.name != "nt" or not args.tokenfold):
         parser.error("--interactive requires Windows and --tokenfold")
+    if args.codex_chatgpt:
+        if not args.tokenfold or args.launcher or args.interactive:
+            parser.error("--codex-chatgpt requires --tokenfold without --launcher or --interactive")
+        if (sys.platform != "linux" or os.getuid() == 0
+                or {name for _, name in socket.if_nameindex()} != {"lo"}):
+            parser.error("--codex-chatgpt requires a non-root isolated Linux loopback namespace")
     codex = args.codex.resolve()
     print(subprocess.check_output([str(codex), "--version"], text=True).strip(), flush=True)
-    probe(codex, args.tokenfold.resolve() if args.tokenfold else None, args.launcher, args.interactive, args.mcp)
+    if args.codex_chatgpt:
+        probe_chatgpt(codex, args.tokenfold.resolve())
+    else:
+        probe(codex, args.tokenfold.resolve() if args.tokenfold else None, args.launcher, args.interactive, args.mcp)

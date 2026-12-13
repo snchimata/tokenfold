@@ -387,6 +387,43 @@ pub(crate) fn admit(
         .check(&headers, peer, unix_listener, path)
         .map_err(|(status, message)| error_response(status, message).1)?;
 
+    if config.routes.codex_chatgpt() {
+        match (&method, url.as_str()) {
+            (Method::Get, "/livez" | "/readyz" | "/health") => {}
+            (Method::Get, "/backend-api/codex/responses")
+                if header_value(&headers, "upgrade")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("websocket")) =>
+            {
+                return Err(error_response(426, "use Responses HTTP streaming").1);
+            }
+            (Method::Post, "/backend-api/codex/responses") if target.as_str() == url => {
+                let account = single_policy_header(&headers, "ChatGPT-Account-Id")
+                    .ok()
+                    .flatten();
+                if !launcher_auth(false, &headers)
+                    || !account.is_some_and(|id| {
+                        !id.is_empty()
+                            && id.len() <= 128
+                            && id
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    })
+                {
+                    return Err(error_response(
+                        401,
+                        "Codex requires one bearer and account identifier",
+                    )
+                    .1);
+                }
+                if !plain_launcher_json(&headers) {
+                    return Err(
+                        error_response(400, "Codex requires plain JSON without overrides").1,
+                    );
+                }
+            }
+            _ => return Err(error_response(404, "unsupported Codex route").1),
+        }
+    }
     if let Some(cloud) = config.identity.claude_cloud.as_deref() {
         match (&method, url.as_str()) {
             (Method::Get, "/livez" | "/readyz" | "/health") => {}
@@ -398,7 +435,7 @@ pub(crate) fn admit(
                         &target,
                     ) =>
             {
-                if !claude_cloud_auth(cloud, &headers) {
+                if !launcher_auth(cloud == "foundry", &headers) {
                     return Err(error_response(
                         401,
                         "Claude cloud requires one provider credential",
@@ -843,7 +880,7 @@ fn single_policy_header<'a>(headers: &'a [Header], name: &str) -> Result<Option<
     Ok(value)
 }
 
-fn claude_cloud_auth(backend: &str, headers: &[Header]) -> bool {
+fn launcher_auth(allow_key: bool, headers: &[Header]) -> bool {
     let Some(scope) = lineage_credential_scope(headers) else {
         return false;
     };
@@ -856,7 +893,7 @@ fn claude_cloud_auth(backend: &str, headers: &[Header]) -> bool {
         (Some(bearer), None) => bearer
             .split_once(' ')
             .is_some_and(|(scheme, key)| scheme.eq_ignore_ascii_case("Bearer") && token(key)),
-        (None, Some(key)) => backend == "foundry" && token(key),
+        (None, Some(key)) => allow_key && token(key),
         _ => false,
     }
 }
@@ -2092,6 +2129,21 @@ fn handle_passthrough<'a>(
     let Some(uri) = upstream.request_uri(target) else {
         return error_response(400, "invalid HTTP request target");
     };
+    if config.routes.codex_chatgpt() {
+        if uri.path() != path || body.len() > config.max_compress_bytes {
+            return error_response(400, "Codex request outside inspection boundary");
+        }
+        let Ok(doc) = tokenfold_core::safety::parse_unambiguous_json(&body) else {
+            return error_response(400, "invalid Codex JSON");
+        };
+        if !doc["model"].as_str().is_some_and(|m| !m.trim().is_empty())
+            || !(doc["input"].as_array().is_some_and(|a| !a.is_empty())
+                || doc["input"].as_str().is_some_and(|s| !s.is_empty()))
+            || (body.contains(&b'\\') && thinking::decoded_secret(&doc))
+        {
+            return error_response(400, "invalid or sensitive Codex request");
+        }
+    }
     let claude_vertex = config.claude_vertex_prefix.is_some();
     let vertex_count = claude_vertex && path.ends_with("/count-tokens:rawPredict");
     if config.identity.claude_cloud.is_some() {
@@ -4835,10 +4887,13 @@ mod response_tests {
     fn claude_cloud_checks_one_provider_credential_and_exact_endpoint() {
         let key = Header::from_bytes("X-Api-Key", "fixture").unwrap();
         let bearer = Header::from_bytes("Authorization", "Bearer fixture").unwrap();
-        assert!(claude_cloud_auth("foundry", std::slice::from_ref(&key)));
-        assert!(!claude_cloud_auth("vertex", std::slice::from_ref(&key)));
+        assert!(launcher_auth(true, std::slice::from_ref(&key)));
+        assert!(!launcher_auth(false, std::slice::from_ref(&key)));
         for backend in ["foundry", "vertex"] {
-            assert!(claude_cloud_auth(backend, std::slice::from_ref(&bearer)));
+            assert!(launcher_auth(
+                backend == "foundry",
+                std::slice::from_ref(&bearer)
+            ));
             for headers in [
                 vec![],
                 vec![Header::from_bytes("Authorization", "Bearer   ").unwrap()],
@@ -4846,7 +4901,7 @@ mod response_tests {
                 vec![key.clone(), bearer.clone()],
                 vec![key.clone(), key.clone()],
             ] {
-                assert!(!claude_cloud_auth(backend, &headers));
+                assert!(!launcher_auth(backend == "foundry", &headers));
             }
         }
         let foundry = |target: &str| claude_cloud_path("foundry", None, &target.parse().unwrap());

@@ -2374,6 +2374,130 @@ fn owned_codex_proxy_requires_the_launch_bearer_for_upstream_requests() {
 }
 
 #[test]
+fn codex_chatgpt_rejects_other_origins_and_route_overrides_before_binding() {
+    for (origin, extra) in [
+        ("https://chatgpt.com.example.invalid", &[][..]),
+        ("https://chatgpt.com", &["--websocket-relay"]),
+        (
+            "https://chatgpt.com",
+            &["--route", "/tenant=https://example.invalid"],
+        ),
+        ("https://chatgpt.com", &["--no-compress"]),
+        ("https://chatgpt.com", &["--observe"]),
+    ] {
+        let out = Command::new(bin())
+            .args([
+                "--launch-stdio",
+                "--bind",
+                "127.0.0.1:0",
+                "--upstream",
+                origin,
+                "--upstream-provider",
+                "codex-chatgpt",
+                "--stateless",
+                "--client-usage",
+                "provider",
+                "--no-env-proxy",
+            ])
+            .args(extra)
+            .env_remove("TOKENFOLD_CONFIG")
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success() && out.stdout.is_empty(),
+            "{extra:?}: {out:?}"
+        );
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("example.invalid"));
+    }
+}
+
+#[test]
+fn codex_chatgpt_only_forwards_authenticated_backend_responses() {
+    const PATH: &str = "/backend-api/codex/responses";
+    const AUTH: (&str, &str) = ("Authorization", "Bearer fixture-chatgpt-access");
+    const ACCOUNT: (&str, &str) = ("ChatGPT-Account-Id", "fixture-chatgpt-account");
+    const BODY: &str = r#"{"model":"fixture","input":[{"role":"user","content":"hello"}],"store":false,"stream":true}"#;
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(
+        &format!("http://{}", upstream.server_addr()),
+        &[
+            "--upstream-provider",
+            "codex-chatgpt",
+            "--stateless",
+            "--no-env-proxy",
+            "--client-usage",
+            "provider",
+        ],
+    );
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    let post = |path: &str, headers: &[(&str, &str)], body: &str| {
+        let mut req = client
+            .post(proxy.url(path))
+            .header("Content-Type", "application/json");
+        for &(name, value) in headers {
+            req = req.header(name, value);
+        }
+        req.send(body).unwrap()
+    };
+    for headers in [
+        &[AUTH][..],
+        &[ACCOUNT],
+        &[AUTH, AUTH, ACCOUNT],
+        &[AUTH, ACCOUNT, ACCOUNT],
+        &[AUTH, ACCOUNT, ("Cookie", "session=fixture")],
+    ] {
+        assert_eq!(post(PATH, headers, BODY).status(), 401);
+    }
+    for path in ["/v1/responses", "/backend-api/codex/responses?other=1"] {
+        assert_eq!(post(path, &[AUTH, ACCOUNT], BODY).status(), 404);
+    }
+    for extra in [("Content-Encoding", "gzip"), ("X-TokenFold-Bypass", "true")] {
+        assert_eq!(post(PATH, &[AUTH, ACCOUNT, extra], BODY).status(), 400);
+    }
+    for body in ["{", "{}", r#"{"model":"fixture","input":[]}"#] {
+        assert_eq!(post(PATH, &[AUTH, ACCOUNT], body).status(), 400);
+    }
+    assert!(upstream.try_recv().unwrap().is_none());
+
+    let provider = thread::spawn(move || {
+        let mut request = upstream
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.url(), PATH);
+        assert_eq!(request.method(), &tiny_http::Method::Post);
+        for (name, value) in [AUTH, ACCOUNT] {
+            let values: Vec<_> = request
+                .headers()
+                .iter()
+                .filter(|h| h.field.equiv(name))
+                .map(|h| h.value.as_str())
+                .collect();
+            assert_eq!(values, [value]);
+        }
+        let actual: serde_json::Value = serde_json::from_reader(request.as_reader()).unwrap();
+        assert_eq!(
+            actual,
+            serde_json::from_str::<serde_json::Value>(BODY).unwrap()
+        );
+        request
+            .respond(Response::from_string("fixture-ok"))
+            .unwrap();
+    });
+    let reply = post(PATH, &[AUTH, ACCOUNT], BODY);
+    assert_eq!(reply.status(), 200);
+    assert_eq!(body_text(reply), "fixture-ok");
+    provider.join().unwrap();
+    let logs = proxy.stderr_snapshot();
+    assert!(!logs.contains("fixture-chatgpt-access") && !logs.contains(ACCOUNT.1));
+}
+
+#[test]
 fn owned_copilot_proxy_only_forwards_byte_exact_byok_chat() {
     use tokenfold_core::proxy_registry::{LAUNCH_COPILOT_ENV, ProxyIdentity};
 

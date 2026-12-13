@@ -45,11 +45,11 @@ def mcp_fixture():
 
 
 @contextmanager
-def provider_only(tokenfold, root, env, upstream, stderr=subprocess.DEVNULL):
+def provider_only(tokenfold, root, env, upstream, stderr=subprocess.DEVNULL, *, extra_args=()):
     proxy_bin = tokenfold.with_name("tokenfold-proxy" + tokenfold.suffix)
     with subprocess.Popen([
         str(proxy_bin), "--launch-stdio", "--stateless", "--bind", "127.0.0.1:0",
-        "--upstream", upstream, "--insecure-upstream", "--client-usage", "provider",
+        "--upstream", upstream, "--insecure-upstream", "--client-usage", "provider", *extra_args,
     ], cwd=root, env=env, text=True, encoding="utf-8", stdin=subprocess.PIPE,
         stdout=subprocess.PIPE, stderr=stderr,
     ) as process:

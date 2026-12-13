@@ -10,8 +10,15 @@ use serde::{Deserialize, de::DeserializeOwned};
 mod protection;
 pub use protection::ProtectionRule;
 
-pub const UPSTREAM_PROVIDER_LABELS: [&str; 5] =
-    ["ollama", "vllm", "llama.cpp", "openai-compatible", "gemini"];
+pub const CODEX_CHATGPT: &str = "codex-chatgpt";
+pub const UPSTREAM_PROVIDER_LABELS: [&str; 6] = [
+    "ollama",
+    "vllm",
+    "llama.cpp",
+    "openai-compatible",
+    "gemini",
+    CODEX_CHATGPT,
+];
 
 #[cfg(feature = "proxy-config")]
 pub mod proxy;

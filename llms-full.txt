@@ -1779,6 +1779,30 @@ a path, credentials, query or fragment. Grok and Hermes also accept numeric
 loopback HTTP test origins; use only synthetic keys there. Droid requires
 HTTPS even for tests.
 
+### Codex ChatGPT Responses preset
+
+This experimental proxy preset is separate from `tokenfold launch codex`,
+which still requires an API key. It accepts only the ChatGPT Responses
+model route, not sign-in, account management, plugins or general web traffic.
+Codex handles its own authentication; Tokenfold does not acquire or refresh
+credentials. The local proxy sees the bearer, account ID and request body.
+Use a trusted machine and verify the listener before routing any credentials.
+
+```sh
+tokenfold-proxy --bind 127.0.0.1:8787 --upstream https://chatgpt.com \
+  --upstream-provider codex-chatgpt --stateless --no-env-proxy --client-usage provider
+```
+
+The named **Codex CLI 0.147.0** test uses a synthetic account on an isolated
+network. It sets the built-in provider's `openai_base_url` to the listener
+plus `/backend-api/codex` and disables `features.enable_request_compression`.
+The client falls back from WebSocket (426) to HTTP streaming. Only plain JSON
+`POST /backend-api/codex/responses` with one bearer and account identifier
+is admitted for forwarding. Compressed bodies, cookie credentials, alternate
+routes, client overrides and retries are refused. The preset cannot be a
+per-prefix provider label. Numeric loopback HTTP upstreams are for isolated
+tests with synthetic credentials only. Live subscription use is unverified.
+
 ### Copilot CLI BYOK
 
 For native GitHub Copilot CLI **1.0.110** only, set

@@ -280,6 +280,36 @@ fn main() {
         eprintln!("error: {message}");
         std::process::exit(5);
     });
+    if routes.codex_chatgpt() {
+        let local_fixture = direct_loopback
+            && !default_uses_tls
+            && cli.insecure_upstream
+            && upstream
+                .parse::<ureq::http::Uri>()
+                .is_ok_and(|uri| uri.path() == "/" && uri.query().is_none());
+        if !(local_fixture || (upstream == "https://chatgpt.com" && default_tls_trust))
+            || remote_bind
+            || !single_upstream
+            || cli.uds.is_some()
+            || cli.mcp_http
+            || !cli.stateless
+            || cli.client_usage != "provider"
+            || cli.no_compress
+            || cli.observe
+            || cli.websocket_relay
+            || cli.model_routes.is_some()
+            || !cli.route_headers.is_empty()
+            || cli.retry_max_attempts != 0
+            || outbound_proxy.is_some()
+            || cli.http_proxy.is_some()
+            || cli.ca_bundle.is_some()
+        {
+            eprintln!(
+                "error: codex-chatgpt requires stateless loopback, direct https://chatgpt.com or a numeric HTTP loopback fixture, provider usage and no route overrides, relay or retries"
+            );
+            std::process::exit(5);
+        }
+    }
     let claude_cloud = claude_cloud.map(|backend| {
         let backend = backend.to_str().unwrap_or_default();
         let expected = tokenfold_core::proxy_registry::claude_cloud_origin(backend);

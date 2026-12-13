@@ -105,7 +105,10 @@ impl Routes {
             let (mut name, mut provider) = (None, None);
             for option in parts {
                 if let Some(raw) = option.strip_prefix("provider=") {
-                    if provider.is_some() || !UPSTREAM_PROVIDER_LABELS.contains(&raw) {
+                    if raw == tokenfold_core::config::CODEX_CHATGPT
+                        || provider.is_some()
+                        || !UPSTREAM_PROVIDER_LABELS.contains(&raw)
+                    {
                         return Err("--route requires one supported provider label");
                     }
                     provider = Some(raw.to_owned());
@@ -170,6 +173,10 @@ impl Routes {
 
     pub fn default_host(&self) -> &str {
         self.default.display_host()
+    }
+
+    pub(crate) fn codex_chatgpt(&self) -> bool {
+        self.default.provider_label.as_deref() == Some(tokenfold_core::config::CODEX_CHATGPT)
     }
 
     pub(crate) fn set_default_provider(&mut self, label: Option<&str>) {

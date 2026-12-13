@@ -432,6 +432,8 @@ jobs:
               --codex "$PWD/codex/bin/codex" --tokenfold "$PWD/tokenfold/tokenfold" --launcher
             python3 -B tests/spikes/codex_http_fallback.py \
               --codex "$PWD/codex/bin/codex" --tokenfold "$PWD/tokenfold/tokenfold" --launcher --mcp
+            python3 -B tests/spikes/codex_http_fallback.py \
+              --codex "$PWD/codex/bin/codex" --tokenfold "$PWD/tokenfold/tokenfold" --codex-chatgpt
             (
               export NO_COLOR=1 PATH="$PWD/tokenfold:$PWD/google:$PWD:$PATH"
               export TOKENFOLD_DATA_DIR="$HOME/data" TOKENFOLD_CONFIG_DIR="$HOME/config" TOKENFOLD_ANALYTICS_ENABLED=false
