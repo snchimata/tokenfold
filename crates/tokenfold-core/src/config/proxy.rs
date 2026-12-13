@@ -154,6 +154,12 @@ pub struct ProxyArgs {
     /// Opt into legacy whole-envelope JSON minification on Chat and Messages (token mode only).
     #[arg(long)]
     pub envelope_minify: bool,
+    /// Opt into fixed output-steering instructions at level 1..4.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub output_steering: Option<u8>,
+    /// Fraction of conversations kept unsteered (0..1); requires output steering.
+    #[arg(long, default_value_t = 0.0)]
+    pub output_holdout: f64,
     /// Experimental lossy tool-schema annotation removal (command line only; requires --cache-mode token).
     #[arg(long, value_parser = ["compact"])]
     pub tool_schema: Option<String>,
@@ -252,6 +258,7 @@ impl ProxyArgs {
             && self.max_compress_bytes == DEFAULT_MAX_COMPRESS_BYTES
             && self.rpm.is_none()
             && self.tpm.is_none()
+            && self.output_steering.is_none()
     }
 
     /// A borrowed process must not inherit or bypass configured upstream trust.
@@ -399,6 +406,14 @@ impl ResolvedProxyArgs {
         ] {
             view.insert(id.into(), json!({"value":value,"source":source(id)}));
         }
+        if let Some(level) = a.output_steering {
+            for (id, value) in [
+                ("output_steering", json!(level)),
+                ("output_holdout", json!(a.output_holdout)),
+            ] {
+                view.insert(id.into(), json!({"value":value,"source":source(id)}));
+            }
+        }
         for (id, configured) in [
             ("config", source("config") != ProxySource::Default),
             ("upstream", a.upstream.is_some()),
@@ -500,6 +515,7 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
     struct Config {
         proxy: toml::Table,
         retrieval: toml::Table,
+        steering: toml::Table,
         policy: super::PolicySection,
     }
 
@@ -526,6 +542,7 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
     let (file, loaded, _) = super::load::<Config>(config_path.as_deref(), false)
         .map_err(|_| ProxyArgsError::config("could not read or parse trusted proxy config"))?;
     let mut proxy = file.proxy;
+    let mut steering = file.steering;
     let mut sources = BTreeMap::from([(
         "config".into(),
         if flags.get_one::<PathBuf>("config").is_some() {
@@ -558,16 +575,20 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
             continue;
         }
         let alias = retrieval_alias(id);
-        let saved = proxy
-            .remove(id)
-            .map(|value| (value, "proxy", id))
-            .or_else(|| {
-                let key = alias?.1;
-                file.retrieval
-                    .get(key)
-                    .cloned()
-                    .map(|value| (value, "retrieval", key))
-            });
+        let saved = match id {
+            "output_steering" => steering.remove("level").map(|v| (v, "steering", "level")),
+            "output_holdout" => steering
+                .remove("holdout")
+                .map(|v| (v, "steering", "holdout")),
+            _ => proxy.remove(id).map(|value| (value, "proxy", id)),
+        }
+        .or_else(|| {
+            let key = alias?.1;
+            file.retrieval
+                .get(key)
+                .cloned()
+                .map(|value| (value, "retrieval", key))
+        });
         let source = if flags.value_source(id) == Some(ValueSource::CommandLine) {
             ProxySource::Flag
         } else {
@@ -594,8 +615,7 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
                 ProxySource::Environment
             } else if let Some((value, table, key)) = saved {
                 let error = || ProxyArgsError::config(format!("invalid [{table}].{key} setting"));
-                let values =
-                    file_values(arg.get_action(), value, numeric_setting(id)).ok_or_else(error)?;
+                let values = file_values(arg.get_action(), value, id).ok_or_else(error)?;
                 extend(&mut effective, long, values);
                 ProxySource::ConfigFile
             } else {
@@ -603,6 +623,9 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
             }
         };
         sources.insert(id.to_owned(), source);
+    }
+    if !steering.is_empty() {
+        return Err(ProxyArgsError::config("unknown setting in [steering]"));
     }
     if !proxy.is_empty() {
         return Err(ProxyArgsError::config("unknown setting in [proxy]"));
@@ -615,7 +638,7 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
         .and_then(|mut matches| ProxyArgs::from_arg_matches_mut(&mut matches))
         .map_err(|_| {
             ProxyArgsError::config(
-                "invalid proxy option from [proxy] or TOKENFOLD_PROXY_*; see --help",
+                "invalid proxy option from [proxy], [steering] or TOKENFOLD_PROXY_*; see --help",
             )
         })?;
     if args.tool_schema.is_some() {
@@ -707,6 +730,24 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
         sources.insert("target_tokens".into(), ProxySource::SavingsProfile);
     }
     for (invalid, id, message) in [
+        (
+            !(0.0..=1.0).contains(&args.output_holdout)
+                || (sources["output_holdout"] != ProxySource::Default
+                    && args.output_steering.is_none()),
+            "output_holdout",
+            "--output-holdout requires --output-steering and a fraction from 0 to 1",
+        ),
+        (
+            args.output_steering.is_some()
+                && (args.stateless
+                    || args.observe
+                    || args.no_compress
+                    || args.envelope_minify
+                    || sources["fidelity"] != ProxySource::Default
+                    || file.policy.role_policy.frozen_prefix_messages != 0),
+            "output_steering",
+            "--output-steering cannot be combined with --stateless, --observe, --no-compress, --envelope-minify, explicit fidelity or a frozen prefix",
+        ),
         (
             args.stateless
                 && (args.observation_ledger_path.is_some()
@@ -815,6 +856,8 @@ fn numeric_setting(id: &str) -> bool {
             | "observation_min_content_bytes"
             | "observation_session_ttl_secs"
             | "observation_max_sessions"
+            | "output_steering"
+            | "output_holdout"
     )
 }
 
@@ -840,11 +883,15 @@ fn env_values(action: &ArgAction, value: OsString, id: &str) -> Option<Values> {
     }
 }
 
-fn file_values(action: &ArgAction, value: toml::Value, numeric: bool) -> Option<Values> {
+fn file_values(action: &ArgAction, value: toml::Value, id: &str) -> Option<Values> {
+    let numeric = numeric_setting(id);
     match (action, value) {
         (ArgAction::SetTrue, toml::Value::Boolean(value)) => Some(Values::Switch(value)),
         (ArgAction::Set, toml::Value::String(value)) if !numeric => {
             Some(Values::Set(vec![OsString::from(value)]))
+        }
+        (ArgAction::Set, toml::Value::Float(value)) if id == "output_holdout" => {
+            Some(Values::Set(vec![OsString::from(value.to_string())]))
         }
         (ArgAction::Set, toml::Value::Integer(value)) if numeric => {
             Some(Values::Set(vec![OsString::from(value.to_string())]))
@@ -917,6 +964,76 @@ mod tests {
         ] {
             assert!(ProxyArgs::try_parse_from(["tokenfold-proxy", limit, "257"]).is_err());
         }
+    }
+
+    #[test]
+    fn output_steering_is_opt_in_bounded_and_not_reusable() {
+        let resolve = |flags: &[&str]| {
+            let mut argv = vec!["tokenfold-proxy".into()];
+            argv.extend(flags.iter().map(OsString::from));
+            resolve_proxy_args(argv)
+        };
+        let default = resolve(&[]).unwrap().args;
+        assert_eq!(
+            (default.output_steering, default.output_holdout),
+            (None, 0.0)
+        );
+        for bad in [
+            "--output-steering=0",
+            "--output-steering=5",
+            "--output-holdout=0",
+        ] {
+            assert!(resolve(&[bad]).is_err(), "{bad}");
+        }
+        for bad in [
+            "--stateless",
+            "--observe",
+            "--no-compress",
+            "--envelope-minify",
+            "--fidelity=reversible",
+            "--fidelity=lossless",
+            "--output-holdout=NaN",
+            "--output-holdout=-0.1",
+            "--output-holdout=1.01",
+            "--output-holdout=inf",
+        ] {
+            assert!(resolve(&["--output-steering=1", bad]).is_err(), "{bad}");
+        }
+        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "tokenfold-steering-{}-{stamp}.toml",
+            std::process::id()
+        ));
+        let config = path.to_str().unwrap();
+        std::fs::write(&path, "[steering]\nlevel=4\nholdout=0.25\n").unwrap();
+        let resolved = resolve(&["--config", config]).unwrap();
+        assert_eq!(resolved.args.output_steering, Some(4));
+        assert_eq!(resolved.args.output_holdout, 0.25);
+        assert_eq!(
+            resolved.public_view().unwrap()["output_steering"]["value"],
+            4
+        );
+        assert_eq!(resolved.sources["output_holdout"], ProxySource::ConfigFile);
+        assert!(!resolved.args.uses_default_forwarding_limits());
+        let overridden = resolve(&[
+            "--config",
+            config,
+            "--output-steering=1",
+            "--output-holdout=1",
+        ])
+        .unwrap();
+        assert_eq!(overridden.args.output_steering, Some(1));
+        assert_eq!(overridden.args.output_holdout, 1.0);
+        for invalid in [
+            "[proxy]\noutput_steering=1",
+            "[steering]\nlevel=1\nholduot=0.3",
+            "[steering]\nlevel=1\nholdout=nan",
+            "[steering]\nlevel=1\n[policy]\nfrozen_prefix_messages=1",
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(resolve(&["--config", config]).is_err(), "{invalid}");
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

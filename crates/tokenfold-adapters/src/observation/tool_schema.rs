@@ -51,7 +51,7 @@ pub fn compact_tool_schemas(
     (candidate.len() < body.len() && !expired()).then_some(candidate)
 }
 
-fn protected(value: &Value, expired: &dyn Fn() -> bool) -> bool {
+pub(super) fn protected(value: &Value, expired: &dyn Fn() -> bool) -> bool {
     expired()
         || match value {
             Value::Object(map) => map.iter().any(|(key, child)| {

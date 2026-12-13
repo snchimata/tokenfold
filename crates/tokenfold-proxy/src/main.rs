@@ -11,6 +11,7 @@ mod rate_limit;
 mod receipt_store;
 mod routes;
 mod server;
+mod steering;
 mod thinking;
 #[cfg(unix)]
 mod uds;
@@ -472,6 +473,12 @@ fn main() {
         retrieval_store: Arc::new(retrieval_store),
         retrieval_activity: Default::default(),
         retrieval_retention,
+        steering: cli.output_steering.map(|level| {
+            steering::Pins::open(level, cli.output_holdout).unwrap_or_else(|_| {
+                eprintln!("error: could not open or lock private output steering pins");
+                std::process::exit(5);
+            })
+        }),
         compact_tools: cli.tool_schema.is_some(),
         reversible_forwarding: cli.fidelity == "reversible",
         stable_cache: cli.cache_mode == "stable",

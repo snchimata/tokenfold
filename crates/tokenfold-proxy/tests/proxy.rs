@@ -134,6 +134,8 @@ impl ProxyProcess {
             .env_remove("TOKENFOLD_PROXY_CA_BUNDLE")
             .env_remove("SSL_CERT_FILE")
             .env_remove("SSL_CERT_DIR")
+            .env_remove("TOKENFOLD_PROXY_OUTPUT_STEERING")
+            .env_remove("TOKENFOLD_PROXY_OUTPUT_HOLDOUT")
             .env_remove("TOKENFOLD_PROXY_CACHE_MODE")
             .env_remove("TOKENFOLD_PROXY_ENVELOPE_MINIFY")
             .env_remove("TOKENFOLD_PROXY_UPSTREAM_TIMEOUT_SECS")
@@ -1063,6 +1065,63 @@ fn trusted_allowlist_keeps_default_loopback_direct_under_an_ambient_proxy() {
         alternate.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+}
+
+#[test]
+fn steering_pins_prefix_and_arm_across_turns_restart_and_changed_settings() {
+    let root = unique_temp_path("output-steering");
+    let (addr, sent) = spawn_echo_upstream_for(6);
+    let base = format!("http://{addr}");
+    let env = [("TOKENFOLD_DATA_DIR", root.to_str().unwrap())];
+    let client: ureq::Agent = ureq::Agent::config_builder().proxy(None).build().into();
+    let first = r#"{"model":"gpt-4o","messages":[{"role":"user","content":"first"}]}"#;
+    let second = r#"{"model":"gpt-4o","messages":[{"role":"user","content":"first"},{"role":"assistant","content":"reply"},{"role":"user","content":"second"}]}"#;
+    let send = |proxy: &ProxyProcess, session: &str, body: &str, expected: Option<&str>| {
+        let mut req = client
+            .post(proxy.url("/v1/chat/completions"))
+            .header("Content-Type", "application/json");
+        if !session.is_empty() {
+            req = req.header("X-TokenFold-Session-Id", session);
+        }
+        let response = req.send(body.as_bytes()).unwrap();
+        assert_eq!(
+            response
+                .headers()
+                .get("x-tokenfold-output-steering")
+                .map(|v| v.to_str().unwrap()),
+            expected
+        );
+        assert_eq!(body_text(response), r#"{"echo":true}"#);
+        String::from_utf8(sent.lock().unwrap().clone()).unwrap()
+    };
+    let session = "fixed-conversation";
+    let disabled = ProxyProcess::start_with_env(&base, &[], &env);
+    assert_eq!(send(&disabled, session, first, None), first);
+    drop(disabled);
+    assert!(!root.join("steering").exists());
+    let proxy = ProxyProcess::start_with_env(&base, &["--output-steering", "2"], &env);
+    assert_eq!(send(&proxy, "", first, None), first);
+    let treatment = Some("v1:2:treatment");
+    let one = send(&proxy, session, first, treatment);
+    assert!(one.contains("Tokenfold style v1.2"));
+    let two = send(&proxy, session, second, treatment);
+    assert!(two.starts_with(one.strip_suffix("]}").unwrap()));
+    let events = wait_for_events(&proxy, 3);
+    assert_eq!(
+        events[2].policy_revision.as_deref(),
+        Some("output_steering:v1:2:treatment")
+    );
+    assert!(!proxy.stderr_snapshot().contains(session));
+    drop(proxy);
+    let proxy = ProxyProcess::start_with_env(
+        &base,
+        &["--output-steering", "4", "--output-holdout", "1"],
+        &env,
+    );
+    assert_eq!(send(&proxy, session, second, treatment), two);
+    assert_eq!(send(&proxy, "other", first, Some("v1:4:control")), first);
+    drop(proxy);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

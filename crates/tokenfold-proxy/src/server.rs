@@ -161,6 +161,7 @@ pub struct ProxyConfig {
     pub retrieval_store: Arc<RetrievalStore>,
     pub retrieval_activity: RetrievalActivity,
     pub retrieval_retention: RetrievalRetention,
+    pub steering: Option<crate::steering::Pins>,
     pub compact_tools: bool,
     pub reversible_forwarding: bool,
     pub stable_cache: bool,
@@ -668,6 +669,31 @@ fn header_value<'a>(headers: &'a [Header], name: &str) -> Option<&'a str> {
         .iter()
         .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
         .map(|h| h.value.as_str())
+}
+
+fn unsigned_body(headers: &[Header]) -> bool {
+    headers
+        .iter()
+        .filter(|h| h.field.equiv("Authorization"))
+        .all(|h| {
+            h.value
+                .as_str()
+                .split_ascii_whitespace()
+                .next()
+                .is_some_and(|scheme| {
+                    scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic")
+                })
+        })
+        && ![
+            "signature",
+            "signature-input",
+            "content-md5",
+            "digest",
+            "content-digest",
+            "x-amz-content-sha256",
+        ]
+        .iter()
+        .any(|key| header_value(headers, key).is_some())
 }
 
 fn single_policy_header<'a>(headers: &'a [Header], name: &str) -> Result<Option<&'a str>, String> {
@@ -2218,29 +2244,7 @@ fn handle_passthrough(
                         .disabled_compressors
                         .iter()
                         .any(|id| id == "schema_compaction")
-                    && headers
-                        .iter()
-                        .filter(|h| h.field.equiv("Authorization"))
-                        .all(|h| {
-                            h.value
-                                .as_str()
-                                .split_ascii_whitespace()
-                                .next()
-                                .is_some_and(|scheme| {
-                                    scheme.eq_ignore_ascii_case("bearer")
-                                        || scheme.eq_ignore_ascii_case("basic")
-                                })
-                        })
-                    && ![
-                        "signature",
-                        "signature-input",
-                        "content-md5",
-                        "digest",
-                        "content-digest",
-                        "x-amz-content-sha256",
-                    ]
-                    .iter()
-                    .any(|key| header_value(headers, key).is_some())
+                    && unsigned_body(headers)
                     && !inspection_expired()
                     && let Some(Some(candidate)) = recover_compression(config, || {
                         tokenfold_adapters::observation::compact_tool_schemas(
@@ -2373,6 +2377,51 @@ fn handle_passthrough(
         }
         forward_body = Cow::Borrowed(body.as_slice());
     }
+    // An explicit conversation key is mandatory. Never reroll from a changing prompt.
+    let mut steering = None;
+    let mut steered = false;
+    if let Some(pins) = &config.steering
+        && let Some(format) = block_format
+        && format != AdapterFormat::GeminiGenerateContent
+        && !count_only
+        && !config.observe
+        && !compression_panicked
+        && !observation_redacted
+        && skip_reason.is_none()
+        && unsigned_body(headers)
+        && (observation.is_some() || unit_passthrough == Some("no_eligible_result"))
+        && let Ok(Some(session)) = single_policy_header(headers, "X-TokenFold-Session-Id")
+        && !session.trim().is_empty()
+        && session.len() <= 256
+        && !session.chars().any(char::is_control)
+        && !inspection_expired()
+    {
+        let scope = upstream.fingerprint();
+        let key = format!("{scope}\0{session}");
+        let Ok(pin) = pins.pin(&key) else {
+            return error_response(503, "output steering pin unavailable");
+        };
+        if let Some(Some(candidate)) = recover_compression(config, || {
+            tokenfold_adapters::observation::steer_output(
+                format,
+                &forward_body,
+                pin.level,
+                &inspection_expired,
+            )
+        }) && candidate.len() <= config.max_body_bytes.min(config.max_compress_bytes)
+            && !inspection_expired()
+        {
+            steered = pin.arm == tokenfold_core::holdout::Arm::Treatment;
+            if steered {
+                if let Some(run) = &mut observation {
+                    run.compressed_tokens = ByteHeuristicEstimator.count_bytes(&candidate);
+                }
+                forward_body = Cow::Owned(candidate);
+            }
+            let arm = if steered { "treatment" } else { "control" };
+            steering = Some(format!("v1:{}:{arm}", pin.level));
+        }
+    }
     let cache_document = original_metadata
         .as_mut()
         .ok()
@@ -2381,6 +2430,7 @@ fn handle_passthrough(
     let metadata = if !config.observe
         && (report.is_some()
             || observation.is_some()
+            || steered
             || observation_redacted
             || compression_panicked)
     {
@@ -2397,7 +2447,7 @@ fn handle_passthrough(
 
     let client_request_id = header_value(headers, "x-tokenfold-request-id");
     let request_id = request_id_for(client_request_id);
-    let feature_digest = forwarding_feature_digest(
+    let mut feature_digest = forwarding_feature_digest(
         config,
         preset,
         target_tokens,
@@ -2408,6 +2458,9 @@ fn handle_passthrough(
             .as_ref()
             .map(|(digest, threshold)| (digest.as_str(), *threshold)),
     );
+    if let Some(label) = &steering {
+        feature_digest = hex_sha256(format!("{feature_digest}:output_steering:{label}").as_bytes());
+    }
     if let Some(report) = &mut report {
         report.feature_digest = Some(feature_digest.clone());
     }
@@ -2427,6 +2480,17 @@ fn handle_passthrough(
         spec.model = Some(ModelResolution::Unknown {
             requested: model.into(),
         });
+    }
+    if let Some(label) = &steering {
+        let revision = spec.policy_revision.get_or_insert_with(String::new);
+        if !revision.is_empty() {
+            revision.push(',');
+        }
+        revision.push_str("output_steering:");
+        revision.push_str(label);
+        spec.estimator = Some(ByteHeuristicEstimator.info());
+        spec.local_before_tokens = Some(estimated_before);
+        spec.local_after_tokens = Some(ByteHeuristicEstimator.count_bytes(&forward_body));
     }
     spec.feature_digest = Some(feature_digest.clone());
     spec.provider_label = upstream.provider_label.clone();
@@ -2715,7 +2779,7 @@ fn handle_passthrough(
                             observed.original_tokens,
                             observed.compressed_tokens,
                             observation_redacted,
-                            if observed.compacted_tools {
+                            if observed.compacted_tools || steered {
                                 Fidelity::Lossy
                             } else {
                                 Fidelity::Lossless
@@ -2783,6 +2847,9 @@ fn handle_passthrough(
     }
     // Only report applied unit work, never projections, counts or rejected upstream calls.
     if (200..300).contains(&status) && !config.observe && !count_only {
+        if let Some(label) = steering {
+            response.add_header(Header::from_bytes("X-TokenFold-Output-Steering", label).unwrap());
+        }
         if let Some(run) = observation {
             let saved = run.original_tokens.saturating_sub(run.compressed_tokens);
             let pct = 100.0 * saved as f64 / run.original_tokens.max(1) as f64;
@@ -4203,6 +4270,7 @@ mod response_tests {
                 retrieval_store: Arc::new(RetrievalStore::memory()),
                 retrieval_activity: RetrievalActivity::default(),
                 retrieval_retention: RetrievalRetention::default(),
+                steering: None,
                 compact_tools: false,
                 reversible_forwarding: false,
                 stable_cache: observations,

@@ -82,7 +82,9 @@ mod gemini_replay;
 mod provider;
 mod roles;
 mod simulation;
+mod steering;
 mod tool_schema;
+pub use steering::steer_output;
 pub use tool_schema::compact_tool_schemas;
 
 /// Estimated counts of isolated source spans, before any provider rewrite.

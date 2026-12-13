@@ -5,11 +5,45 @@ tokenfold output-savings --from-log holdout.jsonl
 # Use --from-log - to read standard input.
 ```
 
+## Assigning conversations in the proxy
+
+Output steering is off by default. To test it, run a dedicated local proxy
+with `--output-steering 2 --output-holdout 0.5`, or configure:
+
+```toml
+[steering]
+level = 2
+holdout = 0.5
+```
+
+Send a unique opaque `X-TokenFold-Session-Id` on every turn. For eligible
+Chat Completions, Responses and Anthropic Messages requests the proxy pins
+a fixed style instruction (levels 1–4, increasingly concise) and assigns the
+conversation to control or treatment. The holdout is the control fraction
+from 0 through 1, default 0. Control gets no style instruction. Treatment
+changes the prompt, may increase input costs and can change answer quality.
+No automatic model evaluation or savings claim is made.
+
+Look for `X-TokenFold-Output-Steering: v1:2:treatment` or `v1:2:control`
+and the corresponding attempt policy revision. Missing or ambiguous session
+IDs, structured output, protected content, bypass, deadlines and unsupported
+shapes can skip steering. Do not count an unlabeled attempt as control.
+Steering requires stateful operation and conflicts with explicit fidelity,
+frozen prefixes, observe-only, disabled compression and envelope minification.
+Use a new ID per experiment. The private data directory holds up to 10,000
+route-scoped hashed session pins in `steering/pins.v1`; one proxy owns the
+file at a time. Existing pins keep their assignment and level across restarts.
+New assignments fail closed at capacity. Use a fresh data directory for a
+new experiment, not a reset during a conversation. Keep settings and
+upstream fixed for the experiment. Disabling steering stops injection.
+
+## Measuring a completed experiment
+
 This command reports on an **externally recorded** holdout. It does not assign
 an arm, steer an output, call a provider, or write state. Current Tokenfold
-measurement logs describe individual attempts and do not contain an assigned
-arm or a completed-conversation total, so they are not accepted by this
-reader. Don't infer either field from an existing log.
+measurement logs describe individual attempts and do not contain a completed-conversation
+total, so they are not accepted by this reader. Do not infer completion from
+an attempt log.
 
 The UTF-8 JSONL file starts with one header for a frozen experiment, provider,
 model, assignment method, and token basis. Every following line is one
