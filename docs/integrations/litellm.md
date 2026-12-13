@@ -72,3 +72,35 @@ order, credentials or authentication modes beyond the fixture, other providers
 or APIs, gateway caching, or billing. See LiteLLM's [OpenAI-compatible endpoint
 configuration](https://docs.litellm.ai/docs/providers/openai_compatible) for
 its supported backend settings.
+
+## Alternative: install a pre-call callback
+
+To prepare tool results inside an existing LiteLLM Proxy instead of running
+a separate Tokenfold proxy, install `tokenfold[litellm]` in the gateway's
+Python environment. This extra supplies the callback dependency, not the
+LiteLLM proxy server. Pick one preparation boundary to avoid duplicate work.
+
+In a trusted module named `gateway_hooks.py` on the proxy's Python import path:
+
+```python
+from tokenfold.integrations.litellm import TokenfoldCallback
+
+tokenfold_callback = TokenfoldCallback()
+```
+
+Add the instance to your existing proxy configuration:
+
+```yaml
+litellm_settings:
+  callbacks: ["gateway_hooks.tokenfold_callback"]
+  telemetry: false
+```
+
+The asynchronous pre-call hook handles Chat Completions only. It matches
+the final group of tool results to the preceding function calls by unique
+ID. Missing or ambiguous matches pass through. Only JSON whitespace savings
+in plain string results are eligible. A detected SDK secret redaction raises
+an error instead of forwarding the original. This is not a general secret
+scanner or authorization policy. Authentication, routing, response streaming
+and provider translation remain with LiteLLM. The hook does not turn off
+logging or tracing configured elsewhere in your gateway.

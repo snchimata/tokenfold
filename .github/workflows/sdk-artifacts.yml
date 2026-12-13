@@ -100,6 +100,24 @@ jobs:
           python -c 'import agents, agno, autogen_core, crewai, langchain_core, langgraph, strands'
           python -m pytest python-tests/test_langchain_*.py python-tests/test_handoff_examples.py \
             python-tests/test_{agno,autogen,crewai,strands}.py -q
+      - name: LiteLLM pre-call hook (minimum and latest)
+        if: matrix.platform.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        env:
+          LITELLM_LOCAL_MODEL_COST_MAP: 'True'
+          HF_HUB_OFFLINE: '1'
+        run: |
+          python -m venv "$RUNNER_TEMP/litellm"
+          source "$RUNNER_TEMP/litellm/bin/activate"
+          wheel=(dist/*.whl)
+          deps=()
+          if [[ "${{ matrix.runtime.python }}" == 3.11 ]]; then
+            deps=(litellm==1.108.28)
+          fi
+          python -m pip install "${wheel[0]}[litellm]" pytest "${deps[@]}"
+          python -m pip check
+          python -c 'from tokenfold.integrations.litellm import TokenfoldCallback'
+          python -m pytest python-tests/test_litellm.py -q
       - name: Lightweight runtime package without ML
         if: matrix.runtime.python != '3.11'
         shell: bash
