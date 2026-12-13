@@ -479,6 +479,8 @@ fn main() {
                 std::process::exit(5);
             })
         }),
+        auto_cache_control: cli.auto_cache_control,
+        cache_advisor: cli.cache_advisor,
         compact_tools: cli.tool_schema.is_some(),
         reversible_forwarding: cli.fidelity == "reversible",
         stable_cache: cli.cache_mode == "stable",

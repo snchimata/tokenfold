@@ -151,6 +151,12 @@ pub struct ProxyArgs {
     /// Stable pins per-session unit policy; token applies the current policy without a pin.
     #[arg(long, default_value = "stable", value_parser = ["stable", "token"])]
     pub cache_mode: String,
+    /// Report Anthropic cache opportunities without enabling cache writes (command line only).
+    #[arg(long)]
+    pub cache_advisor: bool,
+    /// Opt into Anthropic automatic prompt caching; may increase provider charges (command line only).
+    #[arg(long)]
+    pub auto_cache_control: bool,
     /// Opt into legacy whole-envelope JSON minification on Chat and Messages (token mode only).
     #[arg(long)]
     pub envelope_minify: bool,
@@ -259,6 +265,8 @@ impl ProxyArgs {
             && self.rpm.is_none()
             && self.tpm.is_none()
             && self.output_steering.is_none()
+            && !self.cache_advisor
+            && !self.auto_cache_control
     }
 
     /// A borrowed process must not inherit or bypass configured upstream trust.
@@ -569,6 +577,8 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
                 | "claude_service"
                 | "healthcheck"
                 | "mcp_http"
+                | "cache_advisor"
+                | "auto_cache_control"
                 | "tool_schema"
                 | "uds"
         ) {
@@ -641,6 +651,18 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
                 "invalid proxy option from [proxy], [steering] or TOKENFOLD_PROXY_*; see --help",
             )
         })?;
+    let protected_body = args.no_compress
+        || args.envelope_minify
+        || sources["fidelity"] != ProxySource::Default
+        || file.policy.role_policy.frozen_prefix_messages != 0;
+    if args.auto_cache_control
+        && (protected_body || args.tool_schema.is_some() || args.output_steering.is_some())
+    {
+        return Err(invalid_value(
+            ProxySource::Flag,
+            "--auto-cache-control cannot be combined with --no-compress, --envelope-minify, explicit fidelity, a frozen prefix, --tool-schema or --output-steering",
+        ));
+    }
     if args.tool_schema.is_some() {
         if args.cache_mode != "token" {
             return Err(invalid_value(
@@ -648,11 +670,7 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
                 "--tool-schema requires --cache-mode token",
             ));
         }
-        if args.no_compress
-            || args.envelope_minify
-            || sources["fidelity"] != ProxySource::Default
-            || file.policy.role_policy.frozen_prefix_messages != 0
-        {
+        if protected_body {
             return Err(invalid_value(
                 ProxySource::Flag,
                 "--tool-schema cannot be combined with --no-compress, --envelope-minify, explicit fidelity or a frozen prefix",
@@ -738,13 +756,7 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
             "--output-holdout requires --output-steering and a fraction from 0 to 1",
         ),
         (
-            args.output_steering.is_some()
-                && (args.stateless
-                    || args.observe
-                    || args.no_compress
-                    || args.envelope_minify
-                    || sources["fidelity"] != ProxySource::Default
-                    || file.policy.role_policy.frozen_prefix_messages != 0),
+            args.output_steering.is_some() && (args.stateless || args.observe || protected_body),
             "output_steering",
             "--output-steering cannot be combined with --stateless, --observe, --no-compress, --envelope-minify, explicit fidelity or a frozen prefix",
         ),
@@ -1032,6 +1044,60 @@ mod tests {
         ] {
             std::fs::write(&path, invalid).unwrap();
             assert!(resolve(&["--config", config]).is_err(), "{invalid}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn cache_advice_and_automatic_control_are_cli_only_and_not_reusable() {
+        let resolve = |flags: &[&str]| {
+            let mut argv = vec!["tokenfold-proxy".into()];
+            argv.extend(flags.iter().map(OsString::from));
+            resolve_proxy_args(argv)
+        };
+        let default = resolve(&[]).unwrap();
+        assert!(!default.args.cache_advisor && !default.args.auto_cache_control);
+        for id in ["cache_advisor", "auto_cache_control"] {
+            assert!(!default.sources.contains_key(id));
+            assert!(default.public_view().unwrap().get(id).is_none());
+        }
+        let advice = resolve(&["--cache-advisor"]).unwrap();
+        assert!(advice.args.cache_advisor && !advice.args.auto_cache_control);
+        assert!(!advice.args.uses_default_forwarding_limits());
+        let auto = resolve(&["--auto-cache-control", "--observe"]).unwrap();
+        assert!(auto.args.auto_cache_control && auto.args.observe);
+        assert!(!auto.args.uses_default_forwarding_limits());
+        for conflict in [
+            "--no-compress",
+            "--envelope-minify",
+            "--fidelity=reversible",
+            "--fidelity=lossless",
+            "--tool-schema=compact",
+            "--output-steering=1",
+        ] {
+            assert!(
+                matches!(
+                    resolve(&["--auto-cache-control", "--cache-mode=token", conflict]),
+                    Err(ProxyArgsError::Cli(_))
+                ),
+                "{conflict}"
+            );
+        }
+        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "tokenfold-cache-{}-{stamp}.toml",
+            std::process::id()
+        ));
+        for invalid in [
+            "[proxy]\ncache_advisor=true",
+            "[proxy]\nauto_cache_control=true",
+            "[policy]\nfrozen_prefix_messages=1",
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(
+                resolve(&["--auto-cache-control", "--config", path.to_str().unwrap()]).is_err(),
+                "{invalid}"
+            );
         }
         std::fs::remove_file(path).unwrap();
     }

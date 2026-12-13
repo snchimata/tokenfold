@@ -2729,6 +2729,37 @@ the date, steer the preview's selected bytes, or write a session commitment.
 It does not imply provider cache reuse. The bounded scan abstains
 on ambiguous wire, after redaction or deadline, or if either body exceeds 64 KiB.
 
+## Messages cache advice and automatic control
+
+Both proxy flags are command-line only and off by default. Use
+`--cache-advisor` to inspect successful Anthropic `POST /v1/messages`
+responses without changing requests. `X-TokenFold-Cache-Advice` reports
+`existing` for caller-owned controls, `drift` for a detected system date, or
+`eligible` with a five-minute cache scenario. Eligibility means the **shape**
+is supported, not that the prefix meets the model's minimum token count.
+
+The scenario assumes [Anthropic's standard five-minute pricing](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
+for these models: a write costs 1.25 times ordinary input and a read costs
+0.10 times. For an identical prefix, one write plus one full hit costs
+1.35 input units instead of 2. A write without a hit costs more. This is
+not a quote, a measured saving or a prediction of a cache hit.
+
+Only use `--auto-cache-control` on a route supporting top-level automatic
+caching. It explicitly opts into provider-side caching and possible write
+charges. It appends `"cache_control":{"type":"ephemeral"}` without
+reserializing existing fields. Successful applications return
+`X-TokenFold-Auto-Cache-Control: ephemeral` and include
+`anthropic_auto_cache@1` in the attempt policy revision. The flag does
+not override existing markers (including null), apply in observe mode,
+or activate on token-count requests.
+
+The initial scope is `claude-sonnet-4-6`, `claude-opus-4-6`, `claude-haiku-4-5`
+and `claude-haiku-4-5-20251001`. Supply positive `max_tokens` and plain text
+turns beginning and ending with a user, optionally with system text and
+custom tool definitions. Unsupported fields, thinking, ambiguous JSON,
+protected requests, date drift, insufficient size headroom and deadlines
+can prevent application. The proxy does not negotiate gateway support.
+
 Source: https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/asgi.md
 
 # Lossless request preparation in ASGI

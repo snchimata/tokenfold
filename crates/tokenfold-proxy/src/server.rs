@@ -162,6 +162,8 @@ pub struct ProxyConfig {
     pub retrieval_activity: RetrievalActivity,
     pub retrieval_retention: RetrievalRetention,
     pub steering: Option<crate::steering::Pins>,
+    pub auto_cache_control: bool,
+    pub cache_advisor: bool,
     pub compact_tools: bool,
     pub reversible_forwarding: bool,
     pub stable_cache: bool,
@@ -2427,9 +2429,49 @@ fn handle_passthrough(
         .ok()
         .and_then(Option::as_mut)
         .and_then(|metadata| metadata.cache_document.take());
+    // Evaluate the final wire document, not the pre-redaction diagnostic snapshot.
+    let mut auto_cache = false;
+    let mut cache_advice = None;
+    if (config.cache_advisor || config.auto_cache_control)
+        && block_format == Some(AdapterFormat::AnthropicMessages)
+        && method == Method::Post
+        && path == "/v1/messages"
+        && !count_only
+        && !observation_redacted
+        && !compression_panicked
+        && skip_reason.is_none()
+        && unsigned_body(headers)
+        && !inspection_expired()
+        && let Ok(Some(document)) = tokenfold_core::safety::parse_unambiguous_json_checked(
+            &forward_body,
+            inspection_expired,
+        )
+        && let Some(reason) = cache_layout::advice(&document, &inspection_expired)
+        && !inspection_expired()
+    {
+        cache_advice = Some(reason);
+        if config.auto_cache_control
+            && !config.observe
+            && reason == "eligible"
+            && (observation.is_some() || unit_passthrough == Some("no_eligible_result"))
+            && let Some(candidate) = add_automatic_cache(
+                &forward_body,
+                config.max_body_bytes.min(config.max_compress_bytes),
+            )
+            && !inspection_expired()
+        {
+            if let Some(run) = &mut observation {
+                run.compressed_tokens = ByteHeuristicEstimator.count_bytes(&candidate);
+            }
+            forward_body = Cow::Owned(candidate);
+            unit_passthrough = None;
+            auto_cache = true;
+        }
+    }
     let metadata = if !config.observe
         && (report.is_some()
             || observation.is_some()
+            || auto_cache
             || steered
             || observation_redacted
             || compression_panicked)
@@ -2461,6 +2503,9 @@ fn handle_passthrough(
     if let Some(label) = &steering {
         feature_digest = hex_sha256(format!("{feature_digest}:output_steering:{label}").as_bytes());
     }
+    if auto_cache {
+        feature_digest = hex_sha256(format!("{feature_digest}:anthropic_auto_cache@1").as_bytes());
+    }
     if let Some(report) = &mut report {
         report.feature_digest = Some(feature_digest.clone());
     }
@@ -2481,13 +2526,17 @@ fn handle_passthrough(
             requested: model.into(),
         });
     }
-    if let Some(label) = &steering {
+    if steering.is_some() || auto_cache {
         let revision = spec.policy_revision.get_or_insert_with(String::new);
         if !revision.is_empty() {
             revision.push(',');
         }
-        revision.push_str("output_steering:");
-        revision.push_str(label);
+        if let Some(label) = &steering {
+            revision.push_str("output_steering:");
+            revision.push_str(label);
+        } else {
+            revision.push_str("anthropic_auto_cache@1");
+        }
         spec.estimator = Some(ByteHeuristicEstimator.info());
         spec.local_before_tokens = Some(estimated_before);
         spec.local_after_tokens = Some(ByteHeuristicEstimator.count_bytes(&forward_body));
@@ -2845,6 +2894,22 @@ fn handle_passthrough(
             response.add_header(warning);
         }
     }
+    if (200..300).contains(&status) {
+        if config.cache_advisor
+            && let Some(reason) = cache_advice
+        {
+            let advice = match reason {
+                "eligible" => "eligible; ttl=5m; write=1.25x; read=0.10x; break_even_full_reads=1",
+                _ => reason,
+            };
+            response.add_header(Header::from_bytes("X-TokenFold-Cache-Advice", advice).unwrap());
+        }
+        if auto_cache {
+            response.add_header(
+                Header::from_bytes("X-TokenFold-Auto-Cache-Control", "ephemeral").unwrap(),
+            );
+        }
+    }
     // Only report applied unit work, never projections, counts or rejected upstream calls.
     if (200..300).contains(&status) && !config.observe && !count_only {
         if let Some(label) = steering {
@@ -2889,6 +2954,22 @@ fn handle_passthrough(
         response.add_header(Header::from_bytes("X-TokenFold-Skip-Reason", reason).unwrap());
     }
     (status, response)
+}
+
+// The caller verified a nonempty, unambiguous Messages object without cache controls.
+// Append before its closing brace to preserve every caller byte and existing prefix.
+fn add_automatic_cache(body: &[u8], limit: usize) -> Option<Vec<u8>> {
+    const FIELD: &[u8] = br#","cache_control":{"type":"ephemeral"}"#;
+    let size = body.len().checked_add(FIELD.len())?;
+    if size > limit {
+        return None;
+    }
+    let end = body.trim_ascii_end().strip_suffix(b"}")?.len();
+    let mut result = Vec::with_capacity(size);
+    result.extend_from_slice(&body[..end]);
+    result.extend_from_slice(FIELD);
+    result.extend_from_slice(&body[end..]);
+    Some(result)
 }
 
 #[cfg(test)]
@@ -4271,6 +4352,8 @@ mod response_tests {
                 retrieval_activity: RetrievalActivity::default(),
                 retrieval_retention: RetrievalRetention::default(),
                 steering: None,
+                auto_cache_control: false,
+                cache_advisor: false,
                 compact_tools: false,
                 reversible_forwarding: false,
                 stable_cache: observations,

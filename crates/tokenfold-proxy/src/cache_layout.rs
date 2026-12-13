@@ -106,6 +106,125 @@ pub(crate) fn diagnostic(
         })
 }
 
+/// Caller supplies unambiguous Messages JSON. Only authorize a known final text target.
+pub(crate) fn advice(request: &Value, expired: &dyn Fn() -> bool) -> Option<&'static str> {
+    if expired()
+        || !matches!(
+            request["model"].as_str()?,
+            "claude-sonnet-4-6"
+                | "claude-opus-4-6"
+                | "claude-haiku-4-5"
+                | "claude-haiku-4-5-20251001"
+        )
+    {
+        return None;
+    }
+    // Even null or misplaced markers are caller-owned. Never add another breakpoint.
+    if has_cache_control(request, expired)? {
+        return Some("existing");
+    }
+    for (key, value) in request.as_object()? {
+        let supported = match key.as_str() {
+            "model" | "messages" | "max_tokens" | "system" | "tools" => true,
+            "stream" => value.is_boolean(),
+            "temperature" | "top_p" => value.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n)),
+            "top_k" => value.as_u64().is_some(),
+            "stop_sequences" => value
+                .as_array()?
+                .iter()
+                .all(|v| !expired() && v.is_string()),
+            _ => false,
+        };
+        if !supported || expired() {
+            return None;
+        }
+    }
+    let messages = request["messages"].as_array()?;
+    if request["max_tokens"].as_u64()? == 0
+        || messages.first()?["role"] != "user"
+        || messages.last()?["role"] != "user"
+    {
+        return None;
+    }
+    for message in messages {
+        if expired()
+            || message.as_object()?.len() != 2
+            || !matches!(message["role"].as_str()?, "user" | "assistant")
+        {
+            return None;
+        }
+        text_bytes(&message["content"], expired)?;
+    }
+    if let Some(tools) = request.get("tools") {
+        for tool in tools.as_array()? {
+            if expired()
+                || tool["name"].as_str()?.trim().is_empty()
+                || tool["input_schema"]["type"] != "object"
+                || tool
+                    .as_object()?
+                    .iter()
+                    .any(|(key, value)| match key.as_str() {
+                        "name" | "input_schema" => false,
+                        "description" => !value.is_string(),
+                        "type" => value != "custom",
+                        _ => true,
+                    })
+            {
+                return None;
+            }
+        }
+    }
+    if let Some(system) = request.get("system") {
+        // The drift detector only checks complete blocks within this bound.
+        if text_bytes(system, expired)? > 64 * 1024 {
+            return None;
+        }
+        if system_has_iso_date(system, expired) {
+            return (!expired()).then_some("drift");
+        }
+    }
+    (!expired()).then_some("eligible")
+}
+
+fn text_bytes(value: &Value, expired: &dyn Fn() -> bool) -> Option<usize> {
+    let length = |s: &str| (!s.trim().is_empty()).then_some(s.len());
+    if let Some(text) = value.as_str() {
+        return length(text);
+    }
+    let mut total = 0;
+    for block in value.as_array()? {
+        if expired() || block.as_object()?.len() != 2 || block["type"] != "text" {
+            return None;
+        }
+        total += length(block["text"].as_str()?)?;
+    }
+    (total > 0).then_some(total)
+}
+
+fn has_cache_control(value: &Value, expired: &dyn Fn() -> bool) -> Option<bool> {
+    if expired() {
+        return None;
+    }
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                if key == "cache_control" || has_cache_control(child, expired)? {
+                    return Some(true);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                if has_cache_control(child, expired)? {
+                    return Some(true);
+                }
+            }
+        }
+        _ => {}
+    }
+    Some(false)
+}
+
 fn warning(request: &Value, expired: &dyn Fn() -> bool) -> Option<&'static str> {
     check(request, expired).err()
 }
@@ -186,6 +305,51 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::cell::Cell;
+
+    #[test]
+    fn cache_advice_requires_a_known_plain_user_tail_and_preserves_explicit_markers() {
+        let mut request = json!({
+            "model":"claude-sonnet-4-6","max_tokens":40, "stream":true,
+            "tools":[{"name":"search","input_schema":{"type":"object"}}],
+            "system":[{"type":"text","text":"instructions"}],
+            "messages":[{"role":"user","content":"question one"},{"role":"assistant","content":"answer"},
+                        {"role":"user","content":[{"type":"text","text":"question"}]}]
+        });
+        let advise = |v: &Value| advice(v, &|| false);
+        assert_eq!(advise(&request), Some("eligible"));
+        for (path, replacement) in [
+            ("/model", json!("other")),
+            ("/max_tokens", json!(0)),
+            ("/messages/2/role", json!("assistant")),
+            ("/messages/2/content", json!([])),
+            ("/messages/2/content", json!(" ")),
+            (
+                "/messages/0/content",
+                json!([{"type":"thinking","thinking":"thought"}]),
+            ),
+            ("/system", json!("x".repeat(65537))),
+            ("/tools/0", json!({"type":"server_tool","name":"opaque"})),
+        ] {
+            let mut candidate = request.clone();
+            *candidate.pointer_mut(path).unwrap() = replacement;
+            assert_eq!(advise(&candidate), None, "{path}");
+        }
+        let polls = Cell::new(0);
+        assert_eq!(
+            advice(&request, &|| {
+                polls.set(polls.get() + 1);
+                polls.get() >= 5
+            }),
+            None
+        );
+        request["system"] = json!("Today: 2026-12-13.");
+        assert_eq!(advise(&request), Some("drift"));
+        for path in ["", "/tools/0", "/messages/2/content/0"] {
+            let mut candidate = request.clone();
+            candidate.pointer_mut(path).unwrap()["cache_control"] = Value::Null;
+            assert_eq!(advise(&candidate), Some("existing"));
+        }
+    }
 
     #[test]
     fn system_date_diagnostic_requires_a_complete_bounded_iso_date() {

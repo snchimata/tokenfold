@@ -6044,6 +6044,120 @@ fn recorded_agent_history_stays_byte_identical_across_proxy_restart() {
     }
 }
 
+const CACHE_CANDIDATE: &str = r#"{
+    "model": "claude-sonnet-4-6", "max_tokens": 128,
+    "messages": [{"role":"user","content":"preserve  \/ this"}]
+}"#;
+
+#[test]
+fn anthropic_cache_advisor_is_read_only_and_auto_cache_is_receipted() {
+    for mode in ["default", "advisor", "observe", "auto"] {
+        let flags: &[&str] = match mode {
+            "default" => &[],
+            "advisor" => &["--cache-advisor"],
+            "observe" => &["--auto-cache-control", "--observe"],
+            _ => &["--auto-cache-control"],
+        };
+        let (addr, received) = spawn_echo_upstream();
+        let proxy = ProxyProcess::start_with_env(
+            &format!("http://{addr}"),
+            flags,
+            &[("TOKENFOLD_POLICY_DEADLINE_MS", "1000")],
+        );
+        let response = ureq::post(proxy.url("/v1/messages"))
+            .header("Content-Type", "application/json")
+            .send(CACHE_CANDIDATE.as_bytes())
+            .unwrap();
+        let headers = response.headers();
+        if mode == "advisor" {
+            assert!(
+                headers["x-tokenfold-cache-advice"]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("eligible")
+            );
+        } else if mode == "default" {
+            assert!(headers.get("x-tokenfold-cache-advice").is_none());
+        }
+        let auto = mode == "auto";
+        assert_eq!(
+            headers
+                .get("x-tokenfold-auto-cache-control")
+                .map(|h| h.to_str().unwrap()),
+            auto.then_some("ephemeral"),
+            "{mode}"
+        );
+        assert_eq!(body_text(response), r#"{"echo":true}"#);
+        let raw = String::from_utf8(received.lock().unwrap().clone()).unwrap();
+        if auto {
+            let prefix = CACHE_CANDIDATE.strip_suffix('}').unwrap();
+            assert_eq!(
+                raw,
+                format!(r#"{prefix},"cache_control":{{"type":"ephemeral"}}}}"#)
+            );
+        } else {
+            assert_eq!(raw, CACHE_CANDIDATE, "{mode}");
+        }
+        let events = wait_for_events(&proxy, 1);
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0]
+                .policy_revision
+                .as_deref()
+                .is_some_and(|r| r.contains("anthropic_auto_cache@1")),
+            auto,
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn anthropic_auto_cache_preserves_protected_ambiguous_and_unsupported_requests() {
+    let cases = [
+        ("bypass", CACHE_CANDIDATE.to_owned()),
+        ("signature", CACHE_CANDIDATE.to_owned()),
+        ("chat", CACHE_CANDIDATE.to_owned()),
+        ("count", CACHE_CANDIDATE.to_owned()),
+        ("unknown", CACHE_CANDIDATE.replace("claude-sonnet-4-6", "unknown")),
+        ("ambiguous", CACHE_CANDIDATE.replacen('{', r#"{"max_tokens":64,"#, 1)),
+        ("null", CACHE_CANDIDATE.replacen('{', r#"{"cache_control":null,"#, 1)),
+        ("existing", CACHE_CANDIDATE.replacen('{', r#"{"cache_control":{"type":"ephemeral","ttl":"1h"},"#, 1)),
+        ("nested", CACHE_CANDIDATE.replacen('{', r#"{"system":[{"type":"text","text":"fixed","cache_control":{"type":"ephemeral"}}],"#, 1)),
+    ];
+    let (addr, received) = spawn_echo_upstream_for(cases.len());
+    let proxy = ProxyProcess::start(&format!("http://{addr}"), &["--auto-cache-control"]);
+    let client: ureq::Agent = ureq::Agent::config_builder().proxy(None).build().into();
+    for (case, wire) in cases {
+        let path = match case {
+            "chat" => "/v1/chat/completions",
+            "count" => "/v1/messages/count_tokens",
+            _ => "/v1/messages",
+        };
+        let request = client
+            .post(proxy.url(path))
+            .header("Content-Type", "application/json");
+        let request = match case {
+            "bypass" => request.header("X-TokenFold-Bypass", "true"),
+            "signature" => request.header("Signature", "fixture"),
+            _ => request,
+        };
+        let response = request.send(wire.as_bytes()).unwrap();
+        assert!(
+            response
+                .headers()
+                .get("x-tokenfold-auto-cache-control")
+                .is_none(),
+            "{case}"
+        );
+        assert_eq!(body_text(response), r#"{"echo":true}"#);
+        assert_eq!(
+            received.lock().unwrap().as_slice(),
+            wire.as_bytes(),
+            "{case}"
+        );
+    }
+}
+
 #[test]
 fn anthropic_cache_layout_warnings_never_change_forwarding() {
     const LAYOUT: &str = "warning: invalid Anthropic cache_control layout: ";
