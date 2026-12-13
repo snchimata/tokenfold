@@ -103,6 +103,7 @@ fn probe_health(bind: &str) -> Option<()> {
 fn main() {
     let ResolvedProxyArgs {
         args: cli,
+        claude_service,
         sources,
         policy: host_policy,
         default_keep_ratio,
@@ -380,6 +381,8 @@ fn main() {
         })
     });
     let config = server::ProxyConfig {
+        started_at: std::time::Instant::now(),
+        service_profile: claude_service.then_some("claude"),
         identity,
         attempt_log,
         receipts,

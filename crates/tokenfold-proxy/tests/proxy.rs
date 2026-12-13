@@ -3054,7 +3054,30 @@ fn livez_and_health_respond_ok() {
     assert_eq!(health.status(), 200);
     let details: serde_json::Value = serde_json::from_str(&body_text(health)).unwrap();
     assert_eq!(details["upstream"], "example.invalid");
+    assert_eq!(details["mode"], "compress");
+    assert!(details["uptime_secs"].is_u64());
+    assert!(details.get("service_profile").is_none());
     assert_eq!(details["version"], env!("CARGO_PKG_VERSION"));
+}
+
+#[test]
+fn health_distinguishes_forwarding_mode_and_explicit_service_profile() {
+    for (args, mode, profile) in [
+        (vec!["--no-compress"], "passthrough", None),
+        (vec!["--observe"], "observe", None),
+        (vec!["--client-usage", "uncompressed"], "compress", None),
+        (
+            vec!["--client-usage", "uncompressed", "--claude-service"],
+            "compress",
+            Some("claude"),
+        ),
+    ] {
+        let proxy = ProxyProcess::start("https://api.anthropic.com", &args);
+        let health = ureq::get(proxy.url("/health")).call().unwrap();
+        let details: serde_json::Value = serde_json::from_str(&body_text(health)).unwrap();
+        assert_eq!(details["mode"], mode);
+        assert_eq!(details["service_profile"].as_str(), profile);
+    }
 }
 
 fn proxy_healthcheck_command(scratch: &Path) -> Command {
@@ -8634,16 +8657,18 @@ fn retrieval_refusal_delivers_the_full_body_after_client_half_close() {
     )
     .unwrap();
     client.shutdown(std::net::Shutdown::Write).unwrap();
-    let mut response = String::new();
-    let read = client.read_to_string(&mut response);
-    assert!(
-        response.starts_with("HTTP/1.1 403"),
-        "expected denial; read={read:?}, response={response:?}"
-    );
-    let (_, body) = response.split_once("\r\n\r\n").expect("complete headers");
+    let mut reader = BufReader::new(client);
+    let (status, _, body) = small_framed_response(&mut reader, "half-close denial");
+    assert!(status.starts_with("HTTP/1.1 403 "), "{status:?}");
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
         serde_json::json!({"status":"unauthorized","source":"proxy_store"})
+    );
+    assert_eq!(
+        reader
+            .read(&mut [0])
+            .expect("clean EOF after complete denial"),
+        0
     );
 }
 

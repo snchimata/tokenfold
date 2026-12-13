@@ -117,6 +117,8 @@ fn recover_compression<T>(_config: &ProxyConfig, work: impl FnOnce() -> T) -> Op
 }
 
 pub struct ProxyConfig {
+    pub started_at: Instant,
+    pub service_profile: Option<&'static str>,
     pub identity: ProxyIdentity,
     pub attempt_log: Option<Arc<AttemptLog>>,
     pub receipts: Option<ReceiptStore>,
@@ -419,7 +421,15 @@ pub(crate) fn health_response(
             &json!({"ready": true, "upstream": config.routes.default_host(), "version": env!("CARGO_PKG_VERSION")}),
         ),
         "/health" => {
+            let mode = if !config.compress {
+                "passthrough"
+            } else if config.observe {
+                "observe"
+            } else {
+                "compress"
+            };
             let mut health = json!({
+                "uptime_secs": config.started_at.elapsed().as_secs(), "mode": mode,
                 "status": "ok", "upstream": config.routes.default_host(),
                 "version": config.identity.version, "feature_digest": host_feature_digest(config),
                 "service": config.identity.service, "preset": config.identity.preset,
@@ -427,6 +437,9 @@ pub(crate) fn health_response(
                 "upstream_sha256": config.identity.upstream_sha256, "registered": config.identity.registered,
                 "reusable": config.identity.reusable
             });
+            if let Some(profile) = config.service_profile {
+                health["service_profile"] = json!(profile);
+            }
             if let Some(contract) = config.identity.reuse_contract {
                 health["reuse_contract"] = json!(contract);
             }
@@ -3611,6 +3624,8 @@ mod response_tests {
                 stream: None,
             };
             let config = ProxyConfig {
+                started_at: Instant::now(),
+                service_profile: None,
                 attempt_log: None,
                 receipts: None,
                 context_limits: crate::context_limit::Limits::default(),

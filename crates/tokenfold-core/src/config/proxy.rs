@@ -213,6 +213,8 @@ pub enum ProxySource {
 }
 
 pub struct ResolvedProxyArgs {
+    /// Explicit service launch marker, not inferred from provider or client usage.
+    pub claude_service: bool,
     pub args: ProxyArgs,
     pub sources: BTreeMap<String, ProxySource>,
     pub policy: super::PolicySection,
@@ -691,6 +693,7 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
         }
     }
     Ok(ResolvedProxyArgs {
+        claude_service,
         args,
         sources,
         policy: file.policy,

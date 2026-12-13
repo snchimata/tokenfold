@@ -398,6 +398,11 @@ headers override the proxy defaults but never reach the provider. Explicit
 `preset` and `target_tokens` fields on `/v1/compress` take precedence over them.
 An effective control header must contain a single valid value.
 
+`/health` reports whole seconds since proxy initialization (`uptime_secs`) and the
+configured forwarding `mode` (`compress`, `observe`, or `passthrough`). A request
+may still bypass compression. Only the explicit Claude service launch reports
+`service_profile: "claude"`; this is a label, not proof of service ownership.
+
 `/health` and `/stats` expose the same `feature_digest` for the host's default
 Chat Completions forwarding policy. Forwarded responses carry
 `X-TokenFold-Feature-Digest`; compare it with `feature_digest` in the terminal
