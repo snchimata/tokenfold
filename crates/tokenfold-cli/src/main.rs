@@ -337,6 +337,12 @@ enum Command {
         since: Option<String>,
         #[arg(long)]
         csv: bool,
+        /// Print a standalone HTML savings report.
+        #[arg(long, conflicts_with_all = ["markdown", "csv", "reset"])]
+        html: bool,
+        /// Print a Markdown savings report.
+        #[arg(long, conflicts_with_all = ["csv", "reset"])]
+        markdown: bool,
         /// Roll up two or more JSON gain snapshots without reading the local ledger.
         #[arg(long, value_name = "FILE", num_args = 2..)]
         merge: Vec<PathBuf>,
@@ -674,6 +680,8 @@ fn main() {
             scope,
             since,
             csv,
+            html,
+            markdown,
             merge,
             reset,
             yes: _,
@@ -681,7 +689,7 @@ fn main() {
             if reset {
                 cmd_gain_reset(&global)
             } else {
-                cmd_gain(&global, scope, since, csv, &merge)
+                cmd_gain(&global, scope, since, csv, html, markdown, &merge)
             }
         }
         Command::Session { recent } => cmd_session(&global, recent),
@@ -2736,8 +2744,22 @@ fn cmd_gain(
     scope: Option<String>,
     since: Option<String>,
     csv: bool,
+    html: bool,
+    markdown: bool,
     merge: &[PathBuf],
 ) -> Result<i32, TokenFoldError> {
+    if global.json && (html || markdown) {
+        return Err(TokenFoldError::InvalidInput(
+            "--json cannot be combined with --html or --markdown".into(),
+        ));
+    }
+    let print = |summary: &_| {
+        if html || markdown {
+            stats_cmd::print_static_gain(summary, html)
+        } else {
+            stats_cmd::print_summary(summary, global.json, csv)
+        }
+    };
     if !merge.is_empty() {
         let summary = tokenfold_core::stats::merge_gain_snapshots(
             merge,
@@ -2745,7 +2767,7 @@ fn cmd_gain(
             since.as_deref().unwrap_or("30d"),
             tokenfold_core::stats::now_unix(),
         )?;
-        stats_cmd::print_summary(&summary, global.json, csv)?;
+        print(&summary)?;
         return Ok(0);
     }
     let overrides = overrides_for(global, None, None, None, false, None);
@@ -2769,7 +2791,7 @@ fn cmd_gain(
     summary.scope = scope.unwrap_or_else(|| "project".to_string());
     summary.window = since_arg;
 
-    stats_cmd::print_summary(&summary, global.json, csv)?;
+    print(&summary)?;
     Ok(0)
 }
 

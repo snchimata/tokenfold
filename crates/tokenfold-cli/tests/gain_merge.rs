@@ -368,3 +368,76 @@ fn gain_reset_refuses_a_project_selected_ledger_and_does_not_create_a_missing_le
     assert!(!sandbox.0.join("unused-data").exists());
     assert_eq!(fs::read(&project).unwrap(), b"project-owned data\n");
 }
+
+#[test]
+fn static_gain_reports_only_numeric_aggregates() {
+    let dir = Sandbox::new();
+    let left = dir.snapshot(
+        "a",
+        "project",
+        "30d",
+        &[row("private-a", 30, 200, 100, false)],
+    );
+    let right = dir.snapshot(
+        "b",
+        "project",
+        "30d",
+        &[row("private-b", 31, 200, 150, false)],
+    );
+    for flag in ["--html", "--markdown"] {
+        let local = cli()
+            .arg("--config")
+            .arg(dir.0.join("a.toml"))
+            .args(["gain", flag, "--scope", "<script>private</script>"])
+            .output()
+            .unwrap();
+        for (output, saved) in [(local, 100), (dir.merge(&left, &right, &[flag]), 150)] {
+            assert!(output.status.success(), "{output:?}");
+            let report = String::from_utf8(output.stdout).unwrap();
+            assert!(!report.contains("private") && !report.contains("9999"));
+            if flag == "--html" {
+                assert!(report.starts_with("<!doctype html>"));
+                assert!(report.contains(&format!("Saved tokens</th><td>{saved}</td>")));
+            } else {
+                assert!(report.starts_with("# Tokenfold savings"));
+                assert!(report.contains(&format!("| Saved tokens | {saved} |")));
+            }
+        }
+    }
+}
+
+#[test]
+fn static_formats_cannot_mix_or_reset_the_ledger() {
+    let dir = Sandbox::new();
+    dir.snapshot(
+        "a",
+        "project",
+        "30d",
+        &[row("private", 30, 200, 100, false)],
+    );
+    let ledger = dir.0.join("a.db");
+    let before = fs::read(&ledger).unwrap();
+    for flag in ["--html", "--markdown"] {
+        let other = if flag == "--html" {
+            "--markdown"
+        } else {
+            "--html"
+        };
+        for args in [
+            vec!["gain", flag, other],
+            vec!["gain", flag, "--csv"],
+            vec!["gain", flag, "--json"],
+            vec!["--json", "gain", flag],
+            vec!["gain", flag, "--reset", "--yes"],
+        ] {
+            let output = cli()
+                .arg("--config")
+                .arg(dir.0.join("a.toml"))
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{args:?}");
+        }
+    }
+    assert_eq!(fs::read(ledger).unwrap(), before);
+}

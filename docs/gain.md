@@ -51,3 +51,17 @@ need a stable empty ledger, stop its writers before clearing it.
 Use `--json` for `{"reset":true,"removed_records":N}`. Reset cannot be combined
 with reporting options or `--merge`. Export any report you intend to keep before
 resetting, and store exported metadata privately.
+
+## Static savings reports
+
+Print a standalone HTML page or a Markdown table to standard output:
+
+```sh
+tokenfold gain --since 7d --html > savings.html
+tokenfold gain --merge host-a.json host-b.json --markdown > savings.md
+```
+
+Both formats show aggregate counts and percentages, not billing or projected savings.
+They omit scope labels, paths and request rows. Scope is a label, not a filter.
+Use JSON instead for snapshots you intend to merge. Choose one report format;
+neither static format can be combined with a ledger reset.
