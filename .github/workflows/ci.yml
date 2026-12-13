@@ -425,6 +425,9 @@ jobs:
 
           curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
             'https://downloads.claude.ai/claude-code-releases/2.1.178/linux-x64/claude' -o "$stage/claude"
+          mkdir "$stage/cloud"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            'https://downloads.claude.ai/claude-code-releases/2.1.337/linux-x64/claude' -o "$stage/cloud/claude"
           curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
             'https://github.com/openai/codex/releases/download/rust-v0.147.0/codex-package-x86_64-unknown-linux-musl.tar.gz' -o "$stage/codex.tar.gz"
           curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
@@ -441,6 +444,7 @@ jobs:
           (
             cd "$stage"
             sha256sum -c <<'CHECKSUMS'
+          e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282  cloud/claude
           17ed1a983a49404c4673de286419a8fd6617c92440a2e0f789bcc413a3b14de1  claude
           bd758d53d56e41dc65e045f4589df79a038ed197a011adcb52a258e6ad64cfda  codex.tar.gz
           378f7ba827c63e61390e35b9b26336c56b202bfe71a531cd10b488da771321ff  opencode.tgz
@@ -460,7 +464,7 @@ jobs:
           ln -s package/bundle/gemini.js "$stage/google/gemini"
           chmod 0755 "$stage/google/"{node,gemini}
           tar -xOzf "$stage/opencode.tgz" package/bin/opencode > "$stage/opencode"
-          chmod 0755 "$stage/claude" "$stage/opencode"
+          chmod 0755 "$stage/cloud/claude" "$stage/claude" "$stage/opencode"
           tar -xzf "$stage/codex.tar.gz" --no-same-owner --no-same-permissions -C "$stage/codex"
           test -x "$stage/codex/bin/codex"
 
@@ -523,6 +527,10 @@ jobs:
               --gemini "$PWD/google/gemini" --tokenfold "$PWD/tokenfold/tokenfold"
             python3 -B tests/spikes/opencode_loopback.py \
               --opencode "$PWD/opencode" --tokenfold "$PWD/tokenfold/tokenfold"
+            for backend in foundry vertex; do
+              python3 -B tests/spikes/claude_stream_loopback.py \
+                --claude "$PWD/cloud/claude" --tokenfold "$PWD/tokenfold/tokenfold" --seconds 1 --backend "$backend"
+            done
             python3 -B tests/spikes/claude_stream_loopback.py \
               --claude "$PWD/claude" --tokenfold "$PWD/tokenfold/tokenfold" --seconds 1 --mcp
             python3 -B tests/spikes/claude_stream_loopback.py \

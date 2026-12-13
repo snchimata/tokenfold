@@ -103,6 +103,8 @@ test("stock Linux launcher qualification runs the 602-second probe inside the ex
   assert.match(qualification, /opencode-linux-x64-1\.19\.6\.tgz[\s\S]*[a-f0-9]{64}  opencode\.tgz[\s\S]*tar -xOzf/);
   assert.match(probes, /opencode_loopback\.py[\s\S]*--opencode "\$PWD\/opencode"/);
   assert.match(qualification, /gemini-cli-0\.73\.0\.tgz[\s\S]*[a-f0-9]{64}  gemini\.tgz\n\s+[a-f0-9]{64}  node\.tgz[\s\S]*tar -xzf/);
+  assert.match(qualification, /2\.1\.337\/linux-x64\/claude[\s\S]*sha256sum -c[\s\S]*[a-f0-9]{64}  cloud\/claude/);
+  assert.match(probes, /for backend in foundry vertex; do\s+python3 -B tests\/spikes\/claude_stream_loopback\.py[\s\\]+--claude "\$PWD\/cloud\/claude" .*--backend "\$backend"/);
   assert.match(probes, /gemini_loopback\.py[\s\S]*--gemini "\$PWD\/google\/gemini"/);
   assert.match(probes, /--launcher --mcp$/m);
   assert.match(probes, /--seconds 1 --mcp$/m);

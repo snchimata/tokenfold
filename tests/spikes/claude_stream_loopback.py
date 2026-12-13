@@ -55,7 +55,11 @@ def run_launcher(command, root, env, timeout):
         return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
-def qualify(cli, claude, hold, mcp=False, service_profile=False, project_settings=False):
+def qualify(cli, claude, hold, mcp=False, service_profile=False, project_settings=False, backend=None):
+    if backend and ({name for _, name in socket.if_nameindex()} != {"lo"} or os.getuid() == 0):
+        raise RuntimeError("managed routes require unprivileged loopback isolation")
+    model = "claude-haiku-4-5" if backend else "claude-sonnet-4-6"
+    credential = "synthetic-w7-loopback-only"
     if service_profile:
         if {name for _, name in socket.if_nameindex()} != {"lo"}:
             raise RuntimeError("service probe requires a loopback-only network namespace")
@@ -82,8 +86,18 @@ def qualify(cli, claude, hold, mcp=False, service_profile=False, project_setting
             request = json.loads(self.rfile.read(size))
             path = self.path.partition("?")[0]
             streaming = request.get("stream") is True
-            requests.append((path, streaming, round(time.monotonic() - entered, 3)))
-            if path != "/v1/messages" or not streaming or len(requests) != 1:
+            requests.append((backend or path, streaming, round(time.monotonic() - entered, 3)))
+            valid = path == "/v1/messages"
+            if backend == "foundry":
+                valid = (self.path == "/anthropic/v1/messages?beta=true"
+                         and self.headers.get_all("x-api-key") == [credential]
+                         and "authorization" not in self.headers)
+            elif backend == "vertex":
+                valid = (self.path == "/v1/projects/example-project/locations/us-east5/"
+                         f"publishers/anthropic/models/{model}:streamRawPredict"
+                         and self.headers.get_all("authorization") == ["Bearer " + credential]
+                         and "x-api-key" not in self.headers)
+            if not valid or not streaming or len(requests) != 1:
                 # An assertion here closes the socket and can make Claude retry the fixture error.
                 self.send_error(400, "Unexpected loopback request")
                 return
@@ -111,7 +125,7 @@ def qualify(cli, claude, hold, mcp=False, service_profile=False, project_setting
             start = time.monotonic()
             send("message_start", message={
                 "id": "msg_w7_loopback", "type": "message", "role": "assistant",
-                "model": request["model"], "content": [], "stop_reason": None,
+                "model": model if backend else request["model"], "content": [], "stop_reason": None,
                 "stop_sequence": None, "usage": {"input_tokens": 20, "output_tokens": 0},
             })
             send("content_block_start", index=0, content_block={"type": "text", "text": ""})
@@ -159,7 +173,7 @@ def qualify(cli, claude, hold, mcp=False, service_profile=False, project_setting
             CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_PROMPT_CACHING="1",
             HTTP_PROXY=deny_external, HTTPS_PROXY=deny_external, ALL_PROXY=deny_external,
             NO_PROXY="127.0.0.1", NODE_USE_ENV_PROXY="1",
-            ANTHROPIC_API_KEY="synthetic-w7-loopback-only",
+            ANTHROPIC_API_KEY=credential,
         )
         if service_profile:
             for key in ("TOKENFOLD_DATA_DIR", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME"):
@@ -170,6 +184,14 @@ def qualify(cli, claude, hold, mcp=False, service_profile=False, project_setting
         else:
             launch = (["launch", "claude", "--mcp", "--tool-search", "false"] if mcp
                       else ["launch", "claude", "--stateless"])
+            if backend:
+                del env["ANTHROPIC_API_KEY"]
+                launch = ["launch", "claude-" + backend, "--model", model]
+                if backend == "foundry":
+                    env.update(ANTHROPIC_FOUNDRY_API_KEY=credential, ANTHROPIC_FOUNDRY_RESOURCE="example-resource")
+                else:
+                    env.update(ANTHROPIC_VERTEX_PROJECT_ID="example-project", CLOUD_ML_REGION="us-east5",
+                               CLAUDE_CODE_SKIP_VERTEX_AUTH="1", ANTHROPIC_AUTH_TOKEN=credential)
             launch.extend(["--upstream", f"http://127.0.0.1:{server.server_port}"])
         if project_settings:
             launch.append("--project-settings")
@@ -183,13 +205,15 @@ def qualify(cli, claude, hold, mcp=False, service_profile=False, project_setting
             try:
                 proc = run_launcher([
                     str(root / cli.name), *launch, "--", "-p", "--output-format", "json",
-                    "--model", "claude-sonnet-4-6",
-                    *([] if project_settings else ["--setting-sources", ""]), "--strict-mcp-config",
+                    *([] if backend else ["--model", model]),
+                    *([] if project_settings or backend else ["--setting-sources", ""]), "--strict-mcp-config",
                     "--no-session-persistence", "--tools", "", "--", "Return this simulated stream.",
                 ], root, env, timeout=hold + 88)
             except subprocess.TimeoutExpired as error:
                 raise RuntimeError(f"isolated Claude launch timed out: requests={requests!r} provider_finished={elapsed!r}") from error
             proof = f"requests={requests!r} provider_finished={elapsed!r}"
+            if backend and credential in proc.stdout + proc.stderr:
+                raise RuntimeError("managed credential leaked into launcher output")
             if proc.returncode:
                 detail = "" if mcp else f"; {proc.stderr[-800:]}"
                 raise RuntimeError(f"isolated Claude launch exited {proc.returncode}: {proof}{detail}")
@@ -198,6 +222,8 @@ def qualify(cli, claude, hold, mcp=False, service_profile=False, project_setting
             result = json.loads(proc.stdout)
             assert not result.get("is_error") and FINAL_TEXT in result["result"], proof
             assert len(requests) == 1 and len(elapsed) == 1 and elapsed[0] >= hold, proof
+            if backend:
+                print(f"PASS: Claude {backend} exact route and authentication")
             if service_profile:
                 print("PASS: named Claude streamed through the managed service and local TLS fixture")
             if mcp:
@@ -221,8 +247,9 @@ if __name__ == "__main__":
     mode.add_argument("--service-profile", action="store_true", help="Join the isolated Claude user service")
     mode.add_argument("--mcp", action="store_true", help="Verify launch-time Tokenfold MCP registration")
     mode.add_argument("--project-settings", action="store_true", help="Verify temporary local settings routing")
+    mode.add_argument("--backend", choices=["foundry", "vertex"])
     options = parser.parse_args()
     if not 1 <= options.seconds <= 602:
         parser.error("--seconds must be in 1..602")
     qualify(options.tokenfold.resolve(strict=True), options.claude.resolve(strict=True),
-            options.seconds, options.mcp, options.service_profile, options.project_settings)
+            options.seconds, options.mcp, options.service_profile, options.project_settings, options.backend)
