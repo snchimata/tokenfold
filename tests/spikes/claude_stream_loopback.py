@@ -1,9 +1,10 @@
-"""W7 qualification of the owned proxy's default deadline against a named native Claude.
+"""W7 qualification of the proxy's default deadline against a named native Claude.
 
 Pass absolute paths to a test-built tokenfold (with its sibling proxy) and native Claude.
 The synthetic provider holds a single SSE response open for 602 seconds. The proxy
 uses its default deadline and the Claude API deadline is set explicitly. Use
 --seconds 1 for a smoke only. Add --mcp to require the launcher-provided retrieval tool.
+--service-profile requires the isolated Linux service harness with a TLS fixture.
 """
 
 import argparse
@@ -13,6 +14,8 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import socket
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -51,7 +54,13 @@ def run_launcher(command, root, env, timeout):
         return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
-def qualify(cli, claude, hold, mcp=False):
+def qualify(cli, claude, hold, mcp=False, service_profile=False):
+    if service_profile:
+        if {name for _, name in socket.if_nameindex()} != {"lo"}:
+            raise RuntimeError("service probe requires a loopback-only network namespace")
+        addresses = socket.getaddrinfo("api.anthropic.com", 443, type=socket.SOCK_STREAM)
+        if {addr[0] for *_, addr in addresses} != {"127.0.0.1"}:
+            raise RuntimeError("service probe requires a local TLS fixture for the pinned origin")
     retrieve_listed = False
     requests = []
     elapsed = []
@@ -123,7 +132,11 @@ def qualify(cli, claude, hold, mcp=False):
             elapsed.append(time.monotonic() - start)
 
     with tempfile.TemporaryDirectory(prefix="tf-w7-loopback-") as temporary, \
-            ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+            ThreadingHTTPServer(("127.0.0.1", 443 if service_profile else 0), Fixture) as server:
+        if service_profile:
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.load_cert_chain("/tmp/fixture/localhost.crt", "/tmp/fixture/localhost.key")
+            server.socket = tls.wrap_socket(server.socket, server_side=True)
         root = Path(temporary)
         home = root / "home"
         home.mkdir()
@@ -146,15 +159,22 @@ def qualify(cli, claude, hold, mcp=False):
             NO_PROXY="127.0.0.1", NODE_USE_ENV_PROXY="1",
             ANTHROPIC_API_KEY="synthetic-w7-loopback-only",
         )
+        if service_profile:
+            for key in ("TOKENFOLD_DATA_DIR", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME"):
+                if not Path(os.environ[key]).is_absolute():
+                    raise RuntimeError(f"service probe requires an absolute {key}")
+                env[key] = os.environ[key]
+            launch = ["launch", "claude", "--service-profile", "claude"]
+        else:
+            launch = (["launch", "claude", "--mcp", "--tool-search", "false"] if mcp
+                      else ["launch", "claude", "--stateless"])
+            launch.extend(["--upstream", f"http://127.0.0.1:{server.server_port}"])
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             try:
-                launch = (["launch", "claude", "--mcp", "--tool-search", "false"] if mcp
-                          else ["launch", "claude", "--stateless"])
                 proc = run_launcher([
-                    str(root / cli.name), *launch, "--upstream",
-                    f"http://127.0.0.1:{server.server_port}", "--", "-p", "--output-format", "json",
+                    str(root / cli.name), *launch, "--", "-p", "--output-format", "json",
                     "--model", "claude-sonnet-4-6", "--setting-sources", "", "--strict-mcp-config",
                     "--no-session-persistence", "--tools", "", "--", "Return this simulated stream.",
                 ], root, env, timeout=hold + 88)
@@ -167,6 +187,8 @@ def qualify(cli, claude, hold, mcp=False):
             result = json.loads(proc.stdout)
             assert not result.get("is_error") and FINAL_TEXT in result["result"], proof
             assert len(requests) == 1 and len(elapsed) == 1 and elapsed[0] >= hold, proof
+            if service_profile:
+                print("PASS: named Claude streamed through the managed service and local TLS fixture")
             if mcp:
                 assert retrieve_listed, "missing launcher-provided Claude MCP retrieval tool"
                 print("PASS: named Claude advertised Tokenfold MCP retrieval")
@@ -184,8 +206,11 @@ if __name__ == "__main__":
     parser.add_argument("--tokenfold", required=True, type=Path)
     parser.add_argument("--claude", required=True, type=Path)
     parser.add_argument("--seconds", type=int, default=602)
-    parser.add_argument("--mcp", action="store_true", help="Verify launch-time Tokenfold MCP registration")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--service-profile", action="store_true", help="Join the isolated Claude user service")
+    mode.add_argument("--mcp", action="store_true", help="Verify launch-time Tokenfold MCP registration")
     options = parser.parse_args()
     if not 1 <= options.seconds <= 602:
         parser.error("--seconds must be in 1..602")
-    qualify(options.tokenfold.resolve(strict=True), options.claude.resolve(strict=True), options.seconds, options.mcp)
+    qualify(options.tokenfold.resolve(strict=True), options.claude.resolve(strict=True),
+            options.seconds, options.mcp, options.service_profile)

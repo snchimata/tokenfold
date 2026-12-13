@@ -329,6 +329,13 @@ jobs:
           } </dev/null
           PROBES
 
+          # A separate transient scope owns the disposable systemd user manager.
+          sudo -n systemd-run --quiet --wait --pipe --collect \
+            --property=Delegate=yes --property=RuntimeMaxSec=125 \
+            /usr/bin/unshare --mount --net --pid --fork --mount-proc --propagation private \
+            -- /bin/bash "$PWD/tests/spikes/systemd_loopback.sh" "$stage" \
+            "$(readlink /proc/self/ns/net)" "$(readlink /proc/self/ns/mnt)" </dev/null
+
   node-api:
     name: node-api (Node ${{ matrix.node }})
     timeout-minutes: 10

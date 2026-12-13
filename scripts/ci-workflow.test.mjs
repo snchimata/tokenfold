@@ -107,6 +107,19 @@ test("stock Linux launcher qualification runs the 602-second probe inside the ex
   assert.doesNotMatch(qualification, /continue-on-error:|TOKENFOLD_PROXY_UPSTREAM_TIMEOUT_SECS/);
 });
 
+test("Linux service probe uses a separate manager and a namespace-local TLS origin", () => {
+  const qualification = job("named-client-loopback");
+  const probe = readFileSync(new URL("../tests/spikes/systemd_loopback.sh", import.meta.url), "utf8");
+  assert.match(qualification, /sudo -n systemd-run --quiet --wait --pipe --collect[\s\S]*Delegate=yes[\s\S]*unshare --mount --net --pid --fork --mount-proc --propagation private[\s\S]*systemd_loopback\.sh/);
+  assert.match(probe, /test "\$\(readlink \/proc\/self\/ns\/net\)" != "\$2"/);
+  assert.match(probe, /test "\$\(readlink \/proc\/self\/ns\/mnt\)" != "\$3"/);
+  assert.match(probe, /setpriv --reuid=nobody[\s\S]*env -i[\s\S]*systemd --user/);
+  assert.match(probe, /127\.0\.0\.1 localhost api\.anthropic\.com/);
+  assert.match(probe, /--seconds 1 --service-profile/);
+  assert.equal(probe.match(/test "\$elapsed" -lt 10000/g)?.length, 2);
+  assert.match(probe, /service uninstall[\s\S]*PASS: systemd lifecycle/);
+});
+
 test("stock Linux launcher long stream keeps only the client timeout explicit", () => {
   const probe = readFileSync(new URL("../tests/spikes/claude_stream_loopback.py", import.meta.url), "utf8");
   assert.doesNotMatch(probe, /TOKENFOLD_PROXY_UPSTREAM_TIMEOUT_SECS|--upstream-timeout-secs/);

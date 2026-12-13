@@ -93,6 +93,16 @@ This profile supports Claude Code only, not Codex, custom `--upstream`,
 profile subdirectory is not a supported substitute for selecting the service
 with `--service-profile`.
 
+### Linux lifecycle qualification
+
+The opt-in `named-client-loopback` CI job exercises install, start, stop,
+uninstall, profile ensure, repeat ensure and restart against a temporary
+systemd user manager. It requires both an explicit restart and recovery
+after process termination to reach profile health within 10 seconds. Claude
+Code must stream through the recovered proxy without changing its manager
+PID. The HTTPS origin is a local fixture inside a network namespace with
+only loopback. This checks warm join, not provider access or live quality.
+
 ## Optional Claude Code startup plugin (Linux only)
 
 Install this separate plugin only if you want **each new Claude Code session
