@@ -62,7 +62,7 @@ jobs:
       - name: Validate registry packages from the locked source tree
         run: |
           cargo test -p tokenfold-adapters -p tokenfold-rag --locked
-          cargo package -p tokenfold-core -p tokenfold-adapters -p tokenfold-rag -p tokenfold-output -p tokenfold-learn -p tokenfold-cli -p tokenfold-proxy --locked
+          cargo package -p tokenfold-core -p tokenfold-adapters -p tokenfold-rag -p tokenfold-output -p tokenfold-learn -p tokenfold-image -p tokenfold-cli -p tokenfold-proxy --locked
       - run: npm ci
         working-directory: packages/tokenfold
       - run: npm run build
@@ -108,6 +108,7 @@ jobs:
           publish tokenfold-adapters
           publish tokenfold-output
           publish tokenfold-learn
+          publish tokenfold-image
           publish tokenfold-cli
           publish tokenfold-proxy
       - name: Smoke the proxy from crates.io

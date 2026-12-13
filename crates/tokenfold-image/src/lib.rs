@@ -1,13 +1,14 @@
 //! Image metadata stripping (lossless) with an explicitly separate,
 //! explicitly-not-implemented lossy OCR/summarization gate.
 //!
-//! This crate is split into two halves on purpose:
+//! Lossless transforms are separate from the explicit lossy gates:
 //!
 //! - [`jpeg`] and [`png`] perform lossless, byte-level container-format
 //!   surgery: they remove metadata segments/chunks (EXIF, comments, text,
 //!   timestamps) while leaving every byte of pixel/scan data untouched. No
 //!   image codec is involved — this is not pixel decoding, just marker/chunk
 //!   boundary parsing.
+//! - The optional `image-resize` feature enables explicit lossy downscaling.
 //! - [`lossy`] is a deliberate stub for OCR/summarization, which is a lossy
 //!   operation that must never run silently. See that module for details.
 //!
@@ -17,6 +18,11 @@
 pub mod jpeg;
 pub mod lossy;
 pub mod png;
+
+#[cfg(feature = "image-resize")]
+mod resize;
+#[cfg(feature = "image-resize")]
+pub use resize::downscale;
 
 /// Strip metadata from an image, dispatching on the file's magic bytes.
 ///

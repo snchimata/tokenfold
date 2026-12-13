@@ -7,6 +7,10 @@ mod doctor_route;
 mod doctor_store;
 mod format;
 mod hook;
+#[cfg(feature = "image-resize")]
+mod image_policy;
+#[cfg(feature = "image-resize")]
+mod images;
 mod inspect_receipt;
 mod launch;
 mod mcp;
@@ -125,6 +129,9 @@ struct InstallOptions {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Experimentally prepare user images from a provider JSON request on stdin.
+    #[cfg(feature = "image-resize")]
+    PrepareImages(images::Args),
     /// Preview, check or explicitly upgrade this CLI through its install channel.
     Update(update::Options),
     /// Experimental whole-group context selection with an optional approved local scorer.
@@ -597,6 +604,8 @@ fn main() {
     }
     let global = GlobalFlags::from_cli(&cli);
     let result = match cli.cmd {
+        #[cfg(feature = "image-resize")]
+        Command::PrepareImages(args) => images::run(args, &global),
         Command::Update(options) => update::run(options, global.json),
         Command::Simulate(args) => simulate_cmd::run(args, &global),
         Command::Detect { input } => read_input(&input, "detect").map(|bytes| {
@@ -856,6 +865,10 @@ fn main() {
         },
         Command::Learn { apply } => cmd_learn(&global, apply),
         Command::Launch(args) => launch::run(args, global.config.as_deref()),
+        #[cfg(not(feature = "image-resize"))]
+        Command::External(argv) if argv.first().is_some_and(|s| s == "prepare-images") => Err(
+            TokenFoldError::ConfigError("prepare-images requires a build with image-resize".into()),
+        ),
         Command::External(argv) => Ok(run_extension(&argv)),
     };
     match result {

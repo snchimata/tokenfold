@@ -1090,6 +1090,36 @@ training data, and limitations.
 
 ## Extended tooling
 
+### Experimental image preparation
+
+Build with `cargo build --locked -p tokenfold-cli --features image-resize`.
+This is an explicit local preparation step, not a proxy default. It makes no
+provider calls. Use a private directory for the request and output:
+
+```sh
+target/debug/tokenfold prepare-images --provider anthropic --max-edge 1024 \
+  --experimental --store-originals < request.json > prepared.json
+```
+
+Only direct image parts in the final explicit user turn are eligible.
+`openai` sets Chat or Responses image detail to low without fetching or
+decoding images (omit `--max-edge`). `anthropic` and `gemini` resize inline
+base64 PNG/JPEG images only when the encoding shrinks. The maximum edge
+defaults to 1024 pixels. Input is limited to 16 MiB of JSON, eight candidate
+images and 4096 pixels per decoded axis. Animated PNG, non-default orientation,
+ambiguous keys, excessive complexity and JSON spellings that cannot round-trip
+except for whitespace are refused. Use lossless input for fine text or diagrams.
+
+The result contains `request` and `receipt`. Send only the request to a
+provider. The receipt hashes the original bytes and the compact prepared
+request (SHA-256), not the outer envelope. Changes are lossy and require
+**storing the entire original request**, not just the images, in the trusted
+local filesystem retrieval store. Before expiry, recover it with
+`tokenfold retrieve HASH --retrieval-namespace NAME` using the receipt's
+`original_sha256` and `namespace`. No change means no storage. Secret
+screening is not OCR: don't submit sensitive images or credentials.
+
+
 These additional capabilities extend Core with recoverable pruning and an
 explicit TOON output codec.
 

@@ -89,6 +89,9 @@ jobs:
       - name: Check Grafana selectors against the local proxy
         run: python3 scripts/test_observability_recipes.py target/debug/tokenfold-proxy
 
+      - name: Exercise opt-in image preparation and original retrieval
+        run: cargo test --locked -p tokenfold-image -p tokenfold-cli --features tokenfold-cli/image-resize --lib --bin tokenfold --test prepare_images
+
   windows-smoke:
     name: windows-smoke
     timeout-minutes: 10

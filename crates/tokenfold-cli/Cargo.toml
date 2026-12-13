@@ -14,9 +14,12 @@ name = "tokenfold"
 path = "src/main.rs"
 
 [features]
+image-resize = ["dep:base64", "dep:tokenfold-image", "tokenfold-image/image-resize"]
 html = ["tokenfold-adapters/html"]
 
 [dependencies]
+base64 = { version = "0.22.1", optional = true }
+tokenfold-image = { version = "0.6.2", path = "../tokenfold-image", optional = true }
 tokenfold-adapters = { version = "0.6.2", path = "../tokenfold-adapters", features = ["mcp"] }
 tokenfold-core = { version = "0.6.2", path = "../tokenfold-core", features = ["proxy-config"] }
 tokenfold-output = { version = "0.6.2", path = "../tokenfold-output" }
