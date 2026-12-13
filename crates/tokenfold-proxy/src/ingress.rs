@@ -108,7 +108,7 @@ impl AsyncListener {
     }
 }
 
-trait Socket: AsyncRead + AsyncWrite + Unpin {}
+pub(crate) trait Socket: AsyncRead + AsyncWrite + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Unpin> Socket for T {}
 
 struct ClientIo {
@@ -382,6 +382,7 @@ impl Drop for Activity {
 }
 
 struct Ticket {
+    relay: Option<crate::ws_relay::Offer>,
     reservation: Reservation<Job>,
     start: oneshot::Receiver<bool>,
     body: oneshot::Sender<Result<Vec<u8>, u16>>,
@@ -415,11 +416,12 @@ impl Ingress {
             .get(header::CONTENT_LENGTH)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.trim().parse::<u64>().ok());
-        let admitted = server::admit(&self.config, head, self.unix)?;
+        let mut admitted = server::admit(&self.config, head, self.unix)?;
         if known_size.is_some_and(|size| size > self.config.max_body_bytes as u64) {
             return Err(server::body_refusal(413));
         }
-        if matches!(mode, MessageType::Stream) {
+        let relay = admitted.relay.take();
+        if matches!(mode, MessageType::Stream) != relay.is_some() {
             return Err(server::error_response(501, "protocol upgrades are not supported").1);
         }
         if matches!(mode, MessageType::None)
@@ -453,6 +455,7 @@ impl Ingress {
                 QueueRefusal::Closed => server::busy_response("proxy is shutting down"),
             })?;
         Ok(Ticket {
+            relay,
             reservation,
             start,
             body,
@@ -500,6 +503,7 @@ impl Ingress {
             let unread = !matches!(mode, MessageType::None);
             let head_only = connection.head_only;
             let Ticket {
+                relay,
                 reservation,
                 start,
                 body,
@@ -520,7 +524,7 @@ impl Ingress {
                     continue;
                 }
             };
-            if unread && request.headers().contains_key(header::EXPECT) {
+            if relay.is_none() && unread && request.headers().contains_key(header::EXPECT) {
                 let interim: &[u8] = if request.version() == Version::HTTP_11 {
                     b"HTTP/1.1 100 Continue\r\n\r\n"
                 } else {
@@ -546,6 +550,24 @@ impl Ingress {
                     break;
                 }
                 continue;
+            }
+
+            if let Some(offer) = relay {
+                // Hold the existing worker reservation until the tunnel ends. Never
+                // pass buffered frames back through the HTTP decoder after upgrade.
+                let result = crate::ws_relay::run(
+                    self.config.websocket.as_ref(),
+                    offer,
+                    &mut *connection.socket.stream,
+                    &connection.input,
+                )
+                .await;
+                let _ = body.send(Err(result.as_u16()));
+                if result == StatusCode::SWITCHING_PROTOCOLS {
+                    return Ok(());
+                }
+                self.config.metrics.record_refusal();
+                return connection.parser_refusal(result).await;
             }
 
             // The worker has reserved capacity, so at most one retained upload exists per worker.

@@ -76,6 +76,9 @@ pub struct ProxyArgs {
     /// Permit plaintext upstreams beyond direct numeric loopback.
     #[arg(long)]
     pub insecure_upstream: bool,
+    /// Relay opaque Responses WebSocket frames without redaction, compression or token accounting.
+    #[arg(long)]
+    pub websocket_relay: bool,
     /// Allow binding a non-loopback address.
     #[arg(long)]
     pub allow_non_loopback_bind: bool,
@@ -371,7 +374,8 @@ impl ProxyArgs {
 
     /// Launcher reuse supports only the upstream transport defaults for its usage mode.
     pub fn uses_default_upstream_transport(&self) -> bool {
-        self.uses_default_upstream_pool()
+        !self.websocket_relay
+            && self.uses_default_upstream_pool()
             && self.upstream_timeout_secs == self.launcher_exchange_default_secs()
             && self.connect_timeout_secs.is_none()
             && self.response_timeout_secs.is_none()
@@ -646,6 +650,7 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
             "config"
                 | "help"
                 | "version"
+                | "websocket_relay"
                 | "launch_stdio"
                 | "claude_service"
                 | "healthcheck"

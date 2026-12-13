@@ -2070,10 +2070,20 @@ its text blocks is minified. Timing, framing, non-text blocks, and other
 fields stay intact. The proxy does not fold these frames or publish retrieval
 references inside them.
 
-Tokenfold does not relay WebSockets yet. After admission, a Responses WebSocket
-handshake receives a local `426`, the signal compatible Codex clients use to
-retry over HTTP/SSE. This is a client compatibility signal, not an advertisement
-of a supported upgrade. No upgrade is forwarded to the provider.
+By default, Responses WebSocket upgrades receive a local `426` after admission
+so compatible clients retry over HTTP/SSE. For a trusted non-browser client,
+run `tokenfold-proxy --upstream https://api.openai.com --websocket-relay`.
+**Frames pass through unchanged, without redaction, compression, retrieval or
+token accounting.** Use HTTP/SSE when those protections are required.
+
+This command-line opt-in requires a standalone local listener and one direct
+HTTPS upstream (numeric loopback HTTP is allowed for tests). It refuses outbound
+proxies, route overrides, model routing, output steering, budgets, rate limits,
+receipts and phase timeouts. The proxy rejects Origin headers, strips internal
+headers and extension offers, and verifies the upstream handshake before switching.
+Each connection occupies one worker. The handshake has a 10-second ceiling;
+`--upstream-timeout-secs` bounds the entire exchange including the handshake.
+Only the sanitized HTTP upgrade outcome is logged, not frame contents.
 
 **Experimental, lossy tool schemas.** For Chat Completions, Responses or
 Anthropic Messages, start the proxy with `--cache-mode token --tool-schema compact`.

@@ -145,6 +145,7 @@ pub struct ProxyConfig {
     pub workers: usize,
     pub queue_capacity: usize,
     pub upstream_agent: ureq::Agent,
+    pub(crate) websocket: Option<crate::ws_relay::Settings>,
     pub direct_default_request: bool,
     pub retry_max_attempts: u8,
     pub routes: Routes,
@@ -342,6 +343,7 @@ pub(crate) fn busy_response(message: &str) -> Response<BodyReader> {
 }
 
 pub(crate) struct Admitted {
+    pub(crate) relay: Option<crate::ws_relay::Offer>,
     project_hash: Option<String>,
     method: Method,
     url: String,
@@ -408,30 +410,47 @@ pub(crate) fn admit(
         .flat_map(|header| header.value.as_str().split(','))
         .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
     // Preserve the legacy refusal for ambiguous Connection values without entering upgrade mode.
+    let mut relay = None;
     if upgrade_requested
         || header_value(&headers, "connection")
             .is_some_and(|value| value.to_ascii_lowercase().contains("upgrade"))
     {
-        return Err(
-            if !is_control
-                && method == Method::Get
-                && upgrade_requested
-                && header_value(&headers, "upgrade")
-                    .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
-                && provider_adapter(&Method::Post, path) == Some(AdapterFormat::OpenAiResponses)
-                && header_value(&headers, "content-length").is_none_or(|length| length == "0")
-                && header_value(&headers, "transfer-encoding").is_none()
-            {
-                // The stock Responses client treats this status as an explicit HTTP/SSE fallback.
-                error_response(
+        if !is_control
+            && method == Method::Get
+            && upgrade_requested
+            && header_value(&headers, "upgrade")
+                .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+            && provider_adapter(&Method::Post, path) == Some(AdapterFormat::OpenAiResponses)
+            && header_value(&headers, "content-length").is_none_or(|length| length == "0")
+            && header_value(&headers, "transfer-encoding").is_none()
+        {
+            if config.websocket.is_none() {
+                // Stock Responses clients use this status to select HTTP/SSE fallback.
+                return Err(error_response(
                     426,
                     "WebSocket relay is unavailable; use Responses HTTP streaming",
                 )
-                .1
-            } else {
-                error_response(501, "protocol upgrades are not supported").1
-            },
-        );
+                .1);
+            }
+            let invalid = || error_response(400, "invalid WebSocket upgrade").1;
+            if !http11 {
+                return Err(invalid());
+            }
+            let uri = config
+                .routes
+                .upstream(path)
+                .request_uri(&target)
+                .ok_or_else(invalid)?;
+            let (request, expected) =
+                crate::ws_handshake::offer(&headers, &uri).ok_or_else(invalid)?;
+            relay = Some(crate::ws_relay::Offer {
+                uri,
+                request,
+                expected,
+            });
+        } else {
+            return Err(error_response(501, "protocol upgrades are not supported").1);
+        }
     }
     if !is_control && !config.admission.matches_codex_key(&headers) {
         return Err(error_response(
@@ -447,6 +466,7 @@ pub(crate) fn admit(
                 "/v1/compress" | "/v1/retrieve" | "/v1/usage" | "/stats/reset" | "/mcp"
             ));
     Ok(Admitted {
+        relay,
         project_hash,
         method,
         url,
@@ -4840,6 +4860,7 @@ mod response_tests {
                     false,
                     crate::upstream::PoolLimits::default(),
                 ),
+                websocket: None,
                 direct_default_request: false,
                 retry_max_attempts: 0,
                 routes: Routes::parse(

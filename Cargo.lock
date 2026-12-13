@@ -2070,6 +2070,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
+]
+
+[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2432,9 +2443,11 @@ version = "0.6.2"
 dependencies = [
  "actix-codec",
  "actix-http",
+ "base64 0.22.1",
  "bytes",
  "ctrlc",
  "getrandom 0.3.4",
+ "httparse",
  "httpdate",
  "rcgen",
  "rustix",
@@ -2442,12 +2455,14 @@ dependencies = [
  "rustls-native-certs",
  "serde",
  "serde_json",
+ "sha1",
  "sha2 0.10.9",
  "subtle",
  "tiny_http",
  "tokenfold-adapters",
  "tokenfold-core",
  "tokio",
+ "tokio-rustls",
  "ureq",
  "webpki-root-certs",
  "windows-sys 0.61.2",
@@ -2527,6 +2542,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.4",
+]
+
+[[package]]
+name = "tokio-rustls"
+version = "0.26.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
+dependencies = [
+ "rustls",
+ "tokio",
 ]
 
 [[package]]

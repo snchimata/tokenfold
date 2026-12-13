@@ -2122,6 +2122,82 @@ fn complete_refusal(client: TcpStream, code: u16, phase: &str) -> Vec<u8> {
 }
 
 #[test]
+fn websocket_relay_requires_verified_tls_and_preserves_early_bytes() {
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let bundle = unique_temp_path("ws_ca");
+    std::fs::write(&bundle, cert.cert.pem()).unwrap();
+    let tls = Arc::new(
+        rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())
+                    .into(),
+            )
+            .unwrap(),
+    );
+    for trusted in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut args = vec!["--stateless", "--websocket-relay", "--no-env-proxy"];
+        if trusted {
+            args.extend(["--ca-bundle", bundle.to_str().unwrap()]);
+        }
+        let proxy = ProxyProcess::start(
+            &format!("https://{}", listener.local_addr().unwrap()),
+            &args,
+        );
+        let mut client = TcpStream::connect(&proxy.addr).unwrap();
+        let wait = Duration::from_secs(5);
+        client.set_read_timeout(Some(wait)).unwrap();
+        client.write_all(b"GET /v1/responses HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nX-TokenFold-Fixture: private\r\n\r\n\x89\x80abcd").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let start = Instant::now();
+        let socket = loop {
+            if let Ok((socket, _)) = listener.accept() {
+                break socket;
+            }
+            assert!(start.elapsed() < wait, "no TLS connection");
+            thread::sleep(Duration::from_millis(10));
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket.set_read_timeout(Some(wait)).unwrap();
+        let mut origin = BufReader::new(rustls::StreamOwned::new(
+            rustls::ServerConnection::new(tls.clone()).unwrap(),
+            socket,
+        ));
+        let mut line = String::new();
+        if trusted {
+            loop {
+                line.clear();
+                assert!(origin.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                assert!(!line.to_ascii_lowercase().contains("x-tokenfold-"));
+            }
+            origin.get_mut().write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n").unwrap();
+            origin.get_mut().flush().unwrap();
+            let mut frame = [0; 6];
+            origin.read_exact(&mut frame).unwrap();
+            assert_eq!(&frame, b"\x89\x80abcd");
+        } else {
+            assert!(origin.read_line(&mut line).is_err() && line.is_empty());
+        }
+        line.clear();
+        BufReader::new(client).read_line(&mut line).unwrap();
+        assert!(
+            line.starts_with(if trusted {
+                "HTTP/1.1 101 "
+            } else {
+                "HTTP/1.1 502 "
+            }),
+            "{line}"
+        );
+    }
+    std::fs::remove_file(bundle).unwrap();
+}
+
+#[test]
 fn ordinary_websocket_offer_gets_the_complete_http_fallback_response() {
     let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let proxy = ProxyProcess::start(

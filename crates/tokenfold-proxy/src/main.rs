@@ -22,6 +22,8 @@ mod uds;
 mod upstream;
 mod usage;
 mod wire_debug;
+mod ws_handshake;
+mod ws_relay;
 
 use tokenfold_adapters::observation::ObservationPolicy;
 use tokenfold_adapters::session::SessionLedger;
@@ -231,6 +233,32 @@ fn main() {
     .unwrap_or_else(|message| {
         eprintln!("error: {message}");
         std::process::exit(5);
+    });
+    let websocket = cli.websocket_relay.then(|| {
+        if remote_bind || cli.launch_stdio || claude_service || !single_upstream
+            || (!default_uses_tls && !direct_loopback) || outbound_proxy.is_some()
+            || !cli.route_headers.is_empty() || cli.upstream_provider.is_some()
+            || cli.model_routes.is_some() || cli.output_steering.is_some()
+            || cli.budget_micros().is_some() || cli.rpm.is_some() || cli.tpm.is_some()
+            || cli.connect_timeout_secs.is_some() || cli.response_timeout_secs.is_some()
+            || cli.stream_timeout_secs.is_some() || cli.receipts_dir.is_some()
+        {
+            eprintln!("error: --websocket-relay requires standalone local service, one direct HTTPS or numeric loopback upstream, no route overrides, model routing, steering, budgets, rate limits, receipts or phase timeouts");
+            std::process::exit(5);
+        }
+        let ureq::tls::RootCerts::Specific(certs) = &tls_roots else {
+            unreachable!("tls_roots supplies explicit certificates")
+        };
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add_parsable_certificates(certs.iter().map(|cert| rustls::pki_types::CertificateDer::from(cert.der())));
+        let tls = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        eprintln!("warning: WebSocket frames bypass HTTP redaction, compression and token accounting");
+        ws_relay::Settings {
+            timeout: Duration::from_secs(cli.upstream_timeout_secs),
+            tls: Arc::new(tls),
+        }
     });
     // Exact-origin selections may use an ambient gateway without changing egress for the
     // preexisting standalone numeric-loopback default.
@@ -477,6 +505,7 @@ fn main() {
                 per_host: cli.upstream_pool_max_idle_per_host,
             },
         ),
+        websocket,
         direct_default_request,
         retry_max_attempts: cli.retry_max_attempts,
         routes,
