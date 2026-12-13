@@ -25,7 +25,7 @@ use tiny_http::{Header, Method, Response, StatusCode};
 use tokenfold_adapters::observation::{
     Disposition, compress_gemini_observations_since, compress_gemini_stable_since,
     compress_observations_with_pin_since, gemini_protected_parts, observation_policy_revision,
-    plan_reversible_forwarding_in_session,
+    plan_reversible_forwarding_with_provenance,
 };
 use tokenfold_adapters::session::{SessionLedger, provider_lineage_anchor};
 use tokenfold_adapters::{AdapterFormat, ObservationPolicy};
@@ -167,6 +167,7 @@ pub struct ProxyConfig {
     pub retrieval_activity: RetrievalActivity,
     pub retrieval_retention: RetrievalRetention,
     pub steering: Option<crate::steering::Pins>,
+    pub retrieve_tool: bool,
     pub allow_trim: bool,
     pub auto_cache_control: bool,
     pub cache_advisor: bool,
@@ -524,7 +525,10 @@ fn handle(
         dispatched: false,
         ledger: None,
         spend: None,
-        attempts: (log_attempts || config.spend_budget.is_some()).then(Arc::default),
+        attempts: (log_attempts
+            || config.spend_budget.is_some()
+            || (save_receipt && config.retrieve_tool))
+            .then(Arc::default),
         trace_key: (log_attempts || save_receipt || config.wire_debug.is_some()).then(|| {
             let sequence = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
             format!("{}:{sequence}", config.identity.instance_id)
@@ -611,6 +615,34 @@ fn handle(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         permit.settle(&events);
+    }
+    if config.retrieve_tool
+        && let (Some(receipt), Some(events)) = (&mut accounting.receipt, &accounting.attempts)
+    {
+        let events = events.lock().unwrap_or_else(|e| e.into_inner());
+        if events
+            .iter()
+            .any(|event| event.status.as_deref() == Some("retrieval"))
+        {
+            // The initial prompt and final completion are not retrieval overhead.
+            let cost = events.windows(2).try_fold(0usize, |total, pair| {
+                if pair.iter().any(|e| {
+                    e.completion != CompletionState::Completed || e.upstream_status != Some(200)
+                }) {
+                    return None;
+                }
+                let output = pair[0].provider_usage?.completion_tokens?;
+                let next = pair[1].provider_usage?;
+                // Providers disagree on whether cached tokens are included in prompt usage.
+                if next.cache_read_tokens.unwrap_or(0) > 0
+                    || next.cache_write_tokens.unwrap_or(0) > 0
+                {
+                    return None;
+                }
+                total.checked_add(output)?.checked_add(next.prompt_tokens?)
+            });
+            receipt.record_retrieval_cost(cost);
+        }
     }
     if let Some((log, pending)) = config.attempt_log.as_ref().zip(accounting.attempts) {
         let events = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1405,6 +1437,12 @@ fn reversible_pruning(config: &ProxyConfig) -> PruningPolicy {
     }
 }
 
+struct ReversibleForward {
+    bytes: Vec<u8>,
+    report: CompressionReport,
+    grants: Vec<String>,
+}
+
 fn prepare_reversible_forwarding(
     config: &ProxyConfig,
     format: AdapterFormat,
@@ -1413,10 +1451,10 @@ fn prepare_reversible_forwarding(
     session_id: Option<&str>,
     started: Instant,
     count_only: bool,
-) -> Result<Option<(Vec<u8>, CompressionReport)>, &'static str> {
+) -> Result<Option<ReversibleForward>, &'static str> {
     use tokenfold_core::pipeline::{format_label, mode_label, task_scope_label};
 
-    let prepared = plan_reversible_forwarding_in_session(
+    let (prepared, injected) = plan_reversible_forwarding_with_provenance(
         format,
         body,
         policy,
@@ -1470,7 +1508,11 @@ fn prepare_reversible_forwarding(
         );
         // No publication receipt or renewal for a read-only count.
         return match live {
-            Some(true) => Ok(Some((bytes, report))),
+            Some(true) => Ok(Some(ReversibleForward {
+                bytes,
+                report,
+                grants: Vec::new(),
+            })),
             _ if expired() => Err("deadline"),
             _ => Err("count_originals_unavailable"),
         };
@@ -1504,7 +1546,19 @@ fn prepare_reversible_forwarding(
             |index| Some(prepared.originals[index].producer.strategy()),
             expired,
         ) {
-        Ok(Some(_)) => Ok(Some((bytes, report))),
+        Ok(Some(_)) => Ok(Some(ReversibleForward {
+            bytes,
+            report,
+            grants: if injected && config.retrieve_tool && config.spend_budget.is_none() {
+                prepared
+                    .originals
+                    .into_iter()
+                    .map(|item| item.hash)
+                    .collect()
+            } else {
+                Vec::new()
+            },
+        })),
         Ok(None) => Err("deadline"),
         Err(_) => Err("store_unavailable"),
     }
@@ -2145,6 +2199,7 @@ fn handle_passthrough<'a>(
     let observe_original =
         config.observe && can_compress_json && !invalid_json && !inspection_timed_out;
     let mut report: Option<CompressionReport> = None;
+    let mut grants = Vec::new();
     let mut transform_micros: Option<u64> = None;
     let mut observation: Option<ObservationRun> = None;
     let mut unit_passthrough = None;
@@ -2269,7 +2324,12 @@ fn handle_passthrough<'a>(
                     });
                     transform_micros = Some(started.elapsed().as_micros() as u64);
                     match result {
-                        Some(Ok(Some((bytes, receipt)))) => {
+                        Some(Ok(Some(ReversibleForward {
+                            bytes,
+                            report: receipt,
+                            grants: published,
+                        }))) => {
+                            grants = published;
                             forward_body = Cow::Owned(bytes);
                             report = Some(receipt);
                         }
@@ -2723,15 +2783,24 @@ fn handle_passthrough<'a>(
                 !config.observe && spec.estimator.as_ref().is_some_and(|basis| basis.is_exact)
             }),
     );
-    let cache_lookup = cache_request.map(|(cache, hash)| {
-        cache.lookup(
-            hash,
-            &uri.to_string(),
-            headers,
-            &forward_body,
-            &feature_digest,
-        )
-    });
+    if observe_original
+        || compression_panicked
+        || !unsigned_body(headers)
+        || header_value(headers, "idempotency-key").is_some()
+    {
+        grants.clear();
+    }
+    let cache_lookup = cache_request
+        .filter(|_| grants.is_empty())
+        .map(|(cache, hash)| {
+            cache.lookup(
+                hash,
+                &uri.to_string(),
+                headers,
+                &forward_body,
+                &feature_digest,
+            )
+        });
     if let Some(mut response) = cache_lookup
         .as_ref()
         .and_then(crate::response_cache::Lookup::hit)
@@ -2945,7 +3014,7 @@ fn handle_passthrough<'a>(
     {
         accounting.snapshot = debug.snapshot(id, &body, &forward_body);
     }
-    let forward_body = match forward_body {
+    let mut forward_body = match forward_body {
         Cow::Borrowed(_) => body,
         Cow::Owned(bytes) => {
             drop(body);
@@ -2956,15 +3025,120 @@ fn handle_passthrough<'a>(
         || (config.direct_default_request && config.routes.is_default(upstream));
     accounting.dispatched = true;
     let dispatched = Instant::now();
-    let upstream_result = forward_with_retries(
-        config,
-        uri.clone(),
-        &method,
-        headers,
-        &forward_body,
-        (&mut spec, accounting.attempts.as_deref()),
-        direct,
-    );
+    let deadline = if grants.is_empty() && config.retry_max_attempts == 0 {
+        None
+    } else {
+        config
+            .upstream_agent
+            .config()
+            .timeouts()
+            .global
+            .and_then(|cap| dispatched.checked_add(cap))
+    };
+    let mut hops = 0;
+    let mut remaining = if grants.is_empty() {
+        0
+    } else {
+        max_restore_bytes_from_env()
+            .unwrap_or(usize::MAX)
+            .min(config.max_body_bytes)
+            .min(8 * 1024 * 1024)
+    };
+    let upstream_result = loop {
+        let mut result = forward_with_retries(
+            config,
+            uri.clone(),
+            &method,
+            headers,
+            &forward_body,
+            (&mut spec, accounting.attempts.as_deref()),
+            (direct, deadline),
+        );
+        let (Some(format), Some(retrieval), Ok(response)) = (
+            adapter,
+            applied_report.and_then(|r| r.retrieval.as_ref()),
+            &mut result,
+        ) else {
+            break result;
+        };
+        if grants.is_empty() || hops >= 3 || deadline.is_none() {
+            break result;
+        }
+        let bytes = match buffered_tool_response(response) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => break result,
+            Err(e) => break Err(e.into()),
+        };
+        let next = crate::tool_loop::followup(format, &forward_body, &bytes, |marker, query| {
+            let reference = parse_retrieval_reference(marker).ok()?;
+            if reference
+                .namespace
+                .as_ref()
+                .is_some_and(|ns| ns != &retrieval.store_namespace)
+            {
+                return None;
+            }
+            if !grants.contains(&reference.hash) {
+                return None;
+            }
+            grants.retain(|h| h != &reference.hash);
+            let query = query.map(RetrievalQuery::new).transpose().ok()?;
+            let outcome = config
+                .retrieval_store
+                .retrieve_with_metadata_authorized(
+                    &reference.hash,
+                    &retrieval.store_namespace,
+                    &authorized_namespaces_from_env(),
+                    Some(remaining),
+                )
+                .filtered_by(query.as_ref());
+            config.retrieval_activity.record_outcome(&outcome);
+            let RetrievalOutcome::Found(entry) = outcome else {
+                return None;
+            };
+            remaining = remaining.checked_sub(entry.bytes.len())?;
+            String::from_utf8(entry.bytes).ok()
+        });
+        let Some(next) = next.filter(|n| {
+            n.len() <= config.max_body_bytes
+                && deadline.is_some_and(|d| d > Instant::now() + Duration::from_millis(10))
+                && (!config.rate_limit.enabled()
+                    || rate_key(headers, &uri).is_some_and(|key| {
+                        config
+                            .rate_limit
+                            .admit(key, ByteHeuristicEstimator.count_bytes(n) as u64)
+                            .is_ok()
+                    }))
+        }) else {
+            *response.body_mut() = ureq::Body::builder().data(bytes);
+            break result;
+        };
+        let family = if format == AdapterFormat::AnthropicMessages {
+            QuotaFamily::Anthropic
+        } else {
+            QuotaFamily::OpenAi
+        };
+        config
+            .quota
+            .observe(family, response.headers(), Instant::now(), || {
+                quota_scope(headers, &uri, &forward_body, route_header_scope)
+            });
+        spec.upstream_status = Some(200);
+        let mut measured = MeasurementReader::new(
+            Cursor::new(bytes),
+            spec.clone(),
+            terminal_sink(None, accounting.attempts.as_ref()),
+        );
+        io::copy(&mut measured, &mut io::sink()).expect("in-memory response");
+        spec.upstream_status = None;
+        spec.attempt += 1;
+        spec.local_transform_micros = None;
+        spec.local_before_tokens = None;
+        spec.local_after_tokens = None;
+        spec.status = Some("retrieval".into());
+        forward_body = next;
+        hops += 1;
+    };
     if upstream_result
         .as_ref()
         .is_ok_and(|response| response.status().as_u16() == 429)
@@ -3042,7 +3216,14 @@ fn handle_passthrough<'a>(
                 &request_id,
                 spec,
                 sink,
-                (response_mode, cache_lookup),
+                (
+                    if hops > 0 {
+                        ResponseMode::Standard
+                    } else {
+                        response_mode
+                    },
+                    cache_lookup,
+                ),
                 probe,
             )
         }
@@ -3312,7 +3493,7 @@ struct ResponseAccounting<'a> {
     project_hash: Option<String>,
     dispatched: bool,
     ledger: Option<ProxyLedgerAttempt>,
-    // Bounded by the retry limit plus the terminal attempt. Disk writes must not consume the
+    // Bounded by the retry and retrieval hop limits. Disk writes must not consume the
     // upstream retry budget or interrupt delivery of the response body.
     attempts: Option<Arc<Mutex<Vec<MeasurementEvent>>>>,
     trace_key: Option<String>,
@@ -3352,6 +3533,46 @@ fn terminal_sink(
     }
 }
 
+fn buffered_tool_response(
+    response: &mut ureq::http::Response<ureq::Body>,
+) -> io::Result<Option<Vec<u8>>> {
+    let headers = response.headers();
+    if response.status().as_u16() != 200
+        || headers.contains_key("content-encoding")
+        || headers.contains_key("content-range")
+        || headers.get_all("content-type").iter().count() != 1
+        || !headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("application/json")
+            })
+    {
+        return Ok(None);
+    }
+    let Some(len) = response
+        .body()
+        .content_length()
+        .filter(|n| *n <= MAX_BUFFERED_RESPONSE_BYTES as u64)
+    else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::with_capacity(len as usize);
+    response
+        .body_mut()
+        .as_reader()
+        .take(len + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(Some(bytes))
+}
+
 fn forward_with_retries(
     config: &ProxyConfig,
     uri: Uri,
@@ -3359,21 +3580,13 @@ fn forward_with_retries(
     headers: &[Header],
     body: &[u8],
     accounting: (&mut MeasurementSpec, Option<&Mutex<Vec<MeasurementEvent>>>),
-    direct: bool,
+    (direct, deadline): (bool, Option<Instant>),
 ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
     let (spec, attempts) = accounting;
     const MAX_RETRY_WAIT: Duration = Duration::from_secs(30);
     // The native connector may round a TCP attempt up to 10 ms.
     const MIN_RETRY_BUDGET: Duration = Duration::from_millis(10);
     let agent = &config.upstream_agent;
-    if config.retry_max_attempts == 0 {
-        return send_upstream(agent, uri, method, headers, body, None, direct);
-    }
-    let deadline = agent
-        .config()
-        .timeouts()
-        .global
-        .and_then(|cap| Instant::now().checked_add(cap));
     let remaining = || deadline?.checked_duration_since(Instant::now());
     let mut result = send_upstream(agent, uri.clone(), method, headers, body, deadline, direct);
 
@@ -4564,6 +4777,7 @@ mod response_tests {
                 retrieval_activity: RetrievalActivity::default(),
                 retrieval_retention: RetrievalRetention::default(),
                 steering: None,
+                retrieve_tool: false,
                 allow_trim: false,
                 auto_cache_control: false,
                 cache_advisor: false,

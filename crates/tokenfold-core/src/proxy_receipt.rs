@@ -56,6 +56,8 @@ pub struct Receipt {
     pub feature_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     diff: Option<ByteDiff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retrieval_cost: Option<RetrievalCost>,
     // Only the live report can authorize computing a diff; never infer storage from a marker.
     #[serde(skip)]
     stored_bytes: usize,
@@ -71,7 +73,36 @@ struct ByteDiff {
     persisted_original_bytes: usize,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetrievalCost {
+    extra_tokens: Option<usize>,
+    net_saved_tokens: Option<i64>,
+}
+
 impl Receipt {
+    pub fn record_retrieval_cost(&mut self, extra_tokens: Option<usize>) {
+        self.retrieval_cost = Some(RetrievalCost {
+            extra_tokens,
+            net_saved_tokens: extra_tokens
+                .and_then(|n| i64::try_from(self.saved_tokens as i128 - n as i128).ok()),
+        });
+    }
+
+    fn valid_cost(&self) -> bool {
+        self.retrieval_cost.as_ref().is_none_or(|cost| {
+            matches!(self.surface, Surface::Provider)
+                && self.retrieval_markers > 0
+                && match (cost.extra_tokens, cost.net_saved_tokens) {
+                    (Some(extra), Some(net)) => {
+                        self.saved_tokens as i128 - extra as i128 == i128::from(net)
+                    }
+                    (None, None) => true,
+                    _ => false,
+                }
+        })
+    }
+
     pub fn from_report(id: String, local: bool, report: &CompressionReport) -> Option<Self> {
         let feature_digest = report.feature_digest.clone()?;
         Some(Self {
@@ -108,6 +139,7 @@ impl Receipt {
                 .map_or(0, |retrieval| retrieval.marker_count),
             redacted: report.redaction_applied(),
             diff: None,
+            retrieval_cost: None,
             stored_bytes: report
                 .retrieval
                 .as_ref()
@@ -185,6 +217,7 @@ impl Receipt {
             retrieval_markers: 0,
             redacted,
             diff: None,
+            retrieval_cost: None,
             stored_bytes: 0,
             feature_digest: Some(feature_digest),
         }
@@ -206,6 +239,7 @@ pub fn read_verified(file: impl Read) -> io::Result<Receipt> {
         && receipt.schema_version == 1
         && valid_id(&receipt.request_id)
         && receipt.valid_diff()
+        && receipt.valid_cost()
         && receipt.feature_digest.as_deref().is_none_or(is_digest)
         && serde_json::to_vec(&receipt)? == bytes
     {
@@ -245,6 +279,18 @@ mod tests {
             skipped_original_bytes: 0,
         });
         Receipt::from_report("0123456789abcdef".into(), false, &report).unwrap()
+    }
+
+    #[test]
+    fn retrieval_cost_preserves_negative_savings_and_rejects_wrong_totals() {
+        let mut receipt = fixture(1, 6);
+        receipt.record_retrieval_cost(Some(49));
+        let raw = serde_json::to_string(&receipt).unwrap();
+        assert!(raw.contains("\"net_saved_tokens\":-39"));
+        assert!(read_verified(raw.as_bytes()).is_ok());
+        assert!(read_verified(raw.replace("-39", "0").as_bytes()).is_err());
+        receipt.record_retrieval_cost(None);
+        assert!(read_verified(serde_json::to_vec(&receipt).unwrap().as_slice()).is_ok());
     }
 
     #[test]

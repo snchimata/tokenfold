@@ -172,6 +172,9 @@ pub struct ProxyArgs {
     /// Allow reversible X-TokenFold-Keep-Last-Turns requests (command line only; requires token cache mode).
     #[arg(long)]
     pub allow_trim: bool,
+    /// Resolve injected retrieval calls and resend upstream; may incur extra charges (command line only; requires --fidelity reversible).
+    #[arg(long)]
+    pub retrieve_tool: bool,
     /// Report Anthropic cache opportunities without enabling cache writes (command line only).
     #[arg(long)]
     pub cache_advisor: bool,
@@ -322,6 +325,7 @@ impl ProxyArgs {
             && self.model_routes.is_none()
             && self.output_steering.is_none()
             && !self.allow_trim
+            && !self.retrieve_tool
             && !self.response_cache
             && !self.cache_advisor
             && !self.auto_cache_control
@@ -643,6 +647,7 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
                 | "healthcheck"
                 | "mcp_http"
                 | "allow_trim"
+                | "retrieve_tool"
                 | "cache_advisor"
                 | "auto_cache_control"
                 | "tool_schema"
@@ -730,6 +735,12 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
     let fixed_body = args.no_compress
         || args.envelope_minify
         || file.policy.role_policy.frozen_prefix_messages != 0;
+    if args.retrieve_tool && (args.fidelity != "reversible" || args.observe || fixed_body) {
+        return Err(invalid_value(
+            ProxySource::Flag,
+            "--retrieve-tool requires --fidelity reversible and cannot be combined with --observe, --no-compress, --envelope-minify or a frozen prefix",
+        ));
+    }
     if args.allow_trim
         && (args.fidelity != "reversible"
             || args.cache_mode != "token"
@@ -1260,6 +1271,47 @@ mod tests {
             std::fs::write(&path, invalid).unwrap();
             assert!(resolve(&["--config", config]).is_err(), "{invalid}");
         }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn retrieve_tool_requires_explicit_consent_and_reversible_forwarding() {
+        let resolve = |flags: &[&str]| {
+            let mut argv = vec!["tokenfold-proxy".into()];
+            argv.extend(flags.iter().map(OsString::from));
+            resolve_proxy_args(argv)
+        };
+        let default = resolve(&[]).unwrap();
+        assert!(!default.args.retrieve_tool);
+        assert!(!default.sources.contains_key("retrieve_tool"));
+        let flags = ["--retrieve-tool", "--fidelity=reversible"];
+        assert!(resolve(&flags[..1]).is_err());
+        let enabled = resolve(&flags).unwrap();
+        assert!(enabled.args.retrieve_tool);
+        assert!(!enabled.args.uses_default_forwarding_limits());
+        for conflict in [
+            "--observe",
+            "--no-compress",
+            "--stateless",
+            "--envelope-minify",
+        ] {
+            assert!(
+                resolve(&[flags[0], flags[1], conflict]).is_err(),
+                "{conflict}"
+            );
+        }
+        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "tokenfold-retrieve-tool-{}-{stamp}.toml",
+            std::process::id()
+        ));
+        let config = path.to_str().unwrap();
+        std::fs::write(&path, "[proxy]\nfidelity='reversible'").unwrap();
+        assert!(resolve(&[flags[0], "--config", config]).is_ok());
+        std::fs::write(&path, "[proxy]\nfidelity='reversible'\nretrieve_tool=true").unwrap();
+        assert!(resolve(&["--config", config]).is_err());
+        std::fs::write(&path, "[policy]\nfrozen_prefix_messages=1").unwrap();
+        assert!(resolve(&[flags[0], flags[1], "--config", config]).is_err());
         std::fs::remove_file(path).unwrap();
     }
 

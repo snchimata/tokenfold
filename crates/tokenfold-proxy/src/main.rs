@@ -15,6 +15,7 @@ mod server;
 mod spend;
 mod steering;
 mod thinking;
+mod tool_loop;
 #[cfg(unix)]
 mod uds;
 mod upstream;
@@ -503,6 +504,7 @@ fn main() {
                 std::process::exit(5);
             })
         }),
+        retrieve_tool: cli.retrieve_tool,
         allow_trim: cli.allow_trim,
         auto_cache_control: cli.auto_cache_control,
         cache_advisor: cli.cache_advisor,

@@ -5216,6 +5216,171 @@ fn golden_reversible_forwarding_stores_exact_rows_and_binds_receipt_to_attempt()
 }
 
 #[test]
+fn retrieve_tool_redrives_only_proxy_owned_calls_for_this_requests_originals() {
+    use serde_json::{Value, json};
+
+    const FINAL: &str = r#"{"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"done"}}],"usage":{"prompt_tokens":42,"completion_tokens":3,"total_tokens":45}}"#;
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let root = unique_temp_path("proxy-tool-loop");
+    let receipts = root.join("receipts");
+    std::fs::create_dir_all(&receipts).unwrap();
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{}", server.server_addr()),
+        &[
+            "--retrieve-tool",
+            "--fidelity",
+            "reversible",
+            "--representation",
+            "json",
+            "--retrieval-store-path",
+            root.join("store").to_str().unwrap(),
+            "--receipts-dir",
+            receipts.to_str().unwrap(),
+            "--retrieval-max-store-bytes",
+            "100000",
+        ],
+        &[("TOKENFOLD_RETRIEVAL_AUTHORIZED_NAMESPACES", "mine")],
+    );
+    let rows = reversible_tool_rows();
+    let [(route, path, _, input), ..] = reversible_provider_inputs(&rows);
+    let provider = thread::spawn(move || {
+        let receive = || {
+            let mut request = server
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.url(), route);
+            let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+            (request, body)
+        };
+        let reply =
+            |request: tiny_http::Request, body: &str| {
+                request
+                    .respond(Response::from_string(body).with_header(
+                        Header::from_bytes("Content-Type", "application/json").unwrap(),
+                    ))
+                    .unwrap();
+            };
+        let (request, mut first) = receive();
+        let marked: Value =
+            serde_json::from_str(first.pointer(path).unwrap().as_str().unwrap()).unwrap();
+        let (index, hash) = marked["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .find_map(|(i, row)| row["$tf_ref"]["hash"].as_str().map(|hash| (i, hash)))
+            .unwrap();
+        let message = json!({"role":"assistant","content":null,"tool_calls":[{
+            "id":"lookup-1","type":"function","function":{"name":"tokenfold_retrieve",
+            "arguments":json!({"ref":hash,"query":null}).to_string()}
+        }]});
+        let call = json!({
+            "choices":[{"index":0,"finish_reason":"tool_calls","message":message}],
+            "usage":{"prompt_tokens":21,"completion_tokens":7,"total_tokens":28}
+        })
+        .to_string();
+        reply(request, &call);
+        let (request, next) = receive();
+        first["messages"].as_array_mut().unwrap().extend([
+            message,
+            json!({"role":"tool","tool_call_id":"lookup-1","content":rows["rows"][index].to_string()}),
+        ]);
+        assert_eq!(next, first);
+        reply(request, FINAL);
+
+        // The same stored hash is valid, but neither following request grants access.
+        for client_owned in [true, false] {
+            let (request, forwarded) = receive();
+            let unit = forwarded.pointer(path).unwrap().as_str().unwrap();
+            assert!(unit.contains("$tf_ref"));
+            assert_eq!(unit.contains(hash), client_owned);
+            reply(request, &call);
+        }
+        let mut last = String::new();
+        for (hop, reference) in marked["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["$tf_ref"]["hash"].as_str())
+            .take(4)
+            .enumerate()
+        {
+            let (request, body) = receive();
+            assert_eq!(
+                body["messages"].as_array().unwrap().len(),
+                first["messages"].as_array().unwrap().len() - 2 + hop * 2
+            );
+            last = call
+                .replace(hash, reference)
+                .replace("lookup-1", &format!("hop-{hop}"));
+            reply(request, &last);
+        }
+        let (request, _) = receive();
+        request
+            .respond(
+                Response::from_string("data: [DONE]\r\n\r\n")
+                    .with_header(Header::from_bytes("Content-Type", "text/event-stream").unwrap()),
+            )
+            .unwrap();
+        let (request, _) = receive();
+        let mut mixed: Value = serde_json::from_str(&call).unwrap();
+        mixed["choices"][0]["message"]["tool_calls"].as_array_mut().unwrap().push(json!({"id":"foreign","type":"function","function":{"name":"client","arguments":"{}"}}));
+        reply(request, &mixed.to_string());
+        (call, last, mixed.to_string())
+    });
+    let send = |body: &str| {
+        let response = ureq::post(proxy.url(route))
+            .header("Content-Type", "application/json")
+            .header("X-TokenFold-Store-Originals", "true")
+            .header("X-TokenFold-Retrieve-Store", "mine")
+            .send(body.as_bytes())
+            .unwrap();
+        let id = response.headers()["x-tokenfold-receipt-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let body = body_text(response);
+        if body == FINAL {
+            let receipt: Value = serde_json::from_str(&wait_for_receipt(
+                &receipts.join(format!("{id}.receipt.json")),
+            ))
+            .unwrap();
+            assert_eq!(receipt["retrieval_cost"]["extra_tokens"], 49);
+            assert_eq!(
+                receipt["retrieval_cost"]["net_saved_tokens"],
+                receipt["saved_tokens"].as_i64().unwrap() - 49
+            );
+        }
+        body
+    };
+    assert_eq!(send(&input), FINAL);
+    let events = wait_for_events(&proxy, 2);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].provider_usage.unwrap().prompt_tokens, Some(21));
+    assert_eq!(events[1].provider_usage.unwrap().prompt_tokens, Some(42));
+
+    let mut owned: Value = serde_json::from_str(&input).unwrap();
+    owned["tools"] = json!([tokenfold_adapters::tools::retrieve_tool(
+        tokenfold_adapters::AdapterFormat::OpenAiChat
+    )
+    .unwrap()]);
+    let owned_reply = send(&owned.to_string());
+    let foreign_reply = send(&input.replace("complete original", "distinct original"));
+    let capped = send(&input);
+    assert_eq!(send(&input), "data: [DONE]\r\n\r\n");
+    let passthrough = send(&input);
+    let (call, last, mixed) = provider.join().unwrap();
+    assert_eq!(capped, last);
+    assert_eq!(passthrough, mixed);
+    assert_eq!(owned_reply, call);
+    assert_eq!(foreign_reply, call);
+    assert_eq!(wait_for_events(&proxy, 10).len(), 10);
+    drop(proxy);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn reversible_forwarding_shares_multipart_cap_with_live_replay() {
     use serde_json::{Value, json};
     use tokenfold_core::retrieval_store::{RetrievalOutcome, RetrievalStore, hex_sha256};

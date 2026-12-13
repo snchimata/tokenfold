@@ -2197,6 +2197,31 @@ not been stored yet, the proxy counts the unpruned input and reports
 check expires). That count does not predict a later request that successfully
 publishes new originals. A count is not a reservation of storage or policy.
 
+### Proxy-side retrieval
+
+Start a dedicated proxy with `--retrieve-tool --fidelity reversible` and a private
+`--retrieval-store-path`. The flag is command-line only and off by default.
+Requests still require `X-TokenFold-Store-Originals: true`. This can incur up to
+three additional provider turns, plus configured transport retries. Each turn
+has its own measurement under the original request ID. The receipt keeps the original
+`saved_tokens` and adds `retrieval_cost`: intermediate output plus follow-up
+prompt tokens, and signed `net_saved_tokens` after subtracting that overhead.
+These are token counts, not billing amounts. Missing usage, retries or ambiguous
+cache accounting leave both cost fields null.
+
+For OpenAI Chat, Responses and Anthropic Messages, the proxy answers only
+retrieval-only calls to its own injected tool. It can return each original
+published for this request once, in the same namespace and to the same upstream.
+The limit is eight calls per turn and 8 MiB of restored content in total;
+lower restore and request limits still apply. Rate limits and the exchange
+deadline apply across turns. A local spend budget disables automatic follow-ups.
+
+Client-owned tools, mixed calls, unresolved references, signed or idempotency-key
+requests and streaming responses pass through without automatic resolution.
+Only unencoded HTTP 200 JSON responses with known length at most 1 MiB are
+inspected. The response cache is bypassed for eligible requests. After a
+follow-up the client receives provider usage without projection.
+
 ### Explicit conversation trimming
 
 Start a dedicated proxy with `--allow-trim --fidelity reversible --cache-mode token`

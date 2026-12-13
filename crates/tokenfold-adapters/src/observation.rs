@@ -1332,6 +1332,21 @@ pub fn plan_reversible_forwarding_in_session(
     session: Option<(&SessionLedger, Option<&str>)>,
     start: Instant,
 ) -> Result<tokenfold_core::sdk::ProviderPreparation, tokenfold_core::sdk::ProviderError> {
+    plan_reversible_forwarding_with_provenance(format, payload, policy, observation, session, start)
+        .map(|(prepared, _)| prepared)
+}
+
+/// The flag identifies an admitted candidate with a proxy-injected retrieval tool.
+/// It grants no access until the caller publishes its originals and forwards that candidate.
+#[doc(hidden)]
+pub fn plan_reversible_forwarding_with_provenance(
+    format: AdapterFormat,
+    payload: &[u8],
+    policy: &CompressionPolicy,
+    observation: &ObservationPolicy,
+    session: Option<(&SessionLedger, Option<&str>)>,
+    start: Instant,
+) -> Result<(tokenfold_core::sdk::ProviderPreparation, bool), tokenfold_core::sdk::ProviderError> {
     use tokenfold_core::sdk::ProviderError;
     if policy.fidelity != Some(Fidelity::Reversible)
         || (session.is_some() && !policy.is_preview())
@@ -1345,7 +1360,8 @@ pub fn plan_reversible_forwarding_in_session(
         AdapterFormat::AnthropicMessages => "anthropic_messages",
         _ => return Err(ProviderError::BadOption),
     };
-    prepare_provider_request(
+    let mut injected = false;
+    let prepared = prepare_provider_request(
         protocol,
         payload,
         policy,
@@ -1355,8 +1371,10 @@ pub fn plan_reversible_forwarding_in_session(
         ProviderPreparationKind::Forwarding(ForwardingScope {
             observation,
             session,
+            injected: &mut injected,
         }),
-    )
+    )?;
+    Ok((prepared, injected))
 }
 
 pub(crate) fn prepare_sdk_request(
@@ -1418,6 +1436,7 @@ pub(crate) fn prepare_sdk_wrapper(
 }
 
 struct ForwardingScope<'a> {
+    injected: &'a mut bool,
     observation: &'a ObservationPolicy,
     session: Option<(&'a SessionLedger, Option<&'a str>)>,
 }
@@ -1784,7 +1803,7 @@ fn prepare_provider_request(
                 min_content_tokens: 0,
             }),
         &unit_policy,
-        local_session.or_else(|| forwarding.and_then(|scope| scope.session)),
+        local_session.or_else(|| forwarding.as_ref().and_then(|scope| scope.session)),
         ObservationScope {
             start,
             receipts: &mut receipts,
@@ -1807,7 +1826,8 @@ fn prepare_provider_request(
             .map(|sdk| (sdk.originals, sdk.quality))
             .unwrap_or_default();
         let mut bytes = outcome.bytes;
-        let admitted = if inject_tool && !originals.is_empty() {
+        let appended = inject_tool && !originals.is_empty();
+        let admitted = if appended {
             append_retrieve_tool(format, &mut bytes, &expired)
                 .filter(|_| bytes.len() <= payload.len())
                 .and_then(|_| candidate_count(&estimator, policy, start, &bytes))
@@ -1816,6 +1836,9 @@ fn prepare_provider_request(
             Some(tokens)
         };
         if let Some(tokens) = admitted {
+            if let Some(scope) = forwarding {
+                *scope.injected = appended;
+            }
             prepared.originals = originals;
             prepared.quality = quality;
             prepared.candidate = Some((bytes, tokens));

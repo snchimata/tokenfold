@@ -593,7 +593,10 @@ fn native_wire(wire: &Value) -> Value {
 #[test]
 fn proxy_retrieval_tool_is_part_of_the_admitted_reversible_wire_candidate() {
     use std::time::Instant;
-    use tokenfold_adapters::{observation::plan_reversible_forwarding, tools::retrieve_tool};
+    use tokenfold_adapters::{
+        observation::{plan_reversible_forwarding, plan_reversible_forwarding_with_provenance},
+        tools::retrieve_tool,
+    };
     use tokenfold_core::{Fidelity, budget::PruningPolicy};
 
     let root =
@@ -612,6 +615,20 @@ fn proxy_retrieval_tool_is_part_of_the_admitted_reversible_wire_candidate() {
         .unwrap();
     let original = reversible_rows().to_string();
 
+    let plan = |format, input: &str| {
+        plan_reversible_forwarding_with_provenance(
+            format,
+            input.as_bytes(),
+            &policy,
+            &ObservationPolicy {
+                enabled: true,
+                min_content_tokens: 0,
+            },
+            None,
+            Instant::now(),
+        )
+        .unwrap_or_else(|_| panic!("failed to plan {format:?}"))
+    };
     for (index, fixture) in FIXTURES[..3].iter().enumerate() {
         let body = fixture.render("queue-1", "queue-1", &fixture.wire(&original));
         let prefix_catalog =
@@ -621,11 +638,8 @@ fn proxy_retrieval_tool_is_part_of_the_admitted_reversible_wire_candidate() {
         } else {
             body
         };
-        let plan = |input: &str| {
-            plan_reversible_forwarding(fixture.format, input.as_bytes(), &policy, Instant::now())
-                .unwrap_or_else(|_| panic!("failed to plan {:?}", fixture.format))
-        };
-        let prepared = plan(&body);
+        let (prepared, injected) = plan(fixture.format, &body);
+        assert!(injected);
         assert!(
             !prepared.originals.is_empty(),
             "{:?}: {:?}, {:?}",
@@ -665,7 +679,8 @@ fn proxy_retrieval_tool_is_part_of_the_admitted_reversible_wire_candidate() {
         );
         let original_wire = fixture.render("queue-1", "queue-1", &fixture.wire(&original));
         // Identical forwarded bytes and planned originals do not prove the proxy owns the tool.
-        let declared = plan(&declare(&original_wire));
+        let (declared, injected) = plan(fixture.format, &declare(&original_wire));
+        assert!(!injected);
         assert_eq!(
             declared.candidate,
             Some((bytes, tokens)),
@@ -692,7 +707,8 @@ fn proxy_retrieval_tool_is_part_of_the_admitted_reversible_wire_candidate() {
             ));
         }
         for input in inline {
-            let refused = plan(&input);
+            let (refused, injected) = plan(fixture.format, &input);
+            assert!(!injected);
             assert!(refused.originals.is_empty(), "{:?}", fixture.format);
             if let Some((bytes, _)) = refused.candidate {
                 let before: Value = serde_json::from_str(&input).unwrap();
@@ -708,9 +724,8 @@ fn proxy_retrieval_tool_is_part_of_the_admitted_reversible_wire_candidate() {
     })).collect::<Vec<_>>()})
     .to_string();
     let raw = fixture.render("queue-1", "queue-1", &fixture.wire(&marginal));
-    let staged =
-        plan_reversible_forwarding(fixture.format, raw.as_bytes(), &policy, Instant::now())
-            .unwrap_or_else(|_| panic!("failed to check retrieval tool overhead"));
+    let (staged, injected) = plan(fixture.format, &raw);
+    assert!(!injected);
     assert_eq!(staged.reason, Some("retrieve_tool_overhead"));
     assert!(staged.candidate.is_none() && staged.originals.is_empty());
     assert!(
