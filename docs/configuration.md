@@ -48,7 +48,9 @@ the settings or their directories concurrently with install or undo.
 
 The [PostToolUse hook](https://code.claude.com/docs/en/hooks#posttooluse-decision-control)
 folds only supported Bash text stdout when it can recover the original bytes
-exactly. It leaves stderr and the other result fields alone. Unsupported,
+exactly. It accepts the plain Bash result with or without the
+`noOutputExpected: false` field seen on Claude Code 2.1.178. It leaves stderr
+and other fields alone; quiet commands and unfamiliar result shapes pass through. Unsupported,
 secret-matching, or oversized events are unchanged; the hook does not log,
 store, or send their contents. This is not redaction: Claude Code or its host
 may already have observed the original output before the callback. Freshness

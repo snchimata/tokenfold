@@ -42,8 +42,13 @@ fn folded_output(input: &[u8], start: Instant) -> Option<Vec<u8>> {
         return None;
     }
     let result = event.get_mut("tool_response")?.as_object_mut()?;
-    // shortcut: support the documented plain Bash shape only until more outcomes are qualified.
-    if result.len() != 4
+    // Claude Code 2.1.178 adds this flag to plain Bash results.
+    let expected_fields = match result.get("noOutputExpected") {
+        None => 4,
+        Some(Value::Bool(false)) => 5,
+        _ => return None,
+    };
+    if result.len() != expected_fields
         || result.get("isImage")?.as_bool()?
         || result.get("interrupted")?.as_bool()?
         || contains_secret(result.get("stderr")?.as_str()?.as_bytes())

@@ -40,31 +40,36 @@ fn run_hook(input: &[u8]) -> Output {
 #[test]
 fn claude_posttool_folds_only_stdout_with_an_exact_lossless_round_trip() {
     let original = repeated_stdout();
-    let event = bash_output(&original);
-    let output = run_hook(&serde_json::to_vec(&event).unwrap());
-    assert!(
-        output.status.success(),
-        "hook exit {:?}: {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(output.stderr.is_empty());
-    let wire: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let mut replacement = wire["hookSpecificOutput"]["updatedToolOutput"].clone();
-    let folded_stdout = replacement["stdout"].as_str().unwrap();
-    assert!(folded_stdout.len() < original.len());
-    assert_eq!(
-        decode(folded_stdout.as_bytes(), DecodeFormat::Text).unwrap(),
-        original.as_bytes()
-    );
-    assert_eq!(
-        wire,
-        json!({"hookSpecificOutput": {
-            "hookEventName": "PostToolUse", "updatedToolOutput": replacement,
-        }})
-    );
-    replacement["stdout"] = json!(original);
-    assert_eq!(replacement, event["tool_response"]);
+    for flag in [None, Some(false)] {
+        let mut event = bash_output(&original);
+        if let Some(value) = flag {
+            event["tool_response"]["noOutputExpected"] = json!(value);
+        }
+        let output = run_hook(&serde_json::to_vec(&event).unwrap());
+        assert!(
+            output.status.success(),
+            "hook exit {:?}: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty());
+        let wire: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let mut replacement = wire["hookSpecificOutput"]["updatedToolOutput"].clone();
+        let folded_stdout = replacement["stdout"].as_str().unwrap();
+        assert!(folded_stdout.len() < original.len());
+        assert_eq!(
+            decode(folded_stdout.as_bytes(), DecodeFormat::Text).unwrap(),
+            original.as_bytes()
+        );
+        assert_eq!(
+            wire,
+            json!({"hookSpecificOutput": {
+                "hookEventName": "PostToolUse", "updatedToolOutput": replacement,
+            }})
+        );
+        replacement["stdout"] = json!(original);
+        assert_eq!(replacement, event["tool_response"]);
+    }
 }
 
 #[test]
@@ -98,6 +103,8 @@ fn claude_posttool_silently_preserves_unsupported_or_ambiguous_events() {
         cases.push((name, serde_json::to_vec(&event).unwrap()));
     }
     for (name, key, value) in [
+        ("quiet command", "noOutputExpected", json!(true)),
+        ("malformed output flag", "noOutputExpected", json!("false")),
         ("image", "isImage", json!(true)),
         ("interrupted", "interrupted", json!(true)),
         ("persisted output", "persistedOutputPath", json!("not-read")),
