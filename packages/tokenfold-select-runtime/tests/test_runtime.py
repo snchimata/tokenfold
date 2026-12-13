@@ -3,13 +3,19 @@ from pathlib import Path
 import tomllib
 import unittest
 from unittest.mock import patch
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from tokenfold_select_runtime import __version__
+# CI uses -I after installing the wheel; never shadow it with checkout code.
+if not sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+from tokenfold_select_runtime import __version__, worker
 from tokenfold_select_runtime.provision import dependency_commands
 from tokenfold_select_runtime.protocol import decode, validate_request
 
 class RuntimeTests(unittest.TestCase):
     def test_version_and_exact_profiles(self):
+        if sys.flags.isolated:
+            from importlib.metadata import distribution
+            installed = distribution('tokenfold-select-runtime').locate_file('tokenfold_select_runtime/worker.py')
+            self.assertEqual(Path(worker.__file__).resolve(), installed.resolve())
         manifest = Path(__file__).resolve().parents[1] / 'pyproject.toml'
         self.assertEqual(__version__, tomllib.loads(manifest.read_text(encoding='utf8'))['project']['version'])
         cpu = dependency_commands('python', 'cpu')
@@ -32,7 +38,6 @@ import io
 import json
 import tempfile
 import threading
-from tokenfold_select_runtime import worker
 from tokenfold_select_runtime.integrity import source_digest, validate_approval
 from tokenfold_select_runtime.provision import atomic_approval, provision
 
