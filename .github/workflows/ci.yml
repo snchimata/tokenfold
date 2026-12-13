@@ -110,6 +110,33 @@ jobs:
       - name: Pinned tokenizer reference
         run: cargo test -p tokenfold-core --locked --features hf-tokenizer --test model_tokenizers -j 1
 
+  windows-service-qualification:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'windows-service-qualification')
+    permissions:
+      contents: read
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - name: Require a disposable GitHub-hosted runner
+        run: |
+          if ('${{ runner.environment }}' -ne 'github-hosted') { throw 'Expected a GitHub-hosted runner' }
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: git rev-parse HEAD 'HEAD^{tree}'
+      - run: cargo build --locked --release -p tokenfold-proxy
+      - name: Qualify the disposable Task Scheduler fixture
+        env:
+          TOKENFOLD_WINDOWS_SERVICE_FIXTURE: '1'
+        run: |
+          $env:RUNNER_ENVIRONMENT = '${{ runner.environment }}'
+          powershell.exe -NoProfile -NonInteractive -File tests/spikes/windows_service_fixture.ps1 -Proxy target/release/tokenfold-proxy.exe
+
   launchd-fixture-qualification:
     name: launchd-fixture-qualification (${{ matrix.os }})
     if: >-

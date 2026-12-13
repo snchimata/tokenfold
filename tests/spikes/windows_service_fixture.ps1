@@ -1,0 +1,110 @@
+# Disposable Windows runner probe, not a persistent service installer.
+param([Parameter(Mandatory)][string]$Proxy, [switch]$ValidateOnly)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+if (!$ValidateOnly -and !($env:GITHUB_ACTIONS -eq 'true' -and
+        $env:RUNNER_ENVIRONMENT -eq 'github-hosted' -and
+        $env:TOKENFOLD_WINDOWS_SERVICE_FIXTURE -eq '1')) {
+    throw 'Lifecycle requires an explicitly enabled disposable GitHub runner'
+}
+
+$source = (Get-Item -LiteralPath $Proxy).FullName
+$name = 'TokenfoldProbe-' + [guid]::NewGuid().ToString('N')
+$dir = Join-Path ([IO.Path]::GetTempPath()) $name
+$exe = Join-Path $dir 'tokenfold-proxy.exe'
+$config = Join-Path $dir 'fixture.toml'
+$listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+try {
+    $listener.Start()
+    $port = $listener.LocalEndpoint.Port
+} finally {
+    $listener.Stop()
+}
+
+$scheduler = New-Object -ComObject Schedule.Service
+$scheduler.Connect()
+$folder = $scheduler.GetFolder('\')
+$definition = $scheduler.NewTask(0)
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$definition.Principal.UserId = $user
+$definition.Principal.LogonType = 3  # Interactive token, no password.
+$definition.Principal.RunLevel = 0
+$definition.Settings.RestartCount = 1
+$definition.Settings.RestartInterval = 'PT1M'
+$definition.Settings.ExecutionTimeLimit = 'PT3M'
+$action = $definition.Actions.Create(0)
+$action.Path = $exe
+$action.WorkingDirectory = $dir
+$action.Arguments = '--bind 127.0.0.1:{0} --config "{1}" --retrieval-backend memory --no-env-proxy --upstream http://127.0.0.1:1' -f $port, $config
+function Assert-TaskAbsent {
+    try { $null = $folder.GetTask($name) }
+    catch [IO.FileNotFoundException] { return }
+    throw 'Probe task unexpectedly registered'
+}
+
+# TASK_VALIDATE_ONLY is mutually exclusive with registration.
+$null = $folder.RegisterTaskDefinition($name, $definition, 1, $user, $null, 3)
+Assert-TaskAbsent
+if ($ValidateOnly) {
+    Write-Output 'Task Scheduler validated the action and settings without registration'
+    return
+}
+
+function Wait-Proxy([Diagnostics.Stopwatch]$Clock, [int]$Limit) {
+    while ($Clock.Elapsed.TotalSeconds -lt $Limit) {
+        Start-Sleep -Milliseconds 250
+        $request = [Net.HttpWebRequest]::Create("http://127.0.0.1:$port/health")
+        $request.Proxy = $null
+        $request.AllowAutoRedirect = $false
+        $request.Timeout = 1000
+        $request.ReadWriteTimeout = 1000
+        try { $response = $request.GetResponse() }
+        catch [Net.WebException] { continue }
+        try {
+            $health = [IO.StreamReader]::new($response.GetResponseStream()).ReadToEnd() | ConvertFrom-Json
+        } finally { $response.Dispose() }
+        $process = Get-Process -Id $health.pid
+        $socket = Get-NetTCPConnection -State Listen -LocalPort $port -LocalAddress 127.0.0.1
+        if ($health.status -ne 'ok' -or $health.service -ne 'tokenfold-proxy' -or
+                $process.Path -ne $exe -or $process.Id -ne $socket.OwningProcess -or
+                $Clock.Elapsed.TotalSeconds -ge $Limit) {
+            throw 'Listener identity or startup time failed verification'
+        }
+        return $process
+    }
+    throw 'Timed out waiting for the scheduled proxy'
+}
+
+$null = New-Item -ItemType Directory -Path $dir
+$task = $null
+$registered = $null
+try {
+    Copy-Item -LiteralPath $source -Destination $exe
+    [IO.File]::WriteAllText($config, '')
+    # TASK_CREATE only: never update an existing definition. No logon trigger.
+    $task = $folder.RegisterTaskDefinition($name, $definition, 2, $user, $null, 3)
+    $registered = $task.Xml
+    $null = $task.Run($null)
+    $first = Wait-Proxy ([Diagnostics.Stopwatch]::StartNew()) 30
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $first.Kill()
+    if (!$first.WaitForExit(5000)) { throw 'Original process did not exit' }
+    $next = Wait-Proxy $clock 90
+    $elapsed = $clock.ElapsedMilliseconds
+    if ($next.Id -eq $first.Id -or $elapsed -ge 90000) { throw 'Automatic restart failed' }
+} finally {
+    if ($null -ne $task) {
+        $current = $folder.GetTask($name)
+        if ($current.Xml -cne $registered) { throw 'Refusing cleanup of a changed definition' }
+        if ($current.State -in 2, 4) { $current.Stop(0) }
+        $folder.DeleteTask($name, 0)
+        Assert-TaskAbsent
+        if ($null -ne (Get-Process tokenfold-proxy -ErrorAction SilentlyContinue |
+                Where-Object Path -eq $exe | Where-Object { !$_.WaitForExit(5000) })) {
+            throw 'Fixture process remains after task removal'
+        }
+    }
+    Remove-Item -LiteralPath $exe, $config -Force -ErrorAction SilentlyContinue
+    [IO.Directory]::Delete($dir)
+}
+Write-Output "Scheduled proxy recovered in $elapsed ms; task and fixture removed"

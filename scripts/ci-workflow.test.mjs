@@ -154,6 +154,16 @@ test("raw proxy transport qualification runs only on a labeled same-repository P
   assert.doesNotMatch(raw, /continue-on-error:|secrets\.|contents: write|\|\| true/);
 });
 
+test("Task Scheduler evidence requires a labeled same-repository draft on hosted Windows", () => {
+  const fixture = job("windows-service-qualification");
+  assert.match(fixture, /github\.event_name == 'pull_request' &&\s+github\.event\.pull_request\.draft &&\s+github\.event\.pull_request\.head\.repo\.full_name == github\.repository &&\s+contains\(github\.event\.pull_request\.labels\.\*\.name, 'windows-service-qualification'\)/);
+  assert.match(fixture, /permissions:\n      contents: read\n    runs-on: windows-2025/);
+  assert.match(fixture, /if \('\$\{\{ runner\.environment \}\}' -ne 'github-hosted'\) \{ throw [\s\S]*persist-credentials: false/);
+  assert.match(fixture, /cargo build --locked --release -p tokenfold-proxy[\s\S]*TOKENFOLD_WINDOWS_SERVICE_FIXTURE: '1'/);
+  assert.match(fixture, /powershell\.exe -NoProfile -NonInteractive -File tests\/spikes\/windows_service_fixture\.ps1 -Proxy target\/release\/tokenfold-proxy\.exe/);
+  assert.doesNotMatch(fixture, /-Verb RunAs|continue-on-error:|secrets\.|: write|upload-artifact|ExecutionPolicy/i);
+});
+
 test("launchd evidence is confined to an opt-in, read-only same-repository Mac job", () => {
   const fixture = job("launchd-fixture-qualification");
   assert.match(fixture, /github.event_name == 'pull_request' &&\s+github.event.pull_request.head.repo.full_name == github.repository &&\s+contains\(github.event.pull_request.labels.\*\.name, 'launchd-fixture-qualification'\)/);
