@@ -314,6 +314,8 @@ fn run_mcp_in_dir(
     }
     cmd.args(["mcp", "serve"])
         .args(args)
+        .env_remove("TOKENFOLD_DATA_DIR")
+        .env_remove("TOKENFOLD_CONFIG_DIR")
         .env_remove("TOKENFOLD_CONFIG")
         .env_remove("TOKENFOLD_ANALYTICS_LEDGER_DB")
         .env_remove("TOKENFOLD_MCP_READ")

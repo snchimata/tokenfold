@@ -78,6 +78,8 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo test --workspace --locked
+      - name: Compare stdio and authenticated loopback MCP
+        run: python3 scripts/test_mcp_transports.py target/debug/tokenfold target/debug/tokenfold-proxy
       - name: Check Grafana selectors against the local proxy
         run: python3 scripts/test_observability_recipes.py target/debug/tokenfold-proxy
 

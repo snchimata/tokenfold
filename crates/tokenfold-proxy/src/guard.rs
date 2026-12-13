@@ -43,6 +43,35 @@ impl Admission {
         self.token.is_some() || self.allow_unauthenticated
     }
 
+    pub fn permits_mcp_listener(&self, bind: SocketAddr) -> bool {
+        self.token.is_some() && tcp_loopback(Some(bind))
+    }
+
+    pub fn check_mcp(
+        &self,
+        headers: &[Header],
+        peer: Option<SocketAddr>,
+    ) -> Result<(), (u16, &'static str)> {
+        if !tcp_loopback(peer)
+            || !single_header(headers, "Host")
+                .ok()
+                .flatten()
+                .and_then(authority)
+                .is_some_and(|host| loopback_host(host.host()))
+        {
+            return Err((403, "MCP requires loopback TCP and a local Host"));
+        }
+        if !self.token.as_ref().is_some_and(|token| {
+            single_header(headers, TOKEN_HEADER)
+                .ok()
+                .flatten()
+                .is_some_and(|value| token.matches(value.as_bytes()))
+        }) {
+            return Err((401, "proxy token required"));
+        }
+        Ok(())
+    }
+
     pub fn authenticate_remote(&self) -> bool {
         self.token.is_some()
     }
@@ -448,6 +477,31 @@ mod tests {
             );
             assert_eq!(guard.check(&headers, None, true, path).unwrap_err().0, 403);
         }
+    }
+
+    #[test]
+    fn mcp_requires_loopback_bind_peer_host_and_a_configured_token() {
+        let mut guard = Admission {
+            allowed_hosts: vec![],
+            token: None,
+            codex_key: None,
+            allow_unauthenticated: true,
+        };
+        let local = "127.0.0.1:0".parse().unwrap();
+        let remote = "192.0.2.1:1234".parse().unwrap();
+        assert!(!guard.permits_mcp_listener(local));
+        guard.token = Some(ProxyToken::new(b"local-only").unwrap());
+        assert!(guard.permits_mcp_listener(local));
+        assert!(!guard.permits_mcp_listener(remote));
+        let mut headers = vec![
+            Header::from_bytes("Host", "localhost").unwrap(),
+            Header::from_bytes(TOKEN_HEADER, "local-only").unwrap(),
+        ];
+        assert!(guard.check_mcp(&headers, Some(local)).is_ok());
+        assert!(guard.check_mcp(&headers, None).is_err());
+        assert!(guard.check_mcp(&headers, Some(remote)).is_err());
+        headers[0] = Header::from_bytes("Host", "example.org").unwrap();
+        assert!(guard.check_mcp(&headers, Some(local)).is_err());
     }
 
     #[test]

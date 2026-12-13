@@ -8,7 +8,11 @@ repository.workspace = true
 description = "Explicit, model-free provider observation adapters for Tokenfold."
 readme = "README.md"
 
+[features]
+mcp = ["dep:tokenfold-rag"]
+
 [dependencies]
+tokenfold-rag = { version = "0.6.2", path = "../tokenfold-rag", optional = true }
 tokenfold-core = { version = "0.6.2", path = "../tokenfold-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order", "raw_value"] }

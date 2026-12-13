@@ -2180,6 +2180,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokenfold-core",
+ "tokenfold-rag",
 ]
 
 [[package]]
@@ -2208,7 +2209,6 @@ dependencies = [
  "tokenfold-core",
  "tokenfold-learn",
  "tokenfold-output",
- "tokenfold-rag",
  "toml",
  "ureq",
  "windows-sys 0.61.2",

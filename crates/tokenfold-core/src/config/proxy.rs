@@ -33,6 +33,9 @@ pub struct ProxyArgs {
     /// Probe the local proxy's /health and exit 0 when healthy or 1 otherwise.
     #[arg(long, conflicts_with = "launch_stdio")]
     pub healthcheck: bool,
+    /// Serve authenticated Streamable HTTP MCP on loopback TCP at /mcp (explicit flag only).
+    #[arg(long, conflicts_with_all = ["uds", "healthcheck", "launch_stdio"])]
+    pub mcp_http: bool,
     /// Explicit data representation for the compression route and opted-in observations.
     #[arg(long, default_value = "json")]
     pub representation: Representation,
@@ -503,7 +506,7 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
             .long("claude-service")
             .hide(true)
             .action(ArgAction::SetTrue)
-            .conflicts_with_all(["launch_stdio", "healthcheck"]),
+            .conflicts_with_all(["launch_stdio", "healthcheck", "mcp_http"]),
     );
     let flags = schema
         .clone()
@@ -545,6 +548,7 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
                 | "launch_stdio"
                 | "claude_service"
                 | "healthcheck"
+                | "mcp_http"
                 | "uds"
         ) {
             continue;

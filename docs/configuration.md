@@ -57,6 +57,36 @@ Input is capped at 256 KiB, with a 250 ms
 cooperative budget for optional work. That budget cannot interrupt blocked
 stdin or stdout; the host's `timeout` limits the hook invocation.
 
+## MCP over loopback HTTP
+
+The proxy can serve the same MCP tools as stdio, except for workspace file
+reads. The endpoint is off by default. Supply `--mcp-http` explicitly on the
+command line and use a dedicated private token file (one line, 1–1024 visible
+ASCII characters without spaces), or set `TOKENFOLD_PROXY_TOKEN`.
+
+```sh
+tokenfold-proxy --bind 127.0.0.1:8787 --upstream https://api.openai.com \
+  --mcp-http --token-file /path/to/private-token
+```
+
+Point a [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
+client at `http://127.0.0.1:8787/mcp`. Send `X-TokenFold-Proxy-Token` on every
+request, even locally. Use `Content-Type: application/json` and
+`Accept: application/json, text/event-stream`. A supplied Origin must match
+the local Host. The endpoint accepts one JSON-RPC message per POST, returns
+JSON for requests and an empty 202 for notifications. There is no session
+ID or server-initiated GET stream. After initialization send the negotiated
+`MCP-Protocol-Version` (2025-11-25, 2025-06-18 or 2025-03-26).
+
+Only enable this for trusted local clients. The token grants access to the
+proxy's retrieval store, authorized namespaces, host-enabled evidence search
+and analytics. HTTP calls share the proxy's retention settings and retrieval
+counters. They do not launch the CLI, contact the provider, or enable
+`tokenfold_read`, even when stdio workspace access is enabled. The listener
+must use loopback TCP; Unix sockets, launcher reuse and remote binds are
+not supported for this endpoint. Ordinary local proxy routes keep their
+own authentication rules.
+
 ## MCP stdio clients
 
 Tokenfold serves newline-delimited MCP JSON-RPC on stdio:
@@ -1391,7 +1421,7 @@ never searches other entries or returns snippets.
 `GET /v1/retrieve/stats` and unfiltered `GET /stats` report the proxy's
 in-memory `retrieval.hits`, `retrieval.misses` and `retrieval.expired`.
 Unfiltered MCP `tokenfold_stats` reports the same counters for that stdio
-session. Each explicit lookup counts once after query filtering. Invalid
+session; HTTP MCP shares the proxy counters. Each explicit lookup counts once after query filtering. Invalid
 requests, namespace denials, byte-limit refusals and corpus discovery are
 not counted. No query text, hashes or original content are stored by these
 counters. They start at zero on restart and are not included in scoped or

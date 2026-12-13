@@ -734,7 +734,7 @@ test("registry publishing verifies the exact proxy installation and smokes the n
   assert.doesNotMatch(publish, /^\s+default: 0\.6\.2/m);
   assert.match(publish, /cargo package .* -p tokenfold-proxy --locked/);
   assert.match(publish, /cargo publish -p "\$1" --dry-run --locked/);
-  assert.match(publish, /publish tokenfold-core\s+publish tokenfold-adapters[\s\S]*?publish tokenfold-proxy/);
+  assert.match(publish, /publish tokenfold-core\s+publish tokenfold-rag\s+publish tokenfold-adapters[\s\S]*?publish tokenfold-proxy/);
   const crates = publish.slice(publish.indexOf("\n  publish-crates:"), publish.indexOf("\n  python-wheels:"));
   assert.match(crates, /if: \$\{\{ !inputs\.qualification_only \}\}/);
   assert.match(crates, /publish tokenfold-proxy\s+- name: Smoke the proxy from crates\.io\s+timeout-minutes: 15\s+working-directory: \$\{\{ runner\.temp \}\}/);

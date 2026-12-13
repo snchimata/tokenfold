@@ -27,6 +27,8 @@ pub mod checks;
 pub mod dedup;
 pub mod fit_request;
 pub mod manifest;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 pub mod observation;
 mod recompression_cache;
 #[doc(hidden)]

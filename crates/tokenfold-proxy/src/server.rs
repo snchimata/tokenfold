@@ -117,7 +117,10 @@ fn recover_compression<T>(_config: &ProxyConfig, work: impl FnOnce() -> T) -> Op
     })
 }
 
+mod mcp_http;
+
 pub struct ProxyConfig {
+    pub mcp_http: bool,
     pub started_at: Instant,
     pub service_profile: Option<&'static str>,
     pub ledger_client: Option<&'static str>,
@@ -364,6 +367,16 @@ pub(crate) fn admit(
         .check(&headers, peer, unix_listener, path)
         .map_err(|(status, message)| error_response(status, message).1)?;
 
+    if path == "/mcp" {
+        if !config.mcp_http {
+            return Err(error_response(404, "unknown control route").1);
+        }
+        config
+            .admission
+            .check_mcp(&headers, peer)
+            .map_err(|(status, msg)| error_response(status, msg).1)?;
+        mcp_http::check(&method, &headers, target.query().is_some())?;
+    }
     if path == "/stats/reset" && method == Method::Post {
         if !config.analytics.enabled {
             return Err(error_response(403, "stats reset requires local analytics").1);
@@ -415,7 +428,7 @@ pub(crate) fn admit(
         || (method == Method::Post
             && matches!(
                 path,
-                "/v1/compress" | "/v1/retrieve" | "/v1/usage" | "/stats/reset"
+                "/v1/compress" | "/v1/retrieve" | "/v1/usage" | "/stats/reset" | "/mcp"
             ));
     Ok(Admitted {
         project_hash,
@@ -510,6 +523,7 @@ fn handle(config: &ProxyConfig, admitted: Admitted, body: Vec<u8>, reply: Reply)
                 &mut accounting,
                 guard::tcp_loopback(peer),
             ),
+            (Method::Post, "/mcp") if config.mcp_http => mcp_http::respond(config, &body),
             (Method::Post, "/v1/usage") => handle_usage(config, &body),
             (Method::Post, "/v1/retrieve") => handle_retrieve_post(config, &headers, &body),
             (Method::Get, "/v1/retrieve/stats") => handle_retrieve_stats(config),
@@ -3245,7 +3259,7 @@ fn retrieval_namespace_header(headers: &[Header]) -> String {
 
 /// Precedence when more than one of `marker`/`hash`/`report_ref` is given: `marker` (it carries
 /// its own namespace), then `hash`, then `report_ref` — same precedence as the MCP
-/// `tokenfold_retrieve` tool (see `tokenfold-cli::mcp::run_retrieve`).
+/// `tokenfold_retrieve` tool (see `tokenfold_adapters::mcp::run_retrieve`).
 fn resolve_retrieve_reference(
     value: &Value,
     default_namespace: &str,
@@ -4020,6 +4034,7 @@ mod response_tests {
                 stream: None,
             };
             let config = ProxyConfig {
+                mcp_http: false,
                 started_at: Instant::now(),
                 service_profile: None,
                 ledger_client: None,

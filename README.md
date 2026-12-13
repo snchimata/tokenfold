@@ -155,6 +155,8 @@ Coding agents can exhaust context limits on large shell outputs. Tokenfold runs 
 stdio MCP server exposing `tokenfold_compress`, `tokenfold_inspect`,
 `tokenfold_detect`, `tokenfold_retrieve`, and `tokenfold_stats`, with pre-configured filters for Git
 status, diffs, build output, and test logs before they consume agent context.
+For clients that support custom headers, the proxy also offers
+[opt-in Streamable HTTP on loopback](docs/configuration.md#mcp-over-loopback-http).
 `tokenfold init` currently supports Claude Code; Codex uses manual MCP
 registration:
 

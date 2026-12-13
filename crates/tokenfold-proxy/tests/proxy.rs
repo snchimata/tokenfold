@@ -1666,6 +1666,194 @@ fn proxy_enforces_host_and_browser_origin_on_control_routes() {
 }
 
 #[test]
+fn mcp_http_requires_opt_in_local_auth_and_single_json_rpc_messages() {
+    const PING: &str = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    const TOKEN: &str = "private-mcp-proxy-token";
+    const AUTH: &str = "X-TokenFold-Proxy-Token";
+    const BOTH: &str = "application/json, text/event-stream";
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", upstream.server_addr());
+    let env = [("TOKENFOLD_PROXY_TOKEN", TOKEN)];
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    let post = |proxy: &ProxyProcess, token: Option<&str>, accept: &str, media: &str| {
+        let mut request = client
+            .post(proxy.url("/mcp"))
+            .header("Content-Type", media)
+            .header("Accept", accept);
+        if let Some(value) = token {
+            request = request.header(AUTH, value);
+        }
+        request
+    };
+    let json = "application/json";
+    let disabled = ProxyProcess::start_with_env(&base, &[], &env);
+    assert_eq!(
+        post(&disabled, Some(TOKEN), BOTH, json)
+            .send(PING)
+            .unwrap()
+            .status(),
+        404
+    );
+    drop(disabled);
+    let proxy = ProxyProcess::start_with_env(&base, &["--mcp-http"], &env);
+    let request = || post(&proxy, Some(TOKEN), BOTH, json);
+    for token in [None, Some("not-authorized")] {
+        assert_eq!(
+            post(&proxy, token, BOTH, json).send(PING).unwrap().status(),
+            401
+        );
+    }
+    for (header, value, status) in [
+        ("Host", "unlisted.invalid", 421),
+        ("Origin", "http://unlisted.invalid", 403),
+        ("Sec-Fetch-Site", "cross-site", 403),
+        ("MCP-Protocol-Version", "invalid", 400),
+    ] {
+        assert_eq!(
+            request().header(header, value).send(PING).unwrap().status(),
+            status,
+            "{header}"
+        );
+    }
+    for (accept, media, status) in [
+        (json, json, 406),
+        ("text/event-stream", json, 406),
+        ("application/json, text/event-stream;q=0", json, 406),
+        (BOTH, "text/plain", 415),
+    ] {
+        assert_eq!(
+            post(&proxy, Some(TOKEN), accept, media)
+                .send(PING)
+                .unwrap()
+                .status(),
+            status
+        );
+    }
+    for body in [
+        "{",
+        "[]",
+        r#"{"jsonrpc":"2.0","id":1,"method":"ping","method":"tools/list"}"#,
+    ] {
+        assert_eq!(request().send(body).unwrap().status(), 400);
+    }
+    let get = client
+        .get(proxy.url("/mcp"))
+        .header(AUTH, TOKEN)
+        .header("Accept", "text/event-stream")
+        .call()
+        .unwrap();
+    assert_eq!(get.status(), 405);
+    let notification = request()
+        .send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        .unwrap();
+    assert_eq!(notification.status(), 202);
+    assert!(body_text(notification).is_empty());
+    let reply = request()
+        .header("Origin", proxy.url(""))
+        .header("MCP-Protocol-Version", "2025-11-25")
+        .send(PING)
+        .unwrap();
+    assert_eq!(reply.status(), 200);
+    assert!(!reply.headers().contains_key("mcp-session-id"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body_text(reply)).unwrap(),
+        serde_json::json!({"jsonrpc":"2.0","id":1,"result":{}})
+    );
+    assert!(upstream.try_recv().unwrap().is_none());
+    assert!(!proxy.stderr_snapshot().contains(TOKEN));
+}
+
+#[test]
+fn mcp_http_shares_proxy_memory_without_exposing_stdio_workspace_reads() {
+    use serde_json::{Value, json};
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let root = unique_temp_path("mcp_read");
+    std::fs::create_dir(&root).unwrap();
+    let original = r#"{"rows":[1,2,3],"note":"private-mcp-memory-fixture"}"#;
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    std::fs::write(root.join("private.txt"), original).unwrap();
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{}", upstream.server_addr()),
+        &["--mcp-http", "--retrieval-backend", "memory"],
+        &[
+            ("TOKENFOLD_PROXY_TOKEN", "unit-test-token"),
+            ("TOKENFOLD_MCP_READ", "1"),
+            ("TOKENFOLD_MCP_READ_ROOTS", root.to_str().unwrap()),
+            ("TOKENFOLD_RETRIEVAL_AUTHORIZED_NAMESPACES", "default"),
+        ],
+    );
+    let rpc = |method: &str, params: Value| {
+        let body = json!({"jsonrpc":"2.0","id":"call","method":method,"params":params});
+        let reply = client
+            .post(proxy.url("/mcp"))
+            .header("X-TokenFold-Proxy-Token", "unit-test-token")
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .send(body.to_string().as_bytes())
+            .unwrap();
+        assert_eq!(reply.status(), 200);
+        let value: Value = serde_json::from_str(&body_text(reply)).unwrap();
+        assert_eq!(value["id"], "call");
+        value
+    };
+    let list = rpc("tools/list", json!({}));
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert!(
+        tools
+            .iter()
+            .any(|tool| tool["name"] == "tokenfold_retrieve")
+    );
+    assert!(!tools.iter().any(|tool| tool["name"] == "tokenfold_read"));
+    let read = rpc(
+        "tools/call",
+        json!({"name":"tokenfold_read","arguments":{"path":"private.txt"}}),
+    );
+    assert_eq!(read["error"]["code"], -32602);
+    assert!(!read.to_string().contains(original));
+    let stored = client
+        .post(proxy.url("/v1/compress"))
+        .header("Content-Type", "application/json")
+        .header("X-TokenFold-Store-Originals", "true")
+        .send(json!({"content":original}).to_string().as_bytes())
+        .unwrap();
+    assert_eq!(stored.status(), 200);
+    let hash = tokenfold_core::retrieval_store::hex_sha256(original.as_bytes());
+    let restore = |namespace: &str| {
+        rpc(
+            "tools/call",
+            json!({"name":"tokenfold_retrieve","arguments":{"hash":hash,"namespace":namespace}}),
+        )
+    };
+    let denied = restore("other");
+    assert_eq!(
+        denied["result"]["structuredContent"]["status"],
+        "unauthorized"
+    );
+    assert!(!denied.to_string().contains(original));
+    assert_eq!(
+        restore("default")["result"]["structuredContent"]["content"],
+        original
+    );
+    assert!(upstream.try_recv().unwrap().is_none());
+    assert!(
+        !proxy
+            .stderr_snapshot()
+            .contains("private-mcp-memory-fixture")
+    );
+    std::fs::remove_file(root.join("private.txt")).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
 fn dashboard_and_config_are_private_read_only_and_self_contained() {
     let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let proxy = ProxyProcess::start_with_env(

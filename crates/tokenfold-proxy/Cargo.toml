@@ -18,7 +18,7 @@ bytes = "1"
 httpdate = "1"
 getrandom = "0.3"
 tokenfold-core = { path = "../tokenfold-core", version = "0.6.2", features = ["proxy-config"] }
-tokenfold-adapters = { path = "../tokenfold-adapters", version = "0.6.2" }
+tokenfold-adapters = { path = "../tokenfold-adapters", version = "0.6.2", features = ["mcp"] }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = { workspace = true }

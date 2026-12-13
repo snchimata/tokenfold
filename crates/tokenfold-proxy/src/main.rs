@@ -250,6 +250,12 @@ fn main() {
         eprintln!("error: {message}");
         std::process::exit(5);
     });
+    if cli.mcp_http && !admission.permits_mcp_listener(bind_addr) {
+        eprintln!(
+            "error: --mcp-http requires a loopback TCP bind and --token-file or TOKENFOLD_PROXY_TOKEN"
+        );
+        std::process::exit(5);
+    }
     if codex_api_key_only {
         if !cli.stateless {
             eprintln!("error: Codex launcher-owned proxy must be stateless");
@@ -361,6 +367,7 @@ fn main() {
     identity.uncompressed_client_usage = cli.client_usage == "uncompressed";
     identity.codex_api_key_only = codex_api_key_only;
     identity.reusable = identity.registered
+        && !cli.mcp_http
         && !cli.launch_stdio
         && !remote_bind
         && single_upstream
@@ -443,6 +450,7 @@ fn main() {
         retry_max_attempts: cli.retry_max_attempts,
         routes,
         admission,
+        mcp_http: cli.mcp_http,
         max_body_bytes: cli.max_body_bytes,
         max_compress_bytes: cli.max_compress_bytes,
         compress: !cli.no_compress,

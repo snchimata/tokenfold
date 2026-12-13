@@ -104,8 +104,8 @@ jobs:
             return 1
           }
           publish tokenfold-core
-          publish tokenfold-adapters
           publish tokenfold-rag
+          publish tokenfold-adapters
           publish tokenfold-output
           publish tokenfold-learn
           publish tokenfold-cli
