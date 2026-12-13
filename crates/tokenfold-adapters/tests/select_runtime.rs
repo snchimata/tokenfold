@@ -475,9 +475,11 @@ fn full_queue_waiter_cancel_and_expiry_do_not_touch_active_child() {
 }
 #[test]
 fn close_wakes_active_waiters_and_preserves_caller_scratch() {
-    let f = Fixture::new("normal", 3000);
+    let f = Fixture::new("normal", 15000);
     let d = f.dispatcher(32);
     std::fs::write(f.root.join("caller-owned"), "keep").unwrap();
+    // Cold interpreter startup is not part of the active-close deadline.
+    d.warmup().unwrap().wait().outcome.unwrap();
     let active = submit(&d, "hold");
     f.wait_file("active");
     let waiter = submit(&d, "waiter");
@@ -494,8 +496,10 @@ fn close_wakes_active_waiters_and_preserves_caller_scratch() {
 }
 #[test]
 fn close_signal_wins_over_subsequent_session_cancellation_for_queued_work() {
-    let f = Fixture::new("normal", 3000);
+    let f = Fixture::new("normal", 15000);
     let d = f.dispatcher(2);
+    // Cold interpreter startup is not part of the active-close deadline.
+    d.warmup().unwrap().wait().outcome.unwrap();
     let active = submit(&d, "hold");
     f.wait_file("active");
     let cancellation = CancellationToken::default();
