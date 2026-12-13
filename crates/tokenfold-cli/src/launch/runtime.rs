@@ -143,6 +143,18 @@ pub(super) fn local_command(name: &str) -> Result<Command, TokenFoldError> {
     let path = crate::find_on_path(&exe);
     // Do not pass untrusted prompt arguments through an npm batch wrapper.
     #[cfg(windows)]
+    if name == "claude"
+        && path.is_none()
+        && let Some(shim) = crate::find_on_path("claude.cmd")
+    {
+        let native = shim
+            .with_file_name("node_modules")
+            .join("@anthropic-ai/claude-code/bin/claude.exe");
+        if native.is_file() {
+            return Ok(local_hop(Command::new(native)));
+        }
+    }
+    #[cfg(windows)]
     if name == "gemini"
         && path.is_none()
         && let Some(shim) = crate::find_on_path("gemini.cmd")

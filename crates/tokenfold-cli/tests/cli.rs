@@ -1481,6 +1481,36 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
         run_quiet(version, port, stateless, config, false, false)
     };
 
+    #[cfg(windows)]
+    {
+        let npm = root.join("npm prefix");
+        let bin = npm.join("node_modules/@anthropic-ai/claude-code/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(npm.join("claude.cmd"), "@exit /b 99").unwrap();
+        std::fs::copy(&proxy, npm.join("tokenfold-proxy.exe")).unwrap();
+        let mut command = prepare(
+            env!("CARGO_PKG_VERSION"),
+            0,
+            true,
+            None,
+            false,
+            false,
+            &["claude"],
+        );
+        command.env("PATH", &npm);
+        let missing = command.output().unwrap();
+        assert!(
+            String::from_utf8_lossy(&missing.stderr)
+                .contains("native Claude Code executable not found")
+        );
+        std::fs::copy(&agent, bin.join("claude.exe")).unwrap();
+        let launched = command.output().unwrap();
+        assert_eq!(launched.status.code(), Some(47), "{launched:?}");
+        assert_eq!(std::fs::read(&ended).unwrap(), b"closed");
+        std::fs::remove_dir_all(npm).unwrap();
+        std::fs::remove_file(&ended).unwrap();
+    }
+
     let mismatch = run("wrong-version", 0, true, None);
     assert_eq!(mismatch.status.code(), Some(6), "{mismatch:?}");
     assert!(mismatch.stdout.is_empty());

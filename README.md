@@ -396,6 +396,9 @@ key there. The launcher is not a network sandbox.
 
 Claude live launch requires the native `claude` executable on `PATH` and
 `tokenfold-proxy` beside `tokenfold` or on `PATH` when starting a new proxy.
+On Windows, if no `claude.exe` is on `PATH`, Tokenfold also looks beside
+`claude.cmd` for `node_modules/@anthropic-ai/claude-code/bin/claude.exe`.
+It runs the native executable directly, never the batch wrapper.
 By default, the launcher routes Claude through the child environment and leaves
 Claude settings alone. It closes its own proxy when the agent exits. It can
 instead reuse an independently running proxy when its locked
