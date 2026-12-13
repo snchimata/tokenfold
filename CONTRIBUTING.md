@@ -283,6 +283,13 @@ fail, without canceling the other runners. Check both outcomes on the tested
 commit. This does not qualify draining a rejected request with an unread body,
 and normal CI's framed-client tests do not substitute for the raw probes.
 
+The same label also starts an independent Windows release job. It builds the
+integration harness first, then the default CLI/proxy distribution pair, and
+runs the harness directly so Cargo cannot replace the optimized proxy with a
+test-feature build. Check the checkout tree, binary hashes and all four
+first-attempt results (both raw probes, queue refusal and configured limit).
+A missing test fails the job. This is not an installed-package check.
+
 ### Opt-in Core latency diagnostics
 
 On a pull request from a branch in this repository, add the

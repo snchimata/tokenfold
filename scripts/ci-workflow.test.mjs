@@ -141,6 +141,23 @@ test("raw proxy qualification exercises both existing ignored tests even if ordi
   assert.ok(raw.indexOf(command(names[0])) < raw.indexOf(command(names[1])));
 });
 
+test("Windows distribution transport checks the shipping binary and rejects empty selections", () => {
+  const release = job("windows-release-transport");
+  const gate = text => text.match(/    if: >-\n(?:      .+\n)+/)[0];
+  assert.ok(gate(release).includes("github.event_name"));
+  assert.equal(gate(release), gate(job("raw-transport-qualification")));
+  assert.match(release, /runs-on: windows-latest/);
+  assert.match(release, /contents: read/);
+  assert.doesNotMatch(release, /continue-on-error:|contents: write|secrets\./);
+  assert.match(release, /--no-run[\s\S]+cargo build --release --locked --target \$target -p tokenfold-cli -p tokenfold-proxy[\s\S]+& \$harness \$test --include-ignored --exact/);
+  assert.match(release, /1 passed; 0 failed;/);
+  assert.match(release, /if \(\$failed\.Count\) \{ throw/);
+  const selectors = [...release.matchAll(/^ + '([a-z_]+)'$/gm)];
+  assert.equal(selectors.length, 4);
+  const source = readFileSync(new URL("../crates/tokenfold-proxy/tests/proxy.rs", import.meta.url), "utf8");
+  for (const [, name] of selectors) assert.ok(source.includes("fn " + name + "() {"), name);
+});
+
 test("only superseded PR CI runs share a cancellation group", () => {
   // PR numbers and push-run IDs must stay disjoint even if their numeric values match.
   const group = (event, pr, run) => workflow.match(/^  group: (.+)$/m)[1]

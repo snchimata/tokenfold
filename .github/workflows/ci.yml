@@ -122,6 +122,54 @@ jobs:
         if: ${{ !cancelled() && (steps.ordinary_close.outcome == 'success' || steps.ordinary_close.outcome == 'failure') }}
         run: cargo test --locked -j 1 -p tokenfold-proxy --test proxy retrieval_refusal_delivers_the_full_body_after_client_half_close -- --ignored --exact --nocapture --test-threads=1
 
+  windows-release-transport:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'raw-transport-qualification')
+    runs-on: windows-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Exercise the optimized distribution proxy, not the test-feature binary
+        shell: pwsh
+        run: |
+          git rev-parse HEAD 'HEAD^{tree}'
+          $target = 'x86_64-pc-windows-msvc'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'transport-release'
+          $messages = cargo test --release --locked --target $target -p tokenfold-proxy --test proxy --no-run --message-format=json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $tests = @($messages | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
+            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'proxy' -and 'test' -in $_.target.kind -and $_.executable
+          })
+          if ($tests.Count -ne 1) { throw 'Expected one proxy integration harness' }
+          $harness = $tests[0].executable
+          # Cargo embeds the top-level executable path. Build the shipping pair LAST.
+          cargo build --release --locked --target $target -p tokenfold-cli -p tokenfold-proxy
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $proxy = Join-Path $env:CARGO_TARGET_DIR "$target/release/tokenfold-proxy.exe"
+          $digest = (Get-FileHash $proxy).Hash
+          Write-Host "Proxy SHA256 $digest; harness SHA256 $((Get-FileHash $harness).Hash)"
+          $failed = @()
+          foreach ($test in @(
+            'retrieval_errors_deliver_full_bodies_on_raw_connection_close'
+            'retrieval_refusal_delivers_the_full_body_after_client_half_close'
+            'a_full_worker_queue_refuses_a_normal_expect_request_before_continue'
+            'proxy_config_table_env_and_flags_apply_in_precedence_order'
+          )) {
+            if ((Get-FileHash $proxy).Hash -ne $digest) { throw 'Proxy changed' }
+            $result = & $harness $test --include-ignored --exact --nocapture --test-threads=1
+            $code = $LASTEXITCODE
+            $result | Write-Host
+            if ($code -ne 0 -or !($result -match '^test result: ok\. 1 passed; 0 failed;')) { $failed += $test }
+          }
+          if ($failed.Count) { throw "Failed or missing: $failed" }
+
   core-latency-diagnostics:
     name: core-latency-diagnostics (advisory)
     if: >-
