@@ -12,8 +12,6 @@ import subprocess
 import time
 from pathlib import Path
 
-TOON_VERSION = "4.1.1"
-
 try:  # Optional, as in the other evaluation harnesses.
     import tiktoken
 
@@ -125,6 +123,8 @@ def main(argv=None) -> int:
 
     research_dir = Path(__file__).resolve().parent
     repository_root = research_dir.parents[1]
+    package = json.loads((research_dir / "package.json").read_text(encoding="utf-8"))
+    toon_version = package["dependencies"]["@toon-format/cli"]
     local_toon = (
         research_dir
         / "node_modules"
@@ -137,8 +137,15 @@ def main(argv=None) -> int:
         npx = shutil.which("npx")
         if not npx:
             parser.error("run npm ci in eval/research or install npx")
-        toon = [npx, "--yes", f"@toon-format/cli@{TOON_VERSION}"]
+        toon = [npx, "--yes", f"@toon-format/cli@{toon_version}"]
         toon_runner = "npx fallback"
+
+    actual, _ = run(toon + ["--version"], "")
+    if actual.strip() != toon_version:
+        parser.error(
+            f"expected TOON CLI {toon_version}, got {actual.strip()!r}; "
+            "run npm ci --prefix eval/research"
+        )
 
     executable = "tokenfold.exe" if os.name == "nt" else "tokenfold"
     local = next(
@@ -263,7 +270,7 @@ def main(argv=None) -> int:
     )
     report = {
         "tokenizer": TOKENIZER,
-        "toon_cli_version": TOON_VERSION,
+        "toon_cli_version": toon_version,
         "toon_runner": toon_runner,
         "source_commit": args.tokenfold_revision,
         "runs_per_input": args.runs,

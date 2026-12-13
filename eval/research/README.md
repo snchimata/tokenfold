@@ -13,15 +13,17 @@ Nothing here is on a served compression path.
   Run it from the repository root:
 
   ```sh
+  cargo build --release --locked -p tokenfold-cli
   npm ci --prefix eval/research
   uv run --with tiktoken python eval/research/toon_benchmark.py --require-exact \
     --manifest eval/research/toon_corpus/manifest.json \
-    --tokenfold-revision c1c2c8fc4cb7284a96a1fb52086bc9bc01541989 \
-    --output eval/research/toon_results.json
+    --tokenfold-revision "$(git rev-parse HEAD)" \
+    --output target/toon_results.json
   ```
 
-  The harness uses the local `@toon-format/cli@4.1.1` research dependency, falling back to `npx`
-  when it is absent. It does not add TOON to a served path or require a model.
+  Use Node 24 or newer. The harness verifies the local TOON CLI against the exact pin in
+  `package.json` (currently 4.4.0), falling back to `npx` only when the binary is absent.
+  The historical README report used 4.1.1. Keep new runs separate from that evidence.
 - `provider_benchmark.py` compares Tokenfold with Headroom's default local generic-JSON API on
   the same six versioned inputs, counts both outputs with `o200k_base`, and verifies recovered
   values. Headroom remains an isolated research dependency:
@@ -33,8 +35,8 @@ Nothing here is on a served compression path.
     python eval/research/provider_benchmark.py \
     --manifest eval/research/provider_corpus/manifest.json \
     --headroom-revision 4c9c29c421224920dee682a0cb0c688c1c71e64e \
-    --tokenfold-revision c1c2c8fc4cb7284a96a1fb52086bc9bc01541989 \
-    --output eval/research/provider_results.json
+    --tokenfold-revision "$(git rev-parse HEAD)" \
+    --output target/provider_results.json
   ```
 
   The checked-in report is the evidence used by the README comparison. This is a local API
