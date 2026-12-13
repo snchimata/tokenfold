@@ -136,6 +136,7 @@ def qualify(cli, claude, hold, mcp=False, service_profile=False, project_setting
             ThreadingHTTPServer(("127.0.0.1", 443 if service_profile else 0), Fixture) as server:
         if service_profile:
             tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.minimum_version = ssl.TLSVersion.TLSv1_2
             tls.load_cert_chain("/tmp/fixture/localhost.crt", "/tmp/fixture/localhost.key")
             server.socket = tls.wrap_socket(server.socket, server_side=True)
         root = Path(temporary)

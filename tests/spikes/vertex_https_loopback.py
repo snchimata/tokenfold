@@ -93,6 +93,7 @@ def receive(listener, work, results):
     """Only the fixed fictional CONNECT authority is accepted; there is no dial or relay."""
     try:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(work / "fixture.pem", work / "fixture.key")
         sni_seen = []
 

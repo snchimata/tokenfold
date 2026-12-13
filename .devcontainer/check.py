@@ -25,7 +25,8 @@ config = json.loads((here / "devcontainer.json").read_bytes())
 ci = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
 rust = tomllib.loads((root / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
 node = re.search(r"node: \[(\d+),", ci)[1]
-python = re.search(r"python-version: '(\d+\.\d+)'", ci)[1]
+project = tomllib.loads((root / "crates/tokenfold-py/pyproject.toml").read_text(encoding="utf-8"))["project"]
+python = re.fullmatch(r">=(\d+\.\d+)", project["requires-python"])[1]
 maturin = re.search(r"maturin==([\d.]+)", (root / "scripts/build-musl-sdk.sh").read_text())[1]
 
 require(config["containerUser"] == config["remoteUser"] == "developer", "expected developer user")
