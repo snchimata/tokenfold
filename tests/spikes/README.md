@@ -123,3 +123,23 @@ synthetic route credential appears inside TLS only; request and response
 bytes must match. No real Vertex region, external DNS, system trust changes,
 or provider calls are involved. This qualifies positive HTTP/TLS transport,
 not live IAM, streaming, rewrites, or route refusal.
+
+## macOS launchd identity fixture
+
+Run `python3 -B tests/spikes/test_launchd_fixture.py -v` for synthetic
+checks. These never require a service manager. Native capture is limited to
+the `launchd-fixture-qualification` CI job on same-repository pull requests
+with that label at event time. It requires a disposable GitHub-hosted Mac
+and an active non-root GUI user. Do not run it on a personal machine.
+
+The probe uses two temporary property lists with a random fixture label and
+an inert, short-lived sleep command. It checks for a missing job, a loaded
+idle definition, a same-label conflict, stale arguments and generation,
+startup, and removal. It refuses ambiguous identities even during cleanup.
+If verification fails, leave the runner to be discarded; don't force a
+label-based unload. Only the sanitized report and checkout IDs belong in
+the evidence record, never the raw manager output.
+
+A pass describes that OS build's observed behavior. It does not establish
+a stable ownership API, verify disabled overrides or qualify Tokenfold's
+own startup, restart or login lifecycle.

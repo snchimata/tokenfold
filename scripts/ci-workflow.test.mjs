@@ -154,6 +154,17 @@ test("raw proxy transport qualification runs only on a labeled same-repository P
   assert.doesNotMatch(raw, /continue-on-error:|secrets\.|contents: write|\|\| true/);
 });
 
+test("launchd evidence is confined to an opt-in, read-only same-repository Mac job", () => {
+  const fixture = job("launchd-fixture-qualification");
+  assert.match(fixture, /github.event_name == 'pull_request' &&\s+github.event.pull_request.head.repo.full_name == github.repository &&\s+contains\(github.event.pull_request.labels.\*\.name, 'launchd-fixture-qualification'\)/);
+  assert.match(fixture, /os: \[macos-15, macos-15-intel\]/);
+  assert.match(fixture, /permissions:\n\s+contents: read/);
+  assert.match(fixture, /persist-credentials: false/);
+  assert.match(fixture, /test "\$\{\{ runner.environment \}\}" = github-hosted[\s\S]*python3 -I tests\/spikes\/launchd_fixture\.py/);
+  assert.match(job("test"), /python3 -B tests\/spikes\/test_launchd_fixture\.py/);
+  assert.doesNotMatch(fixture, /sudo|continue-on-error:|secrets\.|: write|\|\| true|upload-artifact/);
+});
+
 test("native qualification requires exact transport and SDK passes even when a selector is missing", () => {
   const raw = job("raw-transport-qualification");
   assert.match(raw, /python -I scripts\/qualify-transport\.py\s*$/);

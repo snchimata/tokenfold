@@ -83,6 +83,7 @@ jobs:
         with:
           key: ${{ runner.os }}-${{ runner.arch }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - run: python3 -B tests/spikes/test_launchd_fixture.py -v
       - run: cargo test --workspace --locked
       - name: Compare stdio and authenticated loopback MCP
         run: python3 scripts/test_mcp_transports.py target/debug/tokenfold target/debug/tokenfold-proxy
@@ -106,6 +107,36 @@ jobs:
       - run: cargo test -p tokenfold-core -p tokenfold-adapters -p tokenfold-cli -p tokenfold-proxy --locked
       - name: Pinned tokenizer reference
         run: cargo test -p tokenfold-core --locked --features hf-tokenizer --test model_tokenizers -j 1
+
+  launchd-fixture-qualification:
+    name: launchd-fixture-qualification (${{ matrix.os }})
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'launchd-fixture-qualification')
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Capture sanitized launchd fixture evidence on disposable GUI runners
+        env:
+          TOKENFOLD_LAUNCHD_FIXTURE: '1'
+        run: |
+          test "${{ runner.environment }}" = github-hosted
+          git rev-parse HEAD 'HEAD^{tree}'
+          python3 -B tests/spikes/test_launchd_fixture.py -v
+          RUNNER_ENVIRONMENT=github-hosted python3 -I tests/spikes/launchd_fixture.py
 
   raw-transport-qualification:
     name: raw-transport-qualification (${{ matrix.os }})

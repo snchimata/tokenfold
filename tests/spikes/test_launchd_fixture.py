@@ -1,0 +1,162 @@
+"""Synthetic launchd print records only; no native manager or GUI needed."""
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+from pathlib import Path
+import plistlib
+import unittest
+from unittest.mock import patch
+
+import launchd_fixture as probe
+
+
+LABEL = "fixture.label"
+PATH = "/private/tmp/job.plist"
+SECRET = "private-value-not-for-report"
+RECORD = f"""gui/501/{LABEL} = {{
+\tpath = {PATH}
+\ttype = LaunchAgent
+\tstate = running
+\tprogram = /bin/sleep
+\targuments = {{
+\t\t/bin/sleep
+\t\t60
+\t}}
+\tenvironment = {{
+\t\tPRIVATE => {SECRET}
+\t\tTOKENFOLD_FIXTURE_ID => abc
+\t}}
+\tdomain = gui/501 [100019]
+\tpid = 8888
+}}
+"""
+
+
+class LaunchdFixture(unittest.TestCase):
+    def test_missing_opt_in_refuses_before_running_launchctl(self):
+        with patch.dict("os.environ", {}, clear=True), patch.object(probe, "launchctl") as manager:
+            with self.assertRaisesRegex(probe.ProbeError, "runner guard"):
+                probe.probe({})
+            manager.assert_not_called()
+
+    def test_only_matching_loaded_generation_can_be_unloaded(self):
+        for stale in (False, True):
+            calls = []
+            loaded = None
+            running = False
+
+            def manager(action, *args):
+                nonlocal loaded, running
+                calls.append(action)
+                if action == "print-disabled":
+                    return 0, "disabled services = {}"
+                if action == "bootstrap":
+                    path = Path(args[1])
+                    job = plistlib.loads(path.read_bytes())
+                    self.assertEqual(job["ProgramArguments"], ["/bin/sleep", "60" if not loaded else "59"])
+                    if loaded:
+                        self.assertEqual(loaded[1]["Label"], job["Label"])
+                        self.assertNotEqual(loaded[0], path)
+                        return 5, SECRET
+                    loaded = path, job
+                elif action == "print":
+                    if not loaded:
+                        label = args[0].split("/")[-1]
+                        return 113, f'Could not find service "{label}" in domain for user gui: 501'
+                    path, job = loaded
+                    marker = job["EnvironmentVariables"]["TOKENFOLD_FIXTURE_ID"]
+                    record = RECORD.replace(PATH, str(path)).replace(LABEL, job["Label"])
+                    if not running:
+                        record = record.replace("state = running", "state = not running").replace("\tpid = 8888\n", "")
+                    return 0, record.replace("=> abc", "=> foreign" if running and stale else "=> " + marker)
+                elif action == "kickstart":
+                    running = True
+                elif action == "bootout":
+                    self.assertEqual(args, ("gui/501", str(loaded[0])))
+                    loaded = None
+                else:
+                    self.fail(action)
+                return 0, SECRET
+
+            report = {}
+            if stale:
+                with self.assertRaisesRegex(probe.ProbeError, "generation"):
+                    probe.exercise(report, 501, manager)
+                self.assertNotIn("bootout", calls)
+            else:
+                probe.exercise(report, 501, manager)
+                self.assertEqual(calls.count("bootout"), 1)
+                self.assertEqual(report["stage"], "complete")
+            self.assertNotIn(SECRET, str(report))
+
+    def parse(self, text):
+        output = StringIO()
+        try:
+            with patch("subprocess.Popen", side_effect=AssertionError("unexpected manager call")), \
+                    redirect_stdout(output), redirect_stderr(output):
+                return probe.sanitize(text, LABEL, PATH, "abc", 501)
+        finally:
+            self.assertEqual(output.getvalue(), "")
+
+    def test_report_preserves_only_state_and_match_evidence(self):
+        for state in ("running", "not running"):
+            with self.subTest(state=state):
+                text = RECORD.replace("state = running", f"state = {state}")
+                if state != "running":
+                    text = text.replace("\tpid = 8888\n", "")
+                report = self.parse(text)
+                self.assertEqual(report, {
+                    "target": True, "path": True, "program": True, "arguments": True,
+                    "generation": True, "domain": True, "state": state,
+                    "pid_present": state == "running",
+                })
+
+    def refused(self, text):
+        self.assertNotEqual(text, RECORD)
+        with self.assertRaises(RuntimeError) as error:
+            self.parse(text)
+        for private in (SECRET, LABEL, PATH, "8888", "abc"):
+            self.assertNotIn(private, str(error.exception))
+
+    def test_stale_foreign_and_unknown_states_are_not_ownership(self):
+        for field, replacement in (
+            (LABEL, "another.label"),
+            (PATH, "/private/tmp/other.plist"),
+            ("gui/501 [100019]", "gui/502 [100019]"),
+            ("LaunchAgent", "LaunchDaemon"),
+            ("program = /bin/sleep", "program = /bin/echo"),
+            ("\t\t60\n", "\t\t60\n\t\t1\n"),
+            ("=> abc", "=> stale"),
+            ("\tenvironment = {", "\tinherited environment = {"),
+            ("state = running", "state = unknown"),
+            ("state = running", "state = not running"),
+            ("pid = 8888", "pid = 0"),
+        ):
+            with self.subTest(field=field):
+                self.refused(RECORD.replace(field, replacement))
+
+    def test_only_exact_missing_job_evidence_counts_as_absent(self):
+        missing = f'Could not find service "{LABEL}" in domain for user gui: 501'
+        for prefix in ("", "Bad request.\n"):
+            self.assertTrue(probe.absent(113, prefix + missing + "\n", LABEL, 501))
+        for code, text in (
+            (0, missing), (1, missing), (113, ""), (113, "Permission denied"),
+            (113, missing.replace(LABEL, "other")), (113, missing.replace("501", "502")),
+            (113, missing + "\n" + SECRET),
+        ):
+            with self.subTest(code=code, text=text):
+                self.assertFalse(probe.absent(code, text, LABEL, 501))
+
+    def test_required_fields_must_be_unique(self):
+        for line in RECORD.splitlines(keepends=True):
+            if line.startswith(("\tpath =", "\ttype =", "\tstate =", "\tprogram =",
+                                "\tdomain =", "\tpid =", "\t\tTOKENFOLD_FIXTURE_ID =>")):
+                with self.subTest(field=line.strip()):
+                    self.refused(RECORD.replace(line, ""))
+                    self.refused(RECORD.replace(line, line * 2))
+        arguments = "\targuments = {\n\t\t/bin/sleep\n\t\t60\n\t}\n"
+        self.refused(RECORD.replace(arguments, ""))
+        self.refused(RECORD.replace(arguments, arguments * 2))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -3514,9 +3514,9 @@ Executable and configuration paths may contain spaces but must not contain
 quotes, backslashes, `%`, `$`, or control characters. If systemd doesn't load
 the exact installed path or reports a stale definition, Tokenfold refuses to operate it.
 
-This command currently requires Linux and `/usr/bin/systemctl`. macOS,
-Windows, and container service managers are not supported. The automated unit tests
-use a fake manager. In a separate offline Ubuntu guest with systemd 255,
+Without `--runtime`, service management requires Linux and
+`/usr/bin/systemctl`. Native macOS and Windows services are not yet supported.
+The automated unit tests use a fake manager. In a separate offline Ubuntu guest with systemd 255,
 Claude Code 2.1.178 and Copilot CLI 1.0.110 each started their matching
 service and reused its healthy process on a second startup. This does not
 qualify logout behavior or restart timing on other hosts.
