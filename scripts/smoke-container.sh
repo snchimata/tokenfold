@@ -29,7 +29,13 @@ cleanup() {
     docker image rm "$image" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
-docker build --platform "linux/$arch" -f Dockerfile -t "$image" "$context"
+# The containerd store counts compressed blobs as well as unpacked snapshots.
+store=$(docker info --format '{{json .DriverStatus}}')
+output=()
+if [[ $store == *io.containerd.snapshotter.v1* ]]; then
+    output=(--output type=image,compression=zstd,compression-level=15,force-compression=true)
+fi
+docker build --platform "linux/$arch" -f Dockerfile -t "$image" "${output[@]}" "$context"
 test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$arch"
 test "$(docker image inspect --format '{{.Config.User}}' "$image")" = '65532:65532'
 for binary in tokenfold tokenfold-proxy; do

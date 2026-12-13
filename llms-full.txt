@@ -3554,6 +3554,12 @@ touch "$stage/data/.keep"
 docker build --platform linux/amd64 -f Dockerfile -t tokenfold:local "$stage"
 ```
 
+On Docker's containerd image store, the rehearsal adds
+`--output type=image,compression=zstd,compression-level=15,force-compression=true`
+before `"$stage"`. This store can count compressed layers alongside unpacked
+files. Run both binaries before checking that Docker reports fewer than
+25,000,000 bytes; the initial size may omit unpacked files.
+
 Use `linux/arm64` instead for the arm64 binaries. Do not use an unverified
 archive or mix architectures. The image recipe does
 not download or validate the executables. After building, check its architecture,

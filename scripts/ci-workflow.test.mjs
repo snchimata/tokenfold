@@ -509,7 +509,9 @@ test("manual release rehearsal validates native container images without pushing
   assert.match(prepare, /release\.verify_cli_archive/);
   const runner = readFileSync(new URL("./smoke-container.sh", import.meta.url), "utf8");
   assert.match(runner, /docker run [^\n]*--version[\s\S]*size=\$\(docker image inspect --format '\{\{\.Size\}\}'[^\n]*[\s\S]*test "\$size" -lt 25000000/);
+  assert.match(runner, /io\.containerd\.snapshotter\.v1[\s\S]*type=image,compression=zstd,compression-level=15,force-compression=true/);
   assert.match(runner, /docker build --platform/);
+  assert.ok(runner.includes('"${output[@]}" "$context"'));
   assert.ok(runner.includes('python3 scripts/smoke_compose.py "$image"'));
   assert.match(runner, /--healthcheck/);
   assert.match(runner, /X-TokenFold-Proxy-Token/);
