@@ -3,6 +3,10 @@
 
 ## [Unreleased]
 
+- Add a Windows Task Scheduler backend for `tokenfold service` with an
+  interactive user task and one bounded proxy recovery. Native lifecycle
+  qualification is pending.
+
 - Add a macOS GUI LaunchAgent backend for `tokenfold service`. The CLI
   checks the file and loaded job before changing either. Native lifecycle
   qualification is pending; Claude service profiles still require Linux.

@@ -383,7 +383,10 @@ enum Command {
         #[command(subcommand)]
         action: tools::Action,
     },
-    /// Manage a Linux or macOS user service or a local Docker or Podman proxy.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    ServiceSupervisor { generation: String },
+    /// Manage a native user service or a local Docker or Podman proxy.
     Service {
         /// Use a local container manager instead of the native user service.
         #[arg(long, global = true, value_enum)]
@@ -798,6 +801,8 @@ fn main() {
         } => config::show::run(&global, args),
         Command::Features { action } => cmd_features(&global, action),
         Command::Telemetry { action } => telemetry::run(&global, action),
+        #[cfg(windows)]
+        Command::ServiceSupervisor { generation } => service::windows::supervise(&generation),
         Command::Service { action, runtime } => service::run(
             action,
             runtime,

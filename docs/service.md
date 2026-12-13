@@ -1,9 +1,40 @@
 # Run Tokenfold as a user service
 
 For Docker or Podman, see [Manage a local container service](container.md#manage-a-local-container-service).
-Without `--runtime`, use [Linux systemd](#linux-systemd) or the
-[macOS LaunchAgent](#macos-launchagent). Native Windows lifecycle management
-is not yet supported.
+Without `--runtime`, use [Linux systemd](#linux-systemd), the
+[macOS LaunchAgent](#macos-launchagent), or [Windows Task Scheduler](#windows-task-scheduler).
+
+## Windows Task Scheduler
+
+The Windows backend is under qualification. It uses the current interactive
+user's logon task, not a machine-wide service. No saved password or elevated
+task is required. Install the matching native CLI and proxy under your local
+profile or Program Files. Use trusted, absolute local paths without links,
+environment substitutions or reparse points.
+
+```powershell
+tokenfold service ensure --proxy "$HOME\.local\bin\tokenfold-proxy.exe" --config "$HOME\.config\tokenfold\tokenfold.toml"
+tokenfold service status --json
+```
+
+Use a dedicated config with one explicit `[proxy].upstream`. The service
+binds to `127.0.0.1:8787`, ignores ambient proxy settings and uses stateless
+mode with in-memory retrieval. It does not join agent launch sessions.
+The supervisor retries once if a ready proxy exits abnormally. A running
+task does not prove HTTP readiness; check the listener separately.
+
+`install` takes the same paths and registers without starting. `ensure`
+starts the task if necessary. Use `ensure --installed-only` to refuse a
+missing task. `start`, `stop`, `restart`, `status` and `uninstall` need no
+paths. Stopping leaves the logon trigger installed. Uninstall before editing
+the config or replacing the binaries: the service pins all three files by
+SHA-256. Use the same CLI location for all operations.
+
+The CLI keeps an owner-only `Tokenfold.Service.v1.json` in the Windows
+Local AppData known folder. If registration fails, keep that file for
+inspection and retry or uninstall. The CLI refuses a mismatched task rather
+than replacing or deleting it. Uninstall removes the verified task and its
+manifest, not the proxy, configuration or lock file.
 
 ## macOS LaunchAgent
 

@@ -41,7 +41,7 @@ toml = { workspace = true }
 rustix = { version = "1.1", features = ["fs", "termios", "process"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO"] }
+windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_Globalization", "Win32_System_Com", "Win32_UI_Shell"] }
 
 [dev-dependencies]
 serde_json = { workspace = true }
