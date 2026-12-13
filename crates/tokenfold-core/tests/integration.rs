@@ -466,20 +466,20 @@ fn toon_compression_legacy_refusal_never_creates_the_original_store() {
 
 #[test]
 fn candidate_that_finishes_late_keeps_the_last_verified_transform() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use tokenfold_core::report::{EstimatorInfo, TransformStatus};
     use tokenfold_core::token_estimator::{ByteHeuristicEstimator, TokenEstimator};
 
-    struct SlowSecondCandidate {
-        stop_at: Instant,
-    }
+    // Allow scheduling slack for minification; force expiry only while counting the fold.
+    const BUDGET_MS: u64 = 1000;
+    struct SlowSecondCandidate;
     impl TokenEstimator for SlowSecondCandidate {
         fn info(&self) -> EstimatorInfo {
             ByteHeuristicEstimator.info()
         }
         fn count_bytes(&self, bytes: &[u8]) -> usize {
             if bytes.starts_with(br#"{"__tf_cols__":"#) {
-                std::thread::sleep(self.stop_at.saturating_duration_since(Instant::now()));
+                std::thread::sleep(Duration::from_millis(BUDGET_MS));
             }
             bytes.len()
         }
@@ -490,16 +490,13 @@ fn candidate_that_finishes_late_keeps_the_last_verified_transform() {
     let original = serde_json::to_vec_pretty(&rows).unwrap();
     let minified = serde_json::to_vec(&rows).unwrap();
     let policy = CompressionPolicy::builder()
-        .deadline_ms(100)
+        .deadline_ms(BUDGET_MS)
         .build()
         .unwrap();
-    let estimator = SlowSecondCandidate {
-        stop_at: Instant::now() + Duration::from_millis(110),
-    };
     let output = tokenfold_core::compress_with_estimator(
         CompressionInput::json(original),
         &policy,
-        &estimator,
+        &SlowSecondCandidate,
     )
     .unwrap();
     assert_eq!(output.bytes, minified);
