@@ -5,6 +5,7 @@ mod context_limit;
 mod control;
 mod guard;
 mod ingress;
+mod model_routes;
 mod quota;
 mod rate_limit;
 mod receipt_store;
@@ -299,6 +300,12 @@ fn main() {
     });
     let workers = cli.worker_count();
     let queue_capacity = cli.effective_queue_capacity();
+    let model_routes = cli.model_routes.as_deref().map(|file| {
+        model_routes::ModelRoutes::load(file, cli.enforce_model_routes).unwrap_or_else(|| {
+            eprintln!("error: expected a nonempty JSON map of supported lower-cost model routes");
+            std::process::exit(5);
+        })
+    });
     let spend_budget = cli
         .budget_micros()
         .map(|micros| spend::Budget::new(micros, &cli.budget_period, &cli.budget_estimated_basis));
@@ -445,6 +452,7 @@ fn main() {
         context_limits: context_limit::Limits::default(),
         metrics: control::Metrics::default(),
         quota: quota::Quota::default(),
+        model_routes,
         spend_budget,
         rate_limit: rate_limit::RateLimit::new(cli.rpm, cli.tpm),
         idle_exit: cli.idle_exit_secs.map(Duration::from_secs),

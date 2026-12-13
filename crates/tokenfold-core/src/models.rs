@@ -79,6 +79,31 @@ struct TextPrice {
     write_1h: Option<u64>,
 }
 
+/// Accept only bundled, same-provider routes with no reduction in published token limits.
+/// Standard text input or output must cost less and no comparable rate may increase.
+pub fn cheaper_text_route(from: &str, to: &str) -> Option<ModelProvider> {
+    let registry = bundled_registry().ok()?;
+    let source = registry.get(from)?;
+    let target = registry.get(to)?;
+    let old = registry.text_prices.get(from)?;
+    let new = registry.text_prices.get(to)?;
+    let write_ok = |before, after| match (before, after) {
+        (None, None) => true,
+        (Some(a), Some(b)) => b <= a,
+        _ => false,
+    };
+    (source.provider == target.provider
+        && target.context_tokens >= source.context_tokens
+        && target.max_output_tokens >= source.max_output_tokens
+        && new.input <= old.input
+        && new.output <= old.output
+        && (new.input < old.input || new.output < old.output)
+        && new.cached <= old.cached
+        && write_ok(old.write_5m, new.write_5m)
+        && write_ok(old.write_1h, new.write_1h))
+    .then_some(source.provider)
+}
+
 /// Standard paid text estimate in billionths of a US dollar, not an invoice.
 /// Uses only dated bundled rates; no inference from aliases, tool fees or local overrides.
 /// Absent cache details mean no reported cache activity. Unsplit Claude writes use 5m.
@@ -354,6 +379,28 @@ mod tests {
             .unwrap()
             .is_none()
         );
+    }
+
+    #[test]
+    fn cheaper_text_routes_require_comparable_bundled_models() {
+        assert_eq!(
+            cheaper_text_route("gpt-4o", "gpt-4.1"),
+            Some(ModelProvider::OpenAi)
+        );
+        assert_eq!(
+            cheaper_text_route("claude-sonnet-4-6", "claude-sonnet-5-5"),
+            Some(ModelProvider::Anthropic)
+        );
+        for (from, to) in [
+            ("gpt-4o", "gpt-4o"),
+            ("gpt-4o", "gpt-4o-2024-08-06"),
+            ("gpt-4.1", "gpt-4o"),
+            ("gpt-4o", "gemini-3.5-flash-lite"),
+            ("gemini-3.8-flash", "gemini-3.5-flash-lite"),
+            ("gpt-4o", "local-alias"),
+        ] {
+            assert_eq!(cheaper_text_route(from, to), None, "{from} -> {to}");
+        }
     }
 
     #[test]

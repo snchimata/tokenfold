@@ -127,6 +127,8 @@ impl ProxyProcess {
             .env_remove("TOKENFOLD_PROXY_BUDGET_USD")
             .env_remove("TOKENFOLD_PROXY_BUDGET_PERIOD")
             .env_remove("TOKENFOLD_PROXY_BUDGET_ESTIMATED_BASIS")
+            .env_remove("TOKENFOLD_PROXY_MODEL_ROUTES")
+            .env_remove("TOKENFOLD_PROXY_ENFORCE_MODEL_ROUTES")
             .env_remove("TOKENFOLD_LOG")
             .env_remove("TOKENFOLD_PROXY_LOG_FILE")
             .env_remove("TOKENFOLD_PROXY_RECEIPTS_DIR")
@@ -9675,6 +9677,116 @@ fn retrieve_post_route_rejects_a_body_with_no_reference() {
 }
 
 // ---- /stats, /v1/retrieve/stats ----
+
+#[test]
+fn model_routes_advise_unless_enforced_and_charge_the_effective_model() {
+    let routes = unique_temp_path("model_routes");
+    std::fs::write(&routes, r#"{"gpt-4o":"gpt-4.1"}"#).unwrap();
+    let chat = r#"{ "messages": [ {"role":"user","content":"private-route-message gpt-4o"} ], "model" : "gpt-4o" }"#;
+    let responses = r#"{ "model" : "gpt-4o", "input":"private-route-message gpt-4o" }"#;
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    let linked =
+        r#"{ "model" : "gpt-4o", "input":"followup", "previous_response_id":"resp_fixture" }"#;
+    let cases = [
+        ("/v1/chat/completions", chat, None, true),
+        ("/v1/responses", responses, None, true),
+        (
+            "/v1/chat/completions",
+            chat,
+            Some("X-TokenFold-Bypass"),
+            false,
+        ),
+        ("/v1/chat/completions", chat, Some("Signature"), false),
+        ("/v1/responses", linked, None, false),
+    ];
+    for enforce in [false, true] {
+        let (origin, received) = spawn_echo_upstream_for(cases.len());
+        let mut args = vec![
+            "--workers",
+            "1",
+            "--model-routes",
+            routes.to_str().unwrap(),
+            "--no-env-proxy",
+        ];
+        if enforce {
+            args.push("--enforce-model-routes");
+        }
+        let proxy = ProxyProcess::start(&format!("http://{origin}"), &args);
+        for (path, wire, header, eligible) in cases {
+            let mut request = client
+                .post(proxy.url(path))
+                .header("Content-Type", "application/json");
+            if let Some(header) = header {
+                request = request.header(header, "true");
+            }
+            let reply = request.send(wire.as_bytes()).unwrap();
+            assert_eq!(reply.status(), 200);
+            body_text(reply);
+            let expected = if enforce && eligible {
+                wire.replace(r#""model" : "gpt-4o""#, r#""model" : "gpt-4.1""#)
+            } else {
+                wire.to_string()
+            };
+            assert_eq!(
+                *received.lock().unwrap(),
+                expected.as_bytes(),
+                "{path}, enforce={enforce}, header={header:?}"
+            );
+        }
+        let events = wait_for_events(&proxy, cases.len());
+        assert_eq!(events.len(), cases.len());
+        for event in &events[..2] {
+            assert_eq!(
+                event.model,
+                Some(tokenfold_core::measurement::resolve_model(if enforce {
+                    "gpt-4.1"
+                } else {
+                    "gpt-4o"
+                }))
+            );
+        }
+        let logs = proxy.stderr_snapshot();
+        let action = if enforce { "enforce" } else { "advise" };
+        assert_eq!(
+            logs.matches(&format!("model_route action={action}"))
+                .count(),
+            2
+        );
+        assert!(!logs.contains("private-route-message"));
+    }
+
+    // This input fits the cap at the target's rate, but not at the source's rate.
+    let body = chat.replace("private-route-message", &"a".repeat(1000));
+    let (origin, received) = spawn_echo_upstream();
+    let proxy = ProxyProcess::start(
+        &format!("http://{origin}"),
+        &[
+            "--model-routes",
+            routes.to_str().unwrap(),
+            "--enforce-model-routes",
+            "--budget-usd",
+            "0.000600",
+            "--no-env-proxy",
+        ],
+    );
+    let reply = client
+        .post(proxy.url("/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .send(body.as_bytes())
+        .unwrap();
+    assert_eq!(reply.status(), 200);
+    assert_eq!(
+        *received.lock().unwrap(),
+        body.replace(r#""model" : "gpt-4o""#, r#""model" : "gpt-4.1""#)
+            .as_bytes()
+    );
+    std::fs::remove_file(routes).unwrap();
+}
 
 #[test]
 fn spend_budget_charges_reported_usage_across_credentials_and_handles_missing_usage() {

@@ -135,6 +135,7 @@ pub struct ProxyConfig {
     pub context_limits: crate::context_limit::Limits,
     pub metrics: Metrics,
     pub(crate) quota: Quota,
+    pub(crate) model_routes: Option<crate::model_routes::ModelRoutes>,
     pub(crate) spend_budget: Option<crate::spend::Budget>,
     pub(crate) rate_limit: crate::rate_limit::RateLimit,
     pub idle_exit: Option<Duration>,
@@ -1840,7 +1841,7 @@ fn handle_passthrough<'a>(
     method: Method,
     target: &PathAndQuery,
     headers: &[Header],
-    body: Vec<u8>,
+    mut body: Vec<u8>,
     allow_stream_projection: bool,
     accounting: &mut ResponseAccounting<'a>,
 ) -> (u16, Response<BodyReader>) {
@@ -1910,6 +1911,28 @@ fn handle_passthrough<'a>(
     };
     let mut trimmed_turns = None;
     let oversized = body.len() > config.max_compress_bytes;
+    // Choose the effective model before pricing, counting, session admission and retries.
+    let routed_model = if let Some(routes) = &config.model_routes
+        && method == Method::Post
+        && !oversized
+        && !encoded
+        && !bypassed
+        && single_json
+        && target.query().is_none()
+        && uri.path() == path
+        && config.role_policy.frozen_prefix_messages == 0
+        && header_value(headers, "X-TokenFold-Session-Id").is_none()
+        && header_value(headers, "Idempotency-Key").is_none()
+        && unsigned_body(headers)
+    {
+        routes.apply(
+            path,
+            &mut body,
+            config.max_compress_bytes.min(config.max_body_bytes),
+        )
+    } else {
+        None
+    };
     let native_gemini = vertex_model.or_else(|| {
         (upstream.provider_label.as_deref() == Some("gemini") && uri.path() == path)
             .then(|| gemini_generation_model(&method, path))
@@ -1925,7 +1948,7 @@ fn handle_passthrough<'a>(
                     provider_adapter(&method, route),
                     native_gemini,
                     &body,
-                    estimated_before,
+                    ByteHeuristicEstimator.count_bytes(&body),
                 )
             })
             .flatten()
@@ -2601,6 +2624,9 @@ fn handle_passthrough<'a>(
             .as_ref()
             .map(|(digest, threshold)| (digest.as_str(), *threshold)),
     );
+    if let Some(model) = routed_model {
+        feature_digest = hex_sha256(format!("{feature_digest}:model_route@1:{model}").as_bytes());
+    }
     if let Some(label) = &steering {
         feature_digest = hex_sha256(format!("{feature_digest}:output_steering:{label}").as_bytes());
     }
@@ -2625,6 +2651,9 @@ fn handle_passthrough<'a>(
         transform_micros,
         observation.as_ref(),
     );
+    if let Some(model) = routed_model {
+        spec.model = Some(resolve_model(model));
+    }
     if let Some(model) = gemini_model.filter(|model| metadata_is_safe(model)) {
         spec.model = Some(ModelResolution::Unknown {
             requested: model.into(),
@@ -4429,6 +4458,7 @@ mod response_tests {
                 context_limits: crate::context_limit::Limits::default(),
                 metrics: Metrics::default(),
                 quota: Quota::default(),
+                model_routes: None,
                 spend_budget: None,
                 rate_limit: Default::default(),
                 identity: ProxyIdentity::new(

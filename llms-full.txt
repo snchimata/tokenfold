@@ -1140,6 +1140,29 @@ A refusal returns HTTP 429 with `Retry-After` in seconds. A body larger than the
 entire TPM allowance must be reduced. At 4,096 active keys new credentials are
 refused rather than evicting live limits. Restarting clears all windows.
 
+### Cost-aware model routes
+
+`--model-routes FILE` loads a local JSON object of exact model IDs at startup.
+For example, `{"gpt-4o":"gpt-4.1"}` logs a `model_route action=advise`
+message to stderr for eligible requests without changing the model. Only
+add `--enforce-model-routes` if you accept different outputs. It logs
+`action=enforce` and replaces the root model value before spend admission,
+counting and retries. It does not change the upstream destination or auth.
+The server refuses enforcement with observe mode or compression disabled.
+The corresponding `[proxy]` keys are `model_routes` and `enforce_model_routes`.
+
+Use a trusted file of at most 64 KiB. Both IDs must have bundled standard
+text prices, the same provider, nondecreasing context and output limits,
+no higher listed rates, and a cheaper input or output rate. No chains are
+followed. Lower rates do not guarantee a lower bill or equivalent quality.
+
+Eligible endpoints are POST `/v1/chat/completions`, `/v1/responses` and
+`/v1/messages` with plain string text. Requests with tools, previous-response
+links, unfamiliar options, signed bodies, explicit sessions, frozen prefixes,
+idempotency keys, query parameters, content encoding, bypass, a changed
+upstream path or an oversized body retain their original model. Routing
+does not override independent compression and spend policies.
+
 ### Process-local spend budget
 
 `tokenfold-proxy --budget-usd 2.50 --budget-period day --budget-estimated-basis block`

@@ -109,6 +109,12 @@ pub struct ProxyArgs {
     /// How to handle estimated spend under --budget-usd.
     #[arg(long, default_value = "block", value_parser = ["count", "ignore", "block"])]
     pub budget_estimated_basis: String,
+    /// Read cost-aware model routing rules from FILE (advice only by default).
+    #[arg(long, value_name = "FILE")]
+    pub model_routes: Option<PathBuf>,
+    /// Apply eligible model routes instead of only logging advice.
+    #[arg(long)]
+    pub enforce_model_routes: bool,
     /// Worker count (default: twice the available CPU count, clamped to 4-16).
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=256))]
     pub workers: Option<u16>,
@@ -310,6 +316,7 @@ impl ProxyArgs {
             && self.rpm.is_none()
             && self.tpm.is_none()
             && self.budget_usd.is_none()
+            && self.model_routes.is_none()
             && self.output_steering.is_none()
             && !self.allow_trim
             && !self.cache_advisor
@@ -412,6 +419,7 @@ impl ResolvedProxyArgs {
             ("stateless", json!(a.stateless)),
             ("no_compress", json!(a.no_compress)),
             ("observe", json!(a.observe)),
+            ("enforce_model_routes", json!(a.enforce_model_routes)),
             ("preset", json!(a.preset.to_ascii_lowercase())),
             ("target_tokens", json!(a.target_tokens)),
             (
@@ -481,6 +489,7 @@ impl ResolvedProxyArgs {
             ("log_file", a.log_file.is_some()),
             ("receipts_dir", a.receipts_dir.is_some()),
             ("debug_dump_dir", a.debug_dump_dir.is_some()),
+            ("model_routes", a.model_routes.is_some()),
             ("attribution", a.attribution.is_some()),
             ("retrieval_store_path", a.retrieval_store_path.is_some()),
             (
@@ -835,6 +844,12 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
     }
     for (invalid, id, message) in [
         (
+            args.enforce_model_routes
+                && (args.model_routes.is_none() || args.observe || args.no_compress),
+            "enforce_model_routes",
+            "--enforce-model-routes requires --model-routes and cannot be combined with --observe or --no-compress",
+        ),
+        (
             !(0.0..=1.0).contains(&args.output_holdout)
                 || (sources["output_holdout"] != ProxySource::Default
                     && args.output_steering.is_none()),
@@ -1063,6 +1078,46 @@ mod tests {
         ] {
             assert!(ProxyArgs::try_parse_from(["tokenfold-proxy", limit, "257"]).is_err());
         }
+    }
+
+    #[test]
+    fn model_routes_are_advisory_unless_explicitly_enforced_after_merging() {
+        let resolve = |flags: &[&str]| {
+            let mut argv = vec!["tokenfold-proxy".into()];
+            argv.extend(flags.iter().map(OsString::from));
+            resolve_proxy_args(argv)
+        };
+        let defaults = resolve(&[]).unwrap().args;
+        assert!(defaults.model_routes.is_none() && !defaults.enforce_model_routes);
+        assert!(resolve(&["--enforce-model-routes"]).is_err());
+        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("tokenfold-model-routes-{stamp}.toml"));
+        std::fs::write(&path, "[proxy]\nmodel_routes='private-routes'").unwrap();
+        let config = path.to_str().unwrap();
+        let advice = resolve(&["--config", config]).unwrap();
+        assert!(!advice.args.enforce_model_routes);
+        assert!(!advice.args.uses_default_forwarding_limits());
+        let applied = resolve(&["--config", config, "--enforce-model-routes"]).unwrap();
+        assert!(applied.args.enforce_model_routes);
+        let view = applied.public_view().unwrap();
+        assert_eq!(
+            view["model_routes"],
+            json!({"configured":true,"source":"config_file"})
+        );
+        assert_eq!(
+            view["enforce_model_routes"],
+            json!({"value":true,"source":"flag"})
+        );
+        assert!(!view.to_string().contains("private-routes"));
+        std::fs::write(&path, "[proxy]\nenforce_model_routes=true").unwrap();
+        let flags = ["--config", config, "--model-routes", "rules"];
+        assert!(resolve(&flags).unwrap().args.enforce_model_routes);
+        for conflict in ["--observe", "--no-compress"] {
+            let mut conflicting = flags.to_vec();
+            conflicting.push(conflict);
+            assert!(resolve(&conflicting).is_err());
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
