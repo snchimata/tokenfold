@@ -40,6 +40,24 @@ fn directory(path: &Path, uid: u32) -> Result<File, TokenFoldError> {
     Ok(file)
 }
 
+struct DirectoryLock(File);
+
+impl DirectoryLock {
+    fn acquire(library: &Path, uid: u32) -> Result<Self, TokenFoldError> {
+        let file = directory(library, uid)?;
+        file.try_lock()
+            .map_err(|_| problem("cannot lock the user service directory"))?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain the descriptor until exec, even with CLOEXEC.
+        let _ = self.0.unlock();
+    }
+}
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) fn run(
     action: &Action,
@@ -104,9 +122,7 @@ fn handle(
     let path = dir.join(format!("{LABEL}.plist"));
     let location = path.to_str().ok_or_else(|| problem(FOREIGN))?;
     // Serialize Tokenfold commands even when LaunchAgents does not exist yet.
-    let lock = directory(library, uid)?;
-    lock.try_lock()
-        .map_err(|_| problem("cannot lock the user service directory"))?;
+    let _lock = DirectoryLock::acquire(library, uid)?;
     let read = || {
         if fs::symlink_metadata(&dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
             return Ok(None);
@@ -327,10 +343,12 @@ mod tests {
         assert_eq!(apply(Action::Status).unwrap(), ("not_installed", false));
         assert!(apply(ensure(true)).is_err());
         assert!(!path.parent().unwrap().exists());
-        let lock = File::open(&library).unwrap();
-        lock.try_lock().unwrap();
+        let lock = DirectoryLock::acquire(&library, uid).unwrap();
+        let inherited = lock.0.try_clone().unwrap();
         assert!(apply(ensure(false)).is_err());
         drop(lock);
+        assert_eq!(apply(Action::Status).unwrap(), ("not_installed", false));
+        drop(inherited);
         std::os::unix::fs::symlink(library.join("missing"), path.parent().unwrap()).unwrap();
         assert!(apply(Action::Status).is_err());
         assert!(apply(ensure(false)).is_err());
