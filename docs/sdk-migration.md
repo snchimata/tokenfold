@@ -629,6 +629,20 @@ folded string, call `tokenfold.restore(item["output"])` or
 protocol-level restore below is for cross-turn references, not these text
 frames. Exact restoration does not guarantee unchanged model answers.
 
+For a workload with both search text and JSON records, use one opt-in
+configuration across turns:
+
+```python
+prepared = tokenfold.prepare_request(
+    body, protocol="openai_responses", representation="folded",
+    compressors=["mixed_sections", "log_field_fold", "json_minify", "json_field_fold"],
+)
+```
+
+This keeps the original search text recoverable byte for byte. For folded
+JSON, compare the restored values and key order, not whitespace. Use this
+only when the consumer accepts folded rows instead of the original JSON shape.
+
 Provider preparation can opt into `compressors: ["cross_turn_dedup"]` to
 reference verbatim line blocks in earlier live tool results in the same request.
 It does not edit the frozen prefix or use a retrieval store. The whole request

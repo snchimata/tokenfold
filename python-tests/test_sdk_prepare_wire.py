@@ -3,15 +3,22 @@
 import json
 from pathlib import Path
 
+import pytest
+
 import tokenfold
 from tokenfold import _native
 
 
-def test_responses_search_fold_preserves_prefix_and_restores_each_output():
+@pytest.mark.parametrize(("kind", "folded"), [("search", False), ("search", True), ("structured", True)])
+def test_responses_fold_preserves_prefix_and_restores_each_output(kind, folded):
     from hashlib import sha256
 
-    fixture = Path(__file__).resolve().parents[1] / "eval/research/replay_holdouts/codex-search.json"
+    fixture = Path(__file__).resolve().parents[1] / f"eval/research/replay_holdouts/codex-{kind}.json"
     case = json.loads(fixture.read_bytes())
+    options = {"compressors": ["mixed_sections", "log_field_fold"]}
+    if folded:
+        options["representation"] = "folded"
+        options["compressors"].extend(["json_minify", "json_field_fold"])
 
     def wire(value):
         return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
@@ -25,10 +32,9 @@ def test_responses_search_fold_preserves_prefix_and_restores_each_output():
             original = wire({**case["envelope"], "input": raw})
             request = {**case["envelope"], "input": history + additions if carry_prepared else list(raw)}
             before = wire(request)
-            if not carry_prepared:
+            if not carry_prepared and kind == "search":
                 assert wire(tokenfold.prepare_request(request, protocol="openai_responses").output) == original
-            result = tokenfold.prepare_request(request, protocol="openai_responses",
-                                               compressors=["mixed_sections", "log_field_fold"])
+            result = tokenfold.prepare_request(request, protocol="openai_responses", **options)
             assert wire(request) == before
             output = wire(result.output)
             assert output.startswith(prefix) and output.endswith(b"]}")
@@ -38,15 +44,19 @@ def test_responses_search_fold_preserves_prefix_and_restores_each_output():
             changed = {}
             for i, item in enumerate(restored["input"]):
                 if item["type"] == "function_call_output":
-                    folded = item["output"]
-                    assert len(folded.encode()) < len(raw[i]["output"].encode())
-                    if folded != request["input"][i]["output"]:
-                        changed[f"/input/{i}/output"] = sha256(wire(folded)).hexdigest()
-                    item["output"] = tokenfold.restore(folded)
+                    frame = item["output"]
+                    assert len(frame.encode()) < len(raw[i]["output"].encode())
+                    if frame != request["input"][i]["output"]:
+                        changed[f"/input/{i}/output"] = sha256(wire(frame)).hexdigest()
+                    item["output"] = tokenfold.restore(frame)
+                    if kind == "structured":
+                        assert wire(json.loads(item["output"])) == wire(json.loads(raw[i]["output"]))
+                        item["output"] = raw[i]["output"]
             assert wire(restored) == original
             assert len(changed) == (int(turn > 0) if carry_prepared else turn)
             units = [u for u in result.receipt.get("units", []) if u["sha256_before"] != u["sha256_after"]]
-            assert all(u["lossless_proof"] == "text_roundtrip" for u in units)
+            proof = "json_roundtrip" if kind == "structured" else "text_roundtrip"
+            assert all(u["lossless_proof"] == proof for u in units)
             assert {u["path"]: u["sha256_after"] for u in units} == changed
 
 
@@ -262,8 +272,6 @@ def test_public_raw_gemini_keeps_exact_wire_and_does_not_rewrite_twice():
 
 
 def test_public_raw_gemini_rejects_malformed_and_unsupported_input():
-    import pytest
-
     for body in ("{", "[]", '{ "contents":[],"contents":[] }', "\ud800", b"{}"):
         with pytest.raises(tokenfold.InputError) as bad:
             tokenfold.prepare_request_json(body, protocol="gemini_generate")
