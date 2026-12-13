@@ -3,6 +3,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 import plistlib
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -98,6 +99,73 @@ class LaunchdFixture(unittest.TestCase):
                 self.assertEqual(calls.count("bootout"), 1)
                 self.assertEqual(report["stage"], "complete")
             self.assertNotIn(SECRET, str(report))
+
+    def test_health_requires_new_proxy_pid(self):
+        with patch.object(probe.http.client, "HTTPConnection") as client:
+            response = client.return_value.getresponse.return_value
+            response.status = 200
+            response.read.side_effect = [
+                b'{"status":"ok","service":"tokenfold-proxy","pid":42}',
+                b'{"status":"ok","service":"tokenfold-proxy","pid":43}',
+                b'{"status":"ok","service":"other","pid":44}',
+            ]
+            deadline = probe.time.monotonic() + 3
+            self.assertEqual(probe.healthy_pid(8888, deadline, 42), 43)
+            with self.assertRaisesRegex(probe.ProbeError, "health identity"):
+                probe.healthy_pid(8888, deadline, 43)
+
+    def test_proxy_requires_matching_health_pid_before_signal_and_removal(self):
+        for mismatch in (None, "initial", "recovered"):
+            loaded = None
+            signals = []
+            report = {}
+
+            def manager(action, *args):
+                nonlocal loaded
+                if action == "print-disabled":
+                    return 0, "disabled services = {}"
+                if action == "bootstrap":
+                    path = Path(args[1])
+                    loaded = path, plistlib.loads(path.read_bytes())
+                    self.assertEqual(loaded[1]["KeepAlive"], {"SuccessfulExit": False})
+                    return 0, ""
+                if action == "print":
+                    if not loaded:
+                        label = args[0].split("/")[-1]
+                        return 113, f'Could not find service "{label}" in domain for user gui: 501'
+                    path, job = loaded
+                    marker = job["EnvironmentVariables"]["TOKENFOLD_FIXTURE_ID"]
+                    pid = 8889 if signals else 8888
+                    if mismatch == ("recovered" if signals else "initial"):
+                        pid += 10
+                    raw = RECORD.replace("abc", marker).replace("pid = 8888", f"pid = {pid}")
+                    raw = raw.replace(PATH, str(path)).replace(LABEL, job["Label"])
+                    raw = raw.replace("/bin/sleep", job["Program"]).replace("\t\t60\n", "".join(
+                        f"\t\t{arg}\n" for arg in job["ProgramArguments"][1:]))
+                    return 0, raw
+                if action == "kill":
+                    self.assertEqual(args, ("SIGKILL", "gui/501/" + loaded[1]["Label"]))
+                    signals.append(action)
+                    return 0, ""
+                self.assertEqual(action, "bootout")
+                self.assertEqual(args, ("gui/501", str(loaded[0])))
+                loaded = None
+                return 0, ""
+
+            with tempfile.TemporaryDirectory() as temp, \
+                    patch.object(probe, "healthy_pid", side_effect=[8888, 8889]), \
+                    patch.object(probe, "listener_closed", side_effect=[False, True]), \
+                    patch.object(probe, "console_owner", return_value=501):
+                if mismatch:
+                    with self.assertRaisesRegex(probe.ProbeError, "health pid"):
+                        probe.recovery(report, 501, manager, Path(__file__), Path(temp))
+                    self.assertIsNotNone(loaded)
+                else:
+                    probe.recovery(report, 501, manager, Path(__file__), Path(temp))
+                    self.assertIsNone(loaded)
+                    self.assertEqual(report["stage"], "complete")
+                self.assertEqual(len(signals), int(mismatch != "initial"))
+                self.assertNotIn(SECRET, str(report))
 
     def parse(self, text):
         output = StringIO()

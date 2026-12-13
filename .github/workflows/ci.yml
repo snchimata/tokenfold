@@ -155,7 +155,7 @@ jobs:
       matrix:
         os: [macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 5
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
         with:
@@ -170,6 +170,17 @@ jobs:
           test "${{ runner.environment }}" = github-hosted
           git rev-parse HEAD 'HEAD^{tree}'
           python3 -B tests/spikes/test_launchd_fixture.py -v
+          RUNNER_ENVIRONMENT=github-hosted python3 -I tests/spikes/launchd_fixture.py
+
+      - name: Qualify launchd proxy recovery on a disposable GUI runner
+        if: github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'launchd-proxy-qualification')
+        timeout-minutes: 15
+        env:
+          TOKENFOLD_LAUNCHD_FIXTURE: '1'
+          TOKENFOLD_LAUNCHD_PROXY: '1'
+        run: |
+          test "${{ runner.environment }}" = github-hosted
+          cargo build --locked --release -p tokenfold-proxy
           RUNNER_ENVIRONMENT=github-hosted python3 -I tests/spikes/launchd_fixture.py
 
   raw-transport-qualification:

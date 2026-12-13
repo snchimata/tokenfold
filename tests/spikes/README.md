@@ -140,6 +140,14 @@ If verification fails, leave the runner to be discarded; don't force a
 label-based unload. Only the sanitized report and checkout IDs belong in
 the evidence record, never the raw manager output.
 
+On a draft only, the additional `launchd-proxy-qualification` label opts in
+to a separate real-proxy probe. It builds the locked release proxy, binds a
+random loopback port without persistence, and checks that launchd replaces a
+killed instance with a different healthy PID within ten seconds. It checks
+the loaded job against the health PID before signaling and before removal.
+If identity is ambiguous the probe fails; discard the disposable runner.
+A skipped step is not evidence of recovery.
+
 A pass describes that OS build's observed behavior. It does not establish
 a stable ownership API, verify disabled overrides or qualify Tokenfold's
 own startup, restart or login lifecycle.

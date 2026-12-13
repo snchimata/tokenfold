@@ -172,6 +172,8 @@ test("launchd evidence is confined to an opt-in, read-only same-repository Mac j
   assert.match(fixture, /permissions:\n\s+contents: read/);
   assert.match(fixture, /persist-credentials: false/);
   assert.match(fixture, /test "\$\{\{ runner.environment \}\}" = github-hosted[\s\S]*python3 -I tests\/spikes\/launchd_fixture\.py/);
+  assert.ok(fixture.includes("github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'launchd-proxy-qualification')"));
+  assert.match(fixture, /TOKENFOLD_LAUNCHD_PROXY: '1'[\s\S]*cargo build --locked --release -p tokenfold-proxy[\s\S]*RUNNER_ENVIRONMENT=github-hosted python3 -I tests\/spikes\/launchd_fixture\.py/);
   assert.match(job("test"), /python3 -B tests\/spikes\/test_launchd_fixture\.py/);
   assert.doesNotMatch(fixture, /sudo|continue-on-error:|secrets\.|: write|\|\| true|upload-artifact/);
 });
