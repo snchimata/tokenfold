@@ -399,6 +399,15 @@ test("Linux SDK wheels use pinned manylinux tooling without the release-archive 
   assert.match(sdk, /python -m pip install --no-deps dist\/\*\.whl\s+python -m pytest python-tests -q/);
 });
 
+test("optional SDK lanes exercise FastAPI and Bedrock without skips", () => {
+  const sdk = readFileSync(new URL("../.github/workflows/sdk-artifacts.yml", import.meta.url), "utf8");
+  const lane = sdk.slice(sdk.indexOf("Optional agent integrations"), sdk.indexOf("LiteLLM pre-call hook"));
+  assert.ok(lane.includes("deps=(langgraph openai-agents fastapi botocore)"));
+  assert.ok(lane.includes("test_sdk_asgi.py::test_documented_fastapi_registration_rewrites_only_the_request"));
+  assert.ok(lane.includes("test_sdk_bedrock.py::TestBedrockPreparation::test_aws_serializer_accepts_the_prepared_kwargs_for_both_operations"));
+  assert.ok(lane.includes('findall(".//skipped")'));
+});
+
 test("Python SDK artifact gates exercise the 3.11 floor and reuse the release wheel", () => {
   const sdk = readFileSync(new URL("../.github/workflows/sdk-artifacts.yml", import.meta.url), "utf8");
   const publish = readFileSync(new URL("../.github/workflows/publish-packages.yml", import.meta.url), "utf8");

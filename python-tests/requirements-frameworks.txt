@@ -2,3 +2,5 @@
 agno==3.3.3
 autogen-core==0.7.5
 strands-agents==1.69.0
+botocore==1.44.23
+fastapi==0.162.4

@@ -90,13 +90,17 @@ jobs:
           if [[ "${{ matrix.runtime.python }}" == 3.11 ]]; then
             deps=(-r python-tests/requirements-frameworks.txt)
           else
-            deps=(langgraph openai-agents)
+            deps=(langgraph openai-agents fastapi botocore)
           fi
           python -m pip install "${wheel[0]}[agno,autogen,crewai,langchain,strands]" pytest "${deps[@]}"
           python -m pip check
-          python -c 'import agents, agno, autogen_core, crewai, langchain_core, langgraph, strands'
+          python -c 'import agents, agno, autogen_core, botocore, crewai, fastapi, langchain_core, langgraph, strands'
           python -m pytest python-tests/test_langchain_*.py python-tests/test_handoff_examples.py \
-            python-tests/test_{agno,autogen,crewai,strands}.py -q
+            python-tests/test_{agno,autogen,crewai,strands}.py \
+            python-tests/test_sdk_asgi.py::test_documented_fastapi_registration_rewrites_only_the_request \
+            python-tests/test_sdk_bedrock.py::TestBedrockPreparation::test_aws_serializer_accepts_the_prepared_kwargs_for_both_operations \
+            -v --junitxml="$RUNNER_TEMP/frameworks.xml"
+          python -I -c 'import sys, xml.etree.ElementTree as ET; sys.exit(bool(ET.parse(sys.argv[1]).findall(".//skipped")))' "$RUNNER_TEMP/frameworks.xml"
       - name: LiteLLM pre-call hook (minimum and latest)
         if: matrix.platform.target == 'x86_64-unknown-linux-gnu'
         shell: bash
