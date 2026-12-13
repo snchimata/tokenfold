@@ -1217,6 +1217,11 @@ explicit TOON output codec.
 
 ### Recoverable lossy pruning
 
+**Pilot only.** Recoverable does not mean answer-preserving. In the
+[executable pruning pilot](eval/pruning_protocol.md), a consumer summed the
+visible credits as 103 cents instead of 234. Retrieve missing rows before
+computing totals or making claims about the whole result set.
+
 Native 0.7 compression keeps JSON readable by default, and column folding is
 opt-in. Large heterogeneous JSON arrays can also use recoverable pruning when
 strict context budgets apply:

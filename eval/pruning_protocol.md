@@ -38,3 +38,19 @@ Keep the report local. Reviewers should check each question, expected answer,
 computed answer, dropped rows and recovery costs against the pinned generator.
 Record reviewer identity, revision, report digest and disposition separately;
 an automated score is not a review.
+
+## Observed outcomes (not human reviewed)
+
+Windows x86_64, CPython 3.12.14, local debug CLI SHA-256
+`47889ed7f09e17ed3e7c264f65a012bebad31a8b8aa8784fc9762e54f76e2532`.
+Original and lossless scored 5/5 in both cohorts. Neither cohort passed.
+
+| Generator revision | Pruned | Failures | Full retrieval |
+| --- | --- | --- | --- |
+| a36619e, original | 3/5 | Patch and archive answers missing; logs, tests and tool calls did not prune | 5/5 |
+| 6c2fc9a, verbose trace | 1/5 | Log, patch and archive answers missing; wallet total 103 instead of 234 | 5/5 |
+
+All five verbose cases dropped rows. For the wallet task, lossless cost
+3,680 tokens; pruning cost 2,739 plus 2,452 for recovery. Full recovery
+exceeded the lossless count in every case that dropped rows. No workload
+is validated for standalone pruning by these results.
