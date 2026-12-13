@@ -106,6 +106,13 @@ impl Receipt {
     }
 
     pub fn from_report(id: String, local: bool, report: &CompressionReport) -> Option<Self> {
+        if report.saved_tokens
+            != report
+                .original_tokens
+                .saturating_sub(report.compressed_tokens)
+        {
+            return None;
+        }
         let feature_digest = report.feature_digest.clone()?;
         Some(Self {
             kind: Kind::TokenfoldProxyReceipt,
@@ -260,6 +267,10 @@ pub fn read_verified(file: impl Read) -> io::Result<Receipt> {
         && receipt.schema_version == 1
         && valid_id(&receipt.request_id)
         && receipt.valid_diff()
+        && receipt.saved_tokens
+            == receipt
+                .original_tokens
+                .saturating_sub(receipt.compressed_tokens)
         && receipt.valid_cost()
         && receipt.valid_stabilization()
         && receipt.feature_digest.as_deref().is_none_or(is_digest)
@@ -279,7 +290,7 @@ mod tests {
     use crate::report::RetrievalReport;
     use crate::token_estimator::{ByteHeuristicEstimator, TokenEstimator};
 
-    fn fixture(markers: usize, stored: usize) -> Receipt {
+    fn report_fixture(markers: usize, stored: usize) -> CompressionReport {
         let mut report = CompressionReport::new(
             20,
             10,
@@ -300,7 +311,16 @@ mod tests {
             persisted_original_bytes: stored,
             skipped_original_bytes: 0,
         });
-        Receipt::from_report("0123456789abcdef".into(), false, &report).unwrap()
+        report
+    }
+
+    fn fixture(markers: usize, stored: usize) -> Receipt {
+        Receipt::from_report(
+            "0123456789abcdef".into(),
+            false,
+            &report_fixture(markers, stored),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -325,6 +345,27 @@ mod tests {
                 valid
             );
         }
+    }
+
+    #[test]
+    fn savings_must_match_token_counts_even_when_net_cost_agrees() {
+        let mut report = report_fixture(1, 6);
+        report.saved_tokens += 1;
+        assert!(Receipt::from_report("0123456789abcdef".into(), false, &report).is_none());
+
+        let mut receipt = fixture(1, 6);
+        receipt.saved_tokens = 11;
+        receipt.record_retrieval_cost(Some(3));
+        assert!(read_verified(serde_json::to_vec(&receipt).unwrap().as_slice()).is_err());
+
+        // Expansion is permitted but cannot claim positive savings.
+        receipt.compressed_tokens = 25;
+        receipt.saved_tokens = 0;
+        receipt.record_retrieval_cost(Some(3));
+        assert!(read_verified(serde_json::to_vec(&receipt).unwrap().as_slice()).is_ok());
+        receipt.saved_tokens = 1;
+        receipt.record_retrieval_cost(Some(3));
+        assert!(read_verified(serde_json::to_vec(&receipt).unwrap().as_slice()).is_err());
     }
 
     #[test]

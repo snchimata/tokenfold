@@ -1648,8 +1648,9 @@ tokenfold inspect --request-id 0123456789abcdef --receipts-dir /private/receipts
 
 Use the 16 lowercase hexadecimal characters from the receipt header, not the
 caller request ID. Omit `--receipts-dir` to use the configured proxy directory.
-The command reads a single private regular file, checks its canonical schema
-and matching ID, and prints JSON. This is not a cryptographic signature:
+The command reads a single private regular file, checks its canonical schema,
+matching ID and token savings, and prints JSON. Saved tokens must equal the
+original count minus the compressed count, floored at zero. This is not a cryptographic signature:
 use a trusted directory. Missing, expired or invalid files fail without
 printing their contents. Do not mix this lookup with preview flags.
 
