@@ -214,6 +214,10 @@ pub struct MeasurementSpec {
     /// Isolated source spans by role, not a partition of the whole request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocks: Option<BTreeMap<String, SimulationBlock>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_prefix_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_alignment: Option<f64>,
     /// 1-based attempt number within `request_id` (retries and agent steps increment it).
     pub attempt: u32,
     pub model: Option<ModelResolution>,
@@ -244,6 +248,8 @@ impl MeasurementSpec {
             agent_label: None,
             project_hash: None,
             blocks: None,
+            stable_prefix_sha256: None,
+            prefix_alignment: None,
             attempt: 1,
             model: None,
             policy_revision: None,
@@ -279,6 +285,8 @@ impl MeasurementSpec {
             agent_label: self.agent_label.clone(),
             project_hash: self.project_hash.clone(),
             blocks: self.blocks.clone(),
+            stable_prefix_sha256: self.stable_prefix_sha256.clone(),
+            prefix_alignment: self.prefix_alignment,
             attempt: self.attempt,
             model: self.model.clone(),
             policy_revision: self.policy_revision.clone(),
@@ -318,6 +326,10 @@ pub struct MeasurementEvent {
     /// Isolated source spans by role, not a partition of the whole request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocks: Option<BTreeMap<String, SimulationBlock>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_prefix_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_alignment: Option<f64>,
     pub attempt: u32,
     pub model: Option<ModelResolution>,
     pub policy_revision: Option<String>,
@@ -387,6 +399,14 @@ pub fn parse_event(json: &str) -> Result<MeasurementEvent, TokenFoldError> {
     {
         return Err(TokenFoldError::InvalidInput(
             "invalid measurement feature digest".into(),
+        ));
+    }
+    if !crate::report::valid_prefix(
+        event.stable_prefix_sha256.as_deref(),
+        event.prefix_alignment,
+    ) {
+        return Err(TokenFoldError::InvalidInput(
+            "invalid measurement prefix diagnostics".into(),
         ));
     }
     Ok(event)
@@ -1000,6 +1020,27 @@ mod tests {
     }
 
     #[test]
+    fn measurement_prefix_is_optional_and_round_trips() {
+        let mut spec = spec();
+        let wire = serde_json::to_value(&spec).unwrap();
+        assert!(wire.get("stable_prefix_sha256").is_none());
+        assert!(wire.get("prefix_alignment").is_none());
+        spec.stable_prefix_sha256 = Some("a".repeat(64));
+        spec.prefix_alignment = Some(0.75);
+        let (_, events) = forward(b"{}", spec);
+        let wire = serde_json::to_value(&events[0]).unwrap();
+        assert_eq!(wire["stable_prefix_sha256"], "a".repeat(64));
+        assert_eq!(wire["prefix_alignment"], 0.75);
+        assert_eq!(parse_event(&wire.to_string()).unwrap(), events[0]);
+        let mut invalid = wire;
+        invalid["prefix_alignment"] = (-0.1).into();
+        assert!(parse_event(&invalid.to_string()).is_err());
+        invalid["prefix_alignment"] = 1.0.into();
+        invalid["stable_prefix_sha256"] = "invalid".into();
+        assert!(parse_event(&invalid.to_string()).is_err());
+    }
+
+    #[test]
     fn measurement_blocks_are_optional_and_round_trip() {
         let mut spec = spec();
         assert!(serde_json::to_value(&spec).unwrap().get("blocks").is_none());
@@ -1463,6 +1504,7 @@ mod tests {
             .as_object()
             .unwrap()
             .keys()
+            .filter(|key| !matches!(key.as_str(), "stable_prefix_sha256" | "prefix_alignment"))
             .collect::<Vec<_>>();
         assert_eq!(schema_keys, expected_keys);
         assert_eq!(

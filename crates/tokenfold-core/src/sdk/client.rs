@@ -377,6 +377,10 @@ impl SdkClient {
         let projected = draft.projected_after.map(|count| count as u64);
         let waste = draft.waste.take();
         let blocks = draft.blocks.take();
+        let prefix = draft
+            .simulation_prefix
+            .take()
+            .filter(|_| projected.is_some());
         let decision = super::finish(draft).map_err(safe_error)?;
         let tokens_after = if decision.mode == SupportMode::Passthrough {
             decision.tokens_before
@@ -393,6 +397,8 @@ impl SdkClient {
             would_save: decision.would_save,
             exact: decision.exact && tokens_after.is_some(),
             waste,
+            prefix_alignment: prefix.as_ref().map(|p| p.prefix_alignment),
+            stable_prefix_sha256: prefix.map(|p| p.stable_prefix_sha256),
             blocks: if adapter.is_some() {
                 blocks
             } else {

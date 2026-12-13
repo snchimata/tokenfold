@@ -17,6 +17,8 @@
     "project_hash": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
     "status": { "const": "observed" },
     "projected_saved_tokens": { "$ref": "#/$defs/count" },
+    "stable_prefix_sha256": {"type":"string","pattern":"^[0-9a-f]{64}$"},
+    "prefix_alignment": {"type":"number","minimum":0,"maximum":1},
     "blocks": {
       "type": "object",
       "propertyNames": { "enum": ["system", "user", "assistant", "tool_definitions", "tool_results", "reasoning", "media", "other"] },

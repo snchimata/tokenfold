@@ -473,6 +473,7 @@ struct Draft {
     projected_after: Option<usize>,
     waste: Option<crate::report::SimulationWaste>,
     blocks: Option<crate::report::SimulationBlocks>,
+    simulation_prefix: Option<crate::report::PrefixDiagnostics>,
     kind: String,
     format: InputFormat,
     mode: SupportMode,
@@ -761,6 +762,7 @@ fn prepare_with_diagnostics(
                 projected_after: None,
                 waste: None,
                 blocks: None,
+                simulation_prefix: None,
                 text,
                 kind,
                 format,
@@ -892,6 +894,7 @@ fn prepare_with_diagnostics(
         projected_after,
         waste,
         blocks: None,
+        simulation_prefix: None,
         text,
         kind,
         format,
@@ -1086,6 +1089,7 @@ fn finish_until(
             projected_after: None,
             waste: None,
             blocks: None,
+            simulation_prefix: None,
             kind,
             format,
             mode,
@@ -1154,6 +1158,7 @@ pub struct ProviderPreparation {
     pub invalid_tool_json: bool,
     pub quality: Option<crate::report::QualityReport>,
     pub simulation_blocks: Option<crate::report::SimulationBlocks>,
+    pub simulation_prefix: Option<crate::report::PrefixDiagnostics>,
 }
 
 #[doc(hidden)]
@@ -1482,6 +1487,7 @@ fn plan_provider_call_with_diagnostics(
         projected_after,
         waste,
         blocks: preparation.simulation_blocks,
+        simulation_prefix: preparation.simulation_prefix,
         // The binding returns the original host object, not the classification shape.
         text: if shape_only { String::new() } else { request },
         kind: "json_messages".into(),

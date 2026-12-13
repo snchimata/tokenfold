@@ -10058,6 +10058,78 @@ fn provider_events_count_isolated_source_blocks_without_logging_their_contents()
 }
 
 #[test]
+fn observe_reports_only_unambiguous_secret_free_wire_prefixes() {
+    let cases = [
+        (
+            "/v1/chat/completions",
+            r#"{ "model":"gpt-4o","messages":[{"role":"system","content":"one"}, {"role":"system","content":"private-prefix-two"}"#,
+            r#",{"role":"user","content":"question"}]}"#,
+            true,
+        ),
+        (
+            "/v1/responses",
+            r#"{"model":"gpt-4o","instructions": "private-prefix-guide""#,
+            r#","input":"question"}"#,
+            true,
+        ),
+        (
+            "/v1/messages",
+            r#"{"model":"claude-test","system":[{"type":"text", "text":"private-prefix-guide"}]"#,
+            r#","messages":[{"role":"user","content":"question"}]}"#,
+            true,
+        ),
+        (
+            "/v1beta/models/gemini-2.5-flash:generateContent",
+            r#"{"systemInstruction":{"parts":[{"text":"private-prefix-guide"}]}"#,
+            r#","contents":[{"role":"user","parts":[{"text":"question"}]}]}"#,
+            true,
+        ),
+        (
+            "/v1/responses",
+            r#"{"model":"gpt-4o","instructions":"private-prefix-one","instructions":"private-prefix-two""#,
+            r#","input":"question"}"#,
+            false,
+        ),
+        (
+            "/v1/responses",
+            r#"{"model":"gpt-4o","instructions":"sk-proj-synthetic_frozen_prefix_never_a_key""#,
+            r#","input":"question"}"#,
+            false,
+        ),
+    ];
+    let (addr, _) = spawn_echo_upstream_for(cases.len());
+    let proxy = ProxyProcess::start(
+        &format!("http://{addr}"),
+        &[
+            "--workers",
+            "1",
+            "--observe",
+            "--upstream-provider",
+            "gemini",
+        ],
+    );
+    for (path, prefix, suffix, _) in cases {
+        ureq::post(proxy.url(path))
+            .header("Content-Type", "application/json")
+            .send(format!("{prefix}{suffix}").as_bytes())
+            .unwrap();
+    }
+    let events = wait_for_events(&proxy, cases.len());
+    assert_eq!(events.len(), cases.len());
+    for (event, (path, prefix, _, safe)) in events.iter().zip(cases) {
+        assert_eq!(
+            event.stable_prefix_sha256,
+            safe.then(|| tokenfold_core::retrieval_store::hex_sha256(prefix.as_bytes())),
+            "{path}"
+        );
+        assert_eq!(event.prefix_alignment, safe.then_some(1.0), "{path}");
+    }
+    let log = proxy.stderr_snapshot();
+    assert!(!log.contains("private-prefix-"));
+    assert!(!log.contains("synthetic_frozen_prefix"));
+}
+
+#[test]
 fn observe_counts_provider_source_blocks_in_stable_and_token_modes() {
     let system = r#"{"role":"system","content":"guide"}"#;
     let user = r#"{"role":"user", "content":"private-block-query"}"#;

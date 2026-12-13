@@ -1222,6 +1222,69 @@ fn folded_refuses_input_with_an_ambiguous_existing_dictionary_frame() {
 }
 
 #[test]
+fn anthropic_inspect_and_simulate_only_fingerprint_safe_raw_system_prefixes() {
+    let inspect = [
+        "inspect",
+        "-",
+        "--format",
+        "anthropic",
+        "--fidelity",
+        "lossless",
+        "--receipt-format",
+        "json",
+    ];
+    let mut text = inspect;
+    text[7] = "text";
+    let simulate = ["simulate", "--protocol", "anthropic_messages"];
+    let prefix = r#"{ "model":"claude-sonnet-4-6", "system" : "private-canary\u0021""#;
+    let digest = tokenfold_core::retrieval_store::hex_sha256(prefix.as_bytes());
+    for args in [&inspect[..], &text[..], &simulate[..]] {
+        for (head, suffix, safe) in [
+            (prefix, "first", true),
+            (prefix, "second", true),
+            (r#"{"model":"claude-sonnet-4-6""#, "missing", false),
+            (
+                r#"{"model":"claude-sonnet-4-6","system":"private-canary","system":"other""#,
+                "duplicate",
+                false,
+            ),
+            (
+                r#"{"model":"claude-sonnet-4-6","system":"sk-TESTONLY0123456789abcdefghijkl""#,
+                "secret",
+                false,
+            ),
+        ] {
+            let request = format!(
+                r#"{head} , "messages":[{{"role":"user","content":"suffix-canary-{suffix}"}}]}}"#
+            );
+            let out = run_stdin(args, request.as_bytes());
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for channel in [&stdout, &String::from_utf8_lossy(&out.stderr)] {
+                assert!(!channel.contains("canary") && !channel.contains("TESTONLY"));
+            }
+            if suffix == "duplicate" && !out.status.success() {
+                assert_eq!(out.status.code(), Some(2));
+                assert!(stdout.is_empty());
+                continue;
+            }
+            assert!(out.status.success(), "{args:?} {suffix}");
+            if args == text {
+                assert_eq!(stdout.contains(&digest), safe);
+                continue;
+            }
+            let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            if safe {
+                assert_eq!(report["stable_prefix_sha256"], digest);
+                assert_eq!(report["prefix_alignment"], 1.0);
+            } else {
+                assert!(report.get("stable_prefix_sha256").is_none());
+                assert!(report.get("prefix_alignment").is_none());
+            }
+        }
+    }
+}
+
+#[test]
 fn inspect_reports_an_anthropic_system_date_without_echoing_the_prompt() {
     let output = run_stdin(
         &[

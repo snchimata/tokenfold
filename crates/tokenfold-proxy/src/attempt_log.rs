@@ -124,6 +124,8 @@ impl AttemptLog {
         safe.agent_label = None;
         safe.project_hash = None;
         safe.blocks = None;
+        safe.stable_prefix_sha256 = None;
+        safe.prefix_alignment = None;
         safe.auth_kind = None;
         if let Some(estimator) = &mut safe.estimator {
             estimator.model = None;

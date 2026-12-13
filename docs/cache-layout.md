@@ -61,10 +61,18 @@ model, and route. A missing counter is unknown, not zero; local token savings
 are not provider cache reads. See the
 [proxy measurement notes](../README.md#drop-in-proxy-for-openai-compatible-clients).
 
-`tokenfold inspect` currently previews compression savings. It does not print a
-stable-prefix hash, and the proxy's feature digest identifies compression
-policy, not the bytes of a replayed prefix. Stable-prefix diagnostics are
-separate from the behavior described here.
+For explicit provider previews, `tokenfold inspect`, simulation and proxy
+events can report `stable_prefix_sha256`. It hashes the original request
+from byte zero through the end of the Anthropic system value, last leading
+Chat system message, Responses instructions or Gemini system instruction
+(where supported). Earlier fields and whitespace count. Treat this digest
+as correlatable metadata, not a cache hit or a compression policy digest.
+
+`prefix_alignment` is the fraction of those bytes shared consecutively
+from byte zero with the projected or forwarded prefix (1 means the entire
+original prefix matched). Diagnostics are optional: both bodies must fit
+64 KiB, and ambiguous input, detected secrets or expired inspection time
+can suppress them.
 
 For an explicitly declared provider request, `tokenfold inspect --format
 anthropic --fidelity lossless --receipt-format json` (or `--format openai`)

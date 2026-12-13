@@ -1126,6 +1126,13 @@ fn receipt_bytes(
     {
         bytes.extend_from_slice(format!("\nfeature_digest: {digest}").as_bytes());
     }
+    if matches!(format, ReceiptFormatArg::Text)
+        && let (Some(hash), Some(score)) = (&report.stable_prefix_sha256, report.prefix_alignment)
+    {
+        bytes.extend_from_slice(
+            format!("\nstable_prefix_sha256: {hash}\nprefix_alignment: {score}").as_bytes(),
+        );
+    }
     bytes.push(b'\n');
     Ok(bytes)
 }

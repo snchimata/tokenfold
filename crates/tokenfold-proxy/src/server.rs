@@ -2505,6 +2505,23 @@ fn handle_passthrough(
     {
         spec.blocks = Some(counts.into_iter().map(|(k, v)| (k.to_owned(), v)).collect());
     }
+    if let Some(format) = block_format
+        && !observation_redacted
+        && !report
+            .as_ref()
+            .is_some_and(CompressionReport::redaction_applied)
+        && let Some(Some(prefix)) = recover_private(|| {
+            tokenfold_adapters::observation::prefix_diagnostics(
+                &body,
+                &forward_body,
+                format,
+                &inspection_expired,
+            )
+        })
+    {
+        spec.stable_prefix_sha256 = Some(prefix.stable_prefix_sha256);
+        spec.prefix_alignment = Some(prefix.prefix_alignment);
+    }
     let forward_body = match forward_body {
         Cow::Borrowed(_) => body,
         Cow::Owned(bytes) => {

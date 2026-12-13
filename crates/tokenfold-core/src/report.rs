@@ -27,6 +27,10 @@ pub struct CompressionReport {
     pub encoding: Option<EncodingReport>,
     pub pruning: Option<PruningReport>,
     pub cache: Option<CacheReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_prefix_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_alignment: Option<f64>,
     pub retrieval: Option<RetrievalReport>,
     pub output_savings: Option<OutputSavingsReport>,
     pub bypass: Option<BypassReport>,
@@ -60,6 +64,17 @@ pub struct CompressionReport {
     pub warnings: Vec<Warning>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrefixDiagnostics {
+    pub stable_prefix_sha256: String,
+    pub prefix_alignment: f64,
+}
+
+pub(crate) fn valid_prefix(digest: Option<&str>, alignment: Option<f64>) -> bool {
+    digest.is_none_or(crate::features::is_digest)
+        && alignment.is_none_or(|ratio| (0.0..=1.0).contains(&ratio))
+}
+
 /// Metadata-only view of the built-in SDK Observe plan; no source or output bytes.
 #[derive(Debug, Serialize)]
 pub struct SimulationReport {
@@ -76,6 +91,10 @@ pub struct SimulationReport {
     pub waste: Option<SimulationWaste>,
     /// Isolated source-block counts, not a partition of the whole-request token count.
     pub blocks: Option<SimulationBlocks>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_prefix_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_alignment: Option<f64>,
     pub receipt: CompressionReport,
 }
 
@@ -149,6 +168,10 @@ impl CompressionReport {
             .feature_digest
             .as_deref()
             .is_none_or(crate::features::is_digest)
+            || !valid_prefix(
+                report.stable_prefix_sha256.as_deref(),
+                report.prefix_alignment,
+            )
         {
             return Err(ReportParseError::Malformed);
         }
@@ -194,6 +217,8 @@ impl CompressionReport {
             encoding: None,
             pruning: None,
             cache: None,
+            stable_prefix_sha256: None,
+            prefix_alignment: None,
             retrieval: None,
             output_savings: None,
             bypass: None,
@@ -749,7 +774,12 @@ mod tests {
             .as_object()
             .unwrap()
             .keys()
-            .filter(|key| key.as_str() != "feature_digest")
+            .filter(|key| {
+                !matches!(
+                    key.as_str(),
+                    "feature_digest" | "stable_prefix_sha256" | "prefix_alignment"
+                )
+            })
             .collect::<Vec<_>>();
         assert_eq!(schema_keys, expected_keys);
         assert_eq!(
@@ -784,7 +814,10 @@ mod tests {
                 .as_object()
                 .unwrap()
                 .keys()
-                .filter(|key| key.as_str() != "feature_digest")
+                .filter(|key| !matches!(
+                    key.as_str(),
+                    "feature_digest" | "stable_prefix_sha256" | "prefix_alignment"
+                ))
                 .collect::<Vec<_>>(),
             expected.as_object().unwrap().keys().collect::<Vec<_>>(),
         );
@@ -798,6 +831,29 @@ mod tests {
                 assert!(unit.get(name.as_str().unwrap()).is_some(), "{name}");
             }
         }
+    }
+
+    #[test]
+    fn versioned_report_prefix_round_trips() {
+        let bytes = include_bytes!("../../../tests/fixtures/compression_report_v2_2_writer.json");
+        let mut wire: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        wire["stable_prefix_sha256"] = "a".repeat(64).into();
+        wire["prefix_alignment"] = 0.75.into();
+        let report =
+            CompressionReport::parse_versioned(&serde_json::to_vec(&wire).unwrap()).unwrap();
+        assert_eq!(report.prefix_alignment, Some(0.75));
+        assert_eq!(report.stable_prefix_sha256, Some("a".repeat(64)));
+        let round_trip = serde_json::to_value(report).unwrap();
+        assert_eq!(
+            round_trip["stable_prefix_sha256"],
+            wire["stable_prefix_sha256"]
+        );
+        assert_eq!(round_trip["prefix_alignment"], wire["prefix_alignment"]);
+        wire["prefix_alignment"] = 1.01.into();
+        assert!(CompressionReport::parse_versioned(&serde_json::to_vec(&wire).unwrap()).is_err());
+        wire["prefix_alignment"] = 0.0.into();
+        wire["stable_prefix_sha256"] = "A".repeat(64).into();
+        assert!(CompressionReport::parse_versioned(&serde_json::to_vec(&wire).unwrap()).is_err());
     }
 
     #[test]
@@ -835,7 +891,12 @@ mod tests {
                 .keys()
                 .filter(|key| !matches!(
                     key.as_str(),
-                    "mode" | "would_save" | "sdk_accounting" | "passthrough"
+                    "mode"
+                        | "would_save"
+                        | "sdk_accounting"
+                        | "passthrough"
+                        | "stable_prefix_sha256"
+                        | "prefix_alignment"
                 ))
                 .collect::<Vec<_>>(),
             expected.as_object().unwrap().keys().collect::<Vec<_>>(),
