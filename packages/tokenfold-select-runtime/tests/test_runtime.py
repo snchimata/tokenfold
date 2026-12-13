@@ -129,9 +129,39 @@ class WorkerTests(unittest.TestCase):
             scorer.return_value._load.assert_called_once()
             self.assertEqual([r['op'] for r in self.responses(output)],['ready','ready','closed'])
     def test_offline_audit_blocks_network_and_descendants(self):
-        for event in ('socket.connect','socket.getaddrinfo','socket.bind','subprocess.Popen','os.system'):
+        for event in ('socket.connect','socket.getaddrinfo','socket.bind','socket.sendto','socket.sendmsg',
+                      'subprocess.Popen','os.system'):
             with self.assertRaises(ValueError):worker.offline(event,())
         worker.offline('open',())
+    def test_worker_rejects_unconnected_datagrams_before_send(self):
+        # Audit hooks cannot be removed. Run the real worker entry point in its own interpreter.
+        import subprocess
+        probe = """
+import socket, sys, unittest
+sys.path.insert(0, sys.argv[1])
+from tokenfold_select_runtime import worker
+
+def probe(*_):
+    check = unittest.TestCase()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        with check.assertRaisesRegex(ValueError, 'offline_direct_child_only'):
+            sender.sendto(b'test', address)
+        if hasattr(sender, 'sendmsg'):
+            with check.assertRaisesRegex(ValueError, 'offline_direct_child_only'):
+                sender.sendmsg([b'test'], [], 0, address)
+    with check.assertRaises(BlockingIOError):
+        receiver.recvfrom(16)
+    return True
+
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+    receiver.bind(('127.0.0.1', 0))
+    receiver.setblocking(False)
+    address = receiver.getsockname()
+    worker.serve = probe
+    assert worker.main() is True, 'worker did not run probe'
+"""
+        subprocess.run([sys.executable, '-I', '-B', '-c', probe, str(Path(worker.__file__).resolve().parents[1])],
+                       check=True, timeout=10)
     def test_frames_are_bounded_strict_and_monotonic(self):
         import struct
         for data in (struct.pack('<I',1048577),struct.pack('<I',0)):

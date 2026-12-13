@@ -47,6 +47,14 @@ gh pr merge --squash --delete-branch    # once CI is green
 Run the checks in [AGENTS.md](AGENTS.md) before opening the PR; CI runs the
 same ones.
 
+For a Linux development environment, open the repository in a Dev Containers
+client. [The container](.devcontainer/devcontainer.json) runs as a non-root
+user and checks Rust, Node, Python and maturin on creation. Its first build
+requires network access. Install Python test dependencies in the active
+virtual environment with `python -m pip install -r python-tests/requirements-sdk.txt`.
+When changing toolchains, refresh the image digests and run
+`python3 .devcontainer/check.py --pins-only` (Python 3.11+).
+
 For the 0.7 large-JSON (C10) check, run
 `python benchmarks/run --seed 42 --profile c10` on an otherwise idle machine.
 It uses one build job and writes the exact 2 MB fixture's digests, raw warm

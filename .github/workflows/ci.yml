@@ -46,6 +46,11 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: bash scripts/lint-workflows.sh
+      - name: Check public guide exports and development toolchain pins
+        run: |
+          python3 -I scripts/test_generate_llms.py
+          python3 -I scripts/generate_llms.py --check
+          python3 -I .devcontainer/check.py --pins-only
       - run: cargo fmt --all --check
       - run: python3 scripts/check-release-versions.py
       - run: cargo clippy --workspace --all-targets -- -D warnings
@@ -236,6 +241,19 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo build --release --locked -p tokenfold-cli -p tokenfold-proxy
+      - name: Verify offline CLI and proxy destinations before uploading
+        run: |
+          set -euo pipefail
+          if ! command -v strace; then
+            sudo -n apt-get update
+            sudo -n apt-get install -y --no-install-recommends strace
+          fi
+          sudo -n unshare --net -- bash -euc '
+            ip link set dev lo up
+            exec setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs \
+              env -i PATH=/usr/bin:/bin timeout 60 python3 -I scripts/test_offline_routes.py \
+              target/release/tokenfold target/release/tokenfold-proxy
+          ' _ "$(id -u)" "$(id -g)"
       - uses: actions/upload-artifact@v7
         with:
           name: linux-binaries

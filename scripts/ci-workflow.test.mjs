@@ -107,6 +107,13 @@ test("stock Linux launcher qualification runs the 602-second probe inside the ex
   assert.doesNotMatch(qualification, /continue-on-error:|TOKENFOLD_PROXY_UPSTREAM_TIMEOUT_SECS/);
 });
 
+test("offline release smoke runs unprivileged before artifact upload and docs cannot drift", () => {
+  const linux = job("linux-binaries");
+  assert.match(linux, /unshare --net[\s\S]*setpriv --reuid=[\s\S]*test_offline_routes\.py[\s\S]*target\/release\/tokenfold target\/release\/tokenfold-proxy[\s\S]*actions\/upload-artifact/);
+  assert.match(job("lint"), /generate_llms\.py --check/);
+  assert.match(job("lint"), /\.devcontainer\/check\.py --pins-only/);
+});
+
 test("Linux service probe uses a separate manager and a namespace-local TLS origin", () => {
   const qualification = job("named-client-loopback");
   const probe = readFileSync(new URL("../tests/spikes/systemd_loopback.sh", import.meta.url), "utf8");

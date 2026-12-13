@@ -53,7 +53,19 @@ provider traffic. For an enforced air gap, deny egress in the host, container,
 or network policy. `TOKENFOLD_OFFLINE=1` refuses optional Select dependency
 provisioning; it does not disable intentionally configured proxy routes or an
 application's provider client. `python -B -m tokenfold_select_runtime verify APPROVAL`
-checks local approval pins without running the worker. CI checks the standalone
+checks local approval pins without running the worker.
+
+There is no extra telemetry endpoint. Forwarding uses the selected upstream
+and its configured network path (including DNS and applicable environment
+gateways; use `--no-env-proxy` for direct connections). External agents,
+installer downloads, package managers, update tools and live evaluation are
+not governed by the Select provisioning switch. The Linux binary job traces
+IP connection and send attempts in a loopback-only namespace: local
+simulation, startup and health must not contact another IP endpoint, and
+forwarding may contact only the configured fixture, even on a redirect.
+This covers the exercised paths, not arbitrary external code or every OS.
+
+CI checks the standalone
 CLI and the Python and Node native libraries for known general HTTP client
 dependencies. The CLI still uses a fixed numeric-loopback health check for
 proxy discovery; the dependency check is not a network policy. A stateless

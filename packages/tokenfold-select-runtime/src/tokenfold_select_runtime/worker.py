@@ -36,7 +36,8 @@ def write_frame(stream,request_id,op,body):
 
 
 def offline(event,_):
-    if event in ('socket.connect','socket.getaddrinfo','socket.bind','subprocess.Popen','os.system'):
+    if event in ('socket.connect','socket.getaddrinfo','socket.bind','socket.sendto','socket.sendmsg',
+                 'subprocess.Popen','os.system'):
         raise ValueError('offline_direct_child_only')
 
 
