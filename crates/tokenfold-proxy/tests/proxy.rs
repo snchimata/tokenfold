@@ -124,6 +124,7 @@ impl ProxyProcess {
             .env_remove("TOKENFOLD_PROXY_ATTRIBUTION")
             .env_remove("TOKENFOLD_PROXY_RPM")
             .env_remove("TOKENFOLD_PROXY_TPM")
+            .env_remove("TOKENFOLD_PROXY_RESPONSE_CACHE")
             .env_remove("TOKENFOLD_PROXY_BUDGET_USD")
             .env_remove("TOKENFOLD_PROXY_BUDGET_PERIOD")
             .env_remove("TOKENFOLD_PROXY_BUDGET_ESTIMATED_BASIS")
@@ -9677,6 +9678,105 @@ fn retrieve_post_route_rejects_a_body_with_no_reference() {
 }
 
 // ---- /stats, /v1/retrieve/stats ----
+
+#[test]
+fn response_cache_is_opt_in_exact_and_never_bills_a_hit_twice() {
+    const JSON: &str = "application/json";
+    const SSE: &str = "text/event-stream";
+    const REPLY: &str = r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}"#;
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    for enabled in [false, true] {
+        let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let mut args = vec!["--workers", "1", "--no-env-proxy"];
+        if enabled {
+            args.push("--response-cache");
+        }
+        let proxy = ProxyProcess::start(&format!("http://{}", upstream.server_addr()), &args);
+        let provider = thread::spawn(move || {
+            let mut replies = vec![(200, JSON, false); if enabled { 3 } else { 2 }];
+            if enabled {
+                for case in [
+                    (200, JSON, true),
+                    (500, JSON, false),
+                    (200, JSON, false),
+                    (200, SSE, false),
+                ] {
+                    replies.extend([case; 2]);
+                }
+            }
+            for (status, mime, no_store) in replies {
+                let request = upstream
+                    .recv_timeout(Duration::from_secs(6))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(request.url(), "/v1/chat/completions");
+                let mut response = Response::from_string(if mime == SSE {
+                    "data: [DONE]\n\n"
+                } else {
+                    REPLY
+                })
+                .with_status_code(StatusCode(status))
+                .with_header(Header::from_bytes("Content-Type", mime).unwrap());
+                if no_store {
+                    response.add_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+                }
+                request.respond(response).unwrap();
+            }
+            upstream
+        });
+        let post = |credential: &str, body: &[u8], status: u16, hit: bool, expected: &str| {
+            let reply = client
+                .post(proxy.url("/v1/chat/completions"))
+                .header("Content-Type", JSON)
+                .header("Authorization", credential)
+                .send(body)
+                .unwrap();
+            assert_eq!(reply.status(), status);
+            assert_eq!(
+                reply
+                    .headers()
+                    .get("x-tokenfold-response-cache")
+                    .is_some_and(|v| v == "hit"),
+                hit
+            );
+            assert_eq!(body_text(reply), expected);
+        };
+        let a = "Bearer private-cache-a";
+        let b = "Bearer private-cache-b";
+        let body = chat_request("gpt-4o", false);
+        post(a, &body, 200, false, REPLY);
+        post(a, &body, 200, enabled, REPLY);
+        if enabled {
+            post(b, &body, 200, false, REPLY);
+            post(b, &body, 200, true, REPLY);
+            let mut other = body.clone();
+            other.push(b' '); // Same JSON value, distinct wire bytes.
+            post(a, &other, 200, false, REPLY);
+            post(a, &body, 200, true, REPLY);
+            for (model, stream, status, expected) in [
+                ("gpt-4.1", false, 200, REPLY), // Cache-Control: no-store
+                ("gpt-4o-2024-08-06", false, 500, REPLY),
+                ("gpt-4o", true, 200, REPLY), // Stream requested, JSON returned.
+                ("gpt-4.1-mini", false, 200, "data: [DONE]\n\n"),
+            ] {
+                let request = chat_request(model, stream);
+                for _ in 0..2 {
+                    post(a, &request, status, false, expected);
+                }
+            }
+        }
+        let upstream = provider.join().unwrap();
+        assert!(upstream.try_recv().unwrap().is_none());
+        let attempts = if enabled { 11 } else { 2 };
+        assert_eq!(wait_for_events(&proxy, attempts).len(), attempts);
+        assert!(!proxy.stderr_snapshot().contains("private-cache-"));
+    }
+}
 
 #[test]
 fn pricing_override_controls_budget_admission_settlement_and_route_validation() {

@@ -163,6 +163,9 @@ pub struct ProxyArgs {
     /// Anthropic response usage seen by the client; provider billing always stays untouched.
     #[arg(long, default_value = "provider", value_parser = ["provider", "uncompressed"])]
     pub client_usage: String,
+    /// Cache responses locally for repeated requests (loopback only).
+    #[arg(long)]
+    pub response_cache: bool,
     /// Stable pins per-session unit policy; token applies the current policy without a pin.
     #[arg(long, default_value = "stable", value_parser = ["stable", "token"])]
     pub cache_mode: String,
@@ -319,6 +322,7 @@ impl ProxyArgs {
             && self.model_routes.is_none()
             && self.output_steering.is_none()
             && !self.allow_trim
+            && !self.response_cache
             && !self.cache_advisor
             && !self.auto_cache_control
     }
@@ -418,6 +422,7 @@ impl ResolvedProxyArgs {
             ("idle_exit_secs", json!(a.idle_exit_secs)),
             ("stateless", json!(a.stateless)),
             ("no_compress", json!(a.no_compress)),
+            ("response_cache", json!(a.response_cache)),
             ("observe", json!(a.observe)),
             ("enforce_model_routes", json!(a.enforce_model_routes)),
             ("preset", json!(a.preset.to_ascii_lowercase())),
@@ -844,6 +849,17 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
     }
     for (invalid, id, message) in [
         (
+            args.response_cache
+                && (args.stateless
+                    || args.observe
+                    || !proxy_bind_address(&args.bind, sources["bind"])?
+                        .ip()
+                        .to_canonical()
+                        .is_loopback()),
+            "response_cache",
+            "--response-cache requires a loopback bind and cannot be combined with --stateless or --observe",
+        ),
+        (
             args.enforce_model_routes
                 && (args.model_routes.is_none() || args.observe || args.no_compress),
             "enforce_model_routes",
@@ -1078,6 +1094,31 @@ mod tests {
         ] {
             assert!(ProxyArgs::try_parse_from(["tokenfold-proxy", limit, "257"]).is_err());
         }
+    }
+
+    #[test]
+    fn response_cache_is_opt_in_and_loopback_only_after_merging() {
+        let resolve = |flags: &[&str]| {
+            let mut argv = vec!["tokenfold-proxy".into()];
+            argv.extend(flags.iter().map(OsString::from));
+            resolve_proxy_args(argv)
+        };
+        assert!(!resolve(&[]).unwrap().args.response_cache);
+        assert!(resolve(&["--response-cache"]).unwrap().args.response_cache);
+        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("tokenfold-response-cache-{stamp}.toml"));
+        std::fs::write(&path, "[proxy]\nresponse_cache=true").unwrap();
+        let config = path.to_str().unwrap();
+        let applied = resolve(&["--config", config]).unwrap();
+        assert!(!applied.args.uses_default_forwarding_limits());
+        assert_eq!(
+            applied.public_view().unwrap()["response_cache"],
+            json!({"value":true,"source":"config_file"})
+        );
+        for flag in ["--stateless", "--observe", "--bind=0.0.0.0:8080"] {
+            assert!(resolve(&["--config", config, flag]).is_err());
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

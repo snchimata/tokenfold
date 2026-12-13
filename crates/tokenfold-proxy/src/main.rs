@@ -9,6 +9,7 @@ mod model_routes;
 mod quota;
 mod rate_limit;
 mod receipt_store;
+mod response_cache;
 mod routes;
 mod server;
 mod spend;
@@ -454,6 +455,7 @@ fn main() {
         quota: quota::Quota::default(),
         model_routes,
         spend_budget,
+        response_cache: cli.response_cache.then(response_cache::Cache::default),
         rate_limit: rate_limit::RateLimit::new(cli.rpm, cli.tpm),
         idle_exit: cli.idle_exit_secs.map(Duration::from_secs),
         workers,

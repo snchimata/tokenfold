@@ -136,6 +136,7 @@ pub struct ProxyConfig {
     pub metrics: Metrics,
     pub(crate) quota: Quota,
     pub(crate) model_routes: Option<crate::model_routes::ModelRoutes>,
+    pub(crate) response_cache: Option<crate::response_cache::Cache>,
     pub(crate) spend_budget: Option<crate::spend::Budget>,
     pub(crate) rate_limit: crate::rate_limit::RateLimit,
     pub idle_exit: Option<Duration>,
@@ -1868,6 +1869,7 @@ fn handle_passthrough<'a>(
     let Some(uri) = upstream.request_uri(target) else {
         return error_response(400, "invalid HTTP request target");
     };
+    let inbound_headers = headers;
     let effective_headers = upstream.effective_headers(headers);
     let headers = effective_headers.as_ref();
     let estimated_before = ByteHeuristicEstimator.count_bytes(&body);
@@ -1911,6 +1913,27 @@ fn handle_passthrough<'a>(
     };
     let mut trimmed_turns = None;
     let oversized = body.len() > config.max_compress_bytes;
+    let cache_request = if let Some(cache) = &config.response_cache
+        && method == Method::Post
+        && single_json
+        && !encoded
+        && !bypassed
+        && !count_only
+        && !oversized
+        && !config.observe
+        && !config.reversible_forwarding
+        && !config.identity.uncompressed_client_usage
+        && !original_storage_requested(headers)
+        && unsigned_body(headers)
+        && lineage_credential_scope(headers).is_some()
+        && (provider_adapter(&method, route).is_some()
+            || path.ends_with(":generateContent") && gemini_generation(&method, path))
+    {
+        crate::response_cache::request(&target.to_string(), inbound_headers, &body)
+            .map(|hash| (cache, hash))
+    } else {
+        None
+    };
     // Choose the effective model before pricing, counting, session admission and retries.
     let routed_model = if let Some(routes) = &config.model_routes
         && method == Method::Post
@@ -2699,6 +2722,22 @@ fn handle_passthrough<'a>(
                 !config.observe && spec.estimator.as_ref().is_some_and(|basis| basis.is_exact)
             }),
     );
+    let cache_lookup = cache_request.map(|(cache, hash)| {
+        cache.lookup(
+            hash,
+            &uri.to_string(),
+            headers,
+            &forward_body,
+            &feature_digest,
+        )
+    });
+    if let Some(mut response) = cache_lookup
+        .as_ref()
+        .and_then(crate::response_cache::Lookup::hit)
+    {
+        response.add_header(feature_digest_header(&feature_digest));
+        return (200, response);
+    }
     accounting.ledger = ledger.map(|store| {
         // Client-supplied values never become raw IDs in persistent telemetry.
         let id = client_request_id
@@ -2999,7 +3038,7 @@ fn handle_passthrough<'a>(
                 &request_id,
                 spec,
                 sink,
-                response_mode,
+                (response_mode, cache_lookup),
                 probe,
             )
         }
@@ -3468,7 +3507,7 @@ fn build_upstream_response(
     request_id: &str,
     spec: MeasurementSpec,
     sink: EventSink,
-    mode: ResponseMode,
+    (mode, cache): (ResponseMode, Option<crate::response_cache::Lookup<'_>>),
     probe: Option<crate::context_limit::Probe>,
 ) -> (u16, Response<BodyReader>) {
     let (parts, body) = response.into_parts();
@@ -3484,7 +3523,7 @@ fn build_upstream_response(
         request_id,
         spec,
         sink,
-        mode,
+        (mode, cache),
     )
 }
 
@@ -3495,7 +3534,7 @@ fn build_response_from_reader(
     request_id: &str,
     mut spec: MeasurementSpec,
     sink: EventSink,
-    mode: ResponseMode,
+    (mode, cache): (ResponseMode, Option<crate::response_cache::Lookup<'_>>),
 ) -> (u16, Response<BodyReader>) {
     let status = parts.status.as_u16();
     spec.upstream_status = Some(status);
@@ -3627,6 +3666,14 @@ fn build_response_from_reader(
                 502
             };
             return error_response(status, "upstream response body incomplete");
+        }
+        if status == 200
+            && !encoded
+            && projection.is_none()
+            && content_length == Some(buf.len())
+            && let Some(cache) = cache
+        {
+            cache.store(&parts.headers, &buf);
         }
         if media_type == "application/json"
             && let Some(saved) = projection
@@ -4459,6 +4506,7 @@ mod response_tests {
                 metrics: Metrics::default(),
                 quota: Quota::default(),
                 model_routes: None,
+                response_cache: None,
                 spend_budget: None,
                 rate_limit: Default::default(),
                 identity: ProxyIdentity::new(
@@ -4688,7 +4736,7 @@ mod response_tests {
             "tc-short-test",
             MeasurementSpec::new("tc-short-test"),
             Box::new(move |event| send.send(event).unwrap()),
-            ResponseMode::Standard,
+            (ResponseMode::Standard, None),
         );
         assert_eq!(status, 502);
         let error: Value = serde_json::from_reader(response.into_reader()).unwrap();
@@ -4712,7 +4760,7 @@ mod response_tests {
             "tc-large-test",
             MeasurementSpec::new("tc-large-test"),
             terminal_sink(None, None),
-            ResponseMode::Standard,
+            (ResponseMode::Standard, None),
             None,
         );
         assert_eq!(status, 429);
@@ -4740,10 +4788,13 @@ mod response_tests {
                 "tc-stream-test",
                 MeasurementSpec::new("tc-stream-test"),
                 terminal_sink(None, None),
-                ResponseMode::AnthropicClientUsage {
-                    saved: 3,
-                    allow_stream,
-                },
+                (
+                    ResponseMode::AnthropicClientUsage {
+                        saved: 3,
+                        allow_stream,
+                    },
+                    None,
+                ),
             );
             assert_eq!(response.data_length(), Some(raw.len()));
             assert!(header_value(response.headers(), "x-tokenfold-client-usage").is_none());

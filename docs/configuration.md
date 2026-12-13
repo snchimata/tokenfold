@@ -943,6 +943,22 @@ Restart to reload. Overrides affect proxy spend accounting and explicitly
 configured SDK model lookups. Routing must pass both the bundled and local
 price and capacity checks; an override cannot authorize a new routing pair.
 
+### Exact response cache
+
+Enable `--response-cache` or `[proxy] response_cache = true` only on a trusted
+loopback proxy. Off by default; incompatible with stateless and observe modes.
+Repeated requests can return the **same answer, ID and usage** rather than a new
+sample. A hit sets `X-TokenFold-Response-Cache: hit` and `Cache-Control: no-store`;
+only the content type and body are replayed, not other provider headers.
+Hits do not create another upstream charge or usage event.
+
+The process keeps up to 64 responses in memory for reuse within 60 seconds
+(expired entries are removed on lookup). Keys hash the original and forwarded
+targets, ordered headers including credentials, body bytes and effective policy.
+Use only where a short delay in observing credential revocation is acceptable.
+Only authenticated, buffered text generation is eligible. Streaming, tools,
+cookies, cache restrictions, detected secrets and payloads over 256 KiB bypass reuse.
+
 ### Cost-aware model routes
 
 `--model-routes FILE` loads a local JSON object of exact model IDs at startup.
