@@ -7,19 +7,22 @@ use tokenfold_core::retrieval_store::{
     RetrievalOutcome, RetrievalStore, RetrievalStrategy, RetrievedOriginal, hex_sha256,
 };
 
-fn temp_root() -> PathBuf {
+fn temp_root(case: &str) -> PathBuf {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root = std::env::temp_dir().join(format!("tokenfold-batch-{}-{stamp}", std::process::id()));
+    let root = std::env::temp_dir().join(format!(
+        "tokenfold-batch-{case}-{}-{stamp}",
+        std::process::id()
+    ));
     fs::create_dir(&root).unwrap();
     root
 }
 
 #[test]
 fn large_filesystem_batch_rolls_back_a_late_conflict_then_retries_in_order() {
-    let root = temp_root();
+    let root = temp_root("rollback");
     let store = RetrievalStore::filesystem(&root);
     let rows: Vec<_> = (0..129).map(|i| format!("original row {i}")).collect();
     let entries: Vec<_> = rows
@@ -73,7 +76,7 @@ fn large_filesystem_batch_rolls_back_a_late_conflict_then_retries_in_order() {
 
 #[test]
 fn distant_duplicate_keys_merge_provenance_in_input_order() {
-    let root = temp_root();
+    let root = temp_root("duplicate");
     let store = RetrievalStore::filesystem(&root);
     let rows: Vec<_> = (0..128).map(|i| format!("row {i}")).collect();
     let mut entries: Vec<_> = rows
@@ -109,5 +112,74 @@ fn distant_duplicate_keys_merge_provenance_in_input_order() {
             strategies: vec![first, last]
         })
     );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn republishing_independent_rows_repairs_bytes_and_extends_provenance_and_ttl() {
+    let root = temp_root("republish");
+    let store = RetrievalStore::filesystem(&root);
+    let rows: Vec<_> = (0..64).map(|i| format!("build row {i:02}")).collect();
+    let mut entries: Vec<_> = rows
+        .iter()
+        .map(|row| (row.as_bytes(), "work", None))
+        .collect();
+    entries[1].2 = Some(0);
+    let first = RetrievalStrategy::new("json_prune", "1.0.0");
+    let second = RetrievalStrategy::new("json_prune", "2.0.0");
+    let markers = store
+        .store_batch_with_strategy_until(&entries, None, Some(&first), || false)
+        .unwrap()
+        .unwrap();
+    let path = |i: usize| root.join("work").join(format!("{}.bin", markers[i].hash));
+    fs::write(path(0), rows[1].as_bytes()).unwrap(); // Same size, different bytes.
+    #[cfg(unix)]
+    for i in [32, 63] {
+        let target = root.join(format!("target-{i}"));
+        // A link must be replaced even when its target already has the expected bytes.
+        fs::write(&target, rows[32].as_bytes()).unwrap();
+        fs::remove_file(path(i)).unwrap();
+        std::os::unix::fs::symlink(target, path(i)).unwrap();
+    }
+    let linked = root.join("external");
+    fs::hard_link(path(2), &linked).unwrap();
+    #[cfg(unix)]
+    let original = fs::File::open(path(3)).unwrap();
+    entries[1].2 = None;
+    let published = store
+        .store_batch_with_strategy_until(&entries, None, Some(&second), || false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(published.len(), rows.len());
+    // A retained external alias must not be able to modify a republished original.
+    fs::write(linked, b"changed").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            original.metadata().unwrap().ino(),
+            fs::metadata(path(3)).unwrap().ino()
+        );
+    }
+    #[cfg(unix)]
+    for i in [32, 63] {
+        assert!(fs::symlink_metadata(path(i)).unwrap().is_file());
+        assert_eq!(
+            fs::read(root.join(format!("target-{i}"))).unwrap(),
+            rows[32].as_bytes()
+        );
+    }
+    let reopened = RetrievalStore::filesystem(&root);
+    assert_eq!(reopened.gc(None).unwrap().expired_removed, 0);
+    for (marker, row) in published.iter().zip(rows) {
+        assert_eq!(marker.hash, hex_sha256(row.as_bytes()));
+        assert_eq!(
+            reopened.retrieve_with_metadata_authorized(&marker.hash, "work", &[], None),
+            RetrievalOutcome::Found(RetrievedOriginal {
+                bytes: row.into_bytes(),
+                strategies: vec![first.clone(), second.clone()],
+            })
+        );
+    }
     fs::remove_dir_all(root).unwrap();
 }

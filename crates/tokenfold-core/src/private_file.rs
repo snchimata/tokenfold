@@ -125,6 +125,8 @@ pub fn verify_no_extended_acl(file: &File) -> io::Result<()> {
 
 #[cfg(windows)]
 use windows::open_impl;
+#[cfg(windows)]
+pub(crate) use windows::verify_single_file;
 
 #[cfg(windows)]
 pub use windows::publish_new;
@@ -296,7 +298,7 @@ mod windows {
         Ok(file)
     }
 
-    fn verify(file: &File, expected_owner: PSID) -> io::Result<()> {
+    pub(crate) fn verify_single_file(file: &File) -> io::Result<()> {
         let raw = file.as_raw_handle();
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: the file handle and the output struct are valid for this call.
@@ -309,6 +311,12 @@ mod windows {
         {
             return Err(unsafe_file());
         }
+        Ok(())
+    }
+
+    fn verify(file: &File, expected_owner: PSID) -> io::Result<()> {
+        verify_single_file(file)?;
+        let raw = file.as_raw_handle();
         let mut descriptor = Allocation(null_mut());
         let mut owner = null_mut();
         // SAFETY: the live handle provides its security descriptor and unused outputs are null.

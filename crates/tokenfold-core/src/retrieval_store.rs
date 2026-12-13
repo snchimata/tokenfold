@@ -666,17 +666,12 @@ impl RetrievalStore {
             {
                 return Some(false);
             }
-            let mut datum = File::open(path).ok()?;
-            for chunk in expected.chunks(buffer.len()) {
-                if expired() {
-                    return None;
-                }
-                let actual = &mut buffer[..chunk.len()];
-                if datum.read_exact(actual).is_err() || actual != chunk {
-                    return Some(false);
-                }
-            }
-            if datum.read(&mut buffer[..1]).ok()? != 0 {
+            if !matches_bytes(
+                &mut File::open(path).ok()?,
+                expected,
+                &mut buffer,
+                &mut expired,
+            )? {
                 return Some(false);
             }
         }
@@ -1451,19 +1446,43 @@ fn write_filesystem_batch(
     prepared: &[(Vec<u8>, EntryMeta, RetrievalMarker)],
     published: &mut [Option<PreviousEntry>],
 ) -> Result<(), TokenFoldError> {
+    // Independent originals in the same namespace share one directory check under the store lock.
+    let shared_dir = if let Some((_, _, first)) = prepared.first()
+        && prepared
+            .iter()
+            .all(|(_, _, marker)| marker.namespace == first.namespace)
+    {
+        Some(prepare_directory(
+            root,
+            &first.namespace,
+            prepared
+                .iter()
+                .any(|(_, meta, _)| !meta.strategies.is_empty()),
+        )?)
+    } else {
+        None
+    };
     let write = |entries: &[(Vec<u8>, EntryMeta, RetrievalMarker)],
                  states: &mut [Option<PreviousEntry>]| {
         for ((bytes, meta, marker), state) in entries.iter().zip(states) {
-            *state = Some(store_filesystem_entry(root, bytes, meta, marker)?);
+            let local;
+            let dir = if let Some(dir) = &shared_dir {
+                dir
+            } else {
+                local = prepare_directory(root, &marker.namespace, !meta.strategies.is_empty())?;
+                &local
+            };
+            *state = store_filesystem_entry(dir, bytes, meta, marker)?;
         }
         Ok::<_, TokenFoldError>(())
     };
     // Overlap durable syncs under the same store lock. Aliased keys must merge in input order.
     let mut seen = std::collections::HashSet::new();
     if prepared.len() < 64
-        || !prepared.iter().all(|(_, _, marker)| {
-            marker.namespace == prepared[0].2.namespace && seen.insert(&marker.hash)
-        })
+        || shared_dir.is_none()
+        || !prepared
+            .iter()
+            .all(|(_, _, marker)| seen.insert(&marker.hash))
     {
         return write(prepared, published);
     }
@@ -1491,19 +1510,73 @@ fn write_filesystem_batch(
     })
 }
 
-fn store_filesystem_entry(
-    root: &Path,
-    bytes: &[u8],
-    meta: &EntryMeta,
-    marker: &RetrievalMarker,
-) -> Result<PreviousEntry, TokenFoldError> {
-    let dir = root.join(&marker.namespace);
+fn prepare_directory(root: &Path, namespace: &str, exact: bool) -> Result<PathBuf, TokenFoldError> {
+    let dir = root.join(namespace);
     std::fs::create_dir_all(&dir)?;
-    if !meta.strategies.is_empty() && !has_exact_namespace_entry(root, &marker.namespace) {
+    if exact && !has_exact_namespace_entry(root, namespace) {
         return Err(TokenFoldError::ConfigError(
             "retrieval namespace does not match its on-disk spelling".into(),
         ));
     }
+    Ok(dir)
+}
+
+fn matches_bytes(
+    file: &mut File,
+    expected: &[u8],
+    buffer: &mut [u8; 4096],
+    mut expired: impl FnMut() -> bool,
+) -> Option<bool> {
+    for chunk in expected.chunks(buffer.len()) {
+        if expired() {
+            return None;
+        }
+        let actual = &mut buffer[..chunk.len()];
+        if file.read_exact(actual).is_err() || actual != chunk {
+            return Some(false);
+        }
+    }
+    Some(file.read(&mut buffer[..1]).ok()? == 0)
+}
+
+// Only reuse a prior publication after comparing all bytes. Links must be detached by rename.
+fn unchanged_file(path: &Path, expected: &[u8]) -> bool {
+    #[cfg(not(any(unix, all(windows, feature = "proxy-config"))))]
+    {
+        let _ = (path, expected);
+        false
+    }
+    #[cfg(any(unix, all(windows, feature = "proxy-config")))]
+    {
+        if !std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.is_file() && m.len() == expected.len() as u64)
+        {
+            return false;
+        }
+        let Ok(mut file) = File::open(path) else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if !file.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1) {
+                return false;
+            }
+        }
+        #[cfg(windows)]
+        if crate::private_file::verify_single_file(&file).is_err() {
+            return false;
+        }
+        matches_bytes(&mut file, expected, &mut [0; 4096], || false) == Some(true)
+    }
+}
+
+fn store_filesystem_entry(
+    dir: &Path,
+    bytes: &[u8],
+    meta: &EntryMeta,
+    marker: &RetrievalMarker,
+) -> Result<Option<PreviousEntry>, TokenFoldError> {
     let data_path = dir.join(format!("{}.bin", marker.hash));
     let meta_path = dir.join(format!("{}.meta.json", marker.hash));
     let previous = match std::fs::read(&meta_path) {
@@ -1522,6 +1595,14 @@ fn store_filesystem_entry(
     let meta_json = serde_json::to_vec_pretty(&meta).map_err(|e| {
         TokenFoldError::InternalError(format!("failed to encode retrieval metadata: {e}"))
     })?;
+    if had_data && unchanged_file(&data_path, bytes) {
+        if previous.as_deref() == Some(&meta_json) && unchanged_file(&meta_path, &meta_json) {
+            return Ok(None);
+        }
+        let temp = stage_file(&meta_path, &meta_json)?;
+        publish_file(&temp, &meta_path)?;
+        return Ok(Some((previous, true)));
+    }
     let data_temp = stage_file(&data_path, bytes)?;
     let meta_temp = match stage_file(&meta_path, &meta_json) {
         Ok(path) => path,
@@ -1540,7 +1621,7 @@ fn store_filesystem_entry(
         }
         return Err(error);
     }
-    Ok((previous, had_data))
+    Ok(Some((previous, had_data)))
 }
 
 fn has_exact_namespace_entry(root: &Path, namespace: &str) -> bool {
