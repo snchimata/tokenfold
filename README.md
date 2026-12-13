@@ -541,6 +541,19 @@ or unknown counts. Observe projections are not savings. Missing proxy data
 and disabled analytics have distinct messages. Use `--ledger PATH` to select
 a ledger; this does not enable analytics or require a running proxy.
 
+For an optional Claude Code skill, install a Tokenfold CLI with the flag
+above on your PATH. From a trusted checkout run:
+
+```bash
+claude plugin marketplace add ./
+claude plugin install tokenfold@tokenfold-local
+```
+
+In a new Claude Code session, invoke `/tokenfold:savings` manually. The skill
+asks Claude to run the summary command; the line enters that conversation.
+For local-only viewing, use the terminal command instead. The plugin adds
+no startup hook, changes no proxy settings, and does not enable analytics.
+
 CLI analytics use a local JSONL ledger. `compress` and `wrap` check its
 `[analytics].retention_days` at startup and compact at most once a day.
 MCP and proxy stats accept the same `[analytics]` settings through `--config`,

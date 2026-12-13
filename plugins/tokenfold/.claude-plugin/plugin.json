@@ -1,0 +1,6 @@
+{
+  "name": "tokenfold",
+  "description": "Read local Tokenfold proxy savings on request.",
+  "author": { "name": "Tokenfold" },
+  "version": "0.1.0"
+}
