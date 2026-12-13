@@ -126,6 +126,9 @@ impl Admission {
         if path == "/stats-history" && !tcp_loopback(peer) {
             return Err((403, "stats history is available only on loopback TCP"));
         }
+        if path == "/v1/usage" && !tcp_loopback(peer) {
+            return Err((403, "usage relay is available only on loopback TCP"));
+        }
         if path == "/quota" && !tcp_loopback(peer) {
             return Err((403, "quota is available only on loopback TCP"));
         }
@@ -427,6 +430,7 @@ mod tests {
         assert!(guard.check(&headers, remote, false, "/stats").is_ok());
         for path in [
             "/quota",
+            "/v1/usage",
             "/stats-history",
             "/dashboard",
             "/dashboard/style.css",

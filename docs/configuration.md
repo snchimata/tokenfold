@@ -103,6 +103,29 @@ and returns only its detected kind without storing the input. `tokenfold_retriev
 `tokenfold_stats` intentionally read only their listed
 environment overrides; MCP compression arguments do not load a project config file.
 
+### Record usage for local compression
+
+When local analytics is enabled, a successful TCP loopback `POST /v1/compress`
+can return a one-use `turn_id`. If your application sends the compressed input
+to a provider itself, submit its usage to the same proxy via `POST /v1/usage`
+using the normal proxy credentials. Replace the example ID with the returned ID:
+
+```json
+{"turn_id":"0123456789abcdef0123456789abcdef","provider_usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}
+```
+
+A successful submission returns `{"recorded":true}` and adds one local ledger
+row. Counts are client-reported, not verified billing evidence. The proxy retains
+only pending accounting metadata in memory, not the input. IDs expire after 15
+minutes, eviction (1,024 pending turns), or restart. Keep IDs private.
+Unsubmitted turns do not create ledger rows. Forwarded requests already record
+usage separately; do not submit them twice.
+
+Malformed reports return 400 without consuming the ID. Disabled analytics or
+non-loopback access returns 403 after authentication. Unknown or consumed IDs
+return 404. A ledger write failure returns 500 and consumes the ID to avoid
+double counting. Neither endpoint contacts a provider.
+
 ### Attribute proxy requests
 
 Set any subset of `--attribution agent=reviewer,project=project-73,tag=team-a`.

@@ -3669,6 +3669,97 @@ fn compress_route_shrinks_repetitive_content_and_reports_savings() {
 }
 
 #[test]
+fn gateway_usage_joins_one_private_turn_only_when_analytics_is_enabled() {
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    let post = |proxy: &ProxyProcess, path: &str, body: &str| {
+        client
+            .post(proxy.url(path))
+            .header("Content-Type", "application/json")
+            .send(body.as_bytes())
+            .unwrap()
+    };
+    let compress = |proxy: &ProxyProcess| {
+        let response = post(
+            proxy,
+            "/v1/compress",
+            r#"{"content":"private-gateway-prompt"}"#,
+        );
+        assert_eq!(response.status(), 200);
+        serde_json::from_str::<serde_json::Value>(&body_text(response)).unwrap()
+    };
+    let usage = |id: &str| {
+        serde_json::json!({
+            "turn_id": id,
+            "provider_usage": {"prompt_tokens":10, "completion_tokens":2, "total_tokens":12}
+        })
+        .to_string()
+    };
+    let unknown = usage("0123456789abcdef0123456789abcdef");
+    let disabled = ProxyProcess::start("https://example.invalid", &[]);
+    assert!(compress(&disabled).get("turn_id").is_none());
+    assert_eq!(post(&disabled, "/v1/usage", &unknown).status(), 403);
+    drop(disabled);
+
+    let ledger = unique_temp_path("gateway_usage").with_extension("db");
+    let proxy = ProxyProcess::start_with_env(
+        "https://example.invalid",
+        &[],
+        &[
+            ("TOKENFOLD_ANALYTICS_ENABLED", "true"),
+            ("TOKENFOLD_ANALYTICS_LEDGER_DB", ledger.to_str().unwrap()),
+        ],
+    );
+    let compressed = compress(&proxy);
+    let id = compressed["turn_id"].as_str().unwrap();
+    assert_eq!(id.len(), 32);
+    assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+    let valid = usage(id);
+    let check = |body: &str, status: u16| {
+        let response = post(&proxy, "/v1/usage", body);
+        assert_eq!(response.status(), status);
+        assert!(!body_text(response).contains(id));
+    };
+    check(&unknown, 404);
+    for invalid in [
+        "{}",
+        r#"{"prompt_tokens":-1}"#,
+        r#"{"prompt_tokens":10,"private":1}"#,
+        r#"{"prompt_tokens":1,"prompt_tokens":10}"#,
+    ] {
+        check(
+            &format!(r#"{{"turn_id":"{id}","provider_usage":{invalid}}}"#),
+            400,
+        );
+    }
+    check(&valid.replacen('{', r#"{"private":1,"#, 1), 400);
+    check(&valid, 200);
+    check(&valid, 404);
+    let rows = tokenfold_core::stats::LedgerStore::new(&ledger)
+        .read_all()
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let recorded = rows[0].provider_usage.unwrap();
+    assert_eq!(recorded.prompt_tokens, Some(10));
+    assert_eq!(recorded.completion_tokens, Some(2));
+    assert_eq!(recorded.total_tokens, Some(12));
+    for text in [
+        std::fs::read_to_string(&ledger).unwrap(),
+        proxy.stderr_snapshot(),
+    ] {
+        assert!(!text.contains(id));
+        assert!(!text.contains("private-gateway-prompt"));
+    }
+    drop(proxy);
+    std::fs::remove_file(ledger.with_extension("db.lock")).ok();
+    std::fs::remove_file(ledger).unwrap();
+}
+
+#[test]
 fn compress_route_accepts_explicit_generic_json() {
     let proxy = ProxyProcess::start("https://example.invalid", &[]);
     let body = serde_json::json!({"content": "{ \"a\" : [ 1, 2 ] }", "format": "json"});

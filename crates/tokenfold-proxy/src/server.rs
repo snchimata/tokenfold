@@ -138,6 +138,7 @@ pub struct ProxyConfig {
     pub routes: Routes,
     pub admission: guard::Admission,
     pub analytics: AnalyticsSettings,
+    pub(crate) turns: crate::usage::PendingTurns,
     pub max_body_bytes: usize,
     pub max_compress_bytes: usize,
     pub compress: bool,
@@ -400,8 +401,9 @@ pub(crate) fn admit(
         )
         .1);
     }
-    let retain_body =
-        !is_control || (method == Method::Post && matches!(path, "/v1/compress" | "/v1/retrieve"));
+    let retain_body = !is_control
+        || (method == Method::Post
+            && matches!(path, "/v1/compress" | "/v1/retrieve" | "/v1/usage"));
     Ok(Admitted {
         project_hash,
         method,
@@ -488,9 +490,14 @@ fn handle(config: &ProxyConfig, admitted: Admitted, body: Vec<u8>, reply: Reply)
         (200, response)
     } else {
         match (method.clone(), path) {
-            (Method::Post, "/v1/compress") => {
-                handle_compress(config, &headers, &body, &mut accounting)
-            }
+            (Method::Post, "/v1/compress") => handle_compress(
+                config,
+                &headers,
+                &body,
+                &mut accounting,
+                guard::tcp_loopback(peer),
+            ),
+            (Method::Post, "/v1/usage") => handle_usage(config, &body),
             (Method::Post, "/v1/retrieve") => handle_retrieve_post(config, &headers, &body),
             (Method::Get, "/v1/retrieve/stats") => handle_retrieve_stats(config),
             (Method::Get, p) if p.starts_with("/v1/retrieve/") => {
@@ -679,11 +686,30 @@ fn has_content_coding(value: &str) -> bool {
 
 // ---- /v1/compress ----
 
+fn handle_usage(config: &ProxyConfig, body: &[u8]) -> (u16, Response<BodyReader>) {
+    let Some(store) = config.analytics.store() else {
+        return error_response(403, "usage relay requires local analytics");
+    };
+    let Some((id, usage)) = crate::usage::parse(body) else {
+        return error_response(400, "invalid turn or provider usage");
+    };
+    // Consume before writing: concurrent submissions and ambiguous write failures cannot double-count.
+    let Some(mut record) = config.turns.take(&id) else {
+        return error_response(404, "unknown or expired turn");
+    };
+    record.provider_usage = Some(usage);
+    if store.append(&record).is_err() {
+        return error_response(500, "could not record usage");
+    }
+    json_response(200, &json!({"recorded": true}))
+}
+
 fn handle_compress(
     config: &ProxyConfig,
     headers: &[Header],
     body: &[u8],
     accounting: &mut ResponseAccounting,
+    loopback: bool,
 ) -> (u16, Response<BodyReader>) {
     let value: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
@@ -701,7 +727,7 @@ fn handle_compress(
         value
     };
     match run_compress(config, headers, &value) {
-        Ok((response_value, report)) => {
+        Ok((mut response_value, report)) => {
             if let Some(id) = accounting
                 .trace_key
                 .as_deref()
@@ -709,7 +735,29 @@ fn handle_compress(
             {
                 accounting.receipt = Receipt::from_report(opaque_id(id), true, &report);
             }
+            if loopback && config.analytics.enabled {
+                let mut record = stats::record_from_report(
+                    &report,
+                    generate_request_id(),
+                    stats::format_unix_timestamp(stats::now_unix()),
+                    accounting
+                        .project_hash
+                        .clone()
+                        .or_else(|| config.attribution_project.clone()),
+                );
+                record.surface = "proxy".into();
+                record.route = Some("/v1/compress".into());
+                record.estimator_is_exact = Some(report.estimator.is_exact);
+                record.client = config.ledger_client.map(str::to_owned);
+                record.session_id = header_value(headers, "x-tokenfold-session-id").map(opaque_id);
+                record.agent_label.clone_from(&config.attribution_agent);
+                record.tag.clone_from(&config.attribution_tag);
+                if let Some(id) = config.turns.register(record) {
+                    response_value["turn_id"] = Value::String(id);
+                }
+            }
             let (status, mut resp) = json_response(200, &response_value);
+            resp.add_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
             let request_id = request_id_for(header_value(headers, "x-tokenfold-request-id"));
             for header in report_headers(&report, &request_id) {
                 resp.add_header(header);
@@ -3809,6 +3857,7 @@ mod response_tests {
                 )
                 .unwrap(),
                 admission: guard::Admission::load(&[], None, false).unwrap(),
+                turns: Default::default(),
                 analytics: AnalyticsSettings {
                     enabled: false,
                     ledger_path: PathBuf::new(),

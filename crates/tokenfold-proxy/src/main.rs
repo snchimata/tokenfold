@@ -14,6 +14,7 @@ mod thinking;
 #[cfg(unix)]
 mod uds;
 mod upstream;
+mod usage;
 
 use tokenfold_adapters::observation::ObservationPolicy;
 use tokenfold_adapters::session::SessionLedger;
@@ -466,6 +467,7 @@ fn main() {
         },
         sessions,
         analytics,
+        turns: Default::default(),
         #[cfg(test)]
         panic_next_compression: AtomicBool::new(false),
     };
