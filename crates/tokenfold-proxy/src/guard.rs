@@ -116,6 +116,9 @@ impl Admission {
         if control_route(path).is_some() && !same_origin(headers, &host) {
             return Err((403, "control routes require a same-origin request"));
         }
+        if path == "/stats-history" && !tcp_loopback(peer) {
+            return Err((403, "stats history is available only on loopback TCP"));
+        }
         if path == "/quota" && !tcp_loopback(peer) {
             return Err((403, "quota is available only on loopback TCP"));
         }
@@ -389,6 +392,25 @@ mod tests {
         let remote = Some("192.0.2.1:3100".parse().unwrap());
         let local = Some("[::ffff:127.0.0.1]:3100".parse().unwrap());
         assert!(guard.check(&headers, remote, false, "/stats").is_ok());
+        assert!(
+            guard
+                .check(&headers, local, false, "/stats-history")
+                .is_ok()
+        );
+        assert_eq!(
+            guard
+                .check(&headers, remote, false, "/stats-history")
+                .unwrap_err()
+                .0,
+            403
+        );
+        assert_eq!(
+            guard
+                .check(&headers, None, true, "/stats-history")
+                .unwrap_err()
+                .0,
+            403
+        );
         assert!(guard.check(&headers, local, false, "/quota").is_ok());
         assert_eq!(
             guard

@@ -1620,7 +1620,7 @@ fn proxy_enforces_host_and_browser_origin_on_control_routes() {
             .unwrap();
         assert_error(response, 421);
     }
-    for path in ["/stats", "/dashboard", "/admin/unknown"] {
+    for path in ["/stats", "/stats-history", "/dashboard", "/admin/unknown"] {
         let response = client
             .get(proxy.url(path))
             .header("Origin", "http://unlisted.invalid")
@@ -9275,6 +9275,74 @@ fn sample_ledger_record() -> tokenfold_core::stats::LedgerRecord {
         project_hash: None,
         ..Default::default()
     }
+}
+
+#[test]
+fn stats_history_is_private_windowed_and_aggregate_only() {
+    use tokenfold_core::stats::{LedgerStore, format_unix_timestamp, now_unix};
+    let ledger = unique_temp_path("history").with_extension("db");
+    let store = LedgerStore::new(&ledger);
+    let now = now_unix();
+    for age in [60, 7200, 31 * 86400] {
+        let mut row = sample_ledger_record();
+        row.timestamp = format_unix_timestamp(now - age);
+        row.request_id = format!("private-{age}");
+        store.append(&row).unwrap();
+    }
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let start = |enabled| {
+        ProxyProcess::start_with_env(
+            "https://example.invalid",
+            &[],
+            &[
+                ("TOKENFOLD_ANALYTICS_ENABLED", enabled),
+                ("TOKENFOLD_ANALYTICS_LEDGER_DB", ledger.to_str().unwrap()),
+            ],
+        )
+    };
+    let proxy = start("true");
+    let get = |path: &str, status: u16| {
+        let response = client.get(proxy.url(path)).call().unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let text = body_text(response);
+        assert!(!text.contains("private"));
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()
+    };
+    let daily = get("/stats-history", 200);
+    assert_eq!(
+        daily
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["requests"].as_u64().unwrap())
+            .sum::<u64>(),
+        2
+    );
+    assert_eq!(
+        get("/stats-history?since=1h", 200),
+        serde_json::json!([{
+            "date": &format_unix_timestamp(now - 60)[..10], "requests": 1,
+            "raw_tokens": 1000, "compressed_tokens": 600, "saved_tokens": 400
+        }])
+    );
+    get("/stats-history?since=private", 400);
+    get("/stats-history?since=1h&since=1d", 400);
+    assert_eq!(
+        client
+            .get(proxy.url("/stats-history/other"))
+            .call()
+            .unwrap()
+            .status(),
+        404
+    );
+    let disabled = start("false");
+    let response = client.get(disabled.url("/stats-history")).call().unwrap();
+    assert_eq!(body_text(response), "[]");
+    std::fs::remove_file(ledger).ok();
 }
 
 #[test]

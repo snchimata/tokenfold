@@ -4,9 +4,9 @@
 //! through unbuffered, reject conflicting-framing (CL.TE/TE.CL) requests before any upstream
 //! call, and never log a credential header value. Alongside those provider-facing duties the
 //! proxy serves the tokenfold-native control routes `/v1/retrieve`, `/v1/retrieve/{hash}`,
-//! `/v1/retrieve/stats`, `/stats`, `/metrics`, and `/quota`.
+//! `/v1/retrieve/stats`, `/stats`, `/stats-history`, `/metrics`, and `/quota`.
 //!
-//! Deliberately still deferred (see `handle`'s route dispatch): `/stats-history`, `/dashboard`,
+//! Deliberately still deferred (see `handle`'s route dispatch): `/dashboard`,
 //! `/stats/reset`, `/cache/clear`, and the `/admin/*`/`/debug/*` dev surfaces.
 
 use std::cell::Cell;
@@ -491,6 +491,11 @@ fn handle(config: &ProxyConfig, admitted: Admitted, body: Vec<u8>, reply: Reply)
                 handle_retrieve_get(config, &headers, p, &url)
             }
             (Method::Get, "/stats") => handle_stats(config, &url, guard::tcp_loopback(peer)),
+            (Method::Get, "/stats-history") => {
+                let (status, mut response) = handle_stats_history(config, &url);
+                response.add_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+                (status, response)
+            }
             (Method::Get, "/quota") => {
                 let (status, mut response) =
                     json_response(200, &config.quota.report(Instant::now()));
@@ -3256,6 +3261,24 @@ fn query_param(query: &str, name: &str) -> Option<String> {
         let (key, val) = pair.split_once('=')?;
         (key == name).then(|| val.to_string())
     })
+}
+
+fn handle_stats_history(config: &ProxyConfig, url: &str) -> (u16, Response<BodyReader>) {
+    let since = match url.split_once('?') {
+        None | Some((_, "")) => "30d",
+        Some((_, query)) => query.strip_prefix("since=").unwrap_or(""),
+    };
+    let Ok(seconds) = stats::parse_duration_secs(since) else {
+        return error_response(400, "expected a single since duration");
+    };
+    let Some(store) = config.analytics.store() else {
+        return json_response(200, &json!([]));
+    };
+    let Ok(rows) = store.read_all() else {
+        return error_response(500, "could not read analytics ledger");
+    };
+    let recent = stats::filter_since(&rows, stats::now_unix(), seconds);
+    json_response(200, &json!(stats::bucket(&recent)))
 }
 
 fn handle_stats(config: &ProxyConfig, url: &str, loopback: bool) -> (u16, Response<BodyReader>) {

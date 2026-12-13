@@ -328,20 +328,24 @@ enum Command {
         ledger: Option<PathBuf>,
     },
     /// Show p50 and p95 latency from measured local ledger samples.
-    #[command(hide = true)]
     Perf {
         /// Recency window, e.g. "30d", "24h" or "90m".
         #[arg(long, default_value = "30d")]
         since: String,
     },
     /// Realized token savings from the local ledger or an offline snapshot rollup.
-    #[command(hide = true)]
     Gain {
         #[arg(long)]
         scope: Option<String>,
         /// A duration shorthand like "30d", "24h", "90m"; defaults to "30d".
         #[arg(long)]
         since: Option<String>,
+        /// Use a rolling window of N days instead of --since.
+        #[arg(long, value_name = "N", conflicts_with_all = ["since", "reset"])]
+        days: Option<std::num::NonZeroU64>,
+        /// Print one CSV row per UTC date with local activity.
+        #[arg(long, value_parser = ["daily"], requires = "csv", conflicts_with_all = ["scope", "merge", "reset", "html", "markdown"])]
+        series: Option<String>,
         #[arg(long)]
         csv: bool,
         /// Print a standalone HTML savings report.
@@ -685,6 +689,8 @@ fn main() {
         ),
         Command::Perf { since } => cmd_perf(&global, &since),
         Command::Gain {
+            days,
+            series,
             scope,
             since,
             csv,
@@ -694,8 +700,11 @@ fn main() {
             reset,
             yes: _,
         } => {
+            let since = since.or_else(|| days.map(|n| format!("{n}d")));
             if reset {
                 cmd_gain_reset(&global)
+            } else if series.is_some() {
+                cmd_daily_gain(&global, since.as_deref().unwrap_or("30d"))
             } else {
                 cmd_gain(&global, scope, since, csv, html, markdown, &merge)
             }
@@ -2780,6 +2789,23 @@ fn cmd_perf(global: &GlobalFlags, since: &str) -> Result<i32, TokenFoldError> {
                 );
             }
         }
+    }
+    Ok(0)
+}
+
+fn cmd_daily_gain(global: &GlobalFlags, since: &str) -> Result<i32, TokenFoldError> {
+    if global.json {
+        return Err(TokenFoldError::InvalidInput(
+            "--json cannot be combined with --series".into(),
+        ));
+    }
+    let days = tokenfold_core::stats::bucket(&recent_ledger(global, since)?);
+    println!("date,requests,raw_tokens,compressed_tokens,saved_tokens");
+    for day in days {
+        println!(
+            "{},{},{},{},{}",
+            day.date, day.requests, day.raw_tokens, day.compressed_tokens, day.saved_tokens
+        );
     }
     Ok(0)
 }

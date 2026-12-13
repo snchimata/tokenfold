@@ -1,4 +1,27 @@
-# Roll up savings across local ledgers
+# Report local savings
+
+```sh
+tokenfold gain --days 7
+tokenfold gain --series daily --csv --days 30 > daily.csv
+```
+
+`--days 7` is shorthand for `--since 7d`, a rolling 168 hours, not seven
+calendar dates. Choose one window option. The default is 30 days.
+
+Daily CSV uses the configured local analytics ledger, not merged snapshots.
+It replaces the normal two-section CSV with a single table:
+`date,requests,raw_tokens,compressed_tokens,saved_tokens`. Only UTC dates with
+records in the window appear, oldest first. The first and last dates can be
+partial. Each day's savings are original minus compressed tokens, floored at
+zero for that day, excluding projections. No request IDs or labels are included.
+
+The proxy exposes the same daily totals as a JSON array on local TCP:
+`GET /stats-history?since=7d` (default `30d`). Use the same ledger and window
+when comparing with the CLI. A disabled ledger or an empty window returns
+an empty array, not a series of zeroes. This endpoint does not contact an
+upstream provider.
+
+## Roll up savings across local ledgers
 
 On each participating installation, export its local ledger summary as UTF-8 JSON. Use the
 same scope label and duration on every installation. Copy the snapshots to a trusted local

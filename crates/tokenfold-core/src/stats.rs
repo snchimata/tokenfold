@@ -18,7 +18,7 @@
 //! these separately), and `untrusted_filter_count` (no count of skipped
 //! untrusted filter packs is threaded through to the ledger yet).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -587,6 +587,38 @@ pub fn filter_since(records: &[LedgerRecord], now: u64, window_secs: u64) -> Vec
         .collect()
 }
 
+#[derive(Debug, Default, Serialize)]
+pub struct DailySavings {
+    pub date: String,
+    pub requests: usize,
+    pub raw_tokens: usize,
+    pub compressed_tokens: usize,
+    pub saved_tokens: usize,
+}
+
+/// One row per observed UTC day, oldest first. Apply the report window before bucketing.
+pub fn bucket(records: &[LedgerRecord]) -> Vec<DailySavings> {
+    let mut days = BTreeMap::new();
+    for record in records {
+        let Some(seconds) = parse_timestamp_to_unix(&record.timestamp) else {
+            continue;
+        };
+        let day = days
+            .entry(seconds / 86_400)
+            .or_insert_with(|| DailySavings {
+                date: format_unix_timestamp(seconds)[..10].to_owned(),
+                ..DailySavings::default()
+            });
+        day.requests += 1;
+        day.raw_tokens = day.raw_tokens.saturating_add(record.original_tokens);
+        day.compressed_tokens = day
+            .compressed_tokens
+            .saturating_add(record.compressed_tokens);
+        day.saved_tokens = day.raw_tokens.saturating_sub(day.compressed_tokens);
+    }
+    days.into_values().collect()
+}
+
 /// Renders `summary` as two CSV sections separated by a blank line: a one-row summary table,
 /// then the `recent_requests` table. A manual writer (no new dependency) is enough for this
 /// shape — every field is a plain number or a short known-alphabet string, so the only escaping
@@ -730,8 +762,17 @@ pub(crate) fn parse_timestamp_to_unix(ts: &str) -> Option<u64> {
     let hour: u64 = time_parts.next()?.parse().ok()?;
     let minute: u64 = time_parts.next()?.parse().ok()?;
     let second: u64 = time_parts.next()?.parse().ok()?;
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour >= 24
+        || minute >= 60
+        || second >= 60
+    {
+        return None;
+    }
     let days = days_from_civil(year, month, day);
-    if days < 0 {
+    if civil_from_days(days) != (year, month, day) {
         return None;
     }
     Some(days as u64 * 86_400 + hour * 3_600 + minute * 60 + second)
@@ -2359,6 +2400,28 @@ mod tests {
         assert_eq!(outcome.kept, 1);
 
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn daily_history_groups_utc_dates_and_counts_net_savings_only() {
+        let mut expansion = sample_record("private", "2024-02-29T00:00:00Z");
+        expansion.compressed_tokens = 110;
+        expansion.saved_tokens = 0;
+        expansion.projected_saved_tokens = Some(9999);
+        let days = bucket(&[
+            sample_record("later", "2024-03-01T00:00:00Z"),
+            sample_record("earlier", "2024-02-29T23:59:59Z"),
+            expansion,
+            sample_record("invalid", "2023-02-29T01:00:00Z"),
+            sample_record("invalid", "2024-03-01T18446744073709551615:00:00Z"),
+        ]);
+        assert_eq!(
+            serde_json::to_value(days).unwrap(),
+            serde_json::json!([
+                {"date":"2024-02-29","requests":2,"raw_tokens":200,"compressed_tokens":170,"saved_tokens":30},
+                {"date":"2024-03-01","requests":1,"raw_tokens":100,"compressed_tokens":60,"saved_tokens":40}
+            ])
+        );
     }
 
     #[test]

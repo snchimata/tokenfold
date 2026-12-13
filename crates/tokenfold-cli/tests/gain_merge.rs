@@ -480,3 +480,48 @@ fn static_formats_cannot_mix_or_reset_the_ledger() {
     }
     assert_eq!(fs::read(ledger).unwrap(), before);
 }
+
+#[test]
+fn daily_gain_csv_uses_the_selected_window_without_private_rows() {
+    let dir = Sandbox::new();
+    let recent = row("private", 60, 200, 120, false);
+    let date = &recent["timestamp"].as_str().unwrap()[..10];
+    dir.snapshot(
+        "days",
+        "project",
+        "30d",
+        &[recent.clone(), row("old", 172800, 300, 100, false)],
+    );
+    let run = |args: &[&str]| {
+        cli()
+            .arg("--config")
+            .arg(dir.0.join("days.toml"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        &["gain", "--series", "daily"][..],
+        &["gain", "--csv", "--series", "weekly"],
+        &["gain", "--csv", "--series", "daily", "--json"],
+        &["--json", "gain", "--csv", "--series", "daily"],
+        &[
+            "gain", "--csv", "--series", "daily", "--merge", "days", "days",
+        ],
+        &["gain", "--days", "0"],
+        &["gain", "--days", "1", "--since", "1d"],
+        &["gain", "--days", "1", "--reset", "--yes"],
+        &["gain", "--csv", "--series", "daily", "--reset", "--yes"],
+    ] {
+        assert!(!run(args).status.success(), "{args:?}");
+    }
+    let result = run(&["gain", "--days", "1", "--series", "daily", "--csv"]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        String::from_utf8(result.stdout).unwrap(),
+        format!("date,requests,raw_tokens,compressed_tokens,saved_tokens\n{date},1,200,120,80\n")
+    );
+    let gain = read_json(&run(&["gain", "--days", "1", "--json"]));
+    assert_eq!(gain["window"], "1d");
+    assert_eq!(gain["requests"], 1);
+}
