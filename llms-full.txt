@@ -3768,10 +3768,74 @@ provider availability, live responses, or cache hits.
 
 Source: https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/service.md
 
-# Run Tokenfold as a Linux user service
+# Run Tokenfold as a user service
 
 For Docker or Podman, see [Manage a local container service](container.md#manage-a-local-container-service).
-The instructions below apply when you omit `--runtime`.
+Without `--runtime`, use [Linux systemd](#linux-systemd), the
+[macOS LaunchAgent](#macos-launchagent), or [Windows Task Scheduler](#windows-task-scheduler).
+
+## Windows Task Scheduler
+
+The Windows backend is under qualification. It uses the current interactive
+user's logon task, not a machine-wide service. No saved password or elevated
+task is required. Install the matching native CLI and proxy under your local
+profile or Program Files. Use trusted, absolute local paths without links,
+environment substitutions or reparse points.
+
+```powershell
+tokenfold service ensure --proxy "$HOME\.local\bin\tokenfold-proxy.exe" --config "$HOME\.config\tokenfold\tokenfold.toml"
+tokenfold service status --json
+```
+
+Use a dedicated config with one explicit `[proxy].upstream`. The service
+binds to `127.0.0.1:8787`, ignores ambient proxy settings and uses stateless
+mode with in-memory retrieval. It does not join agent launch sessions.
+The supervisor retries once if a ready proxy exits abnormally. A running
+task does not prove HTTP readiness; check the listener separately.
+
+`install` takes the same paths and registers without starting. `ensure`
+starts the task if necessary. Use `ensure --installed-only` to refuse a
+missing task. `start`, `stop`, `restart`, `status` and `uninstall` need no
+paths. Stopping leaves the logon trigger installed. Uninstall before editing
+the config or replacing the binaries: the service pins all three files by
+SHA-256. Use the same CLI location for all operations.
+
+The CLI keeps an owner-only `Tokenfold.Service.v1.json` in the Windows
+Local AppData known folder. If registration fails, keep that file for
+inspection and retry or uninstall. The CLI refuses a mismatched task rather
+than replacing or deleting it. Uninstall removes the verified task and its
+manifest, not the proxy, configuration or lock file.
+
+## macOS LaunchAgent
+
+The macOS backend is under qualification. Use a non-root GUI login with a
+local home under `/Users`. Install the native proxy and config as ordinary
+files in trusted directories, then run:
+
+```sh
+tokenfold service ensure --proxy "$HOME/.local/bin/tokenfold-proxy" \
+  --config "$HOME/.config/tokenfold/tokenfold.toml"
+tokenfold service status --json
+```
+
+`install` takes the same paths but only creates the login definition.
+`ensure` starts it as needed; `ensure --installed-only` refuses a missing
+definition. Use `start`, `restart`, or `stop` without paths. Stopping leaves
+the next-login definition intact. `uninstall` unloads the verified job and
+removes only `~/Library/LaunchAgents/io.github.snchimata.tokenfold.plist`.
+The proxy listens on `127.0.0.1:8787`. The manager restarts it on failure.
+An active job is not proof of HTTP readiness. If startup fails, check
+`status` before retrying; the installed definition may remain.
+
+Use absolute paths without aliases, symlinks, hard links, control characters,
+`&`, `<` or `>`. The proxy and configuration must belong to you or root and
+must not be writable by other users. Extended ACLs on these files or their
+immediate directories are refused. Changed definitions, launchd overrides
+and unrecognized manager state stop the operation. The CLI never changes
+external overrides or replaces another job. Claude service profiles remain
+Linux-only.
+
+## Linux systemd
 
 `tokenfold service` manages one `tokenfold.service` in your existing systemd
 user manager. It does not require `sudo` or install a system-wide unit. Both
@@ -3808,8 +3872,7 @@ Executable and configuration paths may contain spaces but must not contain
 quotes, backslashes, `%`, `$`, or control characters. If systemd doesn't load
 the exact installed path or reports a stale definition, Tokenfold refuses to operate it.
 
-Without `--runtime`, service management requires Linux and
-`/usr/bin/systemctl`. Native macOS and Windows services are not yet supported.
+The Linux backend requires `/usr/bin/systemctl`.
 The automated unit tests use a fake manager. In a separate offline Ubuntu guest with systemd 255,
 Claude Code 2.1.178 and Copilot CLI 1.0.110 each started their matching
 service and reused its healthy process on a second startup. This does not

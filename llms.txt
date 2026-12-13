@@ -14,7 +14,7 @@
 - [Lossless request preparation in ASGI](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/asgi.md)
 - [Run Tokenfold in front of LiteLLM](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/integrations/litellm.md)
 - [Route native Vertex AI generation](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/vertex.md)
-- [Run Tokenfold as a Linux user service](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/service.md)
+- [Run Tokenfold as a user service](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/service.md)
 - [Container image](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/container.md)
 - [Deploy Tokenfold on a team host](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/deployment.md)
 - [Local proxy observability](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/observability.md)
