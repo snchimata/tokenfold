@@ -1979,6 +1979,7 @@ fn handle_passthrough(
     let mut report: Option<CompressionReport> = None;
     let mut transform_micros: Option<u64> = None;
     let mut observation: Option<ObservationRun> = None;
+    let mut unit_passthrough = None;
     let mut effective_observation = None;
     let mut observation_redacted = false;
     let mut compression_panicked = false;
@@ -2146,6 +2147,7 @@ fn handle_passthrough(
                     // explainable without re-running it.
                     Some(Ok(outcome)) => match outcome.disposition {
                         Disposition::Deadline => {
+                            unit_passthrough = Some("deadline");
                             skip_reason = Some("deadline");
                             if !config.observe {
                                 eprintln!(
@@ -2154,9 +2156,15 @@ fn handle_passthrough(
                             }
                         }
                         Disposition::KeptBaseline { .. } => {
+                            unit_passthrough = Some("candidate_rejected");
                             eprintln!("observation kept baseline: candidate rejected");
                         }
-                        disposition => eprintln!("observation kept baseline: {disposition:?}"),
+                        disposition => {
+                            if disposition == Disposition::NoEligibleResult {
+                                unit_passthrough = Some("no_eligible_result");
+                            }
+                            eprintln!("observation kept baseline: {disposition:?}");
+                        }
                     },
                     Some(Err(
                         TokenFoldError::SafetyViolation(_) | TokenFoldError::ConfigError(_),
@@ -2682,6 +2690,45 @@ fn handle_passthrough(
             && model_is_unambiguous(model)
         {
             response.add_header(warning);
+        }
+    }
+    // Only report applied unit work, never projections, counts or rejected upstream calls.
+    if (200..300).contains(&status) && !config.observe && !count_only {
+        if let Some(run) = observation {
+            let saved = run.original_tokens.saturating_sub(run.compressed_tokens);
+            let pct = 100.0 * saved as f64 / run.original_tokens.max(1) as f64;
+            for header in savings_headers(
+                run.original_tokens,
+                run.compressed_tokens,
+                pct,
+                ByteHeuristicEstimator.info().backend,
+                &request_id,
+            ) {
+                response.add_header(header);
+            }
+            let format = match observation_route {
+                Some(AdapterFormat::AnthropicMessages) => "anthropic_json",
+                Some(AdapterFormat::GeminiGenerateContent) => "gemini_json",
+                _ => "openai_json",
+            };
+            for (name, value) in [
+                ("X-TokenFold-Status", "compressed"),
+                ("X-TokenFold-Applied", "observation"),
+                (
+                    "X-TokenFold-Applied-Versions",
+                    &format!("observation@{}", run.revision),
+                ),
+                (
+                    "X-TokenFold-Preset",
+                    tokenfold_core::pipeline::mode_label(preset),
+                ),
+                ("X-TokenFold-Format", format),
+            ] {
+                response.add_header(Header::from_bytes(name, value).unwrap());
+            }
+        } else if let Some(reason) = unit_passthrough {
+            response.add_header(Header::from_bytes("X-TokenFold-Status", "passthrough").unwrap());
+            skip_reason.get_or_insert(reason);
         }
     }
     response.add_header(feature_digest_header(&feature_digest));
@@ -3699,32 +3746,46 @@ fn report_headers(report: &CompressionReport, request_id: &str) -> Vec<Header> {
         None => report.estimator.backend.clone(),
     };
 
+    let mut headers = savings_headers(
+        report.original_tokens,
+        report.compressed_tokens,
+        report.savings_pct,
+        estimator,
+        request_id,
+    );
+    headers.extend(
+        [
+            (
+                "X-TokenFold-Status",
+                status_label(&report.status).to_string(),
+            ),
+            ("X-TokenFold-Applied", applied.join(",")),
+            ("X-TokenFold-Applied-Versions", applied_versions.join(",")),
+            ("X-TokenFold-Preset", report.preset.clone()),
+            ("X-TokenFold-Format", report.format.clone()),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| Header::from_bytes(name.as_bytes(), value.as_bytes()).ok()),
+    );
+    headers
+}
+
+fn savings_headers(
+    before: usize,
+    after: usize,
+    pct: f64,
+    estimator: String,
+    request_id: &str,
+) -> Vec<Header> {
     [
-        (
-            "X-TokenFold-Status",
-            status_label(&report.status).to_string(),
-        ),
-        (
-            "X-TokenFold-Original-Tokens",
-            report.original_tokens.to_string(),
-        ),
-        (
-            "X-TokenFold-Compressed-Tokens",
-            report.compressed_tokens.to_string(),
-        ),
-        (
-            "X-TokenFold-Savings-Pct",
-            format!("{:.1}", report.savings_pct),
-        ),
+        ("X-TokenFold-Original-Tokens", before.to_string()),
+        ("X-TokenFold-Compressed-Tokens", after.to_string()),
+        ("X-TokenFold-Savings-Pct", format!("{pct:.1}")),
         ("X-TokenFold-Estimator", estimator),
-        ("X-TokenFold-Applied", applied.join(",")),
-        ("X-TokenFold-Applied-Versions", applied_versions.join(",")),
         ("X-TokenFold-Request-Id", request_id.to_string()),
-        ("X-TokenFold-Preset", report.preset.clone()),
-        ("X-TokenFold-Format", report.format.clone()),
     ]
     .into_iter()
-    .filter_map(|(name, value)| Header::from_bytes(name.as_bytes(), value.as_bytes()).ok())
+    .filter_map(|(name, value)| Header::from_bytes(name, value).ok())
     .collect()
 }
 
@@ -4137,7 +4198,12 @@ mod response_tests {
             assert_eq!(first.2, "upstream");
             let second = second.unwrap();
             assert_eq!(second.0, 200);
-            assert!(!second.1.contains_key("x-tokenfold-skip-reason"));
+            if observations && !observe {
+                assert_eq!(second.1["x-tokenfold-skip-reason"], "no_eligible_result");
+                assert_eq!(second.1["x-tokenfold-status"], "passthrough");
+            } else {
+                assert!(!second.1.contains_key("x-tokenfold-skip-reason"));
+            }
             let with_secret = with_secret.unwrap();
             assert_eq!(with_secret.0, 200);
             assert_eq!(

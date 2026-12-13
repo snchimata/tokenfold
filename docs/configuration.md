@@ -1462,9 +1462,16 @@ stable forwarding commitments. For the previous whole-envelope minifier on
 Chat Completions and Messages, use `--cache-mode token --envelope-minify`.
 Responses still uses its unit adapter. The old `--observations` switch is
 accepted but no longer required. Whole-envelope minification cannot be combined
-with that switch, reversible fidelity or a frozen prefix. The old whole-body
-compression receipt headers (such as `X-TokenFold-Status` and
-`X-TokenFold-Original-Tokens`) are not emitted for unit-only rewrites. To
+with that switch, reversible fidelity or a frozen prefix. Successful unit rewrites return
+`X-TokenFold-Status: compressed`, `X-TokenFold-Applied: observation` and
+the usual original/compressed token and savings percentage headers.
+`X-TokenFold-Estimator: heuristic` means the counts estimate the entire
+request before and after forwarding preparation, not provider billing.
+A unit decision that keeps the baseline reports `passthrough` with an
+`X-TokenFold-Skip-Reason` instead of savings. Observe-only projections,
+count requests and upstream errors do not receive these unit headers.
+
+To
 retain an entire forwarded Chat or Messages request with
 `X-TokenFold-Store-Originals: true`, use the explicit envelope mode. Lossless
 unit mode does not store whole requests; reversible forwarding can store

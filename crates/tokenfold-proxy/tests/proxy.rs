@@ -2901,6 +2901,7 @@ fn provider_receipts_skip_passthrough_count_observe_and_failed_sends() {
             .header("Content-Type", "application/json")
             .send(body)
             .unwrap();
+        assert!(!response.headers().contains_key("x-tokenfold-savings-pct"));
         assert_eq!(response.status(), status);
         assert!(
             response.headers().get("x-tokenfold-receipt-id").is_none(),
@@ -5195,6 +5196,25 @@ fn enabling_observations_shrinks_only_the_tool_result() {
         .header("Content-Type", "application/json")
         .send(&raw_body[..])
         .unwrap();
+    let headers = response.headers();
+    assert_eq!(headers["x-tokenfold-status"], "compressed");
+    assert_eq!(headers["x-tokenfold-estimator"], "heuristic");
+    assert_eq!(headers["x-tokenfold-applied"], "observation");
+    assert_eq!(headers["x-tokenfold-format"], "openai_json");
+    assert_eq!(
+        headers["x-tokenfold-original-tokens"],
+        raw_body.len().div_ceil(4).to_string()
+    );
+    let after = received.lock().unwrap().len().div_ceil(4);
+    assert_eq!(headers["x-tokenfold-compressed-tokens"], after.to_string());
+    assert!(
+        headers["x-tokenfold-savings-pct"]
+            .to_str()
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+            > 0.0
+    );
     let expected = host_feature_digest(&proxy);
     assert_eq!(
         expected,
@@ -6152,6 +6172,12 @@ fn a_kept_baseline_is_forwarded_and_explained() {
         .unwrap();
     assert_eq!(response.status(), 200);
 
+    assert_eq!(response.headers()["x-tokenfold-status"], "passthrough");
+    assert_eq!(
+        response.headers()["x-tokenfold-skip-reason"],
+        "no_eligible_result"
+    );
+    assert!(!response.headers().contains_key("x-tokenfold-savings-pct"));
     assert_eq!(received.lock().unwrap().clone(), raw_body);
     let stderr = proxy.stderr_snapshot();
     assert!(
@@ -7749,6 +7775,7 @@ fn observe_mode_projects_savings_without_rewriting_or_retaining_request_bodies()
             .send(&body)
             .unwrap();
         assert_eq!(response.status(), 200);
+        assert!(!response.headers().contains_key("x-tokenfold-savings-pct"));
         assert!(!response.headers().contains_key("x-tokenfold-status"));
         assert_eq!(
             response.headers()["x-tokenfold-feature-digest"]

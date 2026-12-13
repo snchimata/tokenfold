@@ -755,6 +755,23 @@ mod tests {
         assert_eq!(quality, back);
     }
 
+    fn assert_strict_writer_schema(schema: &serde_json::Value) {
+        assert_eq!(schema["additionalProperties"], false);
+        let props = &schema["properties"];
+        assert_eq!(
+            props["stable_prefix_sha256"],
+            serde_json::json!({"type": "string", "pattern": "^[0-9a-f]{64}$"})
+        );
+        assert_eq!(
+            props["prefix_alignment"],
+            serde_json::json!({"type": "number", "minimum": 0, "maximum": 1})
+        );
+        for key in schema["required"].as_array().unwrap() {
+            assert_ne!(key, "stable_prefix_sha256");
+            assert_ne!(key, "prefix_alignment");
+        }
+    }
+
     #[test]
     fn canonical_v2_report_fixture_round_trips_without_schema_drift() {
         let expected: serde_json::Value = serde_json::from_str(include_str!(
@@ -768,7 +785,7 @@ mod tests {
             "../../../tests/fixtures/compression_report_v2.schema.json"
         ))
         .unwrap();
-        assert_eq!(schema["additionalProperties"], false);
+        assert_strict_writer_schema(&schema);
         let expected_keys = expected.as_object().unwrap().keys().collect::<Vec<_>>();
         let schema_keys = schema["properties"]
             .as_object()
@@ -808,7 +825,7 @@ mod tests {
             schema["properties"]["schema_version"]["const"],
             UNIT_SCHEMA_VERSION
         );
-        assert_eq!(schema["additionalProperties"], false);
+        assert_strict_writer_schema(&schema);
         assert_eq!(
             schema["properties"]
                 .as_object()
@@ -883,7 +900,7 @@ mod tests {
             "../../../tests/fixtures/compression_report_v2_2.schema.json"
         ))
         .unwrap();
-        assert_eq!(schema["additionalProperties"], false);
+        assert_strict_writer_schema(&schema);
         let props = schema["properties"].as_object().unwrap();
         assert_eq!(props["schema_version"]["const"], FIDELITY_SCHEMA_VERSION);
         assert_eq!(

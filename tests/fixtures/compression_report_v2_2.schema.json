@@ -40,6 +40,8 @@
     "encoding": { "$ref": "#/$defs/nullableObject" },
     "pruning": { "$ref": "#/$defs/nullableObject" },
     "cache": { "$ref": "#/$defs/nullableObject" },
+    "stable_prefix_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "prefix_alignment": { "type": "number", "minimum": 0, "maximum": 1 },
     "retrieval": { "$ref": "#/$defs/nullableObject" },
     "output_savings": { "$ref": "#/$defs/nullableObject" },
     "bypass": { "$ref": "#/$defs/nullableObject" },
