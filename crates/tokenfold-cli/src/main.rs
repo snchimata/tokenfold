@@ -21,6 +21,7 @@ mod simulate_cmd;
 mod stats_cmd;
 mod telemetry;
 mod tools;
+mod update;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -121,6 +122,8 @@ struct InstallOptions {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Preview, check or explicitly upgrade this CLI through its install channel.
+    Update(update::Options),
     /// Experimental whole-group context selection with an optional approved local scorer.
     Select(select_cmd::SelectArgs),
     /// Print the detected content kind without rewriting the input.
@@ -585,6 +588,7 @@ fn main() {
     }
     let global = GlobalFlags::from_cli(&cli);
     let result = match cli.cmd {
+        Command::Update(options) => update::run(options, global.json),
         Command::Simulate(args) => simulate_cmd::run(args, &global),
         Command::Detect { input } => read_input(&input, "detect").map(|bytes| {
             println!("{}", tokenfold_core::router::detect(&bytes));

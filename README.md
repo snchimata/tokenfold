@@ -335,6 +335,10 @@ CLI authentication (`gh auth login` or `GH_TOKEN`), even for a public repository
 without `gh`, the warning means only
 the checksum was verified. A failed attestation is never ignored.
 
+[Explicit CLI updates](docs/platform-support.md#explicit-cli-updates):
+`tokenfold update --dry-run` shows the channel without network access.
+Only `--yes` authorizes installation.
+
 The installers print the versioned directory containing both executables and do
 not edit `PATH`, shell profiles, or existing installs. Use trusted private install
 and temporary directories (`TMPDIR` on Unix, `TEMP` on Windows) with trusted

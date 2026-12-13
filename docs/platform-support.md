@@ -63,6 +63,34 @@ including the existing 25,000,000-byte limit. Tagged releases, SDK artifacts,
 and other platforms keep their normal builds. This input does not publish
 images or qualify the normal release profile.
 
+## Explicit CLI updates
+
+`tokenfold update` and `tokenfold update --dry-run` inspect the local install
+and print a plan without starting a subprocess. There is no background check.
+Run `tokenfold update --check` to ask the detected channel for its latest
+stable version. Only `tokenfold update --yes` authorizes an install. Add
+`--json` for the channel, plan, versions and status. Use a trusted PATH,
+package manager configuration, environment and registry.
+
+- Cargo: checks crates.io for `tokenfold-cli`, then uses `cargo install`
+  with the exact version, lockfile and detected install root. This does
+  not update a separately installed `tokenfold-proxy`.
+- Global npm: queries `tokenfold@latest` and installs the exact version
+  under the detected prefix without lifecycle scripts. Use your project
+  package manager for a local dependency. On Windows this needs the npm CLI
+  bundled alongside Node.
+- Versioned CLI/proxy pair: checks the latest GitHub release with `gh`.
+  Supply a trusted local copy of the release installer, for example
+  `tokenfold update --yes --installer /absolute/path/install.sh` (on Windows,
+  an absolute path to `install.ps1`). This runs the supplied script as you:
+  verify its provenance first. The installer verifies the archive and puts
+  both executables in a new version directory. Change PATH yourself after
+  checking the result; the old pair is not removed.
+
+Unknown layouts, including a checkout, are not upgraded. The Python wheel
+does not own a CLI executable: upgrade the SDK separately with pip in its
+own environment. For an AppImage use the AppImage update mechanism.
+
 ## Standalone dependency licenses
 
 Each `tokenfold-sboms.tar.gz` bundle contains one CycloneDX inventory per

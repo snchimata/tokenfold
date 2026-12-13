@@ -32,7 +32,7 @@ pub(super) fn find_on_path(name: &str, accepts: impl Fn(&Path) -> bool) -> Optio
     None
 }
 
-fn executable(path: &Path) -> bool {
+pub(super) fn executable(path: &Path) -> bool {
     if !path.is_file() {
         return false;
     }

@@ -2203,6 +2203,7 @@ dependencies = [
  "http 1.4.2",
  "httparse",
  "rustix",
+ "semver",
  "serde",
  "serde_json",
  "tiny_http",
