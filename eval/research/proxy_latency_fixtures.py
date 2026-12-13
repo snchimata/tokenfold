@@ -46,21 +46,27 @@ def _request(route):
                 {"functionCall": {"name": "build", "args": {}}}
             ]},
             {"role": "user", "parts": [
-                {"functionResponse": {"name": "build", "response": {"output": _RESULT}}}
+                {"functionResponse": {"name": "build", "response": _RESULT}}
             ]},
         ]}
     raise ValueError(f"unknown route: {route}")
 
 
-def fixture(route, size):
+def fixture_pair(route, size):
+    """Build the input and the exact permitted rewrite around the same log bytes."""
     wire = json.dumps(_request(route), separators=(",", ":")).encode()
-    prefix, suffix = wire.split(_RESULT.encode())
-    # Pretty JSON inside a tool result exercises the default lossless rewrite, not just bypass.
-    result = json.dumps({"suite": "build", "log": _RESULT, "passed": True}, indent=4)
-    left, right = json.dumps(result)[1:-1].encode().split(_RESULT.encode())
-    prefix += left
-    suffix = right + suffix
-    available = size - len(prefix) - len(suffix)
+    prefix, suffix = wire.split(json.dumps(_RESULT).encode())
+    result = {"suite": "build", "log": _RESULT, "passed": True}
+    pretty = json.dumps(result, indent=4)
+    if route.startswith("/v1beta/"):
+        # Gemini minifies the response object, not the JSON string inside output.
+        unit = {"output": pretty}
+        original = json.dumps(unit, indent=4)
+        compact = json.dumps(unit, separators=(",", ":"))
+    else:
+        original = json.dumps(pretty)
+        compact = json.dumps(json.dumps(result, separators=(",", ":")))
+    available = size - len(prefix) - len(suffix) - len(original) + len(_RESULT)
     if available < 1:
         raise ValueError("body too small for provider envelope")
     # Slice a log stream at the wire byte limit, never splitting a JSON newline escape.
@@ -71,20 +77,30 @@ def fixture(route, size):
     copies, tail = divmod(available, len(block))
     last = block[:tail]
     last = last.rstrip(b"\\").ljust(len(last), b".")
-    return prefix + block * copies + last + suffix
+    log = block * copies + last
+    return tuple(prefix + unit.encode().replace(_RESULT.encode(), log) + suffix
+                 for unit in (original, compact))
 
 
 if __name__ == "__main__":
     for path in ROUTES:
         for length in (1_000, 100_000, 1_000_000, 10_000_000):
-            body = fixture(path, length)
-            assert len(body) == length and body == fixture(path, length)
-            value = json.loads(body)
-            result = {"messages": lambda: value["messages"][-1]["content"],
-                      "input": lambda: value["input"][-1]["output"],
-                      "contents": lambda: value["contents"][-1]["parts"][0]["functionResponse"]["response"]["output"]}
-            text = next(get() for key, get in result.items() if key in value)
-            if isinstance(text, list):
-                text = text[0]["content"]
-            assert json.loads(text)["log"].startswith("test build::package_000")
+            body, expected = fixture_pair(path, length)
+            assert len(body) == length and (body, expected) == fixture_pair(path, length)
+            assert len(expected) < length
+            outputs = []
+            for wire in (body, expected):
+                value = json.loads(wire)
+                if "contents" in value:
+                    part = value["contents"][-1]["parts"][0]
+                    text = part["functionResponse"]["response"]["output"]
+                elif "input" in value:
+                    text = value["input"][-1]["output"]
+                else:
+                    text = value["messages"][-1]["content"]
+                if isinstance(text, list):
+                    text = text[0]["content"]
+                outputs.append(json.loads(text))
+            assert outputs[0] == outputs[1]
+            assert outputs[0]["log"].startswith("test build::package_000")
     print("All 16 provider latency fixtures are deterministic, exact-size JSON.")

@@ -74,8 +74,13 @@ def find_port(stderr, ports):
 
 
 def request(conn, body, route="/v1/chat/completions", *, matrix=False):
+    headers = {"Content-Type": "application/json"}
+    if matrix and route.startswith("/v1beta/"):
+        # Stable Gemini replay is scoped to one caller and one append-only history per size.
+        headers["X-TokenFold-Session-Id"] = f"matrix-{len(body)}"
+        headers["X-Goog-Api-Key"] = "fixture-only"
     start = perf_counter()
-    conn.request("POST", route, body, {"Content-Type": "application/json"})
+    conn.request("POST", route, body, headers)
     response = conn.getresponse()
     payload = response.read()
     elapsed = (perf_counter() - start) * 1000
@@ -98,7 +103,7 @@ def percentiles(values):
 
 
 def route_matrix(upstream, proxy_port, pid, samples):
-    from proxy_latency_fixtures import ROUTES, fixture
+    from proxy_latency_fixtures import ROUTES, fixture_pair
 
     def measure(port):
         # One new client connection on either leg. The proxy may pool its upstream.
@@ -111,16 +116,16 @@ def route_matrix(upstream, proxy_port, pid, samples):
         if not upstream.last or upstream.last[0] != route:
             raise RuntimeError("request did not reach the expected loopback route")
         forwarded = upstream.last[1]
-        if decision == "compressed":
-            if len(forwarded) >= size:
-                raise RuntimeError("compressed request did not shrink")
-        elif forwarded != body:
-            raise RuntimeError("unexpected mutation on direct or passthrough leg")
+        expected = "compressed" if size <= 100_000 else "oversized"
+        if port == proxy_port and decision != expected:
+            raise RuntimeError(f"{route} {size}: expected {expected}, got {decision}")
+        if forwarded != (compact if port == proxy_port and expected == "compressed" else body):
+            raise RuntimeError(f"{route} {size}: unexpected forwarded bytes on {decision} leg")
         return elapsed, decision, len(forwarded)
 
     for route in ROUTES:
         for size in (1_000, 100_000, 1_000_000, 10_000_000):
-            body = fixture(route, size)
+            body, compact = fixture_pair(route, size)
             if len(body) != size:
                 raise RuntimeError("incorrect fixture size")
             measure(upstream.server_port)
@@ -176,7 +181,9 @@ def main():
         command = [str(args.proxy.resolve()), "--bind", "127.0.0.1:0", "--workers", "1",
                    "--config", str(config), "--insecure-upstream", "--retrieval-backend", "memory",
                    "--no-env-proxy", "--upstream", f"http://127.0.0.1:{upstream.server_port}"]
-        if not args.route_matrix:
+        if args.route_matrix:
+            command += ["--route", f"/v1beta=http://127.0.0.1:{upstream.server_port},name=google,provider=gemini"]
+        else:
             # The original schema-cap pilot predates stable tool-result-only compression.
             command += ["--cache-mode", "token", "--envelope-minify"]
         if args.cap is not None:

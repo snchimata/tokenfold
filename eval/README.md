@@ -487,8 +487,12 @@ requests. Both clients start fresh connections; the proxy can pool upstream.
 The direct baseline includes a threaded local HTTP server. Overhead is the
 median and nearest-rank p95 of paired differences, which can be negative.
 Linux RSS is the process high-water mark **so far**, not per-request allocation.
-Interpret timings alongside decisions and forwarded sizes: large requests
-normally bypass compression, and unmarked requests do not prove compression.
+The matrix requires the exact expected tool-result rewrite at 1 KB and 100 KB,
+and byte-identical oversized passthrough at 1 MB and 10 MB. The Gemini leg
+uses an explicit Gemini route, a synthetic credential and a separate stable
+session per size. Its warm samples replay the same request. The other three
+routes minify JSON inside a string; Gemini minifies the response object.
+An unmarked or otherwise unexpected decision fails the measurement.
 This does not measure provider latency or qualify live sessions.
 
 `python benchmarks/check_seeded.py` verifies the exact-tokenizer smoke report
