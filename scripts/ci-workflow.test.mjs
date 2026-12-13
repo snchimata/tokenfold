@@ -560,6 +560,12 @@ test("manual release rehearsal executes the verified native installer pair on fi
   assert.ok(smoke.includes('python scripts/smoke-native-install.py artifact "$TARGET"\n'));
   assert.ok(smoke.includes('releases/download/v0.6.2/$asset'));
   assert.ok(smoke.includes('smoke-native-install.py artifact "$TARGET" --previous v0.6.2 "$asset" "$PREVIOUS_SHA256"'));
+  const images = [...smoke.matchAll(/appimage: (x86_64|aarch64), prior_image: ([a-f0-9]{64}),/g)];
+  assert.deepEqual(images.map(match => match[1]).sort(), ["aarch64", "x86_64"]);
+  assert.notEqual(images[0][2], images[1][2]);
+  assert.ok(smoke.includes('name: tokenfold-anylinux-${{ matrix.appimage }}'));
+  assert.ok(smoke.includes('PRIOR_IMAGE: ${{ matrix.prior_image }}'));
+  assert.ok(smoke.includes('bash scripts/smoke-appimage-upgrade.sh "$version" "$PRIOR_IMAGE"'));
   assert.doesNotMatch(smoke, /cargo build|attestations: write|id-token: write|contents: write/);
 });
 
