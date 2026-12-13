@@ -4849,6 +4849,130 @@ fn local_provider_session_replays_verified_output_after_restart() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+const TRIM_FLAGS: &[&str] = &[
+    "--allow-trim",
+    "--fidelity",
+    "reversible",
+    "--cache-mode",
+    "token",
+    "--retrieval-backend",
+    "filesystem",
+];
+
+fn trim_chat() -> (String, String) {
+    let pair = format!(
+        r#"{{"role":"user","content":"{}"}}, {{"role":"assistant","content":"prior \/ reply"}}"#,
+        "older turn ".repeat(100)
+    );
+    let input = format!(
+        r#"{{"model":"fixture","messages":[{{"role":"system","content":"keep  \/ this"}},{pair},{{"role":"user","content":"latest"}}]}}"#
+    );
+    (input, format!("[{pair}]"))
+}
+
+#[test]
+fn trim_chat_preserves_system_and_retrieves_the_exact_dropped_turn() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{}", upstream.server_addr()),
+        TRIM_FLAGS,
+        &[
+            ("TOKENFOLD_RETRIEVAL_AUTHORIZED_NAMESPACES", "trim-test"),
+            ("TOKENFOLD_POLICY_DEADLINE_MS", "1000"),
+        ],
+    );
+    let handled = thread::spawn(move || {
+        let mut request = upstream
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        let mut wire = String::new();
+        request.as_reader().read_to_string(&mut wire).unwrap();
+        let leaked = request.headers().iter().any(|h| {
+            h.field
+                .as_str()
+                .as_str()
+                .to_ascii_lowercase()
+                .starts_with("x-tokenfold-")
+        });
+        request.respond(Response::from_string("ok")).unwrap();
+        assert!(!leaked);
+        wire
+    });
+    let (input, original) = trim_chat();
+    let response = ureq::post(proxy.url("/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .header("X-TokenFold-Keep-Last-Turns", "1")
+        .header("X-TokenFold-Store-Originals", "true")
+        .header("X-TokenFold-Retrieve-Store", "trim-test")
+        .send(input.as_bytes())
+        .unwrap();
+    assert_eq!(response.headers()["x-tokenfold-trimmed-turns"], "1");
+    assert_eq!(body_text(response), "ok");
+    let wire = handled.join().unwrap();
+    assert!(wire.contains(r#"{"role":"system","content":"keep  \/ this"}"#));
+    assert!(!wire.contains("older turn") && !wire.contains("prior"));
+    let sent: serde_json::Value = serde_json::from_str(&wire).unwrap();
+    let messages = sent["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1]["role"], "user");
+    let content = messages[1]["content"].as_str().unwrap();
+    let marker = content.strip_suffix("\nlatest").unwrap();
+    assert!(marker.starts_with("[tokenfold:retrieve ") && marker.contains("namespace=trim-test"));
+    let response = ureq::post(proxy.url("/v1/retrieve"))
+        .header("Content-Type", "application/json")
+        .send(serde_json::json!({"marker":marker}).to_string().as_bytes())
+        .unwrap();
+    let stored: serde_json::Value = serde_json::from_str(&body_text(response)).unwrap();
+    assert_eq!(stored["content"], original);
+}
+
+#[test]
+fn trim_chat_requires_operator_opt_in_valid_count_and_explicit_storage_consent() {
+    let (upstream, received) = spawn_echo_upstream_for(2);
+    let base = format!("http://{upstream}");
+    let (input, _) = trim_chat();
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .proxy(None)
+        .build()
+        .into();
+    let send = |proxy: &ProxyProcess, count: &str, consent: bool, signed: bool| {
+        let mut req = client
+            .post(proxy.url("/v1/chat/completions"))
+            .header("Content-Type", "application/json")
+            .header("X-TokenFold-Keep-Last-Turns", count);
+        if consent {
+            req = req.header("X-TokenFold-Store-Originals", "true");
+        }
+        if signed {
+            req = req.header("Signature", "fixture");
+        }
+        req.send(input.as_bytes()).unwrap()
+    };
+    let disabled = ProxyProcess::start(&base, &[]);
+    assert_eq!(send(&disabled, "1", true, false).status(), 400);
+    drop(disabled);
+    let proxy = ProxyProcess::start(&base, TRIM_FLAGS);
+    for (count, consent) in [
+        ("1", false),
+        ("0", true),
+        ("-1", true),
+        ("1.5", true),
+        ("18446744073709551616", true),
+    ] {
+        assert_eq!(send(&proxy, count, consent, false).status(), 400, "{count}");
+    }
+    assert!(received.lock().unwrap().is_empty());
+    for (count, signed) in [("1", true), ("2", false)] {
+        received.lock().unwrap().clear();
+        let response = send(&proxy, count, true, signed);
+        assert!(!response.headers().contains_key("x-tokenfold-trimmed-turns"));
+        assert_eq!(body_text(response), r#"{"echo":true}"#);
+        assert_eq!(*received.lock().unwrap(), input.as_bytes());
+    }
+}
+
 #[test]
 fn golden_reversible_forwarding_stores_exact_rows_and_binds_receipt_to_attempt() {
     use tokenfold_core::retrieval_store::{

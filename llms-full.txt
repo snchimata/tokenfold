@@ -1911,6 +1911,34 @@ not been stored yet, the proxy counts the unpruned input and reports
 check expires). That count does not predict a later request that successfully
 publishes new originals. A count is not a reservation of storage or policy.
 
+### Explicit conversation trimming
+
+Start a dedicated proxy with `--allow-trim --fidelity reversible --cache-mode token`
+and a private filesystem retrieval store with a TTL of at least 86,400 seconds.
+The operator flag is command-line only. Each request must also send both:
+
+```text
+X-TokenFold-Keep-Last-Turns: 2
+X-TokenFold-Store-Originals: true
+```
+
+The positive count includes the latest user turn. It cannot be below the
+configured recent-turn protection. Missing consent, invalid counts or a trim
+request to a disabled forwarding route return HTTP 400. This replaces ordinary
+reversible pruning for that request. It can change the answer: the model will
+no longer see the removed history. Never enable this for conversations whose
+earlier messages must stay visible.
+
+For simple alternating text turns in Chat Completions, Responses or Messages,
+the proxy keeps initial instructions and stores the removed pairs as a JSON
+array before adding a retrieval marker to the first retained user message.
+Use that marker with `/v1/retrieve`. A successful trim returns
+`X-TokenFold-Trimmed-Turns` and an estimated whole-request token delta.
+Protected, ambiguous, tool-bearing or already marked messages are not
+trimmed. Failed publication, a deadline or no savings keeps the safe baseline.
+Count-only requests cannot publish originals. This is not a transcript
+archive: configured expiry still applies.
+
 ### Opt in to reversible provider forwarding
 
 Set `--fidelity reversible` (or `[proxy] fidelity = "reversible"`) to enable

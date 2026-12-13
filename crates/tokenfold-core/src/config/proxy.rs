@@ -151,6 +151,9 @@ pub struct ProxyArgs {
     /// Stable pins per-session unit policy; token applies the current policy without a pin.
     #[arg(long, default_value = "stable", value_parser = ["stable", "token"])]
     pub cache_mode: String,
+    /// Allow reversible X-TokenFold-Keep-Last-Turns requests (command line only; requires token cache mode).
+    #[arg(long)]
+    pub allow_trim: bool,
     /// Report Anthropic cache opportunities without enabling cache writes (command line only).
     #[arg(long)]
     pub cache_advisor: bool,
@@ -265,6 +268,7 @@ impl ProxyArgs {
             && self.rpm.is_none()
             && self.tpm.is_none()
             && self.output_steering.is_none()
+            && !self.allow_trim
             && !self.cache_advisor
             && !self.auto_cache_control
     }
@@ -577,6 +581,7 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
                 | "claude_service"
                 | "healthcheck"
                 | "mcp_http"
+                | "allow_trim"
                 | "cache_advisor"
                 | "auto_cache_control"
                 | "tool_schema"
@@ -651,10 +656,28 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
                 "invalid proxy option from [proxy], [steering] or TOKENFOLD_PROXY_*; see --help",
             )
         })?;
-    let protected_body = args.no_compress
+    let fixed_body = args.no_compress
         || args.envelope_minify
-        || sources["fidelity"] != ProxySource::Default
         || file.policy.role_policy.frozen_prefix_messages != 0;
+    if args.allow_trim
+        && (args.fidelity != "reversible"
+            || args.cache_mode != "token"
+            || args.observe
+            || args
+                .retrieval_backend
+                .as_deref()
+                .is_some_and(|b| b != "filesystem")
+            || args
+                .retrieval_ttl_secs
+                .is_some_and(|n| n < crate::budget::MIN_LOSSY_TTL_SECONDS)
+            || fixed_body)
+    {
+        return Err(invalid_value(
+            ProxySource::Flag,
+            "--allow-trim requires durable storage (TTL >= 86400), --fidelity reversible --cache-mode token and cannot be combined with --observe, --no-compress, --envelope-minify or a frozen prefix",
+        ));
+    }
+    let protected_body = fixed_body || sources["fidelity"] != ProxySource::Default;
     if args.auto_cache_control
         && (protected_body || args.tool_schema.is_some() || args.output_steering.is_some())
     {
@@ -1045,6 +1068,56 @@ mod tests {
             std::fs::write(&path, invalid).unwrap();
             assert!(resolve(&["--config", config]).is_err(), "{invalid}");
         }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn allow_trim_requires_reversible_token_mode_and_explicit_host_consent() {
+        let resolve = |flags: &[&str]| {
+            let mut argv = vec!["tokenfold-proxy".into()];
+            argv.extend(flags.iter().map(OsString::from));
+            resolve_proxy_args(argv)
+        };
+        let default = resolve(&[]).unwrap();
+        assert!(!default.args.allow_trim);
+        assert!(!default.sources.contains_key("allow_trim"));
+        assert!(default.public_view().unwrap().get("allow_trim").is_none());
+        let flags = [
+            "--allow-trim",
+            "--fidelity=reversible",
+            "--cache-mode=token",
+        ];
+        let enabled = resolve(&flags).unwrap();
+        assert!(enabled.args.allow_trim);
+        assert!(!enabled.args.uses_default_forwarding_limits());
+        assert!(resolve(&flags[..2]).is_err());
+        assert!(resolve(&[flags[0], flags[2]]).is_err());
+        for conflict in [
+            "--observe",
+            "--no-compress",
+            "--stateless",
+            "--retrieval-backend=memory",
+            "--retrieval-ttl-secs=10",
+            "--envelope-minify",
+            "--tool-schema=compact",
+            "--auto-cache-control",
+            "--output-steering=1",
+        ] {
+            assert!(
+                resolve(&[flags[0], flags[1], flags[2], conflict]).is_err(),
+                "{conflict}"
+            );
+        }
+        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "tokenfold-trim-{}-{stamp}.toml",
+            std::process::id()
+        ));
+        let config = path.to_str().unwrap();
+        std::fs::write(&path, "[proxy]\nallow_trim=true").unwrap();
+        assert!(resolve(&[flags[1], flags[2], "--config", config]).is_err());
+        std::fs::write(&path, "[policy]\nfrozen_prefix_messages=1").unwrap();
+        assert!(resolve(&[flags[0], flags[1], flags[2], "--config", config]).is_err());
         std::fs::remove_file(path).unwrap();
     }
 

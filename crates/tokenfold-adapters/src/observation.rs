@@ -84,8 +84,10 @@ mod roles;
 mod simulation;
 mod steering;
 mod tool_schema;
+mod trim;
 pub use steering::steer_output;
 pub use tool_schema::compact_tool_schemas;
+pub use trim::{TrimmedTurns, trim_turns};
 
 /// Estimated counts of isolated source spans, before any provider rewrite.
 /// Missing or ambiguous input never yields a partial breakdown.

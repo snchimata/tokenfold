@@ -118,6 +118,7 @@ fn recover_compression<T>(_config: &ProxyConfig, work: impl FnOnce() -> T) -> Op
 }
 
 mod mcp_http;
+mod trim;
 
 pub struct ProxyConfig {
     pub mcp_http: bool,
@@ -162,6 +163,7 @@ pub struct ProxyConfig {
     pub retrieval_activity: RetrievalActivity,
     pub retrieval_retention: RetrievalRetention,
     pub steering: Option<crate::steering::Pins>,
+    pub allow_trim: bool,
     pub auto_cache_control: bool,
     pub cache_advisor: bool,
     pub compact_tools: bool,
@@ -1882,6 +1884,11 @@ fn handle_passthrough(
         Ok(bypassed) => bypassed,
         Err(message) => return error_response(400, &message),
     };
+    let keep_turns = match trim::requested(config, headers) {
+        Ok(keep) => keep,
+        Err(message) => return error_response(400, message),
+    };
+    let mut trimmed_turns = None;
     let oversized = body.len() > config.max_compress_bytes;
     let native_gemini = vertex_model.or_else(|| {
         (upstream.provider_label.as_deref() == Some("gemini") && uri.path() == path)
@@ -2113,7 +2120,44 @@ fn handle_passthrough(
                     .retrieval_namespace(&namespace)
                     .retrieval_store_handle(Arc::clone(&config.retrieval_store));
             }
-            if skip_reason.is_none()
+            if let Some(keep) = keep_turns {
+                if skip_reason.is_none()
+                    && namespace_allowed
+                    && !observation_redacted
+                    && unsigned_body(headers)
+                    && single_json
+                    && block_format == Some(format)
+                    && let Ok(policy) = apply_retrieval_overrides(builder, config, headers)
+                        .fidelity(Fidelity::Reversible)
+                        .preview(true)
+                        .pruning(reversible_pruning(config))
+                        .build()
+                {
+                    let result = recover_compression(config, || {
+                        trim::prepare(
+                            config,
+                            format,
+                            &forward_body,
+                            &policy,
+                            keep,
+                            count_only,
+                            &inspection_expired,
+                        )
+                    });
+                    transform_micros = Some(started.elapsed().as_micros() as u64);
+                    match result {
+                        Some(Ok((bytes, receipt, dropped))) => {
+                            forward_body = Cow::Owned(bytes);
+                            report = Some(receipt);
+                            trimmed_turns = Some(dropped);
+                        }
+                        Some(Err(reason)) => skip_reason = Some(reason),
+                        None => compression_panicked = true,
+                    }
+                } else {
+                    skip_reason.get_or_insert("trim_unavailable");
+                }
+            } else if skip_reason.is_none()
                 && gemini_model.is_none()
                 && config.reversible_forwarding
                 && !config.observe
@@ -2520,6 +2564,9 @@ fn handle_passthrough(
     );
     if let Some(label) = &steering {
         feature_digest = hex_sha256(format!("{feature_digest}:output_steering:{label}").as_bytes());
+    }
+    if let Some(keep) = keep_turns {
+        feature_digest = hex_sha256(format!("{feature_digest}:trim_turns@1.0.0:{keep}").as_bytes());
     }
     if auto_cache {
         feature_digest = hex_sha256(format!("{feature_digest}:anthropic_auto_cache@1").as_bytes());
@@ -2933,6 +2980,11 @@ fn handle_passthrough(
     }
     // Only report applied unit work, never projections, counts or rejected upstream calls.
     if (200..300).contains(&status) && !config.observe && !count_only {
+        if let Some(dropped) = trimmed_turns {
+            response.add_header(
+                Header::from_bytes("X-TokenFold-Trimmed-Turns", dropped.to_string()).unwrap(),
+            );
+        }
         if let Some(label) = steering {
             response.add_header(Header::from_bytes("X-TokenFold-Output-Steering", label).unwrap());
         }
@@ -4373,6 +4425,7 @@ mod response_tests {
                 retrieval_activity: RetrievalActivity::default(),
                 retrieval_retention: RetrievalRetention::default(),
                 steering: None,
+                allow_trim: false,
                 auto_cache_control: false,
                 cache_advisor: false,
                 compact_tools: false,

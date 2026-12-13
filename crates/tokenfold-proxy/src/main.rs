@@ -479,6 +479,7 @@ fn main() {
                 std::process::exit(5);
             })
         }),
+        allow_trim: cli.allow_trim,
         auto_cache_control: cli.auto_cache_control,
         cache_advisor: cli.cache_advisor,
         compact_tools: cli.tool_schema.is_some(),
