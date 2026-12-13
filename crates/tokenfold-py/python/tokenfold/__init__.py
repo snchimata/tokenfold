@@ -18,6 +18,8 @@ from ._sdk import (
     LedgerStats as LedgerStats,
     MissingError as MissingError,
     PrepareOptions as PrepareOptions,
+    ProtectHook as ProtectHook,
+    ProtectUnit as ProtectUnit,
     RawRequestOptions as RawRequestOptions,
     ReceiptHook as ReceiptHook,
     RefusedError as RefusedError,

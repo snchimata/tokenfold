@@ -6,7 +6,7 @@ from inspect import getattr_static, iscoroutinefunction, unwrap
 import json
 from os import getenv
 
-from ._sdk import InputError, _log_preparation_skips, _opaque_tool_atom, _reply, _wire, retrieve_tool
+from ._sdk import InputError, _log_preparation_skips, _opaque_tool_atom, _protected_wire, _reply, _wire, retrieve_tool
 
 
 _INLINE_BYTES = 32 * 1024
@@ -247,7 +247,7 @@ def _apply(original, baseline, patches, cap=None):
     return copy(original, baseline, edits)
 
 
-def _method(method, protocol, options, native, skip, notify, template):
+def _method(method, protocol, options, native, skip, notify, template, protect):
     tool = retrieve_tool(protocol)
     spec = tool.get("function", tool)
     schema = spec["input_schema" if protocol == "anthropic_messages" else "parameters"]
@@ -283,6 +283,7 @@ def _method(method, protocol, options, native, skip, notify, template):
         except Exception:
             return bypass(kwargs, "unsupported_shape")
         try:
+            wire = _protected_wire(native, wire, protect, wrapper=True)
             reply = _reply(native.prepare_wrapper_json(wire))
             patches = reply["patches"]
             # Native preparation can release the GIL; a sibling may no longer be eligible.
@@ -354,7 +355,7 @@ def _unwrapped(method, count, name):
     return call
 
 
-def wrap_client(source, protocol, options, native, skip, notify, templates, count_unwrapped):
+def wrap_client(source, protocol, options, native, skip, notify, templates, count_unwrapped, protect):
     if protocol is not None and (type(protocol) is not str or protocol not in _ROUTES):
         raise InputError("bad_option", "unsupported wrapper protocol")
     known = next((cls.__module__.split(".")[0] for cls in type(source).__mro__
@@ -380,7 +381,7 @@ def wrap_client(source, protocol, options, native, skip, notify, templates, coun
             for attr in methods:
                 method = getattr(item, attr, None)
                 if callable(method):
-                    edits.append((item, attr, _method(method, route, options, native, skip, notify, template)))
+                    edits.append((item, attr, _method(method, route, options, native, skip, notify, template, protect)))
         if len(families) != 1:
             raise _unknown()
         original_copy = getattr(client, "copy", None)

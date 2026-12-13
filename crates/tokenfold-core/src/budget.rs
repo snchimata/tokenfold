@@ -147,6 +147,10 @@ pub struct CompressionPolicy {
     pub(crate) pruning_query: Option<crate::relevance::PruningQuery>,
     provider_prose_query: Option<crate::relevance::PruningQuery>,
     pub(crate) preserve_patterns: Option<crate::transforms::json_prune::PreservePatterns>,
+    #[doc(hidden)]
+    pub sdk_allowed_unit_paths: Option<BTreeSet<String>>,
+    #[doc(hidden)]
+    pub sdk_inspect_units: bool,
     pub(crate) sdk_input_rate_nanos: Option<u64>,
     pub(crate) sdk_model: Option<&'static crate::models::ModelSpec>,
     /// True for a side-effect-free preview (`tokenfold inspect` / `compress --dry-run`): the
@@ -909,6 +913,8 @@ impl CompressionPolicyBuilder {
             pruning_query: None,
             provider_prose_query: None,
             preserve_patterns: self.preserve_patterns,
+            sdk_allowed_unit_paths: None,
+            sdk_inspect_units: false,
             sdk_input_rate_nanos: None,
             sdk_model: None,
             preview: self.preview,

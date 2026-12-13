@@ -159,6 +159,17 @@ impl NativeSdkClient {
         ))
     }
 
+    #[napi(js_name = "protectionUnitsJson")]
+    pub fn protection_units_json(
+        &self,
+        wire: String,
+        wrapper: bool,
+        stepped: bool,
+    ) -> Result<String> {
+        tokenfold_adapters::sdk::client_protection_units_json(&self.0, &wire, wrapper, stepped)
+            .map_err(|_| error("InternalError"))
+    }
+
     #[napi(js_name = "validateWrapperOptionsJson")]
     pub fn validate_wrapper_options_json(&self, wire: String) -> Result<String> {
         self.0

@@ -18,6 +18,7 @@ export interface NativeClient {
 export interface NativeSdkClient {
   prepareJson(wire: string, cancellation?: NativeCancellation): Promise<string>;
   prepareRequestJson(wire: string, cancellation?: NativeCancellation): Promise<string>;
+  protectionUnitsJson(wire: string, wrapper: boolean, stepped: boolean): string;
   validateWrapperOptionsJson(wire: string): string;
   prepareWrapperJson(wire: string): string;
   beginPrepare(wire: string, counterId: string, request: boolean): Promise<NativeSdkPreparation>;

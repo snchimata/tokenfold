@@ -196,6 +196,9 @@ def test_public_raw_gemini_keeps_exact_wire_and_does_not_rewrite_twice():
     exact = " \n" + fixture["expected"]["output"] + "\n "
     edited = tokenfold.prepare_request_json(original, protocol="gemini_generate")
     assert edited.output == exact
+    protected = tokenfold.prepare_request_json(original, protocol="gemini_generate", protect=lambda _: True)
+    assert not protected.changed and protected.output == original
+    assert tokenfold.prepare_request_json(original, protocol="gemini_generate", protect=lambda _: False).output == exact
     assert edited.changed
     assert not edited.exact
     assert edited.receipt["output_encoding"] == "json"

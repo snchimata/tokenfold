@@ -73,6 +73,18 @@ class CountInput:
 CounterHook = Callable[[CountInput], tuple[int | None, CountBasis]]
 
 
+@dataclass(frozen=True, slots=True)
+class ProtectUnit:
+    """Provider unit metadata only. Size is in bytes."""
+    role: str
+    tool: str | None
+    kind: str
+    size: int
+
+
+ProtectHook = Callable[[ProtectUnit], bool]
+
+
 class DoctorCheck(TypedDict):
     status: Literal["ok", "failed", "warning", "not_run"]
     reason: NotRequired[str]
@@ -124,7 +136,7 @@ class _ReceiptOptions(TypedDict, total=False):
     on_receipt: ReceiptHook | None
 
 
-class RequestOptions(_ReceiptOptions, total=False):
+class _CommonOptions(_ReceiptOptions, total=False):
     counter: CounterHook | None
     preserve_patterns: list[str]
     model: str | None
@@ -139,6 +151,10 @@ class RequestOptions(_ReceiptOptions, total=False):
     policy: Policy
 
 
+class RequestOptions(_CommonOptions, total=False):
+    protect: ProtectHook | None
+
+
 class _RawRequestPolicy(TypedDict, total=False):
     deadline_ms: int
     frozen_prefix_messages: int
@@ -146,6 +162,7 @@ class _RawRequestPolicy(TypedDict, total=False):
 
 
 class RawRequestOptions(_ReceiptOptions, total=False):
+    protect: ProtectHook | None
     counter: CounterHook | None
     model: str | None
     mode: Mode
@@ -162,9 +179,13 @@ FormatHint = Literal[
 ]
 
 
-class PrepareOptions(RequestOptions, total=False):
+class PrepareOptions(_CommonOptions, total=False):
     format: FormatHint
     query: str | None
+
+
+class _ClientOptions(PrepareOptions, total=False):
+    protect: ProtectHook | None
 
 
 class SavedContext(TypedDict):
@@ -178,6 +199,7 @@ class RestoreOptions(TypedDict, total=False):
 
 
 class WrapOptions(_ReceiptOptions, total=False):
+    protect: ProtectHook | None
     preserve_patterns: list[str]
     model: str | None
     mode: Mode
@@ -415,6 +437,41 @@ def _counter_hook(counter: CounterHook | None) -> CounterHook | None:
     return counter
 
 
+def _protect_hooks(hook: ProtectHook | None, defaults: tuple[ProtectHook, ...] = ()) -> tuple[ProtectHook, ...]:
+    if hook is None:
+        return defaults
+    if not callable(hook) or iscoroutinefunction(hook):
+        raise InputError("bad_option", "protect must be a synchronous callable or None")
+    return (*defaults, hook)
+
+
+def _protected_wire(native: _native._SdkClient, wire: str, hooks: tuple[ProtectHook, ...],
+                    *, wrapper: bool = False, stepped: bool = False) -> str:
+    if not hooks:
+        return wire
+    units = _reply(native.protection_units_json(wire, wrapper, stepped))["units"]
+    allowed = []
+    for item in units:
+        unit = ProtectUnit(item["role"], item["tool"], item["kind"], item["size"])
+        for hook in hooks:
+            try:
+                result = cast(Callable[[ProtectUnit], object], hook)(unit)
+                if iscoroutine(result):
+                    result.close()
+                if type(result) is not bool:
+                    raise ValueError()
+            except Exception:
+                raise InputError("bad_option", "protect must return a boolean") from None
+            if result:
+                break
+        else:
+            allowed.append(item["path"])
+    # Snapshot before callbacks: never rebuild the native request from mutable host objects.
+    call = json.loads(wire)
+    call["options"].setdefault("policy", {})["allowed_unit_paths"] = allowed
+    return _wire(call, "bad_option")
+
+
 def _counter_id(counter: CounterHook) -> str:
     try:
         value = getattr(counter, "id", None)
@@ -458,13 +515,13 @@ def _reuse(original, output):
 
 class Tokenfold:
     def __init__(self, *, store: bool = False, ledger: bool = False, namespace: str | None = None,
-                 data_dir: str | None = None, **defaults: Unpack[PrepareOptions]) -> None:
+                 data_dir: str | None = None, **defaults: Unpack[_ClientOptions]) -> None:
         self._open({"store": store, "ledger": ledger, "namespace": namespace, "data_dir": data_dir}, defaults)
 
     @classmethod
     def from_config(cls, path: str | PathLike[str] | None = None, *, store: bool = False, ledger: bool = False,
                     namespace: str | None = None, data_dir: str | None = None,
-                    **defaults: Unpack[PrepareOptions]) -> Self:
+                    **defaults: Unpack[_ClientOptions]) -> Self:
         """Opt in to CLI config discovery or load an explicitly named TOML file."""
         try:
             config_path = None if path is None else fspath(path)
@@ -477,7 +534,8 @@ class Tokenfold:
                       "config_path": config_path}, defaults)
         return client
 
-    def _open(self, config_options: dict[str, object], defaults: PrepareOptions) -> None:
+    def _open(self, config_options: dict[str, object], defaults: _ClientOptions) -> None:
+        self._protect = _protect_hooks(defaults.pop("protect", None))
         self._on_receipt = _receipt_hook(defaults.pop("on_receipt", None))
         self._counter = _counter_hook(defaults.pop("counter", None))
         config = _wire({**config_options, "defaults": defaults}, "bad_option")
@@ -506,6 +564,7 @@ class Tokenfold:
 
     def prepare_request(self, body: T, *, protocol: Protocol,
                         **options: Unpack[RequestOptions]) -> Decision[T]:
+        protect = _protect_hooks(options.pop("protect", None), self._protect)
         hook = _receipt_hook(options.pop("on_receipt", self._on_receipt))
         counter = _counter_hook(options.pop("counter", self._counter))
         opaque = None
@@ -529,13 +588,24 @@ class Tokenfold:
             else:
                 call["opaque_tool_slots"] = opaque
         wire = _wire(call, "bad_option")
+        if opaque is None:
+            wire = _protected_wire(self._client, wire, protect, stepped=counter is not None)
         result = self._completed_reply(self._prepare(wire, True, counter), hook)
+        if protect and opaque is None:
+            # Reuse host references only if the hook left the input alone.
+            try:
+                unchanged = _wire(body) == source
+            except InputError:
+                unchanged = False
+            if not unchanged:
+                body = json.loads(source)
         result["output"] = _reuse(body, json.loads(result["output"])) if opaque is None and result["changed"] else body
         return cast(Decision[T], Decision(**result))
 
     def prepare_request_json(self, request: str, *, protocol: Literal["gemini_generate"],
                              **options: Unpack[RawRequestOptions]) -> Decision[str]:
         """Prepare already serialized Gemini JSON without reserializing its contents."""
+        protect = _protect_hooks(options.pop("protect", None), self._protect)
         hook = _receipt_hook(options.pop("on_receipt", self._on_receipt))
         counter = _counter_hook(options.pop("counter", self._counter))
         policy = options.get("policy", {})
@@ -553,6 +623,7 @@ class Tokenfold:
             raise InputError("not_json", "invalid Unicode in raw JSON text") from None
         settings = {**options, "fidelity": "lossless", "representation": "json", "allow_unrecoverable": False}
         wire = _wire({"request": request, "protocol": protocol, "options": settings}, "bad_option")
+        wire = _protected_wire(self._client, wire, protect, stepped=counter is not None)
         return cast(Decision[str], Decision(**self._completed_reply(self._prepare(wire, True, counter), hook)))
 
     def _prepare(self, wire: str, request: bool, counter: CounterHook | None) -> str:
@@ -620,13 +691,14 @@ class Tokenfold:
     def wrap(self, client: T, *, protocol: _FrameProtocol | None = None, **options: Unpack[WrapOptions]) -> T:
         from ._provider_wrap import wrap_client
 
+        protect = _protect_hooks(options.pop("protect", None), self._protect)
         hook = _receipt_hook(options.pop("on_receipt", self._on_receipt))
         wire = _wire(options, "bad_option")
         templates = ',"receipt_templates":true' if hook is not None else ''
         checked = _reply(self._client.validate_wrapper_options_json(f'{{"options":{wire}{templates}}}'))
         notify = (lambda receipt: self._notify(hook, receipt)) if hook is not None else None
         return cast(T, wrap_client(client, protocol, wire, self._client, self._count_wrap_skip,
-                                   notify, checked.get("receipts"), self._count_unwrapped))
+                                   notify, checked.get("receipts"), self._count_unwrapped, protect))
 
     def _notify(self, hook: ReceiptHook, receipt: dict[str, JsonValue]) -> None:
         try:

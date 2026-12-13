@@ -62,18 +62,41 @@ pub fn client_prepare_request_json_until(
 }
 
 pub fn client_prepare_wrapper_json(client: &SdkClient, wire: &str) -> serde_json::Result<String> {
-    client.prepare_wrapper_json(wire, |protocol, payload, policy, mode, stepped, start| {
-        let tokenfold_core::sdk::ProviderPayload::Wire(payload) = payload else {
-            return Err(tokenfold_core::sdk::ProviderError::BadOption);
-        };
-        if !matches!(
-            protocol,
-            "openai_chat" | "openai_responses" | "anthropic_messages"
-        ) {
-            return Err(tokenfold_core::sdk::ProviderError::BadOption);
-        }
-        crate::observation::prepare_sdk_wrapper(protocol, payload, policy, mode, stepped, start)
-    })
+    client.prepare_wrapper_json(wire, wrapper_adapter)
+}
+
+pub fn client_protection_units_json(
+    client: &SdkClient,
+    wire: &str,
+    wrapper: bool,
+    stepped: bool,
+) -> serde_json::Result<String> {
+    let adapter: tokenfold_core::sdk::ProviderAdapter = if wrapper {
+        wrapper_adapter
+    } else {
+        crate::observation::prepare_sdk_request
+    };
+    client.protection_units_json(wire, adapter, wrapper, stepped)
+}
+
+fn wrapper_adapter(
+    protocol: &str,
+    payload: tokenfold_core::sdk::ProviderPayload<'_>,
+    policy: &tokenfold_core::CompressionPolicy,
+    mode: tokenfold_core::report::SupportMode,
+    stepped: bool,
+    start: Instant,
+) -> Result<tokenfold_core::sdk::ProviderPreparation, tokenfold_core::sdk::ProviderError> {
+    let tokenfold_core::sdk::ProviderPayload::Wire(payload) = payload else {
+        return Err(tokenfold_core::sdk::ProviderError::BadOption);
+    };
+    if !matches!(
+        protocol,
+        "openai_chat" | "openai_responses" | "anthropic_messages"
+    ) {
+        return Err(tokenfold_core::sdk::ProviderError::BadOption);
+    }
+    crate::observation::prepare_sdk_wrapper(protocol, payload, policy, mode, stepped, start)
 }
 
 pub fn client_begin_prepare(

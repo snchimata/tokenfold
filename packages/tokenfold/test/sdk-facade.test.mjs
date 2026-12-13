@@ -52,6 +52,71 @@ test('doctor asynchronously reports private local checks and the live off switch
   }
 });
 
+function protectionBody() {
+  const assistant = (...names) => ({ role: 'assistant', tool_calls: names.map(name =>
+    ({ type: 'function', id: name, function: { name, arguments: '{}' } })) });
+  const result = name => ({ role: 'tool', tool_call_id: name, content: '{ "rows" : [ 1, 2, 3, 4, 5 ] }' });
+  return { model: 'gpt-4o', messages: [
+    assistant('one', 'two'), result('one'), result('two'), assistant('three'), result('three'),
+  ] };
+}
+
+test('protect combines immutable unit decisions, preserves parallel batches, and counts one call', async () => {
+  const units = [], receipts = [];
+  const tf = new Tokenfold({ policy: { deadlineMs: 3000 }, onReceipt: r => receipts.push(r),
+    protect(unit) { units.push(unit); return unit.tool === 'one'; } });
+  try {
+    const body = protectionBody();
+    const forwarded = [];
+    const options = { protocol: 'openai_chat', protect(unit) { forwarded.push(unit.tool); return false; } };
+    const first = await tf.prepareRequest(body, options);
+    assert.deepEqual(forwarded, ['two', 'three']);
+    assert.equal(tf.stats().calls, 1);
+    assert.equal(receipts.length, 1);
+    assert.deepEqual(units, ['one', 'two', 'three'].map(tool => ({
+      role: 'tool', tool, kind: 'json_text', size: Buffer.byteLength(body.messages[1].content),
+    })));
+    assert.ok(units.every(Object.isFrozen));
+    assert.equal(first.output.messages[1], body.messages[1]);
+    assert.equal(first.output.messages[2], body.messages[2]);
+    assert.equal(first.output.messages[4].content, '{"rows":[1,2,3,4,5]}');
+    const all = await tf.prepareRequest(body, { ...options, protect: unit => unit.tool === 'three' });
+    assert.equal(all.changed, false);
+    assert.equal(all.output, body);
+    assert.equal(tf.stats().calls, 2);
+    for (const protectAll of [true, false]) {
+      const mutable = protectionBody();
+      const result = await tf.prepareRequest(mutable, { protocol: 'openai_chat', protect() {
+        mutable.messages[1].content = 'mutated';
+        return protectAll;
+      } });
+      assert.equal(result.changed, !protectAll);
+      assert.deepEqual(result.output, protectAll ? body : first.output);
+    }
+  } finally { tf.close(); }
+});
+
+test('protect failures do not expose input or start accounting, counters, or receipts', async () => {
+  const seen = [];
+  const tf = new Tokenfold({ policy: { deadlineMs: 3000 }, onReceipt: () => seen.push('receipt'),
+    counter() { seen.push('counter'); return [10, 'exact']; } });
+  const body = protectionBody(), protocol = 'openai_chat';
+  try {
+    for (const protect of [42, () => 'yes', () => { throw Error('private'); }, async () => { throw Error('private'); }]) {
+      await assert.rejects(tf.prepareRequest(body, { protocol, protect }), error =>
+        error instanceof InputError && error.code === 'bad_option' && !error.message.includes('private'));
+    }
+    await assert.rejects(tf.prepareRequest(body, { protocol, get protect() {
+      seen.push('getter'); return () => true;
+    } }), { code: 'bad_option' });
+    const controller = new AbortController(), reason = Error('cancelled during protection');
+    await assert.rejects(tf.prepareRequest(body, { protocol, signal: controller.signal,
+      protect() { controller.abort(reason); return false; } }), error => error === reason);
+    assert.deepEqual(seen, []);
+    assert.equal(tf.stats().calls, 0);
+  } finally { tf.close(); }
+});
+
 test('public Chat tool text-part arrays patch only eligible text', async () => {
   const tf = new root.Tokenfold({ policy: { deadlineMs: 3000 } });
   const options = { protocol: 'openai_chat' };

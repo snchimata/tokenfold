@@ -138,7 +138,12 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
         compress_system: policy.role_policy.compress_system,
         compress_user_messages: policy.role_policy.compress_user_messages,
         frozen_prefix_messages: Some(policy.role_policy.frozen_prefix_messages).filter(|&n| n != 0),
-        tool_exclusions_digest: if !policy.protection_rules.is_empty() {
+        tool_exclusions_digest: if let Some(paths) = &policy.sdk_allowed_unit_paths {
+            Some(hex_sha256(
+                &serde_json::to_vec(&(&policy.excluded_tools, &policy.protection_rules, paths))
+                    .expect("unit exclusions are serializable"),
+            ))
+        } else if !policy.protection_rules.is_empty() {
             Some(hex_sha256(
                 &serde_json::to_vec(&(&policy.excluded_tools, &policy.protection_rules))
                     .expect("protection rules are serializable"),

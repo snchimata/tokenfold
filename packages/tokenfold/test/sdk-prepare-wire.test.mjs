@@ -228,6 +228,14 @@ test('public raw Gemini preparation commits only the verified JSON bytes', async
   assert.equal(edited.changed, true);
   assert.equal(edited.receipt.output_encoding, 'json');
   assert.equal(edited.exact, false);
+  const inspected = [];
+  const protectedRaw = await tf.prepareRequestJson(original, { ...options, protect(unit) {
+    inspected.push(unit);
+    return true;
+  } });
+  assert.deepEqual(inspected.map(unit => unit.kind), ['json_object']);
+  assert.equal(protectedRaw.output, original);
+  assert.equal(protectedRaw.changed, false);
   const client = new tf.Tokenfold({ fidelity: 'lossy', allowUnrecoverable: true, representation: 'folded' });
   assert.equal((await client.prepareRequestJson(original, options)).output, exact);
   const again = await client.prepareRequestJson(edited.output, options);

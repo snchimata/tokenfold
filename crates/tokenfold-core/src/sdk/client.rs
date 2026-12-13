@@ -381,6 +381,7 @@ impl SdkClient {
                 Some(self),
                 start,
                 true,
+                None,
             )
         } else {
             let mut call: super::PrepareCall =

@@ -60,6 +60,24 @@ test('OpenAI Chat wrapper edits linked text without replacing the provider promi
   assert.equal(source.embeddings.calls[0][0], embedding);
 });
 
+test('wrapper protects before applying patches and forwards unchanged on hook failure', () => {
+  const source = new OpenAIShape();
+  const body = chat();
+  const seen = [];
+  const owner = new tf.Tokenfold({ protect(unit) { seen.push(unit.tool); return false; } });
+  try {
+    for (const protect of [() => true, () => { throw Error('sensitive'); }, () => false]) {
+      const wrapped = owner.wrap(source, { protect, policy: { deadlineMs: 3000 } });
+      assert.equal(wrapped.chat.completions.create(body), source.chat.completions.result);
+    }
+    const calls = source.chat.completions.calls;
+    assert.deepEqual(seen, ['lookup', 'lookup', 'lookup']);
+    assert.equal(calls[0][0], body);
+    assert.equal(calls[1][0], body);
+    assert.equal(calls[2][0].messages[2].content, compact);
+  } finally { owner.close(); }
+});
+
 test('Responses wrapper keeps reasoning and unrecognized SDK fields untouched', () => {
   const source = new OpenAIShape();
   const wrapped = tf.wrap(source);

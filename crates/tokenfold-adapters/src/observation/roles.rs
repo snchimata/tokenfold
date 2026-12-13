@@ -63,6 +63,7 @@ impl Selection<'_> {
             role,
             tool: None,
         })
+        .filter(|unit| !unit.excluded_by_hook(self.compression))
     }
 
     pub(super) fn content<'a>(

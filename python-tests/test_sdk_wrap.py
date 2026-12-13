@@ -211,6 +211,20 @@ class TestResponsesProjection(unittest.TestCase):
 
 
 class TestProviderWrappers(unittest.TestCase):
+    def test_wrapper_protect_hook_keeps_inline_on_veto_or_hook_error(self):
+        with Tokenfold(policy={"deadline_ms": 3000}) as tf:
+            source = SyncChat()
+            seen = []
+            for decision, expected in [(True, ORIGINAL), (False, PATCHED), (None, ORIGINAL)]:
+                def protect(unit):
+                    seen.append(unit.tool)
+                    return decision
+                wrapped = tf.wrap(source, protect=protect)
+                sent = wrapped.chat.completions.create(**chat_args())
+                self.assertEqual(sent["messages"][2]["content"], expected)
+            self.assertEqual(seen, ["lookup"] * 3)
+            self.assertEqual(len(source.sent), 3)
+
     @classmethod
     def setUpClass(cls):
         _native.count("encoding", "o200k_base", "text", "rendered_text", '"prewarm"')

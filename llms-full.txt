@@ -2672,6 +2672,34 @@ contract tests use Botocore's request serializer without a client or
 credentials; they do not test AWS service responses, billing, or a re-signing
 gateway. Never put this helper after signing a request.
 
+### Keep selected provider units out of compression
+
+```python
+from tokenfold import prepare_request
+
+result = prepare_request(body, protocol="openai_chat",
+                         protect=lambda unit: unit.tool == "read_private")
+```
+
+```js
+import { prepareRequest } from 'tokenfold';
+
+const result = await prepareRequest(body, {
+  protocol: 'openai_chat', protect: unit => unit.tool === 'read_private'
+});
+```
+
+The synchronous callback sees only metadata for otherwise eligible units:
+role, sanitized tool name (or null), kind and UTF-8 byte size. Python
+`ProtectUnit` and Node `ProtectionUnit` expose neither content nor paths.
+Return a boolean: true vetoes compression of the unit and its linked group.
+Client protection runs first; a request can add protections but cannot undo
+a veto or bypass built-in safeguards. This applies to provider preparation,
+including raw Gemini JSON and supported wrappers, not plain text preparation.
+Throws and non-boolean results (including promises) cause `bad_option` in
+direct preparation. Wrappers pass through the original call on preparation
+failure. Protection is not redaction: the provider still receives the content.
+
 ### Wrap an OpenAI client in Node.js
 
 ```js

@@ -17,6 +17,65 @@ from tokenfold.lowlevel import detect
 
 
 class TestSdkFacade(unittest.TestCase):
+    def test_protect_hooks_are_additive_read_only_and_keep_parallel_groups_inline(self):
+        text = '{ "items" : [ 1, 2, 3, 4, 5 ] }'
+        calls = [{"type": "function", "id": name, "function": {"name": name, "arguments": "{}"}}
+                 for name in ("queue", "search")]
+        body = {"model": "gpt-4o", "messages": [
+            {"role": "user", "content": "offline fixture"},
+            {"role": "assistant", "tool_calls": calls},
+            *({"role": "tool", "tool_call_id": call["id"], "content": text} for call in calls),
+        ]}
+        seen = []
+
+        def protect(unit):
+            seen.append(unit)
+            return unit.tool == "queue"
+
+        receipts = []
+        with Tokenfold(protect=protect, policy={"deadline_ms": 3000}) as tf:
+            result = tf.prepare_request(body, protocol="openai_chat", protect=lambda _: False,
+                                        on_receipt=receipts.append)
+            self.assertIs(result.output, body)
+            self.assertEqual((tf.stats().calls, len(receipts)), (1, 1))
+            self.assertIs(tf.prepare_request(body, protocol="openai_chat", protect=None).output, body)
+        self.assertEqual(seen, [tokenfold.ProtectUnit("tool", name, "json_text", len(text.encode()))
+                                for name in ("queue", "search")] * 2)
+        self.assertFalse(hasattr(seen[0], "path") or hasattr(seen[0], "content"))
+        with self.assertRaises(AttributeError):
+            seen[0].tool = "mutated"
+        self.assertTrue(tokenfold.prepare_request(body, protocol="openai_chat", protect=lambda _: False).changed)
+
+    def test_protect_errors_are_private_and_never_commit_or_count(self):
+        body = {"model": "gpt-4o", "messages": [
+            {"role": "assistant", "tool_calls": [{"id": "a", "type": "function",
+                "function": {"name": "lookup", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "a", "content": '{ "rows" : [ 1, 2, 3, 4, 5 ] }'},
+        ]}
+
+        def bad(_):
+            raise RuntimeError("private hook payload")
+
+        async def async_hook(_):
+            return False
+
+        counted = []
+        with Tokenfold(policy={"deadline_ms": 3000}) as tf:
+            for hook in [bad, async_hook, lambda unit: async_hook(unit), lambda _: 0, "private hook payload"]:
+                with self.assertRaises(InputError) as raised:
+                    tf.prepare_request(body, protocol="openai_chat", protect=hook, counter=counted.append)
+                self.assertEqual(raised.exception.code, "bad_option")
+                self.assertNotIn("private", str(raised.exception))
+            self.assertEqual((tf.stats().calls, counted), (0, []))
+
+            def mutate(_):
+                body["messages"] = []
+                return True
+
+            kept = tf.prepare_request(body, protocol="openai_chat", protect=mutate)
+            self.assertFalse(kept.changed)
+            self.assertEqual(kept.output["messages"][1]["tool_call_id"], "a")
+
     def test_doctor_reports_private_local_checks_and_the_live_off_switch(self):
         with TemporaryDirectory() as root:
             data = Path(root) / "private-data-root-is-a-file"

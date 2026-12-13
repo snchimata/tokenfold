@@ -22,6 +22,15 @@ export interface CountInput {
 }
 type CountReply = readonly [number | null, CountBasis];
 export type CounterHook = ((input: CountInput) => CountReply | Promise<CountReply>) & { readonly id?: string };
+export interface ProtectionUnit {
+  readonly role: string;
+  readonly tool: string | null;
+  readonly kind: string;
+  /** UTF-8 bytes. No request content is exposed. */
+  readonly size: number;
+}
+/** Return true to exclude the unit. False cannot override another protection. */
+export type ProtectHook = (unit: ProtectionUnit) => boolean;
 type CountAction = { action: 'done' } | (CountInput & { action: 'count'; candidate_id: number });
 interface CountedReply { wire: string; hookErrors: number }
 export interface DoctorCheck {
@@ -101,13 +110,17 @@ export interface PrepareOptions {
   counter?: CounterHook | null;
   signal?: AbortSignal;
 }
-export interface RequestOptions extends Omit<PrepareOptions, 'format' | 'query'> { protocol: Protocol }
+export interface RequestOptions extends Omit<PrepareOptions, 'format' | 'query'> {
+  protocol: Protocol;
+  protect?: ProtectHook;
+}
 export interface RawRequestOptions extends Pick<RequestOptions, 'mode' | 'model' | 'targetTokens' |
-  'requireTarget' | 'onReceipt' | 'counter' | 'signal'> {
+  'requireTarget' | 'onReceipt' | 'counter' | 'signal' | 'protect'> {
   protocol: 'gemini_generate';
   policy?: Pick<Policy, 'deadlineMs' | 'frozenPrefixMessages' | 'minUnitTokens'>;
 }
 export interface WrapOptions {
+  protect?: ProtectHook;
   /** ai_sdk must be explicit and supports only Vercel AI Gateway LanguageModelV4. */
   protocol?: WrapperProtocol;
   mode?: Mode;
@@ -131,6 +144,7 @@ export interface RestoreOptions {
   protocol?: FrameProtocol;
 }
 export interface ClientOptions extends Omit<PrepareOptions, 'signal'> {
+  protect?: ProtectHook;
   store?: boolean;
   ledger?: boolean;
   namespace?: string;
@@ -269,6 +283,17 @@ function optionObject(value: unknown, limits?: JsonLimits): Record<string, unkno
     throw new InputError('bad_option', 'invalid SDK options');
   }
   return snapshot as Record<string, unknown>;
+}
+function splitProtection<T extends { protect?: ProtectHook }>(value: T): [T, ProtectHook | undefined] {
+  if (nodeTypes.isProxy(value)) throw new InputError('bad_option', 'invalid SDK options');
+  const slot = value && Object.getOwnPropertyDescriptor(value, 'protect');
+  if (!slot) return [value, undefined];
+  if (!slot.enumerable || !('value' in slot) || typeof slot.value !== 'function') {
+    throw new InputError('bad_option', 'protect must be a callable');
+  }
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  delete descriptors.protect;
+  return [Object.create(Object.getPrototypeOf(value), descriptors), slot.value];
 }
 function splitOptions(value: PrepareOptions, inherited: ReceiptHook | null = null,
                       inheritedCounter: CounterHook | null = null, allowSignal = true) {
@@ -491,6 +516,7 @@ export class Tokenfold {
   readonly #client: NativeSdkClient;
   readonly #onReceipt: ReceiptHook | null;
   readonly #counter: CounterHook | null;
+  readonly #protect: ProtectHook | undefined;
   #hookErrors = 0;
 
   /** Opt in to CLI config discovery or load an explicitly named TOML file. */
@@ -503,7 +529,9 @@ export class Tokenfold {
         (typeof configPath !== 'string' || !configPath || !configPath.isWellFormed())) {
       throw new InputError('bad_option', 'invalid SDK config path');
     }
-    const { options: { store = false, ledger = false, namespace, dataDir, ...defaults }, hook, counter } = splitOptions(options, null, null, false);
+    const [settings, protect] = splitProtection(options);
+    const { options: { store = false, ledger = false, namespace, dataDir, ...defaults }, hook, counter } = splitOptions(settings, null, null, false);
+    this.#protect = protect;
     this.#onReceipt = hook;
     this.#counter = counter;
     const config = JSON.stringify({ store, ledger, namespace, data_dir: dataDir, config_path: configPath,
@@ -529,7 +557,8 @@ export class Tokenfold {
   }
 
   async prepareRequest<B extends object>(body: B, options: RequestOptions): Promise<Decision<B>> {
-    const { options: { protocol, ...rest }, hook, counter, signal } = splitOptions(options, this.#onReceipt, this.#counter);
+    const [settings, protect] = splitProtection(options);
+    const { options: { protocol, ...rest }, hook, counter, signal } = splitOptions(settings, this.#onReceipt, this.#counter);
     if (signal) throwIfAborted.call(signal);
     let request: string;
     let opaque: OpaquePartPath[] | undefined;
@@ -546,14 +575,23 @@ export class Tokenfold {
       opaque_anthropic_part: protocol === 'anthropic_messages' ? single : undefined,
       opaque_responses_part: protocol === 'openai_responses' ? single : undefined,
       opaque_tool_slots: opaque && opaque.length > 1 ? opaque : undefined });
-    const fields = await this.#prepare('prepareRequestJson', input, hook, opaque ? null : counter, signal);
-    const output = !opaque && fields.changed ? reuse(body, JSON.parse(fields.output)) as B : body;
+    const plan = opaque ? input : this.#protectedWire(input, protect, false, !!counter, signal);
+    const fields = await this.#prepare('prepareRequestJson', plan, hook, opaque ? null : counter, signal);
+    let original = body;
+    if (!opaque && (protect || this.#protect)) {
+      // Hooks may mutate caller-owned objects, including installing accessors or proxies.
+      let current: string | undefined;
+      try { current = wire(body); } catch { /* Only reuse verified input. */ }
+      if (current !== request) original = JSON.parse(request);
+    }
+    const output = !opaque && fields.changed ? reuse(original, JSON.parse(fields.output)) as B : original;
     return decision({ ...fields, output });
   }
 
   /** Prepare already serialized Gemini JSON without reserializing its contents. */
   async prepareRequestJson(request: string, options: RawRequestOptions): Promise<Decision<string>> {
-    const { options: { protocol, ...rest }, hook, counter, signal } = splitOptions(options, this.#onReceipt, this.#counter);
+    const [settings, protect] = splitProtection(options);
+    const { options: { protocol, ...rest }, hook, counter, signal } = splitOptions(settings, this.#onReceipt, this.#counter);
     if (protocol !== 'gemini_generate' ||
         Object.keys(rest).some(key => !['mode', 'model', 'targetTokens', 'requireTarget', 'policy'].includes(key)) ||
         (rest.policy !== undefined && Object.keys(optionObject(rest.policy)).some(key =>
@@ -568,7 +606,8 @@ export class Tokenfold {
     if (!request.isWellFormed()) throw new InputError('not_json', 'invalid Unicode in raw JSON text');
     const nativeSettings = { ...nativeOptions(rest), fidelity: 'lossless', representation: 'json', allow_unrecoverable: false };
     const input = JSON.stringify({ request, protocol, options: nativeSettings });
-    return decision(await this.#prepare('prepareRequestJson', input, hook, counter, signal));
+    const plan = this.#protectedWire(input, protect, false, !!counter, signal);
+    return decision(await this.#prepare('prepareRequestJson', plan, hook, counter, signal));
   }
 
   /** Prepare eligible OpenAI, Anthropic, or Vercel AI Gateway V4 tool results before the original provider call. */
@@ -576,7 +615,8 @@ export class Tokenfold {
     if (this.#counter || this.#onReceipt) {
       throw new InputError('bad_option', 'Provider wrapper does not support counter or receipt hooks; use prepareRequest');
     }
-    const { protocol, ...settings } = optionObject(options, HANDOFF_OPTIONS_LIMIT);
+    const [rest, protect] = splitProtection(options);
+    const { protocol, ...settings } = optionObject(rest, HANDOFF_OPTIONS_LIMIT);
     if ((protocol !== undefined && protocol !== 'openai_chat' && protocol !== 'openai_responses' && protocol !== 'anthropic_messages' && protocol !== 'ai_sdk') ||
         Object.keys(settings).some(key => !['mode', 'policy', 'disable', 'compressors'].includes(key)) ||
         (settings.policy !== undefined && Object.keys(optionObject(settings.policy)).some(key =>
@@ -588,14 +628,46 @@ export class Tokenfold {
     let wrapped: T | undefined;
     try {
       wrapped = providerWrapper(client, (route, request) => {
+        const input = JSON.stringify({ protocol: route, request, options: nativeSettings });
         const { patches } = reply<{ patches: Array<{ path: string; text: string }> }>(
-          this.#client.prepareWrapperJson(JSON.stringify({ protocol: route, request, options: nativeSettings })));
+          this.#client.prepareWrapperJson(this.#protectedWire(input, protect, true, false)));
         return patches;
       }, protocol);
     } catch { /* The original client must never be changed for unsupported shapes. */ }
     if (wrapped === undefined) throw new InputError('unknown_client',
       'expected OpenAI chat.completions.create, responses.create, Anthropic messages.create, or explicit Vercel AI Gateway LanguageModelV4 (ai_sdk)');
     return wrapped;
+  }
+
+  #protectedWire(input: string, protect: ProtectHook | undefined, wrapper: boolean, stepped: boolean,
+                 signal?: AbortSignal): string {
+    if (!this.#protect && !protect) return input;
+    const { units } = reply<{ units: (ProtectionUnit & { path: string })[] }>(
+      this.#client.protectionUnitsJson(input, wrapper, stepped));
+    const allowed: string[] = [];
+    for (const { role, tool, kind, size, path } of units) {
+      const view = Object.freeze({ role, tool, kind, size });
+      let excluded = false;
+      for (const hook of [this.#protect, protect]) {
+        if (!hook) continue;
+        try {
+          const result: unknown = hook(view);
+          if (nodeTypes.isPromise(result)) Promise.prototype.then.call(result, undefined, () => {});
+          if (typeof result !== 'boolean') throw Error();
+          excluded = result;
+        } catch {
+          if (signal) throwIfAborted.call(signal);
+          throw new InputError('bad_option', 'protect must return a boolean synchronously');
+        }
+        if (signal) throwIfAborted.call(signal);
+        if (excluded) break;
+      }
+      if (!excluded) allowed.push(path);
+    }
+    // Always plan against the pre-hook request and policy.
+    const call = JSON.parse(input);
+    call.options.policy = { ...call.options.policy, allowed_unit_paths: allowed };
+    return JSON.stringify(call);
   }
 
   async #prepare(method: 'prepareJson' | 'prepareRequestJson', wire: string, hook: ReceiptHook | null,

@@ -1,4 +1,4 @@
-import { doctor, prepare, prepareRequest, prepareRequestJson, restore, wrap, Tokenfold, type CounterHook, type Decision, type DoctorReport, type FormatHint, type JsonObject, type JsonValue, type SavedContext } from 'tokenfold';
+import { doctor, prepare, prepareRequest, prepareRequestJson, restore, wrap, Tokenfold, type CounterHook, type Decision, type DoctorReport, type FormatHint, type JsonObject, type JsonValue, type ProtectHook, type ProtectionUnit, type SavedContext } from 'tokenfold';
 import { count, detect, parseReport, type CompressionReport, type TokenCount } from 'tokenfold/lowlevel';
 
 const text: Promise<Decision<string>> = prepare('text', { targetTokens: 20 });
@@ -8,6 +8,17 @@ const data: Promise<Decision<string>> = prepare({ z: [1], a: true }, { represent
 const request = { model: 'gpt-4o', messages: [] as object[] };
 const provider: Promise<Decision<typeof request>> = prepareRequest(request, { protocol: 'openai_chat' });
 const raw: Promise<Decision<string>> = prepareRequestJson('{"contents":[]}', { protocol: 'gemini_generate' });
+const protect: ProtectHook = (unit: ProtectionUnit) => {
+  // @ts-expect-error hooks cannot mutate the unit
+  unit.size = 42;
+  // @ts-expect-error native paths are private
+  void unit.path;
+  return unit.role === 'tool' && unit.tool === 'lookup' && unit.kind === 'json_text';
+};
+new Tokenfold({ protect }).prepareRequest(request, { protocol: 'openai_chat', protect });
+prepareRequestJson('{}', { protocol: 'gemini_generate', protect });
+// @ts-expect-error protection decisions must be synchronous
+prepareRequest(request, { protocol: 'openai_chat', protect: async () => true });
 // @ts-expect-error raw preparation currently requires explicit Gemini
 prepareRequestJson('{"contents":[]}', { protocol: 'openai_chat' });
 // @ts-expect-error raw preparation never accepts lossy options
@@ -15,6 +26,7 @@ prepareRequestJson('{"contents":[]}', { protocol: 'gemini_generate', fidelity: '
 void raw;
 declare const openAI: { responses: { create(body: { model: string }): Promise<string> & { asResponse(): Promise<Response> } } };
 const nativeResponse: Promise<Response> = wrap(openAI).responses.create({ model: 'gpt-4o' }).asResponse();
+wrap(openAI, { protect });
 declare const anthropic: { messages: {
   create(body: { stream: true }): Promise<AsyncIterable<string>> & { asResponse(): Promise<Response> };
   create(body: { stream?: false }): Promise<{ id: string }> & { asResponse(): Promise<Response> };

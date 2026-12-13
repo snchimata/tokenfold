@@ -88,6 +88,46 @@ impl SdkClient {
         )
     }
 
+    /// Discover only the units eligible under this client's policy. Never finish,
+    /// publish originals, advance counters or record a separate preparation.
+    #[doc(hidden)]
+    pub fn protection_units_json(
+        &self,
+        wire: &str,
+        adapter: ProviderAdapter,
+        wrapper: bool,
+        stepped: bool,
+    ) -> serde_json::Result<String> {
+        let start = Instant::now();
+        let kind = if wrapper {
+            CallKind::Wrapper
+        } else {
+            CallKind::Provider
+        };
+        serialize_reply(
+            self.decode::<ProviderCall>(wire, kind)
+                .and_then(|mut call| {
+                    if wrapper {
+                        call.options
+                            .policy
+                            .deadline_ms
+                            .get_or_insert(DEFAULT_DEADLINE_MS);
+                    }
+                    let mut units = Vec::new();
+                    super::plan_provider_call_with_diagnostics(
+                        call,
+                        stepped,
+                        adapter,
+                        Some(self),
+                        start,
+                        false,
+                        Some(&mut units),
+                    )?;
+                    Ok(serde_json::json!({"units":units}))
+                }),
+        )
+    }
+
     /// Prepare a provider-shaped skeleton and release only the finished path patches.
     #[doc(hidden)]
     pub fn prepare_wrapper_json(

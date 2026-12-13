@@ -667,6 +667,19 @@ impl SdkClient {
             .map_err(|_| InternalError::new_err("native preparation failed"))
     }
 
+    fn protection_units_json(
+        &self,
+        py: Python<'_>,
+        wire: String,
+        wrapper: bool,
+        stepped: bool,
+    ) -> PyResult<String> {
+        py.detach(|| {
+            tokenfold_adapters::sdk::client_protection_units_json(&self.0, &wire, wrapper, stepped)
+        })
+        .map_err(|_| InternalError::new_err("native protection selection failed"))
+    }
+
     fn validate_wrapper_options_json(&self, py: Python<'_>, wire: String) -> PyResult<String> {
         py.detach(|| self.0.validate_wrapper_options_json(&wire))
             .map_err(|_| InternalError::new_err("native wrapper validation failed"))

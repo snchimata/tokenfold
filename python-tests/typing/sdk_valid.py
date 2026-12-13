@@ -2,6 +2,7 @@ from pathlib import Path
 from typing import Literal, assert_type
 from tokenfold import CountInput, Decision, DoctorReport, FormatHint, JsonObject, JsonValue, SavedContext, Tokenfold, doctor, prepare, prepare_request, restore
 from tokenfold.lowlevel import TokenCount, count, detect
+from tokenfold import ProtectHook, ProtectUnit
 
 assert_type(prepare("text", target_tokens=10), Decision[str])
 assert_type(prepare({"x": 1}).output, str)
@@ -14,6 +15,11 @@ assert_type(count("text", encoding="cl100k_base"), TokenCount)
 
 body: JsonObject = {"model": "gpt-4o", "messages": []}
 assert_type(prepare_request(body, protocol="openai_chat"), Decision[JsonObject])
+def protect(unit: ProtectUnit) -> bool:
+    return unit.role == "tool" and unit.tool == "lookup" and unit.kind == "json_text" and unit.size > 0
+
+veto: ProtectHook = protect
+assert_type(Tokenfold(protect=veto).prepare_request(body, protocol="openai_chat", protect=veto), Decision[JsonObject])
 
 def exact_counter(value: CountInput) -> tuple[int, Literal["exact"]]:
     return len(value.payload), "exact"

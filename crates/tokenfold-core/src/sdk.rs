@@ -111,6 +111,8 @@ struct PreparePolicy {
     exclude_tools: BTreeSet<String>,
     protection_rules: BTreeSet<crate::config::ProtectionRule>,
     #[serde(deserialize_with = "present")]
+    allowed_unit_paths: Option<BTreeSet<String>>,
+    #[serde(deserialize_with = "present")]
     protect_reads: Option<bool>,
     #[serde(deserialize_with = "present")]
     read_lifecycle: Option<bool>,
@@ -466,6 +468,9 @@ fn prepare_policy(
         .preserve_patterns(&options.preserve_patterns)
         .map_err(bad_option)?;
     let mut policy = builder.build().map_err(bad_option)?;
+    policy
+        .sdk_allowed_unit_paths
+        .clone_from(&settings.allowed_unit_paths);
     if let Some(name) = options.model.as_deref() {
         if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
             return Err(ErrorData::new(Code::BadOption));
@@ -1161,9 +1166,21 @@ fn finish_until(
     })
 }
 
+/// Ephemeral unit descriptors; the binding keeps the path private.
+#[doc(hidden)]
+#[derive(Serialize)]
+pub struct ProtectionUnit {
+    pub path: String,
+    pub role: String,
+    pub tool: Option<String>,
+    pub kind: String,
+    pub size: usize,
+}
+
 /// Verified output from a provider adapter. Core owns the wire decision and hard admission.
 #[doc(hidden)]
 pub struct ProviderPreparation {
+    pub protection_units: Vec<ProtectionUnit>,
     pub input_rate_nanos: Option<u64>,
     pub format: InputFormat,
     /// Effective whole-request target when the adapter can resolve an output reserve.
@@ -1333,7 +1350,7 @@ fn plan_provider_call(
     client: Option<&SdkClient>,
     start: Instant,
 ) -> Result<Draft, ErrorData> {
-    plan_provider_call_with_diagnostics(call, stepped, adapter, client, start, false)
+    plan_provider_call_with_diagnostics(call, stepped, adapter, client, start, false, None)
 }
 
 fn plan_provider_call_with_diagnostics(
@@ -1352,6 +1369,7 @@ fn plan_provider_call_with_diagnostics(
     client: Option<&SdkClient>,
     start: Instant,
     simulation: bool,
+    inspection: Option<&mut Vec<ProtectionUnit>>,
 ) -> Result<Draft, ErrorData> {
     if opaque_tool_slots.is_some()
         && (opaque_chat_part.is_some()
@@ -1392,6 +1410,7 @@ fn plan_provider_call_with_diagnostics(
         None => resolve_store(store)?,
     };
     let mut policy = prepare_policy(&options, mode, store.as_ref())?;
+    policy.sdk_inspect_units = inspection.is_some();
     let payload = match opaque {
         Some(part) => ProviderPayload::Opaque {
             shape: request.as_bytes(),
@@ -1414,6 +1433,12 @@ fn plan_provider_call_with_diagnostics(
             || !preparation.units.is_empty())
     {
         return Err(ErrorData::new(Code::Internal));
+    }
+    if let Some(units) = inspection {
+        if preparation.candidate.is_some() || !preparation.originals.is_empty() {
+            return Err(ErrorData::new(Code::Internal));
+        }
+        *units = preparation.protection_units;
     }
     // A counting override does not identify the provider model being billed.
     policy.sdk_input_rate_nanos = preparation.input_rate_nanos;

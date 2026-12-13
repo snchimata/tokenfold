@@ -222,9 +222,15 @@ pub(super) fn responses_units<'a>(
             if let Some(mut units) = units
                 && !units.iter().any(|unit| {
                     // A continuation's output name cannot prove its initiating tool.
-                    super::pack_protects(compression, link.and(tool), unit.kind())
+                    unit.excluded_by_hook(compression)
+                        || super::pack_protects(compression, link.and(tool), unit.kind())
                 })
             {
+                if compression.sdk_inspect_units && link.is_none() {
+                    for unit in &mut units {
+                        unit.tool = None;
+                    }
+                }
                 group.append(&mut units);
             } else {
                 eligible_group = false;

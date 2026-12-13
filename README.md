@@ -198,7 +198,7 @@ before applying it in a trusted project.
 
 Use `tokenfold doctor --all --json` for both diagnostic targets, or
 `tokenfold doctor --agent codex` for just Codex. This checks the current
-project’s Claude MCP and output-hook ownership, reports project and user Codex
+project's Claude MCP and output-hook ownership, reports project and user Codex
 installation ownership in JSON, and looks for Codex
 `tokenfold` provider leftovers separately from a manual MCP registration.
 It never repairs agent files. `sessions.stale` counts valid run records

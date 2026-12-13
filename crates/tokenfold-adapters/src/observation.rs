@@ -59,7 +59,7 @@ use tokenfold_core::report::{
 };
 use tokenfold_core::retrieval_store::hex_sha256;
 use tokenfold_core::safety::{parse_unambiguous_json, parse_unambiguous_json_checked};
-use tokenfold_core::sdk::{OpaqueTextSlots, OpaqueToolPart};
+use tokenfold_core::sdk::{OpaqueTextSlots, OpaqueToolPart, ProtectionUnit};
 use tokenfold_core::token_estimator::{self, ByteHeuristicEstimator, TokenEstimator};
 use tokenfold_core::transforms::{
     json::{minify_json, parse_json_checked},
@@ -232,8 +232,28 @@ impl Eligible<'_> {
         }
     }
 
+    fn safe_tool(&self) -> Option<String> {
+        self.tool
+            .filter(|name| {
+                !name.is_empty()
+                    && name.len() <= 64
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                    && !tokenfold_core::transforms::redaction::contains_secret(name.as_bytes())
+            })
+            .map(str::to_owned)
+    }
+
+    fn excluded_by_hook(&self, policy: &CompressionPolicy) -> bool {
+        policy
+            .sdk_allowed_unit_paths
+            .as_ref()
+            .is_some_and(|allowed| !allowed.contains(&self.path))
+    }
+
     fn protected(&self, policy: &CompressionPolicy) -> bool {
-        pack_protects(policy, self.tool, self.kind())
+        self.excluded_by_hook(policy) || pack_protects(policy, self.tool, self.kind())
     }
 }
 
@@ -247,6 +267,7 @@ fn pack_protects(policy: &CompressionPolicy, tool: Option<&str>, kind: &str) -> 
 
 #[derive(Default)]
 struct UnitReceipts {
+    protection_units: Vec<ProtectionUnit>,
     route: Option<&'static str>,
     units: Vec<UnitReport>,
     passthrough: Vec<tokenfold_core::report::PassthroughMedia>,
@@ -285,17 +306,7 @@ impl UnitReceipts {
         self.units.push(UnitReport {
             path: unit.path.clone(),
             role: unit.role.into(),
-            tool: unit
-                .tool
-                .filter(|name| {
-                    !name.is_empty()
-                        && name.len() <= 64
-                        && name
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-                        && !tokenfold_core::transforms::redaction::contains_secret(name.as_bytes())
-                })
-                .map(str::to_owned),
+            tool: unit.safe_tool(),
             kind: unit.kind().into(),
             route: route.into(),
             tokens_before,
@@ -1553,6 +1564,7 @@ fn prepare_provider_request(
         protected_rows_preserved: false,
         invalid_tool_json: false,
         quality: None,
+        protection_units: Vec::new(),
         simulation_blocks: None,
         simulation_prefix: None,
     };
@@ -1742,6 +1754,7 @@ fn prepare_provider_request(
         protected_rows_preserved: false,
         invalid_tool_json: false,
         quality: None,
+        protection_units: Vec::new(),
         simulation_blocks: None,
         simulation_prefix: None,
     };
@@ -1835,6 +1848,12 @@ fn prepare_provider_request(
         },
     )
     .map_err(|_| ProviderError::Internal)?;
+    if policy.sdk_inspect_units {
+        if !expired() {
+            prepared.protection_units = receipts.protection_units;
+        }
+        return Ok(prepared);
+    }
     prepared.protected_rows_preserved =
         sdk.as_ref().is_some_and(|sdk| sdk.protected_rows_preserved);
     if deadline_elapsed(policy, start) || outcome.disposition == Disposition::Deadline {
@@ -2364,7 +2383,7 @@ fn observe_since(
     let mut eligible = select_tools(&selection);
     if let Some(tools) = sdk
         .as_deref_mut()
-        .filter(|s| s.lifecycle && !s.analysis_intent)
+        .filter(|s| !compression.sdk_inspect_units && s.lifecycle && !s.analysis_intent)
     {
         tools.superseded = read_lifecycle::superseded(format, &baseline, &eligible, &expired);
     }
@@ -2399,6 +2418,25 @@ fn observe_since(
     }
     if ledger_unavailable.get() {
         return Ok(unverified_session());
+    }
+    if compression.sdk_inspect_units {
+        // Ordinary and dedup selection can name the same slot. Ask once, in wire order.
+        eligible.extend(dedup_eligible);
+        eligible.sort_by_key(|unit| unit.wire.as_ptr() as usize);
+        eligible.dedup_by(|a, b| a.path == b.path);
+        for unit in eligible {
+            if expired() {
+                return Ok(keep(Disposition::Deadline));
+            }
+            receipts.protection_units.push(ProtectionUnit {
+                tool: unit.safe_tool(),
+                kind: unit.kind().into(),
+                path: unit.path,
+                role: unit.role.into(),
+                size: unit.content.len(),
+            });
+        }
+        return Ok(keep(Disposition::NoEligibleResult));
     }
     if eligible.is_empty() && dedup_eligible.is_empty() {
         return Ok(keep(Disposition::NoEligibleResult));
@@ -6738,6 +6776,57 @@ mod tests {
                 tool: tool.into(),
             });
         policy
+    }
+
+    #[test]
+    fn protection_hook_discovers_without_edits_and_respects_independent_role_paths() {
+        use tokenfold_core::{report::SupportMode, sdk::ProviderPayload};
+
+        let content = shrinkable_result();
+        let mut chat = chat_with_results(vec![content.clone(), content.clone()]);
+        chat["messages"][0] = json!({"role":"system","content":content});
+        chat["messages"][1]["tool_calls"][1]["function"]["name"] = json!("unsafe name");
+        let wire = serde_json::to_vec(&chat).unwrap();
+        let run = |policy: &CompressionPolicy| {
+            prepare_sdk_request(
+                "openai_chat",
+                ProviderPayload::Wire(&wire),
+                policy,
+                SupportMode::Optimize,
+                false,
+                Instant::now(),
+            )
+            .unwrap_or_else(|_| panic!("expected valid chat"))
+        };
+        let mut policy = compression_policy();
+        policy.role_policy.compress_system = true;
+        policy.sdk_inspect_units = true;
+        let preview = run(&policy);
+        assert!(
+            preview.candidate.is_none() && preview.originals.is_empty() && preview.units.is_empty()
+        );
+        let units = preview.protection_units;
+        assert_eq!(units.len(), 3);
+        assert_eq!(units[0].role, "system");
+        assert_eq!(units[1].tool.as_deref(), Some("queue_status"));
+        assert_eq!(units[1].kind, "json_text");
+        assert_eq!(units[1].size, content.len());
+        assert!(units[2].tool.is_none());
+
+        policy.sdk_inspect_units = false;
+        policy.sdk_allowed_unit_paths = Some(BTreeSet::new());
+        assert!(run(&policy).candidate.is_none());
+        // An approved sibling cannot split the protected parallel batch.
+        policy.sdk_allowed_unit_paths = Some(BTreeSet::from([units[1].path.clone()]));
+        assert!(run(&policy).candidate.is_none());
+        policy.sdk_allowed_unit_paths = Some(BTreeSet::from([
+            units[1].path.clone(),
+            units[2].path.clone(),
+        ]));
+        let (bytes, _) = run(&policy).candidate.unwrap();
+        let result: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(result["messages"][0], chat["messages"][0]);
+        assert_ne!(result["messages"][2], chat["messages"][2]);
     }
 
     #[test]
