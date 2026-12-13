@@ -71,6 +71,12 @@ fn mcp_hosts_preview_install_reinstall_and_undo_all() {
         project.run(&init, true);
         let bytes = fs::read(&path).unwrap();
         let doc: Value = serde_json::from_slice(&bytes).unwrap();
+        match agent {
+            "kilo" => assert_eq!(doc["$schema"], "https://app.kilo.ai/config.json"),
+            "qwen" => assert_eq!(doc["$version"], 4),
+            "opencode" => assert_eq!(doc["$schema"], "https://opencode.ai/config.json"),
+            _ => {}
+        }
         let server = &doc[key]["tokenfold"];
         let cmd = if key == "mcp" {
             assert_eq!(server["type"], "local");
@@ -152,6 +158,7 @@ fn mcp_hosts_refuse_foreign_entries_and_drift_and_restore_exact_bytes() {
         let installed = fs::read_to_string(&path).unwrap();
         let doc: Value = serde_json::from_str(&installed).unwrap();
         assert_eq!(doc[key]["other"]["name"], "private-canary");
+        assert!(doc.get("$schema").is_none() && doc.get("$version").is_none());
         let changed = installed.replace("private-canary", "other-edit");
         fs::write(&path, &changed).unwrap();
         project.run(&undo, false);

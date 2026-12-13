@@ -101,10 +101,13 @@ impl Host {
             }
             _ => json!({"command":"tokenfold","args":["mcp","serve"],"env":{}}),
         };
-        let empty: &[u8] = if self.id == "opencode" {
-            br#"{"$schema":"https://opencode.ai/config.json"}"#
-        } else {
-            b"{}"
+        // These hosts rewrite unversioned files on first read, breaking byte-exact undo.
+        // Never mark an existing user's configuration as migrated.
+        let empty: &[u8] = match self.id {
+            "opencode" => br#"{"$schema":"https://opencode.ai/config.json"}"#,
+            "kilo" => br#"{"$schema":"https://app.kilo.ai/config.json"}"#,
+            "qwen" => br#"{"$version":4}"#,
+            _ => b"{}",
         };
         jsonc::insert_server(current.unwrap_or(empty), self.section, server)
     }

@@ -315,6 +315,10 @@ jobs:
             'https://registry.npmjs.org/@google/gemini-cli/-/gemini-cli-0.73.0.tgz' -o "$stage/gemini.tgz"
           curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
             'https://registry.npmjs.org/node-linux-x64/-/node-linux-x64-22.22.0.tgz' -o "$stage/node.tgz"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            'https://registry.npmjs.org/@qwen-code/qwen-code/-/qwen-code-0.29.10.tgz' -o "$stage/qwen.tgz"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            'https://registry.npmjs.org/@kilocode/cli-linux-x64/-/cli-linux-x64-7.8.40.tgz' -o "$stage/kilo.tgz"
           # Claude manifest, Codex release asset and npm tarballs (checked against dist.integrity).
           (
             cd "$stage"
@@ -324,9 +328,15 @@ jobs:
           378f7ba827c63e61390e35b9b26336c56b202bfe71a531cd10b488da771321ff  opencode.tgz
           e0353318f007d18db3f66033f24d918e0b106ee1b19b904388117cfab06194d0  gemini.tgz
           20140179e54769a6173e33cb5b93f633d72affd5b5b58764e1f4450d9cfa06a7  node.tgz
+          4d8f7905dd92c0de1a87e45302de02422dc2c2f8f511f434718ddee8cd30b890  qwen.tgz
+          2f2237fac75e48e61fb0de99bc7ebf3bdb74a8005e9b005473c480a4f68a2cc9  kilo.tgz
           CHECKSUMS
           )
-          mkdir "$stage/google"
+          mkdir "$stage/google" "$stage/qwen-cli"
+          tar -xzf "$stage/qwen.tgz" --no-same-owner --no-same-permissions -C "$stage/qwen-cli"
+          ln -s qwen-cli/package/cli-entry.js "$stage/qwen"
+          tar -xOzf "$stage/kilo.tgz" package/bin/kilo > "$stage/kilo"
+          chmod 0755 "$stage/qwen" "$stage/kilo"
           tar -xzf "$stage/gemini.tgz" --no-same-owner --no-same-permissions -C "$stage/google" package/bundle package/package.json
           tar -xOzf "$stage/node.tgz" package/bin/node > "$stage/google/node"
           ln -s package/bundle/gemini.js "$stage/google/gemini"
@@ -372,13 +382,20 @@ jobs:
               mkdir "$HOME/mcp-project"
               cd "$HOME/mcp-project"
               git init -q
-              tokenfold init --agent gemini --mcp
-              tokenfold init --agent opencode --mcp
+              for host in gemini opencode kilo qwen; do
+                tokenfold init --agent "$host" --mcp
+              done
               gemini_status=$(timeout 40s gemini mcp list 2>&1)
               opencode_status=$(timeout 40s opencode mcp list 2>&1)
               grep -F 'tokenfold mcp serve (stdio) - Connected' <<< "$gemini_status"
               sed -E 's/\x1b\[[0-9;]*m//g' <<< "$opencode_status" | grep -F 'tokenfold connected'
+              kilo_status=$(timeout 40s kilo mcp list 2>&1)
+              qwen_status=$(timeout 40s qwen mcp list 2>&1)
+              sed -E 's/\x1b\[[0-9;]*m//g' <<< "$kilo_status" | grep -F 'tokenfold connected'
+              grep -F 'tokenfold mcp serve (stdio) - Pending approval' <<< "$qwen_status"
               tokenfold uninit --all
+              test ! -e .kilo/kilo.jsonc
+              test ! -e .qwen/settings.json
               test ! -e .gemini/settings.json
               test ! -e .opencode/opencode.json
             )

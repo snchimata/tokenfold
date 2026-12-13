@@ -157,6 +157,11 @@ to the intended executable. Installation does not grant tool approval.
 | `vscode` | `.vscode/mcp.json` | `servers` (editor-managed) |
 | `zed` | `.zed/settings.json` | `context_servers` |
 
+Let Kilo, OpenCode or Qwen migrate existing project settings before installing.
+Tokenfold supplies schema or version metadata for new files only. If the host
+rewrites an existing file, automatic undo will refuse to discard those changes.
+Qwen can list the server as pending approval; review it in the client.
+
 Use a trusted project only. For these eight targets Tokenfold refuses
 an existing unowned registration. Kilo and OpenCode also refuse alternate
 project config files that could shadow the managed one. The original bytes
