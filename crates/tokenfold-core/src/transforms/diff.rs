@@ -23,7 +23,7 @@ const MAX_VISIBLE_HUNKS: usize = 16;
 /// How a single line of unified-diff input is classified by [`compact_diff`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LineKind {
-    /// `diff --git ...`, `index ...`, `--- `, `+++ `, or `@@...` hunk header lines.
+    /// Git file metadata, EOF markers, `--- `, `+++ `, or `@@...` hunk header lines.
     /// Always kept verbatim, in order, regardless of `keep_line_bodies`.
     Structural,
     /// A changed line body: starts with `+` or `-` (but not the structural `--- `/`+++ `
@@ -33,10 +33,29 @@ enum LineKind {
     Context,
 }
 
+pub(crate) fn is_git_metadata(line: &str) -> bool {
+    [
+        "index ",
+        "old mode ",
+        "new mode ",
+        "new file mode ",
+        "deleted file mode ",
+        "similarity index ",
+        "dissimilarity index ",
+        "rename from ",
+        "rename to ",
+        "copy from ",
+        "copy to ",
+    ]
+    .iter()
+    .any(|prefix| line.starts_with(prefix))
+}
+
 /// Classifies a single line of unified-diff text. See [`LineKind`] for the rules.
 fn classify_line(line: &str) -> LineKind {
     if line.starts_with("diff --git")
-        || line.starts_with("index ")
+        || is_git_metadata(line)
+        || line.trim_ascii_end() == r"\ No newline at end of file"
         || line.starts_with("--- ")
         || line.starts_with("+++ ")
         || line.starts_with("@@")
@@ -107,23 +126,7 @@ pub(crate) fn select_spans(
             git_headers = false;
             spans.push(source_span(&mut offset, line, true));
             spans.push(source_span(&mut offset, new_line, true));
-        } else if git_headers
-            && [
-                "index ",
-                "old mode ",
-                "new mode ",
-                "new file mode ",
-                "deleted file mode ",
-                "similarity index ",
-                "dissimilarity index ",
-                "rename from ",
-                "rename to ",
-                "copy from ",
-                "copy to ",
-            ]
-            .iter()
-            .any(|prefix| line.starts_with(prefix))
-        {
+        } else if git_headers && is_git_metadata(line) {
             spans.push(source_span(&mut offset, line, true));
         } else if line.starts_with("@@ ") && !git_headers && (have_path || offset == 0) {
             let (mut old, mut new) = hunk_counts(line)?;
@@ -386,6 +389,23 @@ pub(crate) fn compact_diff_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserve_mode_rename_and_eof_metadata_in_both_views() {
+        let headers = concat!(
+            "diff --git a/run b/start\nold mode 100644\nnew mode 100755\n",
+            "similarity index 72%\nrename from run\nrename to start\n",
+            "index 1234567..abcdef0\n--- a/run\n+++ b/start\n@@ -1,2 +1,2 @@\n",
+        );
+        let patch = format!("{headers} unchanged\n-old\n+new\n\\ No newline at end of file\n");
+        for keep in [true, false] {
+            let view = compact_diff(&patch, keep);
+            assert!(view.starts_with(headers));
+            assert!(view.ends_with(r"\ No newline at end of file"));
+            assert!(!view.contains("unchanged"));
+            assert_eq!(view.contains("-old\n+new"), keep);
+        }
+    }
 
     #[test]
     fn quoted_git_lockfile_headers_keep_body_behind_a_retrieval_reference() {

@@ -780,7 +780,8 @@ IDs.
 Experimental `diff_compaction` requires complete unified hunks with matching
 line counts. Prose, partial patches, and mixed inputs pass through this
 transform unchanged, even with an explicit Git diff format. Verified patches
-can still lose context and, in change-summary mode, change bodies.
+retain Git file metadata and end-of-file markers but can still lose context
+and, in change-summary mode, change bodies.
 
 MCP and proxy settings come from the host, not discovered project files; a tool
 call cannot widen the host selection. `TOKENFOLD_COMPRESSION_DISABLED` overrides

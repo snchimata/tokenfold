@@ -134,22 +134,9 @@ pub(crate) fn diff_run(text: &str, mut expired: impl FnMut() -> bool) -> Option<
     let mut end = 0;
     if lines.peek()?.starts_with("diff --git ") {
         end += lines.next()?.len();
-        let metadata = [
-            "index ",
-            "old mode ",
-            "new mode ",
-            "new file mode ",
-            "deleted file mode ",
-            "similarity index ",
-            "dissimilarity index ",
-            "rename from ",
-            "rename to ",
-            "copy from ",
-            "copy to ",
-        ];
         while lines
             .peek()
-            .is_some_and(|line| metadata.iter().any(|p| line.starts_with(p)))
+            .is_some_and(|line| crate::transforms::diff::is_git_metadata(line))
         {
             if expired() {
                 return None;
