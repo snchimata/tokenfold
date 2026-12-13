@@ -166,6 +166,7 @@ pub struct ProxyConfig {
     pub role_policy: tokenfold_core::budget::RolePolicy,
     pub tool_policy: tokenfold_core::config::ToolPolicySettings,
     pub representation: Representation,
+    pub responses_mixed: bool,
     pub disabled_compressors: Vec<String>,
     pub retrieval_store: Arc<RetrievalStore>,
     pub retrieval_activity: RetrievalActivity,
@@ -1478,7 +1479,9 @@ fn forwarding_compression_builder(
     adapter: Option<AdapterFormat>,
 ) -> CompressionPolicyBuilder {
     let builder = compression_builder(config, preset, target);
-    if adapter == Some(AdapterFormat::GeminiGenerateContent) {
+    if config.responses_mixed && adapter == Some(AdapterFormat::OpenAiResponses) {
+        builder.enable("mixed_sections")
+    } else if adapter == Some(AdapterFormat::GeminiGenerateContent) {
         builder.role_policy(tokenfold_core::budget::RolePolicy {
             frozen_prefix_messages: config.role_policy.frozen_prefix_messages,
             ..Default::default()
@@ -5260,6 +5263,7 @@ mod response_tests {
                 role_policy: Default::default(),
                 tool_policy: Default::default(),
                 representation: Representation::Json,
+                responses_mixed: false,
                 disabled_compressors: Vec::new(),
                 retrieval_store: Arc::new(RetrievalStore::memory()),
                 retrieval_activity: RetrievalActivity::default(),

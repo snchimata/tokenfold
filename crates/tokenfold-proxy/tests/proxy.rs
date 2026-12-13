@@ -7091,6 +7091,101 @@ fn anthropic_reversible_count_reuses_only_already_published_originals() {
 }
 
 #[test]
+fn responses_search_folding_is_explicit_lossless_and_prefix_stable() {
+    use serde_json::{Value, json};
+    use tokenfold_core::{DecodeFormat, decode};
+
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../eval/research/replay_holdouts/codex-search.json"
+    ))
+    .unwrap();
+    let turns = fixture["appended"].as_array().unwrap();
+    let recipe = "mixed_sections,log_field_fold,json_minify,json_field_fold";
+    let flags = [
+        "--representation",
+        "folded",
+        "--compressors",
+        recipe,
+        "--disable",
+        "mixed_sections",
+    ];
+    for (args, enabled) in [
+        (&[][..], false),
+        (&flags[..2], false),
+        (&flags[2..4], false),
+        (
+            &[
+                "--representation",
+                "folded",
+                "--compressors",
+                "mixed_sections",
+            ][..],
+            false,
+        ),
+        (
+            &[
+                "--representation",
+                "folded",
+                "--compressors",
+                recipe,
+                "--disable",
+                "log_field_fold",
+            ][..],
+            false,
+        ),
+        (&flags[..4], true),
+        (&flags[..], false),
+    ] {
+        let (upstream, received) = spawn_echo_upstream_for(turns.len());
+        let proxy = ProxyProcess::start_with_env(
+            &format!("http://{upstream}"),
+            args,
+            &[("TOKENFOLD_POLICY_DEADLINE_MS", "1000")],
+        );
+        let mut request = fixture["envelope"].clone();
+        request["input"] = json!([]);
+        let mut prefix = Vec::new();
+        for turn in turns {
+            request["input"]
+                .as_array_mut()
+                .unwrap()
+                .extend(turn.as_array().unwrap().iter().cloned());
+            let wire = serde_json::to_vec(&request).unwrap();
+            let response = ureq::post(proxy.url("/v1/responses"))
+                .header("Content-Type", "application/json")
+                .header("X-TokenFold-Session-Id", "search-holdout")
+                .send(wire.as_slice())
+                .unwrap();
+            assert_eq!(body_text(response), r#"{"echo":true}"#);
+            let sent = received.lock().unwrap();
+            if !enabled {
+                assert_eq!(*sent, wire, "{args:?}");
+                continue;
+            }
+            assert!(sent.starts_with(&prefix));
+            prefix = sent.strip_suffix(b"]}").unwrap().to_vec();
+            let mut restored: Value = serde_json::from_slice(&sent).unwrap();
+            for (index, item) in restored["input"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .enumerate()
+            {
+                if item["type"] == "function_call_output" {
+                    let folded = item["output"].as_str().unwrap();
+                    assert!(
+                        folded.len() < request["input"][index]["output"].as_str().unwrap().len()
+                    );
+                    let bytes = decode(folded.as_bytes(), DecodeFormat::Text).unwrap();
+                    item["output"] = String::from_utf8(bytes).unwrap().into();
+                }
+            }
+            assert_eq!(serde_json::to_vec(&restored).unwrap(), wire);
+        }
+    }
+}
+
+#[test]
 fn recorded_agent_history_stays_byte_identical_across_proxy_restart() {
     for fixture in [
         include_str!("../../../tests/fixtures/agent-replay/claude.json"),

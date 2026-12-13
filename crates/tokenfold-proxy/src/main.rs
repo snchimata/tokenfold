@@ -178,6 +178,23 @@ fn main() {
             std::process::exit(error.exit_code());
         });
 
+    // Mixed frames may contain log and JSON folds. Require the complete recipe.
+    let responses_mixed = sources["representation"] == ProxySource::Flag
+        && sources["compressors"] == ProxySource::Flag
+        && cli.representation == tokenfold_core::Representation::Folded
+        && cli.fidelity == "lossless"
+        && [
+            "mixed_sections",
+            "log_field_fold",
+            "json_minify",
+            "json_field_fold",
+        ]
+        .iter()
+        .all(|id| {
+            cli.compressors.iter().any(|value| value == id)
+                && !disabled_compressors.iter().any(|value| value == id)
+        });
+
     if cli.unsafe_disable_redaction {
         eprintln!("error: --unsafe-disable-redaction is forbidden in proxy preset");
         std::process::exit(5);
@@ -525,6 +542,7 @@ fn main() {
         && cli.idle_exit_secs.is_none()
         && !cli.no_compress
         && !cli.observe
+        && !responses_mixed
         && disabled_compressors.is_empty()
         && cli.route_headers.is_empty()
         && cli.upstream_provider.is_none()
@@ -628,6 +646,7 @@ fn main() {
         role_policy: host_policy.role_policy,
         tool_policy,
         representation: cli.representation,
+        responses_mixed,
         disabled_compressors,
         retrieval_store: Arc::new(retrieval_store),
         retrieval_activity: Default::default(),

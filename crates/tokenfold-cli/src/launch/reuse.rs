@@ -51,7 +51,7 @@ pub(super) fn find(port: u16, upstream: &str, options: &[OsString]) -> Option<So
         .ok()?
         .resolve_allowlist(allow, &args.disable)
         .ok()?;
-    if !disabled.is_empty() {
+    if !disabled.is_empty() || args.compressors.iter().any(|id| id == "mixed_sections") {
         return None;
     }
     let preset = proxy_preset(&args.preset, resolved.sources["preset"]).ok()?;

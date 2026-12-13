@@ -2269,7 +2269,11 @@ fn observe_since(
         compression.role_policy.compress_system || compression.role_policy.compress_user_messages;
     let frozen = compression.role_policy.frozen_prefix_messages;
     let guard_numbers = sdk.as_ref().is_some_and(|sdk| sdk.guard_numbers);
-    let allow_mixed = sdk.is_some() && compression.mixed_sections_enabled();
+    let allow_mixed = compression.mixed_sections_enabled()
+        && (sdk.is_some()
+            || (format == AdapterFormat::OpenAiResponses
+                && compression.representation == Some(Representation::Folded)
+                && compression.fidelity == Some(Fidelity::Lossless)));
     let allow_tool_prose = allow_mixed || sdk.as_ref().is_some_and(|sdk| sdk.prose.is_some());
     let allow_tool_logs = allow_mixed
         || sdk.is_some() && compression.terminal_cleanup_enabled()

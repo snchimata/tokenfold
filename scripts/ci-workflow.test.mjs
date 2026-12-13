@@ -193,6 +193,7 @@ test("native qualification requires exact transport and SDK passes even when a s
     "a_refused_request_with_a_body_returns_the_refusal_instead_of_resetting",
     "a_full_worker_queue_refuses_a_normal_expect_request_before_continue",
     "launcher_eof_stops_admission_and_drains_or_forces_active_requests",
+    "responses_search_folding_is_explicit_lossless_and_prefix_stable",
     "independent_upstream_phase_timeouts_preserve_response_and_measurement_boundaries",
     "upstream_retry_stops_sse_trickle_after_the_shared_deadline",
     "dashboard_and_config_are_private_read_only_and_self_contained",
