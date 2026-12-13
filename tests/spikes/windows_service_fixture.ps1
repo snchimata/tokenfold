@@ -32,6 +32,8 @@ $definition.Principal.RunLevel = 0
 $definition.Settings.RestartCount = 1
 $definition.Settings.RestartInterval = 'PT1M'
 $definition.Settings.ExecutionTimeLimit = 'PT3M'
+# Start once via the scheduler, not an on-demand Run. No repeating trigger can mask a failed restart.
+$null = $definition.Triggers.Create(7)  # TASK_TRIGGER_REGISTRATION
 $action = $definition.Actions.Create(0)
 $action.Path = $exe
 $action.WorkingDirectory = $dir
@@ -104,7 +106,6 @@ try {
     # TASK_CREATE only: never update an existing definition. No logon trigger.
     $task = $folder.RegisterTaskDefinition($name, $definition, 2, $user, $null, 3)
     $registered = $task.Xml
-    $null = $task.Run($null)
     $first = Wait-Proxy ([Diagnostics.Stopwatch]::StartNew()) 30 'initial start'
     Write-Host 'Initial scheduled proxy passed identity and health checks'
     $clock = [Diagnostics.Stopwatch]::StartNew()
