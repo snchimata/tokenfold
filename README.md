@@ -226,7 +226,7 @@ and verify the listener is yours before entering credentials in the host.
 These are configuration guides, not tested client versions. Remote clients
 cannot reach your loopback listener; do not expose it to work around that.
 
-Launch native Claude Code or a supported Codex exec session through a local proxy:
+Launch native Claude Code, OpenCode or a supported Codex session through a local proxy:
 
 ```bash
 tokenfold launch --list
@@ -252,6 +252,29 @@ Add `--quiet-env` before `--` to set `NO_COLOR=1`, `PAGER=cat`, `GIT_PAGER=cat`,
 `CARGO_TERM_PROGRESS_WHEN=never`, `NPM_CONFIG_PROGRESS=false`, and `PIP_PROGRESS_BAR=off`
 only for the launched agent and its children. `--dry-run` shows those overrides;
 without the flag, the agent inherits these variables as usual.
+
+OpenCode **1.19.6** uses an OpenAI-compatible provider named `tokenfold`.
+For example, preview the generated route before starting a session:
+
+```bash
+tokenfold launch opencode --model gpt-4o-mini --extra-model gpt-4o --dry-run
+tokenfold launch opencode -- --help
+```
+
+Use a trusted project and set `OPENAI_API_KEY` in the environment. The
+generated config references the variable, not its value. The default model is
+`gpt-4o-mini`; repeat `--extra-model` for additional model IDs. By default
+Tokenfold sets `OPENCODE_CONFIG_CONTENT` only for the child. Unset both
+`OPENCODE_CONFIG_CONTENT` and `OPENCODE_CONFIG` before launching. OpenCode
+still loads its own settings and plugins; this is not a sandbox.
+
+`--standalone` instead points `OPENCODE_CONFIG` to a temporary
+`.opencode/tokenfold.json`. This replaces any existing regular file there
+for the session. Do not edit it concurrently. The launcher restores the
+original bytes on exit or on the next standalone launch after a crash,
+using the same project and Tokenfold data directory. If the file changed,
+it keeps the recovery backup rather than overwriting edits. This transaction
+uses disk even with a stateless proxy.
 
 Codex live launch requires the native Codex CLI **0.147.0** on `PATH`, an
 explicit `CODEX_API_KEY`, and no `CODEX_ACCESS_TOKEN`. Interactive use requires

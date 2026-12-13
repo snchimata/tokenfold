@@ -20,6 +20,7 @@ const MAX_FILE: u64 = 4 * 1024 * 1024;
 pub(super) enum Integration {
     Mcp,
     ClaudeOutputHook,
+    OpenCodeRoute,
     Codex { mcp: bool, route: bool, hook: bool },
 }
 
@@ -28,6 +29,7 @@ impl Integration {
         match self {
             Self::Codex { .. } => project.join(".codex").join("config.toml"),
             Self::Mcp => project.join(".mcp.json"),
+            Self::OpenCodeRoute => project.join(".opencode").join("tokenfold.json"),
             Self::ClaudeOutputHook => project.join(".claude").join("settings.local.json"),
         }
     }
@@ -51,7 +53,7 @@ impl Integration {
         let executable = std::env::current_exe()?;
         let bytes = if let Self::Codex { mcp, route, hook } = self {
             codex::insert(current.unwrap_or_default(), &executable, mcp, route, hook)?
-        } else {
+        } else if self == Self::ClaudeOutputHook {
             let command = executable
                 .to_str()
                 .filter(|command| executable.is_absolute() && !command.contains("${"))
@@ -59,6 +61,8 @@ impl Integration {
                     config_error("Claude hook requires a plain absolute executable path")
                 })?;
             jsonc::insert_hook(current.unwrap_or(b"{}"), command)?
+        } else {
+            return Err(config_error("unsupported persistent settings integration"));
         };
         if bytes.len() as u64 > MAX_FILE {
             return Err(config_error(

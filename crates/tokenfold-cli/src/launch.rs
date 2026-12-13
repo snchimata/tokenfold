@@ -17,7 +17,7 @@ use tokenfold_core::TokenFoldError;
 use tokenfold_core::transforms::redaction::contains_secret;
 
 pub(super) const CLAUDE_UPSTREAM: &str = "https://api.anthropic.com";
-const CLAUDE_CLIENT_USAGE: &str = "uncompressed";
+const UNCOMPRESSED_CLIENT_USAGE: &str = "uncompressed";
 const CODEX_VERSION: &str = "0.147.0";
 const QUIET_ENV: [(&str, &str); 6] = [
     ("NO_COLOR", "1"),
@@ -33,6 +33,7 @@ const QUIET_ENV: [(&str, &str); 6] = [
 enum Agent {
     Claude,
     Codex,
+    Opencode,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -51,7 +52,7 @@ struct Target<'a> {
     recorded_version: &'static str,
 }
 
-const TARGETS: [Target<'static>; 2] = [
+const TARGETS: [Target<'static>; 3] = [
     Target {
         agent: Agent::Claude,
         routing: Routing::Env,
@@ -63,6 +64,12 @@ const TARGETS: [Target<'static>; 2] = [
         routing: Routing::Argv,
         upstream: "https://api.openai.com",
         recorded_version: CODEX_VERSION,
+    },
+    Target {
+        agent: Agent::Opencode,
+        routing: Routing::Env,
+        upstream: "https://api.openai.com",
+        recorded_version: "1.19.6",
     },
 ];
 
@@ -101,7 +108,13 @@ pub(crate) struct LaunchArgs {
     /// Request Claude Code's 1M context model variant (Sonnet by default).
     #[arg(long = "1m")]
     one_million: bool,
-    /// Model name for Claude Code.
+    /// Temporarily supply OpenCode configuration via .opencode/tokenfold.json.
+    #[arg(long, conflicts_with_all = ["list", "print_setup"])]
+    standalone: bool,
+    /// Add a model ID to OpenCode's local provider (repeatable).
+    #[arg(long, conflicts_with_all = ["list", "print_setup"])]
+    extra_model: Vec<String>,
+    /// Model name for Claude Code or OpenCode.
     #[arg(long)]
     model: Option<String>,
     /// Claude Code tool search: true, auto, auto:N (0–100), or false.
@@ -184,6 +197,11 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
         return Ok(0);
     };
     let mut target = *TARGETS.iter().find(|target| target.agent == agent).unwrap();
+    if agent != Agent::Opencode && (args.standalone || !args.extra_model.is_empty()) {
+        return Err(invalid(
+            "--standalone and --extra-model require launch opencode",
+        ));
+    }
     if args.project_settings {
         if agent != Agent::Claude {
             return Err(invalid("--project-settings requires launch claude"));
@@ -243,6 +261,15 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
     if stateless && wire_debug.is_some() {
         return Err(invalid("--wire-debug requires a stateful Claude launch"));
     }
+    let mode = match args.service_profile {
+        Some(profile) => runtime::ProxyMode::Service(profile),
+        None if args.mcp || stateless || wire_debug.is_some() => runtime::ProxyMode::Owned {
+            stateless,
+            mcp: args.mcp,
+            wire_debug,
+        },
+        None => runtime::ProxyMode::Automatic,
+    };
     let local = format!("http://127.0.0.1:{port}");
     match agent {
         Agent::Claude => {
@@ -271,6 +298,70 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
                 argv.extend(["--model".into(), claude_model(&model, args.one_million)?]);
             }
         }
+        Agent::Opencode => {
+            if args.mcp || args.one_million || args.tool_search.is_some() || wire_debug.is_some() {
+                return Err(invalid(
+                    "OpenCode does not support --mcp, --1m, --tool-search or --wire-debug",
+                ));
+            }
+            if upstream != target.upstream && !upstream.starts_with("http://") {
+                return Err(invalid(
+                    "OpenCode requires the OpenAI API or a numeric loopback HTTP upstream",
+                ));
+            }
+            let model = args.model.as_deref().unwrap_or("gpt-4o-mini");
+            let models = opencode_models(model, &args.extra_model)?;
+            let document = |local: &str| {
+                serde_json::json!({
+                    // OpenCode otherwise edits the file on startup, breaking exact ownership.
+                    "$schema": "https://opencode.ai/config.json",
+                    "enabled_providers": ["tokenfold"],
+                    "model": format!("tokenfold/{model}"),
+                    "provider": {"tokenfold": {
+                        "npm": "@ai-sdk/openai-compatible", "name": "Tokenfold",
+                        "options": {"baseURL": format!("{local}/v1"), "apiKey": "{env:OPENAI_API_KEY}"},
+                        "models": models
+                    }}
+                }).to_string()
+            };
+            if args.standalone {
+                target.routing = Routing::File;
+            }
+            if !args.dry_run {
+                if ["OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT"]
+                    .iter()
+                    .any(|key| env::var_os(key).is_some())
+                {
+                    return Err(invalid(
+                        "unset OPENCODE_CONFIG and OPENCODE_CONFIG_CONTENT before launching OpenCode",
+                    ));
+                }
+                let mut child = runtime::local_command("opencode")?;
+                child.envs(env).args(&args.forwarded);
+                return runtime::run(agent, config, &upstream, port, mode, None, |address| {
+                    let content = document(&format!("http://{address}"));
+                    let route = if args.standalone {
+                        let project = env::current_dir()?;
+                        child.env(
+                            "OPENCODE_CONFIG",
+                            crate::agent_config::Integration::OpenCodeRoute.path(&project),
+                        );
+                        Some(crate::agent_config::ProjectRoute::opencode(
+                            &project, &content,
+                        )?)
+                    } else {
+                        child.env("OPENCODE_CONFIG_CONTENT", content);
+                        None
+                    };
+                    Ok((child, route))
+                });
+            }
+            if args.standalone {
+                env.insert("OPENCODE_CONFIG", ".opencode/tokenfold.json".into());
+            } else {
+                env.insert("OPENCODE_CONFIG_CONTENT", document(&local));
+            }
+        }
         Agent::Codex => {
             if args.one_million || args.model.is_some() || args.tool_search.is_some() {
                 return Err(invalid(
@@ -289,15 +380,6 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
     {
         return Err(invalid("use either launch --mcp or Claude --mcp-config"));
     }
-    let mode = match args.service_profile {
-        Some(profile) => runtime::ProxyMode::Service(profile),
-        None if args.mcp || stateless || wire_debug.is_some() => runtime::ProxyMode::Owned {
-            stateless,
-            mcp: args.mcp,
-            wire_debug,
-        },
-        None => runtime::ProxyMode::Automatic,
-    };
     if !args.dry_run {
         if agent == Agent::Codex {
             let exec = codex_exec_prefix(&args.forwarded);
@@ -372,7 +454,9 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
             },
             env,
             argv,
-            files: if args.project_settings {
+            files: if args.standalone {
+                &[".opencode/tokenfold.json"]
+            } else if args.project_settings {
                 &[".claude/settings.local.json"]
             } else {
                 &[]
@@ -381,8 +465,8 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
             service_profile: args.service_profile,
             wire_debug: wire_debug.map(|_| true),
             stateless,
-            client_usage: if agent == Agent::Claude {
-                CLAUDE_CLIENT_USAGE
+            client_usage: if agent != Agent::Codex {
+                UNCOMPRESSED_CLIENT_USAGE
             } else {
                 "provider"
             },
@@ -404,6 +488,7 @@ fn mcp_args(agent: Agent, local: &str) -> [String; 2] {
             }}});
             ["--mcp-config".into(), config.to_string()]
         }
+        Agent::Opencode => unreachable!("OpenCode rejects --mcp"),
         Agent::Codex => [
             "-c".into(),
             format!(
@@ -411,6 +496,27 @@ fn mcp_args(agent: Agent, local: &str) -> [String; 2] {
             ),
         ],
     }
+}
+
+fn opencode_models(
+    model: &str,
+    extra: &[String],
+) -> Result<serde_json::Map<String, serde_json::Value>, TokenFoldError> {
+    use serde_json::json;
+    let mut models = serde_json::Map::new();
+    for id in std::iter::once(model).chain(extra.iter().map(String::as_str)) {
+        if !id.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || id.len() > 128
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+            || contains_secret(id.as_bytes())
+        {
+            return Err(invalid("OpenCode expects a plain model identifier"));
+        }
+        models.insert(id.to_owned(), json!({"name": id}));
+    }
+    Ok(models)
 }
 
 fn invalid(message: &str) -> TokenFoldError {

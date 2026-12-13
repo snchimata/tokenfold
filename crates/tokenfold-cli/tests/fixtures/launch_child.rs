@@ -43,6 +43,23 @@ fn main() {
         io::stdout().flush().unwrap();
         let _ = io::stdin().read(&mut [0]);
         std::fs::write(state, b"closed").unwrap();
+    } else if let Ok(file) = env::var("TOKENFOLD_TEST_FILE") {
+        assert!(env::var("NO_PROXY").unwrap().contains("127.0.0.1"));
+        let content = if file == "1" {
+            assert!(env::var_os("OPENCODE_CONFIG_CONTENT").is_none());
+            let path = std::path::PathBuf::from(env::var_os("OPENCODE_CONFIG").unwrap());
+            assert!(path.is_absolute());
+            assert_eq!(
+                path,
+                env::current_dir().unwrap().join(".opencode/tokenfold.json")
+            );
+            std::fs::read_to_string(path).unwrap()
+        } else {
+            assert!(env::var_os("OPENCODE_CONFIG").is_none());
+            env::var("OPENCODE_CONFIG_CONTENT").unwrap()
+        };
+        println!("{content}");
+        std::process::exit(47);
     } else if let Ok(mode) = env::var("TOKENFOLD_TEST_PROJECT") {
         assert!(env::var_os("ANTHROPIC_BASE_URL").is_none());
         let settings = std::fs::read(".claude/settings.local.json").unwrap();

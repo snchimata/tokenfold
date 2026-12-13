@@ -50,13 +50,16 @@ fn launch_lists_routes_without_discovering_agents_or_config() {
         .unwrap();
     assert!(output.status.success(), "{:?}", output);
     let list: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert_eq!(list.as_array().unwrap().len(), 3);
     assert_eq!(list[0]["agent"], "claude");
     assert_eq!(list[0]["routing"], "env");
     assert_eq!(list[0]["upstream"], "https://api.anthropic.com");
     assert_eq!(list[1]["agent"], "codex");
     assert_eq!(list[1]["routing"], "argv");
     assert_eq!(list[1]["upstream"], "https://api.openai.com");
+    assert_eq!(list[2]["agent"], "opencode");
+    assert_eq!(list[2]["routing"], "env");
+    assert_eq!(list[2]["upstream"], "https://api.openai.com");
     assert!(!root.exists());
 }
 
@@ -143,6 +146,7 @@ fn launch_wire_debug_is_explicit_and_only_for_owned_stateful_proxies() {
     assert!(!root.exists());
     for args in [
         &["codex", "--dry-run"][..],
+        &["opencode", "--dry-run"],
         &["claude", "--dry-run", "--stateless"],
         &["claude", "--dry-run", "--service-profile", "claude"],
         &["--list"],
@@ -155,9 +159,9 @@ fn launch_wire_debug_is_explicit_and_only_for_owned_stateful_proxies() {
 }
 
 #[test]
-fn launch_quiet_env_previews_exact_child_values_for_both_routes() {
+fn launch_quiet_env_previews_exact_child_values_for_all_routes() {
     let root = unique_temp_dir("launch_quiet_preview");
-    for agent in ["claude", "codex"] {
+    for agent in ["claude", "codex", "opencode"] {
         let mut command = Command::new(bin());
         command
             .args(["launch", agent, "--dry-run"])
@@ -341,6 +345,80 @@ fn launch_project_settings_previews_only_the_claude_file_without_writing() {
     ] {
         let denied = preview("claude", &["--", flag]);
         assert!(!denied.status.success(), "{flag}: {denied:?}");
+    }
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn launch_opencode_previews_the_route_without_writing_config_or_echoing_secrets() {
+    let root = unique_temp_dir("opencode_preview");
+    std::fs::create_dir(&root).unwrap();
+    let secret = "sk-proj-synthetic_example-preview-only";
+    let run = |args: &[&str]| {
+        let output = Command::new(bin())
+            .current_dir(&root)
+            .args(["launch", "--dry-run"])
+            .args(args)
+            .env("TOKENFOLD_PORT", "8791")
+            .env("OPENAI_API_KEY", secret)
+            .env("TOKENFOLD_DATA_DIR", root.join("data"))
+            .env_remove("OPENCODE_CONFIG")
+            .env_remove("OPENCODE_CONFIG_CONTENT")
+            .output()
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(secret));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(secret));
+        output
+    };
+    let preview = run(&[
+        "opencode",
+        "--model",
+        "gpt-4.1-mini",
+        "--extra-model",
+        "gpt-4o",
+        "--extra-model",
+        "o3",
+    ]);
+    assert!(preview.status.success(), "{preview:?}");
+    let plan: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(plan["routing"], "env");
+    assert_eq!(plan["files"], serde_json::json!([]));
+    let config: serde_json::Value =
+        serde_json::from_str(plan["env"]["OPENCODE_CONFIG_CONTENT"].as_str().unwrap()).unwrap();
+    assert_eq!(config["model"], "tokenfold/gpt-4.1-mini");
+    assert_eq!(
+        config["enabled_providers"],
+        serde_json::json!(["tokenfold"])
+    );
+    let provider = &config["provider"]["tokenfold"];
+    assert_eq!(provider["options"]["apiKey"], "{env:OPENAI_API_KEY}");
+    assert_eq!(provider["options"]["baseURL"], "http://127.0.0.1:8791/v1");
+    for model in ["gpt-4.1-mini", "gpt-4o", "o3"] {
+        assert!(provider["models"][model].is_object());
+    }
+    let preview = run(&["opencode", "--standalone"]);
+    assert!(preview.status.success(), "{preview:?}");
+    let plan: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(plan["routing"], "file");
+    assert_eq!(
+        plan["files"],
+        serde_json::json!([".opencode/tokenfold.json"])
+    );
+    assert!(plan["env"].get("OPENCODE_CONFIG_CONTENT").is_none());
+    for args in [
+        &["claude", "--standalone"][..],
+        &["codex", "--extra-model", "gpt-4o"],
+        &["opencode", "--project-settings"],
+        &["opencode", "--mcp"],
+        &["opencode", "--upstream", "https://not-openai.invalid"],
+        &["opencode", "--extra-model", secret],
+        &["opencode", "--extra-model", "{env:OPENAI_API_KEY}"],
+    ] {
+        let denied = run(args);
+        assert!(
+            !denied.status.success() && denied.stdout.is_empty(),
+            "{denied:?}"
+        );
     }
     std::fs::remove_dir(root).unwrap();
 }
@@ -714,12 +792,9 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
                    config: Option<&std::path::Path>,
                    quiet: bool,
                    debug: bool,
-                   project: bool| {
+                   route: &[&str]| {
         let mut command = Command::new(&launcher);
-        command.args(["launch", "claude"]);
-        if project {
-            command.arg("--project-settings");
-        }
+        command.arg("launch").args(route);
         if debug {
             command
                 .arg("--wire-debug")
@@ -742,15 +817,19 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
         if let Some(config) = config {
             command.arg("--config").arg(config);
         }
-        command
-            .args([
+        if route[0] == "claude" {
+            command.args([
                 "--1m",
                 "--tool-search",
                 "auto:5",
                 "--",
                 "--prompt",
                 "spaces & | ; keep literal",
-            ])
+            ]);
+        }
+        command
+            .env_remove("OPENCODE_CONFIG")
+            .env_remove("OPENCODE_CONFIG_CONTENT")
             .env("PATH", &root)
             .env("TOKENFOLD_PORT", port.to_string())
             .env("TOKENFOLD_DATA_DIR", &scratch)
@@ -794,12 +873,13 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
             )
             .env_remove("ENABLE_TOOL_SEARCH")
             .env_remove("TOKENFOLD_TEST_PROJECT")
+            .env_remove("TOKENFOLD_TEST_FILE")
             .current_dir(&scratch);
         command
     };
     let run_quiet =
         |version: &str, port, stateless, config: Option<&std::path::Path>, quiet, debug| {
-            prepare(version, port, stateless, config, quiet, debug, false)
+            prepare(version, port, stateless, config, quiet, debug, &["claude"])
                 .output()
                 .unwrap()
         };
@@ -841,7 +921,7 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
             None,
             false,
             false,
-            true,
+            &["claude", "--project-settings"],
         );
         command
             .current_dir(&project)
@@ -852,6 +932,30 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
             .env("TOKENFOLD_TEST_PROJECT", "1");
         command
     });
+    let opencode = root.join(format!("opencode{suffix}"));
+    std::fs::copy(&agent, &opencode).unwrap();
+    launch_opencode_checks(&project, || {
+        let mut command = prepare(
+            env!("CARGO_PKG_VERSION"),
+            0,
+            true,
+            None,
+            false,
+            false,
+            &["opencode"],
+        );
+        command
+            .current_dir(&project)
+            .env("TOKENFOLD_DATA_DIR", project.join("data"))
+            .env("TOKENFOLD_TEST_PROXY_EXITED", project.join("closed"))
+            .env(
+                "TOKENFOLD_TEST_PROXY_FINGERPRINT",
+                tokenfold_core::retrieval_store::hex_sha256(b"https://api.openai.com"),
+            )
+            .env("OPENAI_API_KEY", "synthetic-opencode-key");
+        command
+    });
+    std::fs::remove_file(opencode).unwrap();
     std::fs::remove_dir_all(project).unwrap();
     std::fs::remove_file(proxy).unwrap();
     std::fs::remove_file(agent).unwrap();
@@ -861,6 +965,55 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
     }
     std::fs::remove_dir(scratch).unwrap();
     std::fs::remove_dir(root).unwrap();
+}
+
+fn launch_opencode_checks(project: &std::path::Path, prepare: impl Fn() -> Command) {
+    use std::fs;
+    let path = project.join(".opencode/tokenfold.json");
+    let run = |standalone: bool| {
+        let mut command = prepare();
+        if standalone {
+            command.arg("--standalone");
+        }
+        let out = command
+            .env("TOKENFOLD_TEST_FILE", if standalone { "1" } else { "0" })
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(47), "{out:?}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("synthetic-opencode-key"));
+        let config: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(config["$schema"], "https://opencode.ai/config.json");
+        assert_eq!(config["model"], "tokenfold/gpt-4o-mini");
+        let url = config["provider"]["tokenfold"]["options"]["baseURL"]
+            .as_str()
+            .unwrap();
+        let address: std::net::SocketAddr = url
+            .strip_prefix("http://")
+            .unwrap()
+            .strip_suffix("/v1")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(address.ip().is_loopback() && address.port() != 0);
+    };
+    run(false);
+    assert!(!path.parent().unwrap().exists());
+    run(true);
+    assert!(!path.exists());
+    let original = b"{ \"theme\": \"system\" }\r\n";
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, original).unwrap();
+    run(true);
+    for key in ["OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG"] {
+        let denied = prepare()
+            .env(key, "private-config-canary")
+            .output()
+            .unwrap();
+        assert_eq!(denied.status.code(), Some(2), "{denied:?}");
+        assert!(denied.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&denied.stderr).contains("private-config-canary"));
+    }
+    assert_eq!(fs::read(path).unwrap(), original);
 }
 
 fn launch_project_checks(project: &std::path::Path, prepare: impl Fn() -> Command) {

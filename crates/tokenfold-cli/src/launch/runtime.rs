@@ -69,9 +69,18 @@ pub(super) fn claude_command() -> Result<Command, TokenFoldError> {
             "this Claude cloud backend does not use ANTHROPIC_BASE_URL; direct Claude API mode is required",
         ));
     }
-    let exe = format!("claude{}", env::consts::EXE_SUFFIX);
+    local_command("claude")
+}
+
+pub(super) fn local_command(name: &str) -> Result<Command, TokenFoldError> {
+    let exe = format!("{name}{}", env::consts::EXE_SUFFIX);
     let path = crate::find_on_path(&exe).ok_or_else(|| {
-        TokenFoldError::ConfigError("native Claude Code executable not found on PATH".into())
+        let display = if name == "claude" {
+            "Claude Code"
+        } else {
+            "OpenCode"
+        };
+        TokenFoldError::ConfigError(format!("native {display} executable not found on PATH"))
     })?;
     let mut command = Command::new(path);
     // Do not send agent authentication or request bytes to an inherited HTTP proxy for the local hop.
@@ -217,7 +226,7 @@ pub(super) fn run(
     let client_usage = if codex {
         "provider"
     } else {
-        super::CLAUDE_CLIENT_USAGE
+        super::UNCOMPRESSED_CLIENT_USAGE
     };
     let interrupted = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&interrupted);

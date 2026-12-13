@@ -300,7 +300,7 @@ jobs:
           chmod 0755 "$stage"
           mkdir -p "$stage/codex" "$stage/tokenfold" "$stage/tests/spikes" "$stage/tests/fixtures/agent-replay"
           install -m 0755 target/release/{tokenfold,tokenfold-proxy} "$stage/tokenfold/"
-          install -m 0644 tests/spikes/{claude_compaction_loopback,claude_stream_loopback,codex_http_fallback,service_restart}.py "$stage/tests/spikes/"
+          install -m 0644 tests/spikes/{claude_compaction_loopback,claude_stream_loopback,codex_http_fallback,opencode_loopback,service_restart}.py "$stage/tests/spikes/"
           install -m 0644 tests/fixtures/agent-replay/claude-compaction.json "$stage/tests/fixtures/agent-replay/"
           printf 'Candidate checkout: %s\n' "$(git rev-parse HEAD)"
           sha256sum "$stage/tokenfold/"{tokenfold,tokenfold-proxy}
@@ -309,15 +309,19 @@ jobs:
             'https://downloads.claude.ai/claude-code-releases/2.1.178/linux-x64/claude' -o "$stage/claude"
           curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
             'https://github.com/openai/codex/releases/download/rust-v0.147.0/codex-package-x86_64-unknown-linux-musl.tar.gz' -o "$stage/codex.tar.gz"
-          # Anthropic's versioned manifest and the Codex rust-v0.147.0 release asset digest.
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            'https://registry.npmjs.org/opencode-linux-x64/-/opencode-linux-x64-1.19.6.tgz' -o "$stage/opencode.tgz"
+          # Claude manifest, Codex release asset and OpenCode npm tarball (checked against dist.integrity).
           (
             cd "$stage"
             sha256sum -c <<'CHECKSUMS'
           17ed1a983a49404c4673de286419a8fd6617c92440a2e0f789bcc413a3b14de1  claude
           bd758d53d56e41dc65e045f4589df79a038ed197a011adcb52a258e6ad64cfda  codex.tar.gz
+          378f7ba827c63e61390e35b9b26336c56b202bfe71a531cd10b488da771321ff  opencode.tgz
           CHECKSUMS
           )
-          chmod 0755 "$stage/claude"
+          tar -xOzf "$stage/opencode.tgz" package/bin/opencode > "$stage/opencode"
+          chmod 0755 "$stage/claude" "$stage/opencode"
           tar -xzf "$stage/codex.tar.gz" --no-same-owner --no-same-permissions -C "$stage/codex"
           test -x "$stage/codex/bin/codex"
 
@@ -349,6 +353,8 @@ jobs:
               --codex "$PWD/codex/bin/codex" --tokenfold "$PWD/tokenfold/tokenfold" --launcher
             python3 -B tests/spikes/codex_http_fallback.py \
               --codex "$PWD/codex/bin/codex" --tokenfold "$PWD/tokenfold/tokenfold" --launcher --mcp
+            python3 -B tests/spikes/opencode_loopback.py \
+              --opencode "$PWD/opencode" --tokenfold "$PWD/tokenfold/tokenfold"
             python3 -B tests/spikes/claude_stream_loopback.py \
               --claude "$PWD/claude" --tokenfold "$PWD/tokenfold/tokenfold" --seconds 1 --mcp
             python3 -B tests/spikes/claude_stream_loopback.py \

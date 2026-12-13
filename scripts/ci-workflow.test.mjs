@@ -100,6 +100,8 @@ test("stock Linux launcher qualification runs the 602-second probe inside the ex
   assert.match(qualification, /^    timeout-minutes: 20$/m);
   assert.match(qualification, /install -m 0644 tests\/spikes\/\{[^}]*claude_stream_loopback[^}]*\}\.py/);
   const probes = qualification.split("<<'PROBES'\n")[1]?.split(/\n +PROBES\n/)[0];
+  assert.match(qualification, /opencode-linux-x64-1\.19\.6\.tgz[\s\S]*[a-f0-9]{64}  opencode\.tgz[\s\S]*tar -xOzf/);
+  assert.match(probes, /opencode_loopback\.py[\s\S]*--opencode "\$PWD\/opencode"/);
   assert.match(probes, /--launcher --mcp$/m);
   assert.match(probes, /--seconds 1 --mcp$/m);
   assert.match(probes, /} <\/dev\/null$/m);

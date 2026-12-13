@@ -55,7 +55,7 @@ pub(super) fn find(port: u16, upstream: &str, options: &[OsString]) -> Option<So
         return None;
     }
     let preset = proxy_preset(&args.preset, resolved.sources["preset"]).ok()?;
-    let uncompressed_client_usage = args.client_usage == super::CLAUDE_CLIENT_USAGE;
+    let uncompressed_client_usage = args.client_usage == super::UNCOMPRESSED_CLIENT_USAGE;
     let upstream_sha256 = hex_sha256(upstream.as_bytes());
     let ports = if port == 0 {
         registered_ports()
