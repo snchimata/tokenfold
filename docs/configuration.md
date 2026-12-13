@@ -1053,6 +1053,39 @@ HTTP 400 before forwarding. Without any named routes or allowlisted origins,
 the header is ignored and stripped as before. Explicit forwarding-session
 pins are isolated by the selected base URL when this feature is enabled.
 
+### Azure OpenAI and Microsoft Foundry
+
+Point the client at the loopback proxy, but keep its original provider request
+path, query and authentication headers. Configure trusted HTTPS **origins** as
+destinations. Do not append `/openai`, `/api/projects/...` or `/anthropic` to
+these origins: the proxy appends the whole incoming target.
+
+```sh
+tokenfold-proxy --bind 127.0.0.1:8787 --upstream "$DEFAULT_UPSTREAM" \
+  --route "/openai/deployments=$AZURE_OPENAI_ORIGIN" \
+  --route "/api/projects=$FOUNDRY_ORIGIN" \
+  --route "/anthropic=$FOUNDRY_ORIGIN"
+```
+
+Set `AZURE_OPENAI_ORIGIN` to your Azure resource origin, such as
+`https://<resource>.openai.azure.com`, and `FOUNDRY_ORIGIN` to
+`https://<resource>.services.ai.azure.com`. Set `DEFAULT_UPSTREAM` to the
+trusted destination for other paths, or to `https://unmatched.invalid` when
+you intend unmatched requests to fail.
+
+| Request | Path sent to the loopback proxy | Example client authentication |
+| --- | --- | --- |
+| [Azure deployment Chat](https://learn.microsoft.com/azure/foundry/agents/how-to/ai-gateway) | `/openai/deployments/<deployment>/chat/completions?api-version=2024-10-21` | `api-key` |
+| [Foundry project Responses](https://learn.microsoft.com/rest/api/microsoft-foundry/aiproject) | `/api/projects/<project>/openai/v1/responses` | `Authorization: Bearer …` |
+| [Foundry resource Claude Messages](https://learn.microsoft.com/azure/foundry/foundry-models/how-to/use-foundry-models-claude) | `/anthropic/v1/messages` | `x-api-key` where the deployment supports it; keep `anthropic-version` |
+
+The proxy doesn't obtain or refresh service credentials. Don't put them in the
+URL. The POST path selects the existing Chat, Responses, or Messages adapter;
+a matching path does not override normal compression policy. These examples
+were checked with synthetic HTTPS origins, not with live Azure credentials or
+deployments. Check the service documentation for the authentication and model
+supported by your deployment.
+
 ### Local OpenAI-compatible servers
 
 Use a numeric loopback address (`127.0.0.1` or `[::1]`) for plaintext upstreams
