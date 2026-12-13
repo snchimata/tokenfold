@@ -34,3 +34,23 @@ input_chars = 10000
 samples = 21
 selection_p95_ms = 1.0
 with_count_p95_ms = 2.0
+
+# Warm end-to-end call ceilings for small, transform-positive fixtures.
+# Each ID must match one case; missing or extra cases fail the gate.
+[transform_p95_ms]
+secret_redaction = 1.0
+json_minify = 3.0
+json_field_fold = 2.0
+scalar_array_fold = 2.0
+json_value_dict = 3.0
+schema_compaction = 1.0
+search_fold = 2.0
+path_fold = 2.0
+table_fold = 2.0
+stanza_runs = 2.0
+line_runs = 1.0
+terminal_cleanup = 3.0
+mixed_sections = 5.0
+log_field_fold = 1.0
+log_compaction = 1.0
+diff_compaction = 1.0

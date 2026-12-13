@@ -1354,6 +1354,17 @@ experiment reported 3,812 -> 1,376; it is not the current default.
 Benchmark sources and thresholds live in [CHANGELOG.md](https://github.com/snchimata/tokenfold/blob/main/CHANGELOG.md)
 and [`crates/tokenfold-core/benches/THRESHOLDS.toml`](https://github.com/snchimata/tokenfold/blob/main/crates/tokenfold-core/benches/THRESHOLDS.toml).
 
+Run `cargo bench --locked -p tokenfold-core --bench compression_bench -- --transforms`
+to reproduce the CI latency check for the core mode matrix and mandatory
+redaction. Each fixture gets three warmups and 21 timed calls, including the
+pipeline and tokenizer, excluding input construction and reference checks.
+Every measured call must apply the named transform, change the bytes and
+match independent counts from the bundled reference encoding. Only redaction
+may succeed without reducing tokens. The per-case p95 ceilings in
+`THRESHOLDS.toml` are regression limits for these small synthetic inputs,
+not service latency guarantees or fidelity qualification. Reversible planners
+and the 2 MB JSON gate have separate measurements.
+
 The seeded smoke uses one Cargo job and runs offline after dependency setup
 (`cargo fetch --locked`). Its JSON report includes input hashes, exact local
 token counts (bundled `o200k_base`, no local model overrides), compression

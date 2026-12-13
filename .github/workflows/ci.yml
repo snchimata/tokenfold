@@ -204,6 +204,22 @@ jobs:
           python -I scripts/qualify-transport.py --release "$harness" "$proxy"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
+  transform-latency:
+    name: transform-latency
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Require positive compression and exact counts on every mode fixture
+        run: |
+          git rev-parse HEAD 'HEAD^{tree}'
+          cargo bench --locked -p tokenfold-core --bench compression_bench -- --transforms
+
   core-latency-diagnostics:
     name: core-latency-diagnostics (advisory)
     if: >-

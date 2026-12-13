@@ -315,6 +315,12 @@ test("the C7 deadline diagnostic rejects incomplete probe data before summarizin
   assert.match(validation[1], /\(\.within_tolerance \| type\) == "boolean" and\s+\.within_tolerance == \(\.elapsed_ms <= \$limit\)/);
 });
 
+test("each core mode fixture must pass its own latency gate on PRs and main", () => {
+  const gate = job("transform-latency");
+  assert.match(gate, /cargo bench --locked -p tokenfold-core --bench compression_bench -- --transforms$/m);
+  assert.doesNotMatch(gate, /continue-on-error:|\bif:|\|\| true/);
+});
+
 test("the C16 reversible search planner runs in the advisory main benchmark lane", () => {
   const bench = job("bench-smoke");
   assert.match(workflow, /^  push:\n    branches: \[main\]$/m);

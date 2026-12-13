@@ -32,6 +32,8 @@ mod c13 {
     ));
 }
 
+mod transforms;
+
 struct CountingAllocator;
 
 static BYTES_ALLOCATED: AtomicUsize = AtomicUsize::new(0);
@@ -151,6 +153,16 @@ fn measure(
     iterations: usize,
     policy: &CompressionPolicy,
 ) -> (Timing, CompressionReport) {
+    measure_checked(input_bytes, format_ctor, iterations, policy, |_| {})
+}
+
+fn measure_checked(
+    input_bytes: &[u8],
+    format_ctor: impl Fn(Vec<u8>) -> CompressionInput,
+    iterations: usize,
+    policy: &CompressionPolicy,
+    mut check: impl FnMut(&tokenfold_core::CompressionOutput),
+) -> (Timing, CompressionReport) {
     // Pin the bundled encoding rather than reading a host's models.toml for these fixtures.
     let estimator = configured_estimator();
 
@@ -166,6 +178,7 @@ fn measure(
         let start = Instant::now();
         let output = compress_with_estimator(input, policy, estimator).expect("compress succeeds");
         millis.push(start.elapsed().as_secs_f64() * 1000.0);
+        check(&output);
         last_report = Some(output.report);
     }
     let mut sorted = millis.clone();
@@ -219,6 +232,7 @@ struct Thresholds {
     seeded_smoke: SmokeConfig,
     c10: C10Config,
     c24: C24Config,
+    transform_p95_ms: std::collections::BTreeMap<String, f64>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -610,6 +624,10 @@ fn main() {
             run_deadline_probe();
             return;
         }
+        if args.as_slice() == ["--transforms"] {
+            transforms::run(thresholds.transform_p95_ms);
+            return;
+        }
         if args.as_slice() == ["--c24"] {
             run_c24(thresholds.c24);
             return;
@@ -651,7 +669,7 @@ fn main() {
             }
         }
         eprintln!(
-            "usage: compression_bench [--seed <n> | --c10 <n> | --c13-preview | --c13-durable <1..=21> | --c24 | --deadline-probe]"
+            "usage: compression_bench [--seed <n> | --c10 <n> | --c13-preview | --c13-durable <1..=21> | --c24 | --transforms | --deadline-probe]"
         );
         std::process::exit(2);
     }
