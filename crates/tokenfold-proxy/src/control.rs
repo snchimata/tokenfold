@@ -1,4 +1,4 @@
-//! Per-process Prometheus metrics. The only label is a fixed histogram bound.
+//! Per-process statistics and Prometheus metrics. The only label is a fixed histogram bound.
 
 use std::fmt::Write as _;
 use std::sync::{Mutex, MutexGuard};
@@ -14,6 +14,8 @@ pub(crate) struct Metrics(Mutex<Snapshot>);
 #[derive(Clone, Copy, Default)]
 struct Snapshot {
     queue_rejected: u64,
+    refused_locally: u64,
+    upstream_429: u64,
     request: Histogram,
     transform: Histogram,
     savings: Histogram,
@@ -60,6 +62,26 @@ impl Metrics {
         self.lock()
             .request
             .sample(&REQUEST_BOUNDS, elapsed.as_secs_f64());
+    }
+
+    pub(crate) fn record_refusal(&self) {
+        let mut state = self.lock();
+        state.refused_locally = state.refused_locally.saturating_add(1);
+    }
+
+    pub(crate) fn record_upstream_429(&self) {
+        let mut state = self.lock();
+        state.upstream_429 = state.upstream_429.saturating_add(1);
+    }
+
+    pub(crate) fn process(&self) -> serde_json::Value {
+        let state = *self.lock();
+        serde_json::json!({
+            "requests_processed": state.request.count,
+            "queue_rejected": state.queue_rejected,
+            "refused_locally": state.refused_locally,
+            "upstream_429": state.upstream_429,
+        })
     }
 
     pub(crate) fn record_queue_rejection(&self) {

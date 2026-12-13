@@ -475,14 +475,18 @@ impl Ingress {
                 Ok(Ok(Some(Message::Item(request)))) => request,
                 Ok(Ok(None)) => break,
                 Ok(Err(ParseError::Io(error))) => return Err(error),
-                Ok(Err(ParseError::TooLarge)) => {
-                    return connection
-                        .parser_refusal(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
-                        .await;
-                }
-                Ok(_) => return connection.parser_refusal(StatusCode::BAD_REQUEST).await,
                 Err(_) if connection.input.is_empty() => break,
-                Err(_) => return connection.parser_refusal(StatusCode::REQUEST_TIMEOUT).await,
+                other => {
+                    let status = match other {
+                        Ok(Err(ParseError::TooLarge)) => {
+                            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
+                        }
+                        Ok(_) => StatusCode::BAD_REQUEST,
+                        Err(_) => StatusCode::REQUEST_TIMEOUT,
+                    };
+                    self.config.metrics.record_refusal();
+                    return connection.parser_refusal(status).await;
+                }
             };
             let mode = connection.codec.message_type();
             let unread = !matches!(mode, MessageType::None);
@@ -498,6 +502,10 @@ impl Ingress {
             } = match self.enqueue(&request, peer, &mode) {
                 Ok(ticket) => ticket,
                 Err(response) => {
+                    // Bodyless health probes also use the immediate response path.
+                    if response.status_code().0 >= 400 {
+                        self.config.metrics.record_refusal();
+                    }
                     if connection.local(response, unread, head_only).await? {
                         break;
                     }
@@ -517,6 +525,7 @@ impl Ingress {
             if !matches!(started, Ok(Ok(true))) {
                 // If a worker took the job at the deadline, do not hold it while sending the refusal.
                 drop(body);
+                self.config.metrics.record_refusal();
                 let message = match started {
                     Err(_) => "proxy queue wait expired",
                     Ok(Err(_)) => "proxy workers unavailable",
@@ -543,6 +552,7 @@ impl Ingress {
                 Ok(Vec::new())
             };
             if let Err(status) = uploaded {
+                self.config.metrics.record_refusal();
                 let _ = body.send(Err(status));
                 connection
                     .local(server::body_refusal(status), true, head_only)

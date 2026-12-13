@@ -471,6 +471,7 @@ fn handle(config: &ProxyConfig, admitted: Admitted, body: Vec<u8>, reply: Reply)
     let log_attempts = config.attempt_log.is_some() && !is_control;
     let save_receipt = config.receipts.is_some() && (!is_control || path == "/v1/compress");
     let mut accounting = ResponseAccounting {
+        dispatched: false,
         ledger: None,
         attempts: log_attempts.then(Arc::default),
         trace_key: (log_attempts || save_receipt).then(|| {
@@ -523,6 +524,9 @@ fn handle(config: &ProxyConfig, admitted: Admitted, body: Vec<u8>, reply: Reply)
             ),
         }
     };
+    if status >= 400 && !accounting.dispatched {
+        config.metrics.record_refusal();
+    }
     if let Some(receipt) = accounting.receipt.as_ref() {
         resp.add_header(
             Header::from_bytes("X-TokenFold-Receipt-Id", receipt.request_id.as_bytes())
@@ -2358,6 +2362,7 @@ fn handle_passthrough(
     }
     let direct = upstream.direct_http
         || (config.direct_default_request && config.routes.is_default(upstream));
+    accounting.dispatched = true;
     let dispatched = Instant::now();
     let upstream_result = forward_with_retries(
         config,
@@ -2368,6 +2373,12 @@ fn handle_passthrough(
         (&mut spec, accounting.attempts.as_deref()),
         direct,
     );
+    if upstream_result
+        .as_ref()
+        .is_ok_and(|response| response.status().as_u16() == 429)
+    {
+        config.metrics.record_upstream_429();
+    }
     // ureq exposes complete headers, not a socket-level first-byte timestamp.
     if upstream_result.is_ok()
         && let Some(ledger) = &mut accounting.ledger
@@ -2624,6 +2635,7 @@ struct ProxyLedgerAttempt {
 }
 
 struct ResponseAccounting {
+    dispatched: bool,
     ledger: Option<ProxyLedgerAttempt>,
     // Bounded by the retry limit plus the terminal attempt. Disk writes must not consume the
     // upstream retry budget or interrupt delivery of the response body.
@@ -3221,7 +3233,7 @@ fn max_restore_bytes_from_env() -> Option<usize> {
 
 /// Combine ledger marker counts with the instance-local outcomes, not a store inventory.
 fn handle_retrieve_stats(config: &ProxyConfig) -> (u16, Response<BodyReader>) {
-    let summary = stats::aggregate(&ledger_records(config));
+    let summary = stats::aggregate(&ledger_records(config).ok().flatten().unwrap_or_default());
     json_response(
         200,
         &json!({
@@ -3233,12 +3245,12 @@ fn handle_retrieve_stats(config: &ProxyConfig) -> (u16, Response<BodyReader>) {
 
 // ---- /stats ----
 
-fn ledger_records(config: &ProxyConfig) -> Vec<tokenfold_core::stats::LedgerRecord> {
+fn ledger_records(config: &ProxyConfig) -> Result<Option<Vec<LedgerRecord>>, TokenFoldError> {
     config
         .analytics
         .store()
-        .and_then(|store| store.read_all().ok())
-        .unwrap_or_default()
+        .map(|store| store.read_all())
+        .transpose()
 }
 
 fn query_param(query: &str, name: &str) -> Option<String> {
@@ -3256,11 +3268,10 @@ fn handle_stats_history(config: &ProxyConfig, url: &str) -> (u16, Response<BodyR
     let Ok(seconds) = stats::parse_duration_secs(since) else {
         return error_response(400, "expected a single since duration");
     };
-    let Some(store) = config.analytics.store() else {
-        return json_response(200, &json!([]));
-    };
-    let Ok(rows) = store.read_all() else {
-        return error_response(500, "could not read analytics ledger");
+    let rows = match ledger_records(config) {
+        Ok(Some(rows)) => rows,
+        Ok(None) => return json_response(200, &json!([])),
+        Err(_) => return error_response(500, "could not read analytics ledger"),
     };
     let recent = stats::filter_since(&rows, stats::now_unix(), seconds);
     json_response(200, &json!(stats::bucket(&recent)))
@@ -3271,18 +3282,24 @@ fn handle_stats(config: &ProxyConfig, url: &str, loopback: bool) -> (u16, Respon
     let scope = query_param(query, "scope");
     let window = query_param(query, "window");
 
-    let all = ledger_records(config);
+    let (all, ledger_status) = match ledger_records(config) {
+        Ok(Some(rows)) => (rows, "available"),
+        Ok(None) => (Vec::new(), "disabled"),
+        Err(_) => (Vec::new(), "unavailable"),
+    };
+    let filtered;
     let records = match &window {
         Some(w) => match tokenfold_core::stats::parse_duration_secs(w) {
             Ok(secs) => {
-                tokenfold_core::stats::filter_since(&all, tokenfold_core::stats::now_unix(), secs)
+                filtered = stats::filter_since(&all, stats::now_unix(), secs);
+                &filtered
             }
             Err(e) => return error_response(400, &e.to_string()),
         },
-        None => all,
+        None => &all,
     };
 
-    let mut summary = tokenfold_core::stats::aggregate(&records);
+    let mut summary = stats::aggregate(records);
     if scope.is_none() && window.is_none() {
         summary.retrieval = config
             .retrieval_activity
@@ -3298,6 +3315,11 @@ fn handle_stats(config: &ProxyConfig, url: &str, loopback: bool) -> (u16, Respon
     value["feature_digest"] = host_feature_digest(config).into();
     if loopback {
         value["quota"] = config.quota.summary(Instant::now());
+        value["process"] = config.metrics.process();
+        value["ledger_status"] = ledger_status.into();
+        value["lifetime"] = json!(stats::savings_totals(&all));
+        value["by_model"] = json!(stats::breakdown(records, stats::Breakdown::Model));
+        value["by_client"] = json!(stats::breakdown(records, stats::Breakdown::Client));
     }
     let (status, mut response) = json_response(200, &value);
     if loopback {

@@ -300,7 +300,13 @@ fn status_label(status: &Status) -> String {
 /// `stats`/`gain`/`session` entry points) overwrite those framing fields on the returned
 /// `StatsSummary` to suit each command's emphasis; the underlying counts never change.
 pub fn aggregate(records: &[LedgerRecord]) -> StatsSummary {
-    let requests = records.len();
+    let SavingsGroup {
+        requests,
+        raw_tokens,
+        compressed_tokens,
+        saved_tokens,
+        ..
+    } = savings_totals(records);
 
     let is_wrap = |r: &&LedgerRecord| r.surface == "wrap";
     let commands: usize = records.iter().filter(is_wrap).count();
@@ -312,9 +318,6 @@ pub fn aggregate(records: &[LedgerRecord]) -> StatsSummary {
     let raw_commands = commands - wrapped_commands;
     let bypass_count = records.iter().filter(|r| r.bypass_reason.is_some()).count();
 
-    let raw_tokens: usize = records.iter().map(|r| r.original_tokens).sum();
-    let compressed_tokens: usize = records.iter().map(|r| r.compressed_tokens).sum();
-    let saved_tokens = raw_tokens.saturating_sub(compressed_tokens);
     let savings_pct = if raw_tokens == 0 {
         0.0
     } else {
@@ -636,6 +639,7 @@ pub enum Breakdown {
 
 #[derive(Debug, Default, Serialize)]
 pub struct SavingsGroup {
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub label: String,
     pub requests: usize,
     pub raw_tokens: usize,
@@ -652,6 +656,15 @@ impl SavingsGroup {
             .saturating_add(record.compressed_tokens);
         self.saved_tokens = self.raw_tokens.saturating_sub(self.compressed_tokens);
     }
+}
+
+/// Aggregate token counts without materializing request rows, labels or percentiles.
+pub fn savings_totals(records: &[LedgerRecord]) -> SavingsGroup {
+    let mut totals = SavingsGroup::default();
+    for record in records {
+        totals.add(record);
+    }
+    totals
 }
 
 /// Revalidate persisted labels before rendering; ledger files may have other writers.

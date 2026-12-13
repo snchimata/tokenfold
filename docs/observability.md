@@ -117,3 +117,28 @@ These are recorded forwards, not success-only samples. Old or unmeasured rows
 are excluded per series, not counted as zero. With no samples, human output says
 `unavailable`; JSON has `samples: 0` and zero percentile placeholders.
 The existing `latency` summary in stats and gain uses the total series.
+
+## Local process and ledger counts
+
+On loopback TCP, `GET /stats?window=7d` adds these fields to the existing
+summary. The response is not cacheable. The optional window applies to the
+summary and breakdowns, not to process or lifetime counts.
+
+- `process.requests_processed` counts non-control jobs processed by workers.
+  `queue_rejected` counts full-queue refusals. Both use the same counters as
+  `/metrics`.
+- `process.refused_locally` counts local error decisions before upstream
+  dispatch, including parsing, admission, queue, upload and control-route
+  refusals. It does not prove the client received the reply.
+  `process.upstream_429` counts final upstream 429 responses, not intermediate
+  attempts that were retried. These counters overlap with worker or queue
+  counts; do not add them to estimate traffic. They restart with the process
+  and work without a ledger.
+- `lifetime` counts all retained ledger rows, including other writers sharing
+  that ledger. Retention and reset affect these totals. `by_model` and
+  `by_client` use the [gain labels](gain.md#compare-models-or-clients).
+  Check `ledger_status` first: when analytics is `disabled` or the file is
+  `unavailable`, zero totals and empty groups do not mean zero activity.
+
+The existing summary can include individual ledger rows. Keep it private;
+use [daily history](gain.md) for aggregate-only output.

@@ -2646,6 +2646,10 @@ fn private_attempt_log_keeps_retries_and_never_echoes_request_material() {
         [events[0].upstream_status, events[1].upstream_status],
         [Some(429), Some(200)]
     );
+    let stats: serde_json::Value =
+        serde_json::from_str(&body_text(client.get(proxy.url("/stats")).call().unwrap())).unwrap();
+    assert_eq!(stats["process"]["upstream_429"], 0);
+    assert_eq!(stats["process"]["requests_processed"], 1);
     drop(proxy);
     std::fs::remove_file(logfile).unwrap();
     std::fs::remove_file(root.join("attempts.jsonl.lock")).unwrap();
@@ -9278,6 +9282,65 @@ fn sample_ledger_record() -> tokenfold_core::stats::LedgerRecord {
 }
 
 #[test]
+fn stats_separate_admission_and_worker_refusals_from_terminal_rate_limits() {
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{}", upstream.server_addr()),
+        &["--workers", "1", "--no-env-proxy"],
+        &[("TOKENFOLD_ANALYTICS_ENABLED", "false")],
+    );
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    let stats = || {
+        let response = client.get(proxy.url("/stats")).call().unwrap();
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let text = body_text(response);
+        assert!(!text.contains("private"));
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()
+    };
+    let rejected = client
+        .get(proxy.url("/v1/models"))
+        .header("Host", "private.invalid")
+        .call()
+        .unwrap();
+    assert_eq!(rejected.status(), 421);
+    assert_eq!(stats()["process"]["refused_locally"], 1);
+    let rejected = client
+        .post(proxy.url("/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .header("X-TokenFold-Target-Tokens", "private-invalid")
+        .send(b"{}")
+        .unwrap();
+    assert_eq!(rejected.status(), 400);
+    let local = stats();
+    assert_eq!(local["process"]["refused_locally"], 2);
+    assert_eq!(local["process"]["upstream_429"], 0);
+    let provider = thread::spawn(move || {
+        let req = upstream
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(req.url(), "/v1/models");
+        req.respond(Response::from_string("private").with_status_code(StatusCode(429)))
+            .unwrap();
+    });
+    let limited = client.get(proxy.url("/v1/models")).call().unwrap();
+    assert_eq!(limited.status(), 429);
+    assert_eq!(body_text(limited), "private");
+    provider.join().unwrap();
+    let after = stats();
+    assert_eq!(after["ledger_status"], "disabled");
+    assert_eq!(after["process"]["refused_locally"], 2);
+    assert_eq!(after["process"]["upstream_429"], 1);
+    assert_eq!(after["process"]["requests_processed"], 2);
+    assert_eq!(after["lifetime"]["requests"], 0);
+}
+
+#[test]
 fn stats_history_is_private_windowed_and_aggregate_only() {
     use tokenfold_core::stats::{LedgerStore, format_unix_timestamp, now_unix};
     let ledger = unique_temp_path("history").with_extension("db");
@@ -9312,6 +9375,26 @@ fn stats_history_is_private_windowed_and_aggregate_only() {
         assert!(!text.contains("private"));
         serde_json::from_str::<serde_json::Value>(&text).unwrap()
     };
+    let stats: serde_json::Value = serde_json::from_str(&body_text(
+        client.get(proxy.url("/stats?window=1h")).call().unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(stats["requests"], 1);
+    assert_eq!(stats["ledger_status"], "available");
+    assert_eq!(
+        stats["lifetime"],
+        serde_json::json!({
+            "requests":3, "raw_tokens":3000, "compressed_tokens":1800, "saved_tokens":1200
+        })
+    );
+    for (key, label) in [("by_client", "cli"), ("by_model", "unknown")] {
+        assert_eq!(
+            stats[key],
+            serde_json::json!([{
+                "label":label, "requests":1, "raw_tokens":1000, "compressed_tokens":600, "saved_tokens":400
+            }])
+        );
+    }
     let daily = get("/stats-history", 200);
     assert_eq!(
         daily
