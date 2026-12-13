@@ -126,7 +126,9 @@ caching. It explicitly opts into provider-side caching and possible write
 charges. It appends `"cache_control":{"type":"ephemeral"}` without
 reserializing existing fields. Successful applications return
 `X-TokenFold-Auto-Cache-Control: ephemeral` and include
-`anthropic_auto_cache@1` in the attempt policy revision. The flag does
+`anthropic_auto_cache@1` in the attempt policy revision. With private receipts
+enabled, a cache-only edit records lossless content fidelity and zero token
+savings. This does not imply zero cache write charges. The flag does
 not override existing markers (including null), apply in observe mode,
 or activate on token-count requests.
 

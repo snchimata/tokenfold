@@ -7076,11 +7076,15 @@ fn ledger_distinguishes_policy_edits_from_unmodified_control_turns() {
     ] {
         let root = unique_temp_path("policy_ledger");
         std::fs::create_dir_all(&root).unwrap();
+        let receipts = root.join("receipts");
+        std::fs::create_dir(&receipts).unwrap();
+        let mut flags = flags.to_vec();
+        flags.extend(["--receipts-dir", receipts.to_str().unwrap()]);
         let ledger = root.join("ledger.db");
         let (addr, received) = spawn_echo_upstream();
         let proxy = ProxyProcess::start_with_env(
             &format!("http://{addr}"),
-            flags,
+            &flags,
             &[
                 ("TOKENFOLD_DATA_DIR", root.to_str().unwrap()),
                 ("TOKENFOLD_ANALYTICS_ENABLED", "true"),
@@ -7092,12 +7096,41 @@ fn ledger_distinguishes_policy_edits_from_unmodified_control_turns() {
             .header("X-TokenFold-Session-Id", "policy-only")
             .send(CACHE_CANDIDATE.as_bytes())
             .unwrap();
+        let headers = response.headers().clone();
         assert_eq!(body_text(response), r#"{"echo":true}"#);
         assert_eq!(
             *received.lock().unwrap() != CACHE_CANDIDATE.as_bytes(),
             changed
         );
-        assert_eq!(wait_for_events(&proxy, 1).len(), 1);
+        let events = wait_for_events(&proxy, 1);
+        assert_eq!(events.len(), 1);
+        let revision = events[0].policy_revision.as_deref().unwrap();
+        let cached = flags.contains(&"--auto-cache-control");
+        assert_eq!(revision.contains("anthropic_auto_cache@1"), cached);
+        assert_eq!(
+            revision.contains("output_steering:"),
+            flags.contains(&"--output-steering")
+        );
+        assert_eq!(
+            headers.contains_key("x-tokenfold-receipt-id"),
+            changed,
+            "{flags:?}"
+        );
+        if changed {
+            let id = headers["x-tokenfold-receipt-id"].to_str().unwrap();
+            let raw = wait_for_receipt(&receipts.join(format!("{id}.receipt.json")));
+            tokenfold_core::proxy_receipt::read_verified(raw.as_bytes()).unwrap();
+            let receipt: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                receipt["fidelity"],
+                if cached { "lossless" } else { "lossy" }
+            );
+            assert_eq!(receipt["saved_tokens"], 0);
+            assert_eq!(
+                receipt["feature_digest"],
+                headers["x-tokenfold-feature-digest"].to_str().unwrap()
+            );
+        }
         let row: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
         assert_eq!(

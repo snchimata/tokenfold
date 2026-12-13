@@ -3333,7 +3333,7 @@ fn handle_passthrough<'a>(
         if let Some(report) = applied_report.filter(|report| report.status == Status::Compressed) {
             Receipt::from_report(opaque_id(id), false, report)
                 .map(|receipt| receipt.with_diff(&body, &forward_body))
-        } else if expanded || (steered && observation.is_none()) {
+        } else if expanded || ((steered || auto_cache) && observation.is_none()) {
             Some(Receipt::observation(
                 opaque_id(id),
                 estimated_before,
@@ -3341,8 +3341,10 @@ fn handle_passthrough<'a>(
                 false,
                 if steered {
                     Fidelity::Lossy
-                } else {
+                } else if expanded {
                     Fidelity::Reversible
+                } else {
+                    Fidelity::Lossless
                 },
                 feature_digest.clone(),
             ))
