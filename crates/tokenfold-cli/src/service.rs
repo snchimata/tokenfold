@@ -207,11 +207,7 @@ mod linux {
                         return Ok(());
                     }
                     self.checked_directory(dir.parent().unwrap())?;
-                    match fs::create_dir(dir) {
-                        Ok(()) => (),
-                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-                        Err(error) => return Err(error.into()),
-                    }
+                    create_private_directory(dir)?;
                 }
                 self.checked_directory(dir)?;
             }
@@ -246,11 +242,7 @@ mod linux {
             let data = parent.join(name);
             for path in [&parent, &data] {
                 if create && optional_metadata(path)?.is_none() {
-                    match fs::DirBuilder::new().mode(0o700).create(path) {
-                        Ok(()) => (),
-                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-                        Err(error) => return Err(error.into()),
-                    }
+                    create_private_directory(path)?;
                 }
                 self.checked_directory(path)?;
             }
@@ -347,6 +339,13 @@ mod linux {
             && metadata.nlink() == 1
             && metadata.mode() & 0o022 == 0
             && metadata.len() <= MAX_UNIT as u64
+    }
+
+    fn create_private_directory(path: &Path) -> io::Result<()> {
+        match fs::DirBuilder::new().mode(0o700).create(path) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            result => result,
+        }
     }
 
     fn optional_metadata(path: &Path) -> Result<Option<fs::Metadata>, TokenFoldError> {
@@ -640,7 +639,11 @@ mod linux {
                 ));
             }
             if let Some(profile) = profile {
-                self.paths.profile_data(data_base, profile, true)?;
+                let data = self.paths.profile_data(data_base, profile, true)?;
+                // Don't let the service manager's umask determine registry permissions.
+                let registry = data.join("run");
+                create_private_directory(&registry)?;
+                self.paths.checked_directory(&registry)?;
             }
             self.paths.directories(true)?;
             let mut created_unit = false;
@@ -708,7 +711,7 @@ mod tests {
     use super::{Action, Path, PathBuf, Profile, TokenFoldError};
     use std::cell::{Cell, RefCell};
     use std::fs;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 
     struct Scratch(PathBuf);
 
@@ -718,7 +721,7 @@ mod tests {
                 "tokenfold-service-{}",
                 tokenfold_core::stats::generate_request_id()
             ));
-            fs::create_dir(&path).unwrap();
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
             Self(path)
         }
     }
@@ -900,15 +903,18 @@ mod tests {
     fn profile_ensure_owns_private_data_and_exposes_only_the_active_manager_pid() {
         let root = Scratch::new();
         let base = root.0.join("data");
-        fs::create_dir(&base).unwrap();
-        let paths =
-            Paths::new(root.0.join("config"), fs::metadata(&root.0).unwrap().uid()).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+        let config_home = root.0.join("config");
+        let paths = Paths::new(config_home.clone(), fs::metadata(&root.0).unwrap().uid()).unwrap();
         let unit = paths.unit.clone();
+        let data = base.join("services/claude");
+        let registry = data.join("run");
         let proxy = root.0.join("proxy");
         let config = root.0.join("trusted config.toml");
         fs::write(&proxy, "test binary").unwrap();
         fs::set_permissions(&proxy, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(&config, "[proxy]\n").unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
 
         let active = Cell::new(false);
         let drops = Cell::new("");
@@ -932,7 +938,19 @@ mod tests {
                 active.set(false);
                 Ok(String::new())
             }
-            "daemon-reload" => Ok(String::new()),
+            "daemon-reload" => {
+                assert_eq!(
+                    fs::metadata(&registry)
+                        .expect(
+                            "ensure must create the private registry before activating the unit"
+                        )
+                        .mode()
+                        & 0o777,
+                    0o700
+                );
+                assert_eq!(fs::metadata(&config_home).unwrap().mode() & 0o022, 0);
+                Ok(String::new())
+            }
             _ => panic!("unexpected systemd operation"),
         };
         let mut service = Service { paths, run };
@@ -947,7 +965,6 @@ mod tests {
             assert_eq!(state.state, "active");
         }
         assert_eq!(starts.get(), 1);
-        let data = base.join("services/claude");
         assert_eq!(fs::metadata(&data).unwrap().mode() & 0o777, 0o700);
         let body = fs::read_to_string(&unit).unwrap();
         assert!(body.contains(
@@ -988,8 +1005,6 @@ mod tests {
         assert_eq!(overridden.args.upstream_timeout_secs, 420);
         assert!(!overridden.args.uses_default_upstream_transport());
         assert!(!base.join("run").exists());
-        let registry = data.join("run");
-        fs::create_dir(&registry).unwrap();
         let verified = service
             .active_profile_in(Profile::Claude, &base)
             .unwrap()
@@ -1020,6 +1035,64 @@ mod tests {
             registry.is_dir(),
             "uninstall must leave the profile's state alone"
         );
+    }
+
+    #[test]
+    fn profile_ensure_leaves_unsafe_registry_untouched() {
+        for link in [false, true] {
+            let root = Scratch::new();
+            let base = root.0.join("data");
+            let data = base.join("services/claude");
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&data)
+                .unwrap();
+            let registry = data.join("run");
+            let target = if link {
+                root.0.join("foreign")
+            } else {
+                registry.clone()
+            };
+            fs::DirBuilder::new().mode(0o700).create(&target).unwrap();
+            if link {
+                symlink(&target, &registry).unwrap();
+            } else {
+                fs::set_permissions(&target, fs::Permissions::from_mode(0o775)).unwrap();
+            }
+            let sentinel = target.join("sentinel");
+            fs::write(&sentinel, "leave me alone").unwrap();
+            let before = fs::symlink_metadata(&registry).unwrap();
+            let config_home = root.0.join("config");
+            let paths =
+                Paths::new(config_home.clone(), fs::metadata(&root.0).unwrap().uid()).unwrap();
+            let proxy = root.0.join("proxy");
+            let config = root.0.join("proxy.toml");
+            fs::write(&proxy, "test binary").unwrap();
+            fs::set_permissions(&proxy, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(&config, "[proxy]\n").unwrap();
+            fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+            let mut service = Service {
+                paths,
+                run: |args: &[&str]| {
+                    assert_eq!(args[0], "show", "unsafe registry reached manager mutation");
+                    Ok(fake_show(None, false, ""))
+                },
+            };
+            let ensure = Action::Ensure {
+                proxy: proxy.clone(),
+                profile: Some(Profile::Claude),
+            };
+            assert!(
+                service
+                    .handle_in(&ensure, Some(&proxy), Some(&config), &base)
+                    .is_err()
+            );
+            let after = fs::symlink_metadata(&registry).unwrap();
+            assert_eq!((after.ino(), after.mode()), (before.ino(), before.mode()));
+            assert_eq!(fs::read_to_string(sentinel).unwrap(), "leave me alone");
+            assert!(!config_home.exists());
+        }
     }
 
     fn fake_show(path: Option<&Path>, active: bool, dropins: &str) -> String {

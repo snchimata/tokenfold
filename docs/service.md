@@ -65,6 +65,12 @@ profile requires uninstalling the existing unit first. If you installed an
 earlier pre-release Claude profile, uninstall it before running the new
 `ensure` command. This keeps its existing profile data.
 
+If an earlier build left the profile's `services/claude/run` directory
+group-writable, stop the service before moving that directory aside to an
+unused sibling path. Do this only for the known, user-owned profile registry,
+not a symlink or an unfamiliar path. Leave all other profile data in place.
+The next `service ensure --profile claude` creates a private registry.
+
 The upstream exchange defaults to 660 seconds, as in a launcher-owned Claude
 proxy. An explicit timeout in trusted configuration or the service environment
 still applies; a nondefault timeout prevents warm reuse.
