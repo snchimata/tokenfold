@@ -388,7 +388,7 @@ mod tests {
         assert!(!table.enabled);
         assert_eq!(
             snapshot.feature_digest,
-            "142cc8209d705628ebba88458e1159be0e8b8e1b2d6c5464c727968a779a6dbc"
+            "9c8a4fa6fbeb643b8fafdaba7e5d2fef8ca55130721fba2abf0b9b15456cf494"
         );
     }
 

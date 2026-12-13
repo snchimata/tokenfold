@@ -1,4 +1,4 @@
-//! `log_field_fold` transform (canonical id `"log_field_fold"`, v1.1.0).
+//! `log_field_fold` transform (canonical id `"log_field_fold"`, v1.2.0).
 //!
 //! Content-aware, **losslessly reversible** structural compression for line-oriented text
 //! (`InputFormat::PlainText` / `CommandOutput`). It is the log-line analogue of
@@ -28,7 +28,7 @@
 pub const TRANSFORM_ID: &str = "log_field_fold";
 
 /// Semantic version of this transform's output behavior.
-pub const TRANSFORM_VERSION: &str = "1.1.0";
+pub const TRANSFORM_VERSION: &str = "1.2.0";
 
 /// First line of the folded blob. Collision-unlikely in real logs; any actual collision is caught
 /// by the pipeline's round-trip safety gate, so it never corrupts data.
@@ -103,16 +103,23 @@ pub(crate) fn fold_log_checked(
 
     let mut templates: Vec<String> = Vec::new();
     let mut ids: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut singletons = Vec::new();
     let mut rows: Vec<(usize, Vec<&str>)> = Vec::new();
     for seg in segments {
         if expired() {
             return None;
         }
         let (template, caps) = templatize(seg, &mut expired)?;
-        let id = *ids.entry(template.clone()).or_insert_with(|| {
+        let id = if let Some(&id) = ids.get(&template) {
+            singletons[id] = None;
+            id
+        } else {
+            let id = templates.len();
+            ids.insert(template.clone(), id);
             templates.push(template);
-            templates.len() - 1
-        });
+            singletons.push(Some((rows.len(), seg)));
+            id
+        };
         rows.push((id, caps));
     }
 
@@ -120,6 +127,18 @@ pub(crate) fn fold_log_checked(
     // its own template there is nothing to save; let the pipeline keep the original.
     if templates.len() >= rows.len() {
         return Some(input.to_string());
+    }
+
+    // Splitting a one-off diagnostic hides its identifiers without sharing any skeleton.
+    for (row, segment) in singletons.into_iter().flatten() {
+        if expired() {
+            return None;
+        }
+        let (id, caps) = &mut rows[row];
+        if !caps.is_empty() {
+            templates[*id] = segment.to_owned();
+            caps.clear();
+        }
     }
 
     let mut out = String::with_capacity(input.len() / 2);
@@ -484,6 +503,15 @@ mod tests {
             input.len()
         );
         assert_lossless(&input);
+    }
+
+    #[test]
+    fn one_off_diagnostic_keeps_identifiers_visible_in_a_shared_run() {
+        let input = "worker=01 ready\nERROR E0425 trace=req-0091\nworker=02 ready\n";
+        let folded = fold_log(input);
+        assert!(folded.starts_with(HEADER));
+        assert!(folded.contains("ERROR E0425 trace=req-0091"));
+        assert_eq!(unfold_log(&folded), input);
     }
 
     #[test]

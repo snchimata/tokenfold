@@ -3,6 +3,9 @@
 
 ## [Unreleased]
 
+- Preserve identifiers in one-off log lines when folding repeated templates.
+  Existing folded logs still decode with the same wire format.
+
 - Streamline GitHub Releases: ship one paired CLI/proxy archive per platform,
   the Linux AppImages and their update files, one SBOM bundle, and one
   `SHA256SUMS`. Native npm builds stay in the verified workflow handoff.

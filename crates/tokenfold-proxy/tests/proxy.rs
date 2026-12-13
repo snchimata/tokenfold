@@ -6454,7 +6454,7 @@ fn enabling_observations_shrinks_only_the_tool_result() {
     let expected = host_feature_digest(&proxy);
     assert_eq!(
         expected,
-        "9fa9370df4d6da8b93600e09eb677d7df49d914076e0428c95222bd66237f39a"
+        "62e49d26db59c5ec2a9c0875557d4d8ebe0f336573a28bfca0de0d6dda3e2557"
     );
     assert_eq!(
         response.headers()["x-tokenfold-feature-digest"]
@@ -10383,7 +10383,10 @@ fn retrieval_query_preserves_exact_bytes_and_security_statuses() {
 }
 
 #[test]
-#[ignore = "manual transport gate: this Windows loopback environment loses half-close responses"]
+#[cfg_attr(
+    windows,
+    ignore = "manual transport gate: Windows loopback loses half-close responses"
+)]
 fn retrieval_refusal_delivers_the_full_body_after_client_half_close() {
     let store_dir = unique_temp_path("retrieve_half_close");
     let proxy = ProxyProcess::start_with_env(

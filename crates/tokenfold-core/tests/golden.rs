@@ -109,6 +109,8 @@ fn golden_preset_defaults_have_verified_lossless_fixtures() {
         input: String,
         expected: String,
         sha256: String,
+        #[serde(default)]
+        critical_tokens: Vec<String>,
     }
 
     let manifest = fixture("tests/golden/MANIFEST.toml");
@@ -148,6 +150,28 @@ fn golden_preset_defaults_have_verified_lossless_fixtures() {
                 "{id}: {} did not exercise savings",
                 case.input
             );
+            // A successful decode alone does not prove the model saw the critical literals.
+            assert!(
+                !case.critical_tokens.is_empty(),
+                "{id}: no critical tokens for {}",
+                case.input
+            );
+            let source = std::str::from_utf8(&input).unwrap();
+            let visible = std::str::from_utf8(&encoded).unwrap();
+            for (i, token) in case.critical_tokens.iter().enumerate() {
+                assert!(
+                    !token.trim().is_empty()
+                        && !case.critical_tokens[..i].contains(token)
+                        && source.contains(token),
+                    "{id}: invalid critical token {token:?} for {}",
+                    case.input
+                );
+                assert!(
+                    visible.contains(token),
+                    "{id}: lost critical token {token:?} from {}",
+                    case.input
+                );
+            }
             assert_eq!(encoded, expected, "{id}: {}", case.input);
             assert_eq!(
                 format!("{:x}", Sha256::digest(&encoded)),
