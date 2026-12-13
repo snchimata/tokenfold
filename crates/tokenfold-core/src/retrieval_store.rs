@@ -561,15 +561,14 @@ impl RetrievalStore {
                 if expired() || !commit() {
                     return Ok(None);
                 }
-                let mut published = Vec::new();
-                let writes = prepared.iter().try_for_each(|(bytes, meta, marker)| {
-                    let previous = store_filesystem_entry(root, bytes, meta, marker)?;
-                    published.push((marker, previous));
-                    Ok::<_, TokenFoldError>(())
-                });
+                let mut published = vec![None; prepared.len()];
+                let writes = write_filesystem_batch(root, &prepared, &mut published);
                 if writes.is_err() || !finalize.is_none_or(|finalize| !expired() && finalize()) {
-                    // Unwind in reverse: the same content key can occur twice in a batch.
-                    for (marker, (previous, had_data)) in published.into_iter().rev() {
+                    // Unwind every successful write, including workers beyond a failed chunk.
+                    for ((_, _, marker), state) in prepared.iter().zip(published).rev() {
+                        let Some((previous, had_data)) = state else {
+                            continue;
+                        };
                         let dir = root.join(&marker.namespace);
                         let path = dir.join(format!("{}.meta.json", marker.hash));
                         if !had_data {
@@ -1445,12 +1444,59 @@ fn merge_metadata(meta: &mut EntryMeta, existing: &EntryMeta) {
     meta.strategies = strategies;
 }
 
+type PreviousEntry = (Option<Vec<u8>>, bool);
+
+fn write_filesystem_batch(
+    root: &Path,
+    prepared: &[(Vec<u8>, EntryMeta, RetrievalMarker)],
+    published: &mut [Option<PreviousEntry>],
+) -> Result<(), TokenFoldError> {
+    let write = |entries: &[(Vec<u8>, EntryMeta, RetrievalMarker)],
+                 states: &mut [Option<PreviousEntry>]| {
+        for ((bytes, meta, marker), state) in entries.iter().zip(states) {
+            *state = Some(store_filesystem_entry(root, bytes, meta, marker)?);
+        }
+        Ok::<_, TokenFoldError>(())
+    };
+    // Overlap durable syncs under the same store lock. Aliased keys must merge in input order.
+    let mut seen = std::collections::HashSet::new();
+    if prepared.len() < 64
+        || !prepared.iter().all(|(_, _, marker)| {
+            marker.namespace == prepared[0].2.namespace && seen.insert(&marker.hash)
+        })
+    {
+        return write(prepared, published);
+    }
+    let size = prepared.len().div_ceil(8);
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        let mut result = Ok(());
+        for (entries, states) in prepared.chunks(size).zip(published.chunks_mut(size)) {
+            match std::thread::Builder::new().spawn_scoped(scope, move || write(entries, states)) {
+                Ok(worker) => workers.push(worker),
+                Err(error) => {
+                    result = Err(error.into());
+                    break;
+                }
+            }
+        }
+        for worker in workers {
+            result = result.and(worker.join().unwrap_or_else(|_| {
+                Err(TokenFoldError::InternalError(
+                    "retrieval writer panicked".into(),
+                ))
+            }));
+        }
+        result
+    })
+}
+
 fn store_filesystem_entry(
     root: &Path,
     bytes: &[u8],
     meta: &EntryMeta,
     marker: &RetrievalMarker,
-) -> Result<(Option<Vec<u8>>, bool), TokenFoldError> {
+) -> Result<PreviousEntry, TokenFoldError> {
     let dir = root.join(&marker.namespace);
     std::fs::create_dir_all(&dir)?;
     if !meta.strategies.is_empty() && !has_exact_namespace_entry(root, &marker.namespace) {
@@ -2526,6 +2572,33 @@ mod tests {
                 RetrievalOutcome::Found(bytes.to_vec())
             );
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn declined_finalizer_rolls_back_every_parallel_write() {
+        let root = temp_root("declined_parallel");
+        let store = RetrievalStore::filesystem(&root);
+        let rows: Vec<_> = (0..128).map(|i| format!("row {i}")).collect();
+        let batch: Vec<_> = rows
+            .iter()
+            .map(|row| (row.as_bytes(), "default", None))
+            .collect();
+        let dir = root.join("default");
+        let result = store
+            .store_batch_with_finalizer_until(
+                &batch,
+                None,
+                |_| None,
+                || false,
+                || {
+                    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2 * rows.len());
+                    false
+                },
+            )
+            .unwrap();
+        assert!(result.is_none());
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
         std::fs::remove_dir_all(root).unwrap();
     }
 
