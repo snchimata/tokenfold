@@ -21,6 +21,32 @@ when comparing with the CLI. A disabled ledger or an empty window returns
 an empty array, not a series of zeroes. This endpoint does not contact an
 upstream provider.
 
+## Compare models or clients
+
+```sh
+tokenfold gain --today --by-client
+tokenfold gain --days 7 --by-model --json
+tokenfold gain --days 30 --by-client --json
+```
+
+`--today` starts at midnight UTC and ends now. Unlike `--days 1`, it excludes
+yesterday. The normal JSON summary expresses this window as elapsed seconds.
+Choose one of `--today`, `--days` or `--since`.
+
+Choose one grouping for a text report or JSON array, sorted by label. Each group
+shows requests, original and compressed tokens, and net tokens saved (at least
+zero), not projected savings. Groups omit individual requests. They are local
+reports, not mergeable snapshots, and cannot be combined with scope labels,
+CSV, HTML, Markdown, a series, merge or reset.
+
+- **Model:** public model labels, coarse Claude/Gemini families or opaque model
+  IDs. Missing or unrecognized labels appear as `unknown`.
+- **Client:** launcher-owned proxies record `claude` or `codex` and the explicit
+  Claude service records `claude`. These identify the proxy's launch mode, not
+  the authenticated caller. Ordinary shared proxies and older unlabelled rows
+  use the recording surface (`proxy`, `sdk`, `mcp`, `cli` or `wrap`). Client
+  headers and upstream addresses do not determine the label.
+
 ## Roll up savings across local ledgers
 
 On each participating installation, export its local ledger summary as UTF-8 JSON. Use the

@@ -197,6 +197,8 @@ pub struct LedgerRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub estimator_is_exact: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_usage: Option<ProviderUsage>,
@@ -587,6 +589,108 @@ pub fn filter_since(records: &[LedgerRecord], now: u64, window_secs: u64) -> Vec
         .collect()
 }
 
+/// UTC midnight through the supplied instant, excluding future-dated ledger rows.
+pub fn filter_today(records: &[LedgerRecord], now: u64) -> Vec<LedgerRecord> {
+    let today = (now - now % 86_400)..=now;
+    records
+        .iter()
+        .filter(|row| {
+            parse_timestamp_to_unix(&row.timestamp).is_some_and(|time| today.contains(&time))
+        })
+        .cloned()
+        .collect()
+}
+
+const PUBLIC_MODELS: &[&str] = &[
+    "gpt-4o",
+    "gpt-4o-mini",
+    "gpt-4.1",
+    "gpt-4.1-mini",
+    "gpt-4.1-nano",
+];
+
+/// Only public model aliases, coarse families or opaque IDs enter proxy analytics.
+pub fn ledger_model(model: &str) -> Option<String> {
+    if model.len() > 128
+        || !model
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        || crate::transforms::redaction::contains_secret(model.as_bytes())
+    {
+        return None;
+    }
+    Some(match model {
+        _ if PUBLIC_MODELS.contains(&model) => model.into(),
+        _ if model.starts_with("claude-") => "claude".into(),
+        _ if model.starts_with("gemini-") => "gemini".into(),
+        _ => format!("model-{}", crate::measurement::opaque_id(model)),
+    })
+}
+
+#[derive(Clone, Copy)]
+pub enum Breakdown {
+    Model,
+    Client,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct SavingsGroup {
+    pub label: String,
+    pub requests: usize,
+    pub raw_tokens: usize,
+    pub compressed_tokens: usize,
+    pub saved_tokens: usize,
+}
+
+impl SavingsGroup {
+    fn add(&mut self, record: &LedgerRecord) {
+        self.requests += 1;
+        self.raw_tokens = self.raw_tokens.saturating_add(record.original_tokens);
+        self.compressed_tokens = self
+            .compressed_tokens
+            .saturating_add(record.compressed_tokens);
+        self.saved_tokens = self.raw_tokens.saturating_sub(self.compressed_tokens);
+    }
+}
+
+/// Revalidate persisted labels before rendering; ledger files may have other writers.
+pub fn breakdown(records: &[LedgerRecord], dimension: Breakdown) -> Vec<SavingsGroup> {
+    let mut groups = BTreeMap::new();
+    for record in records {
+        let label = match dimension {
+            Breakdown::Model => match record.model.as_deref() {
+                Some(name @ ("claude" | "gemini")) => name,
+                Some(name) if PUBLIC_MODELS.contains(&name) => name,
+                Some(name)
+                    if name.strip_prefix("model-").is_some_and(|id| {
+                        id.len() == 16
+                            && id
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    }) =>
+                {
+                    name
+                }
+                _ => "unknown",
+            },
+            Breakdown::Client => match (record.surface.as_str(), record.client.as_deref()) {
+                ("proxy", Some(client @ ("claude" | "codex"))) => client,
+                (surface @ ("cli" | "wrap" | "proxy" | "sdk" | "mcp"), _) => surface,
+                _ => "unknown",
+            },
+        };
+        groups
+            .entry(label)
+            .or_insert_with(|| SavingsGroup {
+                label: label.into(),
+                ..SavingsGroup::default()
+            })
+            .add(record);
+    }
+    groups.into_values().collect()
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct DailySavings {
     pub date: String,
@@ -605,18 +709,21 @@ pub fn bucket(records: &[LedgerRecord]) -> Vec<DailySavings> {
         };
         let day = days
             .entry(seconds / 86_400)
-            .or_insert_with(|| DailySavings {
-                date: format_unix_timestamp(seconds)[..10].to_owned(),
-                ..DailySavings::default()
+            .or_insert_with(|| SavingsGroup {
+                label: format_unix_timestamp(seconds)[..10].to_owned(),
+                ..SavingsGroup::default()
             });
-        day.requests += 1;
-        day.raw_tokens = day.raw_tokens.saturating_add(record.original_tokens);
-        day.compressed_tokens = day
-            .compressed_tokens
-            .saturating_add(record.compressed_tokens);
-        day.saved_tokens = day.raw_tokens.saturating_sub(day.compressed_tokens);
+        day.add(record);
     }
-    days.into_values().collect()
+    days.into_values()
+        .map(|day| DailySavings {
+            date: day.label,
+            requests: day.requests,
+            raw_tokens: day.raw_tokens,
+            compressed_tokens: day.compressed_tokens,
+            saved_tokens: day.saved_tokens,
+        })
+        .collect()
 }
 
 /// Renders `summary` as two CSV sections separated by a blank line: a one-row summary table,
@@ -2400,6 +2507,44 @@ mod tests {
         assert_eq!(outcome.kept, 1);
 
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn today_includes_midnight_and_now_but_not_future_records() {
+        let rows = [86_399, 86_400, 86_402, 86_403]
+            .map(|ts| sample_record("id", &format_unix_timestamp(ts)));
+        assert_eq!(filter_today(&rows, 86_400), rows[1..2]);
+        assert_eq!(filter_today(&rows, 86_402), rows[1..3]);
+    }
+
+    #[test]
+    fn breakdown_accepts_only_persistable_labels_and_counts_net_savings() {
+        let mut row = sample_record("private", "2026-01-01T00:00:00Z");
+        row.surface = "proxy".into();
+        row.client = Some("codex".into());
+        row.model = ledger_model("tenant-model");
+        let mut expansion = row.clone();
+        expansion.compressed_tokens = 110;
+        expansion.projected_saved_tokens = Some(9000);
+        let mut forged = row.clone();
+        forged.client = Some("private-client".into());
+        forged.model = Some("model-0123456789abcde\n".into());
+        let rows = [row, expansion, forged];
+        let models = breakdown(&rows, Breakdown::Model);
+        assert_eq!(
+            models[0].label,
+            format!("model-{}", crate::measurement::opaque_id("tenant-model"))
+        );
+        assert_eq!(models[0].saved_tokens, 30);
+        assert_eq!(models[1].label, "unknown");
+        let clients = breakdown(&rows, Breakdown::Client);
+        assert_eq!(clients[0].label, "codex");
+        assert_eq!(clients[0].requests, 2);
+        assert_eq!(clients[1].label, "proxy");
+        assert_eq!(ledger_model("claude-example").as_deref(), Some("claude"));
+        assert_eq!(ledger_model("gemini-example").as_deref(), Some("gemini"));
+        assert_eq!(ledger_model("gpt-4o").as_deref(), Some("gpt-4o"));
+        assert_eq!(ledger_model("sk-TESTONLY0123456789abcdefghijkl"), None);
     }
 
     #[test]

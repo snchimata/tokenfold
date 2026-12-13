@@ -119,6 +119,7 @@ fn recover_compression<T>(_config: &ProxyConfig, work: impl FnOnce() -> T) -> Op
 pub struct ProxyConfig {
     pub started_at: Instant,
     pub service_profile: Option<&'static str>,
+    pub ledger_client: Option<&'static str>,
     pub identity: ProxyIdentity,
     pub attempt_log: Option<Arc<AttemptLog>>,
     pub receipts: Option<ReceiptStore>,
@@ -2285,6 +2286,7 @@ fn handle_passthrough(
             record.savings_pct = 0.0;
         }
         record.surface = "proxy".into();
+        record.client = config.ledger_client.map(str::to_owned);
         if vertex_model.is_some() {
             record.route = Some(
                 if path.ends_with(":streamGenerateContent") {
@@ -2307,7 +2309,7 @@ fn handle_passthrough(
             record.model = Some("gemini".into());
         } else {
             record.route = Some(provider_route(route).into());
-            record.model = metadata.model.as_deref().and_then(ledger_model);
+            record.model = metadata.model.as_deref().and_then(stats::ledger_model);
         }
         record.transform_ms = spec.local_transform_micros.map(|us| us as f64 / 1000.0);
         ProxyLedgerAttempt {
@@ -2613,23 +2615,6 @@ fn log_event(event: &MeasurementEvent, attempts: Option<&Mutex<Vec<MeasurementEv
 
 fn metadata_is_safe(value: &str) -> bool {
     value.len() <= 128 && !contains_secret(value.as_bytes())
-}
-
-fn ledger_model(model: &str) -> Option<String> {
-    if !metadata_is_safe(model)
-        || !model
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-    {
-        return None;
-    }
-    Some(match model {
-        "gpt-4o" | "gpt-4o-mini" | "gpt-4.1" | "gpt-4.1-mini" | "gpt-4.1-nano" => model.into(),
-        _ if model.starts_with("claude-") => "claude".into(),
-        _ if model.starts_with("gemini-") => "gemini".into(),
-        _ => format!("model-{}", opaque_id(model)),
-    })
 }
 
 struct ProxyLedgerAttempt {
@@ -3659,6 +3644,7 @@ mod response_tests {
             let config = ProxyConfig {
                 started_at: Instant::now(),
                 service_profile: None,
+                ledger_client: None,
                 attempt_log: None,
                 receipts: None,
                 context_limits: crate::context_limit::Limits::default(),

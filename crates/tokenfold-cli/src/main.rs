@@ -335,6 +335,15 @@ enum Command {
     },
     /// Realized token savings from the local ledger or an offline snapshot rollup.
     Gain {
+        /// Limit the report to today, starting at midnight UTC.
+        #[arg(long, conflicts_with_all = ["days", "since", "reset", "merge"])]
+        today: bool,
+        /// Show aggregate savings by recorded model label only.
+        #[arg(long, conflicts_with_all = ["by_client", "scope", "series", "merge", "csv", "html", "markdown", "reset"])]
+        by_model: bool,
+        /// Show aggregate savings by client or ledger surface only.
+        #[arg(long, conflicts_with_all = ["scope", "series", "merge", "csv", "html", "markdown", "reset"])]
+        by_client: bool,
         #[arg(long)]
         scope: Option<String>,
         /// A duration shorthand like "30d", "24h", "90m"; defaults to "30d".
@@ -689,6 +698,9 @@ fn main() {
         ),
         Command::Perf { since } => cmd_perf(&global, &since),
         Command::Gain {
+            today,
+            by_model,
+            by_client,
             days,
             series,
             scope,
@@ -700,13 +712,22 @@ fn main() {
             reset,
             yes: _,
         } => {
+            use tokenfold_core::stats::Breakdown;
             let since = since.or_else(|| days.map(|n| format!("{n}d")));
+            let window = (!today).then_some(since.as_deref().unwrap_or("30d"));
             if reset {
                 cmd_gain_reset(&global)
             } else if series.is_some() {
-                cmd_daily_gain(&global, since.as_deref().unwrap_or("30d"))
+                cmd_daily_gain(&global, window)
+            } else if by_model || by_client {
+                let dimension = if by_model {
+                    Breakdown::Model
+                } else {
+                    Breakdown::Client
+                };
+                cmd_gain_groups(&global, window, dimension)
             } else {
-                cmd_gain(&global, scope, since, csv, html, markdown, &merge)
+                cmd_gain(&global, scope, window, csv, html, markdown, &merge)
             }
         }
         Command::Session { recent } => cmd_session(&global, recent),
@@ -2754,24 +2775,58 @@ fn cmd_stats(
     Ok(0)
 }
 
+// None selects the current UTC day. Capture the clock once for filtering and the window label.
 fn recent_ledger(
     global: &GlobalFlags,
-    since: &str,
-) -> Result<Vec<tokenfold_core::stats::LedgerRecord>, TokenFoldError> {
-    use tokenfold_core::stats::{LedgerStore, filter_since, now_unix, parse_duration_secs};
+    since: Option<&str>,
+) -> Result<(Vec<tokenfold_core::stats::LedgerRecord>, String), TokenFoldError> {
+    use tokenfold_core::stats::{
+        LedgerStore, filter_since, filter_today, now_unix, parse_duration_secs,
+    };
 
     let overrides = overrides_for(global, None, None, None, false, None);
     let resolved = config::resolve(&overrides, global.config.as_deref())?;
-    let window_secs = parse_duration_secs(since)?;
-    if !resolved.effective.analytics_enabled {
-        return Ok(Vec::new());
+    let seconds = since.map(parse_duration_secs).transpose()?;
+    let all = if resolved.effective.analytics_enabled {
+        LedgerStore::new(resolved.effective.analytics_ledger_path).read_all()?
+    } else {
+        Vec::new()
+    };
+    let now = now_unix();
+    Ok(match since.zip(seconds) {
+        Some((label, secs)) => (filter_since(&all, now, secs), label.to_owned()),
+        None => (filter_today(&all, now), format!("{}s", now % 86_400)),
+    })
+}
+
+fn cmd_gain_groups(
+    global: &GlobalFlags,
+    since: Option<&str>,
+    dimension: tokenfold_core::stats::Breakdown,
+) -> Result<i32, TokenFoldError> {
+    let (records, _) = recent_ledger(global, since)?;
+    let groups = tokenfold_core::stats::breakdown(&records, dimension);
+    if global.json {
+        println!("{}", json_pretty(&groups)?);
+    } else if groups.is_empty() {
+        println!("No requests in this window.");
+    } else {
+        for group in groups {
+            println!(
+                "{}: requests: {}  tokens: {} -> {} (saved {})",
+                group.label,
+                group.requests,
+                group.raw_tokens,
+                group.compressed_tokens,
+                group.saved_tokens
+            );
+        }
     }
-    let store = LedgerStore::new(resolved.effective.analytics_ledger_path);
-    Ok(filter_since(&store.read_all()?, now_unix(), window_secs))
+    Ok(0)
 }
 
 fn cmd_perf(global: &GlobalFlags, since: &str) -> Result<i32, TokenFoldError> {
-    let perf = tokenfold_core::stats::performance(&recent_ledger(global, since)?);
+    let perf = tokenfold_core::stats::performance(&recent_ledger(global, Some(since))?.0);
     if global.json {
         println!("{}", json_pretty(&perf)?);
     } else {
@@ -2793,13 +2848,13 @@ fn cmd_perf(global: &GlobalFlags, since: &str) -> Result<i32, TokenFoldError> {
     Ok(0)
 }
 
-fn cmd_daily_gain(global: &GlobalFlags, since: &str) -> Result<i32, TokenFoldError> {
+fn cmd_daily_gain(global: &GlobalFlags, since: Option<&str>) -> Result<i32, TokenFoldError> {
     if global.json {
         return Err(TokenFoldError::InvalidInput(
             "--json cannot be combined with --series".into(),
         ));
     }
-    let days = tokenfold_core::stats::bucket(&recent_ledger(global, since)?);
+    let days = tokenfold_core::stats::bucket(&recent_ledger(global, since)?.0);
     println!("date,requests,raw_tokens,compressed_tokens,saved_tokens");
     for day in days {
         println!(
@@ -2815,7 +2870,7 @@ fn cmd_daily_gain(global: &GlobalFlags, since: &str) -> Result<i32, TokenFoldErr
 fn cmd_gain(
     global: &GlobalFlags,
     scope: Option<String>,
-    since: Option<String>,
+    since: Option<&str>,
     csv: bool,
     html: bool,
     markdown: bool,
@@ -2837,14 +2892,13 @@ fn cmd_gain(
         let summary = tokenfold_core::stats::merge_gain_snapshots(
             merge,
             scope.as_deref().unwrap_or("project"),
-            since.as_deref().unwrap_or("30d"),
+            since.unwrap_or("30d"),
             tokenfold_core::stats::now_unix(),
         )?;
         print(&summary)?;
         return Ok(0);
     }
-    let since_arg = since.unwrap_or_else(|| "30d".to_string());
-    let records = recent_ledger(global, &since_arg)?;
+    let (records, since_arg) = recent_ledger(global, since)?;
     let mut summary = tokenfold_core::stats::aggregate(&records);
     // `scope` is a framing label only: there is no multi-project/user attribution registry to
     // filter by yet, only per-record project hashes (see module doc).

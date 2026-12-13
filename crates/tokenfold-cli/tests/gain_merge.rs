@@ -525,3 +525,58 @@ fn daily_gain_csv_uses_the_selected_window_without_private_rows() {
     assert_eq!(gain["window"], "1d");
     assert_eq!(gain["requests"], 1);
 }
+
+#[test]
+fn gain_groups_are_private_and_today_starts_at_utc_midnight() {
+    let dir = Sandbox::new();
+    let mut record = row("private-id", 86_400, 200, 120, false);
+    record["model"] = json!("gpt-4o");
+    dir.snapshot("groups", "project", "30d", &[record]);
+    let run = |args: &[&str]| {
+        cli()
+            .arg("--config")
+            .arg(dir.0.join("groups.toml"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        &["gain", "--by-client", "--by-model"][..],
+        &["gain", "--by-model", "--reset", "--yes"],
+        &["gain", "--by-client", "--csv"],
+        &["gain", "--by-model", "--scope", "project"],
+        &["gain", "--today", "--days", "1"],
+        &["gain", "--today", "--since", "1h"],
+        &["gain", "--today", "--reset", "--yes"],
+    ] {
+        assert!(!run(args).status.success(), "{args:?}");
+    }
+    for (flag, label) in [("--by-client", "wrap"), ("--by-model", "gpt-4o")] {
+        let groups = read_json(&run(&["--json", "gain", flag]));
+        assert_eq!(
+            groups,
+            json!([{"label": label, "requests":1, "raw_tokens":200, "compressed_tokens":120, "saved_tokens":80}])
+        );
+        assert_eq!(
+            read_json(&run(&["gain", flag, "--today", "--json"])),
+            json!([])
+        );
+        let output = run(&["gain", flag]);
+        assert!(output.status.success());
+        let report = String::from_utf8(output.stdout).unwrap();
+        assert!(report.contains(label) && report.contains("saved 80"));
+        assert!(!report.contains("private"));
+    }
+    let today = read_json(&run(&["gain", "--today", "--json"]));
+    assert_eq!(today["requests"], 0);
+    assert!(
+        today["window"]
+            .as_str()
+            .unwrap()
+            .strip_suffix('s')
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            < 86_400
+    );
+}

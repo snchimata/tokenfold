@@ -10655,6 +10655,11 @@ fn anthropic_client_usage_projects_only_opt_in_input_without_changing_measuremen
             false,
         ),
         (true, &["--client-usage", "uncompressed"], true),
+        (
+            false,
+            &["--client-usage", "uncompressed", "--claude-service"],
+            true,
+        ),
     ] {
         let wire = serde_json::json!({
             "model": "claude-sonnet-4-6", "max_tokens": 32, "stream": stream,
@@ -10724,6 +10729,10 @@ fn anthropic_client_usage_projects_only_opt_in_input_without_changing_measuremen
                 serde_json::from_slice(&persisted).unwrap();
             assert_eq!(record.route.as_deref(), Some("/v1/messages"));
             assert_eq!(record.provider_usage, Some(provider));
+            assert_eq!(
+                record.client.as_deref(),
+                options.contains(&"--claude-service").then_some("claude")
+            );
         } else {
             assert!(projected.is_none());
             assert_eq!(received, raw);

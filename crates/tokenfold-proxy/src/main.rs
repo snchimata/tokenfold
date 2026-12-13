@@ -100,6 +100,22 @@ fn probe_health(bind: &str) -> Option<()> {
     (health.status == "ok" && health.service == "tokenfold-proxy").then_some(())
 }
 
+// Attribute only explicit service or launcher modes, never provider URLs or request headers.
+fn ledger_client(
+    claude_service: bool,
+    launched: bool,
+    codex: bool,
+    uncompressed: bool,
+) -> Option<&'static str> {
+    if launched && codex {
+        Some("codex")
+    } else if claude_service || (launched && uncompressed) {
+        Some("claude")
+    } else {
+        None
+    }
+}
+
 fn main() {
     let ResolvedProxyArgs {
         args: cli,
@@ -383,6 +399,12 @@ fn main() {
     let config = server::ProxyConfig {
         started_at: std::time::Instant::now(),
         service_profile: claude_service.then_some("claude"),
+        ledger_client: ledger_client(
+            claude_service,
+            cli.launch_stdio,
+            codex_api_key_only,
+            identity.uncompressed_client_usage,
+        ),
         identity,
         attempt_log,
         receipts,
@@ -517,7 +539,17 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::healthcheck_address;
+    use super::{healthcheck_address, ledger_client};
+
+    #[test]
+    fn ledger_labels_require_a_service_or_owned_launcher() {
+        assert_eq!(ledger_client(false, false, false, true), None);
+        assert_eq!(ledger_client(false, true, false, false), None);
+        assert_eq!(ledger_client(false, true, true, false), Some("codex"));
+        assert_eq!(ledger_client(false, true, true, true), Some("codex"));
+        assert_eq!(ledger_client(false, true, false, true), Some("claude"));
+        assert_eq!(ledger_client(true, false, false, true), Some("claude"));
+    }
 
     #[test]
     fn proxy_healthcheck_addresses_are_numeric_loopback_only() {
