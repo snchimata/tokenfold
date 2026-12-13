@@ -86,6 +86,10 @@ are present in the local npm cache. The packed test uses those exact cached
 versions with injected transport. It refuses a missing archive instead of
 accessing a registry.
 
+For Vercel AI SDK Gateway, cache the [Gateway fixture](packages/tokenfold/test/fixtures/official-gateway/package-lock.json)
+with the same procedure and set `TOKENFOLD_TEST_GATEWAY=1`. Generation and streaming
+use injected responses, not a live provider.
+
 ## Cutting a release
 
 Release commits go through a PR like everything else.

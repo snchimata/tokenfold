@@ -63,8 +63,6 @@ test('native manifests are synchronized, select the correct Linux libc and never
 });
 test('fresh packed install outside checkout: public SDK, CLI launcher, missing addon and installed types', {timeout:120000},()=>{
   const openai=officialOpenAIArtifact(process.env.TOKENFOLD_TEST_OPENAI_TARBALL);
-  const anthropic=process.env.TOKENFOLD_TEST_ANTHROPIC;
-  assert.ok(anthropic===undefined || anthropic==='1', 'TOKENFOLD_TEST_ANTHROPIC must be unset or 1');
   const temp=mkdtempSync(join(tmpdir(),'tokenfold-native-install-'));
   try {
     const npm=process.env.npm_execpath ?? join(dirname(process.execPath),'node_modules/npm/bin/npm-cli.js');
@@ -90,14 +88,21 @@ test('fresh packed install outside checkout: public SDK, CLI launcher, missing a
     }
     call(['install','--offline','--no-audit','--no-fund','--omit=optional',...(openai ? ['--ignore-scripts'] : []),...archives],install);
     if (openai) runOfficialSDK(install,install,'openai','openai@7.74.0',7);
-    if (anthropic) {
-      const directory=join(install,'official-anthropic');
+    for (const [provider,pin,cases] of [
+      ['anthropic','@anthropic-ai/sdk@0.100.1',3],
+      ['gateway','@ai-sdk/gateway@4.0.154',7],
+    ]) {
+      const flag='TOKENFOLD_TEST_'+provider.toUpperCase();
+      if (process.env[flag]===undefined) continue;
+      assert.equal(process.env[flag],'1',flag+' must be unset or 1');
+      const fixture='official-'+provider;
+      const directory=join(install,fixture);
       mkdirSync(directory);
       for (const file of ['package.json','package-lock.json']) {
-        copyFileSync(join(facade,'test/fixtures/official-anthropic',file),join(directory,file));
+        copyFileSync(join(facade,'test/fixtures',fixture,file),join(directory,file));
       }
       call(['ci','--offline','--ignore-scripts','--no-audit','--no-fund','--omit=optional'],directory);
-      runOfficialSDK(directory,install,'anthropic','@anthropic-ai/sdk@0.100.1',3);
+      runOfficialSDK(directory,install,provider,pin,cases);
     }
     const script=join(install,'smoke.mjs');
     writeFileSync(join(install,'tokenfold.toml'),'[compression]\nformat = "text"\n');
