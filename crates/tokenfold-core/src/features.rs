@@ -114,6 +114,7 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
         || text_selection
         || record_selection
         || search_selection
+        || policy.table_selection_enabled()
         || log_selection
         || diff_selection;
     let settings = FeatureSettings {
@@ -150,7 +151,8 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
         query_ranked: (text_selection
             || record_selection
             || search_selection
-            || (log_selection && policy.prose_query().is_some())
+            || ((log_selection || policy.table_selection_enabled())
+                && policy.prose_query().is_some())
             || (policy.pruning_enabled() && policy.pruning_query.is_some()))
         .then_some(true),
         protects_matching_rows: policy.preserve_patterns.is_some().then_some(true),
@@ -243,6 +245,31 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
                 FeatureReason::Disabled
             },
         ));
+    }
+    for (id, version, enabled) in [
+        (
+            crate::transforms::table::TRANSFORM_ID,
+            crate::transforms::table::TRANSFORM_VERSION,
+            policy.table_selection_enabled(),
+        ),
+        (
+            crate::transforms::config::TRANSFORM_ID,
+            crate::transforms::config::TRANSFORM_VERSION,
+            policy.config_compact_enabled(),
+        ),
+    ] {
+        if policy.enable.iter().any(|value| value == id) {
+            features.push(FeatureStatus::new(
+                id,
+                version,
+                false,
+                if enabled {
+                    FeatureReason::Explicit
+                } else {
+                    FeatureReason::Disabled
+                },
+            ));
+        }
     }
     if policy.fidelity == Some(Fidelity::Reversible) && policy.pruning.is_some() {
         features.push(FeatureStatus::new(

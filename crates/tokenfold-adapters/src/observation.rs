@@ -2827,8 +2827,7 @@ fn eligible_results<'a>(
                         allow_tool_prose,
                         true,
                         allow_tool_diffs,
-                        compression.mixed_sections_enabled(),
-                        compression.cross_turn_dedup_enabled(),
+                        compression,
                         invalid_tool_json,
                     ) else {
                         continue;
@@ -3000,8 +2999,7 @@ fn anthropic_group<'a>(
                 selection.allow_tool_prose,
                 selection.allow_tool_logs,
                 selection.allow_tool_diffs,
-                selection.compression.mixed_sections_enabled(),
-                selection.compression.cross_turn_dedup_enabled(),
+                selection.compression,
                 selection
                     .invalid_tool_json
                     .filter(|seen| !seen.get())
@@ -3396,8 +3394,7 @@ fn tool_result_format(
     allow_tool_prose: bool,
     allow_tool_logs: bool,
     allow_tool_diffs: bool,
-    allow_mixed: bool,
-    allow_block_dedup: bool,
+    compression: &CompressionPolicy,
     invalid_tool_json: Option<&Cell<bool>>,
 ) -> Option<InputFormat> {
     use tokenfold_core::router::{self, ContentKind};
@@ -3437,7 +3434,11 @@ fn tool_result_format(
             seen.set(true);
         }
     };
+    let allow_mixed = compression.mixed_sections_enabled();
+    let allow_block_dedup = compression.cross_turn_dedup_enabled();
+    let allow_structured = compression.structured_text_enabled();
     if !(allow_tool_prose
+        || allow_structured
         || allow_tool_logs
         || allow_tool_diffs
         || allow_mixed
@@ -3461,6 +3462,9 @@ fn tool_result_format(
         return Some(InputFormat::PlainText);
     }
     let format = match kind {
+        ContentKind::Table | ContentKind::Config if allow_structured => {
+            Some(InputFormat::PlainText)
+        }
         ContentKind::Diff
             if allow_tool_diffs
                 && !matches!(
@@ -3993,9 +3997,10 @@ fn splice_unit(
             .is_none_or(|index| item_index.is_some_and(|item| item > index));
         let pruning = match item.format {
             InputFormat::Json => sdk.pruning,
-            InputFormat::PlainText => sdk
-                .prose
-                .or_else(|| sdk.pruning.filter(|p| p.mixed_selection_enabled())),
+            InputFormat::PlainText => sdk.prose.or_else(|| {
+                sdk.pruning
+                    .filter(|p| p.mixed_selection_enabled() || p.structured_text_enabled())
+            }),
             InputFormat::CommandOutput => sdk.pruning.filter(|p| {
                 p.log_selection_enabled()
                     || p.terminal_elision_enabled()

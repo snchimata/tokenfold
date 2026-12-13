@@ -2680,6 +2680,27 @@ more than eight error hits come from one path, or the frame does not beat the
 lossless result, that result is kept. Eligible provider
 tool results use the latest user query. `restore` recovers the exact original hits.
 
+For tables and configuration files, select the compressor explicitly with
+reversible fidelity and an enabled store. Neither option changes the default
+lossless behavior.
+
+- `compressors=["table_select"]` ranks complete rows using the JSON row
+  selector, optionally with a query. It keeps the header and emits selected
+  rows from the original bytes, not from the ranking projection. Supported
+  layouts are CSV and TSV with single-line fields, pipe Markdown tables and
+  ASCII fixed-width tables with dashed separators. Multiline CSV records,
+  duplicate column names and inconsistent widths are not selected. Limits
+  are 8,192 data rows, 64 columns, 65,536 cells and 64 KiB per line.
+- `compressors=["config_compact"]` keeps assignments, section headers and
+  inline comments in simple YAML, TOML and INI files. It can move runs of
+  blank and comment lines into the store. Multiline values and unsupported
+  syntax can prevent selection.
+
+The output is a reversible text frame, **not** a file to pass to a parser.
+Use `restore` for the full source, including original line endings. As with
+other reversible tool results, provider requests need the retrieval tool.
+Frames that would not save tokens are not adopted.
+
 For recognized build and test logs, `log_select` keeps diagnostic lines, chained
 tracebacks with their separators, and test summaries. Both legacy `npm ERR!` and
 current `npm error` entries count as diagnostics. A query can keep additional

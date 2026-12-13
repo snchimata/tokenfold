@@ -1845,6 +1845,56 @@ fn reversible_provider_search_keeps_exact_hits_and_preserves_the_envelope() {
 }
 
 #[test]
+fn structured_tool_results_require_retrieval_and_restore_exact_source_rows() {
+    let root =
+        std::env::temp_dir().join(format!("tokenfold-structured-tools-{}", std::process::id()));
+    let store = json!({"namespace":"sdk","data_dir":root});
+    let mut table = String::from("name,region,balance\r\n");
+    let mut config = String::from("host = \"localhost\"\r\nport = 5800\r\n");
+    for n in 0..180 {
+        table.push_str(&format!("customer-{n},south,{n}\r\n"));
+        config.push_str(&format!(
+            "# explanatory note {n} on deployment and restart procedures\r\n"
+        ));
+    }
+    table.push_str("priority,south,42\r\n");
+    config.push_str("retries = 2\r\n");
+    for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
+        .into_iter()
+        .zip(&FIXTURES)
+    {
+        let catalog = retrieve_catalog(protocol);
+        for (id, original) in [("table_select", &table), ("config_compact", &config)] {
+            let body = |text: &str| {
+                fixture
+                    .render("queue-1", "queue-1", &fixture.wire(text))
+                    .replace("Keep  this", "priority")
+            };
+            let bare = body(original);
+            let mut call = reversible_wire(protocol, &bare, &store);
+            call["options"]["compressors"] = json!([id]);
+            assert_eq!(native_wire(&call)["output"], bare);
+            call["request"] = json!(catalog_prefix(&bare, &catalog));
+            let reply = native_wire(&call);
+            assert_eq!(reply["changed"], true, "{protocol} {id}: {reply}");
+            let response = reply["output"].as_str().unwrap();
+            let parsed: Value = serde_json::from_str(response).unwrap();
+            let marked = parsed.pointer(fixture.unit_path).unwrap().as_str().unwrap();
+            assert_eq!(response, catalog_prefix(&body(marked), &catalog));
+            let restored = tokenfold_core::sdk::restore_json(
+                &json!({"text":marked,"store":store}).to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&restored).unwrap()["output"],
+                *original
+            );
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn reversible_provider_logs_preserve_diagnostics_and_the_user_wire() {
     let root = std::env::temp_dir().join(format!(
         "tokenfold-provider-log-select-{}",

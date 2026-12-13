@@ -359,8 +359,7 @@ fn response_item_units<'a>(
                     allow_tool_prose,
                     allow_tool_logs,
                     allow_tool_diffs,
-                    selection.compression.mixed_sections_enabled(),
-                    selection.compression.cross_turn_dedup_enabled(),
+                    selection.compression,
                     invalid_tool_json,
                 )?
             };

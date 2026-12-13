@@ -357,6 +357,21 @@ impl CompressionPolicy {
     }
 
     #[doc(hidden)]
+    pub fn structured_text_enabled(&self) -> bool {
+        self.table_selection_enabled() || self.config_compact_enabled()
+    }
+
+    pub(crate) fn table_selection_enabled(&self) -> bool {
+        let id = crate::transforms::table::TRANSFORM_ID;
+        self.enable.iter().any(|value| value == id) && self.reversible_selection_enabled(id)
+    }
+
+    pub(crate) fn config_compact_enabled(&self) -> bool {
+        let id = crate::transforms::config::TRANSFORM_ID;
+        self.enable.iter().any(|value| value == id) && self.reversible_selection_enabled(id)
+    }
+
+    #[doc(hidden)]
     pub fn log_selection_enabled(&self) -> bool {
         self.reversible_selection_enabled(crate::transforms::log_select::TRANSFORM_ID)
     }
@@ -449,6 +464,7 @@ impl CompressionPolicy {
             || scoped.record_selection_enabled()
             || scoped.search_selection_enabled()
             || scoped.log_selection_enabled()
+            || scoped.table_selection_enabled()
             || scoped.mixed_selection_enabled())
         .then_some(scoped)
     }
@@ -743,6 +759,8 @@ impl CompressionPolicyBuilder {
                 crate::transforms::record_select::TRANSFORM_ID,
                 crate::transforms::search::SELECT_ID,
                 crate::transforms::log_select::TRANSFORM_ID,
+                crate::transforms::table::TRANSFORM_ID,
+                crate::transforms::config::TRANSFORM_ID,
                 crate::transforms::diff::SELECT_ID,
             ]);
         for id in ids {

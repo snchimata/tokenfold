@@ -394,6 +394,8 @@ fn prepare_policy(
                 matches!(
                     id.as_str(),
                     crate::transforms::log_select::TRANSFORM_ID
+                        | crate::transforms::config::TRANSFORM_ID
+                        | crate::transforms::table::TRANSFORM_ID
                         | crate::transforms::diff::SELECT_ID
                         | crate::transforms::terminal::ID
                         | crate::transforms::mixed::ID
@@ -433,6 +435,8 @@ fn prepare_policy(
             matches!(
                 id.as_str(),
                 crate::transforms::terminal::ID
+                    | crate::transforms::config::TRANSFORM_ID
+                    | crate::transforms::table::TRANSFORM_ID
                     | crate::transforms::mixed::ID
                     | crate::transforms::scalar_array::ID
                     | crate::transforms::json_numeric_summary::ID
@@ -681,9 +685,12 @@ fn prepare_with_diagnostics(
     if format != InputFormat::Json
         && match hint {
             Format::Auto | Format::Text | Format::Kind(ContentKind::Prose) => false,
-            Format::Kind(kind @ (ContentKind::Search | ContentKind::BuildLog)) => {
-                crate::router::detect(text.as_bytes()) != kind
-            }
+            Format::Kind(
+                kind @ (ContentKind::Search
+                | ContentKind::BuildLog
+                | ContentKind::Table
+                | ContentKind::Config),
+            ) => crate::router::detect(text.as_bytes()) != kind,
             _ => true,
         }
     {
@@ -818,6 +825,7 @@ fn prepare_with_diagnostics(
             || working.record_selection_enabled()
             || working.search_selection_enabled()
             || working.log_selection_enabled()
+            || working.structured_text_enabled()
             || working.terminal_elision_enabled()
             || working.mixed_selection_enabled()
             || working.diff_selection_enabled()

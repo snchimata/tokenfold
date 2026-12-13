@@ -167,6 +167,8 @@ pub struct DroppedItem {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvidenceProducer {
+    ConfigCompact,
+    TableSelect,
     DiffSelect,
     JsonNumericSummary,
     JsonPrune,
@@ -192,6 +194,11 @@ impl EvidenceProducer {
                 super::json_string_offload::TRANSFORM_ID,
                 super::json_string_offload::TRANSFORM_VERSION,
             ),
+            Self::ConfigCompact => (
+                super::config::TRANSFORM_ID,
+                super::config::TRANSFORM_VERSION,
+            ),
+            Self::TableSelect => (super::table::TRANSFORM_ID, super::table::TRANSFORM_VERSION),
             Self::LogSelect => (
                 super::log_select::TRANSFORM_ID,
                 super::log_select::TRANSFORM_VERSION,

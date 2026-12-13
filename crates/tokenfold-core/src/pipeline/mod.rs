@@ -1287,6 +1287,7 @@ fn apply_transforms(
             || policy.record_selection_enabled()
             || policy.search_selection_enabled()
             || policy.log_selection_enabled()
+            || policy.structured_text_enabled()
             || policy.terminal_elision_enabled()
             || policy.mixed_selection_enabled()
             || policy.diff_selection_enabled())
@@ -1364,6 +1365,32 @@ fn apply_transforms(
             && policy.log_selection_enabled()
         {
             transforms::log_select::plan_selection(
+                text,
+                query,
+                structured_budget,
+                &policy.retrieval_namespace,
+                policy.pruning_max_items,
+                || deadline.expired(),
+            )
+            .and_then(admit)
+        } else if input.format == InputFormat::PlainText
+            && kind == crate::router::ContentKind::Table
+            && policy.table_selection_enabled()
+        {
+            transforms::table::plan_selection(
+                text,
+                query,
+                structured_budget,
+                &policy.retrieval_namespace,
+                policy.pruning_max_items,
+                || deadline.expired(),
+            )
+            .and_then(admit)
+        } else if input.format == InputFormat::PlainText
+            && kind == crate::router::ContentKind::Config
+            && policy.config_compact_enabled()
+        {
+            transforms::config::plan_selection(
                 text,
                 query,
                 structured_budget,

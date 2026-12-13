@@ -950,7 +950,7 @@ fn csv_columns(line: &str) -> usize {
     if quoted { 0 } else { columns }
 }
 
-fn config_key(key: &str) -> bool {
+pub(crate) fn config_key(key: &str) -> bool {
     !key.is_empty()
         && key
             .bytes()

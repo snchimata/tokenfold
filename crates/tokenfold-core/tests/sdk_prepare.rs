@@ -891,6 +891,131 @@ fn reversible_search_keeps_ranked_hits_and_errors_within_the_path_cap() {
 }
 
 #[test]
+fn reversible_tables_and_configs_publish_only_admitted_restorable_frames() {
+    use serde_json::{Value, json};
+
+    for (case, header, row, tail) in [
+        (
+            "csv",
+            "name,region,balance\r\n",
+            "customer-{},south,10\r\n",
+            "priority,north,42\r\n",
+        ),
+        (
+            "tsv",
+            "name\tregion\tbalance\r\n",
+            "customer-{}\tsouth\t10\r\n",
+            "priority\tnorth\t42\r\n",
+        ),
+        (
+            "markdown",
+            "| Name | Age |\n| --- | --- |\n",
+            "| Bob{} | 25 |\n",
+            "| priority | 42 |\n",
+        ),
+        (
+            "fixed",
+            "Name          Age\n------------  ---\n",
+            "Bob{}        25\n",
+            "priority      42\n",
+        ),
+        (
+            "toml",
+            "[service]\r\nhost = \"localhost\"\r\n",
+            "# deployment note {}\r\n",
+            "port = 5800\r\n",
+        ),
+        (
+            "yaml",
+            "service:\n  host: localhost\n",
+            "  # deployment note {}\n",
+            "  port: 5800\n",
+        ),
+        (
+            "ini",
+            "[service]\nhost=localhost\n",
+            "; deployment note {}\n",
+            "port=5800\n",
+        ),
+    ] {
+        let table = matches!(case, "csv" | "tsv" | "markdown" | "fixed");
+        let id = if table {
+            "table_select"
+        } else {
+            "config_compact"
+        };
+        let root =
+            std::env::temp_dir().join(format!("tokenfold-sdk-{case}-{}", std::process::id()));
+        let store = json!({"namespace":"sdk","data_dir":root});
+        let filler = (0..180)
+            .map(|i| row.replace("{}", &format!("{i:03}")))
+            .collect::<String>();
+        let original = format!("{header}{filler}{tail}");
+        let mut call = json!({"input":{"kind":"text","text":original},
+            "options":{"compressors":[id],"policy":{"keep_ratio":0.3}}});
+        if table {
+            call["options"]["query"] = json!("priority");
+        }
+        assert_eq!(prepare_wire(&call)["output"], original, "{case}");
+        call["options"]["fidelity"] = json!("reversible");
+        assert_eq!(prepare_wire(&call)["error"]["code"], "needs_store");
+        call["store"] = store.clone();
+
+        let mut preview = call.clone();
+        preview["options"]["mode"] = json!("observe");
+        let observed = prepare_wire(&preview);
+        assert_eq!(observed["output"], original, "{case}");
+        assert!(
+            observed["would_save"].as_u64().unwrap_or_default() > 0,
+            "{case}: {observed}"
+        );
+
+        let mut protected = call.clone();
+        protected["options"]["preserve_patterns"] = json!(["037"]);
+        assert_eq!(prepare_wire(&protected)["output"], original, "{case}");
+        let mut hard = call.clone();
+        hard["options"]["target_tokens"] = json!(1);
+        hard["options"]["require_target"] = json!(true);
+        let refused = prepare_wire(&hard);
+        assert_eq!(refused["error"]["code"], "unmet", "{case}");
+        assert!(refused.get("output").is_none());
+        assert!(!root.exists(), "{case}");
+
+        let decision = prepare_wire(&call);
+        assert_eq!(decision["changed"], true, "{case}: {decision}");
+        assert_eq!(decision["fidelity"], "reversible");
+        assert!(decision["saved"].as_u64().unwrap_or_default() > 0);
+        let output = decision["output"].as_str().unwrap();
+        let frame: Value = serde_json::from_str(output).unwrap();
+        let parts = frame["$tf_text_v1"].as_array().unwrap();
+        let visible = parts.iter().filter_map(Value::as_str).collect::<String>();
+        assert!(
+            visible.starts_with(header) && visible.ends_with(tail),
+            "{case}"
+        );
+        if !table {
+            assert_eq!(visible, format!("{header}{tail}"));
+        }
+        let markers = parts.iter().filter(|p| p.get("$tf_ref").is_some()).count();
+        assert!(markers > 0);
+        assert_eq!(decision["receipt"]["retrieval"]["marker_count"], markers);
+        assert!(
+            decision["receipt"]["transforms"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|step| step["id"] == id && step["status"] == "applied")
+        );
+        assert_eq!(
+            restore_wire(json!({"text":output,"store":store}))["output"],
+            original,
+            "{case}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn reversible_log_keeps_diagnostics_and_restores_crlf() {
     use serde_json::{Value, json};
 

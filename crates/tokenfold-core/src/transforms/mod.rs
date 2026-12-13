@@ -2,6 +2,7 @@
 //! pipeline (`crate::pipeline`) owns all bookkeeping (token counts, `TransformReport`,
 //! safety validation/rollback). Canonical IDs and ordering live in `crate::modes`.
 
+pub(crate) mod config;
 pub mod diff;
 pub mod json;
 pub mod json_dict;
@@ -20,6 +21,7 @@ pub(crate) mod scalar_array;
 pub mod schema;
 pub mod search;
 pub(crate) mod signals;
+pub(crate) mod table;
 pub(crate) mod terminal;
 pub mod text_select;
 
