@@ -1159,7 +1159,11 @@ def gate_failures(report: dict, max_cfr: float) -> list[str]:
             f"{report['invalid_count']} invalid/unknown environment run(s) must be resolved, "
             "not aggregated"
         )
-    cfr = report["conditional_failure_rate"]
+    if not 0.0 <= max_cfr <= 1.0:
+        failures.append("max_cfr must be a finite probability")
+    # Published rates are rounded; thresholds apply to the counts.
+    cfr = (report["paired_outcomes"]["raw_success_candidate_failure"] / report["raw_successes"]
+           if report["raw_successes"] else None)
     if cfr is None:
         # Unavailable, not zero. With no raw successes the ceiling has no
         # denominator here, so it cannot be cleared.
@@ -1261,6 +1265,8 @@ def main(argv=None) -> int:
     rows = None
     live_summary = None
     try:
+        if args.gate and not 0.0 <= args.max_cfr <= 1.0:
+            raise ValueError("--max-cfr must be a finite probability")
         if args.records:
             records, rows = load_records(Path(args.records)), None
         elif args.run_offline:
@@ -1300,6 +1306,12 @@ def main(argv=None) -> int:
         report["live"] = live_summary
     if args.gate:
         report["failures"] = gate_failures(report, args.max_cfr)
+        # Imported records must describe one contrast, not a pooled average hiding regressions.
+        if args.records and any(
+            len({(r["run_id"], r["model"], r.get("policy_revision")) for r in records if r["arm"] == arm}) > 1
+            for arm in ARMS
+        ):
+            report["failures"].append("mixed runs, models or policy revisions: gate each contrast separately")
         report["gate"] = "pass" if not report["failures"] else "fail"
     print(json.dumps(report, indent=2))
     return 1 if args.gate and report["failures"] else 0

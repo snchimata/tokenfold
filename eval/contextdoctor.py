@@ -858,6 +858,11 @@ def build_plan(m):
 
 
 def import_legacy(m, path):
+    return legacy_evidence(m, path)[0]
+
+
+def legacy_evidence(m, path):
+    """Return the import report and the exact records it checked, without re-reading the file."""
     from paired_records import validate_record, pair_records, aggregate
     raw = read_bytes(path)
     try:
@@ -868,18 +873,26 @@ def import_legacy(m, path):
     require(bool(records), "no legacy records")
     groups, gaps, costs = defaultdict(list), set(), []
     tasks = {t["id"]: t for t in m["tasks"]}
-    scheduled = {(s["task_id"], s["trial_id"]) for s in m["schedule"]}
+    scheduled = {(s["task_id"], s["trial_id"], arm) for s in m["schedule"] for arm in ARMS}
+    seen = set()
     for i, record in enumerate(records):
         validate_record(record, f"legacy record {i}")
         identifier(record["run_id"], "legacy run ID")
         groups[(record["run_id"], record["model"])].append(record)
         arm = "baseline" if record["arm"] == "raw" else "candidate"
         trial = f"s{record['seed']}-a{record['attempt']}"
+        cell = (record["task_id"], trial, arm)
         if (record["run_id"] != m["experiment_id"] or record["model"] != m["pins"]["model"] or
                 record.get("policy_revision") != m["arms"][arm]["config_hash"] or
-                record["task_id"] not in tasks or (record["task_id"], trial) not in scheduled or
+                record["task_id"] not in tasks or cell not in scheduled or
                 record["environment_snapshot"] != tasks.get(record["task_id"], {}).get("snapshot_hash")):
             gaps.add("legacy_identity_unmapped")
+        elif cell in seen:
+            gaps.add("legacy_duplicate_arm")
+        else:
+            seen.add(cell)
+        if record["outcome"] in ("unknown", "invalid"):
+            gaps.add("legacy_outcome_unresolved")
         measurement = record.get("measurement") or {}
         for key in ("reported_cost", "cost"):
             value = measurement.get(key)
@@ -892,6 +905,9 @@ def import_legacy(m, path):
                         "unsupported legacy cost precision")
                 costs.append({"record_index": i, "field": "measurement." + key, "amount": money(decimal(format(amount, "f"), key)),
                               "currency": None, "basis": "unclassified"})
+    # Pairing alone cannot detect an entirely omitted trial.
+    if scheduled - seen:
+        gaps.add("legacy_schedule_incomplete")
     results = []
     for (run, model), rows in sorted(groups.items()):
         result = aggregate(*pair_records(rows))
@@ -903,7 +919,7 @@ def import_legacy(m, path):
             "claim_blockers": sorted(gaps | {"legacy_verification_and_ledger_missing"}),
             "limitations": ["Original bytes retained separately, including failed/invalid/unpaired records and all measurements.",
                             "Legacy labels are not independent verifier receipts or complete billing evidence.",
-                            "Legacy trials map only to predeclared s<seed>-a<attempt> IDs; no trial/model/experiment pins are invented."]}
+                            "Legacy trials map only to predeclared s<seed>-a<attempt> IDs; no trial/model/experiment pins are invented."]}, records
 
 
 def readiness(experiment, report):

@@ -149,13 +149,42 @@ python eval/contextdoctor.py import-legacy --manifest experiment.json --records 
 ```
 
 The importer preserves the original JSONL bytes and every measurement. It groups
-experiments/models before using the unchanged legacy paired helpers, so unrelated
+experiments/models before using the legacy paired helpers, so unrelated
 experiments cannot pair. The only admitted legacy trial mapping is the predeclared
 `s<seed>-a<attempt>` schedule ID. Experiment, model, policy hash and snapshot gaps
-are explicit. Unclassified cost observations retain their amounts without
+are explicit, including a whole omitted trial, repeated arm or unresolved outcome.
+The paired runner also checks run and model identity, rejects mixed policies per
+arm under `--records --gate`, and compares the failure ceiling to the exact
+counts rather than the rounded rate. Unclassified cost observations retain their amounts without
 inventing a currency or basis. Legacy success labels cannot become independent
 receipts or a complete economics ledger: this import is diagnostic-only, even if
 legacy pairing looks favorable. Original benchmark artifacts are never rewritten.
+
+### Public-set accuracy diagnostic
+
+Run separately for **each** default compressor, dataset and model. Freeze the
+task sample, policy hashes, verifier, model pins and one trial per task before
+inference. Use distinct task snapshots. Keep no-ops in the denominator.
+
+```sh
+python eval/accuracy.py experiment.json paired-records.jsonl observations.jsonl
+```
+
+The first two inputs follow the legacy import above. The last is a JSONL
+export from the same run with one row per task, for example
+`{"case":"q1","baseline":true,"candidate":false,"changed":true}`.
+The first two booleans are success labels; `changed` reports whether the
+candidate actually changed the payload. Preserve the underlying wire evidence:
+the script checks identities and outcomes, not the truth of activation labels.
+
+The report includes content hashes and an active sample floor of 100 tasks.
+It subtracts the 97.5% Wilson interval for losses from the 97.5% Wilson
+interval for gains, using all pairs as denominator. The resulting nominal
+95% interval is for **one contrast**, in fractions, including uncertainty
+when both counts are zero. Compare its lower endpoint to −0.02 separately
+from sample coverage. This diagnostic cannot establish independence, power,
+multiplicity control across compressors, billing, or GA readiness.
+Exit zero means consistent inputs, not that accuracy passed.
 
 ### Explicit execution and approvals
 

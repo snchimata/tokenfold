@@ -571,6 +571,39 @@ class Examples(unittest.TestCase):
 
 
 class Legacy(Contracts):
+    def test_legacy_schedule_requires_every_mapped_arm_exactly_once(self):
+        m = manifest(count=1, trials=2)
+        for i, cell in enumerate(m["schedule"]):
+            cell["trial_id"] = f"s{i}-a1"
+        m["content_hash"] = cd.canonical_digest(m)
+        rows = [{"schema_version": "1.0", "run_id": "synthetic", "task_id": "t0",
+                 "environment_snapshot": H, "arm": arm, "model": "synthetic-model",
+                 "policy_revision": H, "seed": seed, "attempt": 1,
+                 "outcome": "success", "evidence": ["synthetic"]}
+                for seed in range(2) for arm in ("raw", "candidate")]
+        path = self.root / "legacy.jsonl"
+        for records, gaps in [
+            (rows, set()),
+            (rows[:2], {"legacy_schedule_incomplete"}),
+            (rows[:3], {"legacy_schedule_incomplete"}),
+            (rows + [rows[0]], {"legacy_duplicate_arm"}),
+            (rows + [dict(rows[0], outcome="unknown")], {"legacy_duplicate_arm", "legacy_outcome_unresolved"}),
+            (rows[:3] + [dict(rows[3], outcome="invalid", invalid_reason="timeout")],
+             {"legacy_outcome_unresolved"}),
+            (rows[:2] * 2, {"legacy_schedule_incomplete", "legacy_duplicate_arm"}),
+            (rows[:3] + [dict(rows[3], outcome="unknown")], {"legacy_outcome_unresolved"}),
+            (rows[:3] + [dict(rows[3], policy_revision=None)],
+             {"legacy_identity_unmapped", "legacy_schedule_incomplete"}),
+        ]:
+            with self.subTest(gaps=gaps, count=len(records)):
+                path.write_text("".join(json.dumps(r) + "\n" for r in records))
+                report = cd.import_legacy(m, path)
+                self.assertEqual(report["records_retained"], len(records))
+                self.assertTrue(report["diagnostic_only"])
+                self.assertEqual(set(report["claim_blockers"]),
+                                 gaps | {"legacy_verification_and_ledger_missing"})
+
+
     def test_legacy_scientific_numeric_cost_is_retained_exactly(self):
         m, _, _ = save_case(self.root)
         record = {"schema_version": "1.0", "run_id": "old", "task_id": "t0",

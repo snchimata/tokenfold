@@ -30,6 +30,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python eval/test_contextdoctor.py
+      - run: python eval/test_accuracy.py
       - run: python eval/test_contextdoctor_run.py
 
   lint:

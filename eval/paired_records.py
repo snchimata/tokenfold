@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import random
+import re
 
 PAIRED_SCHEMA_VERSION = "1.0"
 
@@ -22,7 +23,7 @@ _BOOTSTRAP_RESAMPLES = 2000
 _BOOTSTRAP_SEED = 20260930
 
 
-_STRING_FIELDS = ("task_id", "environment_snapshot", "arm", "model", "outcome")
+_STRING_FIELDS = ("run_id", "task_id", "environment_snapshot", "arm", "model", "outcome")
 
 
 _REQUIRED_FIELDS = (
@@ -34,6 +35,8 @@ _REQUIRED_FIELDS = (
     "model",
     "outcome",
     "evidence",
+    "seed",
+    "attempt",
 )
 
 
@@ -71,7 +74,10 @@ def validate_record(record: dict, where: str = "record") -> None:
         raise ValueError(f"{where}: arm must be one of {ARMS}, got {record['arm']!r}")
     if record["outcome"] not in OUTCOMES:
         raise ValueError(f"{where}: outcome must be one of {OUTCOMES}, got {record['outcome']!r}")
-    if not record["environment_snapshot"].startswith("sha256:"):
+    revision = record.get("policy_revision")
+    if revision is not None and (not isinstance(revision, str) or not revision.strip()):
+        raise ValueError(f"{where}: policy_revision must be a non-empty string or null")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", record["environment_snapshot"]):
         raise ValueError(f"{where}: environment_snapshot must be a 'sha256:' digest")
     for field in ("seed", "attempt"):
         if not isinstance(record[field], int) or isinstance(record[field], bool):
@@ -93,13 +99,22 @@ def validate_record(record: dict, where: str = "record") -> None:
         )
 
 
+def _unique_fields(items):
+    fields = {}
+    for name, value in items:
+        if name in fields:
+            raise ValueError(f"duplicate JSON field {name!r}")
+        fields[name] = value
+    return fields
+
+
 def load_records(path: Path) -> list[dict]:
     """Read newline-delimited paired records, validating each one."""
     records = []
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         if not line.strip():
             continue
-        record = json.loads(line)
+        record = json.loads(line, object_pairs_hook=_unique_fields)
         validate_record(record, f"{path}:{number}")
         records.append(record)
     if not records:
@@ -113,6 +128,8 @@ def _pair_key(record: dict) -> tuple:
         record["environment_snapshot"],
         record["seed"],
         record["attempt"],
+        record["run_id"],
+        record["model"],
     )
 
 
@@ -120,7 +137,7 @@ def pair_records(records: list[dict]) -> tuple[list[dict], list[dict], list[dict
     """Group records into arm pairs. Returns `(pairs, unpaired, invalid)`.
 
     - A pair needs exactly one `raw` and one `candidate` record for the same
-      task/snapshot/seed/attempt. Nothing is inferred and nothing is dropped: an
+      task/snapshot/seed/attempt/run/model. Nothing is inferred and nothing is dropped: an
       arm without its partner is returned in `unpaired`, and an
       `invalid`/`unknown` outcome is returned in `invalid` rather than counted
       as a model failure.
