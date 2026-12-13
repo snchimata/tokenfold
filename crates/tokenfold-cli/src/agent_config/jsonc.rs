@@ -126,6 +126,48 @@ impl<'a> Config<'a> {
     }
 }
 
+pub(super) fn insert_server(
+    source: &[u8],
+    section: &str,
+    server: serde_json::Value,
+) -> Result<Vec<u8>, TokenFoldError> {
+    let (normalized, trailing) = normalize(source)?;
+    let document = parse_unambiguous_json(&normalized)
+        .map_err(|_| config_error("invalid or ambiguous MCP settings JSON/JSONC"))?;
+    if !document.is_object() || !server.is_object() {
+        return Err(config_error("MCP settings and server must be JSON objects"));
+    }
+    let root = space(&normalized, 0);
+    let mut edit = Vec::new();
+    let container = match member(&normalized, &trailing, root, section)? {
+        Some(entry) => {
+            let servers = document[section]
+                .as_object()
+                .ok_or_else(|| config_error("MCP server map must be a JSON object"))?;
+            if servers
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("tokenfold"))
+            {
+                return Err(config_error(
+                    "existing tokenfold MCP entry; not replacing it",
+                ));
+            }
+            entry.value.start
+        }
+        None => {
+            edit.extend_from_slice(serde_json::Value::from(section).to_string().as_bytes());
+            edit.extend_from_slice(b":{");
+            root
+        }
+    };
+    edit.extend_from_slice(br#""tokenfold":"#);
+    edit.extend_from_slice(server.to_string().as_bytes());
+    if container == root {
+        edit.push(b'}');
+    }
+    prepend(source, &normalized, container, b'}', edit)
+}
+
 pub(super) fn insert_route(source: &[u8], base: &str) -> Result<Vec<u8>, TokenFoldError> {
     let (normalized, trailing) = normalize(source)?;
     let document = parse_unambiguous_json(&normalized)
@@ -231,7 +273,7 @@ fn prepend(
     installed.splice(start..start, edit);
     let (normalized, _) = normalize(&installed)?;
     parse_unambiguous_json(&normalized)
-        .map_err(|_| config_error("could not verify installed Claude settings"))?;
+        .map_err(|_| config_error("could not verify installed agent settings"))?;
     Ok(installed)
 }
 
@@ -376,6 +418,50 @@ mod tests {
     use super::*;
 
     const BASE: &str = "http://127.0.0.1:9876";
+
+    #[test]
+    fn insert_server_preserves_jsonc_and_uses_the_requested_section() {
+        let server = serde_json::json!({"command":"tokenfold"});
+        for (section, before, after) in [
+            (
+                "servers",
+                r#"{/*keep*/"x":42,}"#,
+                r#"{"servers":{"tokenfold":{"command":"tokenfold"}},/*keep*/"x":42,}"#,
+            ),
+            (
+                "mcp",
+                r#"{"mcp":{/*a*/"existing":{},}}"#,
+                r#"{"mcp":{"tokenfold":{"command":"tokenfold"},/*a*/"existing":{},}}"#,
+            ),
+            (
+                "context_servers",
+                r#"{"context_servers":{/*keep*/}}"#,
+                r#"{"context_servers":{"tokenfold":{"command":"tokenfold"}/*keep*/}}"#,
+            ),
+        ] {
+            let bytes = insert_server(before.as_bytes(), section, server.clone()).unwrap();
+            assert_eq!(bytes, after.as_bytes());
+            assert!(insert_server(&bytes, section, server.clone()).is_err());
+        }
+    }
+
+    #[test]
+    fn insert_server_refuses_ambiguous_or_unowned_entries() {
+        for source in [
+            "[]",
+            "{bad}",
+            r#"{"servers":[]}"#,
+            r#"{"servers":{},"ser\u0076ers":{}}"#,
+            r#"{"servers":{"t\u006fkenfold":null}}"#,
+            r#"{"servers":{"TokenFold":{}}}"#,
+            r#"{"other":{"x":1,"x":2}}"#,
+        ] {
+            assert!(
+                insert_server(source.as_bytes(), "servers", serde_json::json!({})).is_err(),
+                "{source}"
+            );
+        }
+    }
 
     #[test]
     fn companion_removal_keeps_unrelated_jsonc_edits() {

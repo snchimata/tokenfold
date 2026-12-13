@@ -158,7 +158,12 @@ stdio MCP server exposing `tokenfold_compress`, `tokenfold_inspect`,
 status, diffs, build output, and test logs before they consume agent context.
 For clients that support custom headers, the proxy also offers
 [opt-in Streamable HTTP on loopback](docs/configuration.md#mcp-over-loopback-http).
-Use `tokenfold init` for Claude Code or Codex in a trusted project.
+In a trusted project, run `tokenfold init --detect` to list likely hosts
+without starting them. For [project MCP configuration](docs/configuration.md#project-mcp-hosts)
+in Cursor, Gemini CLI, Kilo, OpenCode, Qwen Code, Roo Code, VS Code or Zed,
+preview first: `tokenfold init --agent cursor --mcp --dry-run`.
+
+For Claude Code or Codex:
 [Codex installation options](docs/configuration.md#durable-codex-configuration)
 also support a user-level registration and an explicit local proxy route:
 

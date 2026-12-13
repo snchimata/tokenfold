@@ -265,7 +265,10 @@ enum Command {
     Init {
         #[command(flatten)]
         options: InstallOptions,
-        #[arg(long, required_unless_present = "companion_mcp")]
+        /// List hosts with a project config or CLI on PATH, without running them.
+        #[arg(long, conflicts_with_all = ["global_config", "output_hook", "hook", "route", "companion_mcp", "mcp"])]
+        detect: bool,
+        #[arg(long, required_unless_present_any = ["companion_mcp", "detect"])]
         agent: Option<String>,
         #[arg(long)]
         dry_run: bool,
@@ -696,6 +699,12 @@ fn main() {
         ),
         Command::Benchmark { fixtures, format } => cmd_benchmark(&global, fixtures, format),
         Command::Init {
+            detect: true,
+            agent,
+            ..
+        } => detect_agents(&global, agent.as_deref()),
+        Command::Init {
+            detect: false,
             options,
             agent,
             dry_run,
@@ -2344,6 +2353,18 @@ fn cmd_benchmark(
     Ok(0)
 }
 
+fn detect_agents(global: &GlobalFlags, filter: Option<&str>) -> Result<i32, TokenFoldError> {
+    let agents = agent_config::detected(&std::env::current_dir()?, filter)?;
+    if global.json {
+        println!("{}", serde_json::json!({"agents": agents}));
+    } else {
+        for name in agents {
+            println!("{name}");
+        }
+    }
+    Ok(0)
+}
+
 fn cmd_init(
     global: &GlobalFlags,
     agent: String,
@@ -2404,7 +2425,18 @@ fn cmd_init(
                 "unsupported integration options for this agent".into(),
             ));
         }
-        _ => return unsupported_agent(global, &agent, dry_run, false),
+        _ => {
+            let Some(host) = agent_config::host(&agent) else {
+                return unsupported_agent(global, &agent, dry_run, false);
+            };
+            if !mcp || global_config || output_hook || hook || route || companion_mcp.is_some() {
+                return Err(TokenFoldError::ConfigError(
+                    "this host requires project --mcp only".into(),
+                ));
+            }
+            change.push(host.change());
+            Integration::Host(host)
+        }
     };
     let path = if global_config {
         agent_config::codex_global()?
@@ -2441,19 +2473,21 @@ fn cmd_uninit(
     global_config: bool,
 ) -> Result<i32, TokenFoldError> {
     use agent_config::Integration;
-    if agent != "codex" && global_config || agent == "codex" && output_hook {
+    let host = agent_config::host(&agent);
+    if agent != "codex" && global_config || (agent == "codex" || host.is_some()) && output_hook {
         return Err(TokenFoldError::ConfigError(
             "unsupported integration options for this agent".into(),
         ));
     }
-    if !matches!(agent.as_str(), "claude" | "claude-code" | "codex") {
+    if host.is_none() && !matches!(agent.as_str(), "claude" | "claude-code" | "codex") {
         return unsupported_agent(global, &agent, false, true);
     }
     let project = std::env::current_dir()?;
     let hook = Integration::ClaudeOutputHook;
-    let hook_path = hook.path(&project);
     let codex = Integration::CODEX;
-    let integration = if agent == "codex" {
+    let integration = if let Some(host) = host {
+        Integration::Host(host)
+    } else if agent == "codex" {
         codex
     } else if output_hook {
         hook
@@ -2467,7 +2501,11 @@ fn cmd_uninit(
     };
     let mut removed_paths = Vec::new();
     if all {
-        for (extra, extra_path) in [(hook, hook_path), (codex, codex.path(&project))] {
+        for extra in [hook, codex]
+            .into_iter()
+            .chain(agent_config::HOSTS.iter().map(Integration::Host))
+        {
+            let extra_path = extra.path(&project);
             if agent_config::owns(&extra_path, extra)?
                 && agent_config::uninstall(&extra_path, extra)?
             {
@@ -2475,7 +2513,9 @@ fn cmd_uninit(
             }
         }
     }
-    if agent_config::uninstall(&path, integration)? {
+    if (!all || agent_config::owns(&path, integration)?)
+        && agent_config::uninstall(&path, integration)?
+    {
         removed_paths.push(path.clone());
     }
     let removed = !removed_paths.is_empty();
@@ -2512,7 +2552,12 @@ fn unsupported_agent(
     let message = if uninit {
         format!("agent '{agent}' is not a supported host; nothing to remove")
     } else {
-        format!("agent '{agent}' is not a supported host; supported: claude-code, codex")
+        let names = agent_config::HOSTS
+            .iter()
+            .map(|h| h.id)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("agent '{agent}' is not a supported host; supported: claude-code, codex, {names}")
     };
     if global.json {
         println!(

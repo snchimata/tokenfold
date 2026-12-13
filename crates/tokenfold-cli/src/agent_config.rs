@@ -1,5 +1,7 @@
 mod codex;
+mod hosts;
 mod jsonc;
+pub(super) use hosts::{HOSTS, detected, host};
 mod project;
 
 pub(crate) use project::ProjectRoute;
@@ -25,6 +27,7 @@ pub(super) enum Companion {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Integration {
     Mcp(Option<Companion>),
+    Host(&'static hosts::Host),
     ClaudeOutputHook,
     OpenCodeRoute,
     Codex {
@@ -40,6 +43,7 @@ impl Integration {
         match self {
             Self::Codex { .. } => project.join(".codex").join("config.toml"),
             Self::Mcp(_) => project.join(".mcp.json"),
+            Self::Host(host) => project.join(host.path),
             Self::OpenCodeRoute => project.join(".opencode").join("tokenfold.json"),
             Self::ClaudeOutputHook => project.join(".claude").join("settings.local.json"),
         }
@@ -73,7 +77,9 @@ impl Integration {
 
     fn settings(self, current: Option<&[u8]>) -> Result<Vec<u8>, TokenFoldError> {
         let executable = std::env::current_exe()?;
-        let bytes = if let Self::Codex {
+        let bytes = if let Self::Host(host) = self {
+            host.insert(current)?
+        } else if let Self::Codex {
             mcp,
             route,
             hook,
@@ -352,6 +358,9 @@ pub(super) fn install(
         check_settings_paths(path, &state.stage)?;
     }
     project::check_hook(integration, &state)?;
+    if let Integration::Host(host) = integration {
+        host.check_alternates(path)?;
+    }
     let current = read(path)?;
     let journal = state.read_manifest()?;
     if let Some(manifest) = &journal

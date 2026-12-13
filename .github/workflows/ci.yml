@@ -364,6 +364,24 @@ jobs:
               --codex "$PWD/codex/bin/codex" --tokenfold "$PWD/tokenfold/tokenfold" --launcher
             python3 -B tests/spikes/codex_http_fallback.py \
               --codex "$PWD/codex/bin/codex" --tokenfold "$PWD/tokenfold/tokenfold" --launcher --mcp
+            (
+              export NO_COLOR=1 PATH="$PWD/tokenfold:$PWD/google:$PWD:$PATH"
+              export TOKENFOLD_DATA_DIR="$HOME/data" TOKENFOLD_CONFIG_DIR="$HOME/config" TOKENFOLD_ANALYTICS_ENABLED=false
+              export OPENCODE_DISABLE_MODELS_FETCH=true OPENCODE_DISABLE_AUTOUPDATE=true OPENCODE_DISABLE_DEFAULT_PLUGINS=true
+              export GEMINI_CLI_TRUST_WORKSPACE=true GEMINI_TELEMETRY_ENABLED=false
+              mkdir "$HOME/mcp-project"
+              cd "$HOME/mcp-project"
+              git init -q
+              tokenfold init --agent gemini --mcp
+              tokenfold init --agent opencode --mcp
+              gemini_status=$(timeout 40s gemini mcp list 2>&1)
+              opencode_status=$(timeout 40s opencode mcp list 2>&1)
+              grep -F 'tokenfold mcp serve (stdio) - Connected' <<< "$gemini_status"
+              sed -E 's/\x1b\[[0-9;]*m//g' <<< "$opencode_status" | grep -F 'tokenfold connected'
+              tokenfold uninit --all
+              test ! -e .gemini/settings.json
+              test ! -e .opencode/opencode.json
+            )
             python3 -B tests/spikes/gemini_loopback.py \
               --gemini "$PWD/google/gemini" --tokenfold "$PWD/tokenfold/tokenfold"
             python3 -B tests/spikes/opencode_loopback.py \

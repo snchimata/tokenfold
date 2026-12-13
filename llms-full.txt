@@ -391,6 +391,44 @@ Claude Code project configuration (`.mcp.json`), also installed by
 
 This project-scoped shape follows the [Claude Code MCP configuration](https://code.claude.com/docs/en/mcp).
 
+### Project MCP hosts
+
+Run `tokenfold init --detect --json` to list host IDs with a known project
+file or executable on PATH. Use `--agent <id>` to filter. This check neither
+runs the hosts nor reads their configuration contents. A match is not proof
+that the host is installed, enabled or trusted.
+
+```sh
+tokenfold init --agent cursor --mcp --dry-run
+tokenfold init --agent cursor --mcp
+tokenfold uninit --agent cursor
+```
+
+These project-only targets require `--mcp` on install. They register
+`tokenfold mcp serve` over stdio. Ensure that the host resolves `tokenfold`
+to the intended executable. Installation does not grant tool approval.
+
+| Agent ID | Project file | Server map |
+|---|---|---|
+| `cursor` | `.cursor/mcp.json` | `mcpServers` |
+| `gemini` | `.gemini/settings.json` | `mcpServers` |
+| `kilo` | `.kilo/kilo.jsonc` | `mcp` |
+| `opencode` | `.opencode/opencode.json` | `mcp` (OpenCode 1.x) |
+| `qwen` | `.qwen/settings.json` | `mcpServers` |
+| `roo` | `.roo/mcp.json` | `mcpServers` |
+| `vscode` | `.vscode/mcp.json` | `servers` (editor-managed) |
+| `zed` | `.zed/settings.json` | `context_servers` |
+
+Use a trusted project only. For these eight targets Tokenfold refuses
+an existing unowned registration. Kilo and OpenCode also refuse alternate
+project config files that could shadow the managed one. The original bytes
+and ownership record live in the private Tokenfold data directory. These
+backups may include secrets. Uninstall checks the entire installed file
+before restoring it; if it changed, preserve your edits separately and
+resolve the conflict before retrying. `uninit --all` includes owned
+registrations in this project, not global ones. Claude Code and Codex have
+their own options and ownership rules below.
+
 ### Serena companion
 
 In a trusted project, install Serena separately and verify that `serena`
