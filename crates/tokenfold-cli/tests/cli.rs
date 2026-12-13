@@ -6829,7 +6829,17 @@ fn builtin_presets_differ_on_lossless_folding_and_opted_in_savings_caps() {
         report["compressed_tokens"].as_u64().unwrap() < report["original_tokens"].as_u64().unwrap()
     );
     let timestamped = templated.split_inclusive('\n').take(2).collect::<String>();
-    for oversized_frame in ["x=1\nx=2\n", &timestamped] {
+    // Shared timestamp fields now fit in the template instead of every row.
+    let (compact, report) = run("aggressive", &timestamped, &[]);
+    assert!(compact.len() < timestamped.len());
+    assert!(
+        report["compressed_tokens"].as_u64().unwrap() < report["original_tokens"].as_u64().unwrap()
+    );
+    assert_eq!(
+        tokenfold_core::transforms::log_fold::unfold_log(std::str::from_utf8(&compact).unwrap()),
+        timestamped
+    );
+    for oversized_frame in ["x=1\nx=2\n", "2026-11-01T12:00:00Z\n2027-12-02T13:01:01Z\n"] {
         assert_eq!(
             run("aggressive", oversized_frame, &[]).0,
             oversized_frame.as_bytes()

@@ -1,4 +1,4 @@
-//! `log_field_fold` transform (canonical id `"log_field_fold"`, v1.2.0).
+//! `log_field_fold` transform (canonical id `"log_field_fold"`, v1.3.0).
 //!
 //! Content-aware, **losslessly reversible** structural compression for line-oriented text
 //! (`InputFormat::PlainText` / `CommandOutput`). It is the log-line analogue of
@@ -13,8 +13,8 @@
 //! 2026-07-01T10:05:12Z req=req-0312 status=200 ms=44
 //! ```
 //!
-//! Replacing each variable token (a run of digits, or a `0x…` hex literal) with a placeholder
-//! yields one shared template `2026-\x00-\x00T\x00:\x00:\x00Z req=req-\x00 status=\x00 ms=\x00`
+//! Replacing only the digit runs or `0x…` hex literals that vary within a shared skeleton
+//! yields one shared template `2026-07-01T10:05:\x00Z req=req-\x00 status=200 ms=\x00`
 //! plus a per-line tuple of the captured values. The fold emits every distinct template once and
 //! a compact row per original line (`template_id` + its captured values), so the skeleton text is
 //! paid for once instead of per line — a large win on repetitive logs, unlike
@@ -28,7 +28,7 @@
 pub const TRANSFORM_ID: &str = "log_field_fold";
 
 /// Semantic version of this transform's output behavior.
-pub const TRANSFORM_VERSION: &str = "1.2.0";
+pub const TRANSFORM_VERSION: &str = "1.3.0";
 
 /// First line of the folded blob. Collision-unlikely in real logs; any actual collision is caught
 /// by the pipeline's round-trip safety gate, so it never corrupts data.
@@ -103,7 +103,7 @@ pub(crate) fn fold_log_checked(
 
     let mut templates: Vec<String> = Vec::new();
     let mut ids: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut singletons = Vec::new();
+    let mut columns: Vec<(usize, Vec<bool>)> = Vec::new();
     let mut rows: Vec<(usize, Vec<&str>)> = Vec::new();
     for seg in segments {
         if expired() {
@@ -111,13 +111,19 @@ pub(crate) fn fold_log_checked(
         }
         let (template, caps) = templatize(seg, &mut expired)?;
         let id = if let Some(&id) = ids.get(&template) {
-            singletons[id] = None;
+            let (first, varying) = &mut columns[id];
+            for (index, cap) in caps.iter().enumerate() {
+                if index % 64 == 0 && expired() {
+                    return None;
+                }
+                varying[index] |= *cap != rows[*first].1[index];
+            }
             id
         } else {
             let id = templates.len();
             ids.insert(template.clone(), id);
             templates.push(template);
-            singletons.push(Some((rows.len(), seg)));
+            columns.push((rows.len(), vec![false; caps.len()]));
             id
         };
         rows.push((id, caps));
@@ -129,16 +135,28 @@ pub(crate) fn fold_log_checked(
         return Some(input.to_string());
     }
 
-    // Splitting a one-off diagnostic hides its identifiers without sharing any skeleton.
-    for (row, segment) in singletons.into_iter().flatten() {
+    // Keep constant fields in the template, including all identifiers in a one-off diagnostic.
+    for (template, (first, varying)) in templates.iter_mut().zip(&columns) {
         if expired() {
             return None;
         }
-        let (id, caps) = &mut rows[row];
-        if !caps.is_empty() {
-            templates[*id] = segment.to_owned();
-            caps.clear();
+        if varying.iter().all(|&varies| varies) {
+            continue;
         }
+        let mut parts = template.split(PH);
+        let mut shared = parts.next()?.to_owned();
+        for (index, part) in parts.enumerate() {
+            if index % 64 == 0 && expired() {
+                return None;
+            }
+            if varying[index] {
+                shared.push(PH);
+            } else {
+                shared.push_str(rows[*first].1[index]);
+            }
+            shared.push_str(part);
+        }
+        *template = shared;
     }
 
     let mut out = String::with_capacity(input.len() / 2);
@@ -155,8 +173,10 @@ pub(crate) fn fold_log_checked(
             if index % 64 == 0 && expired() {
                 return None;
             }
-            out.push(' ');
-            out.push_str(cap);
+            if columns[*id].1[index] {
+                out.push(' ');
+                out.push_str(cap);
+            }
         }
     }
     Some(out)
@@ -503,6 +523,15 @@ mod tests {
             input.len()
         );
         assert_lossless(&input);
+    }
+
+    #[test]
+    fn shared_numeric_columns_stay_literal_without_normalizing_the_others() {
+        let input = "v2/a.rs:002:0xFF u32\r\nwarning 404\r\nv2/a.rs:002:0xFF u32\r\nv2/a.rs:2:0xFF u32\r\nlast 17";
+        let folded = fold_log(input);
+        assert!(folded.contains(r"v2/a.rs:\u0000:0xFF u32\r\n"));
+        assert!(folded.ends_with("\n0 002\n1\n0 002\n0 2\n2"));
+        assert_eq!(unfold_log(&folded), input);
     }
 
     #[test]

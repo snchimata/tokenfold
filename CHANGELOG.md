@@ -3,7 +3,8 @@
 
 ## [Unreleased]
 
-- Preserve identifiers in one-off log lines when folding repeated templates.
+- Store constant fields once per repeated log template, including in mixed text.
+  Preserve identifiers in one-off log lines when folding repeated templates.
   Existing folded logs still decode with the same wire format.
 
 - Streamline GitHub Releases: ship one paired CLI/proxy archive per platform,

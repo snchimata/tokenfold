@@ -63,7 +63,7 @@ sha256 = "007c659e2e343664ba47a35b589e479d0ac2878f1d8d93ef3dfb383c0d18f8cd"
 
 [[golden]]
 transform_id = "log_field_fold"
-version = "1.2.0"
+version = "1.3.0"
 input = "tests/golden/log_field_fold/dispatch.in.txt"
 expected = "tests/golden/log_field_fold/dispatch.out.txt"
 critical_tokens = [

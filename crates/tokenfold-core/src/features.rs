@@ -377,7 +377,7 @@ mod tests {
             .fidelity(Fidelity::Lossless)
             .build()
             .unwrap();
-        // The ordered capability digest includes disabled features, including diff_compaction 1.1.
+        // The ordered digest includes disabled features, including log_field_fold 1.3 and mixed_sections 1.2.
         let snapshot = snapshot(&policy);
         let table = snapshot
             .features
@@ -388,7 +388,7 @@ mod tests {
         assert!(!table.enabled);
         assert_eq!(
             snapshot.feature_digest,
-            "9c8a4fa6fbeb643b8fafdaba7e5d2fef8ca55130721fba2abf0b9b15456cf494"
+            "9ab31ff491c77792c9ad55301346d3a28b017ed85bfe39e014a797bef9d482b2"
         );
     }
 
