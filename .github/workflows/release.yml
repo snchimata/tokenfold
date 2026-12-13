@@ -218,11 +218,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-latest, target: x86_64-unknown-linux-musl}
-          - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl}
-          - {os: macos-15, target: aarch64-apple-darwin}
-          - {os: macos-15-intel, target: x86_64-apple-darwin}
-          - {os: windows-latest, target: x86_64-pc-windows-msvc}
+          - {os: ubuntu-latest, target: x86_64-unknown-linux-musl, previous_sha256: e2c037902c93ff983b0bca8d91baeaea44d42d7923fcb86882ecfd8fb3f3d800}
+          - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, previous_sha256: cbc31189b48446303526f48202207cec25d931a117633119dcafde136a8c102f}
+          - {os: macos-15, target: aarch64-apple-darwin, previous_sha256: 400ddd5a77c19c039652ea41d4123692c513d4bc468df69b47201143e0bc2b15}
+          - {os: macos-15-intel, target: x86_64-apple-darwin, previous_sha256: 86ff8a382ccde1788a1e3350bd19b624728b399c0f919c8a30de687d3f120146}
+          - {os: windows-latest, target: x86_64-pc-windows-msvc, previous_sha256: fe39af524b280f370c66926a695e6b7f85110d104dd86339bd92343cc682eaad}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     permissions:
@@ -242,11 +242,23 @@ jobs:
       - name: Run the native installer with the verified same-run archive
         env:
           TARGET: ${{ matrix.target }}
+          PREVIOUS_SHA256: ${{ matrix.previous_sha256 }}
         shell: bash
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python scripts/smoke-native-install.py artifact "$TARGET"
+          version=$(python -c 'import tomllib; print(tomllib.loads(open("Cargo.toml", encoding="utf-8").read())["workspace"]["package"]["version"])')
+          # The development tree still reports the baseline until the candidate bump.
+          if [[ "$version" == 0.6.2 ]]; then
+            echo "No upgrade evidence: candidate still reports v0.6.2"
+            exit 0
+          fi
+          asset="tokenfold-$TARGET"
+          if [[ "$RUNNER_OS" == Windows ]]; then asset+=".exe"; fi
+          curl --fail --silent --show-error --location --proto '=https' --retry 2 --max-time 45 \
+            "https://github.com/snchimata/tokenfold/releases/download/v0.6.2/$asset" -o "$asset"
+          python scripts/smoke-native-install.py artifact "$TARGET" --previous v0.6.2 "$asset" "$PREVIOUS_SHA256"
 
   container-rehearsal:
     if: github.event_name == 'workflow_dispatch'

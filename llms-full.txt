@@ -45,6 +45,11 @@ version preserves its bytes and timestamps. Using a new version directory
 rather than overwriting an older installation leaves the previous version
 available; the offline upgrade contract verifies this with fixture archives.
 
+For 0.7 candidates, the manual workflow also downloads the published 0.6.2 CLI
+for each native target, checks it against the pinned SHA-256 before execution,
+and rehearses an upgrade in a separate temporary directory. A development
+build still reporting 0.6.2 supplies no upgrade evidence.
+
 On a supported native host, the offline rehearsal can also seed a published
 older CLI whose SHA-256 you have verified independently:
 

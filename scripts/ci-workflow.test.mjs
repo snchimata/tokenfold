@@ -532,7 +532,13 @@ test("manual release rehearsal executes the verified native installer pair on fi
     assert.ok(smoke.includes(runner), "missing native runner " + runner);
   }
   assert.match(smoke, /name: tokenfold-\$\{\{ matrix\.target \}\}/);
-  assert.match(smoke, /smoke-native-install\.py artifact/);
+  const pins = [...smoke.matchAll(/previous_sha256: ([a-f0-9]{64})}/g)];
+  assert.equal(pins.length, 5);
+  assert.equal(new Set(pins.map(pin => pin[1])).size, 5);
+  assert.ok(smoke.includes('PREVIOUS_SHA256: ${{ matrix.previous_sha256 }}'));
+  assert.ok(smoke.includes('python scripts/smoke-native-install.py artifact "$TARGET"\n'));
+  assert.ok(smoke.includes('releases/download/v0.6.2/$asset'));
+  assert.ok(smoke.includes('smoke-native-install.py artifact "$TARGET" --previous v0.6.2 "$asset" "$PREVIOUS_SHA256"'));
   assert.doesNotMatch(smoke, /cargo build|attestations: write|id-token: write|contents: write/);
 });
 
