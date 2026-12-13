@@ -11,7 +11,7 @@ from types import SimpleNamespace
 sdk = Path(sys.argv[1])
 sys.path.insert(0, str(sdk))  # The first, writable install container used pip --target.
 
-from tokenfold import Tokenfold, prepare, prepare_request, restore
+from tokenfold import Tokenfold, UnavailableError, prepare, prepare_request, restore
 from tokenfold.lowlevel import count
 
 assert sys.platform == "linux" and "musl" in sysconfig.get_config_var("HOST_GNU_TYPE")
@@ -60,3 +60,9 @@ with Tokenfold(policy={"deadline_ms": 3000}) as client:
 assert len(source.sends) == 1 and sent is source.sends[0]
 assert sent == prepared.output and sent["messages"][0] is body["messages"][0]
 assert body["messages"][1]["content"] == original
+try:
+    client.prepare("closed")
+except UnavailableError as error:
+    assert error.code == "closed", error.code
+else:
+    raise AssertionError("context exit did not close the installed client")

@@ -18,7 +18,8 @@ fi
 TOKENFOLD_SMOKE_READ_ONLY="$read_only" TOKENFOLD_BINARY_PATH=/not-a-tokenfold-cli node --input-type=module <<'JS'
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
-import { prepare, prepareRequest, restore } from 'tokenfold';
+import { createRequire } from 'node:module';
+import { Tokenfold, prepare, prepareRequest, restore } from 'tokenfold';
 import { count } from 'tokenfold/lowlevel';
 
 assert.equal(process.platform, 'linux');
@@ -45,6 +46,12 @@ assert.equal(prepared.changed, true);
 assert.equal(prepared.output.messages[1].content, '{"rows":[1,2,3,4,5]}');
 assert.equal(prepared.output.messages[0], body.messages[0]);
 assert.equal(body.messages[1].content, original);
+const require = createRequire(import.meta.url);
+assert.ok(require.cache[require.resolve(`@tokenfold/native-linux-${process.arch}-musl`)]);
+const client = new Tokenfold();
+assert.equal((await client.prepare(value)).output, d.output);
+client.close();
+await assert.rejects(client.prepare('closed'), { name: 'UnavailableError', code: 'closed' });
 await assert.rejects(import('tokenfold/cli'), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
 JS
 if [ "$#" -eq 3 ]; then
