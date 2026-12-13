@@ -438,6 +438,7 @@ fn build_policy(
         .reserve_output_tokens(compression.reserve_output_tokens)
         .role_policy(compression.role_policy)
         .excluded_tools(compression.tool_policy.excluded_tools.clone())
+        .protection_rules(compression.tool_policy.protection_rules.clone())
         .protect_reads(compression.tool_policy.protect_reads.unwrap_or(true))
         .read_lifecycle(compression.tool_policy.read_lifecycle.unwrap_or(false))
         .protect_recent_turns(compression.tool_policy.protect_recent_turns)

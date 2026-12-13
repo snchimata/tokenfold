@@ -78,6 +78,7 @@ pub fn compress_gemini_stable_since(
                     if turn < policy.role_policy.frozen_prefix_messages
                         || policy.disabled.iter().any(|id| id == "json_minify")
                         || is_excluded_tool(Some(tool), &policy.excluded_tools)
+                        || super::pack_protects(&policy, Some(tool), "json_object")
                         || original.len() < observation.min_content_tokens
                         || compression.thresholds.min_unit_tokens > pin.thresholds.min_unit_tokens
                     {

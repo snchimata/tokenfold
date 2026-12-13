@@ -7827,6 +7827,92 @@ fn frozen_host_prefix_keeps_full_parallel_batch_on_forward_and_local_routes() {
 }
 
 #[test]
+fn protection_pack_matches_kind_and_tool_and_rejects_a_changed_file() {
+    use tokenfold_core::retrieval_store::hex_sha256;
+
+    let pack = unique_temp_path("private_protection_pack").with_extension("toml");
+    let config = unique_temp_path("proxy_protection_policy").with_extension("toml");
+    let (addr, received) = spawn_echo_upstream_for(4);
+    let upstream = format!("http://{addr}");
+    let mut digests = Vec::new();
+    for kind in ["json_text", "build_log"] {
+        let rules = format!("version = 1\n[[protect]]\nkind = '{kind}'\ntool = 'search'\n");
+        std::fs::write(&pack, &rules).unwrap();
+        std::fs::write(
+            &config,
+            format!(
+                "[policy.protection_pack]\npath = {}\nsha256 = '{}'\n",
+                serde_json::to_string(&pack).unwrap(),
+                hex_sha256(rules.as_bytes())
+            ),
+        )
+        .unwrap();
+        let proxy = ProxyProcess::start_with_env(
+            &upstream,
+            &[
+                "--config",
+                config.to_str().unwrap(),
+                "--observations",
+                "--representation",
+                "folded",
+            ],
+            &[("TOKENFOLD_POLICY_DEADLINE_MS", "1000")],
+        );
+        let send = |tool: &str, protected: bool| {
+            let mut fixture = chat_with_one_tool_result();
+            fixture["messages"][1]["tool_calls"][0]["function"]["name"] = tool.into();
+            fixture["messages"][1]["tool_calls"][0]["id"] = tool.into();
+            fixture["messages"][2]["tool_call_id"] = tool.into();
+            let body = serde_json::to_vec(&fixture).unwrap();
+            let response = ureq::post(proxy.url("/v1/chat/completions"))
+                .header("Content-Type", "application/json")
+                .send(body.as_slice())
+                .unwrap();
+            let digest = response.headers()["x-tokenfold-feature-digest"].clone();
+            assert_eq!(body_text(response), r#"{"echo":true}"#);
+            let forwarded = received.lock().unwrap();
+            if protected {
+                assert_eq!(forwarded.as_slice(), body);
+            } else {
+                assert!(forwarded.len() < body.len(), "{kind}: {tool} should shrink");
+            }
+            digest
+        };
+        send("search", kind == "json_text");
+        // Compare the same unprotected control, independent of a changed transform outcome.
+        digests.push(send("queue_status", false));
+    }
+    assert_ne!(digests[0], digests[1]);
+
+    // A valid rule with a different hash must stop startup, not silently drop protection.
+    std::fs::write(
+        &pack,
+        "version = 1\n[[protect]]\nkind = '*'\ntool = 'private_tool'\n",
+    )
+    .unwrap();
+    let output = Command::new(bin())
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "--upstream",
+            &upstream,
+            "--bind",
+            "127.0.0.1:0",
+            "--idle-exit-secs",
+            "1",
+            "--stateless",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(5), "{stderr}");
+    assert!(!stderr.contains("listening on"));
+    assert!(!stderr.contains("private_protection_pack") && !stderr.contains("private_tool"));
+    std::fs::remove_file(pack).unwrap();
+    std::fs::remove_file(config).unwrap();
+}
+
+#[test]
 fn observation_tool_exclusions_merge_trusted_settings_with_defaults() {
     use serde_json::json;
 

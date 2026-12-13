@@ -70,6 +70,8 @@ pub struct CompressionPolicy {
     pub role_policy: RolePolicy,
     /// Additional tool results that must stay inline; defaults are always enforced by the adapter.
     pub excluded_tools: BTreeSet<String>,
+    /// Additive exclusions for provider tool results. No replacement code runs.
+    pub protection_rules: BTreeSet<crate::config::ProtectionRule>,
     /// Keep recognized file reads protected from pruning unless the call identifies a data file.
     pub protect_reads: bool,
     /// Allow retrieval-backed replacement of superseded reads in reversible provider requests.
@@ -604,6 +606,7 @@ pub struct CompressionPolicyBuilder {
     thresholds: SizeThresholds,
     role_policy: RolePolicy,
     excluded_tools: BTreeSet<String>,
+    protection_rules: BTreeSet<crate::config::ProtectionRule>,
     protect_reads: Option<bool>,
     read_lifecycle: bool,
     protect_recent_turns: usize,
@@ -664,6 +667,11 @@ impl CompressionPolicyBuilder {
 
     pub fn role_policy(mut self, role_policy: RolePolicy) -> Self {
         self.role_policy = role_policy;
+        self
+    }
+
+    pub fn protection_rules(mut self, rules: BTreeSet<crate::config::ProtectionRule>) -> Self {
+        self.protection_rules = rules;
         self
     }
 
@@ -864,6 +872,7 @@ impl CompressionPolicyBuilder {
             thresholds: self.thresholds,
             role_policy: self.role_policy,
             excluded_tools: self.excluded_tools,
+            protection_rules: self.protection_rules,
             protect_reads: self.protect_reads.unwrap_or(true),
             read_lifecycle: self.read_lifecycle,
             protect_recent_turns: self.protect_recent_turns,

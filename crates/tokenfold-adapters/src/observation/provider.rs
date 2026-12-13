@@ -219,7 +219,12 @@ pub(super) fn responses_units<'a>(
                 guard_numbers,
                 diagnostic,
             );
-            if let Some(mut units) = units {
+            if let Some(mut units) = units
+                && !units.iter().any(|unit| {
+                    // A continuation's output name cannot prove its initiating tool.
+                    super::pack_protects(compression, link.and(tool), unit.kind())
+                })
+            {
                 group.append(&mut units);
             } else {
                 eligible_group = false;
@@ -763,7 +768,11 @@ pub(super) fn gemini_units<'a>(
         selection.expired,
         strict_sdk,
     )
-    .filter(|units| !units.iter().any(|unit| selection.excludes_tool(unit.tool)))
+    .filter(|units| {
+        !units
+            .iter()
+            .any(|unit| selection.excludes_tool(unit.tool) || unit.protected(selection.compression))
+    })
     .unwrap_or_default()
 }
 

@@ -138,9 +138,18 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
         compress_system: policy.role_policy.compress_system,
         compress_user_messages: policy.role_policy.compress_user_messages,
         frozen_prefix_messages: Some(policy.role_policy.frozen_prefix_messages).filter(|&n| n != 0),
-        tool_exclusions_digest: (!policy.excluded_tools.is_empty()).then(|| {
-            hex_sha256(&serde_json::to_vec(&policy.excluded_tools).expect("tool names are strings"))
-        }),
+        tool_exclusions_digest: if !policy.protection_rules.is_empty() {
+            Some(hex_sha256(
+                &serde_json::to_vec(&(&policy.excluded_tools, &policy.protection_rules))
+                    .expect("protection rules are serializable"),
+            ))
+        } else {
+            (!policy.excluded_tools.is_empty()).then(|| {
+                hex_sha256(
+                    &serde_json::to_vec(&policy.excluded_tools).expect("tool names are strings"),
+                )
+            })
+        },
         protect_reads: (!policy.protect_reads).then_some(false),
         read_lifecycle: policy.read_lifecycle.then_some(true),
         protect_recent_turns: Some(policy.protect_recent_turns).filter(|&turns| turns != 0),

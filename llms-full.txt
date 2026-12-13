@@ -771,6 +771,36 @@ batch byte-for-byte after mandatory secret redaction. Provider SDK calls can
 also add names with `policy.exclude_tools` (Python) or `policy.excludeTools`
 (TypeScript); these lists cannot clear trusted exclusions.
 
+To share exclusions by result kind, save a local UTF-8 TOML file:
+
+```toml
+version = 1
+[[protect]]
+kind = "json_text"
+tool = "search"
+```
+
+Review the file, calculate the SHA-256 of its exact bytes, then put the
+absolute path and lowercase digest in trusted configuration:
+
+```toml
+[policy.protection_pack]
+path = "/opt/tokenfold/protect.toml"
+sha256 = "<replace with 64 lowercase hex digits>"
+```
+
+The CLI, proxy and SDK clients load the rules at startup, not on each request.
+Auto-discovered project settings cannot select a pack. A missing file, changed
+digest or invalid rule fails initialization. Use a regular file (not a symlink)
+of at most 64 KiB and 1–256 unique rules. Each rule matches both a case-sensitive
+tool name and a result kind: `json_text`, `json_object`, `build_log`, `diff`
+or `prose`. A single `*` matches any value in that field. An unresolved tool
+name cannot override a matching kind. Matched batches stay out of provider
+unit compression; mandatory redaction still applies. These are data-only
+exclusions, not executable plugins, shell filters or a way to grant access.
+The effective rules contribute to the tool exclusions digest without recording
+the names in the feature snapshot.
+
 For an already authorized pruning request, a matched tool's `keep_ratio`
 overrides the request's general ratio. `max_items` caps the number of inline
 items across eligible arrays in that result. Protected items are never dropped

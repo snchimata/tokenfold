@@ -1116,6 +1116,7 @@ fn build_policy(
         .reserve_output_tokens(effective.reserve_output_tokens)
         .role_policy(effective.role_policy)
         .excluded_tools(effective.tool_policy.excluded_tools.clone())
+        .protection_rules(effective.tool_policy.protection_rules.clone())
         .protect_reads(effective.tool_policy.protect_reads.unwrap_or(true))
         .read_lifecycle(effective.tool_policy.read_lifecycle.unwrap_or(false))
         .protect_recent_turns(effective.tool_policy.protect_recent_turns)

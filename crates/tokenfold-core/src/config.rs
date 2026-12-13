@@ -7,6 +7,9 @@ use std::{
 
 use serde::{Deserialize, de::DeserializeOwned};
 
+mod protection;
+pub use protection::ProtectionRule;
+
 pub const UPSTREAM_PROVIDER_LABELS: [&str; 5] =
     ["ollama", "vllm", "llama.cpp", "openai-compatible", "gemini"];
 
@@ -59,6 +62,8 @@ pub struct PolicySection {
     pub role_policy: RolePolicy,
     #[serde(default)]
     exclude_tools: BTreeSet<String>,
+    // Defer decoding until we know the configuration came from a trusted host.
+    protection_pack: Option<toml::Value>,
     pub protect_reads: Option<bool>,
     pub read_lifecycle: Option<bool>,
     #[serde(default)]
@@ -78,6 +83,7 @@ struct ToolSettings {
 #[derive(Debug, Default, Clone)]
 pub struct ToolPolicySettings {
     pub excluded_tools: BTreeSet<String>,
+    pub protection_rules: BTreeSet<ProtectionRule>,
     pub protect_reads: Option<bool>,
     pub read_lifecycle: Option<bool>,
     pub protect_recent_turns: usize,
@@ -133,6 +139,12 @@ impl PolicySection {
         }
         Ok(ToolPolicySettings {
             excluded_tools: excluded,
+            protection_rules: self
+                .protection_pack
+                .as_ref()
+                .map(protection::load)
+                .transpose()?
+                .unwrap_or_default(),
             protect_reads: self.protect_reads,
             read_lifecycle: self.read_lifecycle,
             protect_recent_turns: self.protect_recent_turns,

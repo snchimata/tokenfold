@@ -221,6 +221,30 @@ struct Eligible<'a> {
     tool: Option<&'a str>,
 }
 
+impl Eligible<'_> {
+    fn kind(&self) -> &'static str {
+        match (self.object, self.format) {
+            (true, _) => "json_object",
+            (_, InputFormat::CommandOutput) => "build_log",
+            (_, InputFormat::GitDiff) => "diff",
+            (_, InputFormat::PlainText) => "prose",
+            _ => "json_text",
+        }
+    }
+
+    fn protected(&self, policy: &CompressionPolicy) -> bool {
+        pack_protects(policy, self.tool, self.kind())
+    }
+}
+
+fn pack_protects(policy: &CompressionPolicy, tool: Option<&str>, kind: &str) -> bool {
+    policy.protection_rules.iter().any(|rule| {
+        (rule.kind == "*" || rule.kind == kind)
+            && (rule.tool == "*"
+                || tool.is_none_or(|name| name.trim().is_empty() || name == rule.tool))
+    })
+}
+
 #[derive(Default)]
 struct UnitReceipts {
     route: Option<&'static str>,
@@ -272,14 +296,7 @@ impl UnitReceipts {
                         && !tokenfold_core::transforms::redaction::contains_secret(name.as_bytes())
                 })
                 .map(str::to_owned),
-            kind: match (unit.object, unit.format) {
-                (true, _) => "json_object",
-                (_, InputFormat::CommandOutput) => "build_log",
-                (_, InputFormat::GitDiff) => "diff",
-                (_, InputFormat::PlainText) => "prose",
-                _ => "json_text",
-            }
-            .into(),
+            kind: unit.kind().into(),
             route: route.into(),
             tokens_before,
             tokens_after,
@@ -2912,7 +2929,9 @@ fn eligible_results<'a>(
             }
             Some(units)
         })();
-        if let Some(units) = units {
+        if let Some(units) = units
+            && !units.iter().any(|unit| unit.protected(compression))
+        {
             eligible.extend(units);
         }
         index = next;
@@ -3093,7 +3112,10 @@ fn anthropic_group<'a>(
             return None;
         }
     }
-    Some(units)
+    (!units
+        .iter()
+        .any(|unit| unit.protected(selection.compression)))
+    .then_some(units)
 }
 
 fn linked_opaque_anthropic_parts(
@@ -6705,6 +6727,120 @@ mod tests {
             output.bytes == ambiguous.as_bytes(),
             "a duplicate function name cannot override the protected name"
         );
+    }
+
+    fn protection_rule(kind: &str, tool: &str) -> CompressionPolicy {
+        let mut policy = compression_policy();
+        policy
+            .protection_rules
+            .insert(tokenfold_core::config::ProtectionRule {
+                kind: kind.into(),
+                tool: tool.into(),
+            });
+        policy
+    }
+
+    #[test]
+    fn protection_pack_keeps_whole_tool_batches_and_unresolved_continuations() {
+        let first = shrinkable_result();
+        let second = first.replace("queue.status", "queue.details");
+        let responses = json!({"model":"gpt-4","input":[
+            {"type":"function_call","call_id":"a","name":"queue","arguments":"{}"},
+            {"type":"function_call","call_id":"b","name":"queue","arguments":"{}"},
+            {"type":"function_call_output","call_id":"a","output":first},
+            {"type":"function_call_output","call_id":"b","output":second}
+        ]});
+        for (format, mut value, path) in [
+            (
+                AdapterFormat::OpenAiChat,
+                chat_with_results(vec![first.clone(), second.clone()]),
+                "/messages/1/tool_calls/0/function/name",
+            ),
+            (AdapterFormat::OpenAiResponses, responses, "/input/0/name"),
+            (
+                AdapterFormat::AnthropicMessages,
+                anthropic_with_results(&first, &second),
+                "/messages/1/content/1/name",
+            ),
+        ] {
+            *value.pointer_mut(path).unwrap() = json!("private");
+            let wire = value.to_string();
+            let run = |kind, tool| {
+                compress_observations(
+                    format,
+                    wire.as_bytes(),
+                    &enabled(),
+                    &protection_rule(kind, tool),
+                )
+                .unwrap()
+            };
+            assert_eq!(
+                run("json_object", "private").compressed_results,
+                2,
+                "{format:?}"
+            );
+            assert_eq!(
+                run("json_text", "other").compressed_results,
+                2,
+                "{format:?}"
+            );
+            for (kind, tool) in [
+                ("json_text", "private"),
+                ("*", "private"),
+                ("json_text", "*"),
+            ] {
+                assert_eq!(run(kind, tool).bytes, wire.as_bytes(), "{format:?}");
+            }
+        }
+        let wire = json!({"previous_response_id":"resp_fixture","input":[
+            {"type":"function_call_output","call_id":"a","name":"public","output":first}
+        ]})
+        .to_string();
+        let run = |policy: &CompressionPolicy| {
+            compress_observations(
+                AdapterFormat::OpenAiResponses,
+                wire.as_bytes(),
+                &enabled(),
+                policy,
+            )
+            .unwrap()
+        };
+        assert_eq!(run(&compression_policy()).compressed_results, 1);
+        assert_eq!(
+            run(&protection_rule("json_text", "private")).bytes,
+            wire.as_bytes()
+        );
+    }
+
+    #[test]
+    fn protection_pack_blocks_gemini_edits_and_previously_committed_replay() {
+        let wire = br#"{"contents":[
+            {"role":"model","parts":[{"functionCall":{"name":"queue","id":"a","args":{}}}]},
+            {"role":"user","parts":[{"functionResponse":{"name":"queue","id":"a",
+                "response":{ "output": { "data": [ 1, 2, 3 ] } }}}]}
+        ]}"#;
+        let protected = protection_rule("json_object", "queue");
+        let fresh = compress_observations(
+            AdapterFormat::GeminiGenerateContent,
+            wire,
+            &enabled(),
+            &protected,
+        )
+        .unwrap();
+        assert_eq!(fresh.bytes, wire.as_slice());
+        let ledger = SessionLedger::new(Duration::from_secs(60), 4);
+        let run = |policy: &CompressionPolicy| {
+            compress_gemini_stable_since(
+                "gemini-2.5-flash",
+                wire,
+                &enabled(),
+                policy,
+                (&ledger, "pinned"),
+                Instant::now(),
+            )
+        };
+        assert_eq!(run(&compression_policy()).unwrap().0.compressed_results, 1);
+        assert!(run(&protected).is_none());
     }
 
     #[test]

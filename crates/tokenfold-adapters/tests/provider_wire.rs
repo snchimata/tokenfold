@@ -1420,6 +1420,54 @@ fn native_read_protection_requires_a_confident_single_data_path() {
 }
 
 #[test]
+fn protection_pack_is_pinned_at_sdk_open_and_cannot_be_weakened_by_requests() {
+    use tokenfold_adapters::sdk::{SdkClient, client_prepare_request_json};
+    use tokenfold_core::retrieval_store::hex_sha256;
+    let root = std::env::temp_dir().join(format!("tokenfold-sdk-pack-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let pack = root.join("protect.toml");
+    let config = root.join("policy.toml");
+    let rules = "version=1\n[[protect]]\nkind='json_text'\ntool='queue'\n";
+    std::fs::write(&pack, rules).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "[policy.protection_pack]\npath={}\nsha256='{}'\n",
+            json!(pack),
+            hex_sha256(rules.as_bytes())
+        ),
+    )
+    .unwrap();
+    let settings = json!({"config_path":config}).to_string();
+    let client = SdkClient::open(&settings).unwrap();
+    std::fs::write(&pack, rules.replace("queue", "other")).unwrap();
+    assert!(SdkClient::open(&settings).is_err());
+    for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
+        .into_iter()
+        .zip(&FIXTURES)
+    {
+        let body = fixture.render(
+            "queue-1",
+            "queue-1",
+            &fixture.wire(&reversible_rows().to_string()),
+        );
+        let options = json!({"fidelity":"lossy","allow_unrecoverable":true,"policy":{"keep_ratio":0.4,"exclude_tools":[]}});
+        let baseline = native_request(protocol, &body, options.clone());
+        assert_ne!(baseline["output"], body);
+        let wire = json!({"protocol":protocol,"request":body,"options":options});
+        let result: Value =
+            serde_json::from_str(&client_prepare_request_json(&client, &wire.to_string()).unwrap())
+                .unwrap();
+        assert_eq!(result["output"], body, "{protocol}");
+        assert_ne!(
+            baseline["receipt"]["feature_digest"],
+            result["receipt"]["feature_digest"]
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn native_tool_exclusions_keep_lossy_outputs_exact_and_change_the_policy_digest() {
     for (protocol, fixture) in ["openai_chat", "anthropic_messages", "openai_responses"]
         .into_iter()

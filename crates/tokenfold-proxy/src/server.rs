@@ -1274,6 +1274,7 @@ fn compression_builder(
         .reserve_output_tokens(config.reserve_output_tokens)
         .role_policy(config.role_policy)
         .excluded_tools(config.tool_policy.excluded_tools.clone())
+        .protection_rules(config.tool_policy.protection_rules.clone())
         .protect_reads(config.tool_policy.protect_reads.unwrap_or(true))
         .read_lifecycle(config.tool_policy.read_lifecycle.unwrap_or(false))
         .protect_recent_turns(config.tool_policy.protect_recent_turns)

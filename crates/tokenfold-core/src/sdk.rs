@@ -109,6 +109,7 @@ struct PreparePolicy {
     #[serde(deserialize_with = "present")]
     frozen_prefix_messages: Option<usize>,
     exclude_tools: BTreeSet<String>,
+    protection_rules: BTreeSet<crate::config::ProtectionRule>,
     #[serde(deserialize_with = "present")]
     protect_reads: Option<bool>,
     #[serde(deserialize_with = "present")]
@@ -367,6 +368,7 @@ fn prepare_policy(
             frozen_prefix_messages,
         })
         .excluded_tools(settings.exclude_tools.clone())
+        .protection_rules(settings.protection_rules.clone())
         .protect_reads(settings.protect_reads.unwrap_or(true))
         .read_lifecycle(settings.read_lifecycle.unwrap_or(false))
         .protect_recent_turns(settings.protect_recent_turns.unwrap_or_default())

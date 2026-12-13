@@ -6772,6 +6772,27 @@ fn tool_exclusions_in_host_policy_survive_worktree_config_discovery() {
     );
     assert!(discovered["protect_reads"].is_null());
     assert!(discovered["read_lifecycle"].is_null());
+    let pack = host.join("rules.toml");
+    let rules = "version=1\n[[protect]]\nkind='diff'\ntool='private_fixture_tool'\n";
+    std::fs::write(&pack, rules).unwrap();
+    std::fs::write(host.join("config.toml"),format!(
+        "[policy]\nexclude_tools = [\"private_fixture_tool\"]\n[policy.protection_pack]\npath={}\nsha256='{}'\n",
+        serde_json::json!(pack),tokenfold_core::retrieval_store::hex_sha256(rules.as_bytes())
+    )).unwrap();
+    std::fs::write(
+        project.join("tokenfold.toml"),
+        "[policy.protection_pack]\npath='untrusted'\nsha256='bad'\n",
+    )
+    .unwrap();
+    let pinned = status(&root);
+    assert_ne!(
+        pinned["tool_exclusions_digest"],
+        trusted["tool_exclusions_digest"]
+    );
+    assert_eq!(
+        status(&project)["tool_exclusions_digest"],
+        pinned["tool_exclusions_digest"]
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 

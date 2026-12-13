@@ -125,6 +125,12 @@ fn config_defaults(
             tools.protect_recent_turns.into(),
         );
     }
+    if !tools.protection_rules.is_empty() {
+        policy.insert(
+            "protection_rules".into(),
+            serde_json::to_value(&tools.protection_rules).map_err(|_| "bad_option")?,
+        );
+    }
     if !tools.excluded_tools.is_empty() {
         policy.insert(
             "exclude_tools".into(),
@@ -180,10 +186,12 @@ fn merge_defaults(defaults: &mut Map<String, Value>, options: Map<String, Value>
         if key == "policy" {
             match (defaults.get_mut("policy"), value) {
                 (Some(Value::Object(default)), Value::Object(mut given)) => {
-                    if let (Some(Value::Array(host)), Some(Value::Array(request))) =
-                        (default.get("exclude_tools"), given.get_mut("exclude_tools"))
-                    {
-                        request.extend(host.iter().cloned());
+                    for key in ["exclude_tools", "protection_rules"] {
+                        if let (Some(Value::Array(host)), Some(Value::Array(request))) =
+                            (default.get(key), given.get_mut(key))
+                        {
+                            request.extend(host.iter().cloned());
+                        }
                     }
                     if default.get("protect_reads") == Some(&Value::Bool(true))
                         && given.get("protect_reads") == Some(&Value::Bool(false))
@@ -840,10 +848,10 @@ mod tests {
     fn tool_exclusions_from_config_defaults_and_calls_are_additive() {
         let mut defaults = serde_json::Map::from_iter([(
             "policy".to_owned(),
-            serde_json::json!({"exclude_tools":["configured"],"protect_reads":true}),
+            serde_json::json!({"exclude_tools":["configured"],"protect_reads":true,"protection_rules":[{"kind":"diff","tool":"review"}]}),
         )]);
         for options in [
-            serde_json::json!({"policy":{"exclude_tools":["client"]}}),
+            serde_json::json!({"policy":{"exclude_tools":["client"],"protection_rules":[]}}),
             serde_json::json!({"policy":{"exclude_tools":["request"],"protect_reads":false}}),
         ] {
             merge_defaults(&mut defaults, options.as_object().unwrap().clone());
@@ -856,6 +864,10 @@ mod tests {
                 .into()
         );
         assert_eq!(parsed.policy.protect_reads, Some(true));
+        assert_eq!(
+            parsed.policy.protection_rules.first().unwrap().tool,
+            "review"
+        );
     }
 
     #[test]
