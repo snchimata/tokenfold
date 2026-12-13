@@ -3322,7 +3322,7 @@ fn dashboard_response(config: &ProxyConfig, path: &str) -> (u16, Response<BodyRe
                 Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap(),
             );
             response.add_header(Header::from_bytes("Content-Security-Policy",
-                "default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'").unwrap());
+                "default-src 'none'; style-src 'self'; img-src data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'").unwrap());
             response.add_header(Header::from_bytes("Referrer-Policy", "no-referrer").unwrap());
             (status, response)
         }

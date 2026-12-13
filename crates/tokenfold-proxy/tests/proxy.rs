@@ -1712,6 +1712,7 @@ fn dashboard_and_config_are_private_read_only_and_self_contained() {
                 .unwrap();
             assert!(policy.contains("default-src 'none'"));
             assert!(policy.contains("style-src 'self'"));
+            assert!(policy.split(';').any(|rule| rule.trim() == "img-src data:"));
         }
         let body = body_text(response);
         for forbidden in [
@@ -1728,6 +1729,7 @@ fn dashboard_and_config_are_private_read_only_and_self_contained() {
         }
         if path == "/dashboard" {
             assert!(body.contains("/dashboard/style.css"));
+            assert!(body.contains(r#"rel="icon" href="data:,""#));
         } else if path == "/config" {
             let config: serde_json::Value = serde_json::from_str(&body).unwrap();
             assert_eq!(config["mode"], "observe");
