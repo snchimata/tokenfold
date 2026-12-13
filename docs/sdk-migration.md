@@ -133,8 +133,10 @@ contain provider usage, billed savings, or per-request metadata.
 
 Both the session and ledger report `saved_cost` in USD and
 `saved_cost_basis="estimated"` for applied input savings. The rate comes
-from the bundled standard text price table for the explicit preparation
-model or the provider request model, not a tokenizer override. Cache
+from the standard text price table for the explicit preparation
+model or the provider request model, not a tokenizer override. An explicit
+model profile enables [local price overrides](configuration.md#local-text-price-overrides);
+a provider wire model alone does not grant access to local configuration. Cache
 discounts, output charges and actual billing are outside this estimate.
 Observe projections never contribute. Both fields are null if no counted
 call has a known rate or if any positive savings lack a rate, including

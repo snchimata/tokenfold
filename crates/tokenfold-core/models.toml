@@ -1,5 +1,6 @@
 # Published API limits as checked on this date, not a live availability guarantee.
 as_of = "2026-12-07"
+pricing_as_of = "2026-12-13"
 
 # https://developers.openai.com/api/docs/guides/conversation-state
 [models."gpt-4o-2024-08-06"]

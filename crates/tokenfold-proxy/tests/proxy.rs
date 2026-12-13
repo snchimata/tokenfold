@@ -9679,6 +9679,89 @@ fn retrieve_post_route_rejects_a_body_with_no_reference() {
 // ---- /stats, /v1/retrieve/stats ----
 
 #[test]
+fn pricing_override_controls_budget_admission_settlement_and_route_validation() {
+    let dir = unique_temp_path("pricing_override");
+    std::fs::create_dir(&dir).unwrap();
+    let table = dir.join("models.toml");
+    std::fs::write(
+        &table,
+        "[pricing.\"gpt-4o\"]\ninput=500\ncached=250\noutput=1000\n",
+    )
+    .unwrap();
+
+    // The request fits 40 microdollars only at the override. Each reply costs exactly 20.
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", upstream.server_addr());
+    let proxy = ProxyProcess::start_with_env(
+        &origin,
+        &[
+            "--workers",
+            "1",
+            "--no-env-proxy",
+            "--budget-usd",
+            "0.000040",
+        ],
+        &[("TOKENFOLD_CONFIG_DIR", dir.to_str().unwrap())],
+    );
+    let provider = thread::spawn(move || {
+        for _ in 0..2 {
+            let request = upstream
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            request.respond(Response::from_string(
+                r#"{"usage":{"prompt_tokens":20,"completion_tokens":10,"total_tokens":30}}"#,
+            ).with_header(Header::from_bytes("Content-Type", "application/json").unwrap())).unwrap();
+        }
+        upstream
+    });
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    for status in [200, 200, 429] {
+        let reply = client
+            .post(proxy.url("/v1/chat/completions"))
+            .header("Content-Type", "application/json")
+            .send(&chat_request("gpt-4o", false))
+            .unwrap();
+        assert_eq!(reply.status(), status);
+        body_text(reply);
+    }
+    assert!(provider.join().unwrap().try_recv().unwrap().is_none());
+    drop(proxy);
+
+    // The bundled discount reverses under these rates; even advice must reject the route.
+    let routes = dir.join("routes.json");
+    std::fs::write(&routes, r#"{"gpt-4o":"gpt-4.1"}"#).unwrap();
+    let output = Command::new(bin())
+        .args([
+            "--upstream",
+            &origin,
+            "--insecure-upstream",
+            "--no-env-proxy",
+            "--bind",
+            "127.0.0.1:0",
+            "--idle-exit-secs",
+            "1",
+            "--model-routes",
+        ])
+        .arg(&routes)
+        .env_remove("TOKENFOLD_CONFIG")
+        .env("TOKENFOLD_CONFIG_DIR", &dir)
+        .output()
+        .unwrap();
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(5), "{error}");
+    assert!(error.contains("lower-cost model routes"), "{error}");
+    std::fs::remove_file(routes).unwrap();
+    std::fs::remove_file(table).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn model_routes_advise_unless_enforced_and_charge_the_effective_model() {
     let routes = unique_temp_path("model_routes");
     std::fs::write(&routes, r#"{"gpt-4o":"gpt-4.1"}"#).unwrap();

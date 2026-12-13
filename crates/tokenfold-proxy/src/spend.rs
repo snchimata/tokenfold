@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use tokenfold_adapters::AdapterFormat;
 use tokenfold_core::{
     measurement::{CompletionState, MeasurementEvent, ProviderUsage, UsageDisposition},
-    models::{ModelProvider, estimated_cost_nanos, model_for_id},
+    models::{ModelProvider, ModelRegistry, configured_registry},
 };
 
 pub(crate) struct Budget {
@@ -27,6 +27,7 @@ pub(crate) struct Permit<'a> {
     budget: &'a Budget,
     window: MutexGuard<'a, Window>,
     model: String,
+    registry: &'static ModelRegistry,
     fallback: Option<u64>,
 }
 
@@ -87,9 +88,12 @@ impl Budget {
                 serde_json::from_slice::<Request>(body).ok()?.model,
             )
         };
-        let spec = model_for_id(provider, &model).ok()??;
+        let registry = configured_registry().ok()?;
+        let spec = registry
+            .get(&model)
+            .filter(|spec| spec.provider == provider)?;
         let estimate = |output| {
-            estimated_cost_nanos(
+            registry.estimated_cost_nanos(
                 &model,
                 &ProviderUsage {
                     prompt_tokens: Some(input),
@@ -106,6 +110,7 @@ impl Budget {
             budget: self,
             window,
             model,
+            registry,
             fallback,
         })
     }
@@ -151,7 +156,8 @@ impl Permit<'_> {
             {
                 return None;
             }
-            estimated_cost_nanos(&self.model, event.provider_usage.as_ref()?)
+            self.registry
+                .estimated_cost_nanos(&self.model, event.provider_usage.as_ref()?)
         });
         self.charge(charge);
     }

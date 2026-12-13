@@ -469,7 +469,9 @@ fn prepare_policy(
             .map_err(bad_option)?
             .ok_or_else(|| ErrorData::new(Code::BadOption))?;
         policy.sdk_model = Some(model);
-        policy.sdk_input_rate_nanos = crate::models::input_rate_nanos(name, model.provider);
+        policy.sdk_input_rate_nanos = crate::models::configured_registry()
+            .map_err(bad_option)?
+            .input_rate_nanos(name, model.provider);
     }
     policy.pruning_query = query;
     Ok(policy)

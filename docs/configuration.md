@@ -545,7 +545,7 @@ as `content`: the `messages` shortcut has no model ID. To override limits for
 exact model IDs, put a `models.toml` containing
 `[models."<model-id>"]` tables in `$TOKENFOLD_CONFIG_DIR` or the normal user
 configuration directory. Use the same fields as the bundled table without
-its top-level date. Model overrides are read once per process when needed.
+its top-level dates. Model overrides are read once per process when needed.
 For a matched provider request, the selected local encoding also drives
 compression and unit counts, even when the reserve is off. Approximate
 models and overrides with `is_exact = false` are reported as estimates.
@@ -919,6 +919,30 @@ A refusal returns HTTP 429 with `Retry-After` in seconds. A body larger than the
 entire TPM allowance must be reduced. At 4,096 active keys new credentials are
 refused rather than evicting live limits. Restarting clears all windows.
 
+### Local text price overrides
+
+The bundled `models.toml` records `pricing_as_of` independently of the model
+limits date. Override rates in the trusted user configuration directory's
+`models.toml`, **not** the project config or proxy route file. For example,
+these illustrative contract rates are in integer USD nanodollars per token
+(1,000 equals $1 per million tokens):
+
+```toml
+[pricing."gpt-4o"]
+input = 500
+cached = 250
+output = 1000
+```
+
+Each entry replaces the whole rate card. Supply positive `input` and `output`
+and nonnegative `cached`. Anthropic entries also require `write_5m` and
+`write_1h`; other providers reject them. Add a matching `[models."..."]`
+profile for a new ID. Changing the provider of a bundled ID removes its
+inherited prices. Unknown IDs are never priced by prefix or tokenizer.
+Restart to reload. Overrides affect proxy spend accounting and explicitly
+configured SDK model lookups. Routing must pass both the bundled and local
+price and capacity checks; an override cannot authorize a new routing pair.
+
 ### Cost-aware model routes
 
 `--model-routes FILE` loads a local JSON object of exact model IDs at startup.
@@ -960,7 +984,8 @@ before dispatch. Local controls, GET, HEAD and token-count routes are exempt.
 Disabling compression or bypassing it does not bypass this check.
 
 The proxy prices complete reported usage using the dated standard text rates
-in `crates/tokenfold-core/models.toml`. These are estimates, not invoices.
+in `crates/tokenfold-core/models.toml` with any trusted local rate overrides.
+These are estimates, not invoices.
 Cache read/write accounting follows each provider; unspecified Claude write
 durations use the five-minute rate. Tools, storage, non-text inputs, regional
 pricing and nonstandard tiers are not covered. For missing, inconsistent or

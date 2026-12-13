@@ -41,7 +41,12 @@ impl ModelRoutes {
         for (from, to) in map {
             let Value::String(to) = to else { return None };
             let provider = cheaper_text_route(&from, &to)?;
-            if provider == ModelProvider::Gemini {
+            if provider == ModelProvider::Gemini
+                || tokenfold_core::models::configured_registry()
+                    .ok()?
+                    .cheaper_text_route(&from, &to)
+                    != Some(provider)
+            {
                 return None;
             }
             rules.insert(from, (to, provider));
