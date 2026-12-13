@@ -43,6 +43,26 @@ and [SharedContext](sdk-migration.md).
   data may fall outside redaction. Review what can leave the provider boundary,
   and never send synthetic receipts as evidence that real data was safe.
 
+### Explicit gateway, not TLS interception
+
+Tokenfold does not install a root certificate, intercept another site's
+TLS, or provide remote control through a man-in-the-middle proxy. Configure
+clients to use a dedicated endpoint that you own. If a client cannot select
+one, leave its connection direct. Do not disable certificate verification.
+
+For example, an operator using Caddy can configure an explicit HTTPS site
+with [client certificate verification](https://caddyserver.com/docs/caddyfile/directives/tls).
+Use a dedicated client CA for authorized callers. Allow only the exact
+forwarding method and path needed, such as `POST /v1/messages`, and reject
+other requests before [reverse proxying](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
+to the private loopback listener. Set the upstream Host to the loopback
+address and port. Never expose control routes or relay caller-selected
+Tokenfold routing headers. The proxy sees the gateway as a trusted local
+peer: enforce authentication and authorization at the gateway itself.
+Verify an untrusted certificate, an unexpected path and an unauthenticated
+request all fail before permitting real traffic. This is an operator
+integration, not a bundled or qualified gateway.
+
 ## Offline and air-gapped use
 
 Pre-stage verified packages, runtime dependencies, and any explicitly approved

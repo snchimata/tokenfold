@@ -119,6 +119,17 @@ Source: https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/limitati
 
 # Limitations
 
+- **No shared Redis state.** Keep [session affinity](deployment.md#multiple-replicas-and-session-affinity)
+  for requests that rely on a replica's history or stored originals.
+- **No transparent TLS interception.** Use an [explicit authenticated gateway](security-model.md#explicit-gateway-not-tls-interception)
+  or leave the client direct. Bedrock signing belongs in the client SDK or
+  [your signing gateway](deployment.md#bedrock-through-a-signing-gateway).
+- **No cc-switch reconciliation.** Tokenfold does not poll or rewrite a
+  separate profile manager's settings. For a single Claude session, inspect
+  `tokenfold launch claude --dry-run`, then use `tokenfold launch claude`
+  without project settings. The normal route is scoped to the child process.
+  Don't switch providers mid-session; exit, select the intended profile,
+  check the new route and relaunch. A preview is not proof of forwarding.
 - **Fidelity and recovery are different.** Lossless or exactly reversible
   transforms can change the representation a model sees. Verify task success
   on held-out examples before relying on an unfamiliar representation or an
@@ -203,6 +214,26 @@ and [SharedContext](sdk-migration.md).
   Opaque bytes, unusual encodings, custom credentials and private non-secret
   data may fall outside redaction. Review what can leave the provider boundary,
   and never send synthetic receipts as evidence that real data was safe.
+
+### Explicit gateway, not TLS interception
+
+Tokenfold does not install a root certificate, intercept another site's
+TLS, or provide remote control through a man-in-the-middle proxy. Configure
+clients to use a dedicated endpoint that you own. If a client cannot select
+one, leave its connection direct. Do not disable certificate verification.
+
+For example, an operator using Caddy can configure an explicit HTTPS site
+with [client certificate verification](https://caddyserver.com/docs/caddyfile/directives/tls).
+Use a dedicated client CA for authorized callers. Allow only the exact
+forwarding method and path needed, such as `POST /v1/messages`, and reject
+other requests before [reverse proxying](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
+to the private loopback listener. Set the upstream Host to the loopback
+address and port. Never expose control routes or relay caller-selected
+Tokenfold routing headers. The proxy sees the gateway as a trusted local
+peer: enforce authentication and authorization at the gateway itself.
+Verify an untrusted certificate, an unexpected path and an unauthenticated
+request all fail before permitting real traffic. This is an operator
+integration, not a bundled or qualified gateway.
 
 ## Offline and air-gapped use
 
@@ -3848,6 +3879,60 @@ Clients reaching the proxy from a non-loopback peer must send the proxy
 secret as `X-TokenFold-Proxy-Token`; reserve `Authorization` for the provider.
 Publishing a port on host loopback does not guarantee the container sees
 a loopback peer.
+
+## Multiple replicas and session affinity
+
+Tokenfold has no Redis backend or shared replay service. Deterministic
+transforms can run on any replica with the same input, policy, tokenizer
+and version. That does **not** make recovery data interchangeable. Give
+each replica its own private data directory and ledger. Never point
+concurrent writers at the same session files.
+
+At an authenticated gateway, pin each tenant's conversation to one
+replica using a stable, opaque session identifier. Route follow-ups,
+retrieval and expansion to that same replica. Don't derive affinity from
+prompt text or put credentials in routing keys. Keep the replica and its
+store available for the agreed recovery window. If the store is missing,
+stop using references and replay the original content from the client;
+don't silently drop referenced data. Spend limits, metrics and response
+cache entries are local, not fleet-wide.
+
+## Bedrock through a signing gateway
+
+If your client already uses the AWS SDK, prefer [preparing Converse kwargs
+before signing](sdk-migration.md#prepare-a-bedrock-converse-request-before-signing).
+For an unsigned HTTP client, use a gateway **you operate**. This is not a
+native Bedrock endpoint or an AWS credential manager.
+
+1. On a private host, configure the gateway to accept only authenticated
+   requests for a fixed region, allowed models and operations. For this
+   example accept only `POST /model/<approved-model-id>/converse`.
+   Configure the gateway's AWS SDK with its own least-privilege role.
+2. Start Tokenfold on that host with the gateway as its only upstream.
+   Use an isolated client and a trusted configuration without route overrides.
+   Replace the example HTTPS origin with the gateway's actual address.
+
+   ```sh
+   tokenfold-proxy --bind 127.0.0.1:8787 --no-env-proxy --stateless \
+     --upstream https://signer.example.invalid --no-compress
+   ```
+
+3. Send the unsigned [Converse request](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html)
+   to the same path on the loopback proxy. Use a gateway-specific credential,
+   not an AWS key or a Tokenfold proxy token, for gateway authentication.
+   This passthrough does not compress or redact the body. Do not send AWS
+   credentials or already signed requests through this path.
+4. Have the gateway validate the request and construct a **new** SDK call
+   from allowlisted fields. Never forward the incoming authorization, host
+   or signing headers to AWS. The gateway signs the final outbound request
+   using its own credentials and returns the service response. A change to
+   the host, path or body can invalidate a [SigV4 signature](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv-create-signed-request.html).
+
+First check the gateway boundary with a local mock and synthetic data. A
+successful proxy response does not prove that AWS signing works. A Messages
+client such as Claude Code needs a compatible translating gateway, not a
+Converse path substitution. The ordinary Claude launcher refuses native
+cloud-backend mode; do not combine it with a Bedrock backend selector.
 
 ## Daily operation
 

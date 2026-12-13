@@ -6983,6 +6983,48 @@ fn unrelated_routes_keep_non_chat_and_chat_shaped_json_byte_identical() {
 }
 
 #[test]
+fn unsigned_converse_reaches_only_the_configured_signing_gateway() {
+    let gateway = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(
+        &format!("http://{}", gateway.server_addr()),
+        &["--stateless", "--no-env-proxy", "--no-compress"],
+    );
+    let route = "/model/synthetic.fixture-v1:0/converse";
+    let body = br#" { "messages": [{"role":"user","content":[{"text":"\u0041"}]}] } "#;
+    let received = thread::spawn(move || {
+        let mut request = gateway
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.method(), &tiny_http::Method::Post);
+        assert_eq!(request.url(), route);
+        let mut auth = Vec::new();
+        for header in request.headers() {
+            let name = header.field.as_str().as_str().to_ascii_lowercase();
+            assert!(!name.starts_with("x-tokenfold-") && !name.starts_with("x-amz-"));
+            if name == "authorization" {
+                auth.push(header.value.as_str());
+            }
+        }
+        assert_eq!(auth, ["Bearer gateway-fixture"]);
+        let mut raw = Vec::new();
+        request.as_reader().read_to_end(&mut raw).unwrap();
+        assert_eq!(raw, body);
+        request
+            .respond(Response::from_string("unsigned fixture"))
+            .unwrap();
+    });
+    let response = ureq::post(proxy.url(route))
+        .header("Content-Type", "application/json")
+        .header("Authorization", "Bearer gateway-fixture")
+        .header("X-TokenFold-Proxy-Token", "local-fixture")
+        .send(body.as_slice())
+        .unwrap();
+    assert_eq!(body_text(response), "unsigned fixture");
+    received.join().unwrap();
+}
+
+#[test]
 fn unrelated_delete_keeps_json_body_byte_identical() {
     let raw = br#" { "sku": "\u0041\/17", "stock": 1.00e+02 } "#;
     let route = "/v1/inventory";

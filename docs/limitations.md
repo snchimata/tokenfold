@@ -1,5 +1,16 @@
 # Limitations
 
+- **No shared Redis state.** Keep [session affinity](deployment.md#multiple-replicas-and-session-affinity)
+  for requests that rely on a replica's history or stored originals.
+- **No transparent TLS interception.** Use an [explicit authenticated gateway](security-model.md#explicit-gateway-not-tls-interception)
+  or leave the client direct. Bedrock signing belongs in the client SDK or
+  [your signing gateway](deployment.md#bedrock-through-a-signing-gateway).
+- **No cc-switch reconciliation.** Tokenfold does not poll or rewrite a
+  separate profile manager's settings. For a single Claude session, inspect
+  `tokenfold launch claude --dry-run`, then use `tokenfold launch claude`
+  without project settings. The normal route is scoped to the child process.
+  Don't switch providers mid-session; exit, select the intended profile,
+  check the new route and relaunch. A preview is not proof of forwarding.
 - **Fidelity and recovery are different.** Lossless or exactly reversible
   transforms can change the representation a model sees. Verify task success
   on held-out examples before relying on an unfamiliar representation or an

@@ -58,6 +58,60 @@ secret as `X-TokenFold-Proxy-Token`; reserve `Authorization` for the provider.
 Publishing a port on host loopback does not guarantee the container sees
 a loopback peer.
 
+## Multiple replicas and session affinity
+
+Tokenfold has no Redis backend or shared replay service. Deterministic
+transforms can run on any replica with the same input, policy, tokenizer
+and version. That does **not** make recovery data interchangeable. Give
+each replica its own private data directory and ledger. Never point
+concurrent writers at the same session files.
+
+At an authenticated gateway, pin each tenant's conversation to one
+replica using a stable, opaque session identifier. Route follow-ups,
+retrieval and expansion to that same replica. Don't derive affinity from
+prompt text or put credentials in routing keys. Keep the replica and its
+store available for the agreed recovery window. If the store is missing,
+stop using references and replay the original content from the client;
+don't silently drop referenced data. Spend limits, metrics and response
+cache entries are local, not fleet-wide.
+
+## Bedrock through a signing gateway
+
+If your client already uses the AWS SDK, prefer [preparing Converse kwargs
+before signing](sdk-migration.md#prepare-a-bedrock-converse-request-before-signing).
+For an unsigned HTTP client, use a gateway **you operate**. This is not a
+native Bedrock endpoint or an AWS credential manager.
+
+1. On a private host, configure the gateway to accept only authenticated
+   requests for a fixed region, allowed models and operations. For this
+   example accept only `POST /model/<approved-model-id>/converse`.
+   Configure the gateway's AWS SDK with its own least-privilege role.
+2. Start Tokenfold on that host with the gateway as its only upstream.
+   Use an isolated client and a trusted configuration without route overrides.
+   Replace the example HTTPS origin with the gateway's actual address.
+
+   ```sh
+   tokenfold-proxy --bind 127.0.0.1:8787 --no-env-proxy --stateless \
+     --upstream https://signer.example.invalid --no-compress
+   ```
+
+3. Send the unsigned [Converse request](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html)
+   to the same path on the loopback proxy. Use a gateway-specific credential,
+   not an AWS key or a Tokenfold proxy token, for gateway authentication.
+   This passthrough does not compress or redact the body. Do not send AWS
+   credentials or already signed requests through this path.
+4. Have the gateway validate the request and construct a **new** SDK call
+   from allowlisted fields. Never forward the incoming authorization, host
+   or signing headers to AWS. The gateway signs the final outbound request
+   using its own credentials and returns the service response. A change to
+   the host, path or body can invalidate a [SigV4 signature](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv-create-signed-request.html).
+
+First check the gateway boundary with a local mock and synthetic data. A
+successful proxy response does not prove that AWS signing works. A Messages
+client such as Claude Code needs a compatible translating gateway, not a
+Converse path substitution. The ordinary Claude launcher refuses native
+cloud-backend mode; do not combine it with a Bedrock backend selector.
+
 ## Daily operation
 
 Check readiness before routing clients. Keep [metrics](observability.md) local.
