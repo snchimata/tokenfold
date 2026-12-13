@@ -122,6 +122,8 @@ test("Linux service probe uses a separate manager and a namespace-local TLS orig
   assert.match(probe, /test "\$\(readlink \/proc\/self\/ns\/mnt\)" != "\$3"/);
   assert.match(probe, /setpriv --reuid=nobody[\s\S]*env -i[\s\S]*systemd --user/);
   assert.match(probe, /127\.0\.0\.1 localhost api\.anthropic\.com/);
+  assert.match(qualification, /service_restart\}\.py "\$stage\/tests\/spikes\//);
+  assert.match(probe, /python3 -I \/tmp\/fixture\/tests\/spikes\/service_restart\.py "\$cli"/);
   assert.match(probe, /--seconds 1 --service-profile/);
   assert.equal(probe.match(/test "\$elapsed" -lt 10000/g)?.length, 2);
   assert.match(probe, /service uninstall[\s\S]*PASS: systemd lifecycle/);

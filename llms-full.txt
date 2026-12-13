@@ -3312,6 +3312,29 @@ Claude Code 2.1.178 and Copilot CLI 1.0.110 each started their matching
 service and reused its healthy process on a second startup. This does not
 qualify logout behavior or restart timing on other hosts.
 
+## Apply new settings without abandoning a short stream
+
+Edit the trusted file passed to `service install --config` in place, then run:
+
+```sh
+tokenfold service restart
+tokenfold-proxy --healthcheck --bind 127.0.0.1:8787
+```
+
+The old process stops accepting connections and gives active requests time
+to finish. Its `[proxy].shutdown_timeout_secs` (default 10 seconds) applies
+to this restart, not the value in the new file. Past that deadline the proxy
+can terminate an unfinished stream. The service manager may impose a shorter
+deadline. For longer streams, wait for them to finish before restarting.
+Expect a gap in availability until the replacement is ready. If startup
+fails, restore the previous file, restart and recheck health.
+
+Restart rereads configuration and clears process-local state, including the
+response cache and spend counters. It does not rewrite the environment or
+expose an HTTP reload endpoint. For a single request, use
+`X-TokenFold-Preset` or `X-TokenFold-Target-Tokens` instead of restarting;
+the proxy strips these controls before forwarding.
+
 ## Opt in to a persistent Claude Code profile
 
 Use the same trusted absolute proxy and config paths as above. The normal

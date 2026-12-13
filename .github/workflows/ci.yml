@@ -300,7 +300,7 @@ jobs:
           chmod 0755 "$stage"
           mkdir -p "$stage/codex" "$stage/tokenfold" "$stage/tests/spikes" "$stage/tests/fixtures/agent-replay"
           install -m 0755 target/release/{tokenfold,tokenfold-proxy} "$stage/tokenfold/"
-          install -m 0644 tests/spikes/{claude_compaction_loopback,claude_stream_loopback,codex_http_fallback}.py "$stage/tests/spikes/"
+          install -m 0644 tests/spikes/{claude_compaction_loopback,claude_stream_loopback,codex_http_fallback,service_restart}.py "$stage/tests/spikes/"
           install -m 0644 tests/fixtures/agent-replay/claude-compaction.json "$stage/tests/fixtures/agent-replay/"
           printf 'Candidate checkout: %s\n' "$(git rev-parse HEAD)"
           sha256sum "$stage/tokenfold/"{tokenfold,tokenfold-proxy}

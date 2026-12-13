@@ -24,7 +24,7 @@ mkdir -p /run/systemd/system /tmp/fixture/{tokenfold,tests/spikes}
 cd /tmp/fixture
 install -m755 "$stage"/tokenfold/tokenfold{,-proxy} tokenfold/
 install -m755 "$stage/claude" .
-install -m644 "$stage/tests/spikes/claude_stream_loopback.py" tests/spikes/
+install -m644 "$stage"/tests/spikes/{claude_stream_loopback,service_restart}.py tests/spikes/
 # Private TLS fixture for the unmodified, HTTPS-only service profile.
 printf '127.0.0.1 localhost api.anthropic.com\n' >hosts
 mount --bind "$PWD/hosts" /etc/hosts
@@ -70,7 +70,7 @@ exec setpriv --reuid=nobody --regid=nogroup --clear-groups \
     return 1
   }
   "$cli" service install "${paths[@]}"
-  "$cli" service start
+  python3 -I /tmp/fixture/tests/spikes/service_restart.py "$cli"
   test "$(pid)" -gt 0
   for _ in {1..100}; do
     if curl -fsS --max-time 1 http://127.0.0.1:8787/health >/dev/null 2>&1; then break; fi
