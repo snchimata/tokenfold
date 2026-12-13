@@ -122,6 +122,7 @@ pub struct ProxyConfig {
     pub ledger_client: Option<&'static str>,
     pub attribution_agent: Option<String>,
     pub attribution_project: Option<String>,
+    pub attribution_tag: Option<String>,
     pub identity: ProxyIdentity,
     pub attempt_log: Option<Arc<AttemptLog>>,
     pub receipts: Option<ReceiptStore>,
@@ -2303,6 +2304,8 @@ fn handle_passthrough(
         record.surface = "proxy".into();
         record.client = config.ledger_client.map(str::to_owned);
         record.session_id.clone_from(&spec.session_id);
+        record.provider_label.clone_from(&spec.provider_label);
+        record.tag.clone_from(&config.attribution_tag);
         record.agent_label.clone_from(&spec.agent_label);
         record.project_hash.clone_from(&spec.project_hash);
         if vertex_model.is_some() {
@@ -3774,6 +3777,7 @@ mod response_tests {
                 ledger_client: None,
                 attribution_agent: None,
                 attribution_project: None,
+                attribution_tag: None,
                 attempt_log: None,
                 receipts: None,
                 context_limits: crate::context_limit::Limits::default(),

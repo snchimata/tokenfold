@@ -542,6 +542,11 @@ fn gain_groups_are_private_and_today_starts_at_utc_midnight() {
     };
     for args in [
         &["gain", "--by-client", "--by-model"][..],
+        &["gain", "--by-provider", "--by-project"],
+        &["gain", "--by-project", "--by-model"],
+        &["gain", "--by-tag", "--csv"],
+        &["gain", "--by-session", "--scope", "project"],
+        &["gain", "--by-agent", "--reset", "--yes"],
         &["gain", "--by-model", "--reset", "--yes"],
         &["gain", "--by-client", "--csv"],
         &["gain", "--by-model", "--scope", "project"],
@@ -579,4 +584,49 @@ fn gain_groups_are_private_and_today_starts_at_utc_midnight() {
             .unwrap()
             < 86_400
     );
+}
+
+#[test]
+fn gain_attribution_groups_revalidate_labels_and_count_legacy_rows() {
+    let dir = Sandbox::new();
+    let fields = [
+        ("--by-provider", "provider_label", "gemini"),
+        ("--by-project", "project_hash", "0123456789abcdef"),
+        ("--by-tag", "tag", "1111111111111111"),
+        ("--by-agent", "agent_label", "2222222222222222"),
+        ("--by-session", "session_id", "3333333333333333"),
+    ];
+    let mut valid = row("private-valid", 60, 200, 120, false);
+    let mut invalid = row("private-invalid", 60, 100, 50, false);
+    for (_, key, label) in fields {
+        valid[key] = json!(label);
+        invalid[key] = json!("private-untrusted");
+    }
+    let mut legacy = row("private-legacy", 60, 100, 100, true);
+    legacy.as_object_mut().unwrap().remove("project_hash");
+    dir.snapshot("labels", "project", "30d", &[valid, invalid, legacy]);
+    for (flag, _, label) in fields {
+        let run = || {
+            let mut cmd = cli();
+            cmd.arg("--config")
+                .arg(dir.0.join("labels.toml"))
+                .args(["gain", flag]);
+            cmd
+        };
+        let groups = read_json(&run().arg("--json").output().unwrap());
+        assert_eq!(
+            groups,
+            json!([
+                {"label": label, "requests":1, "raw_tokens":200, "compressed_tokens":120, "saved_tokens":80},
+                {"label": "unknown", "requests":2, "raw_tokens":200, "compressed_tokens":150, "saved_tokens":50}
+            ]),
+            "{flag}"
+        );
+        let output = run().output().unwrap();
+        assert!(output.status.success());
+        let report = String::from_utf8(output.stdout).unwrap();
+        assert!(report.contains(label) && report.contains("unknown"));
+        assert!(!report.contains("private"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("private"));
+    }
 }

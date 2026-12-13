@@ -336,16 +336,34 @@ enum Command {
         since: String,
     },
     /// Realized token savings from the local ledger or an offline snapshot rollup.
+    #[command(group(clap::ArgGroup::new("breakdown")
+        .args(["by_model", "by_client", "by_provider", "by_project", "by_tag", "by_agent", "by_session"])
+        .conflicts_with_all(["scope", "series", "merge", "csv", "html", "markdown", "reset"])))]
     Gain {
         /// Limit the report to today, starting at midnight UTC.
         #[arg(long, conflicts_with_all = ["days", "since", "reset", "merge"])]
         today: bool,
         /// Show aggregate savings by recorded model label only.
-        #[arg(long, conflicts_with_all = ["by_client", "scope", "series", "merge", "csv", "html", "markdown", "reset"])]
+        #[arg(long)]
         by_model: bool,
         /// Show aggregate savings by client or ledger surface only.
-        #[arg(long, conflicts_with_all = ["scope", "series", "merge", "csv", "html", "markdown", "reset"])]
+        #[arg(long)]
         by_client: bool,
+        /// Show aggregate savings by provider label only.
+        #[arg(long)]
+        by_provider: bool,
+        /// Show aggregate savings by opaque project ID only.
+        #[arg(long)]
+        by_project: bool,
+        /// Show aggregate savings by tag only.
+        #[arg(long)]
+        by_tag: bool,
+        /// Show aggregate savings by opaque agent ID only.
+        #[arg(long)]
+        by_agent: bool,
+        /// Show aggregate savings by opaque session ID only.
+        #[arg(long)]
+        by_session: bool,
         #[arg(long)]
         scope: Option<String>,
         /// A duration shorthand like "30d", "24h", "90m"; defaults to "30d".
@@ -704,6 +722,11 @@ fn main() {
             today,
             by_model,
             by_client,
+            by_provider,
+            by_project,
+            by_tag,
+            by_agent,
+            by_session,
             days,
             series,
             scope,
@@ -718,16 +741,22 @@ fn main() {
             use tokenfold_core::stats::Breakdown;
             let since = since.or_else(|| days.map(|n| format!("{n}d")));
             let window = (!today).then_some(since.as_deref().unwrap_or("30d"));
+            let dimension = [
+                (by_model, Breakdown::Model),
+                (by_client, Breakdown::Client),
+                (by_provider, Breakdown::Provider),
+                (by_project, Breakdown::Project),
+                (by_tag, Breakdown::Tag),
+                (by_agent, Breakdown::Agent),
+                (by_session, Breakdown::Session),
+            ]
+            .into_iter()
+            .find_map(|(enabled, dimension)| enabled.then_some(dimension));
             if reset {
                 cmd_gain_reset(&global)
             } else if series.is_some() {
                 cmd_daily_gain(&global, window)
-            } else if by_model || by_client {
-                let dimension = if by_model {
-                    Breakdown::Model
-                } else {
-                    Breakdown::Client
-                };
+            } else if let Some(dimension) = dimension {
                 cmd_gain_groups(&global, window, dimension)
             } else {
                 cmd_gain(&global, scope, window, csv, html, markdown, &merge)

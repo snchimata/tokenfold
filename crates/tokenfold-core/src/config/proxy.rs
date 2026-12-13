@@ -19,8 +19,7 @@ pub const DEFAULT_UPSTREAM_TIMEOUT_SECS: u64 = 300;
 const CLAUDE_LAUNCH_UPSTREAM_TIMEOUT_SECS: u64 = 660;
 pub const DEFAULT_UPSTREAM_POOL_MAX_IDLE: u16 = 10;
 pub const DEFAULT_UPSTREAM_POOL_MAX_IDLE_PER_HOST: u16 = 3;
-pub const UPSTREAM_PROVIDER_LABELS: [&str; 5] =
-    ["ollama", "vllm", "llama.cpp", "openai-compatible", "gemini"];
+pub use super::UPSTREAM_PROVIDER_LABELS;
 
 /// HTTP proxy that compresses provider-shaped JSON requests before forwarding them upstream.
 /// Deliberately a separate binary rather than a `tokenfold` subcommand, so the HTTP server and
@@ -198,7 +197,7 @@ pub struct ProxyArgs {
     #[arg(long)]
     pub receipts_dir: Option<PathBuf>,
 
-    /// Operator labels: agent=ID,project=LABEL (either or both). Only hashes are recorded.
+    /// Operator labels: agent=ID,project=LABEL,tag=LABEL (any subset). Only hashes are recorded.
     #[arg(long)]
     pub attribution: Option<String>,
     /// Opt in to a private directory for bounded lossless result-cache snapshots.
@@ -221,6 +220,7 @@ pub struct ResolvedProxyArgs {
     pub claude_service: bool,
     pub attribution_agent: Option<String>,
     pub attribution_project: Option<String>,
+    pub attribution_tag: Option<String>,
     pub args: ProxyArgs,
     pub sources: BTreeMap<String, ProxySource>,
     pub policy: super::PolicySection,
@@ -612,18 +612,19 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
         args.upstream_timeout_secs = args.launcher_exchange_default_secs();
     }
     args.config = loaded;
-    let (mut attribution_agent, mut attribution_project) = (None, None);
+    let (mut attribution_agent, mut attribution_project, mut attribution_tag) = (None, None, None);
     if let Some(value) = &args.attribution {
         let invalid = || {
             invalid_value(
                 sources["attribution"],
-                "invalid proxy attribution; expected agent=ID,project=LABEL (either or both, without duplicates)",
+                "invalid proxy attribution; expected agent=ID,project=LABEL,tag=LABEL (any subset, without duplicates)",
             )
         };
         for entry in value.split(',') {
             let (name, label) = entry.split_once('=').ok_or_else(invalid)?;
             let slot = match name {
                 "agent" if attribution_agent.is_none() => &mut attribution_agent,
+                "tag" if attribution_tag.is_none() => &mut attribution_tag,
                 "project" if attribution_project.is_none() => &mut attribution_project,
                 _ => return Err(invalid()),
             };
@@ -720,6 +721,7 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
     Ok(ResolvedProxyArgs {
         attribution_agent,
         attribution_project,
+        attribution_tag,
         claude_service,
         args,
         sources,
@@ -907,6 +909,7 @@ mod tests {
         for value in [
             "",
             "agent=",
+            "tag=a,tag=b",
             "private-value",
             "user=private-value",
             "agent=private-value/",

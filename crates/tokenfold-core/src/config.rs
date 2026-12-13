@@ -7,6 +7,9 @@ use std::{
 
 use serde::{Deserialize, de::DeserializeOwned};
 
+pub const UPSTREAM_PROVIDER_LABELS: [&str; 5] =
+    ["ollama", "vllm", "llama.cpp", "openai-compatible", "gemini"];
+
 #[cfg(feature = "proxy-config")]
 pub mod proxy;
 

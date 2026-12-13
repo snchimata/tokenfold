@@ -211,6 +211,14 @@ pub struct LedgerRecord {
         skip_serializing_if = "Option::is_none"
     )]
     pub agent_label: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "read_opaque_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub estimator_is_exact: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -646,6 +654,9 @@ pub fn ledger_model(model: &str) -> Option<String> {
 
 #[derive(Clone, Copy)]
 pub enum Breakdown {
+    Provider,
+    Project,
+    Tag,
     Model,
     Client,
     Session,
@@ -720,6 +731,15 @@ pub fn breakdown(records: &[LedgerRecord], dimension: Breakdown) -> Vec<SavingsG
                 correlation_label(record.session_id.as_deref())
             }
             Breakdown::Agent => correlation_label(record.agent_label.as_deref()),
+            Breakdown::Provider => record
+                .provider_label
+                .as_deref()
+                .filter(|name| {
+                    *name == "vertex" || crate::config::UPSTREAM_PROVIDER_LABELS.contains(name)
+                })
+                .unwrap_or("unknown"),
+            Breakdown::Project => correlation_label(record.project_hash.as_deref()),
+            Breakdown::Tag => correlation_label(record.tag.as_deref()),
             Breakdown::Model => match record.model.as_deref() {
                 Some(name @ ("claude" | "gemini")) => name,
                 Some(name) if PUBLIC_MODELS.contains(&name) => name,

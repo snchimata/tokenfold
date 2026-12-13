@@ -120,6 +120,7 @@ fn main() {
     let ResolvedProxyArgs {
         attribution_agent,
         attribution_project,
+        attribution_tag,
         args: cli,
         claude_service,
         sources,
@@ -402,6 +403,7 @@ fn main() {
     let config = server::ProxyConfig {
         attribution_agent,
         attribution_project,
+        attribution_tag,
         started_at: std::time::Instant::now(),
         service_profile: claude_service.then_some("claude"),
         ledger_client: ledger_client(

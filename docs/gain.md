@@ -21,10 +21,12 @@ when comparing with the CLI. A disabled ledger or an empty window returns
 an empty array, not a series of zeroes. This endpoint does not contact an
 upstream provider.
 
-## Compare models or clients
+## Compare savings by attribution
 
 ```sh
 tokenfold gain --today --by-client
+tokenfold gain --by-provider --json
+tokenfold gain --by-project
 tokenfold gain --days 7 --by-model --json
 tokenfold gain --days 30 --by-client --json
 ```
@@ -39,6 +41,11 @@ zero), not projected savings. Groups omit individual requests. They are local
 reports, not mergeable snapshots, and cannot be combined with scope labels,
 CSV, HTML, Markdown, a series, merge or reset.
 
+- **Provider:** `--by-provider` uses supported upstream or route labels, never
+  an inferred host or model. Unlabelled requests appear as `unknown`.
+- **Project, tag, agent or session:** `--by-project`, `--by-tag`, `--by-agent`
+  and `--by-session` show opaque IDs. Missing or nonstandard IDs appear as
+  `unknown`. See [proxy attribution](configuration.md#attribute-proxy-requests).
 - **Model:** public model labels, coarse Claude/Gemini families or opaque model
   IDs. Missing or unrecognized labels appear as `unknown`.
 - **Client:** launcher-owned proxies record `claude` or `codex` and the explicit

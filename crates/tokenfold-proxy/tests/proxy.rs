@@ -10959,7 +10959,9 @@ fn proxy_attribution_stays_local_and_hashes_only_the_effective_labels() {
             "--workers",
             "1",
             "--attribution",
-            "agent=private-worker,project=private-default",
+            "agent=private-worker,project=private-default,tag=private-team",
+            "--upstream-provider",
+            "ollama",
         ],
         &[
             ("TOKENFOLD_ANALYTICS_ENABLED", "true"),
@@ -11020,6 +11022,8 @@ fn proxy_attribution_stays_local_and_hashes_only_the_effective_labels() {
         assert_eq!(event.project_hash.as_deref(), Some(project.as_str()));
         assert_eq!(row.agent_label, event.agent_label);
         assert_eq!(row.project_hash, event.project_hash);
+        assert_eq!(row.provider_label.as_deref(), Some("ollama"));
+        assert_eq!(row.tag, Some(opaque_id("private-team")));
         assert_eq!(row.route.as_deref(), Some("/v1/messages"));
     }
     assert!(!proxy.stderr_snapshot().contains("private-"));

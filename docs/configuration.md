@@ -105,7 +105,8 @@ environment overrides; MCP compression arguments do not load a project config fi
 
 ### Attribute proxy requests
 
-Set either or both defaults with `--attribution agent=reviewer,project=project-73`.
+Set any subset of `--attribution agent=reviewer,project=project-73,tag=team-a`.
+The optional tag is ledger-only; use `tokenfold gain --by-tag` to compare groups.
 This disables automatic proxy reuse. Labels are 1-128 ASCII characters, starting
 with a letter or digit and continuing with letters, digits, dots, underscores or hyphens.
 
