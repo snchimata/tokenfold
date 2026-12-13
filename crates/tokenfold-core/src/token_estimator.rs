@@ -469,6 +469,14 @@ impl TiktokenEstimator {
     ) -> usize {
         let mut cached =
             |slice: &'a [u8]| Self::count_cached_part(slice, cache, || self.count_uncached(slice));
+        // Numeric JSON fields split after the key. Both pinned vocabularies encode
+        // the closing quote + colon as one token, then digits in groups of three.
+        if let Some(digits) = part.strip_prefix(b"\":")
+            && !digits.is_empty()
+            && digits.iter().all(u8::is_ascii_digit)
+        {
+            return 1 + digits.len().div_ceil(3);
+        }
         const PREFIX: &[u8] = b"\":\"";
         let Some(hash) = part.strip_prefix(PREFIX).filter(|bytes| {
             bytes.len() == 64 && bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -486,6 +494,8 @@ impl TiktokenEstimator {
                 } else if index == 0 {
                     // The opening punctuation can join the first letter run.
                     cached(&part[..PREFIX.len() + run.len()])
+                } else if run.len() == 1 {
+                    1
                 } else {
                     cached(run)
                 }
@@ -727,6 +737,23 @@ mod tests {
             }
             assert_eq!(estimator.special_prefix, Some(b'<'));
             assert_eq!(estimator.count_uncached(b"<|endoftext|>"), 1);
+        }
+    }
+
+    #[cfg(feature = "tiktoken")]
+    #[test]
+    fn numeric_json_fields_match_full_encoding_without_filling_the_fragment_cache() {
+        for encoding in ["o200k_base", "cl100k_base"] {
+            let estimator = bundled_encoding(encoding).unwrap();
+            for digits in ["0", "12", "000", "1234", "1234567891234567890"] {
+                let mut cache = std::collections::HashMap::new();
+                let part = format!("\":{digits}");
+                assert_eq!(
+                    estimator.count_json_fragment(part.as_bytes(), &mut cache),
+                    estimator.count_uncached(part.as_bytes())
+                );
+                assert!(cache.is_empty());
+            }
         }
     }
 
