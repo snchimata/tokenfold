@@ -1,5 +1,8 @@
 use std::{fs, path::PathBuf, process::Command};
 
+// A concurrent fork can inherit a fixture's writable executable until exec (Linux ETXTBSY).
+static FIXTURES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -33,6 +36,7 @@ impl Drop for Scratch {
 
 #[test]
 fn update_refuses_to_modify_a_checkout() {
+    let _guard = FIXTURES.lock().unwrap();
     let root = Scratch::new("checkout");
     let output = root
         .command(env!("CARGO_BIN_EXE_tokenfold"))
@@ -48,6 +52,7 @@ fn update_refuses_to_modify_a_checkout() {
 fn update_native_is_explicit_pinned_and_fail_closed() {
     use std::os::unix::fs::PermissionsExt;
 
+    let _guard = FIXTURES.lock().unwrap();
     let root = Scratch::new("native");
     let prefix = root.0.join(".local/share/tokenfold/install");
     let pair = prefix.join(concat!("v", env!("CARGO_PKG_VERSION")));
@@ -144,6 +149,7 @@ exit "$FIXTURE_INSTALL_EXIT"
 fn update_uses_the_owning_manager_and_exact_version() {
     use serde_json::json;
     use std::os::unix::fs::{PermissionsExt, symlink};
+    let _guard = FIXTURES.lock().unwrap();
     let root = Scratch::new("managers");
     let v = env!("CARGO_PKG_VERSION");
     let prefix = root.0.join("prefix with spaces");

@@ -2858,6 +2858,8 @@ mod tests {
         let entry = store.store(b"background expiry", "mine", Some(0)).unwrap();
         let lock = lock_store(&root).unwrap();
         assert!(store.try_gc(None, || false).unwrap().is_none());
+        // A concurrent fork can briefly retain the open file description after drop.
+        lock.unlock().unwrap();
         drop(lock);
         assert!(store.try_gc(None, || true).unwrap().is_none());
         let running = std::cell::Cell::new(false);
