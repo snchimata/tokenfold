@@ -182,9 +182,19 @@ test('fresh packed install outside checkout: public SDK, CLI launcher, missing a
     const packedTestCounts=Object.fromEntries([...installedTests.matchAll(/^# (tests|pass|skipped) (\d+)$/gm)]
       .map(([,key,count])=>[key,Number(count)]));
     assert.ok(packedTestCounts.pass > 0);
-    if (installedSuiteEnv.TOKENFOLD_TEST_PYTHON) {
-      // A green suite with a missing or skipped native close test is not closure evidence.
-      assert.match(installedTests, /^ok \d+ - close rejects an admitted waiting score and concurrent cold warmups own one child$/m);
+    // Count only exact TAP passes: skips and TODOs carry a trailing directive.
+    const closeCases=[
+      'actual session checkpoints prevent custom callbacks after abort or close during counter ID read',
+      'count accessor close cannot admit its returned callback',
+      'paused native Count handoff never starts a callback after cancellation or close',
+    ];
+    if (installedSuiteEnv.TOKENFOLD_TEST_PYTHON) closeCases.push(
+      'queue timeout and close wake waiters and reap the owned child',
+      'close rejects an admitted waiting score and concurrent cold warmups own one child',
+    );
+    const passes=[...installedTests.matchAll(/^ok \d+ - (.+)$/gm)].map(match=>match[1]);
+    for (const name of closeCases) {
+      assert.equal(passes.filter(title=>title===name).length,1,`Expected one installed pass: ${name}`);
     }
     copyFileSync(join(facade,'test/fit-types.ts'),join(install,'fit-types.ts'));
     execFileSync(process.execPath,[join(facade,'node_modules/typescript/bin/tsc'),'--noEmit','--strict','--target','ES2022','--lib','ES2024','--module','NodeNext','--moduleResolution','NodeNext','--typeRoots',join(facade,'node_modules/@types'),'fit-types.ts'],{cwd:install,stdio:'pipe'});
@@ -201,6 +211,6 @@ test('fresh packed install outside checkout: public SDK, CLI launcher, missing a
     const installedManifest=join(install,'node_modules/tokenfold/package.json');
     const mismatch=JSON.parse(readFileSync(installedManifest));mismatch.version='0.0.0';writeFileSync(installedManifest,JSON.stringify(mismatch));
     execFileSync(process.execPath,['--input-type=module','-e',missingCheck],{cwd:install,env:cleanEnv});
-    console.log(`installed artifact receipts ${JSON.stringify({sdk:sdkPack.integrity,native:nativePack.integrity,packedTestCounts,...JSON.parse(output)})}`);
+    console.log(`installed artifact receipts ${JSON.stringify({sdk:sdkPack.integrity,native:nativePack.integrity,packedTestCounts,closeCases,...JSON.parse(output)})}`);
   } finally { rmSync(temp,{recursive:true,force:true}); }
 });
