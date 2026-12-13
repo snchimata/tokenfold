@@ -1,0 +1,7 @@
+# Published macOS Intel/ARM, manylinux ARM/x64 and Windows x64 wheels.
+tokenfold==0.6.2 \
+    --hash=sha256:5f8d8594f89679c739212d5b8cdfd6ae842ded090f4d5f7eac0281e675a103ba \
+    --hash=sha256:64ed774b1d6db5c00a54dc7c1052afed2e82b45e4c649ff9ad8b787a35923ea5 \
+    --hash=sha256:f6b4977a88103986cc022b8afc7b28cc4cef7248d362decdbb4cad5a20c18e53 \
+    --hash=sha256:e80f5c38de079047acf4a5170b65ca55e8caa55938b5ee36acb821284d4faecf \
+    --hash=sha256:bcfcf428a5370303a6d588a0a00430ca4231a667da8f45e6af5f85c206e4b145

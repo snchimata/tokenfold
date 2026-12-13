@@ -73,6 +73,10 @@ jobs:
           python examples/sdk_fit.py
           python scripts/check-release-versions.py
           python scripts/test_release_versions.py
+      - name: Rehearse published wheel replacement and rollback
+        if: matrix.runtime.python == '3.13'
+        shell: bash
+        run: python -I scripts/smoke-wheel-upgrade.py dist/*.whl
       - name: Optional agent integrations (minimum and latest compatible extras)
         if: matrix.platform.target == 'x86_64-unknown-linux-gnu'
         shell: bash
@@ -148,6 +152,15 @@ jobs:
           export TOKENFOLD_TEST_PYTHON
           export TOKENFOLD_TEST_PARITY_PYTHON="$TOKENFOLD_TEST_PYTHON"
           export TOKENFOLD_TEST_BINARY="${{ github.workspace }}/target/release/tokenfold${{ runner.os == 'Windows' && '.exe' || '' }}"
+          if [[ "${{ matrix.runtime.node }}" == 24 ]]; then
+            platform=$(node -p 'process.platform + "-" + process.arch')
+            export TOKENFOLD_TEST_PRIOR_DIR="$RUNNER_TEMP/prior-sdk"
+            mkdir "$TOKENFOLD_TEST_PRIOR_DIR"
+            curl --fail --silent --show-error --retry 3 --max-time 60 \
+              https://registry.npmjs.org/tokenfold/-/tokenfold-0.6.2.tgz -o "$TOKENFOLD_TEST_PRIOR_DIR/tokenfold.tgz"
+            curl --fail --silent --show-error --retry 3 --max-time 60 \
+              "https://registry.npmjs.org/@tokenfold/native-$platform/-/native-$platform-0.6.2.tgz" -o "$TOKENFOLD_TEST_PRIOR_DIR/native-$platform.tgz"
+          fi
           cd packages/tokenfold
           if [[ "${{ matrix.platform.target }}" == x86_64-unknown-linux-gnu && "${{ matrix.runtime.python }}" == 3.11 ]]; then
             # Fetch only pinned fixtures. The packed test verifies integrity and runs offline.

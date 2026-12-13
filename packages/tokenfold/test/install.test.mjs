@@ -134,6 +134,52 @@ test('fresh packed install outside checkout: public SDK, CLI launcher, missing a
     const cleanEnv={...process.env,PATH:'',TOKENFOLD_BINARY_PATH:join(temp,'must-not-run.exe'),
       TOKENFOLD_COMPRESSION_FORMAT:'',
       TOKENFOLD_DATA_DIR:join(temp,'data'),TOKENFOLD_CONFIG_DIR:join(temp,'config'),TOKENFOLD_SDK_OFF:'0'};
+    if (process.env.TOKENFOLD_TEST_PRIOR_DIR) {
+      const pins = {
+        tokenfold: 'QRnFY9KCUqLAoSYUYtKuupC0XpJ4JKDUwKkN2Ed6YO/7gw4fGhdz9Kq6tByUnXrA/lHeig+SFhsgSkgMotCceA==',
+        'native-linux-x64': '4P8GjyWQ03vn7UReqE56ZWjCKUYvld3EZ3wMKzouYQ7mBA2RusVx5dsw8YcckLBiz751fVFk3D++iBpEHcYY+Q==',
+        'native-linux-arm64': 'MD33BmXnSnHYhapF2A0oejDF0WAh3KSjgNnaOoK966v39Qiyk22ALW9ypvwtx0e719nI0gKkL2YTFAQXnD2dbQ==',
+        'native-darwin-x64': 'XNXMQAdB1VGh23V00+Su65JC+K8RrCm99RJAThZzAzCQOWsF2pnTz45HbXLxFn1Z3zLmdDPazvlI0Yaf/2eP3w==',
+        'native-darwin-arm64': 'Bgf8Ijo/ZGtQVAqdwVJr3B7EJ9ko/vE5mmWk2NxmUc9XvLjvfbPK0yT5M+Ibt7uSO/Z9gAINKfVz1fUFFKVFrA==',
+        'native-win32-x64': 'mI6/s0aLHZ5NR8frdIO/mZ52hIJGDvcbFp3QxkQ/DewsdehAcacHCaOaMPN02fuRVyjTQxK1yND6xxMnWd2Lsw==',
+      };
+      const upgrade=join(temp,'upgrade');
+      mkdirSync(upgrade);
+      writeFileSync(join(upgrade,'package.json'),'{"private":true}');
+      const prior=['tokenfold','native-'+platform].map(name=>{
+        const file=name+'.tgz';
+        const bytes=readFileSync(join(process.env.TOKENFOLD_TEST_PRIOR_DIR,file));
+        assert.equal(createHash('sha512').update(bytes).digest('base64'),pins[name]);
+        const path=join(temp,file);
+        writeFileSync(path,bytes,{flag:'wx'});
+        return path;
+      });
+      const binary=join(upgrade,'node_modules/@tokenfold','native-'+platform,'tokenfold.node');
+      let old;
+      for (const phase of ['prior','candidate','rollback']) {
+        const candidate=phase==='candidate';
+        call(['install','--offline','--ignore-scripts','--no-audit','--no-fund','--omit=optional',
+          ...(candidate ? archives : prior)],upgrade);
+        if (phase==='prior') old=readFileSync(binary);
+        assert.ok(readFileSync(binary).equals(candidate ? readFileSync(join(stage,'tokenfold.node')) : old));
+        execFileSync(process.execPath,['--input-type=module','-e',`
+          import * as tf from 'tokenfold';
+          import assert from 'node:assert/strict';
+          import {readFileSync,writeFileSync} from 'node:fs';
+          const fixture=${JSON.stringify(legacy)};
+          if (${candidate}) {
+            assert.equal(tf.fit,undefined);
+            assert.equal(await tf.restore(readFileSync('legacy.folded','utf8')),fixture.original_payload);
+          } else {
+            const folded=(await tf.fit(fixture.request,{targetTokens:100})).requireMet();
+            assert.equal(folded,fixture.proposal_payload);
+            if (${phase==='prior'}) writeFileSync('legacy.folded',folded);
+            assert.equal(readFileSync('legacy.folded','utf8'),folded);
+          }
+        `],{cwd:upgrade,env:cleanEnv});
+      }
+      console.log('verified packed SDK replacement and rollback from 0.6.2 on '+platform);
+    }
     const output=execFileSync(process.execPath,[script],{cwd:install,env:cleanEnv,encoding:'utf8'});
     assert.equal(JSON.parse(output).core,true);
     const installedPackage=join(install,'node_modules/tokenfold');
