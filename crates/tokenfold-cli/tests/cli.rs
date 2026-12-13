@@ -7531,6 +7531,12 @@ fn output_savings_from_log_refuses_unqualified_or_ambiguous_rows() {
     assert!(report["confidence_interval_pct"].is_null());
 
     for invalid in [
+        r#"["1.0","tokenfold.output_holdout","id","provider","model","randomized_by_conversation","provider_reported_completion"]"#.to_owned(),
+        format!("{HOLDOUT_HEADER}\n[\"canary\",\"treatment\",true,0,300]\n"),
+        format!(
+            "{HOLDOUT_HEADER}\n{}\n",
+            row.replace(r#""treatment""#, r#"{"treatment":null}"#)
+        ),
         format!("{HOLDOUT_HEADER}\n{row}\n{row}\n"),
         format!(
             "{HOLDOUT_HEADER}\n{row}\n{}\n",

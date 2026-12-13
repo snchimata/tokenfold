@@ -48,6 +48,14 @@ fn parse<T: DeserializeOwned>(line: &str) -> Option<T> {
     }
     // Inspect keys before deserializing, so duplicate assignments cannot become last-wins.
     let value = tokenfold_core::safety::parse_unambiguous_json(line.as_bytes()).ok()?;
+    // Both record types are flat objects, not Serde's positional structs or tagged arm maps.
+    if value
+        .as_object()?
+        .values()
+        .any(|v| v.is_object() || v.is_array())
+    {
+        return None;
+    }
     serde_json::from_value(value).ok()
 }
 
