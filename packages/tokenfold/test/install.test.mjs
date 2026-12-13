@@ -165,7 +165,7 @@ test('fresh packed install outside checkout: public SDK, CLI launcher, missing a
     assert.ok(mcp.result.tools.every(tool=>tool.name!=='tokenfold_read'));
     // Exercise the wire fixtures against the installed addon, not the checkout copy.
     const suites=['fit.test.mjs','native.test.mjs','parity.test.mjs','sdk-prepare-wire.test.mjs','sdk-wrap-openai.test.mjs',
-      'sdk-wrap-anthropic.test.mjs','sdk-wrap-ai-sdk.test.mjs','sdk-ledger.test.mjs'];
+      'sdk-wrap-anthropic.test.mjs','sdk-wrap-ai-sdk.test.mjs','sdk-handoff.test.mjs','sdk-ledger.test.mjs'];
     for (const name of suites) {
       const source=readFileSync(join(facade,'test',name),'utf8')
         .replaceAll("'../dist/", "'./node_modules/tokenfold/dist/")

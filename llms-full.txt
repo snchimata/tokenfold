@@ -2425,6 +2425,28 @@ contacts a provider. If `TOKENFOLD_SDK_OFF=1`, handoff calls raise
 These methods provide exact handoff and a compact view, not a compressor
 preset. Use `prepare` separately to optimize context intended for a model.
 
+### Run a local handoff with an agent framework
+
+In a fresh Python 3.12 environment with the Tokenfold wheel installed, run
+these commands from the repository root. The optional dependencies are for
+the examples only. No provider key or model call is needed.
+
+```sh
+python -m pip install -r python-tests/requirements-handoff.txt
+python examples/handoff_crewai.py
+python examples/handoff_langgraph.py
+python examples/handoff_agents.py
+```
+
+The CrewAI tools pass a key, the LangGraph nodes keep the original out of
+graph state, and the Agents SDK tool receives its store path through local
+context rather than model-controlled arguments. Each example uses a private
+temporary directory, deletes the entry after reading it, and prints
+`handoff ok`. A production reader needs the same trusted directory and
+namespace as the writer. A key alone never grants access.
+
+### Handoff limits
+
 TTL is in whole seconds (1–604800, default 7 days). Expired values are not
 returned but can remain on disk until deleted or reclaimed when the namespace
 is full. Each namespace holds up to 128 entries of at most 1 MiB of compact

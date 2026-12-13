@@ -1,0 +1,3 @@
+-r requirements-langchain.txt
+crewai==1.15.52
+openai-agents==0.20.0
