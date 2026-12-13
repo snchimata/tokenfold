@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -124,21 +125,32 @@ test("raw proxy transport qualification runs only on a labeled same-repository P
   assert.doesNotMatch(raw, /continue-on-error:|secrets\.|contents: write|\|\| true/);
 });
 
-test("raw proxy qualification exercises both existing ignored tests even if ordinary close fails", () => {
+test("native qualification requires exact transport and SDK passes even when a selector is missing", () => {
   const raw = job("raw-transport-qualification");
-  const tests = readFileSync(new URL("../crates/tokenfold-proxy/tests/proxy.rs", import.meta.url), "utf8").replace(/\r\n/g, "\n");
-  const names = [
+  assert.match(raw, /python -I scripts\/qualify-transport\.py\s*$/);
+  const script = new URL("./qualify-transport.py", import.meta.url);
+  const source = readFileSync(script, "utf8");
+  for (const name of [
     "retrieval_errors_deliver_full_bodies_on_raw_connection_close",
     "retrieval_refusal_delivers_the_full_body_after_client_half_close",
-  ];
-  const command = name => `run: cargo test --locked -j 1 -p tokenfold-proxy --test proxy ${name} -- --ignored --exact --nocapture --test-threads=1`;
-  for (const name of names) {
-    assert.match(tests, new RegExp(`^#\\[ignore = "[^"\\n]+"\\]\\nfn ${name}\\(\\) \\{$`, "m"));
-    assert.equal(workflow.split(command(name)).length, 2);
-  }
-  assert.ok(raw.includes(`id: ordinary_close\n        ${command(names[0])}`));
-  assert.ok(raw.includes(`if: \${{ !cancelled() && (steps.ordinary_close.outcome == 'success' || steps.ordinary_close.outcome == 'failure') }}\n        ${command(names[1])}`));
-  assert.ok(raw.indexOf(command(names[0])) < raw.indexOf(command(names[1])));
+    "a_refused_request_with_a_body_returns_the_refusal_instead_of_resetting",
+    "a_full_worker_queue_refuses_a_normal_expect_request_before_continue",
+    "dashboard_and_config_are_private_read_only_and_self_contained",
+    "close_signal_wins_over_subsequent_session_cancellation_for_queued_work",
+  ]) assert.ok(source.includes('"' + name + '"'), name);
+  const probe = `
+import runpy, sys
+check = runpy.run_path(sys.argv[1])["check"]
+def result(text):
+    return check([sys.executable, "-c", "print(" + repr(text) + ")"], ["expected"])
+summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
+assert result("test expected ... ok\\n" + summary)
+assert not result("test other ... ok\\n" + summary)
+assert not result("test result: ok. 0 passed; 0 failed; 0 ignored;")
+assert not result("test expected ... ok")
+`;
+  execFileSync(process.platform === "win32" ? "python" : "python3",
+    ["-I", "-c", probe, fileURLToPath(script)]);
 });
 
 test("Windows distribution transport checks the shipping binary and rejects empty selections", () => {
@@ -149,13 +161,10 @@ test("Windows distribution transport checks the shipping binary and rejects empt
   assert.match(release, /runs-on: windows-latest/);
   assert.match(release, /contents: read/);
   assert.doesNotMatch(release, /continue-on-error:|contents: write|secrets\./);
-  assert.match(release, /--no-run[\s\S]+cargo build --release --locked --target \$target -p tokenfold-cli -p tokenfold-proxy[\s\S]+& \$harness \$test --include-ignored --exact/);
-  assert.match(release, /1 passed; 0 failed;/);
-  assert.match(release, /if \(\$failed\.Count\) \{ throw/);
-  const selectors = [...release.matchAll(/^ + '([a-z_]+)'$/gm)];
-  assert.equal(selectors.length, 4);
-  const source = readFileSync(new URL("../crates/tokenfold-proxy/tests/proxy.rs", import.meta.url), "utf8");
-  for (const [, name] of selectors) assert.ok(source.includes("fn " + name + "() {"), name);
+  assert.match(release, /--no-run[\s\S]+cargo build --release --locked --target \$target -p tokenfold-cli -p tokenfold-proxy[\s\S]+python -I scripts\/qualify-transport\.py --release "\$harness" "\$proxy"/);
+  assert.match(release, /--release "\$harness" "\$proxy"\s+if \(\$LASTEXITCODE\) \{ exit \$LASTEXITCODE \}/);
+  const runner = readFileSync(new URL("./qualify-transport.py", import.meta.url), "utf8");
+  assert.match(runner, /for name in PROXY:[\s\S]*passed &= check\(\[harness\], \[name\]\)[\s\S]*proxy\.read_bytes\(\)\).digest\(\) != digest/);
 });
 
 test("only superseded PR CI runs share a cancellation group", () => {

@@ -1839,6 +1839,20 @@ fn small_framed_response(reader: &mut impl BufRead, phase: &str) -> (String, Str
     (status, headers, body)
 }
 
+fn complete_refusal(client: TcpStream, code: u16, phase: &str) -> Vec<u8> {
+    let mut reader = BufReader::new(client);
+    let (status, _, body) = small_framed_response(&mut reader, phase);
+    assert!(
+        status.starts_with(&format!("HTTP/1.1 {code} ")),
+        "{phase}: {status:?}"
+    );
+    let trailing = reader
+        .read(&mut [0])
+        .unwrap_or_else(|error| panic!("{phase}: expected clean EOF: {error}"));
+    assert_eq!(trailing, 0, "{phase}: trailing bytes after refusal");
+    body
+}
+
 #[test]
 fn ordinary_websocket_offer_gets_the_complete_http_fallback_response() {
     let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
@@ -8191,27 +8205,21 @@ fn a_refused_request_with_a_body_returns_the_refusal_instead_of_resetting() {
                \r\n\
                2\r\n{}\r\n0\r\n\r\n";
 
-    // The OS still discards an already-written response now and then on this host, so a single
-    // connection cannot be the oracle and neither can a demand for a perfect score. What matters
-    // is that the refusal is deliverable at all: before the drain, zero of these arrived.
-    let mut delivered = 0;
-    for _ in 0..10 {
+    for attempt in 1..=10 {
         let mut stream = TcpStream::connect(&proxy.addr).unwrap();
         stream.write_all(raw.as_bytes()).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let mut response = String::new();
-        let _ = stream.read_to_string(&mut response);
-        if response.starts_with("HTTP/1.1 400") {
-            delivered += 1;
+        let body = complete_refusal(stream, 400, &format!("framing refusal {attempt}/10"));
+        // The parser can reject before the application sees headers.
+        if !body.is_empty() {
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!({"error":"conflicting Content-Length and Transfer-Encoding headers"})
+            );
         }
-        thread::sleep(Duration::from_millis(20));
     }
-    assert!(
-        delivered >= 5,
-        "the refusal must be deliverable, not lost to a connection reset; delivered {delivered}/10"
-    );
 }
 
 // ---- request body size limit ----
@@ -8763,18 +8771,10 @@ fn retrieval_refusal_delivers_the_full_body_after_client_half_close() {
     )
     .unwrap();
     client.shutdown(std::net::Shutdown::Write).unwrap();
-    let mut reader = BufReader::new(client);
-    let (status, _, body) = small_framed_response(&mut reader, "half-close denial");
-    assert!(status.starts_with("HTTP/1.1 403 "), "{status:?}");
+    let body = complete_refusal(client, 403, "half-close denial");
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
         serde_json::json!({"status":"unauthorized","source":"proxy_store"})
-    );
-    assert_eq!(
-        reader
-            .read(&mut [0])
-            .expect("clean EOF after complete denial"),
-        0
     );
 }
 
@@ -8848,23 +8848,9 @@ fn retrieval_errors_deliver_full_bodies_on_raw_connection_close() {
             "GET /v1/retrieve/{hash} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
         )
         .unwrap();
-        let mut response = String::new();
-        let read = client.read_to_string(&mut response);
-        assert!(
-            response.starts_with(&format!("HTTP/1.1 {code} ")),
-            "expected {code}; read={read:?}, response={response:?}"
-        );
-        let (headers, body) = response.split_once("\r\n\r\n").unwrap_or_else(|| {
-            panic!("expected a complete {code}; read={read:?}, response={response:?}")
-        });
-        let length = headers.lines().find_map(|line| {
-            let (key, value) = line.split_once(':')?;
-            key.eq_ignore_ascii_case("Content-Length")
-                .then(|| value.trim().parse::<usize>().unwrap())
-        });
-        assert_eq!(length, Some(body.len()), "read={read:?}");
+        let body = complete_refusal(client, code, &format!("retrieval {code}"));
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(body).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
             expected
         );
     }

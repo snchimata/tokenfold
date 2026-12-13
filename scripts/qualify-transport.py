@@ -1,0 +1,60 @@
+"""Qualify exact native cases. A successful cargo exit with zero matches is not evidence."""
+
+import argparse
+import hashlib
+from pathlib import Path
+import subprocess
+
+PROXY = (
+    "retrieval_errors_deliver_full_bodies_on_raw_connection_close",
+    "retrieval_refusal_delivers_the_full_body_after_client_half_close",
+    "a_refused_request_with_a_body_returns_the_refusal_instead_of_resetting",
+    "a_full_worker_queue_refuses_a_normal_expect_request_before_continue",
+    "oversized_request_bodies_are_rejected_with_a_reason_before_forwarding",
+    "proxy_config_table_env_and_flags_apply_in_precedence_order",
+    "stats_separate_admission_and_worker_refusals_from_terminal_rate_limits",
+    "dashboard_and_config_are_private_read_only_and_self_contained",
+)
+SDK = (
+    "close_signal_wins_over_subsequent_session_cancellation_for_queued_work",
+    "close_wakes_active_waiters_and_preserves_caller_scratch",
+    "concurrent_close_callers_both_observe_reaped_process",
+)
+
+
+def check(command, names):
+    result = subprocess.run(
+        [*command, "--include-ignored", "--exact", "--test-threads=1", "--color", "never", *names],
+        stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+    )
+    print(result.stdout, flush=True)
+    lines = result.stdout.splitlines()
+    missing = [name for name in names if f"test {name} ... ok" not in lines]
+    if missing:
+        print("Failed or missing:", ", ".join(missing), flush=True)
+    summary = f"test result: ok. {len(names)} passed; 0 failed; 0 ignored;"
+    return result.returncode == 0 and not missing and any(line.startswith(summary) for line in lines)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--release", nargs=2, type=Path, metavar=("HARNESS", "PROXY"))
+    args = parser.parse_args()
+    if args.release:
+        harness, proxy = args.release
+        digest = hashlib.sha256(proxy.read_bytes()).digest()
+        passed = True
+        for name in PROXY:
+            passed &= check([harness], [name])
+            if hashlib.sha256(proxy.read_bytes()).digest() != digest:
+                raise SystemExit("Distribution proxy changed during qualification")
+        return passed
+
+    cargo = ["cargo", "test", "--locked", "-j", "1", "-p"]
+    transport = check([*cargo, "tokenfold-proxy", "--test", "proxy", "--"], PROXY)
+    sdk = check([*cargo, "tokenfold-adapters", "--test", "select_runtime", "--"], SDK)
+    return transport and sdk
+
+
+if __name__ == "__main__":
+    raise SystemExit(0 if main() else 1)

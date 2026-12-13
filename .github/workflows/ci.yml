@@ -115,12 +115,13 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Verify complete 404 and 413 replies on ordinary close
-        id: ordinary_close
-        run: cargo test --locked -j 1 -p tokenfold-proxy --test proxy retrieval_errors_deliver_full_bodies_on_raw_connection_close -- --ignored --exact --nocapture --test-threads=1
-      - name: Verify complete 403 reply on client send-half-close
-        if: ${{ !cancelled() && (steps.ordinary_close.outcome == 'success' || steps.ordinary_close.outcome == 'failure') }}
-        run: cargo test --locked -j 1 -p tokenfold-proxy --test proxy retrieval_refusal_delivers_the_full_body_after_client_half_close -- --ignored --exact --nocapture --test-threads=1
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Require all native refusals, dashboard guards and SDK close cases
+        run: |
+          git rev-parse HEAD 'HEAD^{tree}'
+          python -I scripts/qualify-transport.py
 
   windows-release-transport:
     if: >-
@@ -136,6 +137,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
       - name: Exercise the optimized distribution proxy, not the test-feature binary
         shell: pwsh
         run: |
@@ -155,20 +159,8 @@ jobs:
           $proxy = Join-Path $env:CARGO_TARGET_DIR "$target/release/tokenfold-proxy.exe"
           $digest = (Get-FileHash $proxy).Hash
           Write-Host "Proxy SHA256 $digest; harness SHA256 $((Get-FileHash $harness).Hash)"
-          $failed = @()
-          foreach ($test in @(
-            'retrieval_errors_deliver_full_bodies_on_raw_connection_close'
-            'retrieval_refusal_delivers_the_full_body_after_client_half_close'
-            'a_full_worker_queue_refuses_a_normal_expect_request_before_continue'
-            'proxy_config_table_env_and_flags_apply_in_precedence_order'
-          )) {
-            if ((Get-FileHash $proxy).Hash -ne $digest) { throw 'Proxy changed' }
-            $result = & $harness $test --include-ignored --exact --nocapture --test-threads=1
-            $code = $LASTEXITCODE
-            $result | Write-Host
-            if ($code -ne 0 -or !($result -match '^test result: ok\. 1 passed; 0 failed;')) { $failed += $test }
-          }
-          if ($failed.Count) { throw "Failed or missing: $failed" }
+          python -I scripts/qualify-transport.py --release "$harness" "$proxy"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
   core-latency-diagnostics:
     name: core-latency-diagnostics (advisory)
