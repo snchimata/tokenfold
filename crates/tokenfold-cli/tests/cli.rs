@@ -50,7 +50,7 @@ fn launch_lists_routes_without_discovering_agents_or_config() {
         .unwrap();
     assert!(output.status.success(), "{:?}", output);
     let list: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(list.as_array().unwrap().len(), 4);
+    assert_eq!(list.as_array().unwrap().len(), 7);
     assert_eq!(list[0]["agent"], "claude");
     assert_eq!(list[0]["routing"], "env");
     assert_eq!(list[0]["upstream"], "https://api.anthropic.com");
@@ -66,6 +66,14 @@ fn launch_lists_routes_without_discovering_agents_or_config() {
         list[3]["upstream"],
         "https://generativelanguage.googleapis.com"
     );
+    for (target, name) in list.as_array().unwrap()[4..]
+        .iter()
+        .zip(["aider", "goose", "openhands"])
+    {
+        assert_eq!(target["agent"], name);
+        assert_eq!(target["routing"], "env");
+        assert_eq!(target["upstream"], "https://api.openai.com");
+    }
     assert!(!root.exists());
 }
 
@@ -170,7 +178,15 @@ fn launch_wire_debug_is_explicit_and_only_for_owned_stateful_proxies() {
 #[test]
 fn launch_quiet_env_previews_exact_child_values_for_all_routes() {
     let root = unique_temp_dir("launch_quiet_preview");
-    for agent in ["claude", "codex", "opencode", "gemini"] {
+    for agent in [
+        "claude",
+        "codex",
+        "opencode",
+        "gemini",
+        "aider",
+        "goose",
+        "openhands",
+    ] {
         let mut command = Command::new(bin());
         clear_gemini_env(&mut command);
         command
@@ -376,6 +392,97 @@ fn clear_gemini_env(command: &mut Command) {
     ] {
         command.env_remove(key);
     }
+}
+
+const OPENAI_ENV_ROUTES: [(&str, &[&str]); 3] = [
+    (
+        "aider",
+        &[
+            "--model",
+            "openai/gpt-4o-mini",
+            "--message",
+            "literal prompt",
+        ],
+    ),
+    ("goose", &["run", "-t", "literal prompt"]),
+    ("openhands", &["-t", "literal prompt"]),
+];
+
+fn openai_env_fixture(cmd: &mut Command) {
+    cmd.env_remove("OPENAI_API_KEY")
+        .env_remove("LLM_API_KEY")
+        .env("LLM_MODEL", "openai/gpt-4o-mini")
+        .env("OPENAI_BASE_URL", "https://stale.invalid/v1")
+        .env("OPENAI_API_BASE", "https://stale.invalid/v1")
+        .env("AIDER_OPENAI_API_BASE", "https://stale.invalid/v1")
+        .env("OPENAI_HOST", "https://stale.invalid")
+        .env("OPENAI_BASE_PATH", "stale")
+        .env("LLM_BASE_URL", "https://stale.invalid/v1");
+}
+
+#[test]
+fn launch_openai_env_agents_preview_without_credentials_or_discovery() {
+    let root = unique_temp_dir("openai_env_preview");
+    let preview = |agent: &str, args: &[&str]| {
+        let mut cmd = Command::new(bin());
+        openai_env_fixture(&mut cmd);
+        cmd.args(["launch", agent, "--dry-run", "--"])
+            .args(args)
+            .env("TOKENFOLD_PORT", "8791")
+            .env("TOKENFOLD_DATA_DIR", &root)
+            .env("PATH", root.join("no-binaries"))
+            .output()
+            .unwrap()
+    };
+    let api = "http://127.0.0.1:8791/v1";
+    for (agent, args) in OPENAI_ENV_ROUTES {
+        let out = preview(agent, args);
+        assert!(out.status.success(), "{agent}: {out:?}");
+        let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(plan["routing"], "env");
+        assert_eq!(plan["files"], serde_json::json!([]));
+        assert!(!plan.to_string().contains("literal prompt"));
+        assert!(!plan.to_string().contains("stale.invalid"));
+        let env = &plan["env"];
+        match agent {
+            "aider" => {
+                for name in [
+                    "OPENAI_API_BASE",
+                    "OPENAI_BASE_URL",
+                    "AIDER_OPENAI_API_BASE",
+                ] {
+                    assert_eq!(env[name], api);
+                }
+            }
+            "goose" => {
+                assert_eq!(
+                    plan["argv"],
+                    serde_json::json!(["run", "--provider", "openai"])
+                );
+                assert_eq!(env["GOOSE_PROVIDER"], "openai");
+                assert_eq!(env["OPENAI_HOST"], "http://127.0.0.1:8791");
+                assert_eq!(env["OPENAI_BASE_URL"], api);
+                assert_eq!(env["OPENAI_BASE_PATH"], "v1/chat/completions");
+            }
+            _ => {
+                assert_eq!(plan["argv"], serde_json::json!(["--override-with-envs"]));
+                assert_eq!(env["LLM_BASE_URL"], api);
+            }
+        }
+    }
+    for (agent, args) in [
+        ("aider", &["--openai-api-base", "https://stale.invalid"][..]),
+        ("goose", &["run", "--provider", "other"]),
+        ("goose", &["session"]),
+        ("openhands", &["--llm-config=other"]),
+    ] {
+        let out = preview(agent, args);
+        assert!(
+            !out.status.success() && out.stdout.is_empty(),
+            "{agent}: {out:?}"
+        );
+    }
+    assert!(!root.exists());
 }
 
 #[test]
@@ -996,6 +1103,7 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
             .env_remove("TOKENFOLD_TEST_PROJECT")
             .env_remove("TOKENFOLD_TEST_FILE")
             .env_remove("TOKENFOLD_TEST_GEMINI")
+            .env_remove("TOKENFOLD_TEST_OPENAI_AGENT")
             .current_dir(&scratch);
         command
     };
@@ -1130,6 +1238,58 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
         std::fs::remove_file(&ended).unwrap();
     }
     std::fs::remove_file(gemini).unwrap();
+    for (name, args) in OPENAI_ENV_ROUTES {
+        let path = root.join(format!("{name}{suffix}"));
+        std::fs::copy(&agent, &path).unwrap();
+        let mut cmd = prepare(
+            env!("CARGO_PKG_VERSION"),
+            0,
+            true,
+            None,
+            false,
+            false,
+            &[name],
+        );
+        openai_env_fixture(&mut cmd);
+        cmd.arg("--")
+            .args(args)
+            .env("TOKENFOLD_TEST_OPENAI_AGENT", name)
+            .env(
+                "TOKENFOLD_TEST_PROXY_FINGERPRINT",
+                tokenfold_core::retrieval_store::hex_sha256(b"https://api.openai.com"),
+            );
+        let denied = cmd.output().unwrap();
+        assert!(
+            !denied.status.success() && denied.stdout.is_empty(),
+            "{name}: {denied:?}"
+        );
+        assert!(
+            !ended.exists(),
+            "missing credentials must fail before starting the proxy"
+        );
+        let key = if name == "openhands" {
+            "LLM_API_KEY"
+        } else {
+            "OPENAI_API_KEY"
+        };
+        cmd.env(key, "synthetic-agent-key");
+        if name == "openhands" {
+            let wrong = cmd.env("LLM_MODEL", "other/model").output().unwrap();
+            assert!(
+                !wrong.status.success() && wrong.stdout.is_empty(),
+                "{wrong:?}"
+            );
+            assert!(!ended.exists());
+            cmd.env("LLM_MODEL", "openai/gpt-4o-mini");
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(47), "{name}: {out:?}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("synthetic-agent-key"));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("synthetic-agent-key"));
+        assert_eq!(std::fs::read(&ended).unwrap(), b"closed");
+        std::fs::remove_file(&ended).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
     std::fs::remove_dir_all(project).unwrap();
     std::fs::remove_file(proxy).unwrap();
     std::fs::remove_file(agent).unwrap();

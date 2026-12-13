@@ -95,7 +95,8 @@ pub(super) fn local_command(name: &str) -> Result<Command, TokenFoldError> {
         let display = match name {
             "claude" => "Claude Code",
             "opencode" => "OpenCode",
-            _ => "Gemini CLI",
+            "gemini" => "Gemini CLI",
+            _ => name,
         };
         TokenFoldError::ConfigError(format!("native {display} executable not found on PATH"))
     })?;

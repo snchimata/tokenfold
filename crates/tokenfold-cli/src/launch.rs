@@ -35,6 +35,9 @@ enum Agent {
     Codex,
     Opencode,
     Gemini,
+    Aider,
+    Goose,
+    Openhands,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -53,7 +56,7 @@ struct Target<'a> {
     recorded_version: &'static str,
 }
 
-const TARGETS: [Target<'static>; 4] = [
+const TARGETS: [Target<'static>; 7] = [
     Target {
         agent: Agent::Claude,
         routing: Routing::Env,
@@ -77,6 +80,24 @@ const TARGETS: [Target<'static>; 4] = [
         routing: Routing::Env,
         upstream: "https://generativelanguage.googleapis.com",
         recorded_version: "0.73.0",
+    },
+    Target {
+        agent: Agent::Aider,
+        routing: Routing::Env,
+        upstream: "https://api.openai.com",
+        recorded_version: "0.86.2",
+    },
+    Target {
+        agent: Agent::Goose,
+        routing: Routing::Env,
+        upstream: "https://api.openai.com",
+        recorded_version: "1.63.0",
+    },
+    Target {
+        agent: Agent::Openhands,
+        routing: Routing::Env,
+        upstream: "https://api.openai.com",
+        recorded_version: "1.16.0",
     },
 ];
 
@@ -313,6 +334,118 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
                 argv.extend(["--model".into(), claude_model(&model, args.one_million)?]);
             }
         }
+        Agent::Aider | Agent::Goose | Agent::Openhands => {
+            if args.mcp
+                || args.one_million
+                || args.tool_search.is_some()
+                || args.model.is_some()
+                || wire_debug.is_some()
+            {
+                return Err(invalid(
+                    "put native agent options after --; launcher MCP and wire debug are unsupported",
+                ));
+            }
+            if upstream != target.upstream && !upstream.starts_with("http://") {
+                return Err(invalid(
+                    "this target requires the OpenAI API or a numeric loopback HTTP upstream",
+                ));
+            }
+            let (name, key) = match agent {
+                Agent::Aider => ("aider", "OPENAI_API_KEY"),
+                Agent::Goose => ("goose", "OPENAI_API_KEY"),
+                Agent::Openhands => ("openhands", "LLM_API_KEY"),
+                _ => unreachable!(),
+            };
+            let conflicts = args.forwarded.iter().any(|arg| {
+                let Some(arg) = arg.to_str() else { return true };
+                let flag = arg.split('=').next().unwrap_or_default();
+                match agent {
+                    Agent::Aider => {
+                        flag.starts_with("-c")
+                            || (flag.len() > 2
+                                && ["--openai-api-base", "--set-env", "--env-file", "--config"]
+                                    .iter()
+                                    .any(|option| option.starts_with(flag)))
+                            || flag == "--api-base"
+                    }
+                    Agent::Goose => {
+                        matches!(flag, "--provider" | "--recipe" | "--profile" | "--resume")
+                    }
+                    Agent::Openhands => matches!(
+                        flag,
+                        "--override-with-envs" | "--llm-config" | "--settings-file"
+                    ),
+                    _ => false,
+                }
+            });
+            if conflicts {
+                return Err(invalid(
+                    "conflicting native routing or configuration option",
+                ));
+            }
+            if agent == Agent::Goose {
+                if args.forwarded.first().is_some_and(|a| a != "run")
+                    || (!args.dry_run && args.forwarded.is_empty())
+                {
+                    return Err(invalid(
+                        "Goose routing requires -- run followed by native options",
+                    ));
+                }
+                if !args.dry_run {
+                    args.forwarded.remove(0);
+                }
+                argv.extend(["run".into(), "--provider".into(), "openai".into()]);
+            } else if agent == Agent::Openhands {
+                if args
+                    .forwarded
+                    .first()
+                    .is_some_and(|a| !a.to_string_lossy().starts_with('-'))
+                {
+                    return Err(invalid(
+                        "OpenHands routing supports only local TUI or headless options",
+                    ));
+                }
+                argv.push("--override-with-envs".into());
+            }
+            let route_env = |origin: &str| {
+                let base = format!("{origin}/v1");
+                match agent {
+                    Agent::Aider => vec![
+                        ("OPENAI_API_BASE", base.clone()),
+                        ("OPENAI_BASE_URL", base.clone()),
+                        ("AIDER_OPENAI_API_BASE", base),
+                    ],
+                    Agent::Goose => vec![
+                        ("GOOSE_PROVIDER", "openai".into()),
+                        ("OPENAI_HOST", origin.into()),
+                        ("OPENAI_BASE_URL", base),
+                        ("OPENAI_BASE_PATH", "v1/chat/completions".into()),
+                    ],
+                    Agent::Openhands => vec![("LLM_BASE_URL", base)],
+                    _ => unreachable!(),
+                }
+            };
+            if !args.dry_run {
+                if !env::var(key).is_ok_and(|v| !v.trim().is_empty()) {
+                    return Err(invalid(&format!("{name} launch requires {key}")));
+                }
+                if agent == Agent::Openhands
+                    && !env::var("LLM_MODEL").is_ok_and(|m| {
+                        m.strip_prefix("openai/")
+                            .is_some_and(|id| !id.trim().is_empty())
+                    })
+                {
+                    return Err(invalid("OpenHands requires LLM_MODEL=openai/<model>"));
+                }
+                let mut child = runtime::local_command(name)?;
+                child.envs(env).args(&argv).args(&args.forwarded);
+                return runtime::run(agent, config, &upstream, port, mode, None, |address| {
+                    child.envs(route_env(&format!("http://{address}")));
+                    Ok((child, None))
+                });
+            }
+            env.extend(route_env(&local));
+        }
         Agent::Gemini => {
             if args.mcp
                 || args.one_million
@@ -547,7 +680,9 @@ fn mcp_args(agent: Agent, local: &str) -> [String; 2] {
             }}});
             ["--mcp-config".into(), config.to_string()]
         }
-        Agent::Opencode | Agent::Gemini => unreachable!("target rejects --mcp"),
+        Agent::Opencode | Agent::Gemini | Agent::Aider | Agent::Goose | Agent::Openhands => {
+            unreachable!("target rejects --mcp")
+        }
         Agent::Codex => [
             "-c".into(),
             format!(

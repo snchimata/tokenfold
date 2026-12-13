@@ -263,6 +263,26 @@ Add `--quiet-env` before `--` to set `NO_COLOR=1`, `PAGER=cat`, `GIT_PAGER=cat`,
 only for the launched agent and its children. `--dry-run` shows those overrides;
 without the flag, the agent inherits these variables as usual.
 
+For OpenAI-compatible local CLI sessions, set the credential in the parent
+environment, not on the command line. Preview with `--dry-run` before `--`.
+The launcher sets the route only on the child; it does not edit agent settings.
+
+| Target and reference version | Parent variables | Example |
+| --- | --- | --- |
+| [Aider 0.86.2](https://aider.chat/docs/llms/openai-compat.html) | `OPENAI_API_KEY` | `tokenfold launch aider -- --model openai/gpt-4o-mini` |
+| [Goose 1.63.0](https://github.com/aaif-goose/goose/tree/v1.63.0) | `OPENAI_API_KEY` | `tokenfold launch goose -- run --model gpt-4o --no-session --text "Explain this project"` |
+| [OpenHands 1.16.0](https://github.com/OpenHands/OpenHands-CLI/tree/1.16.0) | `LLM_API_KEY`, `LLM_MODEL=openai/gpt-4o-mini` | `tokenfold launch openhands` |
+
+Use trusted projects and clean local profiles. Aider sets its own environment
+from project files; Tokenfold sets both OpenAI base variables and
+`AIDER_OPENAI_API_BASE` to the proxy's `/v1`. Goose supports `run` with the
+OpenAI provider and a Chat base path; the client can select Responses by model.
+OpenHands gets `--override-with-envs` and `LLM_BASE_URL` for local TUI or
+headless use, not cloud or server commands. Native configuration, other
+providers and tools can still bypass this route. These targets are not a
+network sandbox. Check proxy traffic before relying on routing. The launcher
+accepts only the OpenAI origin or a numeric loopback HTTP test origin for them.
+
 For Gemini CLI **0.73.0**, use a trusted project and an authentication
 mode that matches the CLI settings. Preview with `tokenfold launch gemini
 --dry-run`. Pass native flags after `--`, for example

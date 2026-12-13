@@ -76,7 +76,55 @@ fn main() {
         }
         std::process::exit(47);
     } else {
-        let base = if env::var_os("TOKENFOLD_TEST_GEMINI").is_some() {
+        let base = if let Ok(name) = env::var("TOKENFOLD_TEST_OPENAI_AGENT") {
+            let credential = if name == "openhands" {
+                "LLM_API_KEY"
+            } else {
+                "OPENAI_API_KEY"
+            };
+            assert_eq!(env::var(credential).as_deref(), Ok("synthetic-agent-key"));
+            match name.as_str() {
+                "aider" => {
+                    assert_eq!(
+                        args,
+                        [
+                            "--model",
+                            "openai/gpt-4o-mini",
+                            "--message",
+                            "literal prompt"
+                        ]
+                    );
+                    let url = env::var("OPENAI_API_BASE").unwrap();
+                    assert_eq!(env::var("OPENAI_BASE_URL").unwrap(), url);
+                    assert_eq!(env::var("AIDER_OPENAI_API_BASE").unwrap(), url);
+                    url.strip_suffix("/v1").unwrap().to_owned()
+                }
+                "goose" => {
+                    assert_eq!(
+                        args,
+                        ["run", "--provider", "openai", "-t", "literal prompt"]
+                    );
+                    assert_eq!(env::var("GOOSE_PROVIDER").as_deref(), Ok("openai"));
+                    assert_eq!(
+                        env::var("OPENAI_BASE_PATH").as_deref(),
+                        Ok("v1/chat/completions")
+                    );
+                    let origin = env::var("OPENAI_HOST").unwrap();
+                    assert_eq!(env::var("OPENAI_BASE_URL").unwrap(), format!("{origin}/v1"));
+                    origin
+                }
+                "openhands" => {
+                    assert_eq!(args, ["--override-with-envs", "-t", "literal prompt"]);
+                    assert_eq!(env::var("LLM_MODEL").as_deref(), Ok("openai/gpt-4o-mini"));
+                    env::var("LLM_BASE_URL")
+                        .unwrap()
+                        .strip_suffix("/v1")
+                        .unwrap()
+                        .to_owned()
+                }
+                _ => panic!("unknown agent"),
+            }
+        } else if env::var_os("TOKENFOLD_TEST_GEMINI").is_some() {
             let (key, unused, credential) =
                 if env::var("GOOGLE_GENAI_USE_VERTEXAI").as_deref() == Ok("true") {
                     (
