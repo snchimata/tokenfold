@@ -52,6 +52,27 @@ system instructions would change the early part of the request on every wake.
   billing headers. No warning does not mean the provider accepted or reused
   the layout.
 
+## Stabilize tool declarations
+
+When clients emit different key orders for the same tools, start a standalone
+proxy with `--stabilize` in the default stable mode. This **experimental, lossy**
+command-line opt-in sorts keys in tool wrappers, nested Chat function
+descriptors and the outer schema object. It preserves tool list order,
+property order, nested schemas and message bytes. It compacts whitespace in
+the tools array only when an order changed. A provider may still render the
+tools differently. This does not guarantee cache hits or reduce billed tokens.
+
+Use simple function tools on Chat Completions, Responses or Anthropic Messages.
+Unsupported tools, ambiguous JSON, references, signatures, explicit cache
+controls, idempotency keys, bypass and observe mode skip stabilization.
+Do not combine it with explicit fidelity, frozen prefixes, tool schema
+compaction, automatic cache control, steering, retrieval tools or trimming.
+
+On success, `X-TokenFold-Stabilized` lists only the changed levels:
+`tool`, `function`, `schema`. With `--receipts-dir`, the metadata-only
+receipt records the same labels in `stabilization` and the feature digest.
+An already ordered request gets no stabilization label.
+
 ## Check actual cache use
 
 On repeat requests, look at `provider_usage.cache_read_tokens` and

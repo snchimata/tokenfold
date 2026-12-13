@@ -539,6 +539,7 @@ fn main() {
         allow_trim: cli.allow_trim,
         auto_cache_control: cli.auto_cache_control,
         cache_advisor: cli.cache_advisor,
+        stabilize: cli.stabilize,
         compact_tools: cli.tool_schema.is_some(),
         reversible_forwarding: cli.fidelity == "reversible",
         stable_cache: cli.cache_mode == "stable",

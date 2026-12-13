@@ -5835,6 +5835,150 @@ const CHAT_TOOL_SCHEMA: &[u8] = br#"{
             "required":["title"],"additionalProperties":false}}}]
 }"#;
 
+fn stabilization_request(tool: serde_json::Value) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "model":"gpt-4o",
+        "messages":[{"role":"user","content":"Search"}],
+        "tools":[tool]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn stabilization_converges_on_identical_tool_bytes_and_receipts_only_changes() {
+    let root = unique_temp_path("stabilization_receipts");
+    std::fs::create_dir(&root).unwrap();
+    let (addr, received) = spawn_echo_upstream_for(3);
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{addr}"),
+        &["--stabilize", "--receipts-dir", root.to_str().unwrap()],
+        &[("TOKENFOLD_POLICY_DEADLINE_MS", "1000")],
+    );
+    use serde_json::json;
+    let properties = json!({"z":{"type":"string"},"a":{"type":"integer"}});
+    let parameters = json!({"type":"object","properties":properties});
+    let canonical = stabilization_request(json!({
+        "function":{"description":"Find books","name":"search",
+            "parameters":{"properties":properties,"type":"object"}},
+        "type":"function"
+    }));
+    for function in [
+        json!({"parameters":parameters,"name":"search","description":"Find books"}),
+        json!({"name":"search","parameters":parameters,"description":"Find books"}),
+    ] {
+        let body = stabilization_request(json!({"type":"function","function":function}));
+        let response = ureq::post(proxy.url("/v1/chat/completions"))
+            .header("Content-Type", "application/json")
+            .send(body.as_slice())
+            .unwrap();
+        assert_eq!(
+            response.headers()["x-tokenfold-stabilized"],
+            "tool,function,schema"
+        );
+        let id = response.headers()["x-tokenfold-receipt-id"]
+            .to_str()
+            .unwrap();
+        let path = root.join(format!("{id}.receipt.json"));
+        assert_eq!(body_text(response), r#"{"echo":true}"#);
+        assert_eq!(received.lock().unwrap().as_slice(), canonical.as_slice());
+        let raw = wait_for_receipt(&path);
+        assert!(!raw.contains("Find books"));
+        let receipt: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(tokenfold_core::proxy_receipt::read_verified(raw.as_bytes()).is_ok());
+        assert_eq!(receipt["fidelity"], "lossy");
+        assert_eq!(
+            receipt["stabilization"],
+            serde_json::json!(["tool", "function", "schema"])
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+    let response = ureq::post(proxy.url("/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .send(canonical.as_slice())
+        .unwrap();
+    assert!(response.headers().get("x-tokenfold-stabilized").is_none());
+    assert_eq!(body_text(response), r#"{"echo":true}"#);
+    assert_eq!(received.lock().unwrap().as_slice(), canonical.as_slice());
+    drop(proxy);
+    std::fs::remove_file(root.join(".tokenfold-receipts.lock")).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn stabilization_handles_flat_responses_and_messages_tools_without_chat_units() {
+    for (path, body, expected) in [
+        (
+            "/v1/responses",
+            r#"{"model":"gpt-4o","input":"Search","tools":[{"type":"function","name":"find"}]}"#,
+            r#"{"model":"gpt-4o","input":"Search","tools":[{"name":"find","type":"function"}]}"#,
+        ),
+        (
+            "/v1/messages",
+            r#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"Search"}],"max_tokens":64,"tools":[{"name":"find","input_schema":{"type":"object"}}]}"#,
+            r#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"Search"}],"max_tokens":64,"tools":[{"input_schema":{"type":"object"},"name":"find"}]}"#,
+        ),
+    ] {
+        let (addr, received) = spawn_echo_upstream();
+        let proxy = ProxyProcess::start_with_env(
+            &format!("http://{addr}"),
+            &["--stabilize"],
+            &[("TOKENFOLD_POLICY_DEADLINE_MS", "1000")],
+        );
+        let response = ureq::post(proxy.url(path))
+            .header("Content-Type", "application/json")
+            .send(body.as_bytes())
+            .unwrap();
+        assert_eq!(response.headers()["x-tokenfold-stabilized"], "tool");
+        assert_eq!(body_text(response), r#"{"echo":true}"#);
+        assert_eq!(received.lock().unwrap().as_slice(), expected.as_bytes());
+    }
+}
+
+#[test]
+fn stabilization_respects_default_observe_bypass_and_cache_control() {
+    for mode in [
+        "default",
+        "observe",
+        "bypass",
+        "cache_control",
+        "idempotency",
+    ] {
+        let flags: &[&str] = match mode {
+            "default" => &[],
+            "observe" => &["--stabilize", "--observe"],
+            _ => &["--stabilize"],
+        };
+        let (addr, received) = spawn_echo_upstream();
+        let proxy = ProxyProcess::start(&format!("http://{addr}"), flags);
+        let mut tool = serde_json::json!({"type":"function","function":{
+            "name":"search","description":"Find books","parameters":{"type":"object","properties":{}}
+        }});
+        if mode == "cache_control" {
+            tool["cache_control"] = serde_json::json!({"type":"ephemeral"});
+        }
+        let body = stabilization_request(tool);
+        let mut request = ureq::post(proxy.url("/v1/chat/completions"))
+            .header("Content-Type", "application/json");
+        if mode == "idempotency" {
+            request = request.header("Idempotency-Key", "fixture");
+        }
+        if mode == "bypass" {
+            request = request.header("X-TokenFold-Bypass", "true");
+        }
+        let response = request.send(body.as_slice()).unwrap();
+        assert!(
+            response.headers().get("x-tokenfold-stabilized").is_none(),
+            "{mode}"
+        );
+        assert_eq!(body_text(response), r#"{"echo":true}"#);
+        assert_eq!(
+            received.lock().unwrap().as_slice(),
+            body.as_slice(),
+            "{mode}"
+        );
+    }
+}
+
 #[test]
 fn tool_schema_compaction_only_removes_annotations_and_receipts_lossy_fidelity() {
     let root = unique_temp_path("tool_schema_receipts");

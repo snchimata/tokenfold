@@ -58,6 +58,8 @@ pub struct Receipt {
     diff: Option<ByteDiff>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retrieval_cost: Option<RetrievalCost>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    stabilization: Vec<String>,
     // Only the live report can authorize computing a diff; never infer storage from a marker.
     #[serde(skip)]
     stored_bytes: usize,
@@ -140,6 +142,7 @@ impl Receipt {
             redacted: report.redaction_applied(),
             diff: None,
             retrieval_cost: None,
+            stabilization: Vec::new(),
             stored_bytes: report
                 .retrieval
                 .as_ref()
@@ -193,6 +196,23 @@ impl Receipt {
         })
     }
 
+    pub fn with_stabilization(mut self, labels: &[&str]) -> Self {
+        self.stabilization = labels.iter().map(|s| (*s).to_owned()).collect();
+        self
+    }
+
+    fn valid_stabilization(&self) -> bool {
+        let mut allowed = ["tool", "function", "schema"].into_iter();
+        self.stabilization.is_empty()
+            || (matches!(self.surface, Surface::Provider)
+                && matches!(self.fidelity, Some(Fidelity::Lossy))
+                && self.feature_digest.is_some()
+                && self
+                    .stabilization
+                    .iter()
+                    .all(|label| allowed.any(|valid| valid == label)))
+    }
+
     pub fn observation(
         id: String,
         original: usize,
@@ -218,6 +238,7 @@ impl Receipt {
             redacted,
             diff: None,
             retrieval_cost: None,
+            stabilization: Vec::new(),
             stored_bytes: 0,
             feature_digest: Some(feature_digest),
         }
@@ -240,6 +261,7 @@ pub fn read_verified(file: impl Read) -> io::Result<Receipt> {
         && valid_id(&receipt.request_id)
         && receipt.valid_diff()
         && receipt.valid_cost()
+        && receipt.valid_stabilization()
         && receipt.feature_digest.as_deref().is_none_or(is_digest)
         && serde_json::to_vec(&receipt)? == bytes
     {
@@ -279,6 +301,30 @@ mod tests {
             skipped_original_bytes: 0,
         });
         Receipt::from_report("0123456789abcdef".into(), false, &report).unwrap()
+    }
+
+    #[test]
+    fn stabilization_labels_are_ordered_and_closed() {
+        for (labels, valid) in [
+            (vec!["tool", "schema"], true),
+            (vec!["schema", "function"], false),
+            (vec!["tool", "tool"], false),
+            (vec!["unknown"], false),
+        ] {
+            let receipt = Receipt::observation(
+                "0123456789abcdef".into(),
+                40,
+                40,
+                false,
+                Fidelity::Lossy,
+                "ab".repeat(32),
+            )
+            .with_stabilization(&labels);
+            assert_eq!(
+                read_verified(serde_json::to_vec(&receipt).unwrap().as_slice()).is_ok(),
+                valid
+            );
+        }
     }
 
     #[test]

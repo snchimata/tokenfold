@@ -175,6 +175,7 @@ pub struct ProxyConfig {
     pub allow_trim: bool,
     pub auto_cache_control: bool,
     pub cache_advisor: bool,
+    pub stabilize: bool,
     pub compact_tools: bool,
     pub reversible_forwarding: bool,
     pub stable_cache: bool,
@@ -2445,11 +2446,17 @@ fn handle_passthrough<'a>(
                         outcome
                     })
                 });
+                // A plain Responses string has no chat units, but can still declare tools.
+                // The stabilization adapter independently checks the unique JSON and input shape.
+                let text_response = config.stabilize
+                    && format == AdapterFormat::OpenAiResponses
+                    && matches!(&outcome, Some(Ok(run)) if run.disposition == Disposition::NotAChatRequest);
                 match outcome {
                     Some(Ok(outcome)) if outcome.disposition.is_compressed() => {
                         observation = Some(ObservationRun {
                             revision: Some(observation_policy_revision(format)),
                             compacted_tools: false,
+                            stabilization: Vec::new(),
                             min_content_tokens: effective_observation.as_ref().map_or(
                                 config.observations.min_content_tokens,
                                 |(_, threshold)| *threshold,
@@ -2498,8 +2505,15 @@ fn handle_passthrough<'a>(
                     None => compression_panicked = true,
                 }
                 // Only operate on an admitted, verified provider baseline or a verified unit rewrite.
-                if config.compact_tools
-                    && (observation.is_some() || unit_passthrough == Some("no_eligible_result"))
+                if (config.compact_tools
+                    || (config.stabilize
+                        && !config.observe
+                        && !count_only
+                        && single_json
+                        && header_value(headers, "idempotency-key").is_none()))
+                    && (text_response
+                        || observation.is_some()
+                        || unit_passthrough == Some("no_eligible_result"))
                     && block_format == Some(format)
                     && !observation_redacted
                     && !config
@@ -2508,23 +2522,34 @@ fn handle_passthrough<'a>(
                         .any(|id| id == "schema_compaction")
                     && unsigned_body(headers)
                     && !inspection_expired()
-                    && let Some(Some(candidate)) = recover_compression(config, || {
-                        tokenfold_adapters::observation::compact_tool_schemas(
-                            format,
-                            &forward_body,
-                            &inspection_expired,
-                        )
-                    })
+                    && let Some(Some((candidate, stabilization))) =
+                        recover_compression(config, || {
+                            if config.stabilize {
+                                return tokenfold_adapters::observation::stabilize_tools(
+                                    format,
+                                    &forward_body,
+                                    &inspection_expired,
+                                );
+                            }
+                            tokenfold_adapters::observation::compact_tool_schemas(
+                                format,
+                                &forward_body,
+                                &inspection_expired,
+                            )
+                            .map(|bytes| (bytes, Vec::new()))
+                        })
                     && !inspection_expired()
                 {
                     let run = observation.get_or_insert(ObservationRun {
                         revision: None,
-                        compacted_tools: true,
+                        compacted_tools: false,
+                        stabilization: Vec::new(),
                         min_content_tokens: 0,
                         original_tokens: estimated_before,
                         compressed_tokens: 0,
                     });
-                    run.compacted_tools = true;
+                    run.compacted_tools = config.compact_tools;
+                    run.stabilization = stabilization;
                     run.compressed_tokens = ByteHeuristicEstimator.count_bytes(&candidate);
                     forward_body = Cow::Owned(candidate);
                     unit_passthrough = None;
@@ -2799,6 +2824,18 @@ fn handle_passthrough<'a>(
     }
     if let Some(keep) = keep_turns {
         feature_digest = hex_sha256(format!("{feature_digest}:trim_turns@1.0.0:{keep}").as_bytes());
+    }
+    if let Some(run) = observation
+        .as_ref()
+        .filter(|run| !run.stabilization.is_empty())
+    {
+        feature_digest = hex_sha256(
+            format!(
+                "{feature_digest}:stabilize@1:{}",
+                run.stabilization.join(",")
+            )
+            .as_bytes(),
+        );
     }
     if auto_cache {
         feature_digest = hex_sha256(format!("{feature_digest}:anthropic_auto_cache@1").as_bytes());
@@ -3087,13 +3124,14 @@ fn handle_passthrough<'a>(
                     observed.original_tokens,
                     observed.compressed_tokens,
                     observation_redacted,
-                    if observed.compacted_tools || steered {
+                    if observed.compacted_tools || !observed.stabilization.is_empty() || steered {
                         Fidelity::Lossy
                     } else {
                         Fidelity::Lossless
                     },
                     feature_digest.clone(),
                 )
+                .with_stabilization(&observed.stabilization)
             })
         }
     } else {
@@ -3362,6 +3400,14 @@ fn handle_passthrough<'a>(
         }
     }
     if (200..300).contains(&status) {
+        if let Some(run) = observation
+            .as_ref()
+            .filter(|run| !run.stabilization.is_empty())
+        {
+            response.add_header(
+                Header::from_bytes("X-TokenFold-Stabilized", run.stabilization.join(",")).unwrap(),
+            );
+        }
         if config.cache_advisor
             && let Some(reason) = cache_advice
         {
@@ -3500,7 +3546,7 @@ fn measurement_spec(
     if let Some(run) = observation {
         // The route does not expose its verified envelope counts here; report only the
         // explicitly labeled whole-body byte heuristic, never the raw bytes as tokens.
-        spec.policy_revision = Some(if run.compacted_tools {
+        spec.policy_revision = Some(if run.compacted_tools || !run.stabilization.is_empty() {
             run.versions()
         } else {
             format!(
@@ -3555,6 +3601,7 @@ fn provider_auth_kind(headers: &[Header]) -> AuthKind {
 struct ObservationRun {
     revision: Option<&'static str>,
     compacted_tools: bool,
+    stabilization: Vec<&'static str>,
     min_content_tokens: usize,
     original_tokens: usize,
     compressed_tokens: usize,
@@ -3562,6 +3609,13 @@ struct ObservationRun {
 
 impl ObservationRun {
     fn applied(&self) -> &'static str {
+        if !self.stabilization.is_empty() {
+            return if self.revision.is_some() {
+                "observation,stabilize"
+            } else {
+                "stabilize"
+            };
+        }
         match (self.revision, self.compacted_tools) {
             (Some(_), true) => "observation,tool_schema_compaction",
             (None, true) => "tool_schema_compaction",
@@ -3575,6 +3629,9 @@ impl ObservationRun {
             .map(|r| format!("observation@{r}"))
             .into_iter()
             .collect::<Vec<_>>();
+        if !self.stabilization.is_empty() {
+            versions.push("stabilize@1.0.0".into());
+        }
         if self.compacted_tools {
             versions.push("tool_schema_compaction@1.0.0".into());
         }
@@ -4901,6 +4958,7 @@ mod response_tests {
                 allow_trim: false,
                 auto_cache_control: false,
                 cache_advisor: false,
+                stabilize: false,
                 compact_tools: false,
                 reversible_forwarding: false,
                 stable_cache: observations,

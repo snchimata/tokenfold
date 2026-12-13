@@ -187,6 +187,9 @@ pub struct ProxyArgs {
     /// Opt into Anthropic automatic prompt caching; may increase provider charges (command line only).
     #[arg(long)]
     pub auto_cache_control: bool,
+    /// Experimental, lossy: stabilize tool declaration key order for prompt caching (command line only; stable mode).
+    #[arg(long)]
+    pub stabilize: bool,
     /// Opt into legacy whole-envelope JSON minification on Chat and Messages (token mode only).
     #[arg(long)]
     pub envelope_minify: bool,
@@ -375,6 +378,7 @@ impl ProxyArgs {
     /// Launcher reuse supports only the upstream transport defaults for its usage mode.
     pub fn uses_default_upstream_transport(&self) -> bool {
         !self.websocket_relay
+            && !self.stabilize
             && self.uses_default_upstream_pool()
             && self.upstream_timeout_secs == self.launcher_exchange_default_secs()
             && self.connect_timeout_secs.is_none()
@@ -660,6 +664,7 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
                 | "expand_budget_tokens"
                 | "cache_advisor"
                 | "auto_cache_control"
+                | "stabilize"
                 | "tool_schema"
                 | "uds"
         ) {
@@ -745,6 +750,26 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
     let fixed_body = args.no_compress
         || args.envelope_minify
         || file.policy.role_policy.frozen_prefix_messages != 0;
+    let protected_body = fixed_body || sources["fidelity"] != ProxySource::Default;
+    if args.stabilize
+        && (protected_body
+            || args.cache_mode != "stable"
+            || args.auto_cache_control
+            || args.output_steering.is_some()
+            || args.tool_schema.is_some()
+            || args.observations
+            || args.allow_trim
+            || args.retrieve_tool
+            || args.expand_budget_tokens.is_some()
+            || args.websocket_relay
+            || args.launch_stdio
+            || claude_service)
+    {
+        return Err(invalid_value(
+            ProxySource::Flag,
+            "--stabilize requires standalone stable mode with default fidelity and compression; incompatible with frozen prefixes, envelope minification, automatic caching, steering, schema compaction, observations, trimming, retrieval tools, expansion or WebSocket relay",
+        ));
+    }
     if args.retrieve_tool && (args.fidelity != "reversible" || args.observe || fixed_body) {
         return Err(invalid_value(
             ProxySource::Flag,
@@ -794,7 +819,6 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
             "--allow-trim requires durable storage (TTL >= 86400), --fidelity reversible --cache-mode token and cannot be combined with --observe, --no-compress, --envelope-minify or a frozen prefix",
         ));
     }
-    let protected_body = fixed_body || sources["fidelity"] != ProxySource::Default;
     if args.auto_cache_control
         && (protected_body || args.tool_schema.is_some() || args.output_steering.is_some())
     {
@@ -1451,7 +1475,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_advice_and_automatic_control_are_cli_only_and_not_reusable() {
+    fn cache_advice_automatic_control_and_stabilization_are_cli_only_and_not_reusable() {
         let resolve = |flags: &[&str]| {
             let mut argv = vec!["tokenfold-proxy".into()];
             argv.extend(flags.iter().map(OsString::from));
@@ -1459,7 +1483,8 @@ mod tests {
         };
         let default = resolve(&[]).unwrap();
         assert!(!default.args.cache_advisor && !default.args.auto_cache_control);
-        for id in ["cache_advisor", "auto_cache_control"] {
+        assert!(!default.args.stabilize);
+        for id in ["cache_advisor", "auto_cache_control", "stabilize"] {
             assert!(!default.sources.contains_key(id));
             assert!(default.public_view().unwrap().get(id).is_none());
         }
@@ -1469,6 +1494,23 @@ mod tests {
         let auto = resolve(&["--auto-cache-control", "--observe"]).unwrap();
         assert!(auto.args.auto_cache_control && auto.args.observe);
         assert!(!auto.args.uses_default_forwarding_limits());
+        let stable = resolve(&["--stabilize", "--observe"]).unwrap();
+        assert!(stable.args.stabilize && stable.args.observe);
+        let standalone = resolve(&["--stabilize"]).unwrap();
+        assert!(!standalone.args.uses_default_upstream_transport());
+        for conflict in [
+            "--cache-mode=token",
+            "--auto-cache-control",
+            "--observations",
+            "--allow-trim",
+            "--retrieve-tool",
+            "--expand-budget-tokens=1",
+            "--websocket-relay",
+            "--launch-stdio",
+            "--claude-service",
+        ] {
+            assert!(resolve(&["--stabilize", conflict]).is_err(), "{conflict}");
+        }
         for conflict in [
             "--no-compress",
             "--envelope-minify",
@@ -1477,6 +1519,7 @@ mod tests {
             "--tool-schema=compact",
             "--output-steering=1",
         ] {
+            assert!(resolve(&["--stabilize", conflict]).is_err(), "{conflict}");
             assert!(
                 matches!(
                     resolve(&["--auto-cache-control", "--cache-mode=token", conflict]),
@@ -1493,9 +1536,14 @@ mod tests {
         for invalid in [
             "[proxy]\ncache_advisor=true",
             "[proxy]\nauto_cache_control=true",
+            "[proxy]\nstabilize=true",
             "[policy]\nfrozen_prefix_messages=1",
         ] {
             std::fs::write(&path, invalid).unwrap();
+            assert!(
+                resolve(&["--stabilize", "--config", path.to_str().unwrap()]).is_err(),
+                "{invalid}"
+            );
             assert!(
                 resolve(&["--auto-cache-control", "--config", path.to_str().unwrap()]).is_err(),
                 "{invalid}"
