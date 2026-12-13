@@ -2932,28 +2932,34 @@ fn handle_passthrough<'a>(
     {
         let scope = upstream.fingerprint();
         let key = format!("{scope}\0{session}");
-        let Ok(pin) = pins.pin(&key) else {
+        let Ok(level) = pins.level_for(&key) else {
             return error_response(503, "output steering pin unavailable");
         };
         if let Some(Some(candidate)) = recover_compression(config, || {
             tokenfold_adapters::observation::steer_output(
                 format,
                 &forward_body,
-                pin.level,
+                level,
                 &inspection_expired,
             )
         }) && candidate.len() <= config.max_body_bytes.min(config.max_compress_bytes)
             && !inspection_expired()
         {
-            steered = pin.arm == tokenfold_core::holdout::Arm::Treatment;
-            if steered {
-                if let Some(run) = &mut observation {
-                    run.compressed_tokens = ByteHeuristicEstimator.count_bytes(&candidate);
+            // Skipped requests must not consume a permanent conversation slot.
+            let Ok(pin) = pins.pin(&key) else {
+                return error_response(503, "output steering pin unavailable");
+            };
+            if !inspection_expired() {
+                steered = pin.arm == tokenfold_core::holdout::Arm::Treatment;
+                if steered {
+                    if let Some(run) = &mut observation {
+                        run.compressed_tokens = ByteHeuristicEstimator.count_bytes(&candidate);
+                    }
+                    forward_body = Cow::Owned(candidate);
                 }
-                forward_body = Cow::Owned(candidate);
+                let arm = if steered { "treatment" } else { "control" };
+                steering = Some(format!("v1:{}:{arm}", pin.level));
             }
-            let arm = if steered { "treatment" } else { "control" };
-            steering = Some(format!("v1:{}:{arm}", pin.level));
         }
     }
     let cache_document = original_metadata
@@ -3327,13 +3333,17 @@ fn handle_passthrough<'a>(
         if let Some(report) = applied_report.filter(|report| report.status == Status::Compressed) {
             Receipt::from_report(opaque_id(id), false, report)
                 .map(|receipt| receipt.with_diff(&body, &forward_body))
-        } else if expanded {
+        } else if expanded || (steered && observation.is_none()) {
             Some(Receipt::observation(
                 opaque_id(id),
                 estimated_before,
                 ByteHeuristicEstimator.count_bytes(&forward_body),
                 false,
-                Fidelity::Reversible,
+                if steered {
+                    Fidelity::Lossy
+                } else {
+                    Fidelity::Reversible
+                },
                 feature_digest.clone(),
             ))
         } else {
@@ -3703,7 +3713,9 @@ fn handle_passthrough<'a>(
             ] {
                 response.add_header(Header::from_bytes(name, value).unwrap());
             }
-        } else if let Some(reason) = unit_passthrough {
+        } else if let Some(reason) = unit_passthrough
+            && !steered
+        {
             response.add_header(Header::from_bytes("X-TokenFold-Status", "passthrough").unwrap());
             skip_reason.get_or_insert(reason);
         }

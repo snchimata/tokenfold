@@ -105,6 +105,13 @@ impl Pins {
         })
     }
 
+    // Existing pins never change, and concurrent first turns share this instance's level.
+    pub(crate) fn level_for(&self, session: &str) -> io::Result<u8> {
+        let key: [u8; 32] = Sha256::digest(session.as_bytes()).into();
+        let ledger = self.ledger.lock().map_err(|_| ErrorKind::Other)?;
+        Ok(ledger.pins.get(&key).map_or(self.level, |pin| pin.level))
+    }
+
     pub(crate) fn pin(&self, session: &str) -> io::Result<Pin> {
         let key: [u8; 32] = Sha256::digest(session.as_bytes()).into();
         let mut ledger = self.ledger.lock().map_err(|_| ErrorKind::Other)?;

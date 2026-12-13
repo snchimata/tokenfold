@@ -23,6 +23,8 @@ conversation to control or treatment. The holdout is the control fraction
 from 0 through 1, default 0. Control gets no style instruction. Treatment
 changes the prompt, may increase input costs and can change answer quality.
 No automatic model evaluation or savings claim is made.
+When receipt storage is enabled, a steering-only edit records lossy fidelity
+and estimated input counts, not output savings.
 
 Look for `X-TokenFold-Output-Steering: v1:2:treatment` or `v1:2:control`
 and the corresponding attempt policy revision. Missing or ambiguous session
@@ -33,7 +35,7 @@ frozen prefixes, observe-only, disabled compression and envelope minification.
 Use a new ID per experiment. The private data directory holds up to 10,000
 route-scoped hashed session pins in `steering/pins.v1`; one proxy owns the
 file at a time. Existing pins keep their assignment and level across restarts.
-New assignments fail closed at capacity. Use a fresh data directory for a
+Unsupported shapes do not reserve a pin. New assignments fail closed at capacity. Use a fresh data directory for a
 new experiment, not a reset during a conversation. Keep settings and
 upstream fixed for the experiment. Disabling steering stops injection.
 

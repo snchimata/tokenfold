@@ -1087,7 +1087,9 @@ fn trusted_allowlist_keeps_default_loopback_direct_under_an_ambient_proxy() {
 #[test]
 fn steering_pins_prefix_and_arm_across_turns_restart_and_changed_settings() {
     let root = unique_temp_path("output-steering");
-    let (addr, sent) = spawn_echo_upstream_for(6);
+    let receipts = root.join("receipts");
+    std::fs::create_dir_all(&receipts).unwrap();
+    let (addr, sent) = spawn_echo_upstream_for(7);
     let base = format!("http://{addr}");
     let env = [("TOKENFOLD_DATA_DIR", root.to_str().unwrap())];
     let client: ureq::Agent = ureq::Agent::config_builder().proxy(None).build().into();
@@ -1108,7 +1110,27 @@ fn steering_pins_prefix_and_arm_across_turns_restart_and_changed_settings() {
                 .map(|v| v.to_str().unwrap()),
             expected
         );
+        let headers = response.headers().clone();
         assert_eq!(body_text(response), r#"{"echo":true}"#);
+        if expected == Some("v1:2:treatment") {
+            assert!(!headers.contains_key("x-tokenfold-skip-reason"));
+            assert!(
+                !headers
+                    .get("x-tokenfold-status")
+                    .is_some_and(|v| v == "passthrough")
+            );
+            let id = headers["x-tokenfold-receipt-id"].to_str().unwrap();
+            let raw = wait_for_receipt(&receipts.join(format!("{id}.receipt.json")));
+            let receipt: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(receipt["fidelity"], "lossy");
+            assert_eq!(receipt["saved_tokens"], 0);
+            assert_eq!(
+                receipt["feature_digest"],
+                headers["x-tokenfold-feature-digest"].to_str().unwrap()
+            );
+        } else {
+            assert!(!headers.contains_key("x-tokenfold-receipt-id"));
+        }
         String::from_utf8(sent.lock().unwrap().clone()).unwrap()
     };
     let session = "fixed-conversation";
@@ -1116,23 +1138,47 @@ fn steering_pins_prefix_and_arm_across_turns_restart_and_changed_settings() {
     assert_eq!(send(&disabled, session, first, None), first);
     drop(disabled);
     assert!(!root.join("steering").exists());
-    let proxy = ProxyProcess::start_with_env(&base, &["--output-steering", "2"], &env);
+    let proxy = ProxyProcess::start_with_env(
+        &base,
+        &[
+            "--output-steering",
+            "2",
+            "--receipts-dir",
+            receipts.to_str().unwrap(),
+        ],
+        &env,
+    );
     assert_eq!(send(&proxy, "", first, None), first);
+    let structured = r#"{"model":"gpt-4o","messages":[{"role":"user","content":"first"}],"response_format":{"type":"json_object"}}"#;
+    assert_eq!(send(&proxy, "skip", structured, None), structured);
+    assert_eq!(
+        std::fs::metadata(root.join("steering/pins.v1"))
+            .unwrap()
+            .len(),
+        0
+    );
     let treatment = Some("v1:2:treatment");
     let one = send(&proxy, session, first, treatment);
     assert!(one.contains("Tokenfold style v1.2"));
     let two = send(&proxy, session, second, treatment);
     assert!(two.starts_with(one.strip_suffix("]}").unwrap()));
-    let events = wait_for_events(&proxy, 3);
+    let events = wait_for_events(&proxy, 4);
     assert_eq!(
-        events[2].policy_revision.as_deref(),
+        events[3].policy_revision.as_deref(),
         Some("output_steering:v1:2:treatment")
     );
     assert!(!proxy.stderr_snapshot().contains(session));
     drop(proxy);
     let proxy = ProxyProcess::start_with_env(
         &base,
-        &["--output-steering", "4", "--output-holdout", "1"],
+        &[
+            "--output-steering",
+            "4",
+            "--output-holdout",
+            "1",
+            "--receipts-dir",
+            receipts.to_str().unwrap(),
+        ],
         &env,
     );
     assert_eq!(send(&proxy, session, second, treatment), two);
