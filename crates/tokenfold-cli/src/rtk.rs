@@ -113,26 +113,7 @@ fn resolve_rtk() -> Option<PathBuf> {
         let p = PathBuf::from(explicit);
         return p.is_file().then_some(p);
     }
-    let path = std::env::var_os("PATH")?;
-    let exts: Vec<String> = if cfg!(windows) {
-        std::env::var("PATHEXT")
-            .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".to_string())
-            .split(';')
-            .map(|e| e.trim().to_string())
-            .filter(|e| !e.is_empty())
-            .collect()
-    } else {
-        vec![String::new()]
-    };
-    for dir in std::env::split_paths(&path) {
-        for ext in &exts {
-            let candidate = dir.join(format!("rtk{ext}"));
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    crate::tools::find_on_path("rtk", Path::is_file)
 }
 
 /// Runs `<rtk> --version` and returns the parsed version, or `None` if it can't be run or

@@ -189,6 +189,11 @@ resolvable). See
 override. Trusted filters for Git, build, and test output
 are available through `tokenfold filters list`.
 
+`tokenfold tools doctor` checks `PATH` for optional [ast-grep](https://ast-grep.github.io/guide/quick-start.html),
+[Difftastic](https://difftastic.wilfred.me.uk/) (`difft`), and [scc](https://github.com/boyter/scc).
+Use `--json` for a map of availability booleans. Missing tools are not an error.
+This diagnostic does not run the tools, resolve their versions, or install anything.
+
 Launch native Claude Code or a supported Codex exec session through a local proxy:
 
 ```bash

@@ -16,6 +16,7 @@ mod service;
 mod simulate_cmd;
 mod stats_cmd;
 mod telemetry;
+mod tools;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -295,6 +296,11 @@ enum Command {
     Telemetry {
         #[command(subcommand)]
         action: telemetry::Action,
+    },
+    /// Inspect optional external code tools.
+    Tools {
+        #[command(subcommand)]
+        action: tools::Action,
     },
     /// Manage the per-user Tokenfold proxy service on Linux.
     Service {
@@ -603,6 +609,12 @@ fn main() {
             output_hook,
         ),
         Command::Doctor { agent } => cmd_doctor(&global, agent),
+        Command::Tools {
+            action: tools::Action::Doctor,
+        } => {
+            tools::doctor(global.json);
+            Ok(0)
+        }
         Command::Retrieve {
             reference,
             retrieval_namespace,
