@@ -70,4 +70,5 @@ if docker run --rm --network none --entrypoint /usr/local/bin/tokenfold-proxy "$
     exit 1
 fi
 python3 scripts/smoke_container_https.py "$image" "$name-tls"
+python3 scripts/smoke_compose.py "$image"
 echo 'Image smoke passed; no live-provider TLS or OCI provenance was tested.'

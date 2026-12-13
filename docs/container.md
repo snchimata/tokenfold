@@ -33,6 +33,14 @@ public CA certificate and verifies one successful request. This exercises
 outbound HTTPS against a loopback mock, not live-provider TLS or the provenance
 of a published OCI image.
 
+The same job runs `python3 scripts/smoke_compose.py tokenfold:local` with its
+local image name and Docker Compose. To reproduce it, use a disposable local
+Docker engine with port 8787 free. The test refuses to pull or build, checks
+that the example requires a token, verifies the loopback binding and health
+authorization, then recreates the service and reads back a synthetic CLI
+output from its data volume. It removes its own test project and volume.
+This checks Docker Compose, not Podman compatibility or a registry download.
+
 To run the local image with Compose or Podman Compose:
 
 ```sh

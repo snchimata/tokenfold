@@ -471,6 +471,7 @@ test("manual release rehearsal validates native container images without pushing
   assert.match(prepare, /release\.verify_cli_archive/);
   const runner = readFileSync(new URL("./smoke-container.sh", import.meta.url), "utf8");
   assert.match(runner, /docker build --platform/);
+  assert.ok(runner.includes('python3 scripts/smoke_compose.py "$image"'));
   assert.match(runner, /--healthcheck/);
   assert.match(runner, /X-TokenFold-Proxy-Token/);
   assert.match(runner, /python3 scripts\/smoke_container_https\.py "\$image"/);
