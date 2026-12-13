@@ -34,6 +34,7 @@ enum Agent {
     Claude,
     Codex,
     Opencode,
+    Gemini,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -52,7 +53,7 @@ struct Target<'a> {
     recorded_version: &'static str,
 }
 
-const TARGETS: [Target<'static>; 3] = [
+const TARGETS: [Target<'static>; 4] = [
     Target {
         agent: Agent::Claude,
         routing: Routing::Env,
@@ -70,6 +71,12 @@ const TARGETS: [Target<'static>; 3] = [
         routing: Routing::Env,
         upstream: "https://api.openai.com",
         recorded_version: "1.19.6",
+    },
+    Target {
+        agent: Agent::Gemini,
+        routing: Routing::Env,
+        upstream: "https://generativelanguage.googleapis.com",
+        recorded_version: "0.73.0",
     },
 ];
 
@@ -233,6 +240,14 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
         }
         target.routing = Routing::File;
     }
+    let vertex = if agent == Agent::Gemini {
+        gemini_vertex_origin()?
+    } else {
+        None
+    };
+    if let Some(origin) = vertex.as_deref() {
+        target.upstream = origin;
+    }
     let upstream = runtime::upstream(args.upstream.as_deref().unwrap_or(target.upstream))?;
     let mut env = BTreeMap::new();
     if args.quiet_env {
@@ -297,6 +312,50 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
                     .unwrap_or_else(|| "sonnet".into());
                 argv.extend(["--model".into(), claude_model(&model, args.one_million)?]);
             }
+        }
+        Agent::Gemini => {
+            if args.mcp
+                || args.one_million
+                || args.tool_search.is_some()
+                || args.model.is_some()
+                || wire_debug.is_some()
+            {
+                return Err(invalid(
+                    "Gemini does not support launcher --mcp, --1m, --tool-search, --model or --wire-debug; put native flags after --",
+                ));
+            }
+            if upstream != target.upstream && !upstream.starts_with("http://") {
+                return Err(invalid(
+                    "Gemini requires the selected Google API origin or numeric loopback HTTP",
+                ));
+            }
+            let (key, other) = if vertex.is_some() {
+                ("GOOGLE_VERTEX_BASE_URL", "GOOGLE_GEMINI_BASE_URL")
+            } else {
+                ("GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL")
+            };
+            if !args.dry_run {
+                let set = |name| env::var(name).is_ok_and(|value| !value.trim().is_empty());
+                if vertex.is_some() {
+                    if !(set("GOOGLE_API_KEY")
+                        || set("GOOGLE_CLOUD_PROJECT")
+                        || set("GOOGLE_CLOUD_PROJECT_ID"))
+                    {
+                        return Err(invalid(
+                            "Vertex requires GOOGLE_API_KEY or a Google Cloud project",
+                        ));
+                    }
+                } else if !set("GEMINI_API_KEY") {
+                    return Err(invalid("Gemini launch requires GEMINI_API_KEY"));
+                }
+                let mut child = runtime::local_command("gemini")?;
+                child.envs(env).env_remove(other).args(&args.forwarded);
+                return runtime::run(agent, config, &upstream, port, mode, None, |address| {
+                    child.env(key, format!("http://{address}"));
+                    Ok((child, None))
+                });
+            }
+            env.insert(key, local);
         }
         Agent::Opencode => {
             if args.mcp || args.one_million || args.tool_search.is_some() || wire_debug.is_some() {
@@ -488,13 +547,40 @@ fn mcp_args(agent: Agent, local: &str) -> [String; 2] {
             }}});
             ["--mcp-config".into(), config.to_string()]
         }
-        Agent::Opencode => unreachable!("OpenCode rejects --mcp"),
+        Agent::Opencode | Agent::Gemini => unreachable!("target rejects --mcp"),
         Agent::Codex => [
             "-c".into(),
             format!(
                 r#"mcp_servers.tokenfold={{url="{url}",env_http_headers={{X-TokenFold-Proxy-Token="{MCP_TOKEN_ENV}"}}}}"#
             ),
         ],
+    }
+}
+
+fn gemini_vertex_origin() -> Result<Option<String>, TokenFoldError> {
+    if [
+        "GOOGLE_GENAI_USE_GCA",
+        "GEMINI_CLI_USE_COMPUTE_ADC",
+        "CLOUD_SHELL",
+    ]
+    .iter()
+    .any(|name| env::var_os(name).is_some_and(|v| v == "true"))
+    {
+        return Err(invalid(
+            "Gemini launch supports Gemini API key or Vertex AI authentication only",
+        ));
+    }
+    match env::var("GOOGLE_GENAI_USE_VERTEXAI").as_deref() {
+        Ok("true") => {
+            let location = env::var("GOOGLE_CLOUD_LOCATION").unwrap_or_default();
+            tokenfold_core::models::vertex_origin_for_location(&location)
+                .map(Some)
+                .ok_or_else(|| {
+                    invalid("Vertex requires a standard regional or global GOOGLE_CLOUD_LOCATION")
+                })
+        }
+        Ok("false" | "") | Err(env::VarError::NotPresent) => Ok(None),
+        _ => Err(invalid("GOOGLE_GENAI_USE_VERTEXAI must be true or false")),
     }
 }
 

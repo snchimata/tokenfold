@@ -25,6 +25,10 @@ fn main() {
     if proxy {
         let arg = |key| args.iter().position(|arg| arg == key).unwrap() + 1;
         assert_eq!(args[arg("--client-usage")], "uncompressed");
+        if let Ok(upstream) = env::var("TOKENFOLD_TEST_GEMINI") {
+            assert_eq!(args[arg("--upstream")], upstream);
+            assert_eq!(args[arg("--upstream-provider")], "gemini");
+        }
         if let Ok(dir) = env::var("TOKENFOLD_TEST_DEBUG") {
             assert_eq!(args[arg("--debug-dump-dir")], dir);
         } else {
@@ -72,21 +76,42 @@ fn main() {
         }
         std::process::exit(47);
     } else {
-        let base = env::var("ANTHROPIC_BASE_URL").unwrap();
+        let base = if env::var_os("TOKENFOLD_TEST_GEMINI").is_some() {
+            let (key, unused, credential) =
+                if env::var("GOOGLE_GENAI_USE_VERTEXAI").as_deref() == Ok("true") {
+                    (
+                        "GOOGLE_VERTEX_BASE_URL",
+                        "GOOGLE_GEMINI_BASE_URL",
+                        "GOOGLE_API_KEY",
+                    )
+                } else {
+                    (
+                        "GOOGLE_GEMINI_BASE_URL",
+                        "GOOGLE_VERTEX_BASE_URL",
+                        "GEMINI_API_KEY",
+                    )
+                };
+            assert!(env::var_os(unused).is_none());
+            assert_eq!(env::var(credential).as_deref(), Ok("synthetic-gemini-key"));
+            assert_eq!(args, ["-p", "literal prompt"]);
+            env::var(key).unwrap()
+        } else {
+            assert_eq!(env::var("ENABLE_TOOL_SEARCH").as_deref(), Ok("auto:5"));
+            assert_eq!(
+                args,
+                [
+                    "--model",
+                    "sonnet[1m]",
+                    "--prompt",
+                    "spaces & | ; keep literal"
+                ]
+            );
+            env::var("ANTHROPIC_BASE_URL").unwrap()
+        };
         let addr: SocketAddr = base.strip_prefix("http://").unwrap().parse().unwrap();
         assert!(!addr.port().eq(&0));
         TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
         assert!(env::var("NO_PROXY").unwrap().contains("127.0.0.1"));
-        assert_eq!(env::var("ENABLE_TOOL_SEARCH").as_deref(), Ok("auto:5"));
-        assert_eq!(
-            args,
-            [
-                "--model",
-                "sonnet[1m]",
-                "--prompt",
-                "spaces & | ; keep literal"
-            ]
-        );
         println!("agent reached {addr}");
         std::process::exit(47);
     }

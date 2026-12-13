@@ -50,7 +50,7 @@ fn launch_lists_routes_without_discovering_agents_or_config() {
         .unwrap();
     assert!(output.status.success(), "{:?}", output);
     let list: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(list.as_array().unwrap().len(), 3);
+    assert_eq!(list.as_array().unwrap().len(), 4);
     assert_eq!(list[0]["agent"], "claude");
     assert_eq!(list[0]["routing"], "env");
     assert_eq!(list[0]["upstream"], "https://api.anthropic.com");
@@ -60,6 +60,12 @@ fn launch_lists_routes_without_discovering_agents_or_config() {
     assert_eq!(list[2]["agent"], "opencode");
     assert_eq!(list[2]["routing"], "env");
     assert_eq!(list[2]["upstream"], "https://api.openai.com");
+    assert_eq!(list[3]["agent"], "gemini");
+    assert_eq!(list[3]["routing"], "env");
+    assert_eq!(
+        list[3]["upstream"],
+        "https://generativelanguage.googleapis.com"
+    );
     assert!(!root.exists());
 }
 
@@ -130,7 +136,9 @@ const QUIET_ENV_EXPECTED: [(&str, &str); 6] = [
 fn launch_wire_debug_is_explicit_and_only_for_owned_stateful_proxies() {
     let root = unique_temp_dir("launch_wire_debug");
     let run = |args: &[&str]| {
-        Command::new(bin())
+        let mut command = Command::new(bin());
+        clear_gemini_env(&mut command);
+        command
             .args(["launch", "--wire-debug"])
             .arg(&root)
             .args(args)
@@ -147,6 +155,7 @@ fn launch_wire_debug_is_explicit_and_only_for_owned_stateful_proxies() {
     for args in [
         &["codex", "--dry-run"][..],
         &["opencode", "--dry-run"],
+        &["gemini", "--dry-run"],
         &["claude", "--dry-run", "--stateless"],
         &["claude", "--dry-run", "--service-profile", "claude"],
         &["--list"],
@@ -161,8 +170,9 @@ fn launch_wire_debug_is_explicit_and_only_for_owned_stateful_proxies() {
 #[test]
 fn launch_quiet_env_previews_exact_child_values_for_all_routes() {
     let root = unique_temp_dir("launch_quiet_preview");
-    for agent in ["claude", "codex", "opencode"] {
+    for agent in ["claude", "codex", "opencode", "gemini"] {
         let mut command = Command::new(bin());
+        clear_gemini_env(&mut command);
         command
             .args(["launch", agent, "--dry-run"])
             .env("PATH", root.join("no-binaries"))
@@ -347,6 +357,117 @@ fn launch_project_settings_previews_only_the_claude_file_without_writing() {
         assert!(!denied.status.success(), "{flag}: {denied:?}");
     }
     std::fs::remove_dir(root).unwrap();
+}
+
+fn clear_gemini_env(command: &mut Command) {
+    for key in [
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "GOOGLE_CLOUD_LOCATION",
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_PROJECT_ID",
+        "GOOGLE_GENAI_USE_GCA",
+        "GEMINI_CLI_USE_COMPUTE_ADC",
+        "CLOUD_SHELL",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_GEMINI_BASE_URL",
+        "GOOGLE_VERTEX_BASE_URL",
+    ] {
+        command.env_remove(key);
+    }
+}
+
+#[test]
+fn launch_gemini_follows_auth_mode_without_credentials_or_files() {
+    let root = unique_temp_dir("gemini_preview");
+    let preview = |location: Option<&str>, args: &[&str]| {
+        let mut cmd = Command::new(bin());
+        clear_gemini_env(&mut cmd);
+        if let Some(location) = location {
+            cmd.env("GOOGLE_GENAI_USE_VERTEXAI", "true")
+                .env("GOOGLE_CLOUD_LOCATION", location);
+        }
+        cmd.args(["launch", "gemini", "--dry-run"])
+            .args(args)
+            .env("TOKENFOLD_PORT", "8791")
+            .env("TOKENFOLD_DATA_DIR", root.join("data"))
+            .env("PATH", root.join("no-binaries"))
+            .output()
+            .unwrap()
+    };
+    for (location, upstream) in [
+        (None, "https://generativelanguage.googleapis.com"),
+        (
+            Some("us-central1"),
+            "https://us-central1-aiplatform.googleapis.com",
+        ),
+        (Some("global"), "https://aiplatform.googleapis.com"),
+    ] {
+        let out = preview(location, &["--", "-p", "private-prompt-canary"]);
+        assert!(out.status.success(), "{out:?}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("private-prompt-canary"));
+        let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(plan["routing"], "env");
+        assert_eq!(plan["files"], serde_json::json!([]));
+        assert_eq!(plan["upstream"], upstream);
+        let (key, unused) = if location.is_some() {
+            ("GOOGLE_VERTEX_BASE_URL", "GOOGLE_GEMINI_BASE_URL")
+        } else {
+            ("GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL")
+        };
+        assert_eq!(plan["env"][key], "http://127.0.0.1:8791");
+        assert!(plan["env"].get(unused).is_none());
+    }
+    for args in [
+        &["--project-settings"][..],
+        &["--standalone"],
+        &["--extra-model", "unused"],
+        &["--mcp"],
+        &["--1m"],
+        &["--tool-search", "auto"],
+        &["--upstream", "https://not-google.invalid"],
+        &["--model", "gemini"],
+    ] {
+        let denied = preview(None, args);
+        assert!(
+            !denied.status.success() && denied.stdout.is_empty(),
+            "{denied:?}"
+        );
+    }
+    for location in [
+        "",
+        "us-central1.evil.invalid",
+        "us-central1/secret-canary",
+        "global@secret-canary",
+    ] {
+        let denied = preview(Some(location), &[]);
+        assert!(
+            !denied.status.success() && denied.stdout.is_empty(),
+            "{denied:?}"
+        );
+        assert!(!String::from_utf8_lossy(&denied.stderr).contains("secret-canary"));
+    }
+    for key in [
+        "GOOGLE_GENAI_USE_GCA",
+        "GEMINI_CLI_USE_COMPUTE_ADC",
+        "CLOUD_SHELL",
+    ] {
+        let mut cmd = Command::new(bin());
+        clear_gemini_env(&mut cmd);
+        let denied = cmd
+            .args(["launch", "gemini", "--dry-run"])
+            .env("TOKENFOLD_DATA_DIR", root.join("data"))
+            .env_remove("TOKENFOLD_PORT")
+            .env(key, "true")
+            .output()
+            .unwrap();
+        assert!(
+            !denied.status.success() && denied.stdout.is_empty(),
+            "{denied:?}"
+        );
+    }
+    assert!(!root.exists());
 }
 
 #[test]
@@ -874,6 +995,7 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
             .env_remove("ENABLE_TOOL_SEARCH")
             .env_remove("TOKENFOLD_TEST_PROJECT")
             .env_remove("TOKENFOLD_TEST_FILE")
+            .env_remove("TOKENFOLD_TEST_GEMINI")
             .current_dir(&scratch);
         command
     };
@@ -956,6 +1078,58 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
         command
     });
     std::fs::remove_file(opencode).unwrap();
+    let gemini = root.join(format!("gemini{suffix}"));
+    std::fs::copy(&agent, &gemini).unwrap();
+    for (vertex, upstream, key) in [
+        (
+            false,
+            "https://generativelanguage.googleapis.com",
+            "GEMINI_API_KEY",
+        ),
+        (
+            true,
+            "https://us-central1-aiplatform.googleapis.com",
+            "GOOGLE_API_KEY",
+        ),
+    ] {
+        let mut cmd = prepare(
+            env!("CARGO_PKG_VERSION"),
+            0,
+            true,
+            None,
+            false,
+            false,
+            &["gemini"],
+        );
+        clear_gemini_env(&mut cmd);
+        cmd.args(["--", "-p", "literal prompt"])
+            .env("GOOGLE_VERTEX_BASE_URL", "https://stale.invalid")
+            .env("GOOGLE_GEMINI_BASE_URL", "https://stale.invalid")
+            .env("TOKENFOLD_TEST_GEMINI", upstream)
+            .env(
+                "TOKENFOLD_TEST_PROXY_FINGERPRINT",
+                tokenfold_core::retrieval_store::hex_sha256(upstream.as_bytes()),
+            );
+        if vertex {
+            cmd.env("GOOGLE_GENAI_USE_VERTEXAI", "true")
+                .env("GOOGLE_CLOUD_LOCATION", "us-central1");
+        }
+        let denied = cmd.output().unwrap();
+        assert!(
+            !denied.status.success() && denied.stdout.is_empty(),
+            "{denied:?}"
+        );
+        assert!(
+            !ended.exists(),
+            "missing credentials should fail before starting the proxy"
+        );
+        let out = cmd.env(key, "synthetic-gemini-key").output().unwrap();
+        assert_eq!(out.status.code(), Some(47), "{out:?}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("synthetic-gemini-key"));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("synthetic-gemini-key"));
+        std::fs::remove_file(&ended).unwrap();
+    }
+    std::fs::remove_file(gemini).unwrap();
     std::fs::remove_dir_all(project).unwrap();
     std::fs::remove_file(proxy).unwrap();
     std::fs::remove_file(agent).unwrap();

@@ -16,6 +16,25 @@ pub enum ModelProvider {
     Gemini,
 }
 
+/// Derive a Vertex AI origin from a literal regional location or `global`.
+/// This checks the location syntax, not regional service availability.
+pub fn vertex_origin_for_location(location: &str) -> Option<String> {
+    let lower = |byte: u8| byte.is_ascii_lowercase();
+    if location == "global" {
+        return Some("https://aiplatform.googleapis.com".into());
+    }
+    // Standard regional names such as us-central1, not distinct multi-region endpoints.
+    let (area, region) = location.split_once('-')?;
+    let region_name = region.trim_end_matches(|ch: char| ch.is_ascii_digit());
+    (location.len() <= 52
+        && !area.is_empty()
+        && area.bytes().all(lower)
+        && !region_name.is_empty()
+        && region_name.bytes().all(lower)
+        && region_name.len() < region.len())
+    .then(|| format!("https://{location}-aiplatform.googleapis.com"))
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelTokenizer {
@@ -397,6 +416,36 @@ fn cached_registry(
 mod tests {
     use super::*;
     use crate::token_estimator::{TokenEstimator, for_model};
+
+    #[test]
+    fn vertex_origins_require_literal_global_or_regional_locations() {
+        assert_eq!(
+            vertex_origin_for_location("global").as_deref(),
+            Some("https://aiplatform.googleapis.com")
+        );
+        assert_eq!(
+            vertex_origin_for_location("us-central1").as_deref(),
+            Some("https://us-central1-aiplatform.googleapis.com")
+        );
+        for invalid in [
+            "",
+            "eu",
+            "global/",
+            "US-east1",
+            "us-1",
+            "us-east",
+            "us-east1-a",
+            "us-east1.example",
+            "us-east1:443",
+            "us-east1/path",
+            "us-east1?query",
+        ] {
+            assert_eq!(vertex_origin_for_location(invalid), None, "{invalid}");
+        }
+        let longest = format!("us-{}1", "a".repeat(48));
+        assert!(vertex_origin_for_location(&longest).is_some());
+        assert!(vertex_origin_for_location(&format!("{longest}0")).is_none());
+    }
 
     #[test]
     fn bounded_provider_model_lookup_distinguishes_ambiguity_from_interruption() {

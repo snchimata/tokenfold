@@ -74,15 +74,35 @@ pub(super) fn claude_command() -> Result<Command, TokenFoldError> {
 
 pub(super) fn local_command(name: &str) -> Result<Command, TokenFoldError> {
     let exe = format!("{name}{}", env::consts::EXE_SUFFIX);
-    let path = crate::find_on_path(&exe).ok_or_else(|| {
-        let display = if name == "claude" {
-            "Claude Code"
-        } else {
-            "OpenCode"
+    let path = crate::find_on_path(&exe);
+    // Do not pass untrusted prompt arguments through an npm batch wrapper.
+    #[cfg(windows)]
+    if name == "gemini"
+        && path.is_none()
+        && let Some(shim) = crate::find_on_path("gemini.cmd")
+        && let Some(node) = crate::find_on_path("node.exe")
+    {
+        let script = shim
+            .with_file_name("node_modules")
+            .join("@google/gemini-cli/bundle/gemini.js");
+        if script.is_file() {
+            let mut command = Command::new(node);
+            command.arg(script);
+            return Ok(local_hop(command));
+        }
+    }
+    let path = path.ok_or_else(|| {
+        let display = match name {
+            "claude" => "Claude Code",
+            "opencode" => "OpenCode",
+            _ => "Gemini CLI",
         };
         TokenFoldError::ConfigError(format!("native {display} executable not found on PATH"))
     })?;
-    let mut command = Command::new(path);
+    Ok(local_hop(Command::new(path)))
+}
+
+fn local_hop(mut command: Command) -> Command {
     // Do not send agent authentication or request bytes to an inherited HTTP proxy for the local hop.
     for (key, fallback) in [("NO_PROXY", "no_proxy"), ("no_proxy", "NO_PROXY")] {
         let mut exclusions = env::var_os(key)
@@ -94,7 +114,7 @@ pub(super) fn local_command(name: &str) -> Result<Command, TokenFoldError> {
         exclusions.push("127.0.0.1");
         command.env(key, exclusions);
     }
-    Ok(command)
+    command
 }
 
 pub(super) fn codex_command(interactive: bool) -> Result<Command, TokenFoldError> {
@@ -250,6 +270,9 @@ pub(super) fn run(
     .collect();
     if let Some(config) = config {
         options.extend([OsString::from("--config"), config.as_os_str().to_owned()]);
+    }
+    if agent == super::Agent::Gemini {
+        options.extend(["--upstream-provider".into(), "gemini".into()]);
     }
     if upstream.starts_with("http://") {
         options.push("--insecure-upstream".into());

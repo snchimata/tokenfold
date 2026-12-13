@@ -13818,6 +13818,26 @@ fn gemini_stream_does_not_reuse_an_earlier_total_after_usage_changes() {
 }
 
 #[test]
+fn vertex_express_stream_keeps_wire_and_reports_gemini_usage() {
+    let data = "data: {\"usageMetadata\":{\"totalTokenCount\":12}}\n\n";
+    let upstream = spawn_sse_upstream(vec![data]);
+    let proxy = ProxyProcess::start(
+        &format!("http://{upstream}"),
+        &["--no-env-proxy", "--upstream-provider", "gemini"],
+    );
+    let reply =
+        ureq::post(proxy.url(
+            "/v1beta1/publishers/google/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+        ))
+        .header("Content-Type", "application/json")
+        .send(br#"{"contents":[{"role":"user","parts":[{"text":"fixture"}]}]}"#)
+        .unwrap();
+    assert_eq!(body_text(reply), data);
+    let events = wait_for_events(&proxy, 1);
+    assert_eq!(events[0].provider_usage.unwrap().total_tokens, Some(12));
+}
+
+#[test]
 fn gemini_usage_does_not_treat_two_data_lines_as_two_events() {
     let chunks = vec![
         "data: {\"usageMetadata\":{\"totalTokenCount\":10}}\r\n",

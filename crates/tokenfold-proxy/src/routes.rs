@@ -28,7 +28,12 @@ pub(crate) fn gemini_generation(method: &Method, path: &str) -> bool {
 /// Only a literal path model identifies a native request; query and JSON fields never do.
 pub(crate) fn gemini_generation_model<'a>(method: &Method, path: &'a str) -> Option<&'a str> {
     (*method == Method::Post)
-        .then(|| generation_model(path.strip_prefix("/v1beta/models/")?))
+        .then(|| {
+            let suffix = path
+                .strip_prefix("/v1beta/models/")
+                .or_else(|| path.strip_prefix("/v1beta1/publishers/google/models/"))?;
+            generation_model(suffix)
+        })
         .flatten()
 }
 
@@ -67,19 +72,7 @@ fn vertex_origin(prefix: &str) -> Option<String> {
     if !(project_id || project_number) {
         return None;
     }
-    if location == "global" {
-        return Some("https://aiplatform.googleapis.com".into());
-    }
-    // Standard regional names such as us-central1, not distinct multi-region endpoints.
-    let (area, region) = location.split_once('-')?;
-    let region_name = region.trim_end_matches(|ch: char| ch.is_ascii_digit());
-    (location.len() <= 52
-        && !area.is_empty()
-        && area.bytes().all(lower)
-        && !region_name.is_empty()
-        && region_name.bytes().all(lower)
-        && region_name.len() < region.len())
-    .then(|| format!("https://{location}-aiplatform.googleapis.com"))
+    tokenfold_core::models::vertex_origin_for_location(location)
 }
 
 pub(crate) fn count_generation_path<'a>(method: &Method, path: &'a str) -> Option<&'a str> {

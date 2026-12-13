@@ -2814,14 +2814,17 @@ fn handle_passthrough<'a>(
             );
             record.model = Some("gemini".into());
         } else if gemini_model.is_some() {
-            record.route = Some(
-                if path.ends_with(":streamGenerateContent") {
-                    "/v1beta/models/{model}:streamGenerateContent"
-                } else {
-                    "/v1beta/models/{model}:generateContent"
-                }
-                .into(),
-            );
+            let prefix = if path.starts_with("/v1beta1/") {
+                "/v1beta1/publishers/google/models"
+            } else {
+                "/v1beta/models"
+            };
+            let operation = if path.ends_with(":streamGenerateContent") {
+                "streamGenerateContent"
+            } else {
+                "generateContent"
+            };
+            record.route = Some(format!("{prefix}/{{model}}:{operation}"));
             record.model = Some("gemini".into());
         } else {
             record.route = Some(provider_route(route).into());

@@ -226,7 +226,7 @@ and verify the listener is yours before entering credentials in the host.
 These are configuration guides, not tested client versions. Remote clients
 cannot reach your loopback listener; do not expose it to work around that.
 
-Launch native Claude Code, OpenCode or a supported Codex session through a local proxy:
+Launch Claude Code, Gemini CLI, OpenCode or a supported Codex session through a local proxy:
 
 ```bash
 tokenfold launch --list
@@ -252,6 +252,26 @@ Add `--quiet-env` before `--` to set `NO_COLOR=1`, `PAGER=cat`, `GIT_PAGER=cat`,
 `CARGO_TERM_PROGRESS_WHEN=never`, `NPM_CONFIG_PROGRESS=false`, and `PIP_PROGRESS_BAR=off`
 only for the launched agent and its children. `--dry-run` shows those overrides;
 without the flag, the agent inherits these variables as usual.
+
+For Gemini CLI **0.73.0**, use a trusted project and an authentication
+mode that matches the CLI settings. Preview with `tokenfold launch gemini
+--dry-run`. Pass native flags after `--`, for example
+`tokenfold launch gemini -- -m gemini-2.5-flash`.
+
+- Select Gemini API key authentication in Gemini CLI first and set
+  `GEMINI_API_KEY`. Without that selection, 0.73.0 can infer gateway auth
+  from a custom base URL and reject headless runs. The launcher sets `GOOGLE_GEMINI_BASE_URL` only for
+  the child and forwards to `generativelanguage.googleapis.com`.
+- With `GOOGLE_GENAI_USE_VERTEXAI=true`, set `GOOGLE_CLOUD_LOCATION` to
+  `global` or a region such as `us-central1`, and provide `GOOGLE_API_KEY`
+  or a Google Cloud project and application default credentials. The launcher
+  sets `GOOGLE_VERTEX_BASE_URL` and selects the matching Vertex endpoint.
+
+The proxy uses the Gemini provider label. Stable mode passes requests through
+unless the client supplies a session ID. Neither route edits Gemini configuration. Google Account sign-in and
+Cloud Shell are not supported. Host settings and explicit proxy overrides
+can bypass routing; the launcher is not a network sandbox. For Antigravity,
+use `tokenfold launch --print-setup antigravity` for manual instructions.
 
 OpenCode **1.19.6** uses an OpenAI-compatible provider named `tokenfold`.
 For example, preview the generated route before starting a session:
