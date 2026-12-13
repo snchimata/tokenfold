@@ -1459,7 +1459,8 @@ detection.
 Anthropic `POST /v1/messages/count_tokens` uses the matching Messages route's
 compression policy and reads the same session context. It forwards to the
 count endpoint, not the generation endpoint, and never publishes observation
-commitments or stored originals. A provider count response is not billed use.
+commitments or stored originals. Tokenfold treats a count as a projection,
+not observed generation usage. It does not establish provider billing.
 With reversible forwarding and storage consent, the count can reuse a plan
 only if every reference it adds points to a verified live original in the
 allowed store and the host quota admits it. If verification fails or originals have
@@ -1496,10 +1497,11 @@ the retrieval tool itself, are kept byte-for-byte by the observation adapter.
 
 Set `session_id` in a `/v1/compress` JSON request, or use
 `X-TokenFold-Session-Id`. If you send both, they must match. Use a distinct ID
-for each conversation. A session selects the observation adapter for provider
-payloads. Generic data remains stateless; calls that keep the baseline or reject
-the request do not make commitments. The forwarding `--observe` flag does not change local
-compression calls.
+for each conversation. The ID is a conversation selector, not an authorization
+credential. A session selects the observation adapter for provider payloads.
+Generic data remains stateless; calls that keep the baseline or reject the
+request do not make commitments. The forwarding `--observe` flag does not change
+local compression calls.
 
 Replay the returned provider bytes under the same session ID. Already
 committed tool results and approved role replacements stay byte-for-byte as
@@ -1512,9 +1514,14 @@ Explicit reversible provider requests use the same replay contract when pruning
 is authorized and the request declares a compatible retrieval tool. The proxy
 returns new retrieval references only after it stores the originals and records
 the verified session output. If either step fails, it returns the masked
-baseline without new references. Preview does not write either store.
-Reversible edits that would exceed the session's fingerprint capacity also keep
-the baseline rather than returning output that the session cannot record.
+baseline without new references. Reversible edits that would exceed the
+session's fingerprint capacity also keep the baseline rather than returning
+output that the session cannot record.
+
+`/v1/compress` has no general read-only preview flag. An eligible request with an
+explicit session can commit an edit. Use the CLI `inspect` command for local
+analysis without committing a session; it is not a preview of the proxy's live
+ledger. The Anthropic count route above is a separate, noncommitting projection.
 
 ### Restart-safe observation commitments
 
